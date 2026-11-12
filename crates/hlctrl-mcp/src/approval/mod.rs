@@ -116,6 +116,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_project_route",
     "homelab_project_create",
     "homelab_service_create",
+    "homelab_service_remove",
     "homelab_project_teardown",
     "homelab_project_rename",
     "homelab_compose_baseline_set",
@@ -199,6 +200,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_project_create", Dynamic),
         ("homelab_service_create", Dynamic),
         ("homelab_service_list", Never),
+        ("homelab_service_remove", Always),
         ("homelab_project_teardown", Always),
         ("homelab_project_rename", Always),
         ("homelab_drift", Never),
@@ -1823,6 +1825,7 @@ mod tests {
                 "homelab_grant_revoke",
                 "homelab_grant_extend",
                 "homelab_grant_update",
+                "homelab_service_remove",
                 "homelab_project_teardown",
                 "homelab_project_rename",
             ]

@@ -410,6 +410,39 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "service-remove",
+            target(
+                "homelab_service_remove",
+                "service.remove",
+                json!({"node": "box1", "project": "media", "service": "sonarr"}),
+                vec![Reason::LifecycleSteps {
+                    op: "service.remove".into(),
+                    steps: vec![
+                        "compose stop media sonarr on box1".into(),
+                        "compose rm media sonarr on box1 (its containers)".into(),
+                        "remove directory /tank/apps/media/sonarr-cache and everything in it \
+                         (restorable from its pre- snapshot)"
+                            .into(),
+                        "remove docker volume media_downloads (IRREVERSIBLE, no undo: no \
+                         snapshot holds a volume)"
+                            .into(),
+                        "destroy dataset tank/apps/media/sonarr-config at \
+                         /tank/apps/media/sonarr-config with its snapshots (IRREVERSIBLE, no \
+                         undo: the project's pre- snapshot does not hold a child dataset)"
+                            .into(),
+                        "remove the sanoid sections at or under tank/apps/media/sonarr-config"
+                            .into(),
+                        "remove service sonarr from /tank/apps/media/compose.yaml; drop the \
+                         declarations it alone used (volumes downloads)"
+                            .into(),
+                        "remove SONARR_API_KEY from /tank/apps/media/.env".into(),
+                        "check media renders no service sonarr and no container of it is left"
+                            .into(),
+                    ],
+                }],
+            ),
+        ),
+        (
             "secret-wire-self-target",
             target(
                 "homelab_secret_wire",

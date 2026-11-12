@@ -49,7 +49,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -6341,14 +6341,18 @@ step's own error in `cause`.
 `lifecycle_steps`), together with whatever the plan fires: `rp_change`,
 `write_unlisted_dataset`, `dataset_props`, `self_target`, and for a
 service create `new_items`. A `dynamic`
-lifecycle tool whose plan fires none runs unasked.
+lifecycle tool whose plan fires none runs unasked; an `always` one
+(`homelab_project_teardown`, `homelab_project_rename`,
+`homelab_service_remove`) asks every operator call.
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
 <op>]`, with the run id, a step table and what is left; even without a
 `reason`. `changelog: false` suppresses it. The sub-steps write none.
 
 **Grants.** The lifecycle ops that reach beyond one project
-(`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
+(`project.route`, `project.teardown*`, `project.rename*`) are not grantable;
+`service.create*` and `service.remove*` are, on a rule covering the
+project.
 
 **Storage, per node filesystem.** Create, teardown and rename work on every
 filesystem the inventory supports. The node's inventory `filesystem` decides
@@ -6605,6 +6609,116 @@ the caller may call).
 
 **CLI:** `hlctrl service-list <project> [--node N]`; `-o json` prints the
 result.
+
+### `homelab_service_remove`
+
+Take one service out of a compose project, with everything only it used,
+in one call. Ops `service.remove` and (with `preflight: true`)
+`service.remove_preflight`; mode `always`. Grantable on a rule whose target
+covers the project; never on a node rule. Applies to both callers: the
+admin is asked every call, with every step listed; a grant is never asked,
+is contained to its projects, and leaves to the owner what it may not
+remove.
+
+**Arguments:** `project` (see `homelab_which`); `node?` (needed only when
+the project exists on more than one node); `service` (as the compose file
+names it; no wildcard); `remove_data?` (default `true`: a clean removal;
+`false` keeps the service's data directories, datasets, subvolumes and
+named volumes); `preflight?`; `plan_digest?` (the preflight's: the call
+runs only that plan); `reason?`; `changelog?`.
+
+**Plan.** The project is located and rendered as the caller, and what the
+service references is traced (`lifecycle::service::references`: its
+networks, named volumes, binds, secrets, configs, `env_file`s and the
+variables it interpolates), each with the other services that use it too.
+The result lists `removed` (what the call takes; in a preflight, what it
+would), `kept` and `left_for_you`, each item `{kind, name, detail?,
+irreversible?, why?, shared_with?}`:
+
+- **removed:** its containers; each project network only it joins (not
+  external; kept when a container outside the service is attached to it,
+  or docker labels it with another project); each named volume only it
+  mounts (not external); each bind beneath the project directory only it
+  uses (`bind_dir`, `bind_file`), and each `env_file` and config file
+  beneath it only it reads; a bind directory that is a child dataset of the
+  project's (ZFS) or a subvolume (btrfs) is that `dataset` or `subvolume`;
+  the top-level declarations only it used (networks and volumes it alone
+  used, secrets, configs; a section left empty goes too); an included
+  fragment its removal leaves empty (`fragment`, with its `include`
+  entry); and the `.env` keys only it interpolates (`env_key`).
+- **kept:** what another service uses (`shared_with`; a top-level use is
+  `(project)`), `PROJECT_BASE_PATH`, an `.env` key another `.env` entry
+  interpolates, a path that is or holds a compose file, `.env` or another
+  service's file, and with `remove_data: false` the data.
+- **left for you** (never touched): a bind, file or dataset outside the
+  project directory or not a child of the project's dataset, external
+  networks and volumes, files under `secrets/` (remove them with
+  `homelab_secret_delete`), `.env` keys in an `.env` that holds a secret
+  value the file tools do not rewrite, and for a **tenant** the volumes, the
+  non-empty directories and the datasets and subvolumes.
+
+`preflight: true` returns the journal with every step `not_run`, those
+lists and a `plan_digest` (`sha256:...` over the steps and the writes),
+and changes nothing. An apply that passes `plan_digest` is refused when
+the plan made now differs (`denied`, rule `lifecycle:plan_changed`, with
+`data.plan_digest` and `data.expected`), nothing changed.
+
+**Steps,** in an order that lets the same call again finish a run that
+stopped (the compose files still name the service until the end, so a
+re-run traces it again): `stop` and `rm` (`compose stop`, `compose rm` of
+the service; skipped when it has no container, or none running, and when
+compose answers `no_matching_containers`: the call knows the service from
+its compose file); `path:<rel>` per path (a directory with everything in
+it through `dir.remove_tree` for the admin, an empty directory or a file
+for a tenant; each removal takes the project lock and a `pre-` snapshot,
+none on a directory node: no undo); `volume:<name>` (`docker.volume_remove`,
+IRREVERSIBLE: no snapshot holds a volume); `network:<name>`
+(`docker.network_remove`, the project's own); `dataset:<name>` (`zfs
+destroy` of the child dataset with its snapshots, IRREVERSIBLE: the
+project's `pre-` snapshot does not hold a child dataset) and
+`sanoid:<name>` (its sections); `subvolume:<path>` (deleted with its `pre-`
+snapshots, IRREVERSIBLE); `compose` (each compose file written through the
+gated compose write: project lock, `pre-` snapshot, compare-and-swap on
+what the plan read, comments kept; the files that define the service
+first, then those that only declare what it used, then an emptied fragment
+deleted after the file that includes it stops including it); `env` (the
+`.env` keys, after the compose files stop interpolating them); `verify`.
+Each step checks its own end state first: what is gone is `skipped`.
+
+**Result:** the journal with `removed`, `kept`, `left_for_you` and
+`post_state: {service, service_exists: false, containers: [], residual,
+ok}`, read back from the node: the render has no such service, no
+container of it is left (else `verify` fails), and `residual` lists what
+the plan named that the node still has (each also in `left_for_you`;
+`ok` is `false`).
+
+**Refused before anything runs:** a service the project does not render
+(`not_found`); the project's only service (`denied`, rule
+`lifecycle:last_service`: use `homelab_project_teardown`); a service other
+services `depends_on`, take the network of (`network_mode: service:...`)
+or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
+`data.dependents`); a compose file the textual editor does not handle
+(flow style at an edited key, anchors, tabs, several documents, an
+`include` not one plain path per line, a file to edit outside the project
+directory: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
+hold, a clone, a mount or holder outside the service, a nested dataset) or
+a subvolume with one (`lifecycle:destroy_blocked`, `data.blockers`); a
+directory tree `dir.remove_tree` would refuse (the helper's refusal). For a
+**tenant** also what its role's render refuses (`bind_denied`) and, at the
+write, an error finding of the compose standards (`standards`). This
+server's own project: a grant is refused (`self_target`); the admin is
+asked (reason `self_target`).
+
+**Approval:** every operator call asks once, every step listed with the
+irreversible ones flagged (IRREVERSIBLE, "no undo"), the service named in
+the prompt's target. With elicitation the prompt is shown; through the
+approve_tool gate the apply answers `approval_required` and
+`homelab_approve` runs it. A grant is never asked.
+
+**CLI:** `hlctrl service-remove <project> <service> [--node N]
+[--keep-data] [--preflight] [--plan-digest DIGEST] [--reason R]
+[--no-changelog]`. The same core function; asks nothing (the owner at a
+terminal). `-o json` prints the journal.
 
 ### `homelab_project_teardown`
 

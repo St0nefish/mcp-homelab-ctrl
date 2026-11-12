@@ -83,6 +83,19 @@ impl ComposeStep for DispatchCompose {
         let out = run_compose_streaming(self.runner.as_ref(), &target, cmd_of(&verb)?, tx).await;
         let _ = drain.await;
         let out = out?;
+        // A run of named services none of which has a container keeps its
+        // typed error: a lifecycle that knows the service from its compose
+        // file treats it as nothing to do.
+        if !out.success
+            && out
+                .error
+                .as_deref()
+                .is_some_and(|e| e["error"] == "no_matching_containers")
+        {
+            return Err(HlError::NoMatchingContainers {
+                services: services.iter().map(ToString::to_string).collect(),
+            });
+        }
         if !out.success {
             return Err(HlError::Compose(format!(
                 "docker compose {} of {project} on {node} exited {}: {}",

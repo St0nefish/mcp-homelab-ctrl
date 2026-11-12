@@ -319,6 +319,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         self_target: None,
         new_items: Vec::new(),
         project_dir: None,
+        service: None,
     };
     let (dataset, create) = match zfs_plan {
         Some((d, c)) => (Some(d), Some(c)),

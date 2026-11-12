@@ -1,4 +1,5 @@
-//! `homelab_service_create` and `homelab_service_list` at the MCP edge,
+//! `homelab_service_create`, `homelab_service_list` and
+//! `homelab_service_remove` at the MCP edge,
 //! over a lab node (`hlctrl_core::lifecycle::lab`): the operator's create
 //! runs unasked and is logged, new risky compose content asks (and a
 //! decline writes nothing), a grant creates inside its project only, its
@@ -241,4 +242,174 @@ async fn the_list_reports_temporary_and_data() {
         .unwrap_or_else(|| panic!("{out}"));
     assert_eq!(api["temporary"], true, "{out}");
     assert_eq!(api["data"][0]["storage"], "dataset", "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// homelab_service_remove
+// ---------------------------------------------------------------------------
+
+/// `media` with a second service `api`, its data directory `config`,
+/// started, made the normal way.
+async fn with_api(server: &HomelabServer, lab: &Lab) {
+    let Json(out) = server
+        .homelab_service_create(args(create_args(json!({
+            "start": true,
+            "data": [{"name": "config", "mount": "/config",
+                      "files": [{"path": "app.yaml", "content": "a: 1\n"}]}],
+        }))))
+        .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(lab.apps().join("media/config/app.yaml").is_file());
+}
+
+fn remove_args(extra: Value) -> Value {
+    let mut v = json!({"node": "box4", "project": "media", "service": "api",
+                       "reason": "drop the api"});
+    if let (Value::Object(m), Value::Object(e)) = (&mut v, extra) {
+        m.extend(e);
+    }
+    v
+}
+
+#[tokio::test]
+async fn the_remove_preflight_returns_the_plan_and_its_digest() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    with_api(&server, &lab).await;
+    let landed = Lab::landed(tmp.path()).len();
+    let before = compose_text(&lab);
+    let Json(out) = server
+        .homelab_service_remove(args(remove_args(json!({"preflight": true}))))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["lifecycle"], "service_remove");
+    assert!(statuses(&out).iter().all(|(_, s)| s == "not_run"), "{out}");
+    assert!(
+        out["plan_digest"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("sha256:")),
+        "{out}"
+    );
+    assert!(
+        out["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "bind_dir" && i["name"] == "config"),
+        "{out}"
+    );
+    assert_eq!(compose_text(&lab), before);
+    assert_eq!(
+        Lab::landed(tmp.path()).len(),
+        landed,
+        "a preflight logs nothing"
+    );
+    // A digest that is not the plan's is refused before anything is asked.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[],
+        server.homelab_service_remove(args(remove_args(
+            json!({"plan_digest": format!("sha256:{}", "0".repeat(64))}),
+        ))),
+    )
+    .await;
+    assert_eq!(out.0["rule"], "lifecycle:plan_changed", "{}", out.0);
+    assert!(asked.is_empty());
+    assert_eq!(compose_text(&lab), before);
+}
+
+/// The apply always asks, listing every step with the irreversible ones
+/// flagged; a decline removes nothing; approved, it runs and is logged.
+#[tokio::test]
+async fn the_remove_asks_and_a_decline_removes_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    with_api(&server, &lab).await;
+    let landed = Lab::landed(tmp.path()).len();
+    let Json(pre) = server
+        .homelab_service_remove(args(remove_args(json!({"preflight": true}))))
+        .await;
+    let digest = pre.0["plan_digest"].clone();
+    let before = compose_text(&lab);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[Answer::Declined],
+        server.homelab_service_remove(args(remove_args(json!({"plan_digest": digest})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("Remove service api from project media"),
+        "{}",
+        asked[0]
+    );
+    assert!(asked[0].contains("compose stop media api"), "{}", asked[0]);
+    assert_eq!(compose_text(&lab), before);
+    assert!(lab.apps().join("media/config").is_dir());
+    assert_eq!(Lab::landed(tmp.path()).len(), landed);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[Answer::Approved],
+        server.homelab_service_remove(args(remove_args(json!({"plan_digest": digest})))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(asked.len(), 1);
+    assert!(!compose_text(&lab).contains("  api:"));
+    assert!(!lab.apps().join("media/config").exists());
+    assert!(!lab.st().containers.iter().any(|c| c.name == "media-api"));
+    assert_eq!(out["post_state"]["service_exists"], false, "{out}");
+    assert_eq!(out["changelog"]["logged"], true, "{out}");
+    assert_eq!(Lab::landed(tmp.path()).len(), landed + 1);
+}
+
+/// A grant removes a service of its own project, never asked; one of
+/// another project is forbidden.
+#[tokio::test]
+async fn a_grant_removes_in_its_project_only() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let Json(out) = server
+        .homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": [{"name": "web", "image": "nginx:latest",
+                                       "healthcheck": "true"}]}})))
+        .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    let Json(out) = server
+        .homelab_service_create(args(create_args(json!({"project": "photos"}))))
+        .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    with_api(&server, &lab).await;
+    let photos = || std::fs::read_to_string(lab.apps().join("photos/compose.yaml")).unwrap();
+    let tenant = grant_with(
+        json!({"allow": [{"ops": ["service.remove", "service.remove_preflight"],
+        "target": {"type": "project", "node": "box4", "project": "photos"}}]}),
+    );
+    let Json(out) = principal::scope(
+        tenant.clone(),
+        server.homelab_service_remove(args(remove_args(json!({})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(compose_text(&lab).contains("  api:"));
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[],
+        principal::scope(
+            tenant,
+            server.homelab_service_remove(args(remove_args(json!({"project": "photos"})))),
+        ),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(!photos().contains("  api:"), "{}", photos());
+    assert!(photos().contains("  web:"));
 }

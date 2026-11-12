@@ -1078,7 +1078,7 @@ Each rule, with the right form:
 Create, route, rename and tear down a project with the `homelab_project_*` tools rather
 than by hand: each is one call that plans every step first and then runs them in order.
 
-- **Plan first.** Pass `preflight: true` (create, teardown, rename, service create) to see the steps,
+- **Plan first.** Pass `preflight: true` (create, teardown, rename, service create, service remove) to see the steps,
   the dependents and what is left for you, with nothing changed. A refusal at plan time
   changes nothing.
 - **A stopped call is re-run, not repaired.** A failed step ends the call with
@@ -1124,6 +1124,24 @@ than by hand: each is one call that plans every step first and then runs them in
   `homelab_dataset_*` and `homelab_file_*` remain for what this does not cover
   (properties after the fact, a dataset outside the project, editing an existing
   service).
+- **Removing a service** is `homelab_service_remove` (`hlctrl service-remove`): one call
+  that stops and removes its containers and takes out everything only it used: its bind
+  directories and files beneath the project directory, its child dataset or subvolume,
+  the project networks and named volumes only it used, its block and the declarations
+  only it used in the compose files (an included fragment it empties goes with its
+  `include` entry), and the `.env` keys only it interpolates. Do not take a service apart
+  with `homelab_compose_remove`, `homelab_file_*` and `homelab_dataset_*`: those are for
+  what this does not cover. Run it with `preflight: true` first, then apply with the
+  preflight's `plan_digest`: the call runs only that plan, and is refused
+  (`lifecycle:plan_changed`) if the project changed since. The result lists `removed`,
+  `kept` (what another service shares, with `shared_with`) and `left_for_you` (what lies
+  outside the project directory or its dataset, external networks and volumes, files
+  under `secrets/`: remove those with `homelab_secret_delete`). `remove_data` defaults to
+  `true`; `false` keeps its data directories, datasets and volumes. A volume, a child
+  dataset and a subvolume have no undo, and nor does anything on a directory node. The
+  project's only service is refused (`lifecycle:last_service`: use
+  `homelab_project_teardown`), and so is one other services depend on
+  (`lifecycle:service_has_dependents`). The same call again finishes a run that stopped.
 - **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's
   traefik, or takes it away. Join the network from the project's own compose file.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
@@ -1149,6 +1167,7 @@ than by hand: each is one call that plans every step first and then runs them in
 |---|---|---|
 | create | Asked once, every step listed, when the dataset is outside `fs.allow_datasets`, a property beyond the configured ones is given, or a route is added; otherwise runs unasked. | Only in a root or project the grant covers; `route` and unlisted properties are refused: ask the owner. |
 | service create | Runs unasked unless the new service brings compose content no baseline holds that the server's triggers ask about (a privileged flag, a capability, a bind outside the project, ...), or a dataset outside `fs.allow_datasets`: then asked once, every step and item listed, and the items join the baseline. Standards findings the service adds are `warnings`. | In a project the grant covers, never asked. Refused: what the project's baseline and the grant do not allow (`bind_denied`), an error finding of **standards**, and `storage: dataset` (a dataset or subvolume) without a `dataset.create` rule in the grant; use `storage: dir`, or ask the owner. |
+| service remove | Asked every call, every step listed, the irreversible ones flagged. | In a project the grant covers, never asked. It removes the containers, files, empty directories, project networks and compose entries; the volumes, the non-empty directories and the datasets and subvolumes are left in `left_for_you`: ask the owner. |
 | route, rename, teardown | Asked once, every step listed. Preflight blockers (`denied`, rule `lifecycle:*`) bind an admin too: on a directory node, a symlink or hard-linked file in the tree, a mount beneath it, or another project binding into it; a rename while anything still works in the directory (`conflict`, reason `held`). | Not grantable. |
 | drift | Every project. | The grant's projects only. |
 
@@ -1196,7 +1215,7 @@ document that explains it.
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
-| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
+| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`. Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |

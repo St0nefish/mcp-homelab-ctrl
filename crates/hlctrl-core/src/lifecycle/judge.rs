@@ -37,6 +37,9 @@ pub struct ApprovalAsk {
     pub new_items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
     /// The project's directory, which decides `new_bind: outside_project`.
     pub project_dir: Option<String>,
+    /// The one service the call acts on (a service removal), named in the
+    /// prompt's target.
+    pub service: Option<String>,
 }
 
 /// Approves a lifecycle call and gates its compose writes.

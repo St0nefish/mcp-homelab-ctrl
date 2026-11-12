@@ -55,7 +55,7 @@ use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
 use super::scaffold::{Layout, MountSource, NET_INTERNET, ScaffoldService, VolumeEntry};
 use super::storage::Storage;
-use super::{Journal, LeftItem, Lifecycle, PlannedStep, Run, StepEnd};
+use super::{Journal, LeftItem, Lifecycle, PlannedStep, RemovalItem, Run, StepEnd};
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
 use crate::files::target::{FileSelector, ResolvedFile, resolve_file};
@@ -1106,6 +1106,39 @@ fn data_rel(name: &str, path: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+/// The project's dataset: the one mounted exactly at its directory (ZFS
+/// only).
+///
+/// # Errors
+///
+/// A transport failure; any other failure of the lookup is "no dataset".
+async fn project_dataset(
+    ctx: &LifecycleCtx<'_>,
+    p: &ProjectCompose,
+    storage: Storage,
+) -> Result<Option<DatasetName>> {
+    if storage != Storage::Zfs {
+        return Ok(None);
+    }
+    match ctx
+        .client(&p.node)?
+        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+            path: p.dir_ref.clone(),
+            role: ctx.role_for(&p.project),
+        })
+        .await
+    {
+        Ok(r) if r.mountpoint.as_deref() == Some(p.dir.as_str()) => r
+            .dataset
+            .map(|d| DatasetName::parse(&d.to_string()))
+            .transpose()
+            .map_err(|e| invalid(e.to_string())),
+        Ok(_) => Ok(None),
+        Err(e @ HlError::Unreachable { .. }) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// What the plan reads about one `data` entry on the node.
 async fn plan_data(
     ctx: &LifecycleCtx<'_>,
@@ -1389,28 +1422,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
     let storage = Storage::of(entry);
     let mut warnings = Vec::new();
 
-    // The project's dataset: the one mounted at its directory.
-    let project_ds = if storage == Storage::Zfs {
-        match ctx
-            .client(&p.node)?
-            .call::<ZfsResolvePath>(&ZfsResolvePathParams {
-                path: p.dir_ref.clone(),
-                role: ctx.role_for(&p.project),
-            })
-            .await
-        {
-            Ok(r) if r.mountpoint.as_deref() == Some(p.dir.as_str()) => r
-                .dataset
-                .map(|d| DatasetName::parse(&d.to_string()))
-                .transpose()
-                .map_err(|e| invalid(e.to_string()))?,
-            Ok(_) => None,
-            Err(e @ HlError::Unreachable { .. }) => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    let project_ds = project_dataset(ctx, &p, storage).await?;
 
     // Data entries.
     let mut names = BTreeSet::new();
@@ -1796,6 +1808,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         self_target: None,
         new_items,
         project_dir: Some(p.dir.clone()),
+        service: None,
     };
     let mut writes: Vec<&str> = after.iter().map(String::as_str).collect();
     for d in &data {
@@ -2118,6 +2131,1717 @@ pub async fn create(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Jou
 /// As [`plan`].
 pub async fn preflight(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Journal> {
     Ok(plan(ctx, req).await?.journal())
+}
+
+// ===========================================================================
+// Removal
+// ===========================================================================
+
+/// The changelog and lock-holder op of a removal.
+pub const REMOVE_OP: &str = "service.remove";
+
+/// A service removal (`homelab_service_remove` / `hlctrl service-remove`).
+#[derive(Debug, Clone)]
+pub struct ServiceRemoveReq {
+    pub node: String,
+    pub project: String,
+    pub service: String,
+    /// Remove the service's own data too: the directories bound into it
+    /// beneath the project directory, its child datasets or subvolumes and
+    /// its named volumes. `false` keeps them (listed in `kept`).
+    pub remove_data: bool,
+    /// The digest a preflight returned: the call runs only the plan it
+    /// names, `denied` (rule `lifecycle:plan_changed`) when the plan made
+    /// now differs.
+    pub plan_digest: Option<String>,
+}
+
+impl Default for ServiceRemoveReq {
+    fn default() -> Self {
+        Self {
+            node: String::new(),
+            project: String::new(),
+            service: String::new(),
+            remove_data: true,
+            plan_digest: None,
+        }
+    }
+}
+
+/// How a path of the service is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAction {
+    /// A directory and everything in it (`dir.remove_tree`, the admin's).
+    Tree,
+    /// An empty directory (`dir.remove`).
+    EmptyDir,
+    /// A regular file (`file.remove`).
+    File,
+}
+
+/// One path a removal takes.
+#[derive(Debug, Clone)]
+pub struct PathRemoval {
+    /// Relative to the project directory.
+    pub rel: String,
+    pub abs: String,
+    pub action: PathAction,
+}
+
+/// A child dataset or subvolume a removal destroys.
+#[derive(Debug, Clone)]
+pub enum StorageRemoval {
+    Dataset { dataset: DatasetName, abs: String },
+    Subvolume { at: PathRef, abs: String },
+}
+
+/// One compose file the removal rewrites.
+#[derive(Debug, Clone)]
+pub struct FileWrite {
+    pub resolved: ResolvedFile,
+    /// What the plan read: the write is compare-and-swapped on it.
+    pub before: String,
+    pub after: String,
+}
+
+/// The `.env` keys a removal takes out.
+#[derive(Debug, Clone)]
+pub struct EnvEdit {
+    pub resolved: ResolvedFile,
+    pub before: String,
+    pub after: String,
+    pub keys: Vec<String>,
+}
+
+/// A planned removal: what the steps act on.
+pub struct ServiceRemovePlan {
+    pub req: ServiceRemoveReq,
+    pub project: ProjectCompose,
+    pub service: ServiceName,
+    pub paths: Vec<PathRemoval>,
+    /// Docker names.
+    pub volumes: Vec<String>,
+    pub networks: Vec<String>,
+    pub stores: Vec<StorageRemoval>,
+    /// In the order they are written: the files that define the service,
+    /// then those that only declare what it used.
+    pub writes: Vec<FileWrite>,
+    /// Included fragments the removal empties: deleted after the file that
+    /// includes them stops including them.
+    pub deletes: Vec<ResolvedFile>,
+    pub env: Option<EnvEdit>,
+    pub removed: Vec<RemovalItem>,
+    pub kept: Vec<RemovalItem>,
+    pub left: Vec<LeftItem>,
+    pub steps: Vec<PlannedStep>,
+    pub warnings: Vec<String>,
+    pub ask: ApprovalAsk,
+    pub digest: String,
+}
+
+impl ServiceRemovePlan {
+    /// The plan as a journal of steps not run, with what it removes, keeps
+    /// and leaves, its warnings and its digest.
+    pub fn journal(&self) -> Journal {
+        let mut j = Journal::planned(
+            Lifecycle::ServiceRemove,
+            &self.project.node,
+            self.project.project.as_str(),
+            &self.steps,
+        );
+        j.warnings = self.warnings.clone();
+        j.removed = self.removed.clone();
+        j.kept = self.kept.clone();
+        j.left_for_you = self.left.clone();
+        j.plan_digest = Some(self.digest.clone());
+        j
+    }
+}
+
+/// `path` is `dir` or lies beneath it.
+fn under(path: &str, dir: &str) -> bool {
+    path == dir || path.starts_with(&format!("{}/", dir.trim_end_matches('/')))
+}
+
+/// What one compose file loses in a removal.
+#[derive(Debug, Default, Clone)]
+struct Removals {
+    service: Option<String>,
+    /// `(section, key)`: top-level declarations.
+    decls: Vec<(String, String)>,
+    /// Indexes into the file's `include` sequence.
+    include: Vec<usize>,
+}
+
+impl Removals {
+    fn is_empty(&self) -> bool {
+        self.service.is_none() && self.decls.is_empty() && self.include.is_empty()
+    }
+}
+
+/// The text of `before` (parsed: `parsed`) with `r` removed, and the value
+/// it parses to; comments kept above a removed key are warned of.
+fn remove_keys(
+    file: &str,
+    before: &str,
+    parsed: &Yaml,
+    r: &Removals,
+) -> Result<(String, Yaml, Vec<String>)> {
+    let doc = Doc::new(before);
+    check_layout(&doc).map_err(|why| edit_by_hand(file, why))?;
+    let mut expected = parsed.clone();
+    let mut changes = Vec::new();
+    let mut warnings = Vec::new();
+    let mut by_section: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    if let Some(s) = &r.service {
+        by_section.entry("services").or_default().push(s);
+    }
+    for (section, key) in &r.decls {
+        by_section
+            .entry(section.as_str())
+            .or_default()
+            .push(key.as_str());
+    }
+    let mut push = |(c, w): (Change, Option<String>)| {
+        changes.push(c);
+        warnings.extend(w);
+    };
+    for (section, keys) in by_section {
+        let Some((line, ind, children)) = top_block(&doc, file, section)? else {
+            return Err(edit_by_hand(
+                file,
+                format!("its top-level `{section}` is not on a line of its own"),
+            ));
+        };
+        let map = expected
+            .get_mut(section)
+            .and_then(Yaml::as_mapping_mut)
+            .ok_or_else(|| edit_by_hand(file, format!("`{section}` is not a mapping")))?;
+        let mut lines = Vec::new();
+        for k in keys {
+            let (l, _) = doc.find_key(&children, ind, k).ok_or_else(|| {
+                edit_by_hand(
+                    file,
+                    format!("`{section}.{k}` is not a key line of its own"),
+                )
+            })?;
+            lines.push(l);
+            map.remove(k);
+        }
+        if map.is_empty() {
+            push(doc.remove_block(line));
+            if let Yaml::Mapping(m) = &mut expected {
+                m.remove(section);
+            }
+        } else {
+            for l in lines {
+                push(doc.remove_block(l));
+            }
+        }
+    }
+    if !r.include.is_empty() {
+        let top = doc.top_level();
+        let Some((line, Form::Block)) = doc.find_key(&top, 0, "include") else {
+            return Err(edit_by_hand(file, "its `include` is not in block style"));
+        };
+        let end = doc.block_end(line, 0);
+        let first = doc
+            .first_content(line, end)
+            .ok_or_else(|| edit_by_hand(file, "its `include` is empty"))?;
+        let ind = doc.indent(first);
+        let items: Vec<usize> = (first..end)
+            .filter(|&i| !doc.noise(i) && doc.indent(i) == ind)
+            .filter(|&i| {
+                let b = &doc.body(i)[ind..];
+                b == "-" || b.starts_with("- ")
+            })
+            .collect();
+        let seq = expected
+            .get_mut("include")
+            .and_then(Yaml::as_sequence_mut)
+            .ok_or_else(|| edit_by_hand(file, "its `include` is not a sequence"))?;
+        if items.len() != seq.len() {
+            return Err(edit_by_hand(
+                file,
+                "its `include` items are not one per line",
+            ));
+        }
+        let mut idx = r.include.clone();
+        idx.sort_unstable();
+        idx.dedup();
+        if idx.len() == seq.len() {
+            push(doc.remove_block(line));
+            if let Yaml::Mapping(m) = &mut expected {
+                m.remove("include");
+            }
+        } else {
+            for &i in idx.iter().rev() {
+                seq.remove(i);
+                push(doc.remove_item(items[i]));
+            }
+        }
+    }
+    let after = render(&doc, changes);
+    // A file left with no key parses to null, not to an empty mapping.
+    let emptied = expected.as_mapping().is_some_and(|m| m.is_empty())
+        && serde_yaml_ng::from_str::<Yaml>(&after).is_ok_and(|v| v.is_null());
+    match yaml_edit::verify(&after, &expected) {
+        Ok(()) => Ok((after, expected, warnings)),
+        Err(_) if emptied => Ok((after, expected, warnings)),
+        Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
+            file,
+            format!("the edited file would not parse ({e})"),
+        )),
+        Err(Mismatch::Differs) => Err(edit_by_hand(
+            file,
+            "the edit would change more than the removal (an unusual layout)",
+        )),
+    }
+}
+
+/// Whether a compose file holds nothing once edited: no key, or only
+/// empty ones.
+fn holds_nothing(y: &Yaml) -> bool {
+    match y {
+        Yaml::Null => true,
+        Yaml::Mapping(m) => m.values().all(|v| match v {
+            Yaml::Null => true,
+            Yaml::Mapping(x) => x.is_empty(),
+            Yaml::Sequence(x) => x.is_empty(),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// The path an `include` item names (a plain path, or `path:` holding
+/// one), absolute against the including file's directory.
+fn include_path(including: &str, item: &Yaml) -> Option<String> {
+    let raw = match item {
+        Yaml::String(s) => s.clone(),
+        Yaml::Mapping(m) => m.get("path")?.as_str()?.to_string(),
+        _ => return None,
+    };
+    let abs = if raw.starts_with('/') {
+        raw
+    } else {
+        let parent = including.rsplit_once('/').map_or("", |(d, _)| d);
+        format!("{parent}/{}", raw.trim_start_matches("./"))
+    };
+    Some(crate::fs::path::NormPath::parse(&abs).map_or(abs, |n| n.to_string()))
+}
+
+/// The containers of `service` now: name and state.
+async fn service_containers(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &ProjectName,
+    service: &str,
+) -> Result<Vec<(String, String)>> {
+    let entry = ctx.entry(node)?;
+    Ok(crate::discovery::ps_on_node(
+        ctx.runner.as_ref(),
+        &entry.ssh_host,
+        &ctx.cfg.deploy_user,
+        PsFilter::Project(project.clone()),
+        true,
+    )
+    .await?
+    .into_iter()
+    .filter(|c| {
+        c.project.as_deref() == Some(project.as_str()) && c.service.as_deref() == Some(service)
+    })
+    .map(|c| (c.name, c.state))
+    .collect())
+}
+
+/// `rel` beneath the project directory, as the helper names it.
+fn rel_ref(p: &ProjectCompose, rel: &str) -> Result<PathRef> {
+    Ok(PathRef {
+        root: p.dir_ref.root.clone(),
+        rel: p
+            .dir_ref
+            .rel
+            .join_rel(rel)
+            .map_err(|e| invalid(e.to_string()))?,
+    })
+}
+
+/// A candidate path of the service, before it is classified.
+struct Candidate {
+    kind: &'static str,
+    abs: String,
+    /// Data (a bind), which `remove_data: false` keeps.
+    data: bool,
+}
+
+fn joined(v: &[String]) -> String {
+    v.join(", ")
+}
+
+/// Plan a removal: every read and every refusal; nothing changes.
+///
+/// # Errors
+///
+/// `not_found` (the project, the service), `denied` with rule
+/// `lifecycle:last_service`, `lifecycle:service_has_dependents`,
+/// `lifecycle:edit_by_hand`, `lifecycle:destroy_blocked`,
+/// `lifecycle:plan_changed`; `bind_denied` (a tenant's render); the reads'.
+pub async fn plan_remove(
+    ctx: &LifecycleCtx<'_>,
+    req: ServiceRemoveReq,
+) -> Result<ServiceRemovePlan> {
+    if req.service.contains(['*', '?', '[']) {
+        return Err(invalid(format!(
+            "service {:?}: wildcards are not expanded; name the service",
+            req.service
+        )));
+    }
+    let service = ServiceName::parse(&req.service).map_err(|e| invalid(e.to_string()))?;
+    let s = service.as_str().to_string();
+    let p = load_project(ctx, &req.node, &req.project).await?;
+    let node = p.node.clone();
+    let services = p.rendered.services();
+    if !services.contains_key(&s) {
+        return Err(HlError::NotFound {
+            message: format!(
+                "project {} on {node} renders no service {s} (homelab_service_list lists its \
+                 services)",
+                p.project
+            ),
+            data: Default::default(),
+        });
+    }
+    if services.len() == 1 {
+        return Err(refusal(
+            "last_service",
+            format!(
+                "{s} is the only service of {}: removing it would leave a project with none; \
+                 take the project off the node whole with homelab_project_teardown",
+                p.project
+            ),
+        ));
+    }
+    let refs = references(&s, &p.rendered)?;
+    let mut dependents = refs.dependents.clone();
+    for (name, def) in &services {
+        if *name == s {
+            continue;
+        }
+        let mode = def.get("network_mode").and_then(Value::as_str);
+        let from = def
+            .get("volumes_from")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|v| v.split(':').next() == Some(s.as_str()));
+        if mode == Some(format!("service:{s}").as_str()) || from {
+            dependents.push(name.clone());
+        }
+    }
+    dependents.sort();
+    dependents.dedup();
+    if !dependents.is_empty() {
+        let mut data = crate::error::ErrorData::new();
+        data.insert("rule".into(), "lifecycle:service_has_dependents".into());
+        data.insert("reason".into(), "service_has_dependents".into());
+        data.insert("dependents".into(), json!(dependents));
+        return Err(HlError::Denied {
+            message: format!(
+                "service {s} of {} is needed by {} (depends_on, network_mode or volumes_from); \
+                 remove those first, or drop the dependency with homelab_file_edit",
+                p.project,
+                joined(&dependents)
+            ),
+            data,
+        });
+    }
+
+    let entry = ctx.entry(&node)?.clone();
+    let storage = Storage::of(&entry);
+    let tenant = ctx.caller.kind() == CallerKind::Tenant;
+    let undo = match storage {
+        Storage::Directory => "no undo: the node takes no snapshot",
+        _ => "restorable from its pre- snapshot",
+    };
+    let project_ds = project_dataset(ctx, &p, storage).await?;
+    let client = ctx.client(&node)?;
+    let role = ctx.role_for(&p.project);
+    let own: BTreeSet<String> = service_containers(ctx, &node, &p.project, &s)
+        .await?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let raw: Vec<(String, Yaml)> = p
+        .rendered
+        .files
+        .iter()
+        .filter_map(|(path, t, _)| Some((path.clone(), serde_yaml_ng::from_str(t).ok()?)))
+        .collect();
+    let declared = |section: &str, key: &str| {
+        raw.iter()
+            .any(|(_, y)| y.get(section).and_then(|m| m.get(key)).is_some())
+    };
+
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    let mut left = Vec::new();
+    let mut warnings = Vec::new();
+    let mut drop_decls: Vec<(String, String)> = Vec::new();
+
+    // Networks: the project's own that only this service joins.
+    let mut networks = Vec::new();
+    let live_nets = if refs.networks.iter().any(|n| n.exclusive() && !n.external) {
+        client.docker_networks(&Role::Admin).await?.networks
+    } else {
+        Vec::new()
+    };
+    for n in &refs.networks {
+        let docker = n
+            .detail
+            .clone()
+            .unwrap_or_else(|| format!("{}_{}", p.project, n.name));
+        if !n.exclusive() {
+            kept.push(
+                RemovalItem::new("network", &n.name)
+                    .detail(docker)
+                    .shared(n.shared_with.clone()),
+            );
+            continue;
+        }
+        if n.external {
+            left.push(LeftItem::new(
+                "network",
+                &node,
+                format!("external network {docker}, which only {s} joined"),
+                "it is made outside the project: remove it where it is made, if nothing else \
+                 needs it",
+            ));
+            continue;
+        }
+        if let Some(row) = live_nets.iter().find(|r| r.name == docker) {
+            let others: Vec<String> = row
+                .members
+                .iter()
+                .map(|m| m.container.clone())
+                .filter(|c| !own.contains(c))
+                .collect();
+            if !others.is_empty() {
+                let why = if tenant {
+                    "other containers are attached to it".to_string()
+                } else {
+                    format!("other containers are attached to it: {}", joined(&others))
+                };
+                kept.push(RemovalItem::new("network", &n.name).detail(docker).why(why));
+                continue;
+            }
+            if row.compose_project() != Some(p.project.as_str()) {
+                kept.push(
+                    RemovalItem::new("network", &n.name)
+                        .detail(docker)
+                        .why("docker labels it with another project"),
+                );
+                continue;
+            }
+        }
+        if declared("networks", &n.name) {
+            drop_decls.push(("networks".into(), n.name.clone()));
+        }
+        removed.push(RemovalItem::new("network", &n.name).detail(docker.clone()));
+        networks.push(docker);
+    }
+
+    // Named volumes.
+    let mut volumes = Vec::new();
+    for v in &refs.volumes {
+        let docker = v
+            .detail
+            .clone()
+            .unwrap_or_else(|| format!("{}_{}", p.project, v.name));
+        if !v.exclusive() {
+            kept.push(
+                RemovalItem::new("volume", &v.name)
+                    .detail(docker)
+                    .shared(v.shared_with.clone()),
+            );
+        } else if v.external {
+            left.push(LeftItem::new(
+                "volume",
+                &node,
+                format!("external volume {docker}, which only {s} mounted"),
+                "it is made outside the project: remove it with homelab_docker_volume_remove \
+                 if nothing else needs it",
+            ));
+        } else if !req.remove_data {
+            kept.push(
+                RemovalItem::new("volume", &v.name)
+                    .detail(docker)
+                    .why("remove_data is false: the service's data stays"),
+            );
+        } else if tenant {
+            left.push(LeftItem::new(
+                "volume",
+                &node,
+                format!("docker volume {docker}, which only {s} mounted"),
+                "a docker volume is the operator's to remove (no snapshot holds it): \
+                 homelab_docker_volume_remove",
+            ));
+        } else {
+            if declared("volumes", &v.name) {
+                drop_decls.push(("volumes".into(), v.name.clone()));
+            }
+            removed.push(
+                RemovalItem::new("volume", &v.name)
+                    .detail(docker.clone())
+                    .irreversible(true),
+            );
+            volumes.push(docker);
+        }
+    }
+
+    // What the project and its other services still need: never removed.
+    let dir = p.dir.clone();
+    let secrets_dir = format!("{dir}/secrets");
+    let mut protected: Vec<String> = p.rendered.files.iter().map(|f| f.0.clone()).collect();
+    protected.push(format!("{dir}/.env"));
+    let raw_yaml: Vec<Yaml> = raw.iter().map(|(_, y)| y.clone()).collect();
+    for (name, def) in &services {
+        if *name == s {
+            continue;
+        }
+        let other = named_of(&p.rendered, name, def, &raw_yaml);
+        protected.extend(other.binds.into_iter().map(|b| b.0));
+        protected.extend(other.env_files);
+        for k in &other.secrets {
+            protected.extend(source_file(&p.rendered, "secrets", k));
+        }
+        for k in &other.configs {
+            protected.extend(source_file(&p.rendered, "configs", k));
+        }
+    }
+
+    // The paths of the service.
+    let mut candidates = Vec::new();
+    for b in &refs.binds {
+        if !b.shared_with.is_empty() {
+            kept.push(RemovalItem::new("bind", &b.source).shared(b.shared_with.clone()));
+        } else if b.in_project.is_none() {
+            left.push(LeftItem::new(
+                "bind",
+                &node,
+                format!("{} (bound into {s} at {})", b.source, b.target),
+                "it lies outside the project directory: the removal changes nothing there",
+            ));
+        } else {
+            candidates.push(Candidate {
+                kind: "bind",
+                abs: b.source.clone(),
+                data: true,
+            });
+        }
+    }
+    for f in &refs.env_files {
+        if !f.exclusive() {
+            kept.push(RemovalItem::new("env_file", &f.name).shared(f.shared_with.clone()));
+        } else {
+            candidates.push(Candidate {
+                kind: "env_file",
+                abs: f.name.clone(),
+                data: false,
+            });
+        }
+    }
+    for (section, kind, list) in [
+        ("secrets", "secret", &refs.secrets),
+        ("configs", "config", &refs.configs),
+    ] {
+        for r in list {
+            if !r.exclusive() {
+                kept.push(RemovalItem::new(kind, &r.name).shared(r.shared_with.clone()));
+                continue;
+            }
+            if declared(section, &r.name) {
+                drop_decls.push((section.into(), r.name.clone()));
+                removed.push(
+                    RemovalItem::new(kind, &r.name)
+                        .detail(format!("its top-level `{section}` declaration")),
+                );
+            }
+            let Some(file) = &r.detail else { continue };
+            if kind == "secret" || under(file, &secrets_dir) {
+                left.push(LeftItem::new(
+                    "secret",
+                    &node,
+                    format!("{file} (secret {}, which only {s} used)", r.name),
+                    "a secret file is removed with homelab_secret_delete, if nothing else \
+                     needs it",
+                ));
+            } else {
+                candidates.push(Candidate {
+                    kind: "config_file",
+                    abs: file.clone(),
+                    data: false,
+                });
+            }
+        }
+    }
+
+    let mut paths: Vec<PathRemoval> = Vec::new();
+    let mut stores: Vec<StorageRemoval> = Vec::new();
+    for c in candidates {
+        if !under(&c.abs, &dir) || c.abs == dir {
+            if c.abs != dir {
+                left.push(LeftItem::new(
+                    c.kind,
+                    &node,
+                    c.abs.clone(),
+                    "it lies outside the project directory: the removal changes nothing there",
+                ));
+            } else {
+                kept.push(
+                    RemovalItem::new(c.kind, &c.abs).why("it is the project directory itself"),
+                );
+            }
+            continue;
+        }
+        if under(&c.abs, &secrets_dir) {
+            left.push(LeftItem::new(
+                c.kind,
+                &node,
+                c.abs.clone(),
+                "it lies in the project's secrets/: remove it with homelab_secret_delete",
+            ));
+            continue;
+        }
+        if protected.iter().any(|q| overlaps(&c.abs, q)) {
+            kept.push(
+                RemovalItem::new(c.kind, &c.abs)
+                    .why("it is, holds or lies in a file or bind the project still needs"),
+            );
+            continue;
+        }
+        let rel = crate::explore::relative_to(&dir, &c.abs).unwrap_or_default();
+        let at = rel_ref(&p, &rel)?;
+        let here = client
+            .call::<PathResolve>(&PathResolveParams {
+                path: at.clone().into(),
+                role: role.clone(),
+            })
+            .await?;
+        if !here.exists {
+            continue;
+        }
+        match here.kind {
+            Some(Kind::Dir) => {
+                if c.data && !req.remove_data {
+                    kept.push(
+                        RemovalItem::new("bind_dir", &c.abs)
+                            .why("remove_data is false: the service's data stays"),
+                    );
+                    continue;
+                }
+                // A dataset or subvolume of its own?
+                let mut store = None;
+                if storage == Storage::Zfs {
+                    match client
+                        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+                            path: at.clone(),
+                            role: role.clone(),
+                        })
+                        .await
+                    {
+                        Ok(r) if r.mountpoint.as_deref() == Some(c.abs.as_str()) => {
+                            let ds = r.dataset.map(|d| d.to_string()).unwrap_or_default();
+                            let child = project_ds
+                                .as_ref()
+                                .is_some_and(|pd| ds.starts_with(&format!("{pd}/")));
+                            if !child {
+                                left.push(LeftItem::new(
+                                    "dataset",
+                                    &node,
+                                    format!("dataset {ds} at {}", c.abs),
+                                    "it is not a child dataset of the project's: destroy it \
+                                     with homelab_dataset_destroy if nothing needs it",
+                                ));
+                                continue;
+                            }
+                            store = Some(StorageRemoval::Dataset {
+                                dataset: DatasetName::parse(&ds)
+                                    .map_err(|e| invalid(e.to_string()))?,
+                                abs: c.abs.clone(),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(e @ HlError::Unreachable { .. }) => return Err(e),
+                        Err(_) => {}
+                    }
+                } else if storage == Storage::Btrfs
+                    && super::storage::subvolume_uuid(ctx, &node, &at)
+                        .await
+                        .is_ok_and(|u| u.is_some())
+                {
+                    store = Some(StorageRemoval::Subvolume {
+                        at: at.clone(),
+                        abs: c.abs.clone(),
+                    });
+                }
+                if let Some(st) = store {
+                    if tenant {
+                        left.push(LeftItem::new(
+                            "dataset",
+                            &node,
+                            format!("the {s} data at {}", c.abs),
+                            "a dataset or subvolume is destroyed by the operator \
+                             (homelab_dataset_destroy): a grant does not destroy storage",
+                        ));
+                        continue;
+                    }
+                    match &st {
+                        StorageRemoval::Dataset { dataset, .. } => {
+                            let zfs = ctx.zfs(&node, REMOVE_OP).await?;
+                            let pre = zfs
+                                .dataset_destroy_preflight(dataset)
+                                .await
+                                .map_err(HlError::from)?;
+                            let mut binding: Vec<Value> = pre
+                                .unresolved(&Default::default())
+                                .into_iter()
+                                .filter(|b| {
+                                    !matches!(b, crate::fs::destroy::Blocker::ContainerHolder {
+                                        container, ..
+                                    } if own.contains(container))
+                                })
+                                .map(|b| serde_json::to_value(b).unwrap_or_default())
+                                .collect();
+                            binding.extend(
+                                pre.datasets
+                                    .iter()
+                                    .skip(1)
+                                    .map(|d| json!({"kind": "nested_dataset", "dataset": d.name})),
+                            );
+                            if !binding.is_empty() {
+                                return Err(super::teardown::blocked(&c.abs, json!(binding)));
+                            }
+                            removed.push(
+                                RemovalItem::new("dataset", &rel)
+                                    .detail(dataset.to_string())
+                                    .irreversible(true),
+                            );
+                        }
+                        StorageRemoval::Subvolume { .. } => {
+                            let binding =
+                                super::storage::btrfs_blockers(ctx, &node, &c.abs, &own).await?;
+                            if !binding.is_empty() {
+                                return Err(super::teardown::blocked(
+                                    &c.abs,
+                                    serde_json::to_value(&binding).unwrap_or_default(),
+                                ));
+                            }
+                            removed.push(
+                                RemovalItem::new("subvolume", &rel)
+                                    .detail(c.abs.clone())
+                                    .irreversible(true),
+                            );
+                        }
+                    }
+                    stores.push(st);
+                    continue;
+                }
+                let action = if tenant {
+                    let listed = client
+                        .call::<DirList>(&DirListParams {
+                            path: at.clone().into(),
+                            role: role.clone(),
+                            depth: Default::default(),
+                            only: Default::default(),
+                        })
+                        .await?;
+                    if !listed.entries.is_empty() || listed.hidden > 0 {
+                        left.push(LeftItem::new(
+                            "bind_dir",
+                            &node,
+                            c.abs.clone(),
+                            "it is not empty: a grant removes files and empty directories one \
+                             at a time (homelab_file_remove); the operator removes a whole tree",
+                        ));
+                        continue;
+                    }
+                    PathAction::EmptyDir
+                } else {
+                    // Judged as the removal will be: a nested mount, a
+                    // hard-linked file or a bound refuses here, nothing done.
+                    let resolved = seed_file(ctx, &p, &rel).await?;
+                    crate::files::remove::preview_dir_tree(ctx.runner.as_ref(), &resolved).await?;
+                    PathAction::Tree
+                };
+                removed.push(
+                    RemovalItem::new("bind_dir", &rel)
+                        .detail(c.abs.clone())
+                        .irreversible(storage == Storage::Directory),
+                );
+                paths.push(PathRemoval {
+                    rel,
+                    abs: c.abs,
+                    action,
+                });
+            }
+            Some(Kind::File) => {
+                let kind = if c.kind == "bind" {
+                    "bind_file"
+                } else {
+                    c.kind
+                };
+                removed.push(
+                    RemovalItem::new(kind, &rel)
+                        .detail(c.abs.clone())
+                        .irreversible(storage == Storage::Directory),
+                );
+                paths.push(PathRemoval {
+                    rel,
+                    abs: c.abs,
+                    action: PathAction::File,
+                });
+            }
+            _ => left.push(LeftItem::new(
+                c.kind,
+                &node,
+                c.abs.clone(),
+                "it is neither a regular file nor a directory",
+            )),
+        }
+    }
+    // A path inside another the removal takes goes with it.
+    let outer: Vec<String> = paths
+        .iter()
+        .filter(|x| x.action != PathAction::File)
+        .map(|x| x.abs.clone())
+        .chain(stores.iter().map(|st| match st {
+            StorageRemoval::Dataset { abs, .. } | StorageRemoval::Subvolume { abs, .. } => {
+                abs.clone()
+            }
+        }))
+        .collect();
+    paths.retain(|x| !outer.iter().any(|o| *o != x.abs && under(&x.abs, o)));
+    paths.sort_by(|a, b| a.abs.cmp(&b.abs));
+    paths.dedup_by(|a, b| a.abs == b.abs);
+
+    // The compose files: the service's block out of each that defines it,
+    // the declarations only it used out of each that declares them, and an
+    // included fragment left with nothing deleted with its `include` entry.
+    let sources = p
+        .check
+        .standards
+        .as_ref()
+        .ok_or_else(|| HlError::ValidationFailed {
+            message: format!("the helper of {node} reports no render of {}", p.project),
+        })?;
+    let files: Vec<(String, bool)> = sources
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.included))
+        .collect();
+    let mut specs: BTreeMap<String, Removals> = BTreeMap::new();
+    for (path, y) in &raw {
+        let mut r = Removals::default();
+        if y.get("services").and_then(|v| v.get(s.as_str())).is_some() {
+            r.service = Some(s.clone());
+        }
+        for (section, key) in &drop_decls {
+            if y.get(section.as_str())
+                .and_then(|m| m.get(key.as_str()))
+                .is_some()
+            {
+                r.decls.push((section.clone(), key.clone()));
+            }
+        }
+        if !r.is_empty() {
+            specs.insert(path.clone(), r);
+        }
+    }
+    if !specs.values().any(|r| r.service.is_some()) {
+        return Err(edit_by_hand(
+            &p.resolved.path,
+            format!("no compose file of the project writes service {s} under `services`"),
+        ));
+    }
+    // Each file to change, read for the write (as the caller resolves it).
+    let mut bases: BTreeMap<String, (ResolvedFile, String, Yaml)> = BTreeMap::new();
+    let base_of = async |path: &str| -> Result<(ResolvedFile, String, Yaml)> {
+        if path == p.resolved.path {
+            return Ok((p.resolved.clone(), p.text.clone(), p.parsed.clone()));
+        }
+        let Some(rel) = crate::explore::relative_to(&dir, path).filter(|r| !r.is_empty()) else {
+            return Err(edit_by_hand(path, "it lies outside the project directory"));
+        };
+        let resolved = seed_file(ctx, &p, &rel).await?;
+        let text = crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved)
+            .await?
+            .content;
+        let parsed = parse_for_edit(path, &text)?;
+        Ok((resolved, text, parsed))
+    };
+    for path in specs.keys() {
+        bases.insert(path.clone(), base_of(path).await?);
+    }
+    // Pass 1: which included fragments end up holding nothing.
+    let mut deleted: Vec<String> = Vec::new();
+    for (path, r) in &specs {
+        let included = files.iter().any(|(f, inc)| f == path && *inc);
+        if !included {
+            continue;
+        }
+        let (_, text, parsed) = &bases[path];
+        let (_, expected, _) = remove_keys(path, text, parsed, r)?;
+        if holds_nothing(&expected) {
+            deleted.push(path.clone());
+        }
+    }
+    for frag in &deleted {
+        let mut found = false;
+        for (path, y) in &raw {
+            for (i, item) in y
+                .get("include")
+                .and_then(Yaml::as_sequence)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if include_path(path, item).as_deref() == Some(frag.as_str()) {
+                    specs.entry(path.clone()).or_default().include.push(i);
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return Err(edit_by_hand(
+                frag,
+                "removing the service empties it, and no compose file includes it by a plain \
+                 path this tool can take out",
+            ));
+        }
+    }
+    for path in specs.keys() {
+        if !bases.contains_key(path) {
+            bases.insert(path.clone(), base_of(path).await?);
+        }
+    }
+    // Pass 2: the edits.
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for (path, r) in &specs {
+        if deleted.contains(path) {
+            continue;
+        }
+        let (resolved, text, parsed) = &bases[path];
+        let (after, _, w) = remove_keys(path, text, parsed, r)?;
+        warnings.extend(w.into_iter().map(|w| format!("{path}: {w}")));
+        let write = FileWrite {
+            resolved: resolved.clone(),
+            before: text.clone(),
+            after,
+        };
+        if r.service.is_some() {
+            first.push(write);
+        } else {
+            rest.push(write);
+        }
+    }
+    let writes: Vec<FileWrite> = first.into_iter().chain(rest).collect();
+    let deletes: Vec<ResolvedFile> = deleted.iter().map(|d| bases[d].0.clone()).collect();
+    for d in &deleted {
+        removed.push(
+            RemovalItem::new("fragment", d.as_str())
+                .detail("an included compose file left with nothing, and its include entry"),
+        );
+    }
+
+    // The candidate, rendered as the caller, when the main file is the one
+    // compose would read it from (an edited fragment is checked by the
+    // re-render after the write).
+    let fragment_edited = writes
+        .iter()
+        .any(|w| files.iter().any(|(f, inc)| *inc && *f == w.resolved.path));
+    if !fragment_edited && let Some(w) = writes.iter().find(|w| w.resolved.path == p.resolved.path)
+    {
+        let report_shared = ctx.judge.report_shared(&node);
+        if let Some(candidate) = crate::files::validate::validate_compose_shared(
+            ctx.runner.as_ref(),
+            &p.resolved,
+            &w.after,
+            report_shared.as_ref(),
+        )
+        .await?
+            && tenant
+            && !candidate.refusals.is_empty()
+        {
+            return Err(crate::approval_gate::bind_denied(
+                &node,
+                candidate.refusals.clone(),
+            ));
+        }
+    }
+
+    // `.env` keys only this service interpolates.
+    let mut env = None;
+    let wanted: Vec<&Reference> = refs.env_vars.iter().collect();
+    if !wanted.is_empty() {
+        let resolved = seed_file(ctx, &p, ".env").await?;
+        if resolved.exists {
+            let read = if resolved.redaction.is_some() {
+                None
+            } else {
+                match crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved).await {
+                    Ok(r) => Some(r.content),
+                    Err(HlError::Denied { .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            };
+            let key_of = |line: &str| -> Option<String> {
+                let body = crate::line::strip_line_ending(line);
+                let body = body.strip_prefix("export ").unwrap_or(body);
+                body.split_once('=').map(|(k, _)| k.to_string())
+            };
+            match read {
+                None => {
+                    let names: Vec<String> = wanted
+                        .iter()
+                        .filter(|r| r.exclusive() && r.name != BASE_PATH_VAR)
+                        .map(|r| r.name.clone())
+                        .collect();
+                    if !names.is_empty() {
+                        left.push(LeftItem::new(
+                            "env_key",
+                            &node,
+                            format!("{} in {}", joined(&names), resolved.path),
+                            "the file holds a secret value the file tools do not rewrite: \
+                             remove the keys by hand if they are set there",
+                        ));
+                    }
+                }
+                Some(text) => {
+                    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+                    let defined: BTreeSet<String> =
+                        lines.iter().filter_map(|l| key_of(l)).collect();
+                    let mut drop = BTreeSet::new();
+                    for r in wanted.iter().filter(|r| defined.contains(&r.name)) {
+                        let item =
+                            RemovalItem::new("env_key", &r.name).detail(resolved.path.clone());
+                        if r.name == BASE_PATH_VAR {
+                            kept.push(item.why("the project's base path"));
+                        } else if !r.exclusive() {
+                            kept.push(item.shared(r.shared_with.clone()));
+                        } else if lines.iter().any(|l| {
+                            key_of(l).as_deref() != Some(r.name.as_str())
+                                && interpolated_vars(l).contains(&r.name)
+                        }) {
+                            kept.push(item.why("another .env entry interpolates it"));
+                        } else {
+                            removed.push(item);
+                            drop.insert(r.name.clone());
+                        }
+                    }
+                    if !drop.is_empty() {
+                        let after: String = lines
+                            .iter()
+                            .filter(|l| !key_of(l).is_some_and(|k| drop.contains(&k)))
+                            .copied()
+                            .collect();
+                        env = Some(EnvEdit {
+                            resolved,
+                            before: text.clone(),
+                            after,
+                            keys: drop.into_iter().collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Steps, in the order that lets a re-run finish a partial one: the
+    // containers, the data and what docker holds, while the compose file
+    // still names the service (a re-run re-traces from it); then the
+    // compose files; then `.env` (the compose files stop interpolating its
+    // keys first).
+    let project = p.project.as_str();
+    let mut steps = vec![
+        PlannedStep::new("stop", format!("compose stop {project} {s} on {node}")),
+        PlannedStep::new(
+            "rm",
+            format!("compose rm {project} {s} on {node} (its containers)"),
+        ),
+    ];
+    for x in &paths {
+        steps.push(PlannedStep::new(
+            &format!("path:{}", x.rel),
+            match x.action {
+                PathAction::Tree => {
+                    format!("remove directory {} and everything in it ({undo})", x.abs)
+                }
+                PathAction::EmptyDir => format!("remove empty directory {}", x.abs),
+                PathAction::File => format!("remove file {} ({undo})", x.abs),
+            },
+        ));
+    }
+    for v in &volumes {
+        steps.push(PlannedStep::new(
+            &format!("volume:{v}"),
+            format!("remove docker volume {v} (IRREVERSIBLE, no undo: no snapshot holds a volume)"),
+        ));
+    }
+    for n in &networks {
+        steps.push(PlannedStep::new(
+            &format!("network:{n}"),
+            format!("remove network {n}"),
+        ));
+    }
+    for st in &stores {
+        match st {
+            StorageRemoval::Dataset { dataset, abs } => {
+                steps.push(PlannedStep::new(
+                    &format!("dataset:{dataset}"),
+                    format!(
+                        "destroy dataset {dataset} at {abs} with its snapshots (IRREVERSIBLE, \
+                         no undo: the project's pre- snapshot does not hold a child dataset)"
+                    ),
+                ));
+                steps.push(PlannedStep::new(
+                    &format!("sanoid:{dataset}"),
+                    format!("remove the sanoid sections at or under {dataset}"),
+                ));
+            }
+            StorageRemoval::Subvolume { abs, .. } => steps.push(PlannedStep::new(
+                &format!("subvolume:{abs}"),
+                format!(
+                    "delete btrfs subvolume {abs} with its pre- snapshots (IRREVERSIBLE, no undo)"
+                ),
+            )),
+        }
+    }
+    let mut what = vec![format!(
+        "remove service {s} from {}",
+        writes
+            .iter()
+            .filter(|w| specs
+                .get(&w.resolved.path)
+                .is_some_and(|r| r.service.is_some()))
+            .map(|w| w.resolved.path.clone())
+            .chain(deleted.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )];
+    let mut decls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (section, key) in &drop_decls {
+        decls.entry(section).or_default().push(key);
+    }
+    if !decls.is_empty() {
+        what.push(format!(
+            "drop the declarations it alone used ({})",
+            decls
+                .iter()
+                .map(|(k, v)| format!("{k} {}", v.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if !deleted.is_empty() {
+        what.push(format!(
+            "delete {} with its include entry",
+            deleted.join(", ")
+        ));
+    }
+    steps.push(PlannedStep::new("compose", what.join("; ")));
+    if let Some(e) = &env {
+        steps.push(PlannedStep::new(
+            "env",
+            format!("remove {} from {}", joined(&e.keys), e.resolved.path),
+        ));
+    }
+    steps.push(PlannedStep::new(
+        "verify",
+        format!("check {project} renders no service {s} and no container of it is left"),
+    ));
+    removed.insert(
+        0,
+        RemovalItem::new("container", s.as_str())
+            .detail(own.iter().cloned().collect::<Vec<_>>().join(", ")),
+    );
+    if removed[0].detail.as_deref() == Some("") {
+        removed[0].detail = None;
+    }
+
+    let mut writes_text: Vec<&str> = writes.iter().map(|w| w.after.as_str()).collect();
+    if let Some(e) = &env {
+        writes_text.push(&e.after);
+    }
+    let digest = plan_digest(&steps, &writes_text);
+    if let Some(want) = &req.plan_digest
+        && *want != digest
+    {
+        let mut data = crate::error::ErrorData::new();
+        data.insert("rule".into(), "lifecycle:plan_changed".into());
+        data.insert("reason".into(), "plan_changed".into());
+        data.insert("plan_digest".into(), json!(digest));
+        data.insert("expected".into(), json!(want));
+        return Err(HlError::Denied {
+            message: format!(
+                "the removal of {s} from {project} is not the plan {want} named: the project \
+                 changed since that preflight; nothing was changed. Preflight again and review \
+                 the new plan"
+            ),
+            data,
+        });
+    }
+    let ask = ApprovalAsk {
+        op: REMOVE_OP.to_string(),
+        node: node.clone(),
+        project: p.project.to_string(),
+        steps: steps.iter().map(|s| s.action.clone()).collect(),
+        destructive: true,
+        rp_change: None,
+        unlisted_datasets: Vec::new(),
+        props: Vec::new(),
+        self_target: None,
+        new_items: Vec::new(),
+        project_dir: Some(dir.clone()),
+        service: Some(s.clone()),
+    };
+    Ok(ServiceRemovePlan {
+        req,
+        project: p,
+        service,
+        paths,
+        volumes,
+        networks,
+        stores,
+        writes,
+        deletes,
+        env,
+        removed,
+        kept,
+        left,
+        steps,
+        warnings,
+        ask,
+        digest,
+    })
+}
+
+/// `compose stop` or `compose rm` of the service: skipped when it has no
+/// container (or none running, for a stop). This call knows the service
+/// from its compose file, so a service never brought up is not a failure:
+/// `no_matching_containers` is skipped too.
+async fn remove_verb(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceRemovePlan,
+    verb: ComposeVerb,
+) -> Result<StepEnd> {
+    let p = &plan.project;
+    let live = service_containers(ctx, &p.node, &p.project, plan.service.as_str()).await?;
+    let wanted = match verb {
+        ComposeVerb::Stop => live
+            .iter()
+            .any(|(_, st)| st == crate::discovery::STATE_RUNNING),
+        _ => !live.is_empty(),
+    };
+    if !wanted {
+        return Ok(StepEnd::Skipped(format!(
+            "no {}container of {}",
+            if verb == ComposeVerb::Stop {
+                "running "
+            } else {
+                ""
+            },
+            plan.service
+        )));
+    }
+    ctx.judge
+        .self_network(&p.node, p.project.as_str(), "compose.down")
+        .await?;
+    match ctx
+        .compose
+        .run(
+            &p.node,
+            &p.project,
+            verb,
+            std::slice::from_ref(&plan.service),
+        )
+        .await
+    {
+        Ok(d) => Ok(StepEnd::Done(d)),
+        Err(HlError::NoMatchingContainers { .. }) => Ok(StepEnd::Skipped(format!(
+            "no container of {}",
+            plan.service
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove one path, skipped when it is gone.
+async fn remove_path(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceRemovePlan,
+    x: &PathRemoval,
+) -> Result<StepEnd> {
+    let p = &plan.project;
+    let resolved = seed_file(ctx, p, &x.rel).await?;
+    if !resolved.exists {
+        return Ok(StepEnd::Skipped(format!("{} does not exist", x.abs)));
+    }
+    let entry = ctx.entry(&p.node)?.clone();
+    let runner = ctx.runner.as_ref();
+    let holder = ctx.holder(REMOVE_OP);
+    let (change, size) = match x.action {
+        PathAction::Tree => {
+            let (c, size) =
+                crate::files::remove::remove_dir_tree(runner, &entry, &resolved, holder).await?;
+            (c, Some(size))
+        }
+        PathAction::EmptyDir => (
+            crate::files::remove::remove_dir(runner, &entry, &resolved, holder).await?,
+            None,
+        ),
+        PathAction::File => (
+            crate::files::remove::remove_file(
+                runner,
+                &entry,
+                &resolved,
+                hlctrl_priv::proto::types::RemoveExpect::Any,
+                holder,
+            )
+            .await?,
+            None,
+        ),
+    };
+    Ok(StepEnd::Done(json!({
+        "path": x.abs, "snapshot": change.snapshot, "removed": size,
+    })))
+}
+
+/// The compose files written and the emptied fragments deleted.
+async fn write_compose(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Result<StepEnd> {
+    let p = &plan.project;
+    let entry = ctx.entry(&p.node)?.clone();
+    let mut written = Vec::new();
+    for w in &plan.writes {
+        let change = crate::files::change::write_validated(
+            ctx.runner.as_ref(),
+            &entry,
+            &w.resolved,
+            &w.before,
+            &w.after,
+            &AttrRequest::default(),
+            ctx.holder(REMOVE_OP),
+            None,
+            ctx.judge.write_gate().with_standards(ctx.standards),
+        )
+        .await?;
+        let v = change.to_value(Value::Null);
+        written
+            .push(json!({"path": w.resolved.path, "diff": v["diff"], "snapshot": v["snapshot"]}));
+    }
+    let mut deleted = Vec::new();
+    for d in &plan.deletes {
+        let now = seed_file(
+            ctx,
+            p,
+            &crate::explore::relative_to(&p.dir, &d.path).unwrap_or_default(),
+        )
+        .await?;
+        if !now.exists {
+            continue;
+        }
+        crate::files::remove::remove_file(
+            ctx.runner.as_ref(),
+            &entry,
+            &now,
+            hlctrl_priv::proto::types::RemoveExpect::Any,
+            ctx.holder(REMOVE_OP),
+        )
+        .await?;
+        deleted.push(d.path.clone());
+    }
+    Ok(StepEnd::Done(
+        json!({"written": written, "deleted": deleted}),
+    ))
+}
+
+/// Ask the one approval and run a removal's steps.
+///
+/// # Errors
+///
+/// The approval's (nothing ran); [`HlError::Lifecycle`] for a step that
+/// failed.
+pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Result<Journal> {
+    ctx.judge.approve(&plan.ask).await?;
+    let mut run = Run::new(plan.journal());
+    let p = &plan.project;
+    let node = p.node.as_str();
+    run.step("stop", remove_verb(ctx, &plan, ComposeVerb::Stop))
+        .await;
+    run.step("rm", remove_verb(ctx, &plan, ComposeVerb::Rm))
+        .await;
+    for x in &plan.paths {
+        run.step(&format!("path:{}", x.rel), remove_path(ctx, &plan, x))
+            .await;
+    }
+    for v in &plan.volumes {
+        run.step(&format!("volume:{v}"), async {
+            let name = hlctrl_priv::proto::role::VolumeName::parse(v)
+                .map_err(|e| invalid(e.to_string()))?;
+            match ctx
+                .client(node)?
+                .docker_volume_remove(&name, Some(&p.project), &Role::Admin)
+                .await
+            {
+                Ok(r) => Ok(StepEnd::Done(json!({"volume": r.name}))),
+                Err(HlError::NotFound { .. }) => {
+                    Ok(StepEnd::Skipped(format!("{v} does not exist")))
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await;
+    }
+    for n in &plan.networks {
+        run.step(
+            &format!("network:{n}"),
+            super::route::remove_network(ctx, node, n, Some(&p.project)),
+        )
+        .await;
+    }
+    for st in &plan.stores {
+        match st {
+            StorageRemoval::Dataset { dataset, .. } => {
+                run.step(&format!("dataset:{dataset}"), async {
+                    let zfs = ctx.zfs(node, REMOVE_OP).await?;
+                    match zfs
+                        .destroy_dataset(dataset, &crate::fs::destroy::DestroyOptions::default())
+                        .await
+                    {
+                        Ok(o) => Ok(StepEnd::Done(json!({"destroyed": o.destroyed}))),
+                        Err(e) => match HlError::from(e) {
+                            HlError::NotFound { .. } => {
+                                Ok(StepEnd::Skipped(format!("{dataset} does not exist")))
+                            }
+                            e => Err(e),
+                        },
+                    }
+                })
+                .await;
+                run.step(&format!("sanoid:{dataset}"), async {
+                    let names =
+                        super::scan::sanoid_sections(ctx, node, &dataset.to_string()).await?;
+                    if names.is_empty() {
+                        return Ok(StepEnd::Skipped("no section".into()));
+                    }
+                    let zfs = ctx.zfs(node, REMOVE_OP).await?;
+                    let mut gone = Vec::new();
+                    for name in names {
+                        let d = hlctrl_priv::proto::zfs_ops::Dataset::parse(&name)
+                            .map_err(|e| invalid(e.to_string()))?;
+                        let sha = zfs.sanoid_get(&d).await?.sha256.to_string();
+                        zfs.sanoid_remove(&d, &sha).await?;
+                        gone.push(name);
+                    }
+                    Ok(StepEnd::Done(json!({"removed": gone})))
+                })
+                .await;
+            }
+            StorageRemoval::Subvolume { at, abs } => {
+                let mut progress = super::storage::Progress::default();
+                run.step(
+                    &format!("subvolume:{abs}"),
+                    super::storage::destroy(
+                        ctx,
+                        node,
+                        Storage::Btrfs,
+                        at,
+                        abs,
+                        REMOVE_OP,
+                        &mut progress,
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+    run.step("compose", write_compose(ctx, &plan)).await;
+    if let Some(e) = &plan.env {
+        run.step("env", async {
+            let entry = ctx.entry(node)?.clone();
+            let change = crate::files::change::write_validated(
+                ctx.runner.as_ref(),
+                &entry,
+                &e.resolved,
+                &e.before,
+                &e.after,
+                &AttrRequest::default(),
+                ctx.holder(REMOVE_OP),
+                None,
+                ctx.judge.write_gate().with_standards(ctx.standards),
+            )
+            .await?;
+            let v = change.to_value(Value::Null);
+            Ok(StepEnd::Done(
+                json!({"path": e.resolved.path, "keys": e.keys, "snapshot": v["snapshot"]}),
+            ))
+        })
+        .await;
+    }
+    let mut post = Value::Null;
+    run.step("verify", async {
+        let v = removal_post_state(ctx, &plan).await?;
+        post = v.clone();
+        Ok(StepEnd::Done(v))
+    })
+    .await;
+    for r in post["residual"].as_array().into_iter().flatten() {
+        let what = r.as_str().unwrap_or_default().to_string();
+        run.warn(format!("planned for removal and still present: {what}"));
+        run.left(LeftItem::new(
+            "residual",
+            node,
+            what,
+            "its step ended, and the node still has it: remove it by hand",
+        ));
+    }
+    for w in &plan.warnings {
+        run.warn(w.clone());
+    }
+    run.journal_mut().post_state = post;
+    run.finish()
+}
+
+/// The project after a removal: no service of that name in the render, no
+/// container of it, and what the plan named that is still there.
+///
+/// # Errors
+///
+/// [`HlError::Compose`] when the render still has the service or a
+/// container of it is left; the reads'.
+async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Result<Value> {
+    let p = &plan.project;
+    let node = p.node.as_str();
+    let s = plan.service.as_str();
+    let entry = ctx.entry(node)?;
+    let check = crate::files::validate::dry_run(
+        ctx.runner.as_ref(),
+        &entry.ssh_host,
+        &ctx.cfg.deploy_user,
+        &p.project,
+        ctx.role_for(&p.project),
+        None,
+    )
+    .await?;
+    let exists = check
+        .standards
+        .as_ref()
+        .map(RenderedProject::from_sources)
+        .is_some_and(|r| r.services().contains_key(s));
+    let containers: Vec<String> = service_containers(ctx, node, &p.project, s)
+        .await?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    if exists || !containers.is_empty() {
+        return Err(HlError::Compose(format!(
+            "{} still {} after the removal",
+            p.project,
+            if exists {
+                format!("renders service {s}")
+            } else {
+                format!("has containers of {s}: {}", joined(&containers))
+            }
+        )));
+    }
+    let client = ctx.client(node)?;
+    let role = ctx.role_for(&p.project);
+    let mut residual = Vec::new();
+    let present = async |at: PathRef| -> Result<bool> {
+        Ok(client
+            .call::<PathResolve>(&PathResolveParams {
+                path: at.into(),
+                role: role.clone(),
+            })
+            .await?
+            .exists)
+    };
+    for x in &plan.paths {
+        if present(rel_ref(p, &x.rel)?).await? {
+            residual.push(x.abs.clone());
+        }
+    }
+    for st in &plan.stores {
+        match st {
+            StorageRemoval::Dataset { dataset, abs } => {
+                let rel = crate::explore::relative_to(&p.dir, abs).unwrap_or_default();
+                if present(rel_ref(p, &rel)?).await?
+                    && let Ok(r) = client
+                        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+                            path: rel_ref(p, &rel)?,
+                            role: role.clone(),
+                        })
+                        .await
+                    && r.dataset.map(|d| d.to_string()) == Some(dataset.to_string())
+                {
+                    residual.push(dataset.to_string());
+                }
+            }
+            StorageRemoval::Subvolume { at, abs } => {
+                if present(at.clone()).await? {
+                    residual.push(abs.clone());
+                }
+            }
+        }
+    }
+    if !plan.volumes.is_empty() {
+        let live = client.docker_volume_ls(false, &Role::Admin).await?.volumes;
+        residual.extend(
+            plan.volumes
+                .iter()
+                .filter(|v| live.iter().any(|l| l.name == **v))
+                .cloned(),
+        );
+    }
+    if !plan.networks.is_empty() {
+        let live = client.docker_networks(&Role::Admin).await?.networks;
+        residual.extend(
+            plan.networks
+                .iter()
+                .filter(|n| live.iter().any(|l| l.name == **n))
+                .cloned(),
+        );
+    }
+    Ok(json!({
+        "service": s,
+        "service_exists": false,
+        "containers": containers,
+        "residual": residual,
+        "ok": residual.is_empty(),
+    }))
+}
+
+/// Plan, ask, run: the whole removal.
+///
+/// # Errors
+///
+/// [`plan_remove`]'s and the approval's (nothing ran);
+/// [`HlError::Lifecycle`].
+pub async fn remove(ctx: &LifecycleCtx<'_>, req: ServiceRemoveReq) -> Result<Journal> {
+    let p = plan_remove(ctx, req).await?;
+    run_remove(ctx, p).await
+}
+
+/// The removal's preflight alone: the plan as a journal, nothing run, with
+/// its `plan_digest`.
+///
+/// # Errors
+///
+/// As [`plan_remove`].
+pub async fn remove_preflight(ctx: &LifecycleCtx<'_>, req: ServiceRemoveReq) -> Result<Journal> {
+    Ok(plan_remove(ctx, req).await?.journal())
 }
 
 #[cfg(test)]

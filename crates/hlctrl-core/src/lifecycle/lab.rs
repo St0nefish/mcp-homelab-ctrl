@@ -33,9 +33,10 @@ use hlctrl_priv::proto::docker_ops::{
     ComposeConfig, ComposeDiscover, ComposeDrift, ComposeLocate, ComposeRun, ComposeVerb,
     ConfigReport, ContainerLabelsResult, ContainerLabelsRow, ContainerRow, DiscoverResult,
     DiscoveredProject, DockerContainerLabels, DockerNetworkRemove, DockerNetworks, DockerPs,
-    DockerVolumes, DriftContainer, DriftResult, DriftStatus, ExitResult, LocateResult,
-    NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult, ProjectSource, PsFilter,
-    StandardsFile, StandardsSources, VolumesResult, WellKnownLabel,
+    DockerVolumeLs, DockerVolumeRemove, DockerVolumes, DriftContainer, DriftResult, DriftStatus,
+    ExitResult, LocateResult, NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult,
+    ProjectSource, PsFilter, StandardsFile, StandardsSources, VolumeDetail, VolumeLsResult,
+    VolumeRemoveResult, VolumeUser, VolumesResult, WellKnownLabel,
 };
 use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
 use hlctrl_priv::proto::host_ops::{HostRefScan, RefMatch, RefScanResult};
@@ -121,6 +122,16 @@ pub struct Ctr {
     pub labels: BTreeMap<String, String>,
 }
 
+/// One docker volume.
+#[derive(Debug, Clone)]
+pub struct LabVolume {
+    pub name: String,
+    /// Its compose project label.
+    pub project: String,
+    /// The containers that mount it (those still present count).
+    pub users: Vec<String>,
+}
+
 /// Everything the canned ops read and change.
 #[derive(Debug, Default)]
 pub struct LabState {
@@ -162,6 +173,10 @@ pub struct LabState {
     pub candidate_items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
     /// Refusals every render of a candidate reports for a tenant role.
     pub candidate_refusals: Vec<hlctrl_priv::proto::docker_ops::BindViolation>,
+    /// Docker volumes (`docker.volume_ls`, `docker.volume_remove`).
+    pub volumes: Vec<LabVolume>,
+    /// `docker.volume_remove` answers success and keeps the volume.
+    pub sticky_volumes: bool,
     next_guid: u64,
 }
 
@@ -1046,6 +1061,85 @@ impl Lab {
                 })
             });
         }
+        {
+            let state = state.clone();
+            h.on::<DockerVolumeLs, _>(move |p| {
+                if !matches!(p.role, Role::Admin) {
+                    return Err(tenant_scope("docker.volume_ls"));
+                }
+                let st = state.lock().unwrap();
+                Ok(VolumeLsResult {
+                    volumes: st
+                        .volumes
+                        .iter()
+                        .map(|v| {
+                            let containers: Vec<VolumeUser> = v
+                                .users
+                                .iter()
+                                .filter_map(|u| st.containers.iter().find(|c| c.name == *u))
+                                .map(|c| VolumeUser {
+                                    container: c.name.clone(),
+                                    running: c.running,
+                                })
+                                .collect();
+                            VolumeDetail {
+                                name: v.name.clone(),
+                                driver: "local".into(),
+                                project: Some(v.project.clone()),
+                                orphan: containers.is_empty(),
+                                containers,
+                                ..VolumeDetail::default()
+                            }
+                        })
+                        .collect(),
+                    truncated: false,
+                })
+            });
+        }
+        {
+            let state = state.clone();
+            h.on::<DockerVolumeRemove, _>(move |p| {
+                let mut st = state.lock().unwrap();
+                let name = p.name.as_str().to_string();
+                let i = st
+                    .volumes
+                    .iter()
+                    .position(|v| v.name == name)
+                    .ok_or_else(|| not_found(name.clone()))?;
+                let v = st.volumes[i].clone();
+                if let Some(expect) = &p.expect_project
+                    && v.project != expect.as_str()
+                {
+                    return Err(HelperError::new(ErrorKind::Conflict, "project mismatch")
+                        .with("reason", "project_mismatch")
+                        .with("target", name));
+                }
+                if let Ok(pn) = ProjectName::parse(&v.project)
+                    && !role_holds(&p.role, &pn)
+                {
+                    return Err(tenant_scope(&v.project));
+                }
+                let users: Vec<&str> = v
+                    .users
+                    .iter()
+                    .filter(|u| st.containers.iter().any(|c| c.name == **u))
+                    .map(String::as_str)
+                    .collect();
+                if !users.is_empty() {
+                    return Err(HelperError::new(ErrorKind::Conflict, "in use")
+                        .with("reason", "in_use")
+                        .with("target", name.as_str())
+                        .with("containers", users));
+                }
+                if !st.sticky_volumes {
+                    st.volumes.remove(i);
+                }
+                Ok(VolumeRemoveResult {
+                    name: v.name.clone(),
+                    project: Some(v.project.clone()),
+                })
+            });
+        }
         h.on::<DockerVolumes, _>(|_| {
             Ok(VolumesResult {
                 volumes: vec![],
@@ -1366,7 +1460,53 @@ fn unrendered() -> ConfigReport {
 
 /// The dry run of `text` in `dir`, as the helper reports it for an admin.
 fn report(dir: &Path, text: &str) -> ConfigReport {
-    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap_or_default();
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap_or_default();
+    // `include:` (plain paths, or `path:`), merged one level deep as compose
+    // merges them: each included file's top-level mappings join the main
+    // file's.
+    let mut included = Vec::new();
+    if let Some(items) = yaml
+        .as_mapping_mut()
+        .and_then(|m| m.remove("include"))
+        .and_then(|v| v.as_sequence().cloned())
+    {
+        for item in items {
+            let rel = match &item {
+                serde_yaml_ng::Value::String(s) => s.clone(),
+                other => other
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            let path = dir.join(rel.trim_start_matches("./"));
+            let Ok(ftext) = std::fs::read_to_string(&path) else {
+                return ConfigReport {
+                    ok: false,
+                    error: Some(format!("include {}: no such file (test)", path.display())),
+                    ..unrendered()
+                };
+            };
+            let fy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&ftext).unwrap_or_default();
+            for (k, v) in fy.as_mapping().into_iter().flatten() {
+                let (Some(m), Some(add)) = (yaml.as_mapping_mut(), v.as_mapping()) else {
+                    continue;
+                };
+                let slot = m
+                    .entry(k.clone())
+                    .or_insert_with(|| serde_yaml_ng::Value::Mapping(Default::default()));
+                if slot.is_null() {
+                    *slot = serde_yaml_ng::Value::Mapping(Default::default());
+                }
+                if let Some(sm) = slot.as_mapping_mut() {
+                    for (ak, av) in add {
+                        sm.insert(ak.clone(), av.clone());
+                    }
+                }
+            }
+            included.push((path.display().to_string(), ftext));
+        }
+    }
     let services = yaml
         .get("services")
         .and_then(|s| s.as_mapping())
@@ -1394,18 +1534,43 @@ fn report(dir: &Path, text: &str) -> ConfigReport {
         redactions: 0,
         standards: Some(StandardsSources {
             project_dir: dir.display().to_string(),
-            files: vec![StandardsFile {
+            files: std::iter::once(StandardsFile {
                 path: dir.join("compose.yaml").display().to_string(),
                 text: text.to_string(),
-                base_path,
+                base_path: base_path.clone(),
                 ..StandardsFile::default()
-            }],
-            render: serde_json::to_value(yaml).unwrap_or_default(),
+            })
+            .chain(included.into_iter().map(|(path, text)| StandardsFile {
+                path,
+                text,
+                included: true,
+                base_path: base_path.clone(),
+                ..StandardsFile::default()
+            }))
+            .collect(),
+            // `${PROJECT_BASE_PATH}` resolved, as compose's render has it.
+            render: {
+                let mut v = serde_json::to_value(yaml).unwrap_or_default();
+                if let Some(b) = &base_path {
+                    interpolate_base(&mut v, b);
+                }
+                v
+            },
             omitted: vec![],
             networks: vec![],
             image_healthchecks: Default::default(),
             image_tools: Default::default(),
         }),
+    }
+}
+
+/// Every `${PROJECT_BASE_PATH}` in the strings of `v` replaced by `base`.
+fn interpolate_base(v: &mut Value, base: &str) {
+    match v {
+        Value::String(s) => *s = s.replace("${PROJECT_BASE_PATH}", base),
+        Value::Array(a) => a.iter_mut().for_each(|x| interpolate_base(x, base)),
+        Value::Object(m) => m.values_mut().for_each(|x| interpolate_base(x, base)),
+        _ => {}
     }
 }
 

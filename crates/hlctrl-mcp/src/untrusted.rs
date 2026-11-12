@@ -342,6 +342,24 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/post_state",
         ],
     ),
+    // A service removal's journal, as a project lifecycle's, with what it
+    // found on the node: the items it removes and keeps (names, paths and
+    // docker names from the compose files and the node) and what it read
+    // back.
+    (
+        "homelab_service_remove",
+        &[
+            "/steps/*/action",
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+            "/removed",
+            "/kept",
+            "/post_state",
+        ],
+    ),
     // What the node reports of each service: its names, image, state,
     // ports, networks, mounts and data directories.
     (

@@ -70,6 +70,7 @@ pub const DESCRIBE_TOOL: &str = "homelab_describe";
 /// name, which the `next` calls name too.
 pub const SERVICE_LIST_TOOL: &str = "homelab_service_list";
 pub const SERVICE_CREATE_TOOL: &str = "homelab_service_create";
+pub const SERVICE_REMOVE_TOOL: &str = "homelab_service_remove";
 
 /// What replaces a value that is, or may be, a secret.
 pub const REDACTED: &str = "<redacted>";
@@ -830,6 +831,13 @@ impl Explore<'_> {
                 DESCRIBE_TOOL,
                 json!({"kind": "service", "project": project, "name": s.summary.name, "node": node}),
                 "one service's full definition (each service by its name)",
+            ));
+            next_calls.push(next(
+                SERVICE_REMOVE_TOOL,
+                json!({"project": project, "node": node, "service": s.summary.name,
+                       "preflight": true}),
+                "take one service out with everything only it used (preflight first: the plan \
+                 and its plan_digest)",
             ));
         }
         Ok(ServiceList {
@@ -2199,6 +2207,11 @@ fn detail_of(f: &Facts) -> ProjectDetail {
         json!({"project": project, "node": node, "service": {"name": "<name>", "image": "<image>"},
                "preflight": true}),
         "add a service with its data directories in one call (preflight first)",
+    ));
+    next_calls.push(next(
+        SERVICE_REMOVE_TOOL,
+        json!({"project": project, "node": node, "service": "<name>", "preflight": true}),
+        "take one service out with everything only it used (preflight first)",
     ));
     next_calls.push(next(
         "homelab_compose_remove",

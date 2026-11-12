@@ -268,6 +268,41 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
+    /// Take one service out of a compose project with everything only it
+    /// used: its containers (stop, rm), its bind directories and files,
+    /// env_file and config files beneath the project directory, child
+    /// datasets or subvolumes (IRREVERSIBLE), the project networks and named
+    /// volumes (IRREVERSIBLE) only it used, its block and the declarations
+    /// only it used in the compose files (an included fragment it empties is
+    /// deleted with its `include` entry), and the `.env` keys only it
+    /// interpolates. What other services share is kept; what lies outside
+    /// the project is left for you. `--preflight` prints the plan and its
+    /// digest; `--plan-digest` applies only that plan.
+    #[command(name = "service-remove")]
+    ServiceRemove {
+        /// The compose project.
+        project: String,
+        /// The service, as the compose file names it.
+        service: String,
+        /// Needed only when the project exists on more than one node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Keep the service's data: its bind directories, datasets and
+        /// named volumes.
+        #[arg(long)]
+        keep_data: bool,
+        /// Print the plan and its digest; change nothing.
+        #[arg(long)]
+        preflight: bool,
+        /// The digest of the preflight to apply: refused when the plan
+        /// changed since.
+        #[arg(long)]
+        plan_digest: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
     /// The services of one compose project: state, containers, image,
     /// drift, whether temporary, and the data beneath the project directory
     /// with its storage. Read-only.
@@ -693,6 +728,33 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 lc::preflight(&c, req).await
             } else {
                 lc::create(&c, req).await
+            };
+            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+        }
+        LifecycleCmd::ServiceRemove {
+            project,
+            service,
+            node,
+            keep_data,
+            preflight,
+            plan_digest,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::service as lc;
+            let c = ctx(&reason);
+            let node = lc::locate_node(&c, &project, node.as_deref()).await?;
+            let req = lc::ServiceRemoveReq {
+                node,
+                project,
+                service,
+                remove_data: !keep_data,
+                plan_digest,
+            };
+            let r = if preflight {
+                lc::remove_preflight(&c, req).await
+            } else {
+                lc::remove(&c, req).await
             };
             finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
         }
@@ -1582,6 +1644,95 @@ mod tests {
             assert_eq!(
                 hlctrl_core::error::envelope(e)["rule"],
                 "lifecycle:service_exists"
+            );
+        }
+
+        /// `service-remove`: the preflight prints the plan and its digest
+        /// and changes nothing; `--plan-digest` with a stale digest is
+        /// refused; the apply removes the service and its data and is
+        /// logged; `--keep-data` keeps the data.
+        #[tokio::test]
+        async fn service_remove_preflights_applies_and_keeps_data() {
+            let Some(t) = Run::new() else { return };
+            let create = |name: &'static str| {
+                [
+                    "service-create",
+                    "media",
+                    "--service",
+                    if name == "api" {
+                        "api=nginx:latest"
+                    } else {
+                        "worker=nginx:latest"
+                    },
+                    "--health",
+                    "true",
+                    "--data",
+                    if name == "api" {
+                        "config=/config"
+                    } else {
+                        "cache=/cache"
+                    },
+                    "--start",
+                ]
+            };
+            for name in ["api", "worker"] {
+                let (r, out) = t.run(&create(name)).await;
+                assert!(r.unwrap(), "{out:?}");
+            }
+            let compose =
+                || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            let before = compose();
+            let landed = Lab::landed(t.tmp.path()).len();
+            let (r, out) = t
+                .run(&["service-remove", "media", "api", "--preflight"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let pre = out.last().unwrap();
+            assert_eq!(pre["outcome"], "planned", "{pre}");
+            let digest = pre["plan_digest"].as_str().unwrap().to_string();
+            assert_eq!(compose(), before);
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed);
+            let stale = format!("sha256:{}", "0".repeat(64));
+            let (r, _) = t
+                .run(&["service-remove", "media", "api", "--plan-digest", &stale])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:plan_changed"
+            );
+            let (r, out) = t
+                .run(&[
+                    "service-remove",
+                    "media",
+                    "api",
+                    "--plan-digest",
+                    &digest,
+                    "--reason",
+                    "drop the api",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "complete", "{j}");
+            assert_eq!(j["post_state"]["ok"], true, "{j}");
+            assert!(!compose().contains("  api:"));
+            assert!(!t.lab.apps().join("media/config").exists());
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed + 1);
+            let (r, out) = t
+                .run(&["service-remove", "media", "worker", "--keep-data"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!compose().contains("  worker:"));
+            assert!(t.lab.apps().join("media/cache").is_dir());
+            // The last service is refused: that is a teardown.
+            let (r, _) = t.run(&["service-remove", "media", "web"]).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:last_service"
             );
         }
     }

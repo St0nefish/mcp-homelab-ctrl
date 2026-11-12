@@ -175,6 +175,9 @@ impl HomelabServer {
         let mut target = Map::new();
         target.insert("node".into(), json!(ask.node));
         target.insert("project".into(), json!(ask.project));
+        if let Some(s) = &ask.service {
+            target.insert("service".into(), json!(s));
+        }
         self.require_approval(
             principal,
             ApprovalRequest {

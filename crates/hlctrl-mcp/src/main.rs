@@ -1368,6 +1368,36 @@ struct ServiceCreateParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceRemoveParams {
+    /// The compose project the service is in (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service to remove, as the compose file names it.
+    service: String,
+    /// Also remove the service's own data: its bind directories beneath the
+    /// project directory, its child datasets or subvolumes and its named
+    /// volumes (default true). `false` keeps them, listed in `kept`.
+    #[serde(default = "default_true")]
+    remove_data: bool,
+    /// Plan only: return the removal plan and its `plan_digest`, change
+    /// nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// The `plan_digest` of the preflight this call applies: refused
+    /// (`lifecycle:plan_changed`) when the plan made now differs.
+    #[serde(default)]
+    plan_digest: Option<String>,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ServiceListParams {
     /// The compose project (see homelab_which).
     project: String,
@@ -5970,6 +6000,119 @@ impl HomelabServer {
         }
         .await;
         reply(result)
+    }
+
+    #[tool(
+        name = "homelab_service_remove",
+        description = "Take one service out of a compose project, with everything only it \
+                       used, in one journaled call. `preflight: true` returns the removal plan \
+                       and its `plan_digest`, changing nothing: `removed` (what goes: its \
+                       containers, the project networks and named volumes only it uses, its \
+                       bind directories and files, env_file and config files beneath the \
+                       project directory, child datasets or subvolumes its data is kept in, \
+                       the `.env` keys only it interpolates, the top-level declarations only it \
+                       used, an included fragment it leaves empty with its `include` entry), \
+                       `kept` (what another service shares, with `shared_with`, and why), and \
+                       `left_for_you` (what is never touched: anything outside the project \
+                       directory, external networks and volumes, secret files under \
+                       `secrets/`). Then apply with that `plan_digest`; a plan that changed \
+                       since is refused (`denied`, rule `lifecycle:plan_changed`). Steps: \
+                       compose stop and rm of the service (skipped when it has no container), \
+                       each path removed (directories with everything in them; each removal \
+                       takes the project lock and a `pre-` snapshot, none on a directory \
+                       node: no undo), each volume (IRREVERSIBLE), network, child dataset \
+                       (`zfs destroy` with its snapshots and sanoid section; IRREVERSIBLE, the \
+                       project's snapshot does not hold it) or subvolume, then the compose \
+                       files (the gated write: lock, `pre-` snapshot, compare-and-swap; \
+                       comments kept), the `.env` keys, and `verify` (`post_state`: the \
+                       render has no such service, no container of it is left, `residual` \
+                       lists what the plan named and the node still has). `remove_data` \
+                       defaults to true (a clean removal); `false` keeps the data \
+                       directories, datasets and volumes. Refused before anything runs: the \
+                       project's only service (`lifecycle:last_service`: use \
+                       homelab_project_teardown), a service others depend on \
+                       (`lifecycle:service_has_dependents`, listed), a compose file this tool \
+                       cannot edit (`lifecycle:edit_by_hand`), storage with a blocker \
+                       (`lifecycle:destroy_blocked`). Always asks the owner, listing every \
+                       step with the irreversible ones flagged. A grant removes services of \
+                       its own projects, never asked; it removes files and empty directories \
+                       only, and leaves volumes, non-empty directories and datasets in \
+                       `left_for_you`. Returns the journal; a failed step is \
+                       `lifecycle_incomplete`, and re-running the same call finishes it."
+    )]
+    async fn homelab_service_remove(
+        &self,
+        Parameters(p): Parameters<ServiceRemoveParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service::{self as svc, ServiceRemoveReq};
+        const TOOL: &str = hlctrl_core::explore::SERVICE_REMOVE_TOOL;
+        let op: &'static str = if p.preflight {
+            "service.remove_preflight"
+        } else {
+            "service.remove"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            // Resolved gathering: the one prompt is the plan's, asked once
+            // it is made (an `always` tool asks nothing earlier).
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc::plan_remove(
+                &ctx,
+                ServiceRemoveReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    remove_data: p.remove_data,
+                    plan_digest: p.plan_digest.clone(),
+                },
+            )
+            .await?;
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            svc::run_remove(&ctx, plan).await
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
     }
 
     #[tool(
@@ -26936,6 +27079,9 @@ nodes:
                     "service": {"name": "x", "image": "nginx", "no_healthcheck": "r"}
                 }),
                 "homelab_service_list" => json!({"node": "nodeA", "project": "jellyfin"}),
+                "homelab_service_remove" => {
+                    json!({"node": "nodeA", "project": "jellyfin", "service": "x", "reason": "r"})
+                }
                 "homelab_drift" => json!({"node": "nodeA"}),
                 "homelab_describe" => json!({"kind": "project", "project": "jellyfin"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
@@ -26999,6 +27145,7 @@ nodes:
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
                 "homelab_service_create" => server.homelab_service_create(p(args)).await,
                 "homelab_service_list" => server.homelab_service_list(p(args)).await,
+                "homelab_service_remove" => server.homelab_service_remove(p(args)).await,
                 "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
@@ -30612,6 +30759,65 @@ nodes:
                 .await;
                 assert!(ran.get("error").is_none(), "{ran}");
                 assert_eq!(execs(&h).len(), 1);
+                client.cancel().await.unwrap();
+            }
+
+            /// A service removal through approve_tool: the preflight is
+            /// answered unasked with its plan and digest; the apply with
+            /// that digest is held (approval_required, its summary listing
+            /// the steps), removes nothing, and homelab_approve runs it.
+            #[tokio::test]
+            async fn a_service_removal_is_held_and_homelab_approve_runs_it() {
+                use hlctrl_core::lifecycle::lab::Lab;
+                let Some(lab) = Lab::new() else { return };
+                let tmp = tempfile::tempdir().unwrap();
+                let state = lab.state_repo(tmp.path());
+                let mut server = test_server(&state, Arc::new(lab.h.clone()));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(Lab::STANDARDS_YAML).unwrap(),
+                );
+                server.store = Some(Arc::new(
+                    store::Store::open(&tmp.path().join("store"))
+                        .await
+                        .expect("store"),
+                ));
+                let compose = || std::fs::read_to_string(lab.apps().join("media/compose.yaml"));
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let made = call(
+                    &client,
+                    "homelab_service_create",
+                    json!({"node": "box4", "project": "media", "reason": "r",
+                           "service": {"name": "api", "image": "nginx:latest",
+                                       "healthcheck": "true"}}),
+                )
+                .await;
+                assert!(made.get("error").is_none(), "{made}");
+                let args = json!({"node": "box4", "project": "media", "service": "api",
+                                  "reason": "drop it"});
+                let mut pre_args = args.clone();
+                pre_args["preflight"] = json!(true);
+                let pre = call(&client, "homelab_service_remove", pre_args).await;
+                assert!(pre.get("error").is_none(), "{pre}");
+                let mut apply = args.clone();
+                apply["plan_digest"] = pre["plan_digest"].clone();
+                let held = call(&client, "homelab_service_remove", apply).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert!(
+                    summary.contains("Remove service api from project media"),
+                    "{summary}"
+                );
+                assert!(summary.contains("compose stop media api"), "{summary}");
+                assert!(compose().unwrap().contains("  api:"), "nothing ran");
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"], "summary": summary}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(ran["lifecycle"], "service_remove", "{ran}");
+                assert!(!compose().unwrap().contains("  api:"));
                 client.cancel().await.unwrap();
             }
 

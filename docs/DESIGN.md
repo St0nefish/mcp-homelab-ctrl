@@ -71,11 +71,12 @@ controller (hlctrl-mcp / hlctrl)                         node
   compose standards, the project lifecycles (`lifecycle`), the changelog,
   `HlError`. The single source of truth for shared behaviour.
   `lifecycle` plans each project lifecycle (create, route, rename,
-  teardown) and the service create (`lifecycle::service`: one service
+  teardown) and the service lifecycles (`lifecycle::service`: one service
   added to a project's compose file textually, with its data directories,
-  datasets or subvolumes; `references` is what a service names, for a
-  removal) whole, then runs its steps through a `Run` that keeps the
-  journal; what core cannot do itself comes in through traits:
+  datasets or subvolumes; or taken out with what only it used, traced by
+  `references`: its containers, data, volumes, networks, declarations,
+  emptied include fragments and `.env` keys) whole, then runs its steps
+  through a `Run` that keeps the journal; what core cannot do itself comes in through traits:
   `ComposeStep` (compose verbs, implemented by `hlctrl-compose`'s
   `DispatchCompose`) and `LifecycleJudge` (approval and the self-target
   checks: the MCP server's `McpJudge`, the CLI's `AdminCli`). `drift`

@@ -570,3 +570,501 @@ async fn the_service_list_shows_state_temporary_and_data() {
             .any(|n| n.tool == crate::explore::SERVICE_CREATE_TOOL)
     );
 }
+
+// ---------------------------------------------------------------------------
+// service::remove
+// ---------------------------------------------------------------------------
+
+use super::lab::LabVolume;
+use super::service::ServiceRemoveReq;
+
+/// `media` with a second service `api` that shares `net-media` and a bind
+/// with `web`, and alone uses the network `backend`, the volume `cache`,
+/// the directory `config`, `API_TOKEN` from `.env`, the external network
+/// `net-internet` and a bind outside the project. `api` runs.
+fn two_services(t: &T) {
+    let apps = t.lab.apps();
+    let dir = apps.join("media").display().to_string();
+    let compose = format!(
+        "name: media\n\nservices:\n  web:\n    image: nginx:latest\n    networks:\n      \
+         net-media: {{}}\n      net-rp-media: {{}}\n    volumes:\n      - type: bind\n        \
+         source: {dir}/shared\n        target: /shared\n    environment:\n      \
+         S: ${{SHARED_KEY}}\n  # the api\n  api:\n    image: nginx:latest\n    networks:\n      \
+         net-media: {{}}\n      backend: {{}}\n      net-internet: {{}}\n    volumes:\n      \
+         - type: bind\n        source: {dir}/config\n        target: /config\n      \
+         - type: bind\n        source: {dir}/shared\n        target: /shared\n      \
+         - type: volume\n        source: cache\n        target: /cache\n      \
+         - type: bind\n        source: /srv/outside\n        target: /outside\n    \
+         environment:\n      TOKEN: ${{API_TOKEN}}\n      S: ${{SHARED_KEY}}\n      \
+         B: ${{PROJECT_BASE_PATH}}\n\nnetworks:\n  net-media:\n    name: net-media\n    \
+         internal: true\n  net-rp-media:\n    name: net-rp-media\n    external: true\n  \
+         backend:\n    name: media-backend\n    internal: true\n  net-internet:\n    \
+         name: net-internet\n    external: true\n\nvolumes:\n  cache: {{}}\n"
+    );
+    std::fs::write(apps.join("media/compose.yaml"), compose).unwrap();
+    std::fs::write(
+        apps.join("media/.env"),
+        format!("PROJECT_BASE_PATH={dir}\nAPI_TOKEN=abc\nSHARED_KEY=x\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(apps.join("media/config/sub")).unwrap();
+    std::fs::write(apps.join("media/config/sub/app.ini"), "a=1\n").unwrap();
+    std::fs::create_dir_all(apps.join("media/shared")).unwrap();
+    let mut st = t.lab.st();
+    st.containers.push(super::lab::Ctr {
+        name: "media-api".into(),
+        project: "media".into(),
+        service: "api".into(),
+        running: true,
+        labels: Default::default(),
+    });
+    st.networks.push(super::lab::network(
+        "media-backend",
+        "media",
+        true,
+        &["media-api"],
+    ));
+    st.volumes.push(LabVolume {
+        name: "media_cache".into(),
+        project: "media".into(),
+        users: vec!["media-api".into()],
+    });
+}
+
+fn rm(project: &str, service: &str) -> ServiceRemoveReq {
+    ServiceRemoveReq {
+        node: "box4".into(),
+        project: project.into(),
+        service: service.into(),
+        ..Default::default()
+    }
+}
+
+fn names(items: &[super::RemovalItem], kind: &str) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| i.kind == kind)
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+/// The full removal: what only `api` used goes, what it shares stays,
+/// what lies outside the project is left for the owner; the file keeps its
+/// comments and the other service; the run is read back.
+#[tokio::test]
+async fn a_removal_takes_what_only_the_service_used_and_keeps_the_rest() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert_eq!(pre.outcome, Outcome::Planned);
+    assert_eq!(pre.lifecycle, super::Lifecycle::ServiceRemove);
+    assert_eq!(
+        names(&pre.removed, "network"),
+        ["backend"],
+        "{}",
+        pre.render()
+    );
+    assert_eq!(names(&pre.removed, "volume"), ["cache"]);
+    assert_eq!(names(&pre.removed, "bind_dir"), ["config"]);
+    assert_eq!(names(&pre.removed, "env_key"), ["API_TOKEN"]);
+    assert_eq!(names(&pre.kept, "network"), ["net-media"]);
+    let shared = pre.kept.iter().find(|k| k.kind == "bind").unwrap();
+    assert_eq!(shared.shared_with, ["web"]);
+    let mut kept_keys = names(&pre.kept, "env_key");
+    kept_keys.sort();
+    assert_eq!(kept_keys, ["PROJECT_BASE_PATH", "SHARED_KEY"]);
+    let left: Vec<&str> = pre.left_for_you.iter().map(|l| l.what.as_str()).collect();
+    assert!(left.iter().any(|w| w.contains("/srv/outside")), "{left:?}");
+    assert!(left.iter().any(|w| w.contains("net-internet")), "{left:?}");
+    assert!(
+        pre.removed
+            .iter()
+            .find(|i| i.kind == "volume")
+            .unwrap()
+            .irreversible
+    );
+    assert_eq!(
+        statuses(&pre),
+        ids(&[
+            ("stop", NotRun),
+            ("rm", NotRun),
+            ("path:config", NotRun),
+            ("volume:media_cache", NotRun),
+            ("network:media-backend", NotRun),
+            ("compose", NotRun),
+            ("env", NotRun),
+            ("verify", NotRun),
+        ])
+    );
+    assert!(t.judge.asked().is_empty(), "a preflight asks nothing");
+    let mut req = rm("media", "api");
+    req.plan_digest = pre.plan_digest.clone();
+    let j = service::remove(&t.ctx(), req).await.unwrap();
+    assert!(j.steps.iter().all(|s| s.status == Done), "{}", j.render());
+    let text = t.compose_text("media");
+    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    assert!(y["services"]["api"].is_null(), "{text}");
+    assert!(y["services"]["web"].is_mapping(), "{text}");
+    assert!(y["networks"]["backend"].is_null(), "{text}");
+    assert!(y["networks"]["net-media"].is_mapping(), "{text}");
+    assert!(
+        y["networks"]["net-internet"].is_mapping(),
+        "external: untouched"
+    );
+    assert!(y.get("volumes").is_none(), "{text}");
+    assert!(text.contains("# the api"), "the comment above stays");
+    assert!(j.warnings.iter().any(|w| w.contains("comment above")));
+    let env = std::fs::read_to_string(t.lab.apps().join("media/.env")).unwrap();
+    assert!(!env.contains("API_TOKEN"), "{env}");
+    assert!(env.contains("SHARED_KEY=x\n") && env.contains("PROJECT_BASE_PATH="));
+    assert!(!t.lab.apps().join("media/config").exists());
+    assert!(t.lab.apps().join("media/shared").is_dir());
+    let st = t.lab.st();
+    assert!(st.volumes.is_empty());
+    assert!(!st.networks.iter().any(|n| n.name == "media-backend"));
+    assert!(st.networks.iter().any(|n| n.name == "net-media"));
+    assert!(!st.containers.iter().any(|c| c.name == "media-api"));
+    assert!(st.containers.iter().any(|c| c.name == "media-web"));
+    drop(st);
+    assert_eq!(j.post_state["service_exists"], false, "{:?}", j.post_state);
+    assert_eq!(j.post_state["ok"], true);
+    assert_eq!(j.post_state["residual"], serde_json::json!([]));
+    let asked = t.judge.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].op, "service.remove");
+    assert!(asked[0].destructive);
+    assert!(asked[0].steps.iter().any(|s| s.contains("IRREVERSIBLE")));
+}
+
+/// A plan that changed since its preflight is refused, nothing done.
+#[tokio::test]
+async fn an_apply_with_a_stale_digest_is_plan_changed() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    let again = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pre.plan_digest, again.plan_digest,
+        "the same plan digests the same"
+    );
+    std::fs::remove_dir_all(t.lab.apps().join("media/config")).unwrap();
+    let before = t.compose_text("media");
+    let mut req = rm("media", "api");
+    req.plan_digest = pre.plan_digest;
+    let e = service::remove(&t.ctx(), req).await.unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:plan_changed"), "{e:?}");
+    assert_eq!(t.compose_text("media"), before);
+    assert!(t.lab.st().compose.is_empty());
+    assert!(t.judge.asked().is_empty());
+}
+
+#[tokio::test]
+async fn dependents_and_the_last_service_are_refused() {
+    let Some(t) = T::new() else { return };
+    let e = service::remove(&t.ctx(), rm("media", "web"))
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:last_service"), "{e:?}");
+    let env = crate::error::envelope(&e);
+    assert_eq!(env["hints"][0]["usage_section"], "lifecycle", "{env}");
+    two_services(&t);
+    let text = t.compose_text("media").replacen(
+        "    image: nginx:latest\n",
+        "    image: nginx:latest\n    depends_on: [api]\n",
+        1,
+    );
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), &text).unwrap();
+    let e = service::remove(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rule(&e).as_deref(),
+        Some("lifecycle:service_has_dependents"),
+        "{e:?}"
+    );
+    assert_eq!(crate::error::envelope(&e)["data"]["dependents"][0], "web");
+    let e = service::remove(&t.ctx(), rm("media", "nope"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+    assert_eq!(t.compose_text("media"), text);
+    assert!(t.judge.asked().is_empty());
+}
+
+/// `remove_data: false`: the directory and the volume stay (and the
+/// volume's declaration), the rest goes.
+#[tokio::test]
+async fn keep_data_keeps_directories_and_volumes() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let mut req = rm("media", "api");
+    req.remove_data = false;
+    let j = service::remove(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert!(t.lab.apps().join("media/config/sub/app.ini").is_file());
+    assert_eq!(t.lab.st().volumes.len(), 1);
+    let kept: Vec<_> = j
+        .kept
+        .iter()
+        .filter(|k| k.why.as_deref().is_some_and(|w| w.contains("remove_data")))
+        .map(|k| k.kind.as_str())
+        .collect();
+    assert_eq!(kept, ["volume", "bind_dir"], "{}", j.render());
+    let text = t.compose_text("media");
+    assert!(text.contains("volumes:\n  cache: {}"), "{text}");
+    assert!(!text.contains("  api:"), "{text}");
+    assert!(
+        !t.lab
+            .st()
+            .networks
+            .iter()
+            .any(|n| n.name == "media-backend")
+    );
+}
+
+/// A service in an included fragment: the fragment it empties is deleted
+/// with its include entry, and the project still renders; a flow-style
+/// include is edited by hand.
+#[tokio::test]
+async fn an_emptied_fragment_goes_with_its_include_entry() {
+    let Some(t) = T::new() else { return };
+    let apps = t.lab.apps();
+    std::fs::create_dir_all(apps.join("media/extra")).unwrap();
+    std::fs::write(
+        apps.join("media/extra/api.yaml"),
+        "services:\n  api:\n    image: nginx:latest\n    networks:\n      net-media: {}\n",
+    )
+    .unwrap();
+    let main = super::lab::MEDIA_COMPOSE.replace(
+        "name: media\n",
+        "name: media\ninclude:\n  - extra/api.yaml\n",
+    );
+    // Flow style first: refused, nothing changed.
+    let flow = main.replace(
+        "include:\n  - extra/api.yaml\n",
+        "include: [extra/api.yaml]\n",
+    );
+    std::fs::write(apps.join("media/compose.yaml"), &flow).unwrap();
+    let e = service::remove(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:edit_by_hand"), "{e:?}");
+    assert!(apps.join("media/extra/api.yaml").is_file());
+    std::fs::write(apps.join("media/compose.yaml"), &main).unwrap();
+    let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[
+            ("stop", Skipped),
+            ("rm", Skipped),
+            ("compose", Done),
+            ("verify", Done),
+        ]),
+        "{}",
+        j.render()
+    );
+    assert!(!apps.join("media/extra/api.yaml").exists());
+    assert_eq!(t.compose_text("media"), super::lab::MEDIA_COMPOSE);
+    assert!(names(&j.removed, "fragment")[0].ends_with("extra/api.yaml"));
+}
+
+/// A child dataset the service's data is kept in is destroyed with its
+/// sanoid section; on btrfs a subvolume is deleted; on a directory node the
+/// directory is removed with no undo.
+#[tokio::test]
+async fn a_services_dataset_is_destroyed_with_it() {
+    for fs in [Filesystem::Zfs, Filesystem::Btrfs, Filesystem::Directory] {
+        let Some(t) = T::on(fs) else { return };
+        let mut r = req("media", svc("api"));
+        r.start = true;
+        r.data = vec![data("db", DataStorage::Dataset, "/db")];
+        service::create(&t.ctx(), r).await.unwrap();
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+            .await
+            .unwrap();
+        let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+        assert_eq!(j.outcome, Outcome::Complete, "{fs:?}: {}", j.render());
+        assert!(!t.lab.apps().join("media/db").exists(), "{fs:?}");
+        match fs {
+            Filesystem::Zfs => {
+                assert!(!t.lab.st().datasets.contains_key("tank/apps/media/db"));
+                assert!(!t.lab.st().sanoid.contains_key("tank/apps/media/db"));
+                assert!(t.lab.st().datasets.contains_key("tank/apps/media"));
+                let step = pre
+                    .steps
+                    .iter()
+                    .find(|s| s.id == "dataset:tank/apps/media/db")
+                    .unwrap_or_else(|| panic!("{}", pre.render()));
+                assert!(step.action.contains("no undo"), "{}", step.action);
+                assert_eq!(names(&pre.removed, "dataset"), ["db"]);
+            }
+            Filesystem::Btrfs => {
+                assert_eq!(names(&pre.removed, "subvolume"), ["db"], "{}", pre.render());
+            }
+            _ => {
+                let i = pre.removed.iter().find(|i| i.kind == "bind_dir").unwrap();
+                assert!(i.irreversible);
+                assert!(pre.steps.iter().any(|s| s.action.contains("no undo")));
+            }
+        }
+    }
+}
+
+/// A run that stops part-way (a volume another container still mounts)
+/// keeps what it did; the same call again, once that is cleared, finishes.
+#[tokio::test]
+async fn a_partial_removal_is_finished_by_a_rerun() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    t.lab.st().volumes[0].users.push("traefik-proxy".into());
+    let e = service::remove(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap_err();
+    let HlError::Lifecycle(l) = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        statuses(&l.journal),
+        ids(&[
+            ("stop", Done),
+            ("rm", Done),
+            ("path:config", Done),
+            ("volume:media_cache", Failed),
+            ("network:media-backend", NotRun),
+            ("compose", NotRun),
+            ("env", NotRun),
+            ("verify", NotRun),
+        ])
+    );
+    assert!(t.compose_text("media").contains("  api:"));
+    t.lab.st().volumes[0].users.clear();
+    let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[
+            ("stop", Skipped),
+            ("rm", Skipped),
+            ("volume:media_cache", Done),
+            ("network:media-backend", Done),
+            ("compose", Done),
+            ("env", Done),
+            ("verify", Done),
+        ]),
+        "{}",
+        j.render()
+    );
+}
+
+/// What the node still has after its step ended is the residual: reported,
+/// and left for the owner.
+#[tokio::test]
+async fn a_residual_is_reported() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    t.lab.st().sticky_volumes = true;
+    let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+    assert_eq!(j.post_state["ok"], false, "{:?}", j.post_state);
+    assert_eq!(j.post_state["residual"], serde_json::json!(["media_cache"]));
+    assert!(j.left_for_you.iter().any(|l| l.kind == "residual"));
+}
+
+/// A compose step that finds no container of the named service
+/// (`no_matching_containers`) is skipped here: the call knows the service
+/// from its compose file.
+#[tokio::test]
+async fn no_matching_containers_is_a_skipped_step() {
+    struct NoMatch(LabCompose, Arc<std::sync::Mutex<super::lab::LabState>>);
+    #[async_trait::async_trait]
+    impl super::compose_step::ComposeStep for NoMatch {
+        async fn run(
+            &self,
+            node: &str,
+            project: &hlctrl_priv::proto::types::ProjectName,
+            verb: ComposeVerb,
+            services: &[hlctrl_priv::proto::types::ServiceName],
+        ) -> crate::error::Result<serde_json::Value> {
+            if matches!(verb, ComposeVerb::Stop | ComposeVerb::Rm) {
+                // The container went away between the read and the run.
+                let mut st = self.1.lock().unwrap();
+                st.containers.retain(|c| c.name != "media-api");
+                for n in &mut st.networks {
+                    n.members.retain(|m| m.container != "media-api");
+                }
+                drop(st);
+                return Err(HlError::NoMatchingContainers {
+                    services: services.iter().map(ToString::to_string).collect(),
+                });
+            }
+            self.0.run(node, project, verb, services).await
+        }
+    }
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let compose = NoMatch(t.lab.compose(), t.lab.state.clone());
+    let mut ctx = t.ctx();
+    ctx.compose = &compose;
+    let j = service::remove(&ctx, rm("media", "api")).await.unwrap();
+    assert_eq!(j.steps[0].status, Skipped, "{}", j.render());
+    assert_eq!(j.steps[1].status, Skipped);
+    assert_eq!(j.outcome, Outcome::Complete);
+}
+
+/// A tenant removes what the file tools let it: the compose entry and its
+/// declarations, files and empty directories; a volume and a non-empty
+/// directory are left for the owner. Its project meets the standards (a
+/// tenant's compose write is refused an error finding).
+#[tokio::test]
+async fn a_tenant_leaves_volumes_and_trees_for_the_owner() {
+    let Some(t) = T::new() else { return };
+    t.scaffolded("photos").await;
+    let mut r = req("photos", svc("api"));
+    r.start = true;
+    r.volumes = vec![service::VolumeDef {
+        name: "cache".into(),
+        external: false,
+    }];
+    r.service.mounts = vec![super::scaffold::MountSpec {
+        source: "cache".into(),
+        target: "/cache".into(),
+        read_only: false,
+    }];
+    let mut config = data("config", DataStorage::Dir, "/config");
+    config.files = vec![SeedFile {
+        path: "app.yaml".into(),
+        content: "a: 1\n".into(),
+    }];
+    r.data = vec![config, data("empty", DataStorage::Dir, "/empty")];
+    service::create(&t.ctx(), r).await.unwrap();
+    t.lab.st().volumes.push(LabVolume {
+        name: "photos_cache".into(),
+        project: "photos".into(),
+        users: vec!["photos-api".into()],
+    });
+    let tenant = CallerRole::Tenant(TenantAllowance::none());
+    let j = service::remove(&t.ctx_as(tenant), rm("photos", "api"))
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    let left: Vec<&str> = j.left_for_you.iter().map(|l| l.kind.as_str()).collect();
+    assert!(left.contains(&"volume"), "{left:?}");
+    assert!(left.contains(&"bind_dir"), "{left:?}");
+    let apps = t.lab.apps();
+    assert!(apps.join("photos/config/app.yaml").is_file());
+    assert!(
+        !apps.join("photos/empty").exists(),
+        "an empty directory goes"
+    );
+    assert_eq!(t.lab.st().volumes.len(), 1);
+    let text = t.compose_text("photos");
+    assert!(!text.contains("  api:"), "{text}");
+    assert!(
+        text.contains("  cache: {}"),
+        "the kept volume keeps its declaration: {text}"
+    );
+}

@@ -561,6 +561,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         self_target: None,
         new_items: Vec::new(),
         project_dir: None,
+        service: None,
     };
     for d in &dependents {
         left.push(LeftItem::new(

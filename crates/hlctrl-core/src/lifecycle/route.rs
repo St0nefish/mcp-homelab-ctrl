@@ -378,6 +378,7 @@ pub fn ask(plan: &RoutePlan) -> ApprovalAsk {
         self_target: None,
         new_items: Vec::new(),
         project_dir: None,
+        service: None,
     }
 }
 

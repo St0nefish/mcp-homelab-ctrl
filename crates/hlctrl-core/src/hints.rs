@@ -433,6 +433,21 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Make the change with `homelab_file_edit`: the tool edits block-style compose \
              files only (no flow style, anchors, aliases, tabs or several documents).",
         ),
+        "lifecycle:last_service" => h(
+            "lifecycle",
+            "Take the whole project off the node with `homelab_project_teardown`: a service \
+             removal never leaves a project with no service.",
+        ),
+        "lifecycle:service_has_dependents" => h(
+            "lifecycle",
+            "Remove the services in `data.dependents` first, or drop their `depends_on`, \
+             `network_mode` or `volumes_from` with `homelab_file_edit`, then remove this one.",
+        ),
+        "lifecycle:plan_changed" => h(
+            "lifecycle",
+            "Run the preflight again (`preflight: true`), review the new plan, and apply it \
+             with its `plan_digest`.",
+        ),
         "lifecycle:tree_blocked" => h(
             "lifecycle",
             "Remove each entry in `data.blockers` by hand (a symlink, a hard-linked file, a \
@@ -699,6 +714,9 @@ mod tests {
         "lifecycle:data_exists",
         "lifecycle:unknown_network",
         "lifecycle:edit_by_hand",
+        "lifecycle:last_service",
+        "lifecycle:service_has_dependents",
+        "lifecycle:plan_changed",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each
