@@ -750,8 +750,9 @@ pub enum FileTreeCmd {
         no_changelog: bool,
     },
 
-    /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
-    /// except through the pre-removal snapshot it prints.
+    /// Remove an empty directory under a service's directory, or with
+    /// `--recursive` a directory and everything in it. IRREVERSIBLE except
+    /// through the pre-removal snapshot it prints.
     ///
     /// `--reason` is recorded in the changelog.
     #[command(name = "dir-remove")]
@@ -764,6 +765,13 @@ pub enum FileTreeCmd {
         /// Directory to remove, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
+        /// Remove the directory and everything beneath it (`rm -r`, op
+        /// `dir.remove_tree`). Every entry is judged first; one refused entry
+        /// (a secret, a blocked path, a hard-linked file, a nested mount or
+        /// dataset, a policy root, past the entry or depth bound) removes
+        /// nothing. Symlinks are removed as links, never followed.
+        #[arg(long, short = 'r')]
+        recursive: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -1866,6 +1874,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             addr,
             node,
             path,
+            recursive,
             reason,
             no_changelog,
             yes: _,
@@ -1875,18 +1884,34 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 .inv
                 .get(&resolved.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
-            let holder = write_holder(HolderTool::Cli, "dir.remove", reason.as_deref());
-            let change =
-                file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
+            let op = if recursive {
+                "dir.remove_tree"
+            } else {
+                "dir.remove"
+            };
+            let holder = write_holder(HolderTool::Cli, op, reason.as_deref());
+            let (change, extra) = if recursive {
+                let (change, size) =
+                    file_remove::remove_dir_tree(env.runner.as_ref(), entry, &resolved, holder)
+                        .await?;
+                (
+                    change,
+                    json!({"path": resolved.path, "entries": size.entries, "bytes": size.bytes}),
+                )
+            } else {
+                let change =
+                    file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
+                (change, json!({"path": resolved.path}))
+            };
             let changelog = log_file_change(
                 env,
-                "dir.remove",
+                op,
                 &resolved,
                 reason.as_deref(),
                 EntryMode::from_flag(!no_changelog),
             )
             .await;
-            let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
+            let mut body = change_value(&resolved.node, extra, &change);
             body["changelog"] = changelog;
             Ok(body)
         }
@@ -6114,6 +6139,40 @@ mod tests {
         assert!(out["after"].is_object());
         assert_eq!(h.sessions().len(), 2);
         assert!(h.calls_of(Method::FileRename).len() == 1);
+    }
+
+    /// `dir-remove --recursive` is `dir.remove_tree` in one lock session,
+    /// never a dry run, with no confirmation; the body counts what went.
+    #[tokio::test]
+    async fn dir_remove_recursive_removes_the_tree_in_one_lock_session() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirRemoveTree, DirRemoveTreeResult};
+        let (h, inv) = file_helper();
+        h.on::<DirRemove, _>(|_| panic!("dir.remove ran for --recursive"));
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(!p.dry_run);
+            assert_eq!(p.path.rel().as_str(), "myapp/d");
+            Ok(DirRemoveTreeResult {
+                entries: 7,
+                bytes: 99,
+                removed: true,
+                before: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-remove", "myapp", "--path", "d", "--recursive"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["entries"], 7, "{out}");
+        assert_eq!(out["bytes"], 99, "{out}");
+        assert_eq!(out["path"], "/srv/apps/myapp/d");
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].params.holder.op, "dir.remove_tree");
+        assert!(h.calls_of(Method::DirRemoveTree)[0].in_session);
     }
 
     // ---- --reason and the changelog ---------------------------------------------

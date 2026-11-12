@@ -127,7 +127,6 @@ In scope for every caller (the report's `rule` names it):
 - An `env_file`, `secrets:` or `configs:` file in the project's own `secrets/`:
   `secrets_delivery` (see **secrets**).
 Everything else is **out of the project's scope**:
-
 - **Admin:** admitted, reported as rule `admin`. Nothing needs to be declared anywhere.
   Only the rules marked *every caller* below refuse an admin.
 - **Tenant:** refused unless the grant's allowance admits the item, or the project's
@@ -585,6 +584,24 @@ name, judged here.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
 - A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
   moved there as a write would; failing content is `validation_failed` and is not moved.
+- `homelab_file_remove` removes a file, or with `kind: dir` an empty directory. A
+  directory and everything in it (`rm -r`) is `kind: dir` with `recursive: true`
+  (`hlctrl dir-remove --recursive`), by role:
+  - **admin:** one call, one approval; the question says how many entries and bytes go.
+    It takes the project lock and a `pre-` snapshot first, as a write does (on a node
+    with no snapshot backend `snapshot` is null with a `no_snapshot_backend` warning:
+    nothing can undo it). Every entry is judged before anything is removed, and one
+    refused entry removes nothing; the error lists the refusals (`data.refusals`). An
+    approval does not lift these: a secret inside the tree (`secret_dir`,
+    `secret_name`: delete it with `homelab_secret_delete` first), a `block_paths` path,
+    the helper's own files, a hard-linked file (`hardlinked`), a mount, dataset or
+    subvolume inside the tree (`mountpoint`: destroy or unmount it with its own tool
+    first), a policy root (`root_itself`), a project directory holding a compose file
+    (`project_dir`: tear the project down instead), a tree past the entry or depth
+    bound (`limit_exceeded`: remove it in parts). A symlink in the tree is removed as
+    the link; what it points at is untouched.
+  - **tenant:** not available (`forbidden_by_grant`): remove files one at a time and
+    directories once they are empty.
 - Pass `reason` where the tool accepts it; it is recorded in the changelog.
   - **admin:** a reason is optional unless the server's policy asks for one.
   - **tenant:** every change needs a non-empty `reason` (`reason_required`).

@@ -57,7 +57,8 @@ which one before anything is authorized: `homelab_compose_remove` by
 `operation` (`compose.down`, `compose.rm`, `compose.rmi`),
 `homelab_file_read` by whether it names a directory (`file.read`,
 `file.list`), `homelab_file_write` and `homelab_file_remove` by `kind`
-(`file.write` / `dir.create`, `file.remove` / `dir.remove`),
+(`file.write` / `dir.create`, `file.remove` / `dir.remove`, and
+`dir.remove_tree` for `homelab_file_remove`'s `recursive`),
 `homelab_dataset_set` by `inherit` (`dataset.set`,
 `dataset.inherit`), `homelab_docker_usage` by `view` (`docker.image_ls`,
 `docker.df`), `homelab_snapshot_create` by whether it names an existing
@@ -1934,20 +1935,25 @@ Change owner, group or mode of an existing file. At least one must be given.
 
 ### `homelab_file_remove`
 
-Remove one regular file or one **empty** directory under a service's
-directory or a policy root. **IRREVERSIBLE**, except through the pre-removal
-snapshot the response names (restoring from it is manual).
+Remove one regular file, one **empty** directory, or (the admin's `rm -r`)
+one directory and everything in it, under a service's directory or a policy
+root. **IRREVERSIBLE**, except through the pre-removal snapshot the response
+names (restoring from it is manual).
 
 - **Args:** `service` and `node?`, or `root` and `node` (see
   **Addressing**), `path` (relative to the service directory or root),
-  `kind?` (`file` | `dir`, default `file`), `read_sha256?`, `reason?`,
-  `changelog?` (as for `homelab_file_edit`).
-- `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
-  (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
-  Both are `always` calls, the tool's (§Conventions, *Approval*), never
-  flagged: the server asks once, with any `self_target` or
+  `kind?` (`file` | `dir`, default `file`), `recursive?` (default `false`;
+  with `kind: dir` only), `read_sha256?`, `reason?`, `changelog?` (as for
+  `homelab_file_edit`).
+- `kind` and `recursive` decide the op: `file` is `file.remove`, `dir` is
+  `dir.remove`, `dir` with `recursive` is `dir.remove_tree`. `read_sha256`
+  with `dir`, and `recursive` with `file`, are `invalid_input`, before
+  anything is resolved. Each is an `always` call, the tool's (§Conventions,
+  *Approval*), never flagged: the server asks once, with any `self_target` or
   `write_unlisted_path` reason of the call in the same prompt.
-  Tier: write. A grant needs the op of the kind it asks for.
+  Tier: write. A grant needs the op of the kind it asks for;
+  `dir.remove_tree` is never grantable (a grant's call is
+  `forbidden_by_grant`).
 
 **Removing a file** (kind `file`, op `file.remove`):
 
@@ -1982,10 +1988,52 @@ snapshot the response names (restoring from it is manual).
   refusal are as for a file.
 - **Returns:** as for a file, with `before` the directory's stat.
 - **Errors:** as for a file, without `stale_read`.
+
+**Removing a directory and everything in it** (kind `dir` with `recursive`,
+op `dir.remove_tree`; admin only: an operator's call, never a grant's, and
+the helper refuses a tenant role too, `denied` rule `admin_only`):
+
+- The server first asks the helper for a dry run, which judges the tree as
+  the removal would and removes nothing; the approval prompt shows its count
+  (`removes N entries beneath it, <size>`), beside the target. Then the
+  removal runs as a write does: the project's lock, the `pre-` snapshot (on a
+  node with no snapshot backend, `snapshot` is `null` with the
+  `no_snapshot_backend` warning: nothing can undo it), and the helper's
+  `dir.remove_tree` inside that session.
+- The helper judges every entry before it removes any, and one refused entry
+  refuses the whole removal with nothing removed: the error is the first
+  refusal's own (`denied` with its `rule`, or `helper` with `kind: conflict`
+  and its `reason`), with `data.refused` (how many) and `data.refusals` (the
+  first `DIR_REMOVE_TREE_REFUSALS_SHOWN`, each `{target, kind, rule | reason,
+  message}`; the bounds are constants in `hlctrl_priv::proto::fs_ops`). Refused for every
+  caller, the admin included: an entry `fs.block_paths` or a floor rule
+  covers, the write-only ones too (a secret is deleted with
+  `homelab_secret_delete`; `secret_dir`, `secret_name`), the helper's own
+  files; a nested mount, dataset or subvolume (`mountpoint`: another `st_dev`
+  or mount id than the directory's); a regular file with more than one hard
+  link (`hardlinked`); a policy root inside the tree (`root_itself`); a name
+  that is not UTF-8. The target itself is refused as for an empty directory
+  (`project_dir`, `mountpoint`, a symlink, not a directory) and when it is a
+  policy root (`root_itself`). A tree of more entries than
+  `DIR_REMOVE_TREE_MAX_ENTRIES`, or deeper below the directory than
+  `DIR_REMOVE_TREE_MAX_DEPTH` levels, is `limit_exceeded`, nothing removed.
+- A symlink in the tree is removed as the link; what it points at is never
+  reached.
+- The helper holds the project's lock across both of its phases and removes
+  only entries it judged (same inode, same mount): one that appeared since
+  stops the removal (`conflict`, reason `changed`), leaving what was not yet
+  removed.
+- **Returns:** as for an empty directory, plus `"entries"` (the entries
+  removed beneath the directory, itself not counted) and `"bytes"` (the size
+  of the non-directories among them).
+- **Errors:** as for an empty directory, plus `forbidden_by_grant` and
+  `limit_exceeded`.
 - **CLI.** One command per kind, over the same functions: `hlctrl file-remove
   (<service> | --root R) [--node N] --path P [--read-sha256 H] [--reason R]
   [--yes]` and `hlctrl dir-remove (<service> | --root R) [--node N] --path P
-  [--reason R] [--yes]`; neither asks for a confirmation (the `pre-`
+  [--recursive | -r] [--reason R] [--yes]` (`--recursive` is
+  `dir.remove_tree`, with the same refusals; the CLI is the admin and does no
+  dry run first, as nothing asks). Neither asks for a confirmation (the `pre-`
   snapshot makes the removal recoverable), and `--yes` is accepted and
   ignored.
 
@@ -7498,7 +7546,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
-| `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |
+| `homelab_file_remove` | `file.remove`, `dir.remove`, `dir.remove_tree` | path | yes (`dir.remove_tree`: **no**, operators) |
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |

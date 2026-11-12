@@ -490,6 +490,11 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `/proc/self/mountinfo`, each process's `ns/mnt` and `mountinfo`, and its `cwd`, `root` and
   `exe` links (`readlink`), to refuse a directory in use; as root none of those reads is
   refused, and one that is fails the call.
+- `dir.remove_tree` is, for the admin only, native `getdents64`, `statx`,
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and `unlinkat` as root beneath the
+  resolved target's fd: no program, no capability beyond root's write on the directories
+  it empties. `statx` with `STATX_MNT_ID` (and `st_dev`) keeps it on the target's own
+  mount; a kernel that does not report the mount id leaves `st_dev` alone to decide.
 - `host.ref_scan` reads, as root and for the admin only, files in a fixed set of places
   outside every policy root: `/etc/systemd/system`, `/usr/local/lib/systemd/system`, the
   files their units name in `Exec*=` and `EnvironmentFile=`, `/etc/systemd/network`,

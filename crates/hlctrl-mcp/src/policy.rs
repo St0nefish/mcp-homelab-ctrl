@@ -129,9 +129,10 @@
 //! - `compose.{up,start,stop,restart,pull,rebuild,kill}` — `homelab_compose` with
 //!   that `operation`; `compose.{down,rm,rmi}` — `homelab_compose_remove`
 //!   with that `operation`.
-//! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
-//!   `homelab_file_*` tools (`dir.create` is `homelab_file_write` and
-//!   `dir.remove` `homelab_file_remove` with kind `dir`).
+//! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove,remove_tree}` —
+//!   the `homelab_file_*` tools (`dir.create` is `homelab_file_write`,
+//!   `dir.remove` `homelab_file_remove` with kind `dir`, and `dir.remove_tree`
+//!   that with `recursive`).
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.

@@ -1730,12 +1730,19 @@ struct FileRemoveParams {
     /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
-    /// Regular file (or, with kind `dir`, empty directory) relative to the
+    /// Regular file (or, with kind `dir`, directory) relative to the
     /// service directory.
     path: String,
-    /// `file` (default) removes a regular file; `dir` an empty directory.
+    /// `file` (default) removes a regular file; `dir` an empty directory, or
+    /// with `recursive` a directory and everything in it.
     #[serde(default)]
     kind: EntryKind,
+    /// With kind `dir`: remove the directory and everything beneath it
+    /// (`rm -r`, op `dir.remove_tree`). Operators only (a grant is refused,
+    /// `forbidden_by_grant`). Every entry is judged first and one refused
+    /// entry removes nothing. Refused with kind `file` and with `read_sha256`.
+    #[serde(default)]
+    recursive: bool,
     /// The sha256 from your last read of the file (optional): the removal is
     /// refused (`stale_read`) if the file no longer has that content. Omit to
     /// remove whatever the file holds, which is the only form for a redacted
@@ -3923,17 +3930,25 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_remove",
-        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
+        description = "Remove a regular file or a directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
-                       (rolling back is manual). Takes the project lock and a `pre-` snapshot \
-                       first, as a write does. Refuses a secret path (homelab_secret_delete \
-                       deletes a secret). kind `file` (default, op \
+                       (rolling back is manual; `snapshot` null with a `no_snapshot_backend` \
+                       warning means there is none). Takes the project lock and a `pre-` \
+                       snapshot first, as a write does. Refuses a secret path \
+                       (homelab_secret_delete deletes a secret). kind `file` (default, op \
                        file.remove): refuses a file with more than one hard link, a symlink and \
                        a directory; with read_sha256 the file must still have that content \
                        (`stale_read` otherwise). kind `dir` (op dir.remove): a directory with \
                        any entry is refused (`conflict`, reason `not_empty`), as are a project \
                        directory holding a compose file and a mountpoint; read_sha256 is \
-                       refused."
+                       refused. kind `dir` with recursive (op dir.remove_tree, operators only): \
+                       the directory and everything in it, the approval showing how many \
+                       entries and bytes go. Every entry is judged first, and one refused (a \
+                       secret, a blocked path, a hard-linked file, a nested mount or dataset, a \
+                       policy root, past the entry or depth bound) removes nothing, the \
+                       refusals listed in the error's `refusals`; a symlink is removed as the \
+                       link, never followed. The response's `entries` and `bytes` say what \
+                       went."
     )]
     async fn homelab_file_remove(
         &self,
@@ -3941,6 +3956,9 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         // The op follows from `kind`, checked before anything is resolved.
         match p.kind {
+            EntryKind::File if p.recursive => Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "`recursive` is valid for kind dir only".to_string(),
+            })),
             EntryKind::File => self.remove_file_kind(p).await,
             EntryKind::Dir if p.read_sha256.is_some() => {
                 Json(ToolOutput::err(&HlError::InvalidInput {
@@ -3949,7 +3967,69 @@ impl HomelabServer {
                         .to_string(),
                 }))
             }
+            EntryKind::Dir if p.recursive => self.remove_tree_kind(p).await,
             EntryKind::Dir => self.remove_dir_kind(p).await,
+        }
+    }
+
+    /// `homelab_file_remove` of a directory and everything in it
+    /// (`dir.remove_tree`). The target is resolved and authorized gathering
+    /// its approvals; the helper's dry run then counts what would go, and the
+    /// one approval asked shows that count beside the rest. The removal
+    /// itself judges every entry again, under the lock.
+    async fn remove_tree_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = "dir.remove_tree";
+        let result: Result<Value, HlError> = async {
+            let principal = Self::caller()?;
+            let address = file_address(&p.service, &p.root, &p.node)?;
+            let (inv, resolved) = approval::deferring(self.file_target(
+                &principal,
+                OP,
+                &address,
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            ))
+            .await?;
+            let size = self.preview_dir_tree_of(&resolved).await?;
+            let mut target = serde_json::Map::new();
+            target.insert("node".into(), json!(resolved.node));
+            if let Some(project) = &resolved.project {
+                target.insert("project".into(), json!(project.as_str()));
+            }
+            target.insert("path".into(), json!(resolved.path));
+            target.insert("kind".into(), json!("dir"));
+            target.insert("recursive".into(), json!(true));
+            target.insert(approval::summary::TREE_ENTRIES.into(), json!(size.entries));
+            target.insert(approval::summary::TREE_BYTES.into(), json!(size.bytes));
+            self.require_approval(
+                &principal,
+                approval::ApprovalRequest {
+                    tool: "homelab_file_remove".to_string(),
+                    op: OP.to_string(),
+                    target_label: "Target",
+                    target,
+                    reasons: Vec::new(),
+                },
+            )
+            .await?;
+            self.settle_approval(&principal).await?;
+            let holder = write_holder(HolderTool::Mcp, OP, p.reason.as_deref());
+            let (change, size) = self.remove_dir_tree_of(&inv, &resolved, holder).await?;
+            let changelog = self
+                .log_file_change(OP, &resolved.node, &resolved.path, &p.reason, p.changelog)
+                .await;
+            Ok(change_json(
+                &resolved.node,
+                json!({ "path": resolved.path, "entries": size.entries, "bytes": size.bytes }),
+                &change,
+                changelog,
+            ))
+        }
+        .await;
+        match result {
+            Ok(v) => Json(ToolOutput::ok(v)),
+            Err(e) => Json(ToolOutput::err(&e)),
         }
     }
 
@@ -15258,6 +15338,7 @@ nodes:
                 node: Some("box4".into()),
                 path: path.into(),
                 kind: EntryKind::File,
+                recursive: false,
                 read_sha256: sha.map(str::to_string),
                 reason: None,
             }
@@ -15810,6 +15891,135 @@ nodes:
                 .homelab_file_remove(Parameters(rmdir("gone")))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        fn rmtree(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                recursive: true,
+                ..rmdir(path)
+            }
+        }
+
+        /// A recursive removal asks once, and what it asks shows how many
+        /// entries and bytes go (the helper's dry run). Declined, nothing is
+        /// removed; approved, the tree is gone and the response counts it.
+        #[tokio::test]
+        async fn file_remove_recursive_asks_with_the_count_and_size() {
+            use approval::elicit::Answer;
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("conf/sub")).unwrap();
+            std::fs::write(n.app("conf/sub/b.txt"), "0123456789").unwrap();
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Declined],
+                n.server.homelab_file_remove(Parameters(rmtree("conf"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(
+                asked[0].starts_with("Remove directory ")
+                    && asked[0].contains("and everything in it"),
+                "{}",
+                asked[0]
+            );
+            // a.yml (5 bytes), sub, sub/b.txt (10 bytes).
+            assert!(
+                asked[0].contains("removes 3 entries beneath it, 15 bytes"),
+                "{}",
+                asked[0]
+            );
+            assert!(n.app("conf/sub/b.txt").exists());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Approved],
+                n.server.homelab_file_remove(Parameters(rmtree("conf"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(out.0["entries"], 3, "{}", out.0);
+            assert_eq!(out.0["bytes"], 15, "{}", out.0);
+            assert_eq!(out.0["before"]["kind"], "dir");
+            assert!(!n.app("conf").exists());
+            let ops: Vec<String> = n
+                .helper
+                .sessions()
+                .iter()
+                .map(|s| s.params.holder.op.clone())
+                .collect();
+            assert_eq!(ops, ["dir.remove_tree"]);
+        }
+
+        /// `recursive` goes with kind `dir` alone and never with a read hash:
+        /// refused before anything is resolved or locked.
+        #[tokio::test]
+        async fn file_remove_recursive_checks_its_arguments_first() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            for p in [
+                FileRemoveParams {
+                    recursive: true,
+                    ..rm("conf/a.yml", None)
+                },
+                FileRemoveParams {
+                    read_sha256: Some("0".repeat(64)),
+                    ..rmtree("conf")
+                },
+            ] {
+                let Json(out) = n.server.homelab_file_remove(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            assert!(!n.ran("path.resolve"));
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        /// A refused entry anywhere in the tree removes nothing, and the
+        /// error lists it.
+        #[tokio::test]
+        async fn file_remove_recursive_of_a_tree_with_a_secret_removes_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("data")).unwrap();
+            std::fs::write(n.app("data/x"), "x").unwrap();
+            std::fs::write(n.app("data/id_ed25519"), "k").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rmtree("data")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(out.0.to_string().contains("secret_name"), "{:?}", out.0);
+            assert!(n.app("data/x").exists() && n.app("data/id_ed25519").exists());
+        }
+
+        /// No grant can hold `dir.remove_tree`, so a grant that may remove
+        /// files and empty directories of the project is still refused a
+        /// recursive removal, before anything is resolved.
+        #[tokio::test]
+        async fn file_remove_recursive_is_forbidden_to_a_grant() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let g = grant_with(json!({"allow": [{"ops": ["file.remove", "dir.remove"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) =
+                principal::scope(g, n.server.homelab_file_remove(Parameters(rmtree("conf")))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["dir.remove_tree"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+                .is_err(),
+                "dir.remove_tree is ungrantable"
+            );
         }
 
         /// A rename's audit row names both paths, not only the destination.
@@ -26102,8 +26312,7 @@ nodes:
                 // Each op on a rule of the kind it resolves to (an op may
                 // narrow its tool's kinds, `ops::ToolOps::op_kinds`).
                 let rules: Vec<Value> = e
-                    .ops
-                    .iter()
+                    .grantable_ops()
                     .filter_map(|op| {
                         on_node_z(e.kinds_of(op)[0]).map(|t| json!({"ops": [op], "target": t}))
                     })

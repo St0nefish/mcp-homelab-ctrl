@@ -161,6 +161,17 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "always-file-remove-recursive",
+            target(
+                "homelab_file_remove",
+                "dir.remove_tree",
+                json!({"node": "box1", "project": "web", "path": "/tank/apps/web/cache",
+                       "kind": "dir", "recursive": true, "entries": 1342,
+                       "bytes": 48_731_022}),
+                vec![Reason::AlwaysTool],
+            ),
+        ),
+        (
             "new-items-compose-up",
             target(
                 "homelab_compose",

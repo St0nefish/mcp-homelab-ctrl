@@ -21,7 +21,7 @@ disallowed-methods = [
     { path = "std::fs::create_dir_all", reason = "mkdirat on a resolved parent (fsops::create)" },
     { path = "std::fs::remove_file", reason = "unlinkat on a resolved parent" },
     { path = "std::fs::remove_dir", reason = "unlinkat(AT_REMOVEDIR) on a resolved parent" },
-    { path = "std::fs::remove_dir_all", reason = "never: no recursive delete exists in the helper" },
+    { path = "std::fs::remove_dir_all", reason = "never: dir.remove_tree judges every entry, then unlinks beneath resolved fds" },
     { path = "std::fs::rename", reason = "renameat2(RENAME_NOREPLACE) on resolved parents" },
     { path = "std::fs::copy", reason = "no path-taking copies" },
     { path = "std::fs::hard_link", reason = "linkat on resolved fds" },

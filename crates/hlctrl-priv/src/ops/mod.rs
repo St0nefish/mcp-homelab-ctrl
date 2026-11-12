@@ -21,6 +21,7 @@ pub mod path;
 pub mod policy;
 pub mod proc;
 pub mod project;
+pub mod remove_tree;
 pub mod sanoid;
 pub mod scrub;
 pub mod secret;
@@ -111,6 +112,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     meta::register(d, rt);
     path::register(d, rt);
     dir_rename::register(d, rt);
+    remove_tree::register(d, rt);
     file::register(d, rt);
     secret::register(d, rt);
     scrub::register(d, rt);

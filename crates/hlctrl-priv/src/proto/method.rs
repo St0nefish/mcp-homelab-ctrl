@@ -53,6 +53,7 @@ methods! {
     DirList => "dir.list",
     DirCreate => "dir.create",
     DirRemove => "dir.remove",
+    DirRemoveTree => "dir.remove_tree",
     DirRename => "dir.rename",
     FileRead => "file.read",
     FileWrite => "file.write",
@@ -209,6 +210,7 @@ impl Method {
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRemoveTree
             | Method::DirRename
             | Method::FileWrite
             | Method::FileAttrs
@@ -268,6 +270,7 @@ impl Method {
             | Method::DirList
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRemoveTree
             | Method::DirRename
             | Method::FileRead
             | Method::FileWrite
@@ -426,6 +429,7 @@ mod tests {
             Method::HelperUpdate,
             Method::FileWrite,
             Method::FileAttrs,
+            Method::DirRemoveTree,
             Method::SecretSet,
             Method::SecretGenerate,
             Method::SecretCopy,

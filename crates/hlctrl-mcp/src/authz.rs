@@ -973,7 +973,7 @@ impl HomelabServer {
     /// root-addressed form names no service, so the check is on the project
     /// the path resolved into). A mutating op (`file.edit`, `file.write`,
     /// `file.attrs`, `file.remove`, `file.rename`, `dir.create`,
-    /// `dir.remove`) there is refused for a grant (`self_target`) and asks an
+    /// `dir.remove`, `dir.remove_tree`) there is refused for a grant (`self_target`) and asks an
     /// admin's approval (trigger `self_target`): the project's compose file,
     /// `.env` and `secrets/` decide what this server runs with. A read
     /// (`file.read`, `file.list`) is refused, for every caller, only inside
@@ -2763,6 +2763,27 @@ impl HomelabServer {
         auth.require("dir.remove")?;
         let entry = node_entry(inv, &auth.node)?;
         file_remove::remove_dir(self.runner.as_ref(), entry, auth, holder).await
+    }
+
+    /// What `dir.remove_tree` of `auth` would take: the helper's dry run,
+    /// which removes nothing.
+    pub(crate) async fn preview_dir_tree_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+    ) -> Result<file_remove::TreeSize, HlError> {
+        auth.require("dir.remove_tree")?;
+        file_remove::preview_dir_tree(self.runner.as_ref(), auth).await
+    }
+
+    pub(crate) async fn remove_dir_tree_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        holder: Holder,
+    ) -> Result<(file_remove::Change, file_remove::TreeSize), HlError> {
+        auth.require("dir.remove_tree")?;
+        let entry = node_entry(inv, &auth.node)?;
+        file_remove::remove_dir_tree(self.runner.as_ref(), entry, auth, holder).await
     }
 
     pub(crate) async fn create_dir_of(

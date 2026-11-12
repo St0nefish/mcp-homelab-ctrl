@@ -62,8 +62,7 @@ fn grantable_ops() -> String {
             format!(
                 "- `{}`: {} (resolves to: {})",
                 e.tool,
-                e.ops
-                    .iter()
+                e.grantable_ops()
                     .map(|o| format!("`{o}`"))
                     .collect::<Vec<_>>()
                     .join(", "),

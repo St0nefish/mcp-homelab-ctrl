@@ -81,7 +81,7 @@ fn op_schema(m: Method) -> Value {
         ops::MetaHello, ops::MetaPolicyGet, ops::PolicySync, ops::HelperUpdate,
         ops::HelperUpdateStatus, ops::LockSession, ops::LockStatus,
         fs_ops::PathResolve, fs_ops::PathStat, fs_ops::DirList, fs_ops::DirCreate,
-        fs_ops::DirRemove, fs_ops::DirRename, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
+        fs_ops::DirRemove, fs_ops::DirRemoveTree, fs_ops::DirRename, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,
         fs_ops::SecretEnvSet, fs_ops::SecretGenerate, fs_ops::SecretCopy, fs_ops::SecretList,
         fs_ops::SecretDelete, fs_ops::SecretScrub, fs_ops::SecretDirEnsure,
