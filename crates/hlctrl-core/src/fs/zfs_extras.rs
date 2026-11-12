@@ -185,6 +185,11 @@ pub struct VolumeResolution {
     /// is read and nothing is hidden from one. A dataset the policy denies is
     /// an error, never a quiet `None`.
     pub hidden: usize,
+    /// The owning dataset's mountpoint, when the helper reported one.
+    pub mountpoint: Option<String>,
+    /// Set when the path is inside the dataset's `.zfs/snapshot/<s>`: the
+    /// snapshot `<dataset>@<s>` it reads from.
+    pub snapshot: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +428,7 @@ impl ZfsExtras for ZfsManager {
             .await
             .map_err(|e| FsError::zfs_call(&context, e))?;
         let path_ref = policy
-            .path_ref(&norm)
+            .path_ref_for_read(&norm)
             .map_err(|e| FsError::zfs_call(&context, e))?;
         let r = client
             .call::<ZfsResolvePath>(&ZfsResolvePathParams {
@@ -448,6 +453,8 @@ impl ZfsExtras for ZfsManager {
         Ok(VolumeResolution {
             volume: Some(ds.to_string()),
             hidden: 0,
+            mountpoint: r.mountpoint,
+            snapshot: r.snapshot.map(|s| s.to_string()),
         })
     }
 }

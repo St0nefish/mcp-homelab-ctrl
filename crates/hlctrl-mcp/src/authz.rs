@@ -3379,6 +3379,26 @@ impl HomelabServer {
         node_ops::docker_image_ls(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &auth.0).await
     }
 
+    /// `node.dataset_for_path` on the authorized node: the dataset that owns
+    /// `path`, judged as the principal's role would read the path.
+    pub(crate) async fn dataset_for_path_on(
+        &self,
+        auth: &Authorized<Node>,
+        path: &str,
+    ) -> Result<hlctrl_core::fs::dataset_owner::DatasetOwner, HlError> {
+        auth.require("node.dataset_for_path")?;
+        let inv = self.load_inventory().await?;
+        hlctrl_core::fs::dataset_owner::dataset_for_path(
+            std::sync::Arc::clone(&self.runner),
+            &inv,
+            &self.cfg,
+            auth.caller(),
+            &auth.0,
+            path,
+        )
+        .await
+    }
+
     pub(crate) async fn docker_df_on(
         &self,
         auth: &Authorized<Node>,
@@ -4085,14 +4105,21 @@ impl HomelabServer {
     /// dataset rules there sees only the datasets they cover, grouped by
     /// pool with the pool's name alone: no pool sizes, health or hidden
     /// counts. For such a grant `depth` counts from each covered prefix
-    /// (the prefix is level 0), not from the pool.
+    /// (the prefix is level 0), not from the pool; with a `parent` it counts
+    /// from the parent, which a prefix must cover. `recursive` lists every
+    /// covered dataset. The row cap applies after the grant's filter, so a
+    /// grant is never shown a truncation caused by datasets it cannot see.
     pub(crate) async fn dataset_listing(
         &self,
         gate: &ListGate,
         node: Option<&str>,
         pool: Option<&str>,
-        depth: u32,
+        scope: report::ListScope,
     ) -> Result<Value, HlError> {
+        // A `parent` names its pool.
+        let pool_of_parent = scope.parent().map(|p| p.pool().to_string());
+        let pool = pool.or(pool_of_parent.as_deref());
+        let depth = scope.depth();
         let principal = gate.principal();
         let op = gate.op;
         let named = json!({"type": "dataset_list", "node": node, "pool": pool});
@@ -4154,15 +4181,40 @@ impl HomelabServer {
                 .collect(),
             _ => Vec::new(),
         };
-        let list_depth = grant_list_depth(&prefixes, depth);
+        // A grant with only dataset rules may name only a parent a prefix
+        // covers; any other is refused like a dataset outside its scope.
+        if !node_wide
+            && let Some(parent) = scope.parent()
+            && !prefixes.iter().any(|p| p.covers(&parent.to_string()))
+        {
+            return Err(self.refuse(
+                op,
+                json!({"type": "dataset", "node": target_node, "dataset": parent.to_string()}),
+                "no dataset rule covers the parent",
+            ));
+        }
+        let cap = scope.max_rows();
+        let list_scope = if node_wide {
+            scope.clone()
+        } else {
+            // Read deep and wide enough to reach the covered datasets, then
+            // filter and cap below.
+            let widened = scope.clone().with_max_rows(report::FILTER_SCAN_ROWS);
+            if scope.parent().is_some() {
+                widened
+            } else {
+                let list_depth = grant_list_depth(&prefixes, depth);
+                widened.with_depth(list_depth)
+            }
+        };
 
-        let report = report::build_storage_report(
+        let report = report::build_storage_report_scoped(
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
             principal.caller_role(),
             Some(&target_node),
-            list_depth,
+            &list_scope,
         )
         .await;
         let mut volume = self
@@ -4202,16 +4254,23 @@ impl HomelabServer {
                 let pools: Vec<Value> = pools
                     .iter()
                     .filter_map(|p| {
-                        let datasets: Vec<&report::ZfsDatasetReport> = p
+                        // Depth below a prefix applies to a pool listing
+                        // only; a `parent` or `recursive` listing is
+                        // bounded by the core scope, then by the prefixes.
+                        let by_prefix_depth = scope.parent().is_none() && !scope.recursive();
+                        let mut datasets: Vec<&report::ZfsDatasetReport> = p
                             .datasets
                             .iter()
                             .filter(|d| match depth_below_prefix(&prefixes, &d.name) {
-                                Some(below) if below > depth => false,
+                                Some(below) if by_prefix_depth && below > depth => false,
                                 _ => gate.keep(&dataset_of(&target_node, &d.name)),
                             })
                             .collect();
-                        (!datasets.is_empty())
-                            .then(|| json!({"name": p.name, "datasets": datasets}))
+                        let truncated = p.truncated || datasets.len() > cap;
+                        datasets.truncate(cap);
+                        (!datasets.is_empty()).then(
+                            || json!({"name": p.name, "datasets": datasets, "truncated": truncated}),
+                        )
                     })
                     .collect();
                 Ok(json!({

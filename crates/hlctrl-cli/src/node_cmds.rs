@@ -1302,6 +1302,21 @@ pub enum RuntimeCmd {
         yes: bool,
     },
 
+    /// Show which ZFS dataset owns an absolute path on a node (read-only):
+    /// the inverse of a dataset's mountpoint.
+    ///
+    /// The MCP tool `homelab_dataset_for_path`, with the same JSON answer:
+    /// `dataset` (null when the path is not on a ZFS dataset), `mountpoint`,
+    /// `relative_path` and, under `.zfs/snapshot/<s>`, `snapshot`. The path
+    /// must be at or under one of the node's policy roots. ZFS nodes only.
+    #[command(name = "dataset-for-path")]
+    DatasetForPath {
+        /// The inventory node the path is on.
+        node: String,
+        /// An absolute path on that node.
+        path: String,
+    },
+
     /// List the docker volumes on a node (read-only): driver, compose
     /// project and volume labels, the containers that mount each (stopped
     /// ones too) and whether it is an orphan.
@@ -3081,6 +3096,19 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             Ok(body)
         }
 
+        RuntimeCmd::DatasetForPath { node, path } => {
+            let out = hlctrl_core::fs::dataset_owner::dataset_for_path(
+                Arc::clone(&env.runner),
+                env.inv,
+                env.cfg,
+                CallerRole::Admin,
+                &node,
+                &path,
+            )
+            .await?;
+            Ok(with_node(&node, &out))
+        }
+
         RuntimeCmd::DockerVolumes {
             node,
             orphans_only,
@@ -4341,6 +4369,38 @@ mod tests {
             assert_eq!(body["capability"], capability);
         }
         assert!(h.logged().is_empty(), "the helper was never asked");
+    }
+
+    /// `dataset-for-path` prints the tool's answer: the owning dataset, its
+    /// mountpoint and the path relative to it; a path off ZFS gives a null
+    /// dataset, and the helper is asked as the admin.
+    #[tokio::test]
+    async fn dataset_for_path_prints_the_owner_and_the_relative_path() {
+        let h = zfs_helper();
+        h.on::<hlctrl_core::priv_client::proto::zfs_ops::ZfsResolvePath, _>(|p| {
+            assert_eq!(p.path.rel.to_string(), "web/conf");
+            Ok(
+                hlctrl_core::priv_client::proto::zfs_ops::ZfsResolvePathResult {
+                    dataset: Some(
+                        hlctrl_core::priv_client::proto::zfs_ops::Dataset::parse("pool/docker/web")
+                            .unwrap(),
+                    ),
+                    snapshot: None,
+                    mountpoint: Some("/pool/docker/web".into()),
+                },
+            )
+        });
+        let out = run_cmd(
+            &h,
+            &["dataset-for-path", "box4", "/pool/docker/web/conf"],
+            &never_asked,
+        )
+        .await
+        .expect("resolves");
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["dataset"], "pool/docker/web");
+        assert_eq!(out["mountpoint"], "/pool/docker/web");
+        assert_eq!(out["relative_path"], "conf");
     }
 
     #[tokio::test]

@@ -44,6 +44,7 @@ decided.
 | `quotas`             | yes | no    | no        | (a `quota` property set through `homelab_dataset_set`) |
 | `share`              | yes | no    | no        | `homelab_dataset_share` |
 | `retention`          | yes | no    | no        | `homelab_sanoid_get/set/remove` |
+| `owning_dataset`     | yes | no    | no        | `homelab_dataset_for_path` |
 
 Compose, files, docker, logs, status, inspect, secrets, locks and the
 changelog are not capabilities: they work on every filesystem.

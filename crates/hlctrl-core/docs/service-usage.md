@@ -575,6 +575,15 @@ name, judged here.
     `sharenfs` (a tuning property such as `compression` or `atime` is allowed), and a
     create whose mountpoint, given or
     inherited, is where those files are is refused (`helper_integrity`).
+- Finding datasets (**both**): `homelab_dataset_list` lists only the immediate children
+  of each pool by default, so its row count says nothing about how many datasets exist.
+  Read each row's `child_count`: above 0, datasets lie below it. List them with `parent`
+  (that dataset and its descendants) or `recursive: true` (not with `depth`); a pool with
+  `truncated: true` was cut at the row cap, so narrow with `parent`. `masked_by_policy`
+  counts datasets the node policy hid; `0` does not mean nothing is nested. A grant sees
+  only the datasets its rules cover, recursion included. To learn which dataset a path
+  belongs to, ask `homelab_dataset_for_path` (ZFS nodes) before a destructive path or
+  dataset operation.
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares
   enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`

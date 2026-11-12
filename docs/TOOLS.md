@@ -35,7 +35,8 @@ listed to no one, operators included, when no enabled inventory node's
 `filesystem` has it: `homelab_dataset_list` needs `storage_report` (zfs or
 btrfs), dataset create, destroy and destroy preflight `datasets` and the
 snapshot tools `snapshots` (zfs or btrfs), and the rest a ZFS-only capability
-(`properties`, `rollback`, `diff`, `share`, `retention`). So an
+(`properties`, `rollback`, `diff`, `share`, `retention`, and `owning_dataset`
+for `homelab_dataset_for_path`). So an
 all-`directory` fleet is served none of them, and a btrfs-only one the
 listing, dataset create, destroy and destroy preflight, and snapshot list,
 create and destroy (§btrfs subvolumes). The
@@ -47,7 +48,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -666,11 +667,13 @@ and disagree resolve to `required`.
   - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
     inventory `filesystem` cannot serve the storage `capability` the call
     needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
-    `share`, `retention`, `storage_report`; see
+    `share`, `retention`, `storage_report`, `owning_dataset`; see
     `docs/decisions/filesystem-capabilities.md`): a dataset, snapshot or
     sanoid call naming a `directory` node, a ZFS-only call (set, share,
     rollback, diff, sanoid) naming a btrfs node or given a btrfs path, or
-    `homelab_dataset_list` on a `directory` node. With `node` and `filesystem` null, no enabled
+    `homelab_dataset_list` on a `directory` node, or `homelab_dataset_for_path`
+    (capability `owning_dataset`, ZFS only) on a btrfs or `directory` node.
+    With `node` and `filesystem` null, no enabled
     node of the inventory serves it at all. Raised before the node's helper
     is asked; nothing ran. Not retryable: only an inventory change alters it.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
@@ -1051,7 +1054,8 @@ and disagree resolve to `required`.
   `homelab_docker_volume_remove` `/name`, `/project` and the same fields under `/residual/*`;
   `homelab_dataset_list` `/pools/*/name`, `/pools/*/datasets/*/name`,
   `/pools/*/datasets/*/mountpoint`, `/filesystems/*/label`, `/mount/mount`,
-  `/mount/subvolumes/*/path`; `homelab_dataset_destroy_preflight`
+  `/mount/subvolumes/*/path`; `homelab_dataset_for_path` `/dataset`,
+  `/mountpoint`, `/relative_path`, `/snapshot`; `homelab_dataset_destroy_preflight`
   `/holders/holders/*/comm`, `/holders/holders/*/container/name`,
   `/holders/overlays/*/containers/*/name`, `/holds/*/tag`,
   `/blockers/*/comm`, `/blockers/*/container`,
@@ -1225,7 +1229,7 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
         "filesystem": "zfs",
         "capabilities": ["pre_write_snapshot", "storage_report", "datasets",
                          "properties", "snapshots", "rollback", "diff",
-                         "quotas", "share", "retention"],
+                         "quotas", "share", "retention", "owning_dataset"],
         "roles": ["media", "ai-inference", "..."], "enabled": true }
     ]
   }
@@ -2598,13 +2602,24 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
     discovers via `zpool list` — never spliced into a command — and a
     wildcard (`*`, `?`, `[`) is rejected before any SSH call is made, never
     expanded.
-  - `depth` (int, optional, default `1`) — `zfs list -d <depth>` recursion
-    depth, counted from each pool root. For a grant whose rules on the node
+  - `depth` (int, optional, default `1`) — `zfs list -d <depth>` depth,
+    counted from each pool root (or from `parent`). For a grant whose rules on the node
     are `dataset` rules it counts from each covered prefix instead
-    (§Routes and principals, *Grant enforcement*). Ignored on a btrfs-backed node, which has no
+    (§Routes and principals, *Grant enforcement*). Rows below the depth are
+    not returned, but each row's `child_count` says whether datasets lie
+    below it. ZFS only: ignored on a btrfs-backed node, which has no
     depth-limited subvolume listing.
+  - `recursive` (bool, default `false`) — list the whole subtree (`zfs list
+    -r`). It replaces `depth`: giving both is `invalid_input`. The listing
+    is capped (see `truncated`). ZFS only.
+  - `parent` (string, optional) — a dataset name: list that dataset (as the
+    first row) and its descendants instead of the pool's children, `depth`
+    counting from it. A validated dataset name; a wildcard or a malformed
+    name is `invalid_input`; with `pool` it must be inside that pool; a
+    dataset the node does not list is a node-level failure naming it. ZFS
+    only: a btrfs node refuses it.
   - At least one of `node`/`pool` is required (`invalid_input` if both are
-    omitted).
+    omitted); a `parent` names its pool, so it also suffices.
 - **Backend dispatch:** the target node's backend is read from inventory
   (`filesystem: zfs | btrfs | directory`). A `directory` node has no storage
   report: naming one is `unsupported`, before its helper is asked.
@@ -2625,16 +2640,28 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
       { "name": "tank", "size": 4000787030016, "alloc": 1000196757504,
         "free": 3000590272512, "capacity": 25, "health": "ONLINE",
         "datasets": [
-          { "name": "tank/docker", "used": 1073741824, "avail": 500000000,
-            "mountpoint": "/tank/docker",
+          { "name": "tank/docker", "child_count": 12, "used": 1073741824,
+            "avail": 500000000, "mountpoint": "/tank/docker",
             "sharenfs": { "value": "off", "source": "default" },
             "sharenfs_error": null }
         ],
-        "hidden_datasets": 0 }
+        "masked_by_policy": 0, "truncated": false }
     ],
     "hidden_pools": 0
   }
   ```
+
+  **Read `child_count`, not the row count.** The default lists only the
+  pool's immediate children, so a pool shows a handful of rows however many
+  datasets it has. `child_count` is the number of datasets below a row that
+  the listing can see (policy-masked ones are not counted); children below
+  the listed depth exist whenever it is above 0. List them with `parent` (one
+  level at a time) or `recursive`. It is computed from one whole-subtree read
+  of the pool or `parent`, so it does not depend on `depth`.
+
+  `truncated` is `true` when the pool matched more datasets than the row cap
+  allowed and `datasets` holds the first rows only; narrow with `parent` or
+  `depth`. `recursive` does not lift the cap.
 
   `pools` lists every pool on the node, unless `pool` was supplied — then it
   is narrowed to that single entry. `capacity`/`avail` are `null` (never `0`)
@@ -2653,11 +2680,13 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   reads fails that node's entry, as a failed listing would. Set it with
   `homelab_dataset_set`.
 
-  `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
+  `hidden_pools` (per node) and `masked_by_policy` (per pool) are the ZFS
   counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the
   node policy blocks is dropped from the rows and **counted** here, so a
   partial listing never reads as a complete one. They are always present and
-  are `0` when nothing was withheld. They are counts and nothing more — the
+  are `0` when nothing was withheld. `masked_by_policy` counts what the node
+  policy masked in the listed subtree only: `0` does not mean nothing lies
+  below the listed depth (that is `child_count`). They are counts and nothing more — the
   identities of hidden entries are deliberately not disclosed (the node
   policy's block lists are never returned by any tool). `hidden_pools` describes the
   node's full pool listing and is **not** rewritten when `pool` narrows the
@@ -2705,17 +2734,23 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   `hidden_subvolumes` counts the subvolumes the node's policy hid from
   `subvolumes`, on the same count-not-identities policy as
-  ZFS's `hidden_pools`/`hidden_datasets` above.
-- **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, or
-  `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
+  ZFS's `hidden_pools`/`masked_by_policy` above.
+- **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, a
+  malformed or wildcard `parent` or one outside `pool`, `recursive` together
+  with `depth`, or `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
   disabled), `not_found` (a `pool`-only lookup matches no node, or a `pool`
   given alongside `node` doesn't exist on that node), `ambiguous`
   (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
   matches two or more nodes), plus `unreachable`, or `helper`/`fs` for a
   failed node-helper op, on the resolved node.
 - **Op key:** `dataset.list`.
-- **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n>]`
-  builds the same per-node report (`fs::report::build_storage_report`).
+- **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n> |
+  --recursive] [--parent <dataset>]` builds the same per-node report
+  (`fs::report::build_storage_report_scoped`); the scope is parsed by the
+  tool's own `ListScope`, so `--recursive` with `--depth`, a wildcard
+  `--parent` or one outside `--pool` is refused identically. The table shows
+  `(N below)` after a row with `child_count` above 0 and a line when a pool
+  is truncated.
   `--pool` follows the tool's `pool` rules: it resolves the pool to its node,
   a wildcard is refused, it is `invalid_input` on a btrfs node, and `--node`
   given alongside it filters that node's pools (`not_found` when that node
@@ -2724,6 +2759,37 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   neither `--node` nor `--pool` is given), each shaped as the tool's answer,
   and a node that fails is carried as that entry's `{"status": "error",
   "message"}`; the tool answers for one node and fails the call instead.
+
+### `homelab_dataset_for_path`
+
+Which ZFS dataset owns an absolute path on a node: the inverse of a
+dataset's mountpoint. **Read-only**, no approval flag, no `reason`. One
+`zfs.resolve_path` helper call (the path's device in the node's mount
+table), asked as the caller's role: a path that role could not read is
+refused as reading it would be. Use it before a destructive path or dataset
+operation to learn what the path belongs to.
+
+- **Args:** `node` (string), `path` (string, absolute, at or under one of the
+  node's policy roots; `..` and wildcards are `invalid_input`).
+- **Returns:**
+
+  ```json
+  { "node": "box4", "path": "/tank/docker/web/conf/x.yml",
+    "dataset": "tank/docker/web", "mountpoint": "/tank/docker/web",
+    "relative_path": "conf/x.yml", "snapshot": null }
+  ```
+
+  `dataset` is `null` (and `mountpoint`, `relative_path` too) when the path
+  is not on a ZFS dataset. `relative_path` is empty at the mountpoint.
+  `snapshot` is `<dataset>@<s>` for a path under `.zfs/snapshot/<s>`.
+- **Errors:** `invalid_input` (path), `unknown_node`, `denied` (the path is
+  beneath none of the node's roots, or its owning dataset is masked by the
+  node policy; the dataset is not named), `unsupported` (+`capability`
+  `owning_dataset`) on a btrfs or `directory` node, plus `unreachable` or
+  `helper`/`fs` for a failed helper op.
+- **Op key:** `node.dataset_for_path` (a `node` target; a grant needs a `node`
+  rule, and the helper judges the path as a tenant). Approval mode `never`.
+- **CLI.** `hlctrl dataset-for-path <node> <path>` answers with the same JSON.
 
 ### `homelab_dataset_destroy_preflight`
 
@@ -7411,11 +7477,15 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   counted from each covered prefix rather than from the pool: the prefix
   is level 0, so the default `1` shows the prefix and its direct children
   (a dataset covered by several prefixes counts from the one nearest the
-  pool). The pool is listed as deep as the deepest prefix plus `depth`, at
-  most 16 levels unless `depth` itself asks for more. They are grouped by
+  pool). They are grouped by
   pool under the pool's name alone:
-  `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets"}]}`,
-  without pool sizes, health, capacity or the guard's `hidden_*` counts. A
+  `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets",
+  "truncated"}]}`, without pool sizes, health, capacity or the guard's
+  `masked_by_policy` / `hidden_pools` counts. `recursive` lists every covered
+  dataset; a `parent` must be covered by one of the grant's prefixes (any
+  other is `forbidden_by_grant`, not named) and `depth` then counts from it.
+  The row cap applies after the grant's filter, and `child_count` counts
+  datasets under the row, all of which the same prefix covers. A
   btrfs node, or a node or pool no rule could cover, is
   `forbidden_by_grant`.
 - **Infrastructure issues.** A grant may label an issue (`node`) only with a
@@ -7661,6 +7731,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
 | `homelab_snapshot_create` | `snapshot.create`, `snapshot.hold` | dataset | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy`, `snapshot.release` | dataset | yes |
+| `homelab_dataset_for_path` | `node.dataset_for_path` | node | yes (a `node` rule only) |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
 | `homelab_docker_volumes` | `docker.volume_ls` | node | no (operator only) |

@@ -170,6 +170,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_snapshot_destroy", Always),
         ("homelab_docker_usage", Never),
         ("homelab_docker_image_prune", Always),
+        ("homelab_dataset_for_path", Never),
         ("homelab_docker_volumes", Never),
         ("homelab_docker_volume_remove", Always),
         ("homelab_helper_status", Never),

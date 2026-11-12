@@ -650,7 +650,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   helper (counted in `env_withheld`), every known secret value in the rest
   is scrubbed, and the controller masks what remains by name and shape. No
   exec.
-- `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
+- `homelab_dataset_list` — enumerate ZFS datasets (with `child_count`, `recursive`, `parent`) or btrfs subvolumes on one node.
+- `homelab_dataset_for_path` — the ZFS dataset that owns an absolute path.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')

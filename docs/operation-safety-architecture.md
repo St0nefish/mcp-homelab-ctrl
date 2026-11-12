@@ -379,7 +379,8 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_check` | `compose.ps`, `docker.container_inspect`, `docker.image_inspect`; registry manifests are fetched by the controller | read |
 | `homelab_logs` | container logs from `docker.ps` (resolution) and `docker.logs`; or, for history and filtered reads, `docker.ps` and then a controller-side read of Loki. Host journals (no service) are read from Loki alone. Loki is queried by the controller over HTTP, read-only, from typed selectors; it involves no helper op | read |
 | `homelab_inspect` | `docker.ps` (resolution), `docker.container_detail`, `meta.policy_get` (the env's redaction rule, only when a value is shown whole) | read |
-| `homelab_dataset_list` | `zfs.pools`, `zfs.list`, `btrfs.*` reads, `meta.policy_get` | read |
+| `homelab_dataset_list` | `zfs.pools`, `zfs.list` (the whole subtree of the pool or `parent`, for `child_count`), `zfs.get`, `btrfs.*` reads, `meta.policy_get` | read |
+| `homelab_dataset_for_path` | `meta.policy_get`, `zfs.resolve_path` (judged as the caller's role) | read |
 | `homelab_file_read` | `path.resolve`, `file.read`; a directory listing `dir.list`; addressed by `root` in a projects root, `compose.discover` for the enclosing project | read |
 | `homelab_file_edit`, `homelab_file_write` | read: `path.resolve`, `file.read`; for a compose file `compose.locate`, `compose.config{candidate}`. Write, in a session on the project: `zfs.resolve_path`, `zfs.snapshot` (or `btrfs.subvolume_show`, `btrfs.snapshot`), `compose.config{candidate}` again, `file.write`, `file.attrs` for differing attributes | reversible |
 | `homelab_file_attrs` | session: snapshot as above, `file.attrs` | reversible |

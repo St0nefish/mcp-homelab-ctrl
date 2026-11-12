@@ -83,6 +83,12 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/mount/subvolumes/*/path",
         ],
     ),
+    // The owning dataset, its mountpoint and snapshot, as the node reports
+    // them.
+    (
+        "homelab_dataset_for_path",
+        &["/dataset", "/mountpoint", "/relative_path", "/snapshot"],
+    ),
     // The processes and containers holding the dataset (ZFS: `holders`, and
     // the holder and overlay blockers; btrfs: the namespace, open-reference
     // and project-directory blockers), and the hold tags.
@@ -691,12 +697,14 @@ mod tests {
                     health: s("ONLINE"),
                     datasets: vec![ZfsDatasetReport {
                         name: s("tank/web"),
+                        child_count: 0,
                         used: 1,
                         avail: None,
                         mountpoint: s("/tank/web"),
                         sharenfs: Sharenfs::Absent,
                     }],
-                    hidden_datasets: 0,
+                    masked_by_policy: 0,
+                    truncated: false,
                 }],
                 hidden_pools: 0,
             },

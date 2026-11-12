@@ -500,6 +500,17 @@ pub const TOOL_OPS: &[ToolOps] = &[
         entry("homelab_dataset_list", &["dataset.list"], Dataset, true),
         Capability::StorageReport,
     ),
+    // Which dataset owns a path: a node-level read, since the path is not
+    // yet a dataset when it is asked.
+    needs(
+        entry(
+            "homelab_dataset_for_path",
+            &["node.dataset_for_path"],
+            Node,
+            true,
+        ),
+        Capability::OwningDataset,
+    ),
     needs(
         entry(
             "homelab_dataset_destroy_preflight",
@@ -1141,6 +1152,7 @@ mod tests {
                 op.starts_with("dataset.")
                     || op.starts_with("snapshot.")
                     || op.starts_with("sanoid.")
+                    || *op == "node.dataset_for_path"
             });
             assert_eq!(e.fs_need.is_some(), storage_op, "{}", e.tool);
             for op in e.ops {

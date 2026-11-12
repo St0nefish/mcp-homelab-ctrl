@@ -866,7 +866,7 @@ struct CheckParams {
     registry: bool,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct DatasetListParams {
     /// Restrict to a single node by name (optional if `pool` is given —
     /// then the node is resolved from the pool instead).
@@ -880,11 +880,24 @@ struct DatasetListParams {
     /// than silently ignored.
     #[serde(default)]
     pool: Option<String>,
-    /// `zfs list -d <depth>` recursion depth (default 1 — immediate
-    /// children of each pool). Ignored on a btrfs-backed node, which has no
-    /// depth-limited subvolume listing.
+    /// `zfs list -d <depth>` depth below each pool, or below `parent`
+    /// (default 1: immediate children). Rows deeper than `depth` are not
+    /// listed, but every row's `child_count` says whether datasets lie
+    /// below it. Cannot be combined with `recursive`. ZFS only: ignored on a
+    /// btrfs-backed node, which lists every subvolume.
     #[serde(default)]
     depth: Option<u32>,
+    /// List the whole subtree (`zfs list -r`) instead of `depth` levels.
+    /// Cannot be combined with `depth` (`invalid_input`). Capped; a pool
+    /// with more rows than the cap reports `truncated: true`. ZFS only.
+    #[serde(default)]
+    recursive: bool,
+    /// A dataset name: list this dataset and its descendants instead of
+    /// the pool's, `depth` counting from it. With `pool` it must be inside
+    /// that pool. Wildcards are refused; an unknown dataset is `not_found`.
+    /// ZFS only (a btrfs node refuses it).
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2092,6 +2105,14 @@ struct HelperUpdateParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetForPathParams {
+    /// The inventory node the path is on.
+    node: String,
+    /// An absolute path on that node, at or under one of its policy roots.
+    path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HelperStatusParams {
     /// The inventory node to ask.
     node: String,
@@ -2684,9 +2705,19 @@ impl HomelabServer {
     #[tool(
         name = "homelab_dataset_list",
         description = "List ZFS datasets or btrfs subvolumes on a node. Each ZFS dataset \
-                       carries used, avail, mountpoint and `sharenfs` ({value, source}, as \
-                       `zfs get` reports them; null when it could not be read, such as for a \
-                       dataset gone since it was listed). Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
+                       carries used, avail, mountpoint, `child_count` and `sharenfs` ({value, \
+                       source}, as `zfs get` reports them; null when it could not be read, such \
+                       as for a dataset gone since it was listed). The default lists only the \
+                       immediate children of each pool: datasets exist below the listed depth \
+                       whenever a row's `child_count` is above 0, so never count rows to \
+                       decide how many datasets a pool has. `recursive: true` lists the whole \
+                       subtree (not with `depth`); `parent` lists one dataset and its \
+                       descendants; `truncated: true` on a pool means the row cap cut the \
+                       listing (narrow with `parent`). `masked_by_policy` counts datasets the \
+                       node's policy hid (never named, never counted in `child_count`); it is \
+                       not a nesting indicator. A btrfs node lists every subvolume (no \
+                       `child_count`, `depth`, `recursive`). To find which dataset owns a path \
+                       use homelab_dataset_for_path. Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
                        (ZFS) or `btrfs filesystem show` / `btrfs filesystem usage` / `btrfs \
                        subvolume list` (btrfs) — nothing is created, destroyed, snapshotted, \
                        or mounted."
@@ -2708,15 +2739,16 @@ impl HomelabServer {
                     message: "at least one of node, pool must be supplied".to_string(),
                 });
             }
+            let scope = hlctrl_core::fs::report::ListScope::new(
+                p.depth,
+                p.recursive,
+                p.parent.as_deref(),
+                p.pool.as_deref(),
+            )?;
             let principal = Self::caller()?;
             let gate = self.list_gate(&principal, OP, json!({"node": p.node, "pool": p.pool}))?;
-            self.dataset_listing(
-                &gate,
-                p.node.as_deref(),
-                p.pool.as_deref(),
-                p.depth.unwrap_or(1),
-            )
-            .await
+            self.dataset_listing(&gate, p.node.as_deref(), p.pool.as_deref(), scope)
+                .await
         }
         .await;
         match result {
@@ -4881,6 +4913,36 @@ impl HomelabServer {
                 "destroyed": true,
                 "changelog": changelog,
             }))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_dataset_for_path",
+        description = "Which ZFS dataset owns an absolute path on a node (op \
+                       node.dataset_for_path): the inverse of a dataset's mountpoint. Returns \
+                       `dataset`, its `mountpoint`, the `relative_path` of `path` inside it \
+                       (empty at the mountpoint) and, for a path under `.zfs/snapshot/<s>`, \
+                       the `snapshot`. `dataset` is null when the path is not on a ZFS \
+                       dataset. The path must be at or under one of the node's policy roots \
+                       (`denied` otherwise) and is judged as the caller would be reading \
+                       it; a dataset the node's policy masks is `denied`, never named. ZFS \
+                       nodes only (`unsupported` on btrfs or directory nodes). Read-only; \
+                       use it before a destructive path or dataset operation to learn what \
+                       the path belongs to."
+    )]
+    async fn homelab_dataset_for_path(
+        &self,
+        Parameters(p): Parameters<DatasetForPathParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "node.dataset_for_path";
+        let result = async {
+            resolve::reject_wildcard("node", &p.node)?;
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let owner = self.dataset_for_path_on(&auth, &p.path).await?;
+            Ok(node_body(&p.node, &owner, None))
         }
         .await;
         reply(result)
@@ -13002,6 +13064,7 @@ mod tests {
                 node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13045,6 +13108,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13100,6 +13164,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13120,7 +13185,7 @@ mod tests {
 
     /// The enumeration contract end-to-end on the ZFS path: a dataset the
     /// node policy blocks is dropped from the rows, the drop is reported as
-    /// `hidden_datasets`, and the blocked name appears nowhere in the
+    /// `masked_by_policy`, and the blocked name appears nowhere in the
     /// payload.
     #[tokio::test]
     async fn dataset_list_zfs_reports_hidden_counts_without_naming_them() {
@@ -13142,6 +13207,7 @@ mod tests {
                 node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13152,7 +13218,7 @@ mod tests {
         assert_eq!(datasets.len(), 1, "the blocked dataset must be hidden");
         assert_eq!(datasets[0]["name"], "tank/docker");
         assert_eq!(
-            pools[0]["hidden_datasets"], 1,
+            pools[0]["masked_by_policy"], 1,
             "the hidden dataset must be counted, not silently dropped: {:?}",
             pools[0]
         );
@@ -13195,6 +13261,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: Some("tank".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13219,6 +13286,7 @@ mod tests {
                 node: None,
                 pool: Some("tan*".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -13247,6 +13315,7 @@ mod tests {
                 node: None,
                 pool: Some("tank".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -25523,6 +25592,7 @@ nodes:
                 "homelab_compose_baseline",
                 "homelab_compose_standards",
                 "homelab_dataset_list",
+                "homelab_dataset_for_path",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
                 "homelab_snapshot_list",
@@ -26616,6 +26686,7 @@ nodes:
                 "homelab_docker_image_prune" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_status" => json!({"node": "nodeA"}),
+                "homelab_dataset_for_path" => json!({"node": "nodeA", "path": "/pool3/test/x"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
                 "homelab_compose_run" => {
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
@@ -26680,6 +26751,7 @@ nodes:
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
                 "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
+                "homelab_dataset_for_path" => server.homelab_dataset_for_path(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
@@ -27101,6 +27173,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 }))
                 .await;
             let datasets = &out.0["pools"][0]["datasets"];
@@ -27125,6 +27198,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 })),
             )
             .await;
@@ -27134,7 +27208,7 @@ nodes:
             assert_eq!(pools.len(), 1);
             let mut keys: Vec<&String> = pools[0].as_object().unwrap().keys().collect();
             keys.sort();
-            assert_eq!(keys, ["datasets", "name"], "{}", out.0);
+            assert_eq!(keys, ["datasets", "name", "truncated"], "{}", out.0);
             let mut top: Vec<&String> = out.0.as_object().unwrap().keys().collect();
             top.sort();
             assert_eq!(top, ["backend", "node", "pools", "status"], "{}", out.0);
@@ -28423,6 +28497,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 })
             };
             let names = |out: &Value| -> Vec<String> {
@@ -28483,6 +28558,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth,
+                    ..Default::default()
                 })
             };
             let names = |out: &Value| -> Vec<String> {
@@ -28515,7 +28591,7 @@ nodes:
                     .keys()
                     .map(String::as_str)
                     .collect::<std::collections::BTreeSet<_>>(),
-                std::collections::BTreeSet::from(["datasets", "name"]),
+                std::collections::BTreeSet::from(["datasets", "name", "truncated"]),
                 "{}",
                 out.0
             );
@@ -28536,25 +28612,209 @@ nodes:
                 out.0
             );
 
-            // The pool was listed deep enough to reach the prefix's level
-            // plus the requested depth.
+            // The pool is always read whole (so `child_count` counts what is
+            // below a row); the depth is applied to the rows afterwards.
             let depths: Vec<_> = h
                 .calls_of(Method::ZfsList)
                 .iter()
                 .map(|c| c.params["depth"].clone())
                 .collect();
-            assert_eq!(
-                depths,
-                [
-                    json!({"exact": 3}),
-                    json!({"exact": 2}),
-                    json!({"exact": 4})
-                ]
-            );
+            assert_eq!(depths, vec![json!("recursive"); 3]);
 
             // An operator's depth still counts from the pool.
             let Json(out) = server.homelab_dataset_list(list(None)).await;
             assert_eq!(names(&out.0), ["pool3/test"], "{}", out.0);
+        }
+
+        fn list_params(
+            depth: Option<u32>,
+            recursive: bool,
+            parent: Option<&str>,
+        ) -> Parameters<DatasetListParams> {
+            Parameters(DatasetListParams {
+                node: Some("box4".into()),
+                depth,
+                recursive,
+                parent: parent.map(str::to_string),
+                ..Default::default()
+            })
+        }
+
+        fn listed(out: &Value) -> Vec<(String, u64)> {
+            out["pools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{out}"))
+                .iter()
+                .flat_map(|p| p["datasets"].as_array().unwrap().clone())
+                .map(|d| {
+                    (
+                        d["name"].as_str().unwrap().to_string(),
+                        d["child_count"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        /// The default listing names its children and counts what lies
+        /// below; `recursive` and `parent` list the rest. The operator sees
+        /// the whole pool.
+        #[tokio::test]
+        async fn dataset_list_reports_child_counts_and_lists_recursively() {
+            let (_d, server, _h) = devbox_node();
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, false, None))
+                .await;
+            assert_eq!(listed(&out.0), [("pool3/test".to_string(), 4)], "{}", out.0);
+            assert_eq!(out.0["pools"][0]["truncated"], false);
+
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, true, None))
+                .await;
+            assert_eq!(listed(&out.0).len(), 5, "{}", out.0);
+
+            let Json(out) = server
+                .homelab_dataset_list(list_params(Some(1), false, Some("pool3/test/devbox-a")))
+                .await;
+            assert_eq!(
+                listed(&out.0),
+                [
+                    ("pool3/test/devbox-a".to_string(), 2),
+                    ("pool3/test/devbox-a/data".to_string(), 1)
+                ],
+                "{}",
+                out.0
+            );
+        }
+
+        /// `recursive` with `depth`, a wildcard or foreign-pool `parent` are
+        /// refused as input before any node is asked; an unknown parent is
+        /// not an empty listing.
+        #[tokio::test]
+        async fn dataset_list_refuses_conflicting_or_malformed_scope() {
+            let (_d, server, h) = devbox_node();
+            for (depth, recursive, parent, pool) in [
+                (Some(2), true, None, None),
+                (None, false, Some("pool3/*"), None),
+                (None, false, Some("pool3/a"), Some("other")),
+                (None, false, Some("/pool3"), None),
+            ] {
+                let Json(out) = server
+                    .homelab_dataset_list(Parameters(DatasetListParams {
+                        node: Some("box4".into()),
+                        pool: pool.map(str::to_string),
+                        depth,
+                        recursive,
+                        parent: parent.map(str::to_string),
+                    }))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{parent:?}: {}", out.0);
+            }
+            assert!(h.calls().is_empty(), "nothing was asked");
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, false, Some("pool3/missing")))
+                .await;
+            assert!(out.0.get("error").is_some(), "{}", out.0);
+        }
+
+        /// A grant's recursive listing is its prefix's subtree and nothing
+        /// else, child counts included; a parent must be inside a prefix.
+        #[tokio::test]
+        async fn a_grants_recursive_and_parent_listings_stay_inside_its_prefix() {
+            let (_d, server, _h) = devbox_node();
+            let g = || grant(devbox_a(&["dataset.list"]));
+
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_dataset_list(list_params(None, true, None)),
+            )
+            .await;
+            assert_eq!(
+                listed(&out.0),
+                [
+                    ("pool3/test/devbox-a".to_string(), 2),
+                    ("pool3/test/devbox-a/data".to_string(), 1),
+                    ("pool3/test/devbox-a/data/cache".to_string(), 0)
+                ],
+                "{}",
+                out.0
+            );
+
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_dataset_list(list_params(
+                    Some(0),
+                    false,
+                    Some("pool3/test/devbox-a/data"),
+                )),
+            )
+            .await;
+            assert_eq!(
+                listed(&out.0),
+                [("pool3/test/devbox-a/data".to_string(), 1)],
+                "{}",
+                out.0
+            );
+
+            for outside in ["pool3/test", "pool3/test/devbox-a2"] {
+                let Json(out) = principal::scope(
+                    g(),
+                    server.homelab_dataset_list(list_params(None, false, Some(outside))),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{outside}: {}", out.0);
+                assert!(!out.0.to_string().contains(outside), "{}", out.0);
+            }
+        }
+
+        /// `homelab_dataset_for_path` answers for the operator and a grant
+        /// with a node rule, as that role, and a dataset-only grant is
+        /// refused.
+        #[tokio::test]
+        async fn dataset_for_path_names_the_owner_for_the_roles_that_may_ask() {
+            use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsResolvePath, _>(|_| {
+                Ok(ZfsResolvePathResult {
+                    dataset: Some(Dataset::parse("pool3/test/devbox-a").unwrap()),
+                    snapshot: None,
+                    mountpoint: Some("/pool3/docker/devbox-a".into()),
+                })
+            });
+            let params = || {
+                Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: "/pool3/docker/devbox-a/conf/x.yml".into(),
+                })
+            };
+            let Json(out) = server.homelab_dataset_for_path(params()).await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+            assert_eq!(out.0["relative_path"], "conf/x.yml");
+            assert_eq!(out.0["mountpoint"], "/pool3/docker/devbox-a");
+            let operator_call = &h.calls_of(Method::ZfsResolvePath)[0];
+            assert_eq!(operator_call.params["role"], "admin");
+
+            let node_rule = json!({"allow": [{"ops": ["node.dataset_for_path"],
+                "target": {"type": "node", "node": "box4"}}]});
+            let Json(out) =
+                principal::scope(grant(node_rule), server.homelab_dataset_for_path(params())).await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+            let tenant_call = &h.calls_of(Method::ZfsResolvePath)[1];
+            assert_ne!(tenant_call.params["role"], "admin");
+
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.list"])),
+                server.homelab_dataset_for_path(params()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+
+            let Json(out) = server
+                .homelab_dataset_for_path(Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: "relative/x".into(),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
         }
 
         /// A dataset rule's prefix must name a dataset the node lists, exactly.
