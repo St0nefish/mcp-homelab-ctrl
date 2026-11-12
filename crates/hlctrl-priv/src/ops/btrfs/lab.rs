@@ -123,7 +123,14 @@ fn lab_subvolume_lifecycle() {
     assert_eq!(listed.snapshots[0].name, snap_name);
 
     // The listing of subvolumes below the mount: the snapshot, nothing else.
-    let below = subvolumes(&env.rt, &BtrfsSubvolumesParams { mount: pref(web) }).unwrap();
+    let below = subvolumes(
+        &env.rt,
+        &BtrfsSubvolumesParams {
+            mount: pref(web),
+            role: crate::proto::Role::Admin,
+        },
+    )
+    .unwrap();
     let paths: Vec<&str> = below
         .subvolumes
         .iter()

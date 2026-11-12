@@ -47,7 +47,7 @@ use super::method::Method;
 use super::ops::{HelloResult, ProtocolRange};
 
 /// The protocol this build speaks.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 
 /// The range this build's helper advertises in `meta.hello`.
 pub const PROTOCOL_RANGE: ProtocolRange = ProtocolRange {

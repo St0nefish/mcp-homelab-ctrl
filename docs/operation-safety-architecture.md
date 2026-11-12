@@ -633,6 +633,10 @@ the snapshot and the change are separate helper calls
   then `btrfs.snapshot`, a read-only snapshot at `<subvolume>/.snapshots/pre-<slug>-<ts>`.
   A directory that is not a subvolume cannot be snapshotted, and the write is
   refused.
+- **Who it is judged for:** each lookup and snapshot carries the write's role,
+  and its path is judged as that caller's, so an admin's write to a path no
+  `fs.allow_paths` entry covers is snapshotted like any other, and a tenant's
+  lookup there is refused as its write would be.
 - **Not covered:** dataset operations (`homelab_dataset_create`, `_set`,
   `_share`), `homelab_compose` and `homelab_compose_remove`. They act
   on datasets or running state, not on files. Only the file tools and the

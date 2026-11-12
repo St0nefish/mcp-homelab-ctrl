@@ -112,7 +112,8 @@ struct Fx {
 }
 
 impl Fx {
-    /// Roots `apps` (projects; project `web`) and `data` under a tempdir;
+    /// Roots `apps` (projects; project `web`), `data` and `free` (no
+    /// `fs.allow_paths` entry covers it) under a tempdir;
     /// datasets `tank/apps` and `tank/data` allowed, `tank/data/blocked`
     /// blocked; the fake `zfs` answers `cases`.
     fn new(cases: Vec<Case>) -> Option<Fx> {
@@ -159,6 +160,7 @@ impl Fx {
         for d in [
             "apps/web",
             "data",
+            "free",
             "bin",
             "proc/self/ns",
             "locks",
@@ -211,6 +213,8 @@ roots:
     projects: true
   data:
     path: "{td}/data"
+  free:
+    path: "{td}/free"
 fs:
   allow_paths: ["{td}/apps/**", "{td}/data/**"]
   allow_datasets: ["tank/apps", "tank/data"]
@@ -2956,13 +2960,14 @@ fn resolve_path_on_a_snapshot_mount() {
     std::fs::create_dir_all(&snapdir).unwrap();
     std::fs::write(format!("{snapdir}/f"), b"x").unwrap();
     std::fs::write(fx.path("data/f"), b"x").unwrap();
-    // A path through `.zfs/snapshot` is refused by the floor before any
-    // lookup.
-    let r = fx.call(
-        "zfs.resolve_path",
-        json!({"path": {"root": "data", "rel": ".zfs/snapshot/pre-a/f"}}),
-    );
+    // A tenant's path through `.zfs/snapshot` is refused by the floor
+    // before any lookup; an admin may read there, so the lookup runs (on no
+    // ZFS mount yet: nothing).
+    let through = json!({"path": {"root": "data", "rel": ".zfs/snapshot/pre-a/f"}});
+    let r = fx.call("zfs.resolve_path", as_tenant(through.clone()));
     assert_eq!(data(&r, "rule"), "snapshot_dir", "{r}");
+    let r = fx.call("zfs.resolve_path", through);
+    assert_eq!(result(&r), &json!({}));
     // A path on a snapshot's mount reached another way (a bind of the
     // snapshot directory): the snapshot is named, not `internal`.
     fx.mounts(&[("tank/data@pre-a", &snapdir, fx.dev)]);
@@ -2974,6 +2979,95 @@ fn resolve_path_on_a_snapshot_mount() {
         result(&r),
         &json!({"dataset": "tank/data", "snapshot": "tank/data@pre-a", "mountpoint": snapdir})
     );
+}
+
+/// The pre-op snapshot of an admin's write in a root no `fs.allow_paths`
+/// entry covers (on a dataset `fs.allow_datasets` lists): the path
+/// resolves to its dataset and that dataset is snapshotted. The same resolution for a tenant is refused (closed
+/// fallthrough).
+#[test]
+fn an_admin_resolves_and_snapshots_a_path_no_allow_entry_covers() {
+    let name = format!("tank/data@pre-file.write-{TS}");
+    let Some(fx) = Fx::new(vec![
+        ttl_unset(),
+        ok(&format!("snapshot -o dredge:ttl=14d -- {name}"), ""),
+    ]) else {
+        return;
+    };
+    let mp = format!("{}/free", fx.td());
+    fx.mounts(&[("tank/data", &mp, fx.dev)]);
+    std::fs::write(fx.path("free/f"), b"x").unwrap();
+    let at = json!({"path": {"root": "free", "rel": "f"}});
+
+    let r = fx.call("zfs.resolve_path", as_tenant(at.clone()));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_paths");
+
+    let r = fx.call("zfs.resolve_path", at);
+    assert_eq!(
+        result(&r),
+        &json!({"dataset": "tank/data", "mountpoint": mp}),
+        "{r}"
+    );
+    let r = fx.call(
+        "zfs.snapshot",
+        json!({"dataset": "tank/data", "slug": "file.write"}),
+    );
+    assert_eq!(result(&r)["snapshot"], name, "{r}");
+}
+
+/// A mountpoint in a root no `fs.allow_paths` entry covers is planned for
+/// an admin's create (its tool asks first); a tenant's is refused before
+/// `zfs` runs.
+#[test]
+fn an_admin_creates_a_dataset_mounted_where_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp = format!("{td}/free/vol");
+    let mut create = ok(&format!("create -o mountpoint={mp} -- tank/data/vol"), "");
+    create.run = format!("mkdir {}", sq(&mp));
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                "get -Hp -o property,value,source -- type,mountpoint tank/data",
+                &format!("type\tfilesystem\t-\nmountpoint\t{td}/data\tlocal\n"),
+            ),
+            absent("tank/data/vol"),
+            create,
+        ],
+    );
+    fx.mounts(&[("tank/data/vol", &mp, fx.dev)]);
+    let params = json!({"dataset": "tank/data/vol", "mountpoint": mp});
+
+    let r = fx.call("zfs.create", as_tenant(params.clone()));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_paths", "{r}");
+    assert!(!fx.ran("create"), "{:?}", fx.argvs());
+
+    let r = fx.call("zfs.create", params);
+    assert_eq!(result(&r)["mountpoint"], mp, "{r}");
+}
+
+/// `zfs.diff` lists a changed path in a root no `fs.allow_paths` entry
+/// covers to an admin, and hides it from a tenant.
+#[test]
+fn diff_shows_an_admin_what_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    rewrite_script(&fx, &diff_cases(&fx, "+\tF\t{td}/free/a\n"));
+    let params = json!({"dataset": "tank/data", "from": "tank/data@golden", "to": "tank/data@now"});
+    let r = fx.call("zfs.diff", params.clone());
+    let res = result(&r);
+    assert_eq!(res["entries"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(res["hidden"], 0, "{r}");
+    let r = fx.call("zfs.diff", as_tenant(params));
+    let res = result(&r);
+    assert!(res["entries"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(res["hidden"], 1, "{r}");
 }
 
 #[test]

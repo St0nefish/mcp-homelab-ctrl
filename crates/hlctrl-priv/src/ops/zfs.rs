@@ -539,9 +539,9 @@ fn holds(
 
 /// A `zfs diff` path as the caller may see it: UTF-8, a valid absolute
 /// path, at or beneath a policy root, allowed for reading by the path policy
-/// and outside every floor that hides content (`SnapshotDir` refuses,
-/// the secret floors are write-only). `None` hides the row.
-fn diff_visible(rt: &Runtime, raw: &[u8]) -> Option<String> {
+/// for `caller` and outside every floor that hides content (`SnapshotDir`
+/// refuses a tenant, the secret floors are write-only). `None` hides the row.
+fn diff_visible(rt: &Runtime, raw: &[u8], caller: &Caller) -> Option<String> {
     let abs = NormPath::parse(std::str::from_utf8(raw).ok()?).ok()?;
     let (root, rel) = rt.roots.iter().find_map(|r| {
         is_at_or_beneath(&abs, &r.path).then(|| (r, abs.components()[r.path.depth()..].to_vec()))
@@ -551,8 +551,7 @@ fn diff_visible(rt: &Runtime, raw: &[u8]) -> Option<String> {
     } else {
         RelPath::parse(&rel.join("/")).ok()?
     };
-    // `zfs.diff` carries no role: judged for the strictest caller.
-    let c = check_abs(rt, root, abs, &rel, Operation::Read, &Caller::unasserted()).ok()?;
+    let c = check_abs(rt, root, abs, &rel, Operation::Read, caller).ok()?;
     (!c.write_only()).then(|| c.target())
 }
 
@@ -607,6 +606,7 @@ fn diff(
     }
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     dataset_check(&env.rt, d, Operation::Read)?;
+    let caller = Caller::of(&p.role);
     let zfs = env.zfs();
     diff_pair(&zfs, d, &p.from, &p.to)?;
     let cmd = argv(args::diff(zfs.zfs()?, &p.from, &p.to))?;
@@ -626,9 +626,9 @@ fn diff(
                 return LineFlow::Enough;
             }
         };
-        let path = diff_visible(&env.rt, &row.path);
+        let path = diff_visible(&env.rt, &row.path, &caller);
         let new_path = match &row.new_path {
-            Some(n) => diff_visible(&env.rt, n).map(Some),
+            Some(n) => diff_visible(&env.rt, n, &caller).map(Some),
             None => Some(None),
         };
         let (Some(path), Some(new_path)) = (path, new_path) else {
@@ -702,7 +702,7 @@ fn resolve_path(
     _ctx: &mut CallContext<'_>,
     p: ZfsResolvePathParams,
 ) -> Result<ZfsResolvePathResult, HelperError> {
-    let c = super::check(&env.rt, &p.path, Operation::Read, &Caller::unasserted())?;
+    let c = super::check(&env.rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
     let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
     let dev = DevId::from_dev_t(st.st_dev);
@@ -924,13 +924,18 @@ struct PlannedMount<'a> {
     project: Option<LockTarget>,
 }
 
-/// Check a mountpoint (§11.6): strictly beneath a root, allowed by
-/// `fs.allow_paths` for a mutation and outside the floor, with no symlink
-/// and no non-directory on its existing prefix (`zfs` creates the missing
-/// part itself, as root, following links), and, when it exists, an empty
-/// directory: a mount over a non-empty one hides what is there
-/// (`conflict`, `mountpoint_not_empty`, `data.path`).
-fn plan_mount<'a>(rt: &'a Runtime, mp: &str) -> Result<PlannedMount<'a>, HelperError> {
+/// Check a mountpoint (§11.6): strictly beneath a root, allowed for a
+/// mutation by the path policy as `caller` is judged (a tenant needs an
+/// `fs.allow_paths` entry, an admin none; a block binds both) and outside
+/// the floor, with no symlink and no non-directory on its existing prefix
+/// (`zfs` creates the missing part itself, as root, following links), and,
+/// when it exists, an empty directory: a mount over a non-empty one hides
+/// what is there (`conflict`, `mountpoint_not_empty`, `data.path`).
+fn plan_mount<'a>(
+    rt: &'a Runtime,
+    mp: &str,
+    caller: &Caller,
+) -> Result<PlannedMount<'a>, HelperError> {
     let path = NormPath::parse(mp).map_err(|e| schema("mountpoint", e.to_string()))?;
     let (root, rel) = root_for(rt, &path).ok_or_else(|| {
         denied(
@@ -940,19 +945,9 @@ fn plan_mount<'a>(rt: &'a Runtime, mp: &str) -> Result<PlannedMount<'a>, HelperE
         )
     })?;
     let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
-    // A mutation: no floor rule or path policy relaxes one for any caller,
-    // so the strictest caller judges it as any other would.
     let rel_path =
         RelPath::parse(&comps.join("/")).map_err(|e| schema("mountpoint", e.to_string()))?;
-    let project = check_abs(
-        rt,
-        root,
-        path.clone(),
-        &rel_path,
-        Operation::Mutate,
-        &Caller::unasserted(),
-    )?
-    .project;
+    let project = check_abs(rt, root, path.clone(), &rel_path, Operation::Mutate, caller)?.project;
     for i in 1..=comps.len() {
         let prefix = comps[..i].join("/");
         match open_beneath(root.fd.as_fd(), &prefix, PATH_NOFOLLOW, "mountpoint") {
@@ -1013,6 +1008,7 @@ fn target_mount<'a>(
     parent: &DatasetName,
     d: &DatasetName,
     explicit: Option<&crate::proto::zfs_ops::MountpointPath>,
+    caller: &Caller,
 ) -> Result<Option<PlannedMount<'a>>, HelperError> {
     let parent_props = get_props(
         zfs,
@@ -1032,7 +1028,7 @@ fn target_mount<'a>(
         Some(m) => Some(m.as_str().to_string()),
         None => inherited_mountpoint(&parent_props, d),
     };
-    mp.as_deref().map(|m| plan_mount(rt, m)).transpose()
+    mp.as_deref().map(|m| plan_mount(rt, m, caller)).transpose()
 }
 
 /// The mountpoint a new child of `parent` inherits: the parent's mounted
@@ -1137,8 +1133,8 @@ fn create(
     let zfs = env.zfs();
     let mut compute = || -> Result<KeySet, HelperError> {
         let mut k = keys(d, LockMode::Ex);
-        if let Some(project) =
-            target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?.and_then(|m| m.project)
+        if let Some(project) = target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref(), caller)?
+            .and_then(|m| m.project)
         {
             k.insert(project, LockMode::Ex);
         }
@@ -1147,7 +1143,8 @@ fn create(
     let _scope = rt.locker.scope_rechecked(ctx, &mut compute)?;
     // Planned again under the keys: the emptiness check holds against every
     // writer that takes the project key.
-    let plan = target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?.filter(|_| mounts);
+    let plan =
+        target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref(), caller)?.filter(|_| mounts);
     let attrs_asked = p.owner.is_some() || p.group.is_some() || p.mode.is_some();
     if plan.is_none() && attrs_asked {
         return Err(conflict(
@@ -1391,6 +1388,7 @@ fn set_mount_target<'a>(
     d: &DatasetName,
     prop: &SetProp,
     value: &str,
+    caller: &Caller,
 ) -> Result<Option<PlannedMount<'a>>, HelperError> {
     if *prop != SetProp::Native(SetNative::Mountpoint) || !value.starts_with('/') {
         return Ok(None);
@@ -1398,7 +1396,7 @@ fn set_mount_target<'a>(
     if get_one(zfs, d, prop.read_name())?.value == value {
         return Ok(None);
     }
-    plan_mount(rt, value).map(Some)
+    plan_mount(rt, value, caller).map(Some)
 }
 
 /// The mountpoint a `zfs.inherit mountpoint` of `d` moves `d` to, planned;
@@ -1409,6 +1407,7 @@ fn inherit_mount_target<'a>(
     zfs: &Zfs<'_>,
     d: &DatasetName,
     prop: &SetProp,
+    caller: &Caller,
 ) -> Result<Option<PlannedMount<'a>>, HelperError> {
     if *prop != SetProp::Native(SetNative::Mountpoint) {
         return Ok(None);
@@ -1418,8 +1417,8 @@ fn inherit_mount_target<'a>(
         return Ok(None);
     }
     match d.parent() {
-        Some(parent) => target_mount(rt, zfs, &parent, d, None),
-        None => plan_mount(rt, &format!("/{d}")).map(Some),
+        Some(parent) => target_mount(rt, zfs, &parent, d, None, caller),
+        None => plan_mount(rt, &format!("/{d}"), caller).map(Some),
     }
 }
 
@@ -1441,14 +1440,14 @@ fn set(
     }
     let mut k = keys(d, LockMode::Ex);
     if let Some(project) =
-        set_mount_target(&env.rt, &zfs, d, &p.prop, &p.value)?.and_then(|m| m.project)
+        set_mount_target(&env.rt, &zfs, d, &p.prop, &p.value, caller)?.and_then(|m| m.project)
     {
         k.insert(project, LockMode::Ex);
     }
     let _scope = env.rt.locker.scope(ctx, &k)?;
     // Planned again under the keys: the emptiness check holds against every
     // writer that takes the project key.
-    set_mount_target(&env.rt, &zfs, d, &p.prop, &p.value)?;
+    set_mount_target(&env.rt, &zfs, d, &p.prop, &p.value, caller)?;
     let before = get_one(&zfs, d, p.prop.read_name())?;
     zfs.run(&argv(args::set(zfs.zfs()?, &assign, d))?)?;
     let after = get_one(&zfs, d, p.prop.read_name())?;
@@ -1473,12 +1472,13 @@ fn inherit(
         refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
     }
     let mut k = keys(d, LockMode::Ex);
-    if let Some(project) = inherit_mount_target(&env.rt, &zfs, d, &p.prop)?.and_then(|m| m.project)
+    if let Some(project) =
+        inherit_mount_target(&env.rt, &zfs, d, &p.prop, caller)?.and_then(|m| m.project)
     {
         k.insert(project, LockMode::Ex);
     }
     let _scope = env.rt.locker.scope(ctx, &k)?;
-    inherit_mount_target(&env.rt, &zfs, d, &p.prop)?;
+    inherit_mount_target(&env.rt, &zfs, d, &p.prop, caller)?;
     let before = get_one(&zfs, d, p.prop.read_name())?;
     zfs.run(&argv(args::inherit(zfs.zfs()?, &p.prop, d))?)?;
     let after = get_one(&zfs, d, p.prop.read_name())?;
@@ -2036,7 +2036,7 @@ fn plan_rename<'a>(
     let before = get_one(zfs, from, PropName::Native(ReadProp::Mountpoint))?;
     let moves = before.value.starts_with('/') && before.source != "local";
     let mount = if moves {
-        target_mount(rt, zfs, &parent, to, None)?
+        target_mount(rt, zfs, &parent, to, None, caller)?
     } else {
         None
     };

@@ -145,7 +145,10 @@ pub async fn subvolume_uuid(
 ) -> Result<Option<String>> {
     Ok(ctx
         .client(node)?
-        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams { path: dir.clone() })
+        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+            path: dir.clone(),
+            role: ctx.caller.role_outside_projects(),
+        })
         .await?
         .map(|i| i.uuid))
 }

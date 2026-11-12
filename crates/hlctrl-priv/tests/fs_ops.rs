@@ -499,6 +499,57 @@ fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
     assert_eq!(result(&r)["hidden"], 1, "{r}");
 }
 
+/// The calls of an admin's write, edit, remove and rename in a root no
+/// `fs.allow_paths` entry covers, as the controller makes them: the
+/// pre-op lookup of the owning dataset (`zfs.resolve_path`, judged as the
+/// request's role) and the change itself. Each succeeds; the same lookup
+/// for a tenant is refused (closed fallthrough), and a block refuses it
+/// for an admin. The tempdir is on no ZFS dataset, so the lookup answers
+/// that there is none to snapshot (the snapshot itself is the `zfs` unit
+/// tests' `an_admin_resolves_and_snapshots_a_path_no_allow_entry_covers`).
+#[test]
+fn an_admin_changes_a_path_no_allow_entry_covers() {
+    let Some(fx) = Fx::new() else { return };
+    let resolve = |rel: &str| json!({"path": {"root": "other", "rel": rel}});
+
+    let r = fx.call("zfs.resolve_path", as_tenant(resolve(".")));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_paths");
+    let r = fx.call(
+        "zfs.resolve_path",
+        json!({"path": {"root": "data", "rel": "blocked/x"}}),
+    );
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+
+    // Write.
+    let r = fx.call("zfs.resolve_path", resolve("."));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.write("other", "f", b"one", json!({"absent": true}));
+    assert!(r.get("result").is_some(), "{r}");
+    // Edit.
+    let r = fx.call("zfs.resolve_path", resolve("f"));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.write("other", "f", b"two", json!({"sha256": sha(b"one")}));
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(std::fs::read(fx.path("other/f")).unwrap(), b"two");
+    // Rename.
+    let r = fx.call(
+        "file.rename",
+        json!({"from": {"root": "other", "rel": "f"}, "to": {"root": "other", "rel": "g"}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(fx.path("other/g").exists() && !fx.path("other/f").exists());
+    // Remove.
+    let r = fx.call("zfs.resolve_path", resolve("g"));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "other", "rel": "g"}, "expect": {"any": true}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(!fx.path("other/g").exists());
+}
+
 #[test]
 fn snapshot_directories_are_refused_to_a_tenant() {
     let Some(fx) = Fx::new() else { return };

@@ -368,7 +368,10 @@ async fn plan_zfs(
     };
     let client = ctx.client(&req.node)?;
     let parent = client
-        .call::<ZfsResolvePath>(&ZfsResolvePathParams { path: at(".")? })
+        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+            path: at(".")?,
+            role: ctx.caller.role_outside_projects(),
+        })
         .await?;
     let Some(parent_ds) = parent
         .dataset
@@ -384,6 +387,7 @@ async fn plan_zfs(
     let here = client
         .call::<ZfsResolvePath>(&ZfsResolvePathParams {
             path: at(project.as_str())?,
+            role: ctx.caller.role_outside_projects(),
         })
         .await;
     let exists = match here {

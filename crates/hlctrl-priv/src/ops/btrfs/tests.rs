@@ -209,6 +209,11 @@ fn kind_and<T: std::fmt::Debug>(r: Result<T, HelperError>) -> HelperError {
     r.expect_err("the op must refuse")
 }
 
+/// A grant confined to no project: the role the path policy judges closed.
+fn tenant() -> crate::proto::Role {
+    crate::proto::Role::tenant(crate::proto::role::ProjectSet::none())
+}
+
 // ---------------------------------------------------------------------------
 // Pure pieces
 // ---------------------------------------------------------------------------
@@ -350,18 +355,21 @@ fn every_op_is_unavailable_without_btrfs() {
         &fx.rt,
         &BtrfsUsageParams {
             mount: pref("data", "mnt"),
+            role: tenant(),
         },
     )));
     un(kind_and(subvolumes(
         &fx.rt,
         &BtrfsSubvolumesParams {
             mount: pref("data", "mnt"),
+            role: tenant(),
         },
     )));
     un(kind_and(subvolume_show(
         &fx.rt,
         &BtrfsSubvolumeShowParams {
             path: pref("data", "mnt"),
+            role: tenant(),
         },
     )));
     un(kind_and(snapshot(
@@ -386,6 +394,7 @@ fn usage_passes_the_resolved_mount_and_parses() {
         &fx.rt,
         &BtrfsUsageParams {
             mount: pref("data", "mnt"),
+            role: tenant(),
         },
     )
     .unwrap();
@@ -410,6 +419,7 @@ fn usage_refuses_what_the_policy_or_the_filesystem_refuses() {
             &fx.rt,
             &BtrfsUsageParams {
                 mount: pref(root, rel),
+                role: tenant(),
             },
         )
     };
@@ -446,6 +456,7 @@ fn a_failing_btrfs_is_command_failed_with_its_stderr() {
         &fx.rt,
         &BtrfsUsageParams {
             mount: pref("data", "mnt"),
+            role: tenant(),
         },
     ));
     assert_eq!(e.kind, ErrorKind::CommandFailed);
@@ -470,6 +481,7 @@ fn show_returns_the_properties() {
         &fx.rt,
         &BtrfsSubvolumeShowParams {
             path: pref("data", "mnt"),
+            role: tenant(),
         },
     )
     .unwrap()
@@ -489,6 +501,7 @@ fn show_is_null_for_a_non_subvolume_and_an_error_for_any_other_failure() {
     let Some(fx) = Fx::new(true) else { return };
     let p = BtrfsSubvolumeShowParams {
         path: pref("data", "mnt"),
+        role: tenant(),
     };
     fx.fail(
         "subvolume_show",
@@ -513,6 +526,7 @@ fn show_of_a_file_is_null_without_running_and_of_a_symlink_is_refused() {
             &fx.rt,
             &BtrfsSubvolumeShowParams {
                 path: pref("data", rel),
+                role: tenant(),
             },
         )
     };
@@ -531,6 +545,7 @@ fn show_output_without_a_uuid_is_internal() {
         &fx.rt,
         &BtrfsSubvolumeShowParams {
             path: pref("data", "mnt"),
+            role: tenant(),
         },
     ));
     assert_eq!(e.kind, ErrorKind::Internal);
@@ -551,6 +566,7 @@ fn show_works_under_snapshots_but_the_policy_still_applies() {
             &fx.rt,
             &BtrfsSubvolumeShowParams {
                 path: pref("data", rel),
+                role: tenant(),
             },
         )
     };
@@ -565,6 +581,7 @@ fn show_works_under_snapshots_but_the_policy_still_applies() {
         &fx.rt,
         &BtrfsUsageParams {
             mount: pref("data", "mnt/.snapshots/pre-web-1"),
+            role: tenant(),
         },
     ));
     assert_eq!(e.data_str("rule"), Some("snapshot_dir"));
@@ -577,6 +594,7 @@ const TOP_SHOW: &str = "/\n\tName: \t\t\t<FS_TREE>\n\tUUID: \t\t\taa\n\tSubvolum
 fn list_params() -> BtrfsSubvolumesParams {
     BtrfsSubvolumesParams {
         mount: pref("data", "mnt"),
+        role: tenant(),
     }
 }
 
@@ -713,6 +731,7 @@ fn subvolumes_refuses_a_blocked_or_missing_mount() {
             &fx.rt,
             &BtrfsSubvolumesParams {
                 mount: pref("data", rel),
+                role: tenant(),
             },
         )
     };
@@ -863,13 +882,107 @@ fn snapshot_must_be_allowed_for_the_source_and_the_new_path() {
         (e.kind, e.data_str("rule")),
         (ErrorKind::Denied, Some("block_paths"))
     );
-    // Source under a root no allow entry covers.
-    let e = kind_and(snapshot(&fx.rt, &snap_params("other", "sv"), T));
+    // A tenant's source under a root no allow entry covers (an admin's is
+    // `admin_snapshots_a_subvolume_no_allow_entry_covers`).
+    let mut tenant_params = snap_params("other", "sv");
+    tenant_params.role = tenant();
+    let e = kind_and(snapshot(&fx.rt, &tenant_params, T));
     assert_eq!(
         (e.kind, e.data_str("rule")),
         (ErrorKind::Denied, Some("allow_paths"))
     );
     assert_eq!(fx.ran(), 0);
+}
+
+/// An admin's pre-op snapshot of a subvolume in a root no `fs.allow_paths`
+/// entry covers: the subvolume is looked up and the snapshot taken (the
+/// write's tool asks the owner first). A tenant's lookup there is refused,
+/// and a block still binds an admin.
+#[test]
+fn admin_snapshots_a_subvolume_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.mkdir("canned/sv/.snapshots");
+    fx.out("subvolume_show", SHOW);
+    fx.snapshot_creates();
+    let show = |rel: &str, role: crate::proto::Role| {
+        subvolume_show(
+            &fx.rt,
+            &BtrfsSubvolumeShowParams {
+                path: pref("other", rel),
+                role,
+            },
+        )
+    };
+    let e = kind_and(show("sv", tenant()));
+    assert_eq!(
+        (e.kind, e.data_str("rule")),
+        (ErrorKind::Denied, Some("allow_paths"))
+    );
+    assert!(show("sv", crate::proto::Role::Admin).unwrap().is_some());
+    let r = snapshot(&fx.rt, &snap_params("other", "sv"), T).unwrap();
+    assert_eq!(r.snapshot, pref("other", &format!("sv/.snapshots/{LEAF}")));
+
+    let e = kind_and(subvolume_show(
+        &fx.rt,
+        &BtrfsSubvolumeShowParams {
+            path: pref("data", "mnt/blocksnap/.snapshots"),
+            role: crate::proto::Role::Admin,
+        },
+    ));
+    assert_eq!(
+        (e.kind, e.data_str("rule")),
+        (ErrorKind::Denied, Some("block_paths"))
+    );
+}
+
+/// An admin's usage and listing of a mount no `fs.allow_paths` entry
+/// covers; a tenant's are refused.
+#[test]
+fn admin_reads_a_mount_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.mkdir("canned/sv");
+    fx.out(
+        "filesystem_usage",
+        "Overall:\n    Device size:\t\t 100\n    Used:\t\t 40\n    Free (estimated):\t\t 60\t(min: 50)\n",
+    );
+    fx.out("subvolume_show", TOP_SHOW);
+    fx.out("subvolume_list", "ID 256 gen 5 top level 5 path a\n");
+    let usage_as = |role| {
+        usage(
+            &fx.rt,
+            &BtrfsUsageParams {
+                mount: pref("other", "sv"),
+                role,
+            },
+        )
+    };
+    let list_as = |role| {
+        subvolumes(
+            &fx.rt,
+            &BtrfsSubvolumesParams {
+                mount: pref("other", "sv"),
+                role,
+            },
+        )
+    };
+    for e in [kind_and(usage_as(tenant())), kind_and(list_as(tenant()))] {
+        assert_eq!(
+            (e.kind, e.data_str("rule")),
+            (ErrorKind::Denied, Some("allow_paths"))
+        );
+    }
+    assert_eq!(fx.ran(), 0);
+    assert_eq!(
+        usage_as(crate::proto::Role::Admin).unwrap().device_size,
+        Some(100)
+    );
+    let listed = list_as(crate::proto::Role::Admin).unwrap();
+    let rows: Vec<&str> = listed
+        .subvolumes
+        .iter()
+        .map(|s| s.rel_path.as_str())
+        .collect();
+    assert_eq!((rows, listed.hidden), (vec!["a"], 0));
 }
 
 #[test]
@@ -1622,6 +1735,7 @@ fn names(r: &BtrfsSubvolumesResult) -> Vec<&str> {
 fn web_params() -> BtrfsSubvolumesParams {
     BtrfsSubvolumesParams {
         mount: pref("data", "mnt"),
+        role: tenant(),
     }
 }
 

@@ -426,7 +426,10 @@ impl ZfsExtras for ZfsManager {
             .path_ref(&norm)
             .map_err(|e| FsError::zfs_call(&context, e))?;
         let r = client
-            .call::<ZfsResolvePath>(&ZfsResolvePathParams { path: path_ref })
+            .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+                path: path_ref,
+                role: self.role(),
+            })
             .await
             .map_err(|e| FsError::zfs_call(&context, e))?;
         let Some(ds) = r.dataset else {

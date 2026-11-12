@@ -282,6 +282,8 @@ impl Method {
             | Method::SecretList
             | Method::SecretDelete
             | Method::SecretScrub
+            | Method::ZfsDiff
+            | Method::ZfsResolvePath
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -298,6 +300,9 @@ impl Method {
             | Method::ZfsDestroyKeys
             | Method::ZfsRename
             | Method::ZfsRenameKeys
+            | Method::BtrfsUsage
+            | Method::BtrfsSubvolumes
+            | Method::BtrfsSubvolumeShow
             | Method::BtrfsSnapshot
             | Method::BtrfsSnapshots
             | Method::BtrfsSubvolumeCreate
@@ -338,13 +343,8 @@ impl Method {
             | Method::ZfsList
             | Method::ZfsSnapshots
             | Method::ZfsHolds
-            | Method::ZfsDiff
             | Method::ZfsGet
-            | Method::ZfsResolvePath
             | Method::BtrfsFilesystems
-            | Method::BtrfsUsage
-            | Method::BtrfsSubvolumes
-            | Method::BtrfsSubvolumeShow
             | Method::ProcMounts
             | Method::NfsdClients
             | Method::DockerPs

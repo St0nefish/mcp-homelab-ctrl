@@ -258,6 +258,7 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
         let at = client
             .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                 path: loc.dir.clone(),
+                role: ctx.caller.role_outside_projects(),
             })
             .await;
         match at {
