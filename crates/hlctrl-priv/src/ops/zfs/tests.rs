@@ -870,7 +870,10 @@ fn snapshot_composes_the_name_and_respects_policy() {
         ("tank/other", "allow_datasets"),
         ("tank/docker/system/x", "docker_system"),
     ] {
-        let r = fx.call("zfs.snapshot", json!({"dataset": dataset, "slug": "x"}));
+        let r = fx.call(
+            "zfs.snapshot",
+            as_tenant(json!({"dataset": dataset, "slug": "x"})),
+        );
         assert_eq!(kind(&r), "denied", "{dataset}");
         assert_eq!(data(&r, "rule"), rule, "{dataset}");
     }
@@ -1104,7 +1107,10 @@ fn hold_places_a_tag_and_refuses_a_duplicate() {
         ("tank/data/blocked@x", "block_datasets"),
         ("tank/other@x", "allow_datasets"),
     ] {
-        let r = fx.call("zfs.hold", json!({"snapshot": snap, "tag": "keep"}));
+        let r = fx.call(
+            "zfs.hold",
+            as_tenant(json!({"snapshot": snap, "tag": "keep"})),
+        );
         assert_eq!(kind(&r), "denied", "{snap}");
         assert_eq!(data(&r, "rule"), rule, "{snap}");
     }

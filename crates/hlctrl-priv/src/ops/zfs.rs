@@ -787,7 +787,7 @@ fn snapshot(
     p: ZfsSnapshotParams,
 ) -> Result<ZfsSnapshotResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Snapshot)?;
+    dataset_check_for(&env.rt, d, Operation::Snapshot, &Caller::of(&p.role))?;
     let name = preop_name(d, &p.slug, (env.now)())?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
@@ -873,7 +873,7 @@ fn hold(
 ) -> Result<Empty, HelperError> {
     let s = &p.snapshot;
     let d = s.dataset();
-    dataset_check(&env.rt, d, Operation::Snapshot)?;
+    dataset_check_for(&env.rt, d, Operation::Snapshot, &Caller::of(&p.role))?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
     if has_hold(&zfs, s, &p.tag)? {
