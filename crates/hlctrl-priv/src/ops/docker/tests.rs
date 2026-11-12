@@ -3131,6 +3131,56 @@ fn a_writable_bind_over_an_included_file_is_refused() {
 }
 
 #[test]
+fn run_force_recreate_is_for_up_and_rebuild_only() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": "nginx"}, "db": {"image": "pg"}}})
+            .to_string(),
+    );
+    for (verb, words) in [
+        ("up", vec!["up", "-d", "--force-recreate"]),
+        ("rebuild", vec!["up", "-d", "--build", "--force-recreate"]),
+    ] {
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["db"], "force_recreate": true}),
+        );
+        assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
+        let mut want = compose_prefix(&["compose.yml"]);
+        want.extend(strs(&words));
+        want.extend(strs(&["--", "db"]));
+        assert_eq!(fx.last().argv, want, "{verb}");
+    }
+    // `false` and absent add nothing.
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "up", "force_recreate": false}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0);
+    let mut want = compose_prefix(&["compose.yml"]);
+    want.extend(strs(&["up", "-d"]));
+    assert_eq!(fx.last().argv, want);
+    // Any other verb refuses it before anything runs.
+    for verb in ["start", "stop", "restart", "down", "rm", "rmi", "pull"] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "force_recreate": true}),
+        );
+        assert_eq!(err_kind(&r), "schema", "{verb}: {r}");
+        assert!(
+            fx.runs()
+                .iter()
+                .all(|r| !r.argv.iter().any(|a| a == "--force-recreate")),
+            "{verb}"
+        );
+    }
+}
+
+#[test]
 fn run_per_service_verbs() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {

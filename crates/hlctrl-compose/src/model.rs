@@ -61,6 +61,23 @@ pub fn build_opts_for(op: &str, no_cache: bool, pull: bool) -> Result<BuildOpts,
     Ok(BuildOpts { no_cache, pull })
 }
 
+/// `force_recreate` for the compose operation `op` (the tools' spelling), the
+/// one rule both edges apply: `up` and `rebuild` take it; every other
+/// operation refuses it.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for `force_recreate` given to an operation other
+/// than `up` or `rebuild`.
+pub fn force_recreate_for(op: &str, force_recreate: bool) -> Result<bool, HlError> {
+    if force_recreate && !matches!(op, "up" | "rebuild") {
+        return Err(HlError::InvalidInput {
+            message: format!("`force_recreate` is valid for up and rebuild only, not {op}"),
+        });
+    }
+    Ok(force_recreate)
+}
+
 /// The signal a `kill` sends when the caller names none.
 pub const DEFAULT_KILL_SIGNAL: Signal = Signal::Kill;
 
@@ -151,6 +168,19 @@ impl ComposeCmd {
             _ => BuildOpts::default(),
         }
     }
+    /// Ops that act on the existing containers of the services they name
+    /// (and create none): naming services none of which has a container is
+    /// `HlError::NoMatchingContainers`.
+    pub fn acts_on_named_containers(&self) -> bool {
+        matches!(
+            self,
+            ComposeCmd::Start
+                | ComposeCmd::Stop
+                | ComposeCmd::Restart
+                | ComposeCmd::Rm
+                | ComposeCmd::Kill(_)
+        )
+    }
     /// Ops that must run AFTER their dependencies (start order).
     pub fn needs_forward_deps(&self) -> bool {
         matches!(
@@ -192,6 +222,10 @@ pub struct ComposeTarget {
     /// service. The helper resolves each against the project's own compose
     /// config and refuses a name it does not have.
     pub services: Vec<String>,
+    /// `up`/`rebuild` only: `--force-recreate` (`force_recreate_for`
+    /// validated it). [`run_params`](crate::dispatch::run_params) refuses it
+    /// for any other command.
+    pub force_recreate: bool,
     /// The surface the op runs for: recorded as the holder (`lock.status`) of
     /// the project lock a two-step run holds across its steps. The CLI unless
     /// set otherwise.
@@ -221,6 +255,7 @@ impl ComposeTarget {
             ssh_user: ssh_user.into(),
             compose_path: compose_path.into(),
             services: Vec::new(),
+            force_recreate: false,
             holder_tool: HolderTool::Cli,
             caller,
         }
@@ -230,6 +265,13 @@ impl ComposeTarget {
     #[must_use]
     pub fn with_holder_tool(mut self, tool: HolderTool) -> Self {
         self.holder_tool = tool;
+        self
+    }
+
+    /// Run `up`/`rebuild` with `--force-recreate`.
+    #[must_use]
+    pub fn with_force_recreate(mut self, force_recreate: bool) -> Self {
+        self.force_recreate = force_recreate;
         self
     }
 

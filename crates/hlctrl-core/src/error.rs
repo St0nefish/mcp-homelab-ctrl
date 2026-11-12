@@ -265,6 +265,12 @@ pub enum HlError {
     Config(String),
     #[error("compose: {0}")]
     Compose(String),
+    /// A compose operation named `services` and not one of them has a
+    /// container: nothing was acted on, so the call is not a success. The
+    /// whole-project form of the same operation (no services named) is never
+    /// this error.
+    #[error("no_matching_containers: no container of {}", services.join(", "))]
+    NoMatchingContainers { services: Vec<String> },
     /// A remote command could not open a file it needed because the SSH user
     /// lacks read permission on it. `path` is the file the command named;
     /// `source` is the command failure it was recognised in, kept whole.
@@ -978,6 +984,16 @@ fn body(e: &HlError) -> Value {
         HlError::Compose(msg) => json!({
             "error": "compose",
             "message": msg,
+        }),
+        HlError::NoMatchingContainers { services } => json!({
+            "ok": false,
+            "error": "no_matching_containers",
+            "reason": "no_matching_containers",
+            "services": services,
+            "message": format!(
+                "no container of {} exists in the project, so nothing was acted on",
+                services.join(", ")
+            ),
         }),
         HlError::Unreadable {
             node,

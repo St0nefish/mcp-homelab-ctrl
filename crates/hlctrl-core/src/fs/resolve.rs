@@ -487,7 +487,8 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::ApprovalExpired { .. }
         | HlError::ApprovalStale { .. }
         | HlError::ApprovalMismatch { .. }
-        | HlError::ApprovalUnavailable { .. }) => other,
+        | HlError::ApprovalUnavailable { .. }
+        | HlError::NoMatchingContainers { .. }) => other,
     }
 }
 

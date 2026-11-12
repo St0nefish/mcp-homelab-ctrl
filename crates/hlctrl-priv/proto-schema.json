@@ -12876,6 +12876,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "force_recreate": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "project": {
             "type": "string"
           },

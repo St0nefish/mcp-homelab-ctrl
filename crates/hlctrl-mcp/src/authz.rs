@@ -2392,8 +2392,15 @@ impl HomelabServer {
         auth: &Authorized<Compose>,
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
         build: hlctrl_compose::model::BuildOpts,
+        force_recreate: bool,
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
+        if force_recreate && !matches!(auth.op(), "compose.up" | "compose.rebuild") {
+            return Err(HlError::denied(format!(
+                "internal: force_recreate cannot run with {}",
+                auth.op()
+            )));
+        }
         if build.any() && auth.op() != "compose.rebuild" {
             return Err(HlError::denied(format!(
                 "internal: build options cannot run with {}",
@@ -2428,7 +2435,8 @@ impl HomelabServer {
             &m.compose_path,
             auth.caller(),
         )
-        .with_services(services);
+        .with_services(services)
+        .with_force_recreate(force_recreate);
         let (node, key) = (target.node.clone(), target.key.clone());
         let graph = crate::single_target_graph(&key);
         let (tx, rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);

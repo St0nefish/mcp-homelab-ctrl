@@ -642,6 +642,15 @@ name, judged here.
   (`docker compose build --with-dependencies`), which needs Docker Compose 2.24.0 or newer
   on the node. A failed build stops the run before any container is touched; the result's
   `stage` says whether the `build` or the `up` failed.
+- `up` and `rebuild` take `force_recreate` (default false): it recreates the targeted
+  containers (the named `services`, or the project's) even when nothing changed, which is
+  how to restart a container onto changed bind-mounted files or a refreshed image without
+  editing the compose file. It is refused for any other operation. Applies to the admin and
+  to a tenant alike.
+- `start`, `stop`, `restart`, `kill` and `homelab_compose_remove` `rm` that name `services`
+  fail with `ok: false`, `no_matching_containers` when none of the named services has a
+  container: nothing was acted on, so check the service name and `homelab_status`. A call
+  that names no services (the whole project) is never failed for this.
 - A compose run is killed after two hours for `up`, `pull` and `rebuild` (one hour for
   the other operations) or 64 MiB of output. The result keeps the last 2000 lines of
   output; `dropped_lines` counts the older ones left out.

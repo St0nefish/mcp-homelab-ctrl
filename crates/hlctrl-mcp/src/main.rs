@@ -2309,6 +2309,8 @@ struct ComposeParams {
     /// them); false for every other operation.
     no_cache: bool,
     pull: bool,
+    /// `up`/`rebuild` only: `--force-recreate` (`force_recreate_for` validated it).
+    force_recreate: bool,
     reason: Option<String>,
     /// Write the changelog entry (`changelog: false` suppresses it).
     changelog: bool,
@@ -2349,6 +2351,12 @@ struct ComposeLifecycleParams {
     /// (default false). Refused for any other operation.
     #[serde(default)]
     pull: bool,
+    /// `up` and `rebuild` only: recreate the containers of the targeted services
+    /// even when their configuration and image are unchanged
+    /// (`docker compose up -d --force-recreate`; default false). Refused for
+    /// any other operation.
+    #[serde(default)]
+    force_recreate: bool,
     /// Human-readable reason for the operation, written as a changelog entry
     /// on success. Required where server.yaml's require_reason asks for one
     /// (for a grant, always).
@@ -5263,7 +5271,11 @@ impl HomelabServer {
                        `no_cache` and/or `pull` (rebuild only, default false; refused for any \
                        other operation) it first runs `docker compose build --no-cache \
                        --pull` for the project or the named services and their dependencies. \
-                       `kill` sends \
+                       `force_recreate` (up and rebuild only, default false; refused for any \
+                       other operation) adds `--force-recreate`, recreating the targeted \
+                       containers even when nothing changed. Naming `services` of which none \
+                       has a container (start/stop/restart/kill) is `ok: false`, \
+                       `no_matching_containers`, not a success. `kill` sends \
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
@@ -5292,6 +5304,11 @@ impl HomelabServer {
         {
             return Json(ToolOutput::err(&e));
         }
+        let force_recreate =
+            match hlctrl_compose::model::force_recreate_for(op_str(&operation), p.force_recreate) {
+                Ok(f) => f,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
@@ -5300,6 +5317,7 @@ impl HomelabServer {
             signal,
             no_cache: p.no_cache,
             pull: p.pull,
+            force_recreate,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -5318,7 +5336,9 @@ impl HomelabServer {
                        the project's containers and networks; images and volumes are kept; it \
                        refuses `services`. operation `rm` (op compose.rm) \
                        runs `docker compose rm -f`: it removes STOPPED containers (all of the \
-                       project's, or only the named `services`) and keeps volumes. operation \
+                       project's, or only the named `services`; named services with no \
+                       container at all are `ok: false`, `no_matching_containers`) and keeps \
+                       volumes. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
                        the project's containers, networks AND all images of its services (a \
                        superset of `down`); named volumes are kept; `services` is not accepted. \
@@ -5340,6 +5360,7 @@ impl HomelabServer {
             signal: None,
             no_cache: false,
             pull: false,
+            force_recreate: false,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -6082,6 +6103,7 @@ impl HomelabServer {
                     no_cache: p.no_cache,
                     pull: p.pull,
                 },
+                p.force_recreate,
             )
             .await
         {
@@ -7468,6 +7490,9 @@ fn echo_request(
     }
     if p.pull {
         obj.insert("pull".into(), json!(true));
+    }
+    if p.force_recreate {
+        obj.insert("force_recreate".into(), json!(true));
     }
     if let Some(stage) = stage {
         obj.insert("stage".into(), json!(stage));
@@ -10910,6 +10935,11 @@ mod tests {
                     .filter(|r| r.service.as_deref() == Some(s.as_str()))
                     .cloned()
                     .collect(),
+                PsFilter::Project(project) => rows
+                    .iter()
+                    .filter(|r| r.project.as_deref() == Some(project.as_str()))
+                    .cloned()
+                    .collect(),
                 _ => vec![],
             })
         });
@@ -10969,6 +10999,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -11013,6 +11044,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -11048,6 +11080,7 @@ mod tests {
             Parameters(ComposeLifecycleParams {
                 signal,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -11166,6 +11199,7 @@ mod tests {
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
                     no_cache: false,
+                    force_recreate: false,
                     pull: false,
                     changelog: true,
                     service: "web".to_string(),
@@ -11207,6 +11241,7 @@ mod tests {
         Parameters(ComposeLifecycleParams {
             signal: None,
             no_cache: false,
+            force_recreate: false,
             pull: false,
             changelog: true,
             service: "web".to_string(),
@@ -11372,6 +11407,88 @@ mod tests {
             );
         }
         assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// `force_recreate` reaches the helper as the typed field for `up` and
+    /// `rebuild`, is echoed, and every other operation refuses it before any
+    /// helper call.
+    #[tokio::test]
+    async fn force_recreate_reaches_the_helper_for_up_and_rebuild_and_others_refuse_it() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Up,
+            ComposeLifecycleOperation::Rebuild,
+        ] {
+            let mut p = compose_params(op, &["web"], None);
+            p.0.force_recreate = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{op:?}: {}", out.0);
+            assert_eq!(out.0["force_recreate"], true, "{op:?}: {}", out.0);
+        }
+        let runs: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                json!({"role": "admin", "project": "myapp", "verb": "up",
+                       "services": ["web"], "force_recreate": true}),
+                json!({"role": "admin", "project": "myapp", "verb": "rebuild",
+                       "services": ["web"], "force_recreate": true}),
+            ]
+        );
+
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Pull,
+            ComposeLifecycleOperation::Start,
+            ComposeLifecycleOperation::Stop,
+            ComposeLifecycleOperation::Restart,
+        ] {
+            let mut p = compose_params(op, &["web"], Some("r"));
+            p.0.force_recreate = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+            let msg = out.0["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("`force_recreate`"), "{msg}");
+        }
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// Naming a service that has no container is `ok: false` with the
+    /// machine-readable reason `no_matching_containers` and no changelog
+    /// entry; a service with a container, and a whole-project `rm`, stay ok.
+    #[tokio::test]
+    async fn rm_of_a_service_with_no_container_is_not_a_success() {
+        let (_d, server, _h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(
+                ComposeRemoveOperation::Rm,
+                &["ghost"],
+                Some("r"),
+            ))
+            .await;
+        assert_eq!(out.0["error"], "no_matching_containers", "{}", out.0);
+        assert_eq!(out.0["reason"], "no_matching_containers", "{}", out.0);
+        assert_eq!(out.0["services"], json!(["ghost"]), "{}", out.0);
+        assert_ne!(out.0["ok"], true, "{}", out.0);
+        assert!(out.0.get("changelog").is_none(), "{}", out.0);
+
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &["web"], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &[], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
     }
 
     /// A failed build ends the operation before the `up`: the body names the
@@ -11873,6 +11990,7 @@ mod tests {
         ComposeLifecycleParams {
             signal: None,
             no_cache: false,
+            force_recreate: false,
             pull: false,
             changelog: true,
             service: "mcp".to_string(),
@@ -12141,6 +12259,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "mcp".to_string(),
@@ -12168,6 +12287,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -12199,6 +12319,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "app".to_string(),
@@ -18092,6 +18213,7 @@ nodes:
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
                     no_cache: false,
+                    force_recreate: false,
                     pull: false,
                     changelog: true,
                     service: "web".into(),
@@ -18128,6 +18250,7 @@ nodes:
             let call = |services: &[&str]| ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".into(),
@@ -21200,6 +21323,7 @@ nodes:
             Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: service.to_string(),
@@ -22200,6 +22324,7 @@ nodes:
             Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: service.into(),
@@ -24027,6 +24152,7 @@ nodes:
                         server.homelab_compose(Parameters(ComposeLifecycleParams {
                             signal: Some(ComposeSignal::Term),
                             no_cache: false,
+                            force_recreate: false,
                             pull: false,
                             changelog: true,
                             service: "authelia".into(),
@@ -30172,7 +30298,10 @@ nodes:
                     // The self-network guard finds the server's container,
                     // and a project that declares no network of its.
                     h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(|_| {
-                        Ok(vec![compose_row("mcp-hl-ctrl", "mcp")])
+                        Ok(vec![
+                            compose_row("mcp-hl-ctrl", "mcp"),
+                            compose_row("mcp-hl-ctrl", "web"),
+                        ])
                     });
                     h.on::<hlctrl_priv::proto::docker_ops::DockerContainerDetail, _>(|p| {
                         Ok(self_detail(

@@ -2414,6 +2414,10 @@ pub struct RunParams {
     /// 1..=64; refused for `down` and `rmi` (checked by the handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceName>>,
+    /// `--force-recreate` for `up` and `rebuild`; refused for every other verb
+    /// (checked by the handler). Absent is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_recreate: Option<bool>,
     /// Who the request is made for.
     pub role: Role,
 }

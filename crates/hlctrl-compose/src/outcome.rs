@@ -32,7 +32,7 @@ use crate::event::{
     Completion, ContainerAction, ContainerImageStatus, ContainerOutcome, ContainerState,
     ImageStatus,
 };
-use crate::model::ComposeTarget;
+use crate::model::{ComposeCmd, ComposeTarget};
 
 /// The `id` prefix compose gives a container's progress records.
 const CONTAINER_ID_PREFIX: &str = "Container ";
@@ -197,6 +197,50 @@ pub(crate) async fn attach_state(
                 o.state_error = Some(Box::new(envelope(&e)));
             }
         }
+    }
+}
+
+/// A mutating run that named services and reported no container activity
+/// is a success only when the project has a container of one of them (a
+/// `stop` of services that are already stopped reports nothing). When none of
+/// the named services has a container at all, nothing was acted on and the
+/// run is [`HlError::NoMatchingContainers`]. Whole-project runs (no services
+/// named) and `up`/`rebuild`/`pull`/`down`/`rmi` are never judged. A failed
+/// lookup never turns a run into a failure.
+pub(crate) async fn require_matching_containers(
+    runner: &dyn SshRunner,
+    target: &ComposeTarget,
+    cmd: ComposeCmd,
+    containers: &[ContainerOutcome],
+) -> Result<(), HlError> {
+    if target.services.is_empty() || !containers.is_empty() || !cmd.acts_on_named_containers() {
+        return Ok(());
+    }
+    let Ok(project) = ProjectName::parse(&target.project) else {
+        return Ok(());
+    };
+    let Ok(rows) = ps_on_node(
+        runner,
+        &target.ssh_host,
+        &target.ssh_user,
+        PsFilter::Project(project),
+        true,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let any = rows.iter().any(|r| {
+        r.service
+            .as_deref()
+            .is_some_and(|s| target.services.iter().any(|n| n == s))
+    });
+    if any {
+        Ok(())
+    } else {
+        Err(HlError::NoMatchingContainers {
+            services: target.services.clone(),
+        })
     }
 }
 

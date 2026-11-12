@@ -21,7 +21,7 @@ use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::stream_lines::{LineSink, StreamLine};
 use hlctrl_priv::proto::Op;
 use hlctrl_priv::proto::docker_ops::{
-    BuildParams, ComposeBuild, ComposeLocate, ComposeRun, ProjectParams, RunParams,
+    BuildParams, ComposeBuild, ComposeLocate, ComposeRun, ComposeVerb, ProjectParams, RunParams,
 };
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
@@ -30,7 +30,7 @@ use crate::event::{
     ComposeResult, ComposeStage, ContainerOutcome, ImageStatus, OUTPUT_TAIL_LINES, RunEvent,
 };
 use crate::model::{ComposeCmd, ComposeTarget};
-use crate::outcome::{OutcomeFold, attach_state, image_status};
+use crate::outcome::{OutcomeFold, attach_state, image_status, require_matching_containers};
 use crate::scheduler::call_failure;
 
 // ---------------------------------------------------------------------------
@@ -107,11 +107,17 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
                 .collect::<Result<Vec<_>>>()?,
         )
     };
+    if target.force_recreate && !matches!(verb, ComposeVerb::Up | ComposeVerb::Rebuild) {
+        return Err(HlError::InvalidInput {
+            message: "`force_recreate` is valid for up and rebuild only".to_string(),
+        });
+    }
     Ok(RunParams {
         role: target.caller.role_for([&project]),
         project,
         verb,
         services,
+        force_recreate: target.force_recreate.then_some(true),
     })
 }
 // ---------------------------------------------------------------------------
@@ -389,6 +395,11 @@ pub async fn run_compose_streaming(
         Err(e) => return Ok(failed(target, start, &e, stage, &tails)),
     };
     let mut containers = fold.finish();
+    if exit.exit_code == 0
+        && let Err(e) = require_matching_containers(runner, target, cmd, &containers).await
+    {
+        return Ok(failed(target, start, &e, stage, &tails));
+    }
     attach_state(runner, target, &mut containers).await;
     // A pull changes images, not containers: say which containers `up -d`
     // would now put on a new image.
@@ -1878,5 +1889,106 @@ mod tests {
 
         assert!(compose_result.success, "expected success=true");
         assert_eq!(compose_result.exit_code, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // force_recreate, and a named service with no container
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn force_recreate_travels_for_up_and_rebuild_only() {
+        let t = make_target().with_force_recreate(true);
+        for cmd in [ComposeCmd::Up, ComposeCmd::Rebuild(BuildOpts::default())] {
+            let p = run_params(&t, cmd).unwrap();
+            assert_eq!(p.force_recreate, Some(true));
+            assert_eq!(serde_json::to_value(&p).unwrap()["force_recreate"], true);
+        }
+        let p = run_params(&make_target(), ComposeCmd::Up).unwrap();
+        assert_eq!(p.force_recreate, None);
+        assert!(
+            serde_json::to_value(&p)
+                .unwrap()
+                .get("force_recreate")
+                .is_none()
+        );
+        for cmd in [
+            ComposeCmd::Pull,
+            ComposeCmd::Start,
+            ComposeCmd::Stop,
+            ComposeCmd::Down,
+            ComposeCmd::Restart,
+            ComposeCmd::Rm,
+            ComposeCmd::Rmi,
+        ] {
+            let r = run_params(&t, cmd);
+            assert!(matches!(r, Err(HlError::InvalidInput { .. })), "{cmd:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn force_recreate_reaches_the_helper_request() {
+        let h = helper("", "", 0);
+        let t = make_target()
+            .with_services(vec!["web".into()])
+            .with_force_recreate(true);
+        let (tx, _rx) = mpsc::channel(64);
+        run_compose_streaming(&h, &t, ComposeCmd::Up, tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({
+                "role": "admin", "project": "myapp", "verb": "up",
+                "services": ["web"], "force_recreate": true
+            })
+        );
+    }
+
+    async fn run_named(h: &FakeHelper, cmd: ComposeCmd, services: &[&str]) -> ComposeResult {
+        let t = make_target().with_services(services.iter().map(|s| s.to_string()).collect());
+        let (tx, _rx) = mpsc::channel(64);
+        run_compose_streaming(h, &t, cmd, tx).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn naming_services_with_no_container_is_not_a_success() {
+        for cmd in [
+            ComposeCmd::Rm,
+            ComposeCmd::Stop,
+            ComposeCmd::Start,
+            ComposeCmd::Restart,
+        ] {
+            let h = with_containers(helper("", "", 0), vec![]);
+            let r = run_named(&h, cmd, &["ghost"]).await;
+            assert!(!r.success, "{cmd:?}");
+            let e = r.error.as_deref().expect("error");
+            assert_eq!(e["error"], "no_matching_containers", "{e}");
+            assert_eq!(e["reason"], "no_matching_containers");
+            assert_eq!(e["services"], serde_json::json!(["ghost"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_container_activity_is_a_success_when_a_named_service_has_a_container() {
+        // `stop` of a service that is already stopped reports nothing.
+        let h = with_containers(
+            helper("", "", 0),
+            vec![("myapp-web-1", "web", "exited", 0, None)],
+        );
+        let r = run_named(&h, ComposeCmd::Stop, &["web"]).await;
+        assert!(r.success && r.error.is_none(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn whole_project_runs_and_up_never_report_no_match() {
+        for cmd in [ComposeCmd::Rm, ComposeCmd::Down, ComposeCmd::Stop] {
+            let h = with_containers(helper("", "", 0), vec![]);
+            let (r, _) = run(&h, cmd).await;
+            let r = r.unwrap();
+            assert!(r.success && r.error.is_none(), "{cmd:?}: {r:?}");
+        }
+        let h = with_containers(helper("", "", 0), vec![]);
+        let r = run_named(&h, ComposeCmd::Up, &["web"]).await;
+        assert!(r.success, "{r:?}");
     }
 }

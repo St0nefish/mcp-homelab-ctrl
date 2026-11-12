@@ -535,6 +535,12 @@ enum Cmd {
         #[arg(long)]
         pull: bool,
 
+        /// `up` and `rebuild` only: recreate the containers of the targeted
+        /// services even when nothing changed (`docker compose up -d
+        /// --force-recreate`). Refused for any other operation.
+        #[arg(long)]
+        force_recreate: bool,
+
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node).
         /// Ignored by `check`,
@@ -1235,11 +1241,14 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             signal,
             no_cache,
             pull,
+            force_recreate,
             reason,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
+            let force_recreate =
+                hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1256,6 +1265,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 op,
                 signal,
                 build,
+                force_recreate,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1454,6 +1464,7 @@ async fn run_compose_cmd(
     op: ComposeOp,
     signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     build: hlctrl_compose::model::BuildOpts,
+    force_recreate: bool,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1470,6 +1481,10 @@ async fn run_compose_cmd(
     let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
         .await
         .context("failed to build compose targets")?;
+    let targets: Vec<_> = targets
+        .into_iter()
+        .map(|t| t.with_force_recreate(force_recreate))
+        .collect();
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
@@ -4529,6 +4544,37 @@ mod tests {
         let sel =
             TargetSelection::validate(Some("myapp".into()), None, false, vec![], vec![]).unwrap();
         assert!(sel.with_services(ComposeOp::Kill, vec![]).is_err());
+    }
+
+    /// `compose up --force-recreate` parses; the shared rule refuses it on
+    /// any operation but `up` and `rebuild`.
+    #[test]
+    fn compose_up_parses_force_recreate_and_refuses_it_elsewhere() {
+        for (op_word, ok) in [
+            ("up", true),
+            ("rebuild", true),
+            ("stop", false),
+            ("rm", false),
+        ] {
+            let cli =
+                Cli::try_parse_from(["hlctrl", "compose", op_word, "myapp", "--force-recreate"])
+                    .expect("parses");
+            match cli.command {
+                Cmd::Compose {
+                    op, force_recreate, ..
+                } => {
+                    assert!(force_recreate);
+                    let r = hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate);
+                    assert_eq!(r.is_ok(), ok, "{op_word}");
+                }
+                other => panic!("expected Compose, got {other:?}"),
+            }
+        }
+        let cli = Cli::try_parse_from(["hlctrl", "compose", "up", "myapp"]).unwrap();
+        match cli.command {
+            Cmd::Compose { force_recreate, .. } => assert!(!force_recreate),
+            other => panic!("expected Compose, got {other:?}"),
+        }
     }
 
     /// #176: `compose rebuild` takes `--no-cache` and `--pull`; the shared

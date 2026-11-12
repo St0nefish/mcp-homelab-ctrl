@@ -655,6 +655,13 @@ fn run(
             ));
         }
     }
+    let force_recreate = p.force_recreate == Some(true);
+    if force_recreate && !matches!(p.verb, ComposeVerb::Up | ComposeVerb::Rebuild) {
+        return Err(HelperError::schema(
+            "force_recreate",
+            "force_recreate is valid for up and rebuild only",
+        ));
+    }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let scope = rt.locker.scope(ctx, &keys)?;
@@ -693,6 +700,9 @@ fn run(
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &files, true)?;
     let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
+    if force_recreate {
+        c = c.lit("--force-recreate");
+    }
     if let Some(s) = &p.services {
         // `restart <service>` also restarts the services it depends on;
         // naming services means only those.

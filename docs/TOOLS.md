@@ -3848,6 +3848,15 @@ digest.
     USR2 | STOP | CONT`, default `KILL`. No number, `SIG` prefix or other name
     is accepted. Given with any other operation it is `invalid_input`. The
     response echoes it for a kill.
+  - `force_recreate` (bool, optional, default `false`, `up` and `rebuild`
+    only) — adds `--force-recreate` to `docker compose up -d`, recreating the
+    targeted containers (the named `services`, or the project's) even when
+    their configuration and image are unchanged. It travels as the optional
+    `force_recreate` field of the helper's `compose.run`, which the helper
+    refuses for any other verb. Given with any other operation it is
+    `invalid_input`, before any node is asked. The response echoes it when
+    set. Applies to the operator and to a grant alike (a grant's
+    `compose.up` / `compose.rebuild` covers it; it adds no new reach).
   - `no_cache`, `pull` (bool, optional, default `false`, `rebuild` only) —
     build without the layer cache (`--no-cache`) and always attempt to pull
     newer base images (`--pull`) before the containers are recreated. They are
@@ -3987,8 +3996,21 @@ digest.
 
   The success body also carries `dropped_lines` (when non-zero),
   `image_status` (`pull`), `stage` (`up`, for a `rebuild` with build options),
-  and the request's `services`, `signal`, `no_cache` and `pull` when given.
+  and the request's `services`, `signal`, `no_cache`, `pull` and
+  `force_recreate` when given.
 
+- **No matching containers.** For `start`, `stop`, `restart`, `kill` and `rm`
+  (the last through `homelab_compose_remove`) that name `services`, a run in
+  which compose reports no container activity and none of the named services
+  has a container in the project is not a success: the body is
+  `{"ok": false, "error": "no_matching_containers", "reason":
+  "no_matching_containers", "services": [...], "message": ...}` (`HlError::NoMatchingContainers`),
+  nothing was acted on and no changelog entry is written. A named service that
+  has a container (a `stop` of one already stopped reports nothing and stays ok)
+  and every run that names no services (a whole-project `rm` or `down` of a
+  project whose containers are already gone) stay ok; `up`, `rebuild`, `pull`,
+  `down` and `rmi` are never judged this way. Applies to the operator and to a
+  grant alike.
 - **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
   op ever runs): `reason_required`.
 - **Target-resolution errors** (same envelope, before the op runs):
@@ -4025,8 +4047,9 @@ digest.
   runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
-  [--reason <text>] [--no-changelog]`. It takes the same `operation`,
-  `services`, `signal`, `no_cache` and `pull` rules and refusals as the tool;
+  [--force-recreate] [--reason <text>] [--no-changelog]`. It takes the same `operation`,
+  `services`, `signal`, `no_cache`, `pull` and `force_recreate` rules and refusals as the tool,
+  and reports `no_matching_containers` as a failed target with a non-zero exit;
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
   glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
@@ -4371,7 +4394,9 @@ compose files and runs `docker compose`.
       containers and networks; images and volumes are kept.
     - `rm` runs `docker compose rm -f`: it removes **stopped** containers
       (every service's, or only the named `services`'); running containers are
-      left alone, and volumes are kept.
+      left alone, and volumes are kept. Naming `services` of which none has a
+      container is `ok: false`, `no_matching_containers` (see *No matching
+      containers* above); a whole-project `rm` is never judged this way.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
       volumes are kept. It is a superset of `down`. The
@@ -5984,6 +6009,7 @@ operation to those services, as `homelab_compose`'s `services`.
 required, and `--signal` refused for any other operation.
 `hlctrl compose rebuild <service> [--no-cache] [--pull]` is `homelab_compose`'s
 `rebuild` with `no_cache` and `pull`; both are refused for any other operation.
+`hlctrl compose up|rebuild --force-recreate` is `force_recreate`, refused the same way.
 With either, the helper's `compose.build` runs first on the same event stream;
 a failed build ends the run with `FAILED in the build step`, and the
 `--json` `Completed` event's result carries `stage` (`build` or `up`) and
