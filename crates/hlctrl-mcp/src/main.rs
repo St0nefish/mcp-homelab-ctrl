@@ -5875,7 +5875,10 @@ impl HomelabServer {
         description = "What on a node no longer matches what it should be, per node: \
                        `policy_paths` (policy roots and path entries that do not exist), \
                        `orphan_networks` (networks a compose project created that nothing \
-                       has any more), `rp_networks` (a net-rp-* only traefik is on), \
+                       has any more), `orphan_containers` (containers, stopped ones too, \
+                       whose compose service is no longer in the project's render: \
+                       `{orphans, unverifiable}`; compose cannot name them, no tool removes \
+                       one), `rp_networks` (a net-rp-* only traefik is on), \
                        `routed_labels` (traefik.enable=true without a valid \
                        traefik.docker.network), `container_config` (containers created from \
                        another config than the files render: `stale`, `orphan_service`, and \

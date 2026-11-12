@@ -3,7 +3,9 @@
 //!
 //! Checks ([`DriftCheck`]): `policy_paths` (policy roots and path entries
 //! that do not exist), `orphan_networks` (networks a compose project
-//! created that no discovered project and no container has), `rp_networks`
+//! created that no discovered project and no container has),
+//! `orphan_containers` (containers, stopped ones too, whose compose service
+//! label is not a service of the project's render), `rp_networks`
 //! (a `net-rp-*` only the traefik project's containers are on),
 //! `routed_labels` (a `traefik.enable=true` container without a
 //! `traefik.docker.network`, or naming a network it is not on),
@@ -36,6 +38,7 @@ use hlctrl_priv::proto::role::CallerKind;
 pub enum DriftCheck {
     PolicyPaths,
     OrphanNetworks,
+    OrphanContainers,
     RpNetworks,
     RoutedLabels,
     ContainerConfig,
@@ -46,6 +49,7 @@ impl DriftCheck {
     pub const ALL: &'static [DriftCheck] = &[
         DriftCheck::PolicyPaths,
         DriftCheck::OrphanNetworks,
+        DriftCheck::OrphanContainers,
         DriftCheck::RpNetworks,
         DriftCheck::RoutedLabels,
         DriftCheck::ContainerConfig,
@@ -56,6 +60,7 @@ impl DriftCheck {
         match self {
             DriftCheck::PolicyPaths => "policy_paths",
             DriftCheck::OrphanNetworks => "orphan_networks",
+            DriftCheck::OrphanContainers => "orphan_containers",
             DriftCheck::RpNetworks => "rp_networks",
             DriftCheck::RoutedLabels => "routed_labels",
             DriftCheck::ContainerConfig => "container_config",
@@ -167,6 +172,7 @@ async fn node_drift(
             DriftCheck::OrphanNetworks | DriftCheck::RpNetworks | DriftCheck::RoutedLabels => {
                 networks_drift(ctx, node, c, &roots).await
             }
+            DriftCheck::OrphanContainers => orphan_containers(ctx, node).await,
             DriftCheck::ContainerConfig => container_config(ctx, node, &projects).await,
             DriftCheck::Standards => standards(ctx, node, &projects).await,
         };
@@ -219,6 +225,75 @@ async fn policy_paths(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
         }
     }
     Ok(Value::Array(missing))
+}
+
+/// Containers whose `com.docker.compose.service` label names a service the
+/// project's render no longer has (running and stopped, read from
+/// `docker.ps`). `{orphans: [{node, project, service, container, state,
+/// image}], unverifiable: [{project, error}]}`: a project whose render
+/// fails (or that has no compose files left) is `unverifiable`, never
+/// reported as orphans. A container without a compose project or service
+/// label is not looked at. Compose cannot name an orphan to
+/// `homelab_compose_remove`, and no tool removes one.
+async fn orphan_containers(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
+    use hlctrl_priv::proto::docker_ops::{
+        ComposeConfig, ConfigParams, ContainerRow, DockerPs, DockerPsParams, PsFilter,
+    };
+    let client = ctx.client(node)?;
+    let rows = client
+        .call::<DockerPs>(&DockerPsParams {
+            filter: PsFilter::All,
+            include_stopped: true,
+        })
+        .await?;
+    let mut by_project: BTreeMap<String, Vec<(String, &ContainerRow)>> = BTreeMap::new();
+    for r in &rows {
+        let label = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+        if let (Some(p), Some(s)) = (label(&r.project), label(&r.service)) {
+            by_project.entry(p).or_default().push((s, r));
+        }
+    }
+    let mut orphans = Vec::new();
+    let mut unverifiable = Vec::new();
+    for (name, members) in by_project {
+        let Ok(project) = ProjectName::parse(&name) else {
+            unverifiable.push(json!({"project": name, "error": "not a valid project name"}));
+            continue;
+        };
+        let report = client
+            .call::<ComposeConfig>(&ConfigParams {
+                project,
+                candidate: None,
+                role: Role::Admin,
+                report_shared: None,
+            })
+            .await;
+        let services: BTreeSet<String> = match report {
+            Ok(r) if r.ok => r.services.into_iter().collect(),
+            Ok(r) => {
+                unverifiable.push(json!({"project": name, "error": r.error}));
+                continue;
+            }
+            Err(e @ HlError::Unreachable { .. }) => return Err(e),
+            Err(e) => {
+                unverifiable.push(json!({"project": name, "error": crate::error::envelope(&e)}));
+                continue;
+            }
+        };
+        for (service, r) in members {
+            if !services.contains(&service) {
+                orphans.push(json!({
+                    "node": node,
+                    "project": name,
+                    "service": service,
+                    "container": r.name,
+                    "state": r.state,
+                    "image": r.image,
+                }));
+            }
+        }
+    }
+    Ok(json!({"orphans": orphans, "unverifiable": unverifiable}))
 }
 
 /// The network checks, over one listing.

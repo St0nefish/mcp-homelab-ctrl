@@ -6528,14 +6528,25 @@ What on a node no longer matches what it should be. Op `drift.read`, mode
 `never`, read-only; grantable on project or root rules.
 
 **Arguments:** `node?` (default every enabled node); `checks?` (default
-all): `policy_paths`, `orphan_networks`, `rp_networks`, `routed_labels`,
-`container_config`, `standards`.
+all): `policy_paths`, `orphan_networks`, `orphan_containers`,
+`rp_networks`, `routed_labels`, `container_config`, `standards`.
 
 **Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
 why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
 / `fs.block_paths` entry `path.stat` does not find (`{entry, path,
 exists: false}`); `orphan_networks`: networks labelled with a compose
-project that no discovered project and no container has; `rp_networks`:
+project that no discovered project and no container has;
+`orphan_containers`: containers (running and stopped, from `docker.ps`)
+carrying `com.docker.compose.project` and `com.docker.compose.service`
+labels whose service is not one of the project's rendered services
+(`compose.config`), the check's value being `{orphans: [{node, project,
+service, container, state, image}], unverifiable: [{project, error}]}`. A
+project whose render fails, or that has no compose files left, is listed
+in `unverifiable` and none of its containers is called an orphan; a
+container without both labels is never looked at. Compose cannot name an
+orphan (a `homelab_compose_remove` `rm` takes rendered services), and no tool removes a container by name:
+the owner removes it on the node (`docker rm`) or puts the service back in
+the file. This check is node-wide (admin only); `rp_networks`:
 each `net-rp-*` only the traefik project's containers are on;
 `routed_labels`: a `traefik.enable=true` container without
 `traefik.docker.network`, or naming a network it is not on;
@@ -6552,7 +6563,8 @@ unreachable node, or a check that could not be read, is in `skipped`.
 **Grants:** `container_config` and `standards` for the grant's own
 projects; the node-wide checks are skipped (`why: tenant_scope`).
 
-**CLI:** `hlctrl drift [--node N] [--check C]...`; `-o json` prints the
+**CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
+check names with dashes, e.g. `orphan-containers`); `-o json` prints the
 result.
 
 ## Configuration

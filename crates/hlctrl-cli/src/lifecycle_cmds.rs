@@ -27,6 +27,7 @@ use hlctrl_priv::proto::types::ProjectName;
 pub enum DriftCheckArg {
     PolicyPaths,
     OrphanNetworks,
+    OrphanContainers,
     RpNetworks,
     RoutedLabels,
     ContainerConfig,
@@ -39,6 +40,19 @@ fn render_drift(v: &serde_json::Value) -> String {
     for n in v["nodes"].as_array().into_iter().flatten() {
         out.push_str(&format!("{}:\n", n["node"].as_str().unwrap_or("?")));
         for (check, found) in n["checks"].as_object().into_iter().flatten() {
+            // A check is a list of findings, or an object of such lists
+            // (`orphan_containers`: `orphans` and `unverifiable`).
+            if let Some(groups) = found.as_object() {
+                out.push_str(&format!("  {check}:\n"));
+                for (group, list) in groups {
+                    let list = list.as_array().map_or(&[][..], Vec::as_slice);
+                    out.push_str(&format!("    {group}: {}\n", list.len()));
+                    for i in list {
+                        out.push_str(&format!("      - {i}\n"));
+                    }
+                }
+                continue;
+            }
             let items = found.as_array().map_or(0, Vec::len);
             out.push_str(&format!("  {check}: {items}\n"));
             for i in found.as_array().into_iter().flatten() {
@@ -70,7 +84,9 @@ pub enum RouteActionArg {
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
     /// What on a node no longer matches what it should be: missing policy
-    /// paths, orphan networks, idle reverse-proxy networks, bad traefik
+    /// paths, orphan networks, orphan containers (a compose service removed
+    /// from the file whose container is still there), idle reverse-proxy
+    /// networks, bad traefik
     /// labels, stale containers, compose standards findings. Read-only.
     Drift {
         /// One node (default: every enabled node).
@@ -329,6 +345,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 .map(|c| match c {
                     DriftCheckArg::PolicyPaths => DriftCheck::PolicyPaths,
                     DriftCheckArg::OrphanNetworks => DriftCheck::OrphanNetworks,
+                    DriftCheckArg::OrphanContainers => DriftCheck::OrphanContainers,
                     DriftCheckArg::RpNetworks => DriftCheck::RpNetworks,
                     DriftCheckArg::RoutedLabels => DriftCheck::RoutedLabels,
                     DriftCheckArg::ContainerConfig => DriftCheck::ContainerConfig,
@@ -1120,6 +1137,30 @@ mod tests {
                 v.contains("media-web") && v.contains("traefik-proxy"),
                 "{v}"
             );
+        }
+
+        #[tokio::test]
+        async fn drift_orphan_containers_lists_a_removed_services_container() {
+            let Some(t) = Run::new() else { return };
+            t.lab
+                .st()
+                .containers
+                .push(hlctrl_core::lifecycle::lab::Ctr {
+                    name: "media-old-1".into(),
+                    project: "media".into(),
+                    service: "old".into(),
+                    running: false,
+                    labels: Default::default(),
+                });
+            let (r, out) = t
+                .run(&["drift", "--node", "box4", "--check", "orphan-containers"])
+                .await;
+            assert!(r.unwrap());
+            let v = out.last().unwrap();
+            let orphans = &v["nodes"][0]["checks"]["orphan_containers"]["orphans"];
+            assert_eq!(orphans[0]["container"], "media-old-1", "{v}");
+            assert_eq!(orphans[0]["state"], "exited", "{v}");
+            assert_eq!(orphans.as_array().unwrap().len(), 1, "{v}");
         }
     }
 }

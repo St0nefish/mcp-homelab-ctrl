@@ -1108,7 +1108,12 @@ than by hand: each is one call that plans every step first and then runs them in
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
   no other project joins), in one traefik edit.
 - **`homelab_drift`** compares a node's running projects with their compose files and
-  with **standards**; it changes nothing.
+  with **standards**; it changes nothing. Its `orphan_containers` check (admin only, node-wide)
+  lists containers, stopped ones too, whose compose service is no longer in the project's
+  render: `homelab_compose_remove` cannot name them, because they are not in compose, and no
+  tool removes a container by name. Put the service back in the file, or ask the owner to
+  `docker rm` the container on the node. A project that does not render is listed as
+  `unverifiable`, not as orphans.
 
 | | Admin | Tenant |
 |---|---|---|
