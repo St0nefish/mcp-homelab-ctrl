@@ -6516,8 +6516,17 @@ or `${PROJECT_BASE_PATH}/...` bind source), `labels?: {k: v}` and
 `temporary?` (labels the service `hlctrl.temporary: "true"`));
 `networks?: [{name, internal?, external?}]` and `volumes?: [{name,
 external?}]` (top-level declarations to add); `data?: [{name, storage?,
-mount, read_only?, props?, files?: [{path, content}]}]`; `start?` (default
-false); `preflight?`; `reason?`; `changelog?`. A `data` entry is
+mount, read_only?, props?, owner?, group?, mode?, files?: [{path,
+content}]}]`; `start?` (default false); `preflight?`; `reason?`;
+`changelog?`. The values of `environment`, `labels`, `command` and the
+healthcheck are literal: each `$` is written as `$$`, so compose
+interpolates nothing in them (`pa$$word`, `$apr1$...` and `${X}` reach the
+container as given); a mount or data bind's `${PROJECT_BASE_PATH}` is
+interpolated. A `data` entry's `owner`, `group` (a name or a numeric id)
+and `mode` (three or four octal digits) are set on the directory,
+dataset or subvolume it makes, as `homelab_project_create` sets them on
+the project's (`invalid_input` for a bad one, before anything runs). A
+`data` entry is
 `<project dir>/<name>`, bound at `mount` as
 `${PROJECT_BASE_PATH}/<name>` in long syntax (the standards refuse a
 relative path); `storage` `dir` (default) is a plain directory, `dataset` a
@@ -6584,7 +6593,8 @@ grant is never asked.
 name=image[,routed][,egress][,probe][,port=N][,publish=H:C]... | --file
 <yaml|json>) [--pin REASON] [--health CMD | --health-exec '["argv",...]' |
 --no-health REASON] [--env NAME=VALUE]... [--network NAME]...
-[--mount SOURCE:TARGET[:ro]]... [--data NAME=MOUNT[,dataset][,ro]]...
+[--mount SOURCE:TARGET[:ro]]...
+[--data NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]]...
 [--temporary] [--start] [--preflight] [--reason R] [--no-changelog]`.
 `--file` holds the tool's `service`, `networks`, `volumes`, `data` and
 `start` (`lifecycle::service::ServiceDef`); the service's flags are refused
@@ -6623,8 +6633,8 @@ remove.
 **Arguments:** `project` (see `homelab_which`); `node?` (needed only when
 the project exists on more than one node); `service` (as the compose file
 names it; no wildcard); `remove_data?` (default `true`: a clean removal;
-`false` keeps the service's data directories, datasets, subvolumes and
-named volumes); `preflight?`; `plan_digest?` (the preflight's: the call
+`false` keeps the service's bound data directories and files, datasets,
+subvolumes and named volumes); `preflight?`; `plan_digest?` (the preflight's: the call
 runs only that plan); `reason?`; `changelog?`.
 
 **Plan.** The project is located and rendered as the caller, and what the
@@ -6647,14 +6657,20 @@ irreversible?, why?, shared_with?}`:
   fragment its removal leaves empty (`fragment`, with its `include`
   entry); and the `.env` keys only it interpolates (`env_key`).
 - **kept:** what another service uses (`shared_with`; a top-level use is
-  `(project)`), `PROJECT_BASE_PATH`, an `.env` key another `.env` entry
-  interpolates, a path that is or holds a compose file, `.env` or another
-  service's file, and with `remove_data: false` the data.
+  `(project)`), `PROJECT_BASE_PATH`, every `.env` key when another service
+  reads `.env` whole (`env_file: .env`), a `COMPOSE_*` or `DOCKER_*` key
+  (compose reads it), an `.env` key another `.env` entry interpolates, a
+  path that is or holds a compose file, `.env` or another service's file,
+  and with `remove_data: false` the data (bound directories and files,
+  datasets, subvolumes, named volumes).
 - **left for you** (never touched): a bind, file or dataset outside the
   project directory or not a child of the project's dataset, external
   networks and volumes, files under `secrets/` (remove them with
   `homelab_secret_delete`), `.env` keys in an `.env` that holds a secret
-  value the file tools do not rewrite, and for a **tenant** the volumes, the
+  value the file tools do not rewrite, each anonymous volume of the service
+  (`anonymous_volume`, named by its container path: it stays until its
+  container is removed, then shows as an orphan in
+  `homelab_docker_volumes`), and for a **tenant** the volumes, the
   non-empty directories and the datasets and subvolumes.
 
 `preflight: true` returns the journal with every step `not_run`, those

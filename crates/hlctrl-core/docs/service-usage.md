@@ -1109,7 +1109,13 @@ than by hand: each is one call that plans every step first and then runs them in
   The service takes the scaffold's fields (`image` on `latest`, else `pin_reason`;
   `healthcheck` or `no_healthcheck`) plus `command`, `environment`, `networks`,
   `restart`, `depends_on`, `mounts`, `labels` and `temporary` (the label
-  `hlctrl.temporary: "true"`, for a service meant to be removed later). Each `data`
+  `hlctrl.temporary: "true"`, for a service meant to be removed later). The values of
+  `environment`, `labels`, `command` and the healthcheck are literal: the tool writes
+  each `$` as `$$`, so a password such as `pa$$word` or an htpasswd hash `$apr1$...`
+  reaches the container as given and `${X}` is not interpolated (to interpolate from
+  `.env`, edit the file with the file tools). Each `data` entry may give `owner`,
+  `group` (a name or numeric id) and `mode` (octal, `0750`) for the directory, dataset
+  or subvolume it makes, as `homelab_project_create` does. Each `data`
   entry is `<project dir>/<name>` bound at `mount`, written as
   `${PROJECT_BASE_PATH}/<name>`: `storage: dir` (the default) is a plain directory;
   `storage: dataset` is a child dataset on ZFS (snapshotted and replicated on its own,
@@ -1136,8 +1142,12 @@ than by hand: each is one call that plans every step first and then runs them in
   (`lifecycle:plan_changed`) if the project changed since. The result lists `removed`,
   `kept` (what another service shares, with `shared_with`) and `left_for_you` (what lies
   outside the project directory or its dataset, external networks and volumes, files
-  under `secrets/`: remove those with `homelab_secret_delete`). `remove_data` defaults to
-  `true`; `false` keeps its data directories, datasets and volumes. A volume, a child
+  under `secrets/`: remove those with `homelab_secret_delete`; and each anonymous volume,
+  which stays until its container is removed and then shows as an orphan in
+  `homelab_docker_volumes`). Every `.env` key stays when another service reads `.env`
+  whole (`env_file: .env`), and a `COMPOSE_*` or `DOCKER_*` key always stays (compose
+  reads it). `remove_data` defaults to `true`; `false` keeps its bound data directories
+  and files, datasets and volumes. A volume, a child
   dataset and a subvolume have no undo, and nor does anything on a directory node. The
   project's only service is refused (`lifecycle:last_service`: use
   `homelab_project_teardown`), and so is one other services depend on

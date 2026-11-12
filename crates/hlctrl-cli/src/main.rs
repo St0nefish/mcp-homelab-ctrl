@@ -2396,10 +2396,12 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
     }
 
     // A docker volume listing (`hlctrl docker-volumes`): `volumes` rows that
-    // carry `orphan`, checked ahead of the storage report below, which is
-    // keyed `volumes` too.
+    // carry `orphan`, or none beside the listing's top-level `truncated`
+    // (which a storage report has not); checked ahead of the storage report
+    // below, which is keyed `volumes` too.
     if let Some(rows) = v.get("volumes").and_then(|n| n.as_array())
-        && rows.iter().any(|r| r.get("orphan").is_some())
+        && (rows.iter().any(|r| r.get("orphan").is_some())
+            || (rows.is_empty() && v.get("truncated").and_then(|t| t.as_bool()).is_some()))
     {
         format_docker_volumes(&mut out, v, rows);
         return out;
@@ -5117,6 +5119,9 @@ mod tests {
         assert!(t.contains("gone") && t.contains("web_data"), "{t}");
         let empty = serde_json::json!({"node": "box4", "volumes": []});
         assert!(format_table_value(&empty).contains("(no volumes found)"));
+        // An empty docker listing (it carries `truncated`) says so per node.
+        let none = serde_json::json!({"node": "box4", "truncated": false, "volumes": []});
+        assert_eq!(format_table_value(&none), "box4: (no volumes)\n");
     }
 
     #[test]

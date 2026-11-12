@@ -448,9 +448,21 @@ fn descendant_counts<'a>(
     counts
 }
 
+/// Which rows of a ZFS listing a caller keeps, applied before any per-row
+/// read: a grant's prefix filter. `keep` is asked once per row the scan
+/// reached (at most [`ListScope::max_rows`]), in listing order; at most `cap`
+/// kept rows per pool are returned, and the pool is `truncated` when the scan
+/// or the cap cut it short.
+#[derive(Clone, Copy)]
+pub struct RowFilter<'a> {
+    pub keep: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    pub cap: usize,
+}
+
 async fn zfs_report(
     mgr: &ZfsManager,
     scope: &ListScope,
+    filter: Option<RowFilter<'_>>,
 ) -> std::result::Result<NodeVolumesResult, HlError> {
     let pools = mgr.list_pools().await?;
     let mut pool_reports = Vec::with_capacity(pools.entries.len());
@@ -503,8 +515,15 @@ async fn zfs_report(
                         .is_ok_and(|level| level <= scope.depth())
             })
             .collect();
-        let truncated = children.len() > scope.max_rows();
+        let mut truncated = children.len() > scope.max_rows();
         children.truncate(scope.max_rows());
+        // The caller's filter and cap come before the per-row reads, so a
+        // row it does not keep costs no `zfs get`.
+        if let Some(f) = filter {
+            children.retain(|d| (f.keep)(&d.name));
+            truncated |= children.len() > f.cap;
+            children.truncate(f.cap);
+        }
         // `zfs list` prints no property source, so `sharenfs` is one
         // `zfs.get` per dataset, a few at a time, in listing order.
         let reads: Vec<_> = children.iter().map(|d| sharenfs_of(mgr, &d.name)).collect();
@@ -636,6 +655,20 @@ pub async fn build_storage_report_scoped(
     node: Option<&str>,
     scope: &ListScope,
 ) -> Result<StorageReport> {
+    build_storage_report_filtered(runner, inv, cfg, caller, node, scope, None).await
+}
+
+/// [`build_storage_report_scoped`] with a [`RowFilter`] applied to each ZFS
+/// pool's rows before their `sharenfs` reads (a btrfs listing ignores it).
+pub async fn build_storage_report_filtered(
+    runner: Arc<dyn SshRunner>,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    node: Option<&str>,
+    scope: &ListScope,
+    filter: Option<RowFilter<'_>>,
+) -> Result<StorageReport> {
     let candidates: Vec<(&str, &NodeEntry)> = match node {
         Some(name) => match inv.get(name) {
             Some(entry) if entry.enabled => vec![(name, entry)],
@@ -689,7 +722,7 @@ pub async fn build_storage_report_scoped(
                     (Err(e), _) => Err(e),
                     (Ok(guard), Backend::Zfs) => {
                         let mgr = ZfsManager::new(runner, host, user, caller).with_guard(guard);
-                        zfs_report(&mgr, &scope).await
+                        zfs_report(&mgr, &scope, filter).await
                     }
                     (Ok(_), Backend::Btrfs) if scope.parent().is_some() => {
                         Err(HlError::InvalidInput {

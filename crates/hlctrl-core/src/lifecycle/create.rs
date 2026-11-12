@@ -138,9 +138,7 @@ async fn existing_dir(
         _ => "directory",
     };
     let is_it = match storage {
-        Storage::Btrfs => super::storage::subvolume_uuid(ctx, node, at)
-            .await
-            .is_ok_and(|u| u.is_some()),
+        Storage::Btrfs => super::storage::is_subvolume(ctx, node, at).await?,
         _ => here.kind == Some(hlctrl_priv::proto::types::Kind::Dir),
     };
     if !is_it {

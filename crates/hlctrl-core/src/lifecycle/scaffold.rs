@@ -217,15 +217,23 @@ pub(crate) fn one_line(what: &str, s: &str, max: usize) -> Result<()> {
     }
 }
 
-/// A value written quoted: one line (it may be blank), no control
-/// character, at most `max` bytes.
+/// A caller's value as compose reads it literally: every `$` doubled, so
+/// compose interpolates nothing in it (`pa$$word` stays `pa$$word`, `${X}`
+/// stays `${X}`). Generated values that are meant to interpolate (the
+/// `${PROJECT_BASE_PATH}` of a data bind) are written without it.
+fn literal(s: &str) -> String {
+    s.replace('$', "$$")
+}
+
+/// A caller's value written quoted and literal ([`literal`]): one line (it
+/// may be blank), no control character, at most `max` bytes.
 fn quoted_value(what: &str, s: &str, max: usize) -> Result<String> {
     if s.len() > max || s.chars().any(char::is_control) {
         return Err(invalid(format!(
             "{what} must be one line, at most {max} bytes"
         )));
     }
-    Ok(serde_json::to_string(s).unwrap_or_default())
+    Ok(serde_json::to_string(&literal(s)).unwrap_or_default())
 }
 
 /// The tag of image reference `s` (`None`: no tag, so `latest`).
@@ -386,6 +394,8 @@ fn healthcheck_lines(out: &mut String, s: &ScaffoldService) -> Result<()> {
                         .collect()
                 }
             };
+            // The caller's words are literal, as `quoted_value` writes them.
+            let test: Vec<String> = test.iter().map(|t| literal(t)).collect();
             let quoted = serde_json::to_string(&test).unwrap_or_default();
             let _ = writeln!(out, "    healthcheck:");
             let _ = writeln!(out, "      test: {quoted}");
@@ -784,6 +794,59 @@ mod tests {
             image_healthchecks: Default::default(),
             image_tools: Default::default(),
         }
+    }
+
+    /// A caller's environment, label, command and healthcheck values are
+    /// literal: written with every `$` doubled, so the file interpolates
+    /// nothing in them, and compose's `$$` -> `$` gives back what was asked;
+    /// the generated `${PROJECT_BASE_PATH}` of a data bind still
+    /// interpolates.
+    #[test]
+    fn caller_values_are_literal_to_compose() {
+        let values = ["pa$$word", "$apr1$hash", "${X}"];
+        let mut s = svc("web", false, false);
+        s.healthcheck = Some(HealthcheckTest::Exec(vec!["check".into(), "${X}".into()]));
+        s.command = Some(CommandSpec::Exec(
+            values.iter().map(|v| (*v).to_string()).collect(),
+        ));
+        for (i, v) in values.iter().enumerate() {
+            s.environment.insert(format!("V{i}"), (*v).to_string());
+            s.labels.insert(format!("x.v{i}"), (*v).to_string());
+        }
+        // A data bind, as `homelab_service_create` adds one.
+        let layout = Layout {
+            volumes: vec![VolumeEntry {
+                kind: "bind",
+                source: "${PROJECT_BASE_PATH}/data".into(),
+                target: "/data".into(),
+                read_only: false,
+            }],
+            ..Layout::default()
+        };
+        let mut text = String::from("services:\n");
+        render_service(&mut text, &s, &layout).unwrap();
+        let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let web = &y["services"]["web"];
+        let compose_reads = |v: &serde_yaml_ng::Value| {
+            let raw = v.as_str().unwrap();
+            assert!(
+                crate::lifecycle::service::interpolated_vars(raw).is_empty(),
+                "{raw:?} interpolates: {text}"
+            );
+            raw.replace("$$", "$")
+        };
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(compose_reads(&web["environment"][format!("V{i}")]), *v);
+            assert_eq!(compose_reads(&web["labels"][format!("x.v{i}")]), *v);
+            assert_eq!(compose_reads(&web["command"][i]), *v);
+        }
+        assert_eq!(compose_reads(&web["healthcheck"]["test"][2]), "${X}");
+        let source = web["volumes"][0]["source"].as_str().unwrap();
+        assert_eq!(
+            crate::lifecycle::service::interpolated_vars(source),
+            std::collections::BTreeSet::from(["PROJECT_BASE_PATH".to_string()]),
+            "{text}"
+        );
     }
 
     #[test]

@@ -4494,13 +4494,31 @@ impl HomelabServer {
             }
         };
 
-        let report = report::build_storage_report_scoped(
+        // The grant's filter runs in the listing, before each kept row's
+        // `sharenfs` read: a row out of scope, or past the cap, costs no
+        // `zfs get`. Depth below a prefix applies to a pool listing only; a
+        // `parent` or `recursive` listing is bounded by the core scope, then
+        // by the prefixes. A row of another pool than `pool` (dropped below)
+        // is neither kept nor counted.
+        let by_prefix_depth = scope.parent().is_none() && !scope.recursive();
+        let keep = |name: &str| {
+            if pool.is_some_and(|pool| name.split('/').next() != Some(pool)) {
+                return false;
+            }
+            match depth_below_prefix(&prefixes, name) {
+                Some(below) if by_prefix_depth && below > depth => false,
+                _ => gate.keep(&dataset_of(&target_node, name)),
+            }
+        };
+        let filter = (!node_wide).then_some(report::RowFilter { keep: &keep, cap });
+        let report = report::build_storage_report_filtered(
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
             principal.caller_role(),
             Some(&target_node),
             &list_scope,
+            filter,
         )
         .await;
         let mut volume = self
@@ -4539,24 +4557,14 @@ impl HomelabServer {
             report::NodeVolumesResult::Zfs { pools, .. } => {
                 let pools: Vec<Value> = pools
                     .iter()
-                    .filter_map(|p| {
-                        // Depth below a prefix applies to a pool listing
-                        // only; a `parent` or `recursive` listing is
-                        // bounded by the core scope, then by the prefixes.
-                        let by_prefix_depth = scope.parent().is_none() && !scope.recursive();
-                        let mut datasets: Vec<&report::ZfsDatasetReport> = p
-                            .datasets
-                            .iter()
-                            .filter(|d| match depth_below_prefix(&prefixes, &d.name) {
-                                Some(below) if by_prefix_depth && below > depth => false,
-                                _ => gate.keep(&dataset_of(&target_node, &d.name)),
-                            })
-                            .collect();
-                        let truncated = p.truncated || datasets.len() > cap;
-                        datasets.truncate(cap);
-                        (!datasets.is_empty()).then(
-                            || json!({"name": p.name, "datasets": datasets, "truncated": truncated}),
-                        )
+                    // The rows are the filter's (above), capped.
+                    .filter(|p| !p.datasets.is_empty())
+                    .map(|p| {
+                        json!({
+                            "name": p.name,
+                            "datasets": p.datasets,
+                            "truncated": p.truncated,
+                        })
                     })
                     .collect();
                 Ok(json!({

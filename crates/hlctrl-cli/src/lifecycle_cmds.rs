@@ -251,8 +251,11 @@ pub enum LifecycleCmd {
         #[arg(long = "mount", value_name = "SOURCE:TARGET[:ro]")]
         mounts: Vec<String>,
         /// A data directory `<project dir>/<name>` bound at `mount`,
-        /// `NAME=MOUNT[,dataset][,ro]` (repeatable).
-        #[arg(long = "data", value_name = "NAME=MOUNT[,dataset][,ro]")]
+        /// `NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]` (repeatable).
+        #[arg(
+            long = "data",
+            value_name = "NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]"
+        )]
         data: Vec<String>,
         /// Label the service `hlctrl.temporary: "true"`.
         #[arg(long)]
@@ -936,21 +939,29 @@ impl ServiceFlags {
         for d in &self.data {
             let mut parts = d.split(',');
             let head = parts.next().unwrap_or_default();
-            let (name, mount) = head
-                .split_once('=')
-                .ok_or_else(|| invalid(format!("--data {d:?} is not NAME=MOUNT[,dataset][,ro]")))?;
+            let (name, mount) = head.split_once('=').ok_or_else(|| {
+                invalid(format!(
+                    "--data {d:?} is not NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]"
+                ))
+            })?;
             let mut spec = DataSpec {
                 name: name.to_string(),
                 storage: DataStorage::Dir,
                 mount: mount.to_string(),
                 read_only: false,
                 props: Default::default(),
+                owner: None,
+                group: None,
+                mode: None,
                 files: Vec::new(),
             };
             for p in parts {
-                match p {
-                    "dataset" => spec.storage = DataStorage::Dataset,
-                    "ro" => spec.read_only = true,
+                match p.split_once('=') {
+                    Some(("owner", v)) => spec.owner = Some(v.to_string()),
+                    Some(("group", v)) => spec.group = Some(v.to_string()),
+                    Some(("mode", v)) => spec.mode = Some(v.to_string()),
+                    None if p == "dataset" => spec.storage = DataStorage::Dataset,
+                    None if p == "ro" => spec.read_only = true,
                     _ => return Err(invalid(format!("--data {d:?}: unknown part {p:?}"))),
                 }
             }
@@ -1546,7 +1557,7 @@ mod tests {
                     "--env",
                     "TZ=UTC",
                     "--data",
-                    "config=/config",
+                    "config=/config,mode=0750",
                     "--data",
                     "db=/var/lib/db,dataset",
                     "--temporary",
@@ -1562,6 +1573,14 @@ mod tests {
             assert!(text.contains("  api:\n"), "{text}");
             assert!(text.contains("TZ: \"UTC\""), "{text}");
             assert!(t.lab.apps().join("media/config").is_dir());
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(t.lab.apps().join("media/config"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o7777, 0o750, "{mode:o}");
+            }
             assert!(t.datasets().contains(&"tank/apps/media/db".to_string()));
             assert!(
                 t.lab

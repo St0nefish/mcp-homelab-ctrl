@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::future::join_all;
+use futures::stream::StreamExt;
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::btrfs_ops::{BtrfsSubvolumeShow, BtrfsSubvolumeShowParams};
 use hlctrl_priv::proto::docker_ops::{
@@ -61,6 +62,10 @@ use crate::inventory::{Inventory, NodeEntry};
 use crate::priv_client::PrivClient;
 use crate::ssh::SshRunner;
 use crate::types::{ServiceMatch, SkippedNode, WhichResult};
+
+/// How many project renders a path classification runs at once, in the
+/// projects' order.
+const PATH_RENDERS: usize = 8;
 
 /// The MCP tool that serves [`Explore::describe`]: its one name, which the
 /// `next` calls name too.
@@ -996,7 +1001,13 @@ impl Explore<'_> {
             .filter_map(|(p, d)| relative_to(d, &path).map(|rel| (p, d, rel)))
             .max_by_key(|(_, d, _)| d.len());
         // Every bind of every project in scope that touches the path.
-        let renders = join_all(dirs.iter().map(|(p, _)| self.facts(node, p))).await;
+        // The futures made first (a lazy map in the stream is not `Send`
+        // for every lifetime), then run a few at a time, in order.
+        let reads: Vec<_> = dirs.iter().map(|(p, _)| self.facts(node, p)).collect();
+        let renders: Vec<_> = futures::stream::iter(reads)
+            .buffered(PATH_RENDERS)
+            .collect()
+            .await;
         let mut bindings = Vec::new();
         for r in renders {
             let f = match r {

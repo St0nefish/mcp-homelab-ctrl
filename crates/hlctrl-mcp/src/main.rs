@@ -1339,7 +1339,9 @@ struct ServiceCreateParams {
     /// The service: name, image (`:latest`, or another tag with
     /// `pin_reason`), `healthcheck` or `no_healthcheck`, and optionally
     /// command, environment, publish, networks, restart, depends_on,
-    /// mounts, labels, routed/port, egress, probe, temporary.
+    /// mounts, labels, routed/port, egress, probe, temporary. Environment,
+    /// label, command and healthcheck values are literal: each `$` is
+    /// written as `$$`, so compose interpolates nothing in them.
     service: hlctrl_core::lifecycle::scaffold::ScaffoldService,
     /// Networks to declare under the top-level `networks`.
     #[serde(default)]
@@ -1350,7 +1352,8 @@ struct ServiceCreateParams {
     /// The service's data directories, each `<project dir>/<name>` bound at
     /// `mount`: `storage` `dir` (default) or `dataset` (a child dataset of
     /// the project's on ZFS, a subvolume on btrfs, a directory elsewhere),
-    /// with optional seeded `files`.
+    /// with optional `owner`, `group` and `mode` of what is made, and
+    /// optional seeded `files`.
     #[serde(default)]
     data: Vec<hlctrl_core::lifecycle::service::DataSpec>,
     /// `compose up` the service once written (default false).
@@ -27629,6 +27632,48 @@ nodes:
             top.sort();
             assert_eq!(top, ["backend", "node", "pools", "status"], "{}", out.0);
             assert!(!out.0.to_string().contains("hidden"), "{}", out.0);
+        }
+
+        /// A grant's listing reads `sharenfs` only for the rows it is shown:
+        /// a pool of many datasets outside its prefix costs no `zfs.get` for
+        /// them.
+        #[tokio::test]
+        async fn a_granted_listing_reads_sharenfs_only_for_its_rows() {
+            use hlctrl_priv::proto::zfs_ops::{DatasetRow, DatasetType, ZfsList, ZfsListResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsList, _>(|_| {
+                let rows = DEVBOX_DATASETS
+                    .iter()
+                    .map(|n| n.to_string())
+                    .chain((0..500).map(|i| format!("pool3/other/d{i}")))
+                    .map(|name| DatasetRow {
+                        mountpoint: Some(format!("/{name}")),
+                        name,
+                        kind: Some(DatasetType::Filesystem),
+                        used: Some(1),
+                        refer: Some(1),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    })
+                    .collect();
+                Ok(ZfsListResult { rows, hidden: 0 })
+            });
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.list"])),
+                server.homelab_dataset_list(Parameters(DatasetListParams {
+                    node: Some("box4".into()),
+                    recursive: true,
+                    ..Default::default()
+                })),
+            )
+            .await;
+            let shown = out.0["pools"][0]["datasets"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", out.0))
+                .len();
+            assert_eq!(shown, 3, "{}", out.0);
+            assert_eq!(out.0["pools"][0]["truncated"], false, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsGet).len(), shown);
         }
 
         /// The sidecar endpoints sit where the agent-sandbox sidecar looks

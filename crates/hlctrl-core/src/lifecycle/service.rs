@@ -122,6 +122,16 @@ pub struct DataSpec {
     /// `homelab_project_create` takes them.
     #[serde(default)]
     pub props: BTreeMap<String, String>,
+    /// The owner of the directory, dataset or subvolume made (a name or a
+    /// numeric id), as `homelab_project_create` takes it.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Its group (a name or a numeric id).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Its mode, three or four octal digits (`0750`).
+    #[serde(default)]
+    pub mode: Option<String>,
     /// Files written into it before the service starts.
     #[serde(default)]
     pub files: Vec<SeedFile>,
@@ -1013,6 +1023,9 @@ pub struct DataPlan {
     /// The child dataset (ZFS `dataset` only).
     pub dataset: Option<DatasetName>,
     pub create: Option<CreateRequest>,
+    /// The owner, group and mode of a directory or subvolume made (a
+    /// dataset carries them in `create`).
+    pub attrs: AttrRequest,
     /// It exists as asked, holding nothing this call would not write.
     pub exists: bool,
     pub mount: String,
@@ -1201,12 +1214,20 @@ async fn plan_data(
             }
         )));
     }
+    let attrs = AttrRequest::parse(d.owner.as_deref(), d.group.as_deref(), d.mode.as_deref())?;
     let (dataset, create) = match (kind, project_ds) {
         (DataKind::Dataset, Some(parent)) => {
             let name = format!("{parent}/{}", d.name);
             let ds = DatasetName::parse(&name).map_err(|e| invalid(e.to_string()))?;
-            let create =
-                CreateRequest::parse(&name, None, None, None, None, &d.props, ctx.caller.clone())?;
+            let create = CreateRequest::parse(
+                &name,
+                None,
+                d.owner.as_deref(),
+                d.group.as_deref(),
+                d.mode.as_deref(),
+                &d.props,
+                ctx.caller.clone(),
+            )?;
             (Some(ds), Some(create))
         }
         _ => (None, None),
@@ -1242,9 +1263,7 @@ async fn plan_data(
     if here.exists {
         let is_it = match kind {
             DataKind::Dir => here.kind == Some(Kind::Dir),
-            DataKind::Subvolume => super::storage::subvolume_uuid(ctx, &p.node, &at)
-                .await
-                .is_ok_and(|u| u.is_some()),
+            DataKind::Subvolume => super::storage::is_subvolume(ctx, &p.node, &at).await?,
             DataKind::Dataset => match client
                 .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                     path: at.clone(),
@@ -1328,6 +1347,7 @@ async fn plan_data(
         at,
         dataset,
         create,
+        attrs,
         exists,
         mount,
         read_only: d.read_only,
@@ -1851,23 +1871,16 @@ async fn create_data(
             Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
         }
         (DataKind::Subvolume, _) => {
-            super::storage::create(
-                ctx,
-                node,
-                Storage::Btrfs,
-                &d.at,
-                &d.abs,
-                &AttrRequest::default(),
-            )
-            .await
+            super::storage::create(ctx, node, Storage::Btrfs, &d.at, &d.abs, &d.attrs).await
         }
         _ => {
+            let attrs = d.attrs.to_proto()?;
             ctx.client(node)?
                 .call::<DirCreate>(&DirCreateParams {
                     path: d.at.clone().into(),
-                    owner: None,
-                    group: None,
-                    mode: None,
+                    owner: attrs.owner,
+                    group: attrs.group,
+                    mode: attrs.mode,
                     parents: false,
                     role: ctx.role_for(&plan.project.project),
                 })
@@ -2700,17 +2713,48 @@ pub async fn plan_remove(
         }
     }
 
+    // Anonymous volumes (a bare container path): docker names them, and
+    // compose removes none of them here.
+    for m in services
+        .get(&s)
+        .and_then(|d| d.get("volumes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let anonymous = m.get("type").and_then(Value::as_str) == Some("volume")
+            && m.get("source")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty);
+        if let (true, Some(target)) = (anonymous, m.get("target").and_then(Value::as_str)) {
+            left.push(LeftItem::new(
+                "anonymous_volume",
+                &node,
+                format!("the anonymous volume at {target} in {s}"),
+                "it stays until its container is removed, then shows as an orphan in \
+                 homelab_docker_volumes: remove it there",
+            ));
+        }
+    }
+
     // What the project and its other services still need: never removed.
     let dir = p.dir.clone();
     let secrets_dir = format!("{dir}/secrets");
     let mut protected: Vec<String> = p.rendered.files.iter().map(|f| f.0.clone()).collect();
-    protected.push(format!("{dir}/.env"));
+    let dot_env = format!("{dir}/.env");
+    protected.push(dot_env.clone());
     let raw_yaml: Vec<Yaml> = raw.iter().map(|(_, y)| y.clone()).collect();
+    // Another service that reads `.env` whole (`env_file: .env`) needs
+    // every key in it, whatever this service interpolates.
+    let mut env_reader: Option<String> = None;
     for (name, def) in &services {
         if *name == s {
             continue;
         }
         let other = named_of(&p.rendered, name, def, &raw_yaml);
+        if env_reader.is_none() && other.env_files.contains(&dot_env) {
+            env_reader = Some(name.clone());
+        }
         protected.extend(other.binds.into_iter().map(|b| b.0));
         protected.extend(other.env_files);
         for k in &other.secrets {
@@ -2877,9 +2921,7 @@ pub async fn plan_remove(
                         Err(_) => {}
                     }
                 } else if storage == Storage::Btrfs
-                    && super::storage::subvolume_uuid(ctx, &node, &at)
-                        .await
-                        .is_ok_and(|u| u.is_some())
+                    && super::storage::is_subvolume(ctx, &node, &at).await?
                 {
                     store = Some(StorageRemoval::Subvolume {
                         at: at.clone(),
@@ -2987,6 +3029,13 @@ pub async fn plan_remove(
                 });
             }
             Some(Kind::File) => {
+                if c.data && !req.remove_data {
+                    kept.push(
+                        RemovalItem::new("bind_file", &c.abs)
+                            .why("remove_data is false: the service's data stays"),
+                    );
+                    continue;
+                }
                 let kind = if c.kind == "bind" {
                     "bind_file"
                 } else {
@@ -3229,6 +3278,12 @@ pub async fn plan_remove(
                             RemovalItem::new("env_key", &r.name).detail(resolved.path.clone());
                         if r.name == BASE_PATH_VAR {
                             kept.push(item.why("the project's base path"));
+                        } else if let Some(reader) = &env_reader {
+                            kept.push(
+                                item.why(format!("service {reader} reads .env via env_file")),
+                            );
+                        } else if r.name.starts_with("COMPOSE_") || r.name.starts_with("DOCKER_") {
+                            kept.push(item.why("compose reads it"));
                         } else if !r.exclusive() {
                             kept.push(item.shared(r.shared_with.clone()));
                         } else if lines.iter().any(|l| {

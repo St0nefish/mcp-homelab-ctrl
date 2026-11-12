@@ -107,6 +107,9 @@ fn data(name: &str, storage: DataStorage, mount: &str) -> DataSpec {
         mount: mount.into(),
         read_only: false,
         props: Default::default(),
+        owner: None,
+        group: None,
+        mode: None,
         files: Vec::new(),
     }
 }
@@ -1066,5 +1069,179 @@ async fn a_tenant_leaves_volumes_and_trees_for_the_owner() {
     assert!(
         text.contains("  cache: {}"),
         "the kept volume keeps its declaration: {text}"
+    );
+}
+
+/// `owner`, `group` and `mode` of a `data` entry reach what is made: the
+/// mode of a plain directory, the owner and mode of a child dataset; a bad
+/// mode is refused before anything runs.
+#[tokio::test]
+async fn data_entries_take_owner_group_and_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    let mut config = data("config", DataStorage::Dir, "/config");
+    config.mode = Some("0750".into());
+    let mut db = data("db", DataStorage::Dataset, "/db");
+    db.owner = Some("1234".into());
+    db.group = Some("1234".into());
+    db.mode = Some("0700".into());
+    r.data = vec![config, db];
+    let j = service::create(&t.ctx(), r).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    let mode = std::fs::metadata(t.lab.apps().join("media/config"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o750, "{mode:o}");
+    let created = t.lab.st().datasets["tank/apps/media/db"]
+        .created_with
+        .clone()
+        .unwrap();
+    assert_eq!(created["mode"], 0o700, "{created}");
+    assert!(!created["owner"].is_null(), "{created}");
+
+    let mut r = req("media", svc("other"));
+    let mut bad = data("bad", DataStorage::Dir, "/bad");
+    bad.mode = Some("9999".into());
+    r.data = vec![bad];
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    assert!(!t.lab.apps().join("media/bad").exists());
+}
+
+/// A subvolume read on a node that cannot be reached is the error, not "not
+/// a subvolume".
+#[tokio::test]
+async fn an_unreachable_node_is_not_read_as_no_subvolume() {
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let at = PathRef {
+        root: RootName::parse("apps").unwrap(),
+        rel: RelPath::parse("media").unwrap(),
+    };
+    assert!(
+        super::storage::is_subvolume(&t.ctx(), "box4", &at)
+            .await
+            .unwrap()
+    );
+    t.lab.h.lose_node(true);
+    let e = super::storage::is_subvolume(&t.ctx(), "box4", &at)
+        .await
+        .unwrap_err();
+    t.lab.h.lose_node(false);
+    assert!(matches!(e, HlError::Unreachable { .. }), "{e:?}");
+}
+
+/// `.env` keys stay when another service reads the file whole
+/// (`env_file: .env`), and a `COMPOSE_`/`DOCKER_` key always stays.
+#[tokio::test]
+async fn env_keys_another_service_or_compose_reads_stay() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let apps = t.lab.apps();
+    let text = t.compose_text("media").replacen(
+        "      TOKEN: ${API_TOKEN}\n",
+        "      TOKEN: ${API_TOKEN}\n      D: ${DOCKER_X}\n",
+        1,
+    );
+    std::fs::write(apps.join("media/compose.yaml"), &text).unwrap();
+    let env = std::fs::read_to_string(apps.join("media/.env")).unwrap();
+    std::fs::write(apps.join("media/.env"), format!("{env}DOCKER_X=1\n")).unwrap();
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&pre.removed, "env_key"),
+        ["API_TOKEN"],
+        "{}",
+        pre.render()
+    );
+    let docker = pre
+        .kept
+        .iter()
+        .find(|k| k.kind == "env_key" && k.name == "DOCKER_X")
+        .unwrap();
+    assert_eq!(docker.why.as_deref(), Some("compose reads it"));
+
+    let text = text.replacen(
+        "    image: nginx:latest\n",
+        "    image: nginx:latest\n    env_file: .env\n",
+        1,
+    );
+    std::fs::write(apps.join("media/compose.yaml"), &text).unwrap();
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert!(
+        names(&pre.removed, "env_key").is_empty(),
+        "{}",
+        pre.render()
+    );
+    let token = pre
+        .kept
+        .iter()
+        .find(|k| k.kind == "env_key" && k.name == "API_TOKEN")
+        .unwrap();
+    assert_eq!(
+        token.why.as_deref(),
+        Some("service web reads .env via env_file")
+    );
+    assert!(pre.steps.iter().all(|s| s.id != "env"), "no .env edit");
+}
+
+/// `remove_data: false` keeps a bound data file too; with `true` it goes.
+/// An anonymous volume is left for the owner, named by its container path.
+#[tokio::test]
+async fn keep_data_keeps_a_bound_file_and_anonymous_volumes_are_left() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let apps = t.lab.apps();
+    let dir = apps.join("media").display().to_string();
+    let text = t.compose_text("media").replacen(
+        "        target: /config\n",
+        &format!(
+            "        target: /config\n      - type: bind\n        source: {dir}/api.conf\n        \
+             target: /etc/api.conf\n      - type: volume\n        target: /anon\n"
+        ),
+        1,
+    );
+    std::fs::write(apps.join("media/compose.yaml"), &text).unwrap();
+    std::fs::write(apps.join("media/api.conf"), "x=1\n").unwrap();
+    let mut keep = rm("media", "api");
+    keep.remove_data = false;
+    let pre = service::remove_preflight(&t.ctx(), keep).await.unwrap();
+    assert!(
+        names(&pre.removed, "bind_file").is_empty(),
+        "{}",
+        pre.render()
+    );
+    let kept = pre.kept.iter().find(|k| k.kind == "bind_file").unwrap();
+    assert!(kept.name.ends_with("/api.conf"), "{kept:?}");
+    assert!(kept.why.as_deref().unwrap().contains("remove_data"));
+    let anon: Vec<&str> = pre
+        .left_for_you
+        .iter()
+        .filter(|l| l.kind == "anonymous_volume")
+        .map(|l| l.what.as_str())
+        .collect();
+    assert_eq!(anon.len(), 1, "{anon:?}");
+    assert!(anon[0].contains("/anon"), "{anon:?}");
+    assert!(
+        pre.left_for_you
+            .iter()
+            .any(|l| l.why.contains("homelab_docker_volumes"))
+    );
+
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&pre.removed, "bind_file"),
+        ["api.conf"],
+        "{}",
+        pre.render()
     );
 }
