@@ -511,6 +511,13 @@ fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
 fn an_admin_changes_a_path_no_allow_entry_covers() {
     let Some(fx) = Fx::new() else { return };
     let resolve = |rel: &str| json!({"path": {"root": "other", "rel": rel}});
+    // The lookup is not refused for want of an allow entry. Where the
+    // tempdir sits on dockerd's own dataset (a CI runner on the ZFS storage
+    // driver) the owning dataset is refused by the `docker_system` floor,
+    // which binds every caller; that is the only other answer accepted.
+    let answered = |r: &serde_json::Value| {
+        r.get("result").is_some() || (kind(r) == "denied" && data(r, "rule") == "docker_system")
+    };
 
     let r = fx.call("zfs.resolve_path", as_tenant(resolve(".")));
     assert_eq!(kind(&r), "denied", "{r}");
@@ -523,12 +530,12 @@ fn an_admin_changes_a_path_no_allow_entry_covers() {
 
     // Write.
     let r = fx.call("zfs.resolve_path", resolve("."));
-    assert!(r.get("result").is_some(), "{r}");
+    assert!(answered(&r), "{r}");
     let r = fx.write("other", "f", b"one", json!({"absent": true}));
     assert!(r.get("result").is_some(), "{r}");
     // Edit.
     let r = fx.call("zfs.resolve_path", resolve("f"));
-    assert!(r.get("result").is_some(), "{r}");
+    assert!(answered(&r), "{r}");
     let r = fx.write("other", "f", b"two", json!({"sha256": sha(b"one")}));
     assert!(r.get("result").is_some(), "{r}");
     assert_eq!(std::fs::read(fx.path("other/f")).unwrap(), b"two");
@@ -541,7 +548,7 @@ fn an_admin_changes_a_path_no_allow_entry_covers() {
     assert!(fx.path("other/g").exists() && !fx.path("other/f").exists());
     // Remove.
     let r = fx.call("zfs.resolve_path", resolve("g"));
-    assert!(r.get("result").is_some(), "{r}");
+    assert!(answered(&r), "{r}");
     let r = fx.call(
         "file.remove",
         json!({"path": {"root": "other", "rel": "g"}, "expect": {"any": true}}),
