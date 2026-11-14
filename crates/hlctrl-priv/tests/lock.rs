@@ -596,22 +596,49 @@ fn status_reports_held_locks_in_key_order() {
     // record).
     let _other = take(&fx.other(), &keys(&[(&dataset("tank"), LockMode::Sh)])).unwrap();
 
-    let all = l.status(&LockStatusParams::default()).unwrap();
+    // Poll until the expected shape shows, for the same reason as
+    // `status_after_release`; the last result is what a failure prints.
+    let want = vec![
+        (
+            LockKind::Project,
+            "web".to_string(),
+            LockMode::Ex,
+            own_pid(),
+        ),
+        (LockKind::Dataset, "tank".into(), LockMode::Sh, own_pid()),
+        (LockKind::Dataset, "tank".into(), LockMode::Sh, own_pid()),
+        (LockKind::Dataset, long.clone(), LockMode::Ex, own_pid()),
+    ];
+    let shape = |all: &[LockHolder]| {
+        let got: Vec<_> = all
+            .iter()
+            .map(|h| (h.key.kind, h.key.name.clone(), h.mode, h.pid))
+            .collect();
+        got == want
+            && all.iter().all(|h| h.peer_uid == Some(77))
+            && all.iter().all(|h| h.holder == Some(holder("test.session")))
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    let all = loop {
+        let s = l.status(&LockStatusParams::default()).unwrap();
+        if shape(&s) || std::time::Instant::now() >= until {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let got: Vec<_> = all
         .iter()
         .map(|h| (h.key.kind, h.key.name.clone(), h.mode, h.pid))
         .collect();
-    assert_eq!(
-        got,
-        vec![
-            (LockKind::Project, "web".into(), LockMode::Ex, own_pid()),
-            (LockKind::Dataset, "tank".into(), LockMode::Sh, own_pid()),
-            (LockKind::Dataset, "tank".into(), LockMode::Sh, own_pid()),
-            (LockKind::Dataset, long.clone(), LockMode::Ex, own_pid()),
-        ]
+    assert_eq!(got, want, "last status: {all:#?}");
+    assert!(
+        all.iter().all(|h| h.peer_uid == Some(77)),
+        "peer_uid not 77 on every row; last status: {all:#?}"
     );
-    assert!(all.iter().all(|h| h.peer_uid == Some(77)));
-    assert!(all.iter().all(|h| h.holder == Some(holder("test.session"))));
+    assert!(
+        all.iter().all(|h| h.holder == Some(holder("test.session"))),
+        "holder not the session's on every row; last status: {all:#?}"
+    );
 
     let filtered = |kind, name: &str| {
         l.status(&LockStatusParams {
@@ -623,14 +650,15 @@ fn status_reports_held_locks_in_key_order() {
         .unwrap()
     };
     let only = filtered(LockKind::Project, "web");
-    assert_eq!(only.len(), 1);
+    assert_eq!(only.len(), 1, "last status: {only:#?}");
     assert_eq!(only[0].key.name, "web");
     // A hashed lock file, found through the filter.
     let hashed = filtered(LockKind::Dataset, &long);
-    assert_eq!(hashed.len(), 1);
+    assert_eq!(hashed.len(), 1, "last status: {hashed:#?}");
     assert_eq!(hashed[0].key.name, long);
     assert_eq!(hashed[0].mode, LockMode::Ex);
-    assert!(filtered(LockKind::Project, "idle").is_empty());
+    let idle = filtered(LockKind::Project, "idle");
+    assert!(idle.is_empty(), "last status: {idle:#?}");
 
     for bad in [
         Some(vec![]),

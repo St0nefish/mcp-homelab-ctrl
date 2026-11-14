@@ -120,16 +120,53 @@ pub(crate) fn proc_state(pid: u32) -> ProcState {
     parse_starttime(&buf).map_or(ProcState::Unknown, ProcState::Started)
 }
 
-/// This process's `(pid, starttime)`.
+/// How many times [`settled_state`] probes a pid that reads as
+/// [`ProcState::Unknown`] before giving up on it.
+const PROC_STATE_ATTEMPTS: usize = 4;
+
+/// The wait between those probes.
+const PROC_STATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// `probe(pid)`, repeated while it says [`ProcState::Unknown`] (a transient
+/// read failure such as `EMFILE` under load), at most [`PROC_STATE_ATTEMPTS`]
+/// times with `pause` between them. [`ProcState::Gone`] and
+/// [`ProcState::Started`] are conclusions and are returned at once; after the
+/// last attempt an `Unknown` stays `Unknown`, which never deletes a record.
+pub(crate) fn settled_state(
+    pid: u32,
+    mut probe: impl FnMut(u32) -> ProcState,
+    mut pause: impl FnMut(),
+) -> ProcState {
+    let mut state = probe(pid);
+    for _ in 1..PROC_STATE_ATTEMPTS {
+        if state != ProcState::Unknown {
+            break;
+        }
+        pause();
+        state = probe(pid);
+    }
+    state
+}
+
+/// This process's `(pid, starttime)`. A process's start time never changes,
+/// so the first successful read is kept (and used again only for the same
+/// pid), which lets a later `/proc` read failure under load still identify it.
 pub(crate) fn self_identity() -> Result<(u32, u64), HelperError> {
+    static KNOWN: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
     let pid = rustix::process::getpid()
         .as_raw_nonzero()
         .get()
         .unsigned_abs();
+    if let Some(&(p, st)) = KNOWN.get()
+        && p == pid
+    {
+        return Ok((p, st));
+    }
     let st = read_proc("/proc/self/stat")
         .as_deref()
         .and_then(parse_starttime)
         .ok_or_else(|| HelperError::internal("cannot read this process's start time"))?;
+    let _ = KNOWN.set((pid, st));
     Ok((pid, st))
 }
 
@@ -337,7 +374,9 @@ fn write_record(dir: &OwnedFd, name: &str, rec: &HolderRecord) -> Result<(), Hel
 /// Every live holder record under `dirs.holders`, by pid. A record (or temp
 /// file) whose pid is gone, or whose pid now has another start time, is
 /// deleted (§9.5 step 4). An unreadable record of a live process is skipped,
-/// never deleted.
+/// never deleted; a pid whose `/proc` entry cannot be read is probed again a
+/// few times first ([`settled_state`]), and this process's own record is
+/// joined even if it stays unreadable.
 pub(crate) fn live_records(dirs: &LockDirs) -> Result<BTreeMap<u32, HolderRecord>, HelperError> {
     let dir = open_dir(&dirs.holders)?;
     let mut names = Vec::new();
@@ -349,17 +388,26 @@ pub(crate) fn live_records(dirs: &LockDirs) -> Result<BTreeMap<u32, HolderRecord
             names.push(n.to_string());
         }
     }
+    let own_pid = std::process::id();
     let mut live = BTreeMap::new();
     for n in names {
         let Some((pid, st, tmp)) = parse_record_name(&n) else {
             continue;
         };
-        match proc_state(pid) {
+        let state = settled_state(pid, proc_state, || {
+            std::thread::sleep(PROC_STATE_PAUSE);
+        });
+        match state {
             ProcState::Started(now) if now == st => {}
             // Gone, or a reused pid: the record describes nobody.
             ProcState::Gone | ProcState::Started(_) => {
                 let _ = rustix::fs::unlinkat(&dir, n.as_str(), AtFlags::empty());
                 continue;
+            }
+            // This process is running, whatever its `/proc` entry says, so a
+            // record that names it with this process's own start time is
+            // joined; a record naming another start time stays unvouched for.
+            ProcState::Unknown if pid == own_pid && self_identity().is_ok_and(|(_, s)| s == st) => {
             }
             // Nothing is concluded: keep the record, but do not vouch for it.
             ProcState::Unknown => continue,
@@ -425,6 +473,36 @@ mod tests {
                 middle.join(" "));
             proptest::prop_assert_eq!(parse_starttime(stat.as_bytes()), Some(start));
         }
+    }
+
+    #[test]
+    fn settled_state_retries_only_unknown() {
+        let run = |script: &[ProcState]| {
+            let mut it = script.iter().copied();
+            let (mut probes, mut pauses) = (0, 0);
+            let got = settled_state(
+                7,
+                |pid| {
+                    assert_eq!(pid, 7);
+                    probes += 1;
+                    it.next().expect("probed past the script")
+                },
+                || pauses += 1,
+            );
+            (got, probes, pauses)
+        };
+        use ProcState::{Gone, Started, Unknown};
+        // A transient failure, then an answer.
+        assert_eq!(run(&[Unknown, Unknown, Started(9)]), (Started(9), 3, 2));
+        assert_eq!(run(&[Unknown, Gone]), (Gone, 2, 1));
+        // An answer is final at once.
+        assert_eq!(run(&[Started(1)]), (Started(1), 1, 0));
+        assert_eq!(run(&[Gone]), (Gone, 1, 0));
+        // Never an answer: bounded, and still Unknown (so never deleted).
+        assert_eq!(
+            run(&[Unknown; PROC_STATE_ATTEMPTS]),
+            (Unknown, PROC_STATE_ATTEMPTS, PROC_STATE_ATTEMPTS - 1)
+        );
     }
 
     #[test]

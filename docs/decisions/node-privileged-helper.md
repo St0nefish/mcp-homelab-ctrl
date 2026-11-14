@@ -1888,11 +1888,12 @@ its session on exactly what a real `zfs.destroy` will require.
    `/proc/<pid>/stat`.
 4. Delete holder records (and leftover `.tmp` files) only when `/proc/<pid>/stat` fails with
    `ENOENT` or `ESRCH`, or gives a different start time. Any other failure to read or parse it
-   keeps the record and leaves it unjoined; a live process's unreadable record is skipped,
-   never deleted.
+   is retried a few times; if it persists, the record is kept and left unjoined, except for the
+   helper's own pid, whose record is joined (it is running). A live process's unreadable record
+   is skipped, never deleted.
 
-Result: `[{key: {kind, name}, mode, pid, peer_uid?, holder?, since?}]`, in key order and then
-pid; the optional fields come from the holder record and are absent without one. The same
+Result: `[{key: {kind, name}, mode, pid, peer_uid?, holder?, since?}]`, in key order, then
+pid, then mode; the optional fields come from the holder record and are absent without one. The same
 shape is a `locked` error's `holders`, for the key that was busy. It is exposed as the MCP tool
 `homelab_lock_status` and as `hlctrl lock-status --node <n> [--project <p>]` (§12.3).
 
@@ -2867,7 +2868,6 @@ own but widens every tenant at once.
   make, nothing written, no record created); the result is `{created, added, changes}`.
   The items need not be in the render: a tenant's run admits only those its render names. The runs that judge no render (`stop`, `down`, ...) and
   `compose.ps` decide the pre-check with the record's non-elevated items.
-
 - **`compose.baseline_set`**, the admin's, makes one service's rendered definition its
   ceiling under the project's EX lock. The project is rendered with every profile and
   judged for the admin as an `up` would be (the pre-check and the full check; the floor

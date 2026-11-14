@@ -93,6 +93,14 @@ const INVENTORY: &str = "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user:
                          vega:\n    ssh_host: vega-host\n    ssh_user: admin\n  \
                          fw:\n    ssh_host: fw-host\n    ssh_user: admin\n    helper: false\n";
 
+/// The fleet of the inventory-push tests: one helper node the admin has
+/// disabled, its policy already committed. Enabling it changes nothing but
+/// `inventory/nodes.yaml`.
+const DISABLED_FLEET: &str = "nodes:\n  naseby:\n    ssh_host: naseby-host\n    ssh_user: admin\n    \
+                              enabled: false\n";
+/// [`DISABLED_FLEET`] with `naseby` enabled.
+const ENABLED_FLEET: &str = "nodes:\n  naseby:\n    ssh_host: naseby-host\n    ssh_user: admin\n";
+
 /// The state repo (`origin`, the server's `clone`), with the
 /// configuration and a changelog entry. `write` and `commit` act on the
 /// origin.
@@ -717,9 +725,12 @@ async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
     let h = FakeHelper::new();
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let p = unreachable_propagator(&repo, &h, "vega-host", down.clone());
-    h.on::<PolicySync, _>(|NoParams {}| {
+    // The sync lands on the repo's box4 policy: the push that decommissions
+    // vega also compares box4, and a node that converges is not a failure.
+    let box4_digest = file_digest(BOX4_POLICY.as_bytes());
+    h.on::<PolicySync, _>(move |NoParams {}| {
         Ok(PolicySyncResult {
-            digest: "sha256:x".into(),
+            digest: box4_digest.clone(),
         })
     });
 
@@ -757,7 +768,9 @@ async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
 #[tokio::test]
 async fn an_inventory_push_is_validated() {
     let repo = Repo::new();
-    let h = helper_syncing_to("sha256:x");
+    // The helper converges on the repo's box4 policy: the push that fixes the
+    // inventory also compares every helper node, and box4 must end in sync.
+    let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     let p = propagator(&repo, &h, None);
 
     repo.write("inventory/nodes.yaml", "nodes: [not, a, map]\n");
@@ -777,6 +790,172 @@ async fn an_inventory_push_is_validated() {
         report.actions
     );
     assert_eq!(report.outcome, Outcome::Ok);
+}
+
+/// A node enabled by a push that touches nothing but `inventory/nodes.yaml`
+/// gets the policy the repo already holds for it: the diff names no node
+/// directory, so the apply compares the helper nodes it did not already sync
+/// and finds the newly enabled one holding a stale one.
+#[tokio::test]
+async fn an_inventory_push_that_enables_a_node_syncs_its_policy() {
+    let repo = Repo::new();
+    let policy = "version: 1\n# naseby\n";
+    let digest = file_digest(policy.as_bytes());
+    repo.write("inventory/nodes.yaml", DISABLED_FLEET);
+    repo.write("nodes/naseby/policy.yaml", policy);
+    repo.commit("naseby, disabled");
+    // The clone up to date first: the push under test then diffs to the
+    // inventory alone, with no node directory in it.
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+
+    let h = helper_syncing_to(&digest);
+    h.with_policy(policy_with_digest("sha256:stale"));
+    let p = propagator(&repo, &h, None);
+
+    repo.write("inventory/nodes.yaml", ENABLED_FLEET);
+    repo.commit("enable naseby");
+    let report = p.apply("d-1").await;
+
+    let s = step(&report.actions, "policy_sync", Some("naseby"));
+    assert_eq!(s.outcome, Outcome::Ok, "{s:?}");
+    assert_eq!(s.digest.as_deref(), Some(digest.as_str()));
+    assert!(
+        hosts_synced(&h).contains(&"naseby-host".to_string()),
+        "{:?}",
+        hosts_synced(&h)
+    );
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// The same push with the node left disabled: it is not a helper node, so the
+/// compare finds nothing to do and no node is contacted.
+#[tokio::test]
+async fn an_inventory_push_that_enables_nothing_contacts_no_node() {
+    let repo = Repo::new();
+    let policy = "version: 1\n# naseby\n";
+    repo.write("inventory/nodes.yaml", DISABLED_FLEET);
+    repo.write("nodes/naseby/policy.yaml", policy);
+    repo.commit("naseby, disabled");
+    // The clone up to date first: the push under test then diffs to the
+    // inventory alone, with no node directory in it.
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+
+    let h = helper_syncing_to(&file_digest(policy.as_bytes()));
+    let p = propagator(&repo, &h, None);
+
+    repo.write(
+        "inventory/nodes.yaml",
+        &format!("{DISABLED_FLEET}# still disabled\n"),
+    );
+    repo.commit("inventory comment");
+    let report = p.apply("d-1").await;
+
+    assert!(
+        h.calls().is_empty() && h.sessions().is_empty(),
+        "no node was contacted"
+    );
+    assert!(
+        report.actions.iter().all(|s| s.action != "policy_sync"),
+        "{:#?}",
+        report.actions
+    );
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// The compare an inventory push runs asks no node that already holds the
+/// repo's policy for anything: the step is skipped and no `policy.sync` is
+/// sent.
+#[tokio::test]
+async fn an_inventory_push_leaves_a_node_already_in_sync_alone() {
+    let repo = Repo::new();
+    let policy = "version: 1\n# naseby\n";
+    let digest = file_digest(policy.as_bytes());
+    repo.write("inventory/nodes.yaml", DISABLED_FLEET);
+    repo.write("nodes/naseby/policy.yaml", policy);
+    repo.commit("naseby, disabled");
+    // The clone up to date first: the push under test then diffs to the
+    // inventory alone, with no node directory in it.
+    git(&repo.clone, &["pull", "-q", "--ff-only"]);
+
+    let h = helper_syncing_to(&digest);
+    // The node already holds the file the repo holds for it.
+    h.with_policy(policy_with_digest(&digest));
+    let p = propagator(&repo, &h, None);
+
+    repo.write("inventory/nodes.yaml", ENABLED_FLEET);
+    repo.commit("enable naseby");
+    let report = p.apply("d-1").await;
+
+    let s = step(&report.actions, "policy_sync", Some("naseby"));
+    assert_eq!(s.outcome, Outcome::Skipped, "{s:?}");
+    assert_eq!(s.error, None, "in sync");
+    assert_eq!(s.digest.as_deref(), Some(digest.as_str()));
+    assert!(hosts_synced(&h).is_empty(), "no policy.sync was sent");
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// A helper node the state repo has no policy file for is in its normal state,
+/// so the compare an inventory push runs skips it rather than failing the
+/// apply; the node that is in sync stays skipped too.
+#[tokio::test]
+async fn an_inventory_push_skips_a_node_with_no_policy_file() {
+    let repo = Repo::new();
+    let digest = file_digest(BOX4_POLICY.as_bytes());
+    let h = helper_syncing_to(&digest);
+    h.with_policy(policy_with_digest(&digest));
+    let p = propagator(&repo, &h, None);
+
+    repo.write(
+        "inventory/nodes.yaml",
+        &format!("{INVENTORY}# the same fleet\n"),
+    );
+    repo.commit("inventory comment");
+    let report = p.apply("d-1").await;
+
+    let vega = step(&report.actions, "policy_sync", Some("vega"));
+    assert_eq!(vega.outcome, Outcome::Skipped, "{vega:?}");
+    assert_eq!(vega.error.as_deref(), Some("no_policy_file"));
+    assert_eq!(
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
+        Outcome::Skipped
+    );
+    // A helper-less node is not even listed.
+    assert!(
+        report
+            .actions
+            .iter()
+            .all(|s| s.target.as_deref() != Some("fw")),
+        "{:#?}",
+        report.actions
+    );
+    assert!(hosts_synced(&h).is_empty(), "no policy.sync was sent");
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
+}
+
+/// A real failure in that compare is still a failure, and is retried: only a
+/// node with no policy file is let through.
+#[tokio::test]
+async fn an_inventory_push_reports_a_node_it_cannot_sync() {
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:other");
+    let p = propagator(&repo, &h, None);
+
+    repo.write(
+        "inventory/nodes.yaml",
+        &format!("{INVENTORY}# the same fleet\n"),
+    );
+    repo.commit("inventory comment");
+    let report = p.apply("d-1").await;
+
+    let box4 = step(&report.actions, "policy_sync", Some("box4"));
+    assert_eq!(box4.outcome, Outcome::Failed, "{box4:?}");
+    assert_eq!(box4.error.as_deref(), Some("digest_mismatch"));
+    assert_eq!(report.outcome, Outcome::Failed, "{report:#?}");
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
 }
 
 /// A failed diff does not drop the work: every helper node is compared with

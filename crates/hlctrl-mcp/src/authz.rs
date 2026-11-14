@@ -4326,15 +4326,23 @@ impl HomelabServer {
     }
 
     /// `homelab_check`: the compose projects of `service` the gate keeps,
-    /// checked. A grant that keeps none is refused like any call outside its
-    /// scope; an operator with no match is `not_found`.
+    /// checked; each result is paired with the target it concerns (a failed
+    /// target's error does not say which project it was). A grant that keeps
+    /// none is refused like any call outside its scope; an operator with no
+    /// match is `not_found`.
     pub(crate) async fn check_listed(
         &self,
         gate: &ListGate,
         service: &str,
         node: Option<&str>,
         registry: bool,
-    ) -> Result<Vec<Result<hlctrl_compose::checker::ProjectCheck, HlError>>, HlError> {
+    ) -> Result<
+        Vec<(
+            hlctrl_compose::model::ComposeTarget,
+            Result<hlctrl_compose::checker::ProjectCheck, HlError>,
+        )>,
+        HlError,
+    > {
         let principal = gate.principal();
         let op = gate.op;
         let named = json!({"type": "service", "service": service, "node": node});
@@ -4376,12 +4384,14 @@ impl HomelabServer {
                 principal.caller_role(),
             )?
         };
-        Ok(hlctrl_compose::checker::check_targets(
+        let results = hlctrl_compose::checker::check_targets(
             std::sync::Arc::clone(&self.runner),
-            targets,
+            targets.clone(),
             registry,
         )
-        .await)
+        .await;
+        // One result per target, in input order.
+        Ok(targets.into_iter().zip(results).collect())
     }
 
     /// `homelab_dataset_list` on `node` (or the node `pool` is on). A grant's

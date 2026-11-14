@@ -456,8 +456,14 @@ that the inventory still loads (it is read from disk per use, so there is
 nothing to swap; a failure is a failed `inventory` step). If the diff of the
 pull fails (a failed `diff` step), the changed paths are unknown and every
 helper node is reconciled as at startup (digest compare, sync where they
-differ). A clone that is absent, or a pull that fails, applies nothing:
-the apply stops at its failed `pull` step and the policy in force stays.
+differ). A push that changed the inventory (`inventory/**`) then does the same
+for every helper node it did not already sync, once its routed syncs are done:
+the inventory is what names, enables or moves a node, so a node enabled by such
+a push takes up the policy the repo already holds for it instead of waiting for
+the next start. In that compare a helper node the repo has no policy file for
+is a skipped step, not a failed one: having no `policy.yaml` is its normal
+state. A clone that is absent, or a pull that fails, applies nothing: the apply
+stops at its failed `pull` step and the policy in force stays.
 
 A missing `server.yaml` means the same on a running server and after a
 restart: once a file has been loaded, its policy stays in force until a file
@@ -497,13 +503,16 @@ a helper whose policy does not load) with the sha256 of
 `nodes/<host>/policy.yaml` in the clone, and runs `policy.sync` on a
 mismatch; a node without that file is a failed step. A failed pull still
 reconciles, against the clone as it is. The startup reconcile is kept as the
-last apply (delivery `startup`). A webhook contacts only the nodes whose own
+last apply (delivery `startup`). A webhook contacts the nodes whose own
 `nodes/<host>/` changed in the push, plus the retry set: the nodes
 whose sync failed or could not reach them in the previous apply that reached
 its node phase, or in the startup reconcile (a failed pull keeps the earlier
 set). A failure only a push can fix (`unknown_node`, `no_policy_file`,
 `invalid_input`) is not retried. An applied push touching no node's directory
-contacts only the retry set; a tool-only push contacts no node. A node that reconnects is synced
+contacts only the retry set, and a push that changed the inventory then
+compares every helper node it did not already sync, syncing the ones whose
+digest differs (there a node without that file is a skipped step, not a
+failed one); a tool-only push contacts no node. A node that reconnects is synced
 by the next push (as part of the retry set), by a push of its own policy, or
 at the next start, not on the reconnect itself. A node's own clone is shallow and sparse (its
 directory of the state repo only) and is fetched by the helper, not by the server
