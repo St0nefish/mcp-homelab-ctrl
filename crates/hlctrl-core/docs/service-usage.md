@@ -68,7 +68,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
   create with a property a tenant could not set or of a dataset no `allow_datasets` entry
   covers. The owner's `server.yaml` can change any
   of these. The client shows the question, or the call answers `approval_required`: then
-  call `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given
+  call `homelab_approve` (listed only in a session whose approval gate is `approve_tool`;
+  in any other session the user answers the client's prompt and there is no such tool) with its `data.approval_id` and `data.summary` exactly as given
   (the summary is several lines of plain text, a diff among them: pass every line and
   every space unchanged), and the user approves that call. If `homelab_approve` answers
   `approval_mismatch` with a `data.summary`, your copy differed: call `homelab_approve`
@@ -1243,7 +1244,7 @@ document that explains it.
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
 | `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
-| `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
+| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
 | `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
