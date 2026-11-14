@@ -275,7 +275,6 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 # Runtime package set — intentionally lean:
 #   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
 #   git             — the local homelab-state clone + webhook-triggered `git pull`
-#   git-crypt       — a repo may be git-crypt'd
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
 #   shadow          — groupmod / usermod: the entrypoint moves the hlctrl-mcp user to
@@ -292,6 +291,8 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #
 # Omitted:
 #   rsync           — deploy-push only; mcp has no file-transfer path
+#   git-crypt       — the server never unlocks a repo or holds a key, so the
+#                     binary alone does nothing for the config and state clones
 #   docker-cli      — all compose ops are executed on remote nodes over SSH via
 #                     SshRunner; no local docker socket is ever accessed.
 #                     Verified in crates/hlctrl-mcp/src/main.rs and
@@ -300,7 +301,6 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 RUN apk add --no-cache \
     openssh-client \
     git \
-    git-crypt \
     ca-certificates \
     curl \
     shadow \
