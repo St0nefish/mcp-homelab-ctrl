@@ -130,6 +130,9 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         &[
             "/errors/*/error/message",
             "/errors/*/error/data",
+            "/errors/*/project",
+            "/errors/*/service",
+            "/errors/*/container",
             "/checks/*/registry/message",
         ],
     ),
@@ -599,6 +602,7 @@ mod tests {
         };
         let entry = json!({
             "node": "n1", "project": "web", "key": "n1/web",
+            "service": "web", "container": "web-1", "step": "container_inspect",
             "error": hlctrl_core::error::envelope(&cause),
         });
         let v = json!({"checks": [check], "errors": [entry]});

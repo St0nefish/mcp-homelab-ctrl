@@ -555,7 +555,11 @@ and disagree resolve to `required`.
   but no snapshot), that a `reason` passed to a tool is recorded in the
   changelog so `homelab_changelog_add` is for changes no tool made, that a call
   needing approval asks the user or answers `approval_required` for
-  `homelab_approve`, and preflight before destroy.
+  `homelab_approve` (listed only in `approve_tool` sessions; an
+  `approval_declined` answer, `timeout` included, means nothing ran), that one
+  service is added or removed with `homelab_service_create` and
+  `homelab_service_remove` rather than hand-built file and dataset calls, and
+  preflight before destroy. The instructions are capped in length by a test.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
   service that exists on more than one node; it is needed only then.
@@ -1072,6 +1076,7 @@ and disagree resolve to `required`.
   `/blockers/*/comm`, `/blockers/*/container`,
   `/blockers/*/containers/*/name`, `/blockers/*/tag`, `/blockers/*/project`;
   `homelab_check` `/errors/*/error/message`, `/errors/*/error/data`,
+  `/errors/*/project`, `/errors/*/service`, `/errors/*/container`,
   `/checks/*/registry/message`;
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
