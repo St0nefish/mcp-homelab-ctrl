@@ -8,7 +8,7 @@ use super::file::{
     read_hashed_name,
 };
 use super::key::LockTarget;
-use super::record::{live_records, read_proc};
+use super::record::{HolderRecord, live_records, read_proc};
 use crate::proto::error::HelperError;
 use crate::proto::ops::{LockHolder, LockMode};
 
@@ -93,9 +93,17 @@ fn rows_on(files: &BTreeMap<(u32, u32, u64), LockTarget>) -> Result<Vec<ProcLock
 fn settled_rows(
     files: &BTreeMap<(u32, u32, u64), LockTarget>,
 ) -> Result<Vec<ProcLock>, HelperError> {
-    let mut prev = rows_on(files)?;
+    settle(|| rows_on(files))
+}
+
+/// The core of [`settled_rows`]: call `read` until two consecutive results
+/// agree, at most [`MAX_PROC_LOCKS_READS`] times.
+fn settle(
+    mut read: impl FnMut() -> Result<Vec<ProcLock>, HelperError>,
+) -> Result<Vec<ProcLock>, HelperError> {
+    let mut prev = read()?;
     for _ in 1..MAX_PROC_LOCKS_READS {
-        let next = rows_on(files)?;
+        let next = read()?;
         if next == prev {
             return Ok(next);
         }
@@ -109,9 +117,40 @@ fn settled_rows(
     .with("reason", "proc_locks_unsettled"))
 }
 
+/// Join `held` rows to their lock files and holder records, and put them in
+/// the order `lock.status` reports: key order, then pid, then mode. Rows of
+/// one file can differ only in pid and mode, so the sort key is total and the
+/// result does not depend on the order of `held`.
+fn order_holders(
+    held: Vec<ProcLock>,
+    files: &BTreeMap<(u32, u32, u64), LockTarget>,
+    records: &BTreeMap<u32, HolderRecord>,
+) -> Vec<LockHolder> {
+    let mut out: Vec<(LockTarget, LockHolder)> = held
+        .into_iter()
+        .filter_map(|l| {
+            let target = files.get(&(l.major, l.minor, l.ino))?.clone();
+            let rec = records.get(&l.pid);
+            Some((
+                target.clone(),
+                LockHolder {
+                    key: target.to_ref(),
+                    mode: l.mode,
+                    pid: l.pid,
+                    peer_uid: rec.map(|r| r.peer_uid),
+                    holder: rec.and_then(|r| r.holder.clone()),
+                    since: rec.map(|r| r.since.clone()),
+                },
+            ))
+        })
+        .collect();
+    out.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.pid.cmp(&y.pid)).then(x.mode.cmp(&y.mode)));
+    out.into_iter().map(|(_, h)| h).collect()
+}
+
 /// Every held lock on a lock file under `dirs.locks`, optionally only for
-/// `filter`'s targets, in key order then pid. Stale holder records are
-/// deleted on the way (§9.5 step 4).
+/// `filter`'s targets, in key order, then pid, then mode. Stale holder
+/// records are deleted on the way (§9.5 step 4).
 ///
 /// # Errors
 ///
@@ -158,31 +197,162 @@ pub fn lock_status(
 
     let held = settled_rows(&files)?;
     let records = live_records(dirs)?;
-    let mut out: Vec<(LockTarget, LockHolder)> = held
-        .into_iter()
-        .filter_map(|l| {
-            let target = files.get(&(l.major, l.minor, l.ino))?.clone();
-            let rec = records.get(&l.pid);
-            Some((
-                target.clone(),
-                LockHolder {
-                    key: target.to_ref(),
-                    mode: l.mode,
-                    pid: l.pid,
-                    peer_uid: rec.map(|r| r.peer_uid),
-                    holder: rec.and_then(|r| r.holder.clone()),
-                    since: rec.map(|r| r.since.clone()),
-                },
-            ))
-        })
-        .collect();
-    out.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.pid.cmp(&y.pid)));
-    Ok(out.into_iter().map(|(_, h)| h).collect())
+    Ok(order_holders(held, &files, &records))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::ops::{Holder, HolderTool, LockKind};
+
+    fn target(kind: LockKind, name: &str) -> LockTarget {
+        LockTarget::parse(kind, name, "key").unwrap()
+    }
+
+    fn row(mode: LockMode, pid: u32, ino: u64) -> ProcLock {
+        ProcLock {
+            mode,
+            pid,
+            major: 0,
+            minor: 0x1a,
+            ino,
+        }
+    }
+
+    /// Every permutation of `items` (Heap's algorithm).
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        fn go<T: Clone>(k: usize, a: &mut Vec<T>, out: &mut Vec<Vec<T>>) {
+            if k <= 1 {
+                out.push(a.clone());
+                return;
+            }
+            for i in 0..k {
+                go(k - 1, a, out);
+                let j = if k.is_multiple_of(2) { i } else { 0 };
+                a.swap(j, k - 1);
+            }
+        }
+        let mut out = Vec::new();
+        go(items.len(), &mut items.to_vec(), &mut out);
+        out
+    }
+
+    #[test]
+    fn order_holders_is_key_then_pid_then_mode_for_any_input_order() {
+        let web = target(LockKind::Project, "web");
+        let tank = target(LockKind::Dataset, "tank");
+        let long = target(LockKind::Dataset, &format!("tank/{}", "n".repeat(150)));
+        let files: BTreeMap<(u32, u32, u64), LockTarget> = [
+            ((0, 0x1a, 1), web.clone()),
+            ((0, 0x1a, 2), tank.clone()),
+            ((0, 0x1a, 3), long.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let session = Holder {
+            tool: HolderTool::Mcp,
+            op: "test.session".into(),
+            reason: None,
+        };
+        let records: BTreeMap<u32, HolderRecord> = [(
+            100,
+            HolderRecord {
+                pid: 100,
+                starttime: 5,
+                peer_uid: 77,
+                holder: Some(session.clone()),
+                since: "2026-10-06T12:00:00Z".into(),
+                keys: Vec::new(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        // The integration test's four rows, plus a pid below the others on
+        // `tank`, and `tank` held in both modes by one pid.
+        let rows = vec![
+            row(LockMode::Ex, 100, 1),
+            row(LockMode::Sh, 100, 2),
+            row(LockMode::Sh, 100, 2),
+            row(LockMode::Ex, 100, 3),
+            row(LockMode::Sh, 7, 2),
+            row(LockMode::Ex, 100, 2),
+        ];
+        let holder = |t: &LockTarget, mode, pid, known: bool| LockHolder {
+            key: t.to_ref(),
+            mode,
+            pid,
+            peer_uid: known.then_some(77),
+            holder: known.then(|| session.clone()),
+            since: known.then(|| "2026-10-06T12:00:00Z".to_string()),
+        };
+        let want = vec![
+            holder(&web, LockMode::Ex, 100, true),
+            holder(&tank, LockMode::Sh, 7, false),
+            holder(&tank, LockMode::Ex, 100, true),
+            holder(&tank, LockMode::Sh, 100, true),
+            holder(&tank, LockMode::Sh, 100, true),
+            holder(&long, LockMode::Ex, 100, true),
+        ];
+        let perms = permutations(&rows);
+        assert_eq!(perms.len(), 720);
+        for p in perms {
+            assert_eq!(order_holders(p.clone(), &files, &records), want, "{p:?}");
+        }
+        // A row on a file outside `files` is dropped.
+        let mut with_stray = rows;
+        with_stray.push(row(LockMode::Ex, 1, 99));
+        assert_eq!(order_holders(with_stray, &files, &records), want);
+    }
+
+    #[test]
+    fn settle_ignores_a_glitched_read_followed_by_agreeing_reads() {
+        let full = vec![row(LockMode::Ex, 1, 1), row(LockMode::Sh, 2, 2)];
+        let mut script = vec![
+            // A seq_file read that dropped a row.
+            vec![row(LockMode::Ex, 1, 1)],
+            full.clone(),
+            full.clone(),
+        ]
+        .into_iter();
+        let mut reads = 0;
+        let got = settle(|| {
+            reads += 1;
+            Ok(script.next().expect("read after the script ended"))
+        })
+        .unwrap();
+        assert_eq!(got, full);
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn settle_gives_up_after_the_read_budget() {
+        let mut reads = 0usize;
+        let e = settle(|| {
+            reads += 1;
+            // Never the same twice in a row.
+            Ok(vec![row(LockMode::Ex, 1, reads as u64)])
+        })
+        .unwrap_err();
+        assert_eq!(reads, MAX_PROC_LOCKS_READS);
+        assert_eq!(e.kind, crate::proto::error::ErrorKind::Io);
+        assert_eq!(e.data["reason"], "proc_locks_unsettled");
+    }
+
+    #[test]
+    fn settle_passes_a_read_error_through() {
+        let mut reads = 0;
+        let e = settle(|| {
+            reads += 1;
+            if reads == 1 {
+                Ok(Vec::new())
+            } else {
+                Err(HelperError::internal("boom"))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert_eq!(e.kind, crate::proto::error::ErrorKind::Internal);
+    }
 
     #[test]
     fn parses_flock_lines_only() {
