@@ -692,9 +692,8 @@ docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
 ```
 
 `RUST_VERSION` has no default; the script prints the version pinned in `rust-toolchain.toml`.
-The runtime image is Alpine with `openssh-client`, `git`, `git-crypt`, `curl` and the
-1Password CLI. The 1Password layer is x86_64-only, so the image does not build for arm64 as
-written.
+The runtime image is Alpine with `openssh-client`, `git`, `curl` and the 1Password CLI.
+The 1Password layer is x86_64-only, so the image does not build for arm64 as written.
 
 The server runs as the unprivileged user `hlctrl-mcp`, never as root. Its uid and gid are
 **`PUID` / `PGID`** (environment, read at start), defaulting to the ids the image was built
