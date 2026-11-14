@@ -8309,13 +8309,17 @@ the status code. Any other method gets axum's 405. Body:
   `server.yaml` was reloaded or failed to reload and an `inventory`
   step when the inventory fails to load (both checked after every pull; an
   unchanged config or a loading inventory leaves no step), then the node
-  actions. A webhook contacts only the nodes whose own
+  actions. A webhook contacts the nodes whose own
   `nodes/<host>/` changed and the retry set: the nodes whose sync
   failed or could not reach them in the previous apply that reached its node
   phase, or in the startup reconcile (a failed pull keeps the earlier set). A
   node failure with `unknown_node`, `no_policy_file` or `invalid_input` is not
   retried: only a push changes it. A push touching no node's directory
-  contacts only the retry set. A state clone that is absent, or a pull that
+  contacts only the retry set, except that a push which changed the inventory
+  then compares every helper node it did not already sync and syncs the ones
+  whose digest differs; there a node the state repo has no policy file for is
+  `skipped` with `no_policy_file`, not `failed`, because having no policy file
+  is its normal state. A state clone that is absent, or a pull that
   fails, applies nothing: the apply ends at its failed `pull` step. When the pull succeeded but its diff failed (a
   failed `diff` step), every helper node is compared and synced where it
   differs. The startup reconcile (delivery `startup`) is the pull and the two

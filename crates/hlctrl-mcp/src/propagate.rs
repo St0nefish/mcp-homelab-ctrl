@@ -37,12 +37,19 @@
 //! apply stops at its failed `pull` step, the policy in force stays, and no
 //! node is contacted.
 //!
-//! A webhook apply contacts only the nodes whose own `nodes/<host>/` changed,
+//! A webhook apply contacts the nodes whose own `nodes/<host>/` changed,
 //! plus the retry set: the nodes whose sync failed or could not reach them in
 //! the previous apply that reached its node phase, or in the startup
 //! reconcile (a failed pull keeps the earlier set). A failure only a push can
 //! fix is not retried: `unknown_node`, `no_policy_file`, `invalid_input`. A
 //! push that touches no node's directory contacts no node but the retry set.
+//! A push that changes the inventory is what names, enables or moves a node,
+//! and it names no node directory of its own, so after its routed syncs every
+//! other helper node is reconciled: its digest compared with the clone and
+//! synced where they differ. That way a node enabled by an inventory push
+//! takes up the policy the repo already holds for it instead of waiting for
+//! the next start. In that compare a helper node the repo has no policy file
+//! for is skipped, not failed: having no `policy.yaml` is its normal state.
 //! When the diff of the pull fails (a failed `diff` step), the changed paths
 //! are unknown and every helper node is reconciled instead.
 //!
@@ -114,6 +121,11 @@ pub const STARTUP_DELIVERY: &str = "startup";
 /// them, and a push that does routes the node itself.
 const NOT_RETRIED: &[&str] = &["unknown_node", "no_policy_file", "invalid_input"];
 
+/// The state repo's inventory directory: the directory of
+/// `Config::inventory_path`, so a push that changes the inventory in any way
+/// is one whose changed paths include a path under it.
+const INVENTORY_DIR: &str = "inventory";
+
 /// How long the pull may take before the write guard is released.
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -147,6 +159,13 @@ pub fn route<S: AsRef<str>>(paths: &[S]) -> Vec<Action> {
         }
     }
     actions.into_iter().collect()
+}
+
+/// Whether a changed path is the inventory or something beside it: a path in
+/// `INVENTORY_DIR` itself, not one that merely starts with its name.
+fn under_inventory(path: &str) -> bool {
+    path.strip_prefix(INVENTORY_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 // ---------------------------------------------------------------------------
@@ -343,13 +362,19 @@ pub struct Propagator {
 }
 
 /// What [`Propagator::pull_and_route`] found: the two heads, the steps so
-/// far, the node syncs to run, and whether the push changed only tool-owned
-/// paths (and so is only pulled).
+/// far, the node syncs to run, the helper nodes a push that changed the
+/// inventory still owes a digest compare, and whether the push changed only
+/// tool-owned paths (and so is only pulled).
 struct Routed {
     old_head: Option<String>,
     new_head: Option<String>,
     actions: Vec<StepReport>,
     syncs: Vec<NodeTarget>,
+    /// The helper nodes this apply did not route a sync for, when the push
+    /// changed the inventory: their digests are compared with the clone once
+    /// the routed syncs are done. Empty for every other push, so an ordinary
+    /// push still contacts only the nodes it touches.
+    reconcile: BTreeSet<String>,
     tools_only: bool,
 }
 
@@ -464,10 +489,11 @@ impl Propagator {
     /// changed something and every changed path is tool-owned, that is all: one
     /// `pull` step, audited as [`STATE_PULL_TOOL`] and kept as the last state
     /// pull. Otherwise apply it: reload what changed, route the changed paths,
-    /// run the actions. The only nodes contacted are those whose own
-    /// directory changed and those whose sync failed in the previous apply.
-    /// Every step is logged and audited; the report is kept as the last apply
-    /// and returned.
+    /// run the actions. The nodes contacted are those whose own directory
+    /// changed, those whose sync failed in the previous apply, and, after a
+    /// push that changed the inventory, every other helper node whose digest
+    /// still differs from the clone. Every step is logged and audited; the
+    /// report is kept as the last apply and returned.
     pub async fn apply(&self, delivery: &str) -> ApplyReport {
         let at = Utc::now();
         let Routed {
@@ -475,6 +501,7 @@ impl Propagator {
             new_head,
             mut actions,
             syncs,
+            reconcile,
             tools_only,
         } = self.pull_and_route(true).await;
         if tools_only {
@@ -502,9 +529,15 @@ impl Propagator {
         let _nodes = self.node_sync.lock().await;
         let pulled = actions[0].outcome.applied();
         actions.extend(sync_all(syncs).await);
-        // The changed paths are unknown: compare every helper node instead.
         if actions.iter().any(|s| s.action == "diff") {
-            self.extend_with_reconcile(&mut actions).await;
+            // The changed paths are unknown: compare every helper node instead.
+            self.extend_reconcile(&mut actions, None, false).await;
+        } else if !reconcile.is_empty() {
+            // The push changed the inventory: compare the helper nodes it did
+            // not already sync, and do not fail a node the repo has no policy
+            // file for.
+            self.extend_reconcile(&mut actions, Some(&reconcile), true)
+                .await;
         }
         // A failed pull never reached the nodes: keep the earlier retry set.
         if pulled {
@@ -576,7 +609,7 @@ impl Propagator {
         } = self.pull_and_route(false).await;
         self.refresh_fleet().await;
         let _nodes = self.node_sync.lock().await;
-        self.extend_with_reconcile(&mut actions).await;
+        self.extend_reconcile(&mut actions, None, false).await;
         self.remember_failures(&actions);
         let report = ApplyReport {
             delivery: STARTUP_DELIVERY.to_string(),
@@ -728,18 +761,36 @@ impl Propagator {
         self
     }
 
-    /// Append the reconcile of every helper node to `steps`; an inventory
-    /// that does not load is one `inventory` step, unless `steps` already
-    /// reports it.
-    async fn extend_with_reconcile(&self, steps: &mut Vec<StepReport>) {
-        match self.reconcile_steps(None).await {
-            Ok(more) => steps.extend(more),
+    /// Append a digest compare of the helper nodes to `steps`: every enabled
+    /// helper node, or with `only` just those of them named. An inventory that
+    /// does not load is one `inventory` step, unless `steps` already reports
+    /// it. With `missing_policy_skipped`, a node the state repo has no policy
+    /// file for is reported skipped rather than failed: the inventory names it,
+    /// and a node the admin has given no `policy.yaml` is in its normal state,
+    /// so it must not fail the apply that merely noticed it.
+    async fn extend_reconcile(
+        &self,
+        steps: &mut Vec<StepReport>,
+        only: Option<&BTreeSet<String>>,
+        missing_policy_skipped: bool,
+    ) {
+        let more = match self.reconcile_steps(only).await {
+            Ok(more) => more,
             Err(inventory) => {
                 if steps.iter().all(|s| s.action != "inventory") {
                     steps.push(inventory);
                 }
+                return;
             }
-        }
+        };
+        steps.extend(more.into_iter().map(|s| {
+            if missing_policy_skipped && s.error.as_deref() == Some("no_policy_file") {
+                StepReport::new("policy_sync", s.target.as_deref(), Outcome::Skipped)
+                    .because("no_policy_file", s.detail.unwrap_or_default())
+            } else {
+                s
+            }
+        }));
     }
 
     /// Under the write guard: HEAD, pull, HEAD of the clone, and the
@@ -759,6 +810,7 @@ impl Propagator {
                 new_head: None,
                 actions: vec![pull],
                 syncs: vec![],
+                reconcile: BTreeSet::new(),
                 tools_only: false,
             };
         };
@@ -782,6 +834,7 @@ impl Propagator {
                 new_head: Some(new),
                 actions: steps,
                 syncs: vec![],
+                reconcile: BTreeSet::new(),
                 tools_only: true,
             };
         }
@@ -814,21 +867,25 @@ impl Propagator {
             Err(e) => steps.push(StepReport::from_error("inventory", None, e)),
             Ok(inv) => crate::policy::warn_unknown_shared_nodes(&self.policy.current(), inv),
         }
-        let done = |steps, syncs| Routed {
+        let done = |steps, syncs, reconcile| Routed {
             old_head: Some(old.clone()),
             new_head: Some(new.clone()),
             actions: steps,
             syncs,
+            reconcile,
             tools_only: false,
         };
         let paths = match diff {
-            None => return done(steps, vec![]),
+            None => return done(steps, vec![], BTreeSet::new()),
             Some(Ok(paths)) => paths,
             Some(Err(e)) => {
                 steps.push(StepReport::from_error("diff", None, &e));
-                return done(steps, vec![]);
+                return done(steps, vec![], BTreeSet::new());
             }
         };
+        // The inventory names the fleet, so a push that changed it can enable
+        // or add a node without touching any node's own directory.
+        let inventory_push = paths.iter().any(|p| under_inventory(p));
 
         let mut syncs = Vec::new();
         let retry: BTreeSet<String> = self
@@ -852,7 +909,20 @@ impl Propagator {
                 Err(e) => steps.push(StepReport::from_error("policy_sync", Some(host), e)),
             }
         }
-        done(steps, syncs)
+        // After an inventory push, the helper nodes it did not already route
+        // get the digest compare: the node the push enabled or moved is one of
+        // them, and its policy is already in the clone.
+        let reconcile = match &inventory {
+            Ok(inv) if inventory_push => {
+                let synced: BTreeSet<&str> = syncs.iter().map(|t| t.host.as_str()).collect();
+                inv.helper_nodes()
+                    .map(|(n, _)| n.to_string())
+                    .filter(|n| !synced.contains(n.as_str()))
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        done(steps, syncs, reconcile)
     }
 
     /// The step for `host`, which the inventory does not name. It was
