@@ -131,6 +131,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/errors/*/error/message",
             "/errors/*/error/data",
             "/errors/*/project",
+            "/errors/*/key",
             "/errors/*/service",
             "/errors/*/container",
             "/checks/*/registry/message",

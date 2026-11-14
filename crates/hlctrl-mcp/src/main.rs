@@ -2829,21 +2829,10 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
-        let mut checks: Vec<Value> = Vec::new();
-        let mut errors: Vec<Value> = Vec::new();
-        for (target, r) in &results {
-            if let Ok(project) = r {
-                // `registry.state` tells "nothing newer" (checked,
-                // `update_available: false`) from "never asked" and
-                // "could not tell" (`update_available: null`).
-                for c in &project.checks {
-                    checks.push(serde_json::to_value(c).unwrap_or_else(|_| json!({})));
-                }
-            }
-            // A target that failed, and each running container that could
-            // not be checked: structured, with the cause's error envelope.
-            errors.extend(hlctrl_compose::checker::check_errors(target, r));
-        }
+        // A target that failed, and each running container that could not be
+        // checked, are `errors` entries with the cause's error envelope.
+        let (targets, results): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+        let (checks, errors) = hlctrl_compose::checker::check_report_parts(&targets, &results);
 
         Json(ToolOutput::ok(json!({
             "checks": checks,

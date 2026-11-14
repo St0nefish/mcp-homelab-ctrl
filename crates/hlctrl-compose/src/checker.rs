@@ -530,6 +530,32 @@ pub fn check_errors(
     }
 }
 
+/// The `(checks, errors)` arrays of a check report, one result per target in
+/// `targets`' order (`check_targets`'s contract). Shared by `homelab_check`
+/// and `hlctrl compose check`; `errors` is built by [`check_errors`].
+pub fn check_report_parts(
+    targets: &[ComposeTarget],
+    results: &[Result<ProjectCheck>],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut checks = Vec::new();
+    let mut errors = Vec::new();
+    for (target, r) in targets.iter().zip(results) {
+        if let Ok(project) = r {
+            // `registry.state` tells "nothing newer" (checked,
+            // `update_available: false`) from "never asked" and
+            // "could not tell" (`update_available: null`).
+            checks.extend(
+                project
+                    .checks
+                    .iter()
+                    .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({}))),
+            );
+        }
+        errors.extend(check_errors(target, r));
+    }
+    (checks, errors)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

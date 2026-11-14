@@ -1362,22 +1362,7 @@ fn check_report(
     targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_core::error::Result<hlctrl_compose::checker::ProjectCheck>],
 ) -> (serde_json::Value, bool) {
-    let mut checks: Vec<serde_json::Value> = Vec::new();
-    let mut errors: Vec<serde_json::Value> = Vec::new();
-    for (target, r) in targets.iter().zip(results) {
-        if let Ok(project) = r {
-            // `registry.state` tells "nothing newer" (checked,
-            // `update_available: false`) from "never asked" and
-            // "could not tell" (`update_available: null`).
-            checks.extend(
-                project
-                    .checks
-                    .iter()
-                    .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({}))),
-            );
-        }
-        errors.extend(hlctrl_compose::checker::check_errors(target, r));
-    }
+    let (checks, errors) = hlctrl_compose::checker::check_report_parts(targets, results);
     let any_errors = !errors.is_empty();
     (
         serde_json::json!({ "checks": checks, "errors": errors }),
