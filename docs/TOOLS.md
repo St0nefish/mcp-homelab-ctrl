@@ -844,17 +844,16 @@ and disagree resolve to `required`.
   - `io` — an underlying filesystem operation failed (e.g. reading the
     changelog directory).
   - `compose` — an internal `hlctrl-compose` dependency-graph or image-check
-    error. Not reachable through this envelope from any MCP tool:
-    `homelab_check`'s own per-target failures are returned as plain strings in
-    its `errors[]` array instead (see `homelab_check`).
+    error. Not returned as a top-level tool error; `homelab_check` carries it
+    inside an `errors[*].error` entry (see `homelab_check`).
   - `unreadable` (+`node`, `user`, `path`) — a remote command ran and failed
     because the SSH user could not open `path` for reading (`open <path>:
     permission denied`). `message` names the user and file and carries the
     underlying command failure (exit code and stderr). Raised for
     `docker compose` project reads; fix the file's permissions on the node,
-    retrying without that change fails the same way. Not reachable
-    through this envelope from any MCP tool: `homelab_check` returns it as a
-    plain string in `errors[]` (see `homelab_check`).
+    retrying without that change fails the same way. Not returned as a
+    top-level tool error; `homelab_check` carries it inside an
+    `errors[*].error` entry (see `homelab_check`).
   - `fs` — an `hlctrl_core::fs` (ZFS/btrfs backend) error that isn't one of the
     more specific codes above: a parse failure on backend command output, a
     path-guard denial, or (for `homelab_dataset_list`) a live SSH/command
@@ -1072,7 +1071,8 @@ and disagree resolve to `required`.
   `/holders/overlays/*/containers/*/name`, `/holds/*/tag`,
   `/blockers/*/comm`, `/blockers/*/container`,
   `/blockers/*/containers/*/name`, `/blockers/*/tag`, `/blockers/*/project`;
-  `homelab_check` `/errors/*`, `/checks/*/registry/message`;
+  `homelab_check` `/errors/*/error/message`, `/errors/*/error/data`,
+  `/checks/*/registry/message`;
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
   `homelab_file_write` `/diff`; `homelab_docker_exec` and `homelab_compose_run`
@@ -2648,13 +2648,17 @@ just to *look* at whether an update is pending.
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
   `update_available`, `registry`.
-- **`errors`** — plain strings, one per target (node/project) that failed as a
+- **`errors`** — objects, one per target (node/project) that failed as a
   whole (e.g. the node is unreachable, `compose.ps` refused) and one per
-  running container that could not be checked
-  (`"<node>/<project>: container <name>: docker.container_inspect failed: <cause>"`,
-  likewise `docker.image_inspect`). A container that could not be checked
-  never silently drops out of `checks`: the other containers' checks are still
-  returned, and its error is here.
+  running container that could not be checked. Every entry carries `node`,
+  `project`, `key` (`"<node>/<project>"`) and `error`, the cause's error
+  envelope (`error` code, `message`, and its `data` and hints where it has
+  any; see the Error model), so a caller can branch on the code (skip an
+  `unreachable` node, say) without parsing text. A container's entry also
+  carries `service`, `container` and `step` (`container_inspect` or
+  `image_inspect`: the helper call that failed). A container that could not
+  be checked never silently drops out of `checks`: the other containers'
+  checks are still returned, and its error is here.
 - **`is_stale`** — the container is running an older image than the one now
   present locally for the reference the container was created from
   (`.Config.Image`); `docker compose up -d` would adopt it. A pull that moves
@@ -2701,29 +2705,35 @@ just to *look* at whether an update is pending.
   `127.0.0.0/8`, `::1`) names the node's own registry, which the server
   cannot reach: it is `check_failed` / `node_local_registry` and nothing is
   asked.
-- **Errors:** each `errors[]` entry is one failed project, as a string. A
-  project whose node was never reached reports as `unreachable: <node>:
-  <cause>`; a `compose.ps` the helper refused reports the helper's error
-  (`helper: <node>: <kind>: <message>`). With `registry` set and an
+- **Errors:** each `errors[]` entry is one failed project (or container), its
+  cause in `error`. A project whose node was never reached has `error.error`
+  `unreachable`; a `compose.ps` the helper refused carries the helper's error
+  (`helper`, with its kind). With `registry` set and an
   `HL_REGISTRY_AUTH_FILE` that cannot be read or parsed, every project fails
-  with `config: HL_REGISTRY_AUTH_FILE names <path>, which <cannot be read |
-  is not a docker auth file>: <cause>`; with an `HL_REGISTRY_INSECURE` entry
-  that is not a `host` or `host:port`, with `config: HL_REGISTRY_INSECURE:
-  '<entry>' is not a registry host or host:port`. Either way nothing is
-  asked. A project that fails is absent from `checks`; the other projects
-  are still checked. A node lost after `compose.ps` (a connection
-  failure or timeout on a later inspect) fails the project as `unreachable:
-  <node>: <cause>`, not once per container. A per-container inspect the
-  helper answers with an error does not fail the project: that container
-  gets an `errors[]` entry and the rest are still returned. A failed registry lookup never fails the project; it is that
-  container's `registry.state`.
+  with `error.error` `config` (`HL_REGISTRY_AUTH_FILE names <path>, which
+  <cannot be read | is not a docker auth file>: <cause>`); with an
+  `HL_REGISTRY_INSECURE` entry that is not a `host` or `host:port`, with
+  `config` (`HL_REGISTRY_INSECURE: '<entry>' is not a registry host or
+  host:port`). Either way nothing is asked. A project that fails is absent
+  from `checks`; the other projects are still checked. A node lost after
+  `compose.ps` (a connection failure or timeout on a later inspect) fails the
+  project as `unreachable`, not once per container. A per-container inspect
+  the helper answers with an error does not fail the project: that container
+  gets its own entry (with `service`, `container` and `step`) and the rest
+  are still returned. A failed registry lookup never fails the project; it is
+  that container's `registry.state`.
 - **Op key:** `compose.check` (a `project` op).
 - **CLI.** `hlctrl compose check <service> [--node <name>] [--registry]`
   (or `--node` / `--all-nodes` alone to check every project of a node or of the
   fleet, narrowed with `--include` / `--exclude`): the same checker
-  (`hlctrl_compose::checker`), rendered in the TUI or as NDJSON (`--json`);
-  `--registry` is the tool's `registry`. `--reason` and `--no-changelog` are
-  ignored by `check`.
+  (`hlctrl_compose::checker`) and the same `errors` entries
+  (`checker::check_errors`). `-o json` prints the tool's
+  `{ "checks": [...], "errors": [...] }`; the table prints one line per check
+  and one `error:` line per entry (key, the container and step when it names
+  one, `error` code and message), with node-sourced text escaped. The exit
+  status is `1` when `errors` is not empty (the CI gate), whatever the output
+  format. `--registry` is the tool's `registry`. `--reason` and
+  `--no-changelog` are ignored by `check`.
 
 ### `homelab_dataset_list`
 

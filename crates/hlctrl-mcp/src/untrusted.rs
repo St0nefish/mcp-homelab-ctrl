@@ -127,7 +127,11 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_nodes", &[]),
     (
         "homelab_check",
-        &["/errors/*", "/checks/*/registry/message"],
+        &[
+            "/errors/*/error/message",
+            "/errors/*/error/data",
+            "/checks/*/registry/message",
+        ],
     ),
     // A ZFS node's pools, datasets and mountpoints; a btrfs node's
     // filesystem labels, mount and subvolume paths.
@@ -587,8 +591,17 @@ mod tests {
                 message: s("registry said"),
             },
         };
-        // The shape `homelab_check` builds: serialized checks, error strings.
-        let v = json!({"checks": [check], "errors": ["n1/web: failed"]});
+        // The shape `homelab_check` builds: serialized checks, and error
+        // entries carrying the cause's envelope.
+        let cause = hlctrl_core::error::HlError::NotFound {
+            data: serde_json::Map::from_iter([(s("reason"), json!("gone"))]),
+            message: s("no such thing"),
+        };
+        let entry = json!({
+            "node": "n1", "project": "web", "key": "n1/web",
+            "error": hlctrl_core::error::envelope(&cause),
+        });
+        let v = json!({"checks": [check], "errors": [entry]});
         assert_paths_resolve("homelab_check", &v);
     }
 

@@ -1352,39 +1352,37 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 ///
 /// Factored out of `main` so it can be independently tested (if needed) and
 /// to keep `main` readable.
-/// `compose check`'s output, `{"checks": [...]}`, and whether anything
-/// failed. A target that failed and a running container that could not be
-/// checked are each an `{"error": ...}` entry, and either makes the run fail
-/// (CT-2: the exit code is the CI gate).
+/// `compose check`'s output, `{"checks": [...], "errors": [...]}` (the shape
+/// of `homelab_check`), and whether anything failed. `targets` and `results`
+/// are the same length and order (`check_targets`'s contract). A target that
+/// failed and a running container that could not be checked are each an
+/// `errors` entry (`hlctrl_compose::checker::check_errors`), and either makes
+/// the run fail (CT-2: the exit code is the CI gate).
 fn check_report(
+    targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_core::error::Result<hlctrl_compose::checker::ProjectCheck>],
 ) -> (serde_json::Value, bool) {
-    let any_errors = results
-        .iter()
-        .any(|r| r.as_ref().map_or(true, |p| !p.errors.is_empty()));
-
-    let check_output: Vec<serde_json::Value> = results
-        .iter()
-        .flat_map(|r| match r {
-            Ok(project) => project
-                .checks
-                .iter()
-                // `registry.state` tells "nothing newer" (checked,
-                // `update_available: false`) from "never asked" and
-                // "could not tell" (`update_available: null`).
-                .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({})))
-                .chain(
-                    project
-                        .errors
-                        .iter()
-                        .map(|e| serde_json::json!({"error": e.to_string()})),
-                )
-                .collect::<Vec<_>>(),
-            Err(e) => vec![serde_json::json!({"error": e.to_string()})],
-        })
-        .collect();
-
-    (serde_json::json!({ "checks": check_output }), any_errors)
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+    for (target, r) in targets.iter().zip(results) {
+        if let Ok(project) = r {
+            // `registry.state` tells "nothing newer" (checked,
+            // `update_available: false`) from "never asked" and
+            // "could not tell" (`update_available: null`).
+            checks.extend(
+                project
+                    .checks
+                    .iter()
+                    .map(|c| serde_json::to_value(c).unwrap_or_else(|_| serde_json::json!({}))),
+            );
+        }
+        errors.extend(hlctrl_compose::checker::check_errors(target, r));
+    }
+    let any_errors = !errors.is_empty();
+    (
+        serde_json::json!({ "checks": checks, "errors": errors }),
+        any_errors,
+    )
 }
 
 /// Write the changelog entries of a finished compose run: one per result that
@@ -1557,12 +1555,12 @@ async fn run_compose_cmd(
     if op == ComposeOp::Check {
         let results = check_targets(
             Arc::clone(&runner) as Arc<dyn hlctrl_core::ssh::SshRunner>,
-            targets,
+            targets.clone(),
             check_registry,
         )
         .await;
 
-        let (wrapped, any_errors) = check_report(&results);
+        let (wrapped, any_errors) = check_report(&targets, &results);
         emit(out, &wrapped);
         if any_errors {
             process::exit(1);
@@ -2787,16 +2785,17 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         return out;
     }
 
-    // Compose check — `{"checks": [ContainerCheck | {"error": …}]}`.
+    // Compose check — `{"checks": [ContainerCheck], "errors": [{node,
+    // project, key, [service, container, step,] error}]}`.
     if let Some(checks) = v.get("checks").and_then(|c| c.as_array()) {
-        if checks.is_empty() {
+        let errors = v
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .map_or(&[][..], Vec::as_slice);
+        if checks.is_empty() && errors.is_empty() {
             out.push_str("(no running containers)\n");
         }
         for c in checks {
-            if let Some(e) = c.get("error").and_then(|e| e.as_str()) {
-                let _ = writeln!(out, "error: {e}");
-                continue;
-            }
             let key = str_field(c, "key");
             let name = str_field(c, "container_name");
             let stale = if c.get("is_stale").and_then(|s| s.as_bool()) == Some(true) {
@@ -2820,6 +2819,17 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                 _ => "not checked".to_string(),
             };
             let _ = writeln!(out, "{key:<24} {name:<32} {stale:<8} registry: {registry}");
+        }
+        for e in errors {
+            let key = str_field(e, "key");
+            let err = e.get("error").unwrap_or(&serde_json::Value::Null);
+            let (code, message) = (str_field(err, "error"), str_field(err, "message"));
+            // A container that could not be checked names it and the step.
+            let what = match (str_field(e, "container"), str_field(e, "step")) {
+                ("", _) => String::new(),
+                (container, step) => format!(" (container {container}, {step})"),
+            };
+            let _ = writeln!(out, "error: {key}{what}: {code}: {message}");
         }
         return out;
     }
@@ -3108,12 +3118,24 @@ mod tests {
 
     // ── CT-2 regression: compose check exits non-zero when any target errored ──
 
-    /// CT-2 regression: a target that failed is an `{"error": ...}` entry
-    /// and drives a non-zero exit.
+    fn check_target(node: &str, project: &str) -> hlctrl_compose::model::ComposeTarget {
+        hlctrl_compose::model::ComposeTarget::new(
+            node,
+            project,
+            "h.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
+    }
+
+    /// CT-2 regression: a target that failed is an `errors` entry naming the
+    /// target, with the cause's envelope, and drives a non-zero exit.
     #[test]
     fn ct2_any_errors_true_when_results_contain_err() {
         use hlctrl_compose::checker::ProjectCheck;
         use hlctrl_core::error::HlError;
+        let targets = vec![check_target("box1", "web"), check_target("box4", "sonarr")];
         let results = vec![
             Ok(ProjectCheck::default()),
             Err(HlError::Unreachable {
@@ -3122,28 +3144,35 @@ mod tests {
                 outcome_unknown: false,
             }),
         ];
-        let (out, any_errors) = check_report(&results);
+        let (out, any_errors) = check_report(&targets, &results);
         assert!(any_errors, "CT-2: a failed target must fail the run");
-        let msg = out["checks"][0]["error"].as_str().unwrap();
-        assert!(msg.contains("unreachable"), "{msg}");
+        assert_eq!(out["checks"], serde_json::json!([]));
+        let e = &out["errors"][0];
+        assert_eq!(e["error"]["error"], "unreachable", "{e}");
+        assert_eq!(e["node"], "box4", "{e}");
+        assert_eq!(e["project"], "sonarr", "{e}");
+        assert_eq!(e["key"], "box4/sonarr", "{e}");
     }
 
     /// CT-2 regression: nothing failed, nothing to report.
     #[test]
     fn ct2_any_errors_false_when_all_results_ok() {
         use hlctrl_compose::checker::ProjectCheck;
+        let targets = vec![check_target("n1", "a"), check_target("n2", "b")];
         let results = vec![Ok(ProjectCheck::default()), Ok(ProjectCheck::default())];
-        let (out, any_errors) = check_report(&results);
+        let (out, any_errors) = check_report(&targets, &results);
         assert!(!any_errors);
-        assert_eq!(out, serde_json::json!({"checks": []}));
+        assert_eq!(out, serde_json::json!({"checks": [], "errors": []}));
     }
 
-    /// A running container that could not be checked is an `{"error": ...}`
-    /// entry and fails the run: never a clean, silently short result.
+    /// A running container that could not be checked is an `errors` entry
+    /// carrying its service, container and step, and fails the run: never a
+    /// clean, silently short result.
     #[test]
     fn a_container_that_could_not_be_checked_is_an_error() {
         use hlctrl_compose::checker::{CheckStep, ContainerCheckError, ProjectCheck};
         use hlctrl_core::error::HlError;
+        let targets = vec![check_target("box4", "sonarr")];
         let results = vec![Ok(ProjectCheck {
             checks: vec![],
             errors: vec![ContainerCheckError {
@@ -3151,24 +3180,56 @@ mod tests {
                 node: "box4".into(),
                 project: "sonarr".into(),
                 service: "sonarr".into(),
-                container: "sonarr".into(),
+                container: "sonarr-1".into(),
                 step: CheckStep::ImageInspect,
                 source: HlError::InvalidInput {
                     message: "boom".into(),
                 },
             }],
         })];
-        let (out, any_errors) = check_report(&results);
+        let (out, any_errors) = check_report(&targets, &results);
         assert!(any_errors);
-        let msg = out["checks"][0]["error"].as_str().unwrap();
-        assert!(
-            msg.contains("box4/sonarr")
-                && msg.contains("docker.image_inspect")
-                && msg.contains("boom"),
-            "{msg}"
-        );
+        assert_eq!(out["checks"], serde_json::json!([]));
+        let e = &out["errors"][0];
+        assert_eq!(e["key"], "box4/sonarr", "{e}");
+        assert_eq!(e["service"], "sonarr", "{e}");
+        assert_eq!(e["container"], "sonarr-1", "{e}");
+        assert_eq!(e["step"], "image_inspect", "{e}");
+        assert_eq!(e["error"]["error"], "invalid_input", "{e}");
+        assert_eq!(e["error"]["message"], "boom", "{e}");
     }
 
+    /// The table shows an error entry's key, code and message, and the
+    /// container and step of a per-container one; the "no running
+    /// containers" line is for a run with neither checks nor errors. Text
+    /// from a node is escaped on the terminal path.
+    #[test]
+    fn the_check_table_renders_error_entries() {
+        let v = serde_json::json!({
+            "checks": [],
+            "errors": [
+                {"node": "box4", "project": "sonarr", "key": "box4/sonarr",
+                 "error": {"error": "unreachable", "message": "connection refused"}},
+                {"node": "box4", "project": "web", "key": "box4/web",
+                 "service": "web", "container": "web-1", "step": "container_inspect",
+                 "error": {"error": "not_found", "message": "gone\u{1b}[31m"}},
+            ],
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(
+            raw.contains("error: box4/sonarr: unreachable: connection refused"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("error: box4/web (container web-1, container_inspect): not_found: gone"),
+            "{raw}"
+        );
+        assert!(!raw.contains("no running containers"), "{raw}");
+        let shown = format_table_value(&v);
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let empty = serde_json::json!({"checks": [], "errors": []});
+        assert!(format_table_value_raw(&empty).contains("no running containers"));
+    }
     // ── CT-1 regression: TUI failure contributes to exit code ─────────────────
 
     /// CT-1 regression: a TUI io::Error must be treated as a failure.

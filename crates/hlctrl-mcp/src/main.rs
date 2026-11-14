@@ -2809,7 +2809,8 @@ impl HomelabServer {
                        (is_stale), and optionally whether the registry has a newer image \
                        (update_available; null with registry.state check_failed when the \
                        registry could not tell). Read-only: no containers are started, stopped, \
-                       or pulled."
+                       or pulled. `errors` lists each target or container that could not be checked, \
+                       each with its node, project and an `error` envelope."
     )]
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
         const OP: &str = "compose.check";
@@ -2830,22 +2831,18 @@ impl HomelabServer {
 
         let mut checks: Vec<Value> = Vec::new();
         let mut errors: Vec<Value> = Vec::new();
-        for r in &results {
-            match r {
-                Ok(project) => {
-                    // `registry.state` tells "nothing newer" (checked,
-                    // `update_available: false`) from "never asked" and
-                    // "could not tell" (`update_available: null`).
-                    for c in &project.checks {
-                        checks.push(serde_json::to_value(c).unwrap_or_else(|_| json!({})));
-                    }
-                    // A running container that could not be checked.
-                    for e in &project.errors {
-                        errors.push(json!(e.to_string()));
-                    }
+        for (target, r) in &results {
+            if let Ok(project) = r {
+                // `registry.state` tells "nothing newer" (checked,
+                // `update_available: false`) from "never asked" and
+                // "could not tell" (`update_available: null`).
+                for c in &project.checks {
+                    checks.push(serde_json::to_value(c).unwrap_or_else(|_| json!({})));
                 }
-                Err(e) => errors.push(json!(e.to_string())),
             }
+            // A target that failed, and each running container that could
+            // not be checked: structured, with the cause's error envelope.
+            errors.extend(hlctrl_compose::checker::check_errors(target, r));
         }
 
         Json(ToolOutput::ok(json!({
@@ -11857,6 +11854,83 @@ mod tests {
         });
         let server = test_server(dir.path(), Arc::new(h.clone()));
         (dir, server, h)
+    }
+
+    fn check_params() -> Parameters<CheckParams> {
+        Parameters(CheckParams {
+            service: "web".into(),
+            node: None,
+            registry: false,
+        })
+    }
+
+    /// A running container whose inspect fails is an `errors` entry carrying
+    /// its service, container and step, and the helper's error in the
+    /// envelope; the project's other results are not lost.
+    #[tokio::test]
+    async fn check_reports_a_container_that_could_not_be_checked_structured() {
+        use hlctrl_priv::proto::docker_ops::{ComposePs, ComposePsRow, DockerContainerInspect};
+        use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+        let (_d, server, h) = compose_server_fixture();
+        h.on::<ComposePs, _>(|_| {
+            Ok(vec![ComposePsRow {
+                name: "myapp-web".into(),
+                service: "web".into(),
+                state: "running".into(),
+                image: "img:latest".into(),
+            }])
+        });
+        h.on::<DockerContainerInspect, _>(|_| {
+            Err(HelperError::new(ErrorKind::NotFound, "no such container"))
+        });
+        let Json(out) = server.homelab_check(check_params()).await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        let errors = out.0["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{}", out.0);
+        let e = &errors[0];
+        assert_eq!(e["node"], "nodeA", "{e}");
+        assert_eq!(e["project"], "myapp", "{e}");
+        assert_eq!(e["key"], "nodeA/myapp", "{e}");
+        assert_eq!(e["service"], "web", "{e}");
+        assert_eq!(e["container"], "myapp-web", "{e}");
+        assert_eq!(e["step"], "container_inspect", "{e}");
+        assert!(e["error"]["error"].is_string(), "{e}");
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no such container"),
+            "{e}"
+        );
+    }
+
+    /// A target whose node is lost while it is checked is one `errors`
+    /// entry naming its node and project, with the `unreachable` envelope.
+    #[tokio::test]
+    async fn check_reports_a_lost_node_as_a_structured_error_naming_the_target() {
+        use hlctrl_priv::proto::docker_ops::{ComposePs, ComposePsRow};
+        let (_d, server, h) = compose_server_fixture();
+        let lose = h.clone();
+        h.on::<ComposePs, _>(move |_| {
+            // The node goes away after `compose.ps`: the next call fails.
+            lose.lose_node(true);
+            Ok(vec![ComposePsRow {
+                name: "myapp-web".into(),
+                service: "web".into(),
+                state: "running".into(),
+                image: "img:latest".into(),
+            }])
+        });
+        let Json(out) = server.homelab_check(check_params()).await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        let errors = out.0["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{}", out.0);
+        let e = &errors[0];
+        assert_eq!(e["error"]["error"], "unreachable", "{e}");
+        assert_eq!(e["node"], "nodeA", "{e}");
+        assert_eq!(e["project"], "myapp", "{e}");
+        assert_eq!(e["key"], "nodeA/myapp", "{e}");
+        assert!(e.get("container").is_none(), "{e}");
     }
 
     /// `pull` and `rebuild` of `homelab_compose` and `rm` and `rmi` of

@@ -489,6 +489,47 @@ pub async fn check_targets_with(
     join_all(futures).await
 }
 
+/// The errors of one target's check, as the entries of a report's `errors`
+/// array (shared by `homelab_check` and `hlctrl compose check`, so both name
+/// the same fields).
+///
+/// Every entry is `{"node", "project", "key", "error"}`, `error` being the
+/// cause's [`hlctrl_core::error::envelope`] (its `error` code, `message` and
+/// `data`). A running container that could not be checked adds `"service"`,
+/// `"container"` and `"step"` (the [`CheckStep`], snake_case). A target that
+/// failed as a whole is one entry named after `target`, since the cause alone
+/// (`Err`) says nothing of which project it concerned. An `Ok` result with no
+/// errors yields none.
+pub fn check_errors(
+    target: &ComposeTarget,
+    result: &Result<ProjectCheck>,
+) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    match result {
+        Ok(project) => project
+            .errors
+            .iter()
+            .map(|e| {
+                json!({
+                    "node": e.node,
+                    "project": e.project,
+                    "key": e.key,
+                    "service": e.service,
+                    "container": e.container,
+                    "step": e.step,
+                    "error": hlctrl_core::error::envelope(&e.source),
+                })
+            })
+            .collect(),
+        Err(e) => vec![json!({
+            "node": target.node,
+            "project": target.project,
+            "key": target.key,
+            "error": hlctrl_core::error::envelope(e),
+        })],
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1226,6 +1267,70 @@ mod tests {
             Err(HlError::Unreachable { .. }) => {}
             other => panic!("expected Unreachable for target 2, got: {other:?}"),
         }
+    }
+
+    fn target_of(node: &str, project: &str) -> ComposeTarget {
+        ComposeTarget::new(
+            node,
+            project,
+            "h.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
+    }
+
+    /// A failed target is one entry carrying its own node, project and key
+    /// and the cause's envelope (its code, not a sentence).
+    #[test]
+    fn check_errors_names_the_target_of_a_failed_result() {
+        let r: Result<ProjectCheck> = Err(HlError::Unreachable {
+            node: "box4".into(),
+            message: "connection refused".into(),
+            outcome_unknown: false,
+        });
+        let errs = check_errors(&target_of("box4", "sonarr"), &r);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0]["node"], "box4");
+        assert_eq!(errs[0]["project"], "sonarr");
+        assert_eq!(errs[0]["key"], "box4/sonarr");
+        assert_eq!(errs[0]["error"]["error"], "unreachable");
+        assert!(errs[0].get("service").is_none() && errs[0].get("step").is_none());
+    }
+
+    /// A container that could not be checked adds its service, container and
+    /// step, and keeps the helper's error classification in the envelope.
+    #[test]
+    fn check_errors_carries_the_container_and_step() {
+        let r: Result<ProjectCheck> = Ok(ProjectCheck {
+            checks: vec![],
+            errors: vec![ContainerCheckError {
+                key: "box4/sonarr".into(),
+                node: "box4".into(),
+                project: "sonarr".into(),
+                service: "web".into(),
+                container: "sonarr-web-1".into(),
+                step: CheckStep::ImageInspect,
+                source: HlError::InvalidInput {
+                    message: "boom".into(),
+                },
+            }],
+        });
+        let errs = check_errors(&target_of("box4", "sonarr"), &r);
+        assert_eq!(errs.len(), 1);
+        let e = &errs[0];
+        assert_eq!(e["key"], "box4/sonarr");
+        assert_eq!(e["service"], "web");
+        assert_eq!(e["container"], "sonarr-web-1");
+        assert_eq!(e["step"], "image_inspect");
+        assert_eq!(e["error"]["error"], "invalid_input");
+        assert_eq!(e["error"]["message"], "boom");
+    }
+
+    #[test]
+    fn check_errors_is_empty_for_a_clean_result() {
+        let r: Result<ProjectCheck> = Ok(ProjectCheck::default());
+        assert!(check_errors(&target_of("n", "p"), &r).is_empty());
     }
 
     // -----------------------------------------------------------------------
