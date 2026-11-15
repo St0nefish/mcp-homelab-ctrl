@@ -1877,10 +1877,13 @@ its session on exactly what a real `zfs.destroy` will require.
 
 `lock.status` is read-only, and it never probes by taking a lock.
 
-1. Read `/proc/locks` until two consecutive reads agree on the rows for this helper's lock
-   files (at most 32 reads; otherwise `io`, `reason: "proc_locks_unsettled"`). The file is a
-   seq_file, so a single read is not atomic: a lock taken or released elsewhere between page
-   reads can duplicate or skip a row. Parse it for `FLOCK` entries, giving the mode (`WRITE` is EX, `READ` is SH),
+1. Read `/proc/locks` until several consecutive reads (five) agree on the rows for this
+   helper's lock files (at most 64 reads; otherwise `io`, `reason: "proc_locks_unsettled"`).
+   The file is a seq_file, so a single read is not atomic: a lock taken or released elsewhere
+   between page reads can duplicate or skip a row, and two agreeing reads can still share a
+   wrong row under heavy lock churn. Each read uses a different buffer size, which moves the
+   page boundaries, so a row that one read gets wrong is right in the next. The result is exact
+   in practice, not by construction: the kernel offers no atomic snapshot of the file. Parse it for `FLOCK` entries, giving the mode (`WRITE` is EX, `READ` is SH),
    the pid and the inode.
 2. Match each entry to a lock file by device and inode (`statat(…, AT_SYMLINK_NOFOLLOW)` on
    each file in the lock directory, or only on the filtered keys' files).

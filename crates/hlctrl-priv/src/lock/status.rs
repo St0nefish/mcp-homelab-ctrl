@@ -8,7 +8,7 @@ use super::file::{
     read_hashed_name,
 };
 use super::key::LockTarget;
-use super::record::{HolderRecord, live_records, read_proc};
+use super::record::{HolderRecord, live_records};
 use crate::proto::error::HelperError;
 use crate::proto::ops::{LockHolder, LockMode};
 
@@ -57,12 +57,64 @@ pub(crate) fn parse_proc_locks(text: &str) -> Vec<ProcLock> {
         .collect()
 }
 
-/// The most reads of `/proc/locks` spent looking for two that agree.
-const MAX_PROC_LOCKS_READS: usize = 32;
+/// How many consecutive reads of `/proc/locks` must give the same rows.
+///
+/// Two are not enough under heavy system-wide lock churn (a stress test took
+/// a wrong answer from two agreeing reads in about one run in five): a read
+/// that goes wrong at a page boundary goes wrong the same way often enough
+/// that two in a row can agree. Each further agreeing read makes that
+/// exponentially less likely.
+const AGREEING_PROC_LOCKS_READS: usize = 5;
+
+/// The most reads of `/proc/locks` spent looking for [`AGREEING_PROC_LOCKS_READS`]
+/// that agree.
+const MAX_PROC_LOCKS_READS: usize = 64;
+
+/// The buffer size of the next read of `/proc/locks`, between 1 KiB and
+/// 4 KiB and different for each read in the process.
+///
+/// A seq_file read returns whole rows until the caller's buffer or its own
+/// page is full, so the buffer size decides where the page boundaries (the
+/// places a concurrent change duplicates or skips a row) fall. With one fixed
+/// size they fall next to the same rows read after read, and a row there is
+/// wrong in read after read; varying the size moves them, so a row that one
+/// read gets wrong is right in the next.
+fn next_read_chunk() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    // 1237 is coprime to the 3072 sizes, so the sizes cycle through all of them.
+    1024 + READS.fetch_add(1, Ordering::Relaxed).wrapping_mul(1237) % 3072
+}
+
+/// The whole of `/proc/locks`, read with `chunk`-byte `read(2)` calls.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a fixed /proc path, never a caller path (§6.4)"
+)]
+fn read_proc_locks(chunk: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let fd = rustix::fs::open(
+        "/proc/locks",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let mut file = std::fs::File::from(fd);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; chunk];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Some(out),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
 
 /// One read of `/proc/locks`: the rows on `files`, sorted.
 fn rows_on(files: &BTreeMap<(u32, u32, u64), LockTarget>) -> Result<Vec<ProcLock>, HelperError> {
-    let text = read_proc("/proc/locks").ok_or_else(|| {
+    let text = read_proc_locks(next_read_chunk()).ok_or_else(|| {
         HelperError::new(
             crate::proto::error::ErrorKind::Io,
             "cannot read /proc/locks",
@@ -77,8 +129,8 @@ fn rows_on(files: &BTreeMap<(u32, u32, u64), LockTarget>) -> Result<Vec<ProcLock
     Ok(rows)
 }
 
-/// The rows on `files`, from two consecutive reads of `/proc/locks` that
-/// agree.
+/// The rows on `files`, once [`AGREEING_PROC_LOCKS_READS`] consecutive reads
+/// of `/proc/locks` agree.
 ///
 /// `/proc/locks` is a seq_file: one `read(2)` returns at most a page, and
 /// the next resumes at a row *index*. A lock taken or released anywhere on
@@ -88,30 +140,37 @@ fn rows_on(files: &BTreeMap<(u32, u32, u64), LockTarget>) -> Result<Vec<ProcLock
 ///
 /// # Errors
 ///
-/// `io` when the file cannot be read, or when no two consecutive reads agree
-/// within [`MAX_PROC_LOCKS_READS`] (`data.reason = "proc_locks_unsettled"`).
+/// `io` when the file cannot be read, or when no such run of agreeing reads
+/// occurs within [`MAX_PROC_LOCKS_READS`] (`data.reason = "proc_locks_unsettled"`).
 fn settled_rows(
     files: &BTreeMap<(u32, u32, u64), LockTarget>,
 ) -> Result<Vec<ProcLock>, HelperError> {
     settle(|| rows_on(files))
 }
 
-/// The core of [`settled_rows`]: call `read` until two consecutive results
-/// agree, at most [`MAX_PROC_LOCKS_READS`] times.
+/// The core of [`settled_rows`]: call `read` until
+/// [`AGREEING_PROC_LOCKS_READS`] consecutive results agree, at most
+/// [`MAX_PROC_LOCKS_READS`] times.
 fn settle(
     mut read: impl FnMut() -> Result<Vec<ProcLock>, HelperError>,
 ) -> Result<Vec<ProcLock>, HelperError> {
     let mut prev = read()?;
+    let mut agreeing = 1;
     for _ in 1..MAX_PROC_LOCKS_READS {
         let next = read()?;
         if next == prev {
-            return Ok(next);
+            agreeing += 1;
+            if agreeing == AGREEING_PROC_LOCKS_READS {
+                return Ok(next);
+            }
+        } else {
+            agreeing = 1;
+            prev = next;
         }
-        prev = next;
     }
     Err(HelperError::new(
         crate::proto::error::ErrorKind::Io,
-        "/proc/locks did not give two agreeing reads",
+        "/proc/locks did not give agreeing reads",
     )
     .with("syscall", "read")
     .with("reason", "proc_locks_unsettled"))
@@ -307,13 +366,21 @@ mod tests {
     #[test]
     fn settle_ignores_a_glitched_read_followed_by_agreeing_reads() {
         let full = vec![row(LockMode::Ex, 1, 1), row(LockMode::Sh, 2, 2)];
-        let mut script = vec![
-            // A seq_file read that dropped a row.
-            vec![row(LockMode::Ex, 1, 1)],
-            full.clone(),
-            full.clone(),
-        ]
-        .into_iter();
+        let dropped = vec![row(LockMode::Ex, 1, 1)];
+        let repeated = vec![
+            row(LockMode::Ex, 1, 1),
+            row(LockMode::Sh, 2, 2),
+            row(LockMode::Sh, 2, 2),
+        ];
+        // A seq_file read that dropped a row, then one that repeated a row
+        // and one that dropped it again (agreeing pairs of wrong reads do
+        // not settle), then the full set until it settles.
+        let mut script = vec![dropped.clone(), full.clone(), full.clone()];
+        script.extend([repeated.clone(), repeated, dropped.clone(), dropped]);
+        let tail = vec![full.clone(); AGREEING_PROC_LOCKS_READS];
+        let total = script.len() + tail.len();
+        script.extend(tail);
+        let mut script = script.into_iter();
         let mut reads = 0;
         let got = settle(|| {
             reads += 1;
@@ -321,7 +388,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, full);
-        assert_eq!(reads, 3);
+        assert_eq!(reads, total);
     }
 
     #[test]
