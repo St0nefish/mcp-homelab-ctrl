@@ -263,6 +263,12 @@ pub enum LifecycleCmd {
         /// `compose up` the service once written.
         #[arg(long)]
         start: bool,
+        /// Write the service into its own include fragment
+        /// `<project dir>/<service>.compose.yaml` and add the `include:`
+        /// entry to the project's compose file, instead of writing the
+        /// service into the compose file itself.
+        #[arg(long)]
+        fragment: bool,
         /// Print the plan and its digest; change nothing.
         #[arg(long)]
         preflight: bool,
@@ -681,6 +687,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             data,
             temporary,
             start,
+            fragment,
             preflight,
             reason,
             no_changelog,
@@ -727,6 +734,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 }
             };
             req.start |= start;
+            req.fragment |= fragment;
             let r = if preflight {
                 lc::preflight(&c, req).await
             } else {
@@ -1664,6 +1672,40 @@ mod tests {
                 hlctrl_core::error::envelope(e)["rule"],
                 "lifecycle:service_exists"
             );
+        }
+
+        /// `--fragment` writes the service into `<service>.compose.yaml` and
+        /// adds the `include:` entry; the compose file holds no service of
+        /// its own for it. The removal takes both away again.
+        #[tokio::test]
+        async fn service_create_into_a_fragment_and_its_removal() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "service-create",
+                    "media",
+                    "--service",
+                    "api=nginx:latest",
+                    "--health",
+                    "true",
+                    "--fragment",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let dir = t.lab.apps().join("media");
+            let fragment = std::fs::read_to_string(dir.join("api.compose.yaml")).unwrap();
+            assert!(fragment.contains("api:"), "{fragment}");
+            let main = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+            let abs = dir.join("api.compose.yaml");
+            assert!(
+                main.contains(&format!("include:\n  - {}", abs.display())),
+                "{main}"
+            );
+            let (r, out) = t.run(&["service-remove", "media", "api"]).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!dir.join("api.compose.yaml").exists());
+            let main = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+            assert!(!main.contains("api.compose.yaml"), "{main}");
         }
 
         /// `service-remove`: the preflight prints the plan and its digest

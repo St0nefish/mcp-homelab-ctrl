@@ -1112,7 +1112,10 @@ than by hand: each is one call that plans every step first and then runs them in
   The service takes the scaffold's fields (`image` on `latest`, else `pin_reason`;
   `healthcheck` or `no_healthcheck`) plus `command`, `environment`, `networks`,
   `restart`, `depends_on`, `mounts`, `labels` and `temporary` (the label
-  `hlctrl.temporary: "true"`, for a service meant to be removed later). The values of
+  `hlctrl.temporary: "true"`, for a service meant to be removed later). `fragment: true`
+  (`--fragment`) puts the service in its own `<service>.compose.yaml` that the compose
+  file includes, for a project that keeps one file per service; removing the service takes
+  the file with it. The values of
   `environment`, `labels`, `command` and the healthcheck are literal: the tool writes
   each `$` as `$$`, so a password such as `pa$$word` or an htpasswd hash `$apr1$...`
   reaches the container as given and `${X}` is not interpolated (to interpolate from

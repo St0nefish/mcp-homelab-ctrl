@@ -173,11 +173,16 @@ pub struct ServiceCreateReq {
     pub data: Vec<DataSpec>,
     /// `compose up` the service once written.
     pub start: bool,
+    /// Write the service into its own include fragment
+    /// (`<project dir>/<service>.compose.yaml`) and give the project's
+    /// compose file the `include:` entry for it, instead of appending the
+    /// service block to that file.
+    pub fragment: bool,
 }
 
 /// The body of a service create as a file holds it (`hlctrl service-create
-/// --file`): the tool's `service`, `networks`, `volumes`, `data` and
-/// `start`, in YAML or JSON.
+/// --file`): the tool's `service`, `networks`, `volumes`, `data`, `start`
+/// and `fragment`, in YAML or JSON.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDef {
@@ -190,6 +195,8 @@ pub struct ServiceDef {
     pub data: Vec<DataSpec>,
     #[serde(default)]
     pub start: bool,
+    #[serde(default)]
+    pub fragment: bool,
 }
 
 impl ServiceDef {
@@ -214,6 +221,7 @@ impl ServiceDef {
             volumes: self.volumes,
             data: self.data,
             start: self.start,
+            fragment: self.fragment,
         }
     }
 }
@@ -1049,6 +1057,23 @@ pub struct DataPlan {
     pub seeds: Vec<SeedPlan>,
 }
 
+/// The planned write of a service's own include fragment
+/// (`<service>.compose.yaml`), for a create with `fragment`.
+#[derive(Debug, Clone)]
+pub struct FragmentWrite {
+    /// Relative to the project directory; what the `include:` entry names.
+    pub rel: String,
+    /// Absolute.
+    pub abs: String,
+    /// The file as the caller resolves it for a write.
+    pub resolved: ResolvedFile,
+    /// What it holds now; `None` when it is not there.
+    pub before: Option<String>,
+    pub after: String,
+    /// It already holds `after`.
+    pub present: bool,
+}
+
 /// A planned create: what the steps act on.
 pub struct ServiceCreatePlan {
     pub req: ServiceCreateReq,
@@ -1056,8 +1081,11 @@ pub struct ServiceCreatePlan {
     pub service: ServiceName,
     pub data: Vec<DataPlan>,
     /// The compose file after the edit; `None` when it already defines the
-    /// service as asked.
+    /// service as asked. With `fragment`, the file only gains the `include:`
+    /// entry, and `None` means the entry is already there.
     pub after: Option<String>,
+    /// The service's own fragment, for a create with `fragment`.
+    pub fragment: Option<FragmentWrite>,
     /// The candidate's render, judged for the caller (the current one when
     /// nothing is written).
     pub candidate: RenderCheck,
@@ -1436,6 +1464,221 @@ fn volume_block(file: &str, v: &VolumeDef) -> Result<Block> {
     Block::new(&v.name, lines, file)
 }
 
+/// The file a fragment create writes a service into, relative to the
+/// project directory.
+pub const FRAGMENT_SUFFIX: &str = ".compose.yaml";
+
+/// The top-level `networks` keys the rendered service block joins.
+fn joined_nets(block: &Block) -> Vec<String> {
+    block
+        .value
+        .get("networks")
+        .and_then(Yaml::as_mapping)
+        .map(|m| {
+            m.keys()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The block that declares `key` in a fragment exactly as `def` declares it
+/// in the project's main file. The fragment then renders on its own, and
+/// merging it into the main file changes nothing: a copy of a declaration is
+/// the same declaration.
+fn copied_block(file: &str, key: &str, def: &Yaml) -> Result<Block> {
+    let lines = match def {
+        Yaml::Null => vec![format!("{key}: {{}}")],
+        Yaml::Mapping(m) if m.is_empty() => vec![format!("{key}: {{}}")],
+        Yaml::Mapping(_) => {
+            let body = serde_yaml_ng::to_string(def).map_err(|e| {
+                edit_by_hand(
+                    file,
+                    format!("the declaration of {key} does not render ({e})"),
+                )
+            })?;
+            let mut lines = vec![format!("{key}:")];
+            lines.extend(body.lines().map(|l| format!("  {l}")));
+            lines
+        }
+        _ => {
+            return Err(edit_by_hand(
+                file,
+                format!("network {key} is not a mapping"),
+            ));
+        }
+    };
+    let b = Block::new(key, lines, file)?;
+    if &b.value != def {
+        return Err(edit_by_hand(
+            file,
+            format!("the copy of the {key} declaration is not what {file} holds"),
+        ));
+    }
+    Ok(b)
+}
+
+/// The text of a service's own compose fragment: the service under
+/// `services`, then each section's declarations under its own key. The
+/// layout is the tool's own: 2-space steps, block style throughout.
+fn fragment_text(service: &Block, decls: &[(&str, Vec<Block>)]) -> String {
+    let mut text = String::from("services:\n");
+    text.push_str(&service.at(2, 2).join("\n"));
+    text.push('\n');
+    for (key, blocks) in decls {
+        if blocks.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("{key}:\n"));
+        for b in blocks {
+            text.push_str(&b.at(2, 2).join("\n"));
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The text of `before` (parsed: `parsed`) with `item` added to its
+/// top-level `include:` sequence, or with an `include:` key holding it when
+/// the file has none.
+fn add_include(file: &str, before: &str, parsed: &Yaml, item: &str) -> Result<String> {
+    let doc = Doc::new(before);
+    check_layout(&doc).map_err(|why| edit_by_hand(file, why))?;
+    let top = doc.top_level();
+    let change = match doc.find_key(&top, 0, "include") {
+        None => Change::insert(
+            doc.len(),
+            vec!["include:".to_string(), format!("  - {item}")],
+            0,
+        ),
+        Some((line, Form::Block)) => {
+            let end = doc.block_end(line, 0);
+            let (ind, children) = doc.children(line, end).unwrap_or((2, Vec::new()));
+            let ind = if children.is_empty() { 2 } else { ind };
+            doc.append_to_block(line, vec![format!("{}- {item}", spaces(ind))], 0)
+        }
+        Some((_, _)) => {
+            return Err(edit_by_hand(
+                file,
+                "the top-level `include` is not in block style",
+            ));
+        }
+    };
+    let mut expected = parsed.clone();
+    let seq = match expected.get_mut("include") {
+        Some(v @ Yaml::Null) => {
+            *v = Yaml::Sequence(Default::default());
+            v.as_sequence_mut()
+        }
+        Some(v) => v.as_sequence_mut(),
+        None => {
+            if let Yaml::Mapping(m) = &mut expected {
+                m.insert(
+                    Yaml::String("include".to_string()),
+                    Yaml::Sequence(Default::default()),
+                );
+            }
+            expected.get_mut("include").and_then(Yaml::as_sequence_mut)
+        }
+    }
+    .ok_or_else(|| edit_by_hand(file, "the top-level `include` is not a sequence"))?;
+    seq.push(Yaml::String(item.to_string()));
+    let after = render(&doc, vec![change]);
+    match yaml_edit::verify(&after, &expected) {
+        Ok(()) => Ok(after),
+        Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
+            file,
+            format!("the edited file would not parse ({e})"),
+        )),
+        Err(Mismatch::Differs) => Err(edit_by_hand(
+            file,
+            "the edit would change more than the include entry (an unusual layout)",
+        )),
+    }
+}
+
+/// Whether `parsed`'s `include` already names `abs`.
+fn already_included(parsed: &Yaml, file: &str, abs: &str) -> Result<bool> {
+    let Some(items) = parsed.get("include").and_then(Yaml::as_sequence) else {
+        return Ok(false);
+    };
+    for item in items {
+        let path = include_path(file, item).ok_or_else(|| {
+            edit_by_hand(file, "its `include` holds an item this tool cannot read")
+        })?;
+        if path == abs {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The fragment a `fragment` create writes: its text and what it holds now,
+/// and whether the project's main file already includes it. Nothing is
+/// written and nothing else is refused beyond the file that is already there
+/// with other content.
+async fn plan_fragment(
+    ctx: &LifecycleCtx<'_>,
+    p: &ProjectCompose,
+    file: &str,
+    rel: &str,
+    block: &Block,
+    (nets, vols): (&[Block], &[Block]),
+    declared_nets: &BTreeMap<String, Yaml>,
+) -> Result<(FragmentWrite, bool)> {
+    let resolved = seed_file(ctx, p, rel).await?;
+    let before = if resolved.exists {
+        Some(
+            crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved)
+                .await?
+                .content,
+        )
+    } else {
+        None
+    };
+    // A project network the service joins that this call does not declare
+    // itself is copied in, so the fragment renders on its own and merging it
+    // into the main file changes nothing.
+    let copied = joined_nets(block)
+        .into_iter()
+        .filter(|k| !nets.iter().any(|n| n.key == *k))
+        .filter_map(|k| declared_nets.get(&k).cloned().map(|d| (k, d)))
+        .map(|(k, d)| copied_block(&resolved.path, &k, &d))
+        .collect::<Result<Vec<_>>>()?;
+    let mut frag_nets = nets.to_vec();
+    frag_nets.extend(copied);
+    let after = fragment_text(
+        block,
+        &[("networks", frag_nets), ("volumes", vols.to_vec())],
+    );
+    if let Some(held) = &before
+        && held != &after
+    {
+        return Err(refusal(
+            "file_differs",
+            format!(
+                "{} exists with other content; this call would write service {service} into it. \
+                 Remove it, or edit it by hand",
+                resolved.path,
+                service = block.key
+            ),
+        ));
+    }
+    let present = before.as_deref() == Some(after.as_str());
+    let included = already_included(&p.parsed, file, &resolved.path)?;
+    Ok((
+        FragmentWrite {
+            rel: rel.to_string(),
+            abs: resolved.path.clone(),
+            resolved,
+            before,
+            after,
+            present,
+        },
+        included,
+    ))
+}
+
 /// Plan a create: every read and every refusal; nothing changes.
 ///
 /// # Errors
@@ -1635,6 +1878,11 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         .get("services")
         .and_then(|v| v.get(s.name.as_str()))
         .cloned();
+    let mut frag = None;
+    // The main file with the service and this call's declarations added:
+    // what is written without `fragment`, and the model compose reaches from
+    // fragment plus `include:` with `fragment`.
+    let mut merged: Option<String> = None;
     let after = match existing {
         Some(v) if v == block.value && new_nets.is_empty() && new_vols.is_empty() => None,
         Some(_) => {
@@ -1648,16 +1896,6 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
             ));
         }
         None => {
-            if p.rendered.services().contains_key(&s.name) {
-                return Err(refusal(
-                    "service_exists",
-                    format!(
-                        "project {} already has a service {} (from another of its compose \
-                         files); pick another name",
-                        p.project, s.name
-                    ),
-                ));
-            }
             let nets = new_nets
                 .iter()
                 .map(|n| network_block(&file, n))
@@ -1666,19 +1904,77 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
                 .iter()
                 .map(|v| volume_block(&file, v))
                 .collect::<Result<Vec<_>>>()?;
-            Some(edit(
-                &file,
-                &p.text,
-                &p.parsed,
-                &block,
-                &[("networks", nets), ("volumes", vols)],
-            )?)
+            if !req.fragment {
+                if p.rendered.services().contains_key(&s.name) {
+                    return Err(refusal(
+                        "service_exists",
+                        format!(
+                            "project {} already has a service {} (from another of its compose \
+                             files); pick another name",
+                            p.project, s.name
+                        ),
+                    ));
+                }
+                let m = edit(
+                    &file,
+                    &p.text,
+                    &p.parsed,
+                    &block,
+                    &[("networks", nets), ("volumes", vols)],
+                )?;
+                merged = Some(m.clone());
+                Some(m)
+            } else {
+                let rel = format!("{}{FRAGMENT_SUFFIX}", s.name);
+                let (f, included) =
+                    plan_fragment(ctx, &p, &file, &rel, &block, (&nets, &vols), &declared_nets)
+                        .await?;
+                // The service is the project's already, from another of its
+                // files, unless it is this fragment and the file includes it:
+                // that is the same call run again.
+                if !included && p.rendered.services().contains_key(&s.name) {
+                    return Err(refusal(
+                        "service_exists",
+                        format!(
+                            "project {} already has a service {} (from another of its compose \
+                             files); pick another name",
+                            p.project, s.name
+                        ),
+                    ));
+                }
+                let after = if included {
+                    None
+                } else {
+                    let m = edit(
+                        &file,
+                        &p.text,
+                        &p.parsed,
+                        &block,
+                        &[("networks", nets), ("volumes", vols)],
+                    )?;
+                    merged = Some(m);
+                    Some(add_include(&file, &p.text, &p.parsed, &f.abs)?)
+                };
+                frag = Some(f);
+                after
+            }
         }
+    };
+    // What the node renders for the judgment. A fragment create writes the
+    // service into the fragment, but compose merges that fragment into
+    // exactly `merged` when it reads the `include:` entry, so the caller's
+    // rules and the standards are judged on that model; the include layout
+    // itself is checked again by the write gate and by `verify`. Nothing to
+    // write means the project as it stands is the candidate.
+    let rendered_as = match &frag {
+        Some(f) if after.is_some() || !f.present => merged.clone(),
+        Some(_) => None,
+        None => after.clone(),
     };
 
     // The candidate as the node renders it, judged for the caller.
     let report_shared = ctx.judge.report_shared(&p.node);
-    let candidate = match &after {
+    let candidate = match &rendered_as {
         Some(a) => crate::files::validate::validate_compose_shared(
             ctx.runner.as_ref(),
             &p.resolved,
@@ -1788,18 +2084,31 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
                 .join(", ")
         ));
     }
-    steps.push(PlannedStep::new(
-        "compose",
-        if declares.is_empty() {
-            format!("add service {} to {file}", s.name)
-        } else {
-            format!(
-                "add service {} to {file}, declaring {}",
-                s.name,
-                declares.join(" and ")
-            )
-        },
-    ));
+    let declares = if declares.is_empty() {
+        String::new()
+    } else {
+        format!(", declaring {}", declares.join(" and "))
+    };
+    match &frag {
+        // The fragment first: one nothing includes is inert, a dangling
+        // `include:` entry breaks every compose call on the project.
+        Some(f) => {
+            steps.push(PlannedStep::new(
+                "fragment",
+                format!("write {}{declares}", f.abs),
+            ));
+            steps.push(PlannedStep::new(
+                "compose",
+                format!("include {} in {file}", f.rel),
+            ));
+        }
+        None => {
+            steps.push(PlannedStep::new(
+                "compose",
+                format!("add service {} to {file}{declares}", s.name),
+            ));
+        }
+    }
     if req.start {
         steps.push(PlannedStep::new(
             "up",
@@ -1817,7 +2126,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
             format!("check {} renders {}", p.project, s.name)
         },
     ));
-    let new_items: Vec<RenderItem> = if after.is_some() {
+    let new_items: Vec<RenderItem> = if rendered_as.is_some() {
         let had: BTreeSet<_> = p
             .check
             .new_items()
@@ -1849,6 +2158,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         service: None,
     };
     let mut writes: Vec<&str> = after.iter().map(String::as_str).collect();
+    if let Some(f) = &frag {
+        writes.push(&f.after);
+    }
     for d in &data {
         writes.extend(d.seeds.iter().map(|s| s.content.as_str()));
     }
@@ -1860,6 +2172,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         service,
         data,
         after,
+        fragment: frag,
         candidate,
         steps,
         warnings,
@@ -1974,6 +2287,41 @@ async fn seed(ctx: &LifecycleCtx<'_>, plan: &ServiceCreatePlan, d: &DataPlan) ->
     Ok(StepEnd::Done(json!({"written": written})))
 }
 
+/// Write the service's own compose fragment (`fragment: true`). It runs
+/// before the main file takes the `include:` entry: a fragment nothing
+/// includes is inert, a `include:` of a file that is not there is a project
+/// that composes nothing.
+async fn write_fragment(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceCreatePlan,
+    f: &FragmentWrite,
+) -> Result<StepEnd> {
+    if f.present {
+        return Ok(StepEnd::Skipped(format!(
+            "{} already defines {} as asked",
+            f.abs, plan.service
+        )));
+    }
+    let entry = ctx.entry(&plan.project.node)?.clone();
+    let change = crate::files::change::write_validated(
+        ctx.runner.as_ref(),
+        &entry,
+        &f.resolved,
+        f.before.as_deref().unwrap_or(""),
+        &f.after,
+        &AttrRequest::default(),
+        ctx.holder(CREATE_OP),
+        None,
+        ctx.judge.write_gate().with_standards(ctx.standards),
+    )
+    .await?;
+    let v = change.to_value(Value::Null);
+    Ok(StepEnd::Done(json!({
+        "path": f.abs, "created": f.before.is_none(),
+        "diff": v["diff"], "snapshot": v["snapshot"],
+    })))
+}
+
 /// Ask the one approval and run the plan's steps.
 ///
 /// # Errors
@@ -2020,12 +2368,18 @@ pub async fn run(ctx: &LifecycleCtx<'_>, plan: ServiceCreatePlan) -> Result<Jour
                 .await;
         }
     }
+    if let Some(f) = &plan.fragment {
+        run.step("fragment", write_fragment(ctx, &plan, f)).await;
+    }
     run.step("compose", async {
         let Some(after) = &plan.after else {
-            return Ok(StepEnd::Skipped(format!(
-                "{} already defines {} as asked",
-                p.resolved.path, plan.service
-            )));
+            return Ok(StepEnd::Skipped(match &plan.fragment {
+                Some(f) => format!("{} already includes {}", p.resolved.path, f.rel),
+                None => format!(
+                    "{} already defines {} as asked",
+                    p.resolved.path, plan.service
+                ),
+            }));
         };
         let entry = ctx.entry(node)?.clone();
         let change = crate::files::change::write_validated(
@@ -2428,6 +2782,37 @@ fn remove_keys(
             "the edit would change more than the removal (an unusual layout)",
         )),
     }
+}
+
+/// Whether any service definition of `y` other than `except` references the
+/// top-level declaration `section`.`key`: a `networks` key it joins, or a
+/// named volume it mounts (in the mapping form or the short `source:target`
+/// form).
+fn decl_used(y: &Yaml, except: &str, section: &str, key: &str) -> bool {
+    let Some(services) = y.get("services").and_then(Yaml::as_mapping) else {
+        return false;
+    };
+    services.iter().any(|(name, def)| {
+        name.as_str() != Some(except)
+            && match section {
+                "networks" => match def.get("networks") {
+                    Some(Yaml::Mapping(m)) => m.iter().any(|(k, _)| k.as_str() == Some(key)),
+                    Some(Yaml::Sequence(s)) => s.iter().any(|v| v.as_str() == Some(key)),
+                    _ => false,
+                },
+                "volumes" => def
+                    .get("volumes")
+                    .and_then(Yaml::as_sequence)
+                    .into_iter()
+                    .flatten()
+                    .any(|v| match v {
+                        Yaml::Mapping(m) => m.get("source").and_then(Yaml::as_str) == Some(key),
+                        Yaml::String(s) => s.split(':').next() == Some(key),
+                        _ => false,
+                    }),
+                _ => false,
+            }
+    })
 }
 
 /// Whether a compose file holds nothing once edited: no key, or only
@@ -3120,6 +3505,38 @@ pub async fn plan_remove(
                 .is_some()
             {
                 r.decls.push((section.clone(), key.clone()));
+            }
+        }
+        // An included fragment that defines the service loses a declaration
+        // it only copied from another of the project's compose files, that
+        // nothing else in the fragment uses: the other file still declares
+        // it, so the project renders the same without it, and the fragment
+        // is then empty and goes with its `include` entry.
+        if r.service.is_some() && files.iter().any(|(f, inc)| f == path && *inc) {
+            for section in ["networks", "volumes"] {
+                let keys = y
+                    .get(section)
+                    .and_then(Yaml::as_mapping)
+                    .map(|m| {
+                        m.keys()
+                            .filter_map(Yaml::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                for key in keys {
+                    if r.decls.iter().any(|(sec, k)| sec == section && *k == key)
+                        || decl_used(y, s.as_str(), section, &key)
+                    {
+                        continue;
+                    }
+                    let elsewhere = raw.iter().any(|(other, o)| {
+                        other != path && o.get(section).and_then(|m| m.get(key.as_str())).is_some()
+                    });
+                    if elsewhere {
+                        r.decls.push((section.to_string(), key));
+                    }
+                }
             }
         }
         if !r.is_empty() {

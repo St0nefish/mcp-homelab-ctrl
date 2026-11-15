@@ -255,10 +255,20 @@ impl LabState {
                 }
             }
             ComposeVerb::Up => {
-                let text = project_dir(root, project)
+                let dir = project_dir(root, project);
+                let text = dir
+                    .as_ref()
                     .and_then(|d| std::fs::read_to_string(d.join("compose.yaml")).ok())
                     .unwrap_or_default();
-                let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap_or_default();
+                let mut yaml: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&text).unwrap_or_default();
+                // The service can live in an included fragment, which compose
+                // reads with the main file. A file the include names but that
+                // is not there is left out: this is the state change, and the
+                // render is where that is reported.
+                if let Some(d) = dir {
+                    let _ = merge_includes(&d, &mut yaml);
+                }
                 // Every network the file declares with a `name:` and not
                 // external is created, labelled with the project.
                 if let Some(nets) = yaml.get("networks").and_then(|n| n.as_mapping()) {
@@ -1458,55 +1468,71 @@ fn unrendered() -> ConfigReport {
     }
 }
 
+/// `include:` (plain paths, or `path:`), merged one level deep as compose
+/// merges them: each included file's top-level mappings join the main file's.
+/// `yaml` is the main file's parse; its `include` key is taken out. The
+/// included files, by absolute path and text, in include order.
+///
+/// # Errors
+///
+/// The first include that names no file, as the helper's render puts it.
+fn merge_includes(
+    dir: &Path,
+    yaml: &mut serde_yaml_ng::Value,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut included = Vec::new();
+    let items = yaml
+        .as_mapping_mut()
+        .and_then(|m| m.remove("include"))
+        .and_then(|v| v.as_sequence().cloned());
+    for item in items.iter().flatten() {
+        let rel = match item {
+            serde_yaml_ng::Value::String(s) => s.clone(),
+            other => other
+                .get("path")
+                .and_then(|p| p.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let path = dir.join(rel.trim_start_matches("./"));
+        let Ok(ftext) = std::fs::read_to_string(&path) else {
+            return Err(format!("include {}: no such file (test)", path.display()));
+        };
+        let fy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&ftext).unwrap_or_default();
+        for (k, v) in fy.as_mapping().into_iter().flatten() {
+            let (Some(m), Some(add)) = (yaml.as_mapping_mut(), v.as_mapping()) else {
+                continue;
+            };
+            let slot = m
+                .entry(k.clone())
+                .or_insert_with(|| serde_yaml_ng::Value::Mapping(Default::default()));
+            if slot.is_null() {
+                *slot = serde_yaml_ng::Value::Mapping(Default::default());
+            }
+            if let Some(sm) = slot.as_mapping_mut() {
+                for (ak, av) in add {
+                    sm.insert(ak.clone(), av.clone());
+                }
+            }
+        }
+        included.push((path.display().to_string(), ftext));
+    }
+    Ok(included)
+}
+
 /// The dry run of `text` in `dir`, as the helper reports it for an admin.
 fn report(dir: &Path, text: &str) -> ConfigReport {
     let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap_or_default();
-    // `include:` (plain paths, or `path:`), merged one level deep as compose
-    // merges them: each included file's top-level mappings join the main
-    // file's.
-    let mut included = Vec::new();
-    if let Some(items) = yaml
-        .as_mapping_mut()
-        .and_then(|m| m.remove("include"))
-        .and_then(|v| v.as_sequence().cloned())
-    {
-        for item in items {
-            let rel = match &item {
-                serde_yaml_ng::Value::String(s) => s.clone(),
-                other => other
-                    .get("path")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+    let included = match merge_includes(dir, &mut yaml) {
+        Ok(files) => files,
+        Err(error) => {
+            return ConfigReport {
+                ok: false,
+                error: Some(error),
+                ..unrendered()
             };
-            let path = dir.join(rel.trim_start_matches("./"));
-            let Ok(ftext) = std::fs::read_to_string(&path) else {
-                return ConfigReport {
-                    ok: false,
-                    error: Some(format!("include {}: no such file (test)", path.display())),
-                    ..unrendered()
-                };
-            };
-            let fy: serde_yaml_ng::Value = serde_yaml_ng::from_str(&ftext).unwrap_or_default();
-            for (k, v) in fy.as_mapping().into_iter().flatten() {
-                let (Some(m), Some(add)) = (yaml.as_mapping_mut(), v.as_mapping()) else {
-                    continue;
-                };
-                let slot = m
-                    .entry(k.clone())
-                    .or_insert_with(|| serde_yaml_ng::Value::Mapping(Default::default()));
-                if slot.is_null() {
-                    *slot = serde_yaml_ng::Value::Mapping(Default::default());
-                }
-                if let Some(sm) = slot.as_mapping_mut() {
-                    for (ak, av) in add {
-                        sm.insert(ak.clone(), av.clone());
-                    }
-                }
-            }
-            included.push((path.display().to_string(), ftext));
         }
-    }
+    };
     let services = yaml
         .get("services")
         .and_then(|s| s.as_mapping())

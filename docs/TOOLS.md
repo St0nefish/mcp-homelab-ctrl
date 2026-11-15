@@ -6549,8 +6549,9 @@ bind source; a relative path or one written with `${PROJECT_BASE_PATH}` is
 `networks?: [{name, internal?, external?}]` and `volumes?: [{name,
 external?}]` (top-level declarations to add); `data?: [{name, storage?,
 mount, read_only?, props?, owner?, group?, mode?, files?: [{path,
-content}]}]`; `start?` (default false); `preflight?`; `reason?`;
-`changelog?`. The values of `environment`, `labels`, `command` and the
+content}]}]`; `start?` (default false); `fragment?` (default false: write
+the service into its own include fragment, see **Plan**); `preflight?`;
+`reason?`; `changelog?`. The values of `environment`, `labels`, `command` and the
 healthcheck are literal: each `$` is written as `$$`, so compose
 interpolates nothing in them (`pa$$word`, `$apr1$...` and `${X}` reach the
 container as given); a mount or data bind's `${PROJECT_BASE_PATH}` is
@@ -6582,10 +6583,23 @@ compose as the caller. `preflight: true` returns the journal with every
 step `not_run` and a `plan_digest` (`sha256:...` over the steps and the
 writes; the same plan gives the same digest), and changes nothing.
 
+With `fragment: true` the service is written to
+`<project dir>/<service>.compose.yaml` (a `services:` mapping, the
+`networks` and `volumes` this call declares, and a copy of the declaration of
+each project network the service joins) and the project's compose file gains
+one block-style `include:` entry for it, written as the fragment's absolute path as the compose standards require; the file holds no definition of the
+service. Both files are rendered together as the caller, and the
+`plan_digest` covers both writes. A flow-style `include:` is refused
+(`lifecycle:edit_by_hand`). `homelab_service_remove` takes the fragment and
+its entry away with the service. Applies to both callers.
+
 **Steps:** `data:<name>` per entry (`zfs.create`, `btrfs.subvolume_create`
 or `dir.create`), `sanoid:<name>` for a dataset entry (a section from the
 node's `sanoid_template`; skipped as `homelab_project_create`'s is),
-`seed:<name>` for its files, `compose` (the gated compose write: project
+`seed:<name>` for its files, `fragment` (with `fragment: true`: the
+validated write of `<service>.compose.yaml`, skipped when the file already
+holds exactly that, `lifecycle:file_differs` when it holds anything else),
+`compose` (the gated compose write: project
 lock, `pre-` snapshot, compare-and-swap on what the plan read, the
 standards), `up` (with `start`: `compose up` of the service), `verify` (the
 project renders the service; a started one has a running container). The
@@ -6627,9 +6641,9 @@ name=image[,routed][,egress][,probe][,port=N][,publish=H:C]... | --file
 --no-health REASON] [--env NAME=VALUE]... [--network NAME]...
 [--mount SOURCE:TARGET[:ro]]...
 [--data NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]]...
-[--temporary] [--start] [--preflight] [--reason R] [--no-changelog]`.
-`--file` holds the tool's `service`, `networks`, `volumes`, `data` and
-`start` (`lifecycle::service::ServiceDef`); the service's flags are refused
+[--temporary] [--start] [--fragment] [--preflight] [--reason R] [--no-changelog]`.
+`--file` holds the tool's `service`, `networks`, `volumes`, `data`, `start` and
+`fragment` (`lifecycle::service::ServiceDef`); the service's flags are refused
 beside it. `-o json` prints the journal.
 
 ### `homelab_service_list`

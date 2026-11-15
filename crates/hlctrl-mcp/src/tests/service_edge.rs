@@ -413,3 +413,79 @@ async fn a_grant_removes_in_its_project_only() {
     assert!(!photos().contains("  api:"), "{}", photos());
     assert!(photos().contains("  web:"));
 }
+
+/// `fragment: true` at the tool edge: the service lands in its own fragment
+/// and the project's compose file only gains the `include:` entry — for the
+/// operator, and for a grant inside its own project. Outside its project the
+/// grant is refused as ever, and nothing is written.
+#[tokio::test]
+async fn a_fragment_create_writes_the_fragment_on_both_edges() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    // A project the owner made the normal way, which meets the standards.
+    let Json(out) = server
+        .homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": [{"name": "web", "image": "nginx:latest",
+                                       "healthcheck": "true"}]}})))
+        .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    let photos = || std::fs::read_to_string(lab.apps().join("photos/compose.yaml")).unwrap();
+    // The operator's call.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_create",
+        &[],
+        server.homelab_service_create(args(create_args(json!({"fragment": true})))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(statuses(&out).iter().all(|(_, s)| s == "done"), "{out}");
+    assert!(
+        statuses(&out).iter().any(|(id, _)| id == "fragment"),
+        "{out}"
+    );
+    let frag = std::fs::read_to_string(lab.apps().join("media/api.compose.yaml")).unwrap();
+    assert!(frag.contains("services:\n  api:\n"), "{frag}");
+    assert!(frag.contains("  net-media:\n"), "{frag}");
+    let main = compose_text(&lab);
+    let abs = lab.apps().join("media/api.compose.yaml");
+    assert!(
+        main.contains(&format!("include:\n  - {}\n", abs.display())),
+        "{main}"
+    );
+    assert!(!main.contains("  api:\n"), "{main}");
+    // A grant, in its own project.
+    let media = json!({"ops": ["service.create"],
+        "target": {"type": "project", "node": "box4", "project": "photos"}});
+    let tenant = grant_with(json!({"allow": [media]}));
+    let Json(out) = principal::scope(
+        tenant.clone(),
+        server.homelab_service_create(args(create_args(json!({
+            "project": "photos",
+            "fragment": true,
+        })))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(
+        std::fs::read_to_string(lab.apps().join("photos/api.compose.yaml"))
+            .unwrap()
+            .contains("services:\n  api:\n")
+    );
+    let abs = lab.apps().join("photos/api.compose.yaml");
+    assert!(photos().contains(&format!("include:\n  - {}\n", abs.display())));
+    // Outside its project: refused, and no fragment appears.
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_service_create(args(create_args(json!({
+            "project": "media",
+            "fragment": true,
+        })))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert_eq!(compose_text(&lab), main);
+}

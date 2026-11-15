@@ -1364,6 +1364,16 @@ struct ServiceCreateParams {
     /// `compose up` the service once written (default false).
     #[serde(default)]
     start: bool,
+    /// Write the service into its own include fragment,
+    /// `<project dir>/<service>.compose.yaml`, and add the block-style
+    /// `include:` entry to the project's compose file, instead of writing it
+    /// into the compose file itself. The fragment carries the declarations it
+    /// needs: this call's networks and volumes, and a copy of each project
+    /// network the service joins. The same checks apply, and
+    /// `homelab_service_remove` takes the fragment and its entry with the
+    /// service.
+    #[serde(default)]
+    fragment: bool,
     /// Plan only: return the steps and their `plan_digest`, change nothing.
     #[serde(default)]
     preflight: bool,
@@ -5860,7 +5870,12 @@ impl HomelabServer {
                        service is typed as homelab_project_create's scaffold service \
                        (healthcheck or no_healthcheck required, `:latest` or a commented \
                        pin, published ports on the node's lan_ip); `temporary: true` labels \
-                       it `hlctrl.temporary`. `preflight: true` returns the plan and its \
+                       it `hlctrl.temporary`. `fragment: true` writes the service into its own \
+                       include fragment `<project dir>/<service>.compose.yaml` and adds the \
+                       `include:` entry to the compose file instead of the service itself; the \
+                       fragment carries this call's declarations and a copy of each project \
+                       network the service joins, and the removal takes the fragment and its \
+                       entry with the service. `preflight: true` returns the plan and its \
                        `plan_digest`, changing nothing. Refused before anything runs: a name \
                        the project has (`denied`, rule `lifecycle:service_exists`), a data \
                        directory holding other files (`lifecycle:data_exists`), a network \
@@ -5927,6 +5942,7 @@ impl HomelabServer {
                     volumes: p.volumes.clone(),
                     data: p.data.clone(),
                     start: p.start,
+                    fragment: p.fragment,
                 },
             )
             .await?;

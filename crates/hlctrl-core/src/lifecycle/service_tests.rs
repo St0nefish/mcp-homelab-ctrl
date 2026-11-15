@@ -122,6 +122,11 @@ fn ids(v: &[(&str, StepStatus)]) -> Vec<(String, StepStatus)> {
     v.iter().map(|(i, s)| ((*i).to_string(), *s)).collect()
 }
 
+/// A parsed YAML snippet, for comparing one declaration against another.
+fn m_of(text: &str) -> serde_yaml_ng::Value {
+    serde_yaml_ng::from_str(text).unwrap()
+}
+
 fn rule(e: &HlError) -> Option<String> {
     crate::error::envelope(e)["rule"]
         .as_str()
@@ -1295,4 +1300,327 @@ async fn a_bad_data_owner_is_refused_at_plan_with_nothing_created() {
     assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
     assert!(!t.lab.apps().join("media/cache").exists());
     assert_eq!(t.compose_text("media"), before);
+}
+
+/// `fragment: true`: the service goes into its own include fragment, with the
+/// declarations it needs, and the project's main compose file only gains the
+/// `include:` entry. Both callers are planned the same way.
+#[tokio::test]
+async fn a_fragment_create_writes_the_service_into_its_own_file() {
+    let Some(t) = T::new() else { return };
+    let before = t.compose_text("media");
+    let mut r = req("media", svc("api"));
+    r.start = true;
+    r.fragment = true;
+    r.networks = vec![NetworkDef {
+        name: "net-api".into(),
+        internal: true,
+        external: false,
+    }];
+    r.service.networks = vec!["net-api".into()];
+    let j = service::create(&t.ctx(), r).await.unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[
+            ("fragment", Done),
+            ("compose", Done),
+            ("up", Done),
+            ("verify", Done),
+        ]),
+        "{}",
+        j.render()
+    );
+    let frag_path = t.lab.apps().join("media/api.compose.yaml");
+    let frag = std::fs::read_to_string(&frag_path).unwrap();
+    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&frag).unwrap();
+    assert_eq!(
+        y["services"]["api"]["image"].as_str(),
+        Some("nginx:latest"),
+        "{frag}"
+    );
+    assert!(y["services"].get("web").is_none(), "{frag}");
+    assert_eq!(
+        y["networks"]["net-api"]["internal"].as_bool(),
+        Some(true),
+        "{frag}"
+    );
+    assert_eq!(
+        y["networks"]["net-api"]["name"].as_str(),
+        Some("net-api"),
+        "{frag}"
+    );
+    // The project network the service joins is copied in as the main file
+    // declares it, so the fragment renders on its own.
+    assert_eq!(
+        y["networks"]["net-media"],
+        m_of("name: net-media\ninternal: true\n"),
+        "{frag}"
+    );
+    // The main file gains the include entry and nothing else; its comments
+    // and the other service are untouched.
+    let main = t.compose_text("media");
+    let m: serde_yaml_ng::Value = serde_yaml_ng::from_str(&main).unwrap();
+    assert_eq!(
+        m["include"].as_sequence().unwrap()[0],
+        frag_path.to_str().unwrap(),
+        "{main}"
+    );
+    assert!(m["services"].get("api").is_none(), "{main}");
+    assert!(m["services"]["web"].is_mapping(), "{main}");
+    assert!(m["networks"].get("net-api").is_none(), "{main}");
+    assert_ne!(main, before);
+    // The network is created and the service started, as any create.
+    assert!(
+        t.lab
+            .st()
+            .networks
+            .iter()
+            .any(|n| n.name == "net-api" && n.internal)
+    );
+    assert!(
+        t.lab
+            .st()
+            .compose
+            .iter()
+            .any(|(p, v, s)| p == "media" && *v == ComposeVerb::Up && s == &["api"])
+    );
+    assert_eq!(j.post_state["containers"][0]["name"], "media-api", "{j:?}");
+    // The approval asked once, and it named the fragment it was about to write.
+    let asked = t.judge.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0]
+            .steps
+            .iter()
+            .any(|s| s.contains("api.compose.yaml")),
+        "{:?}",
+        asked[0].steps
+    );
+}
+
+/// A fragment create that is only planned writes no file and adds no include.
+#[tokio::test]
+async fn a_fragment_preflight_writes_nothing() {
+    let Some(t) = T::new() else { return };
+    let before = t.compose_text("media");
+    let mk = |image: &str| {
+        let mut r = req("media", svc("api"));
+        r.fragment = true;
+        r.service.image = image.into();
+        r
+    };
+    let a = service::preflight(&t.ctx(), mk("nginx:latest"))
+        .await
+        .unwrap();
+    assert_eq!(a.outcome, Outcome::Planned);
+    assert!(
+        !t.lab.apps().join("media/api.compose.yaml").exists(),
+        "a preflight writes nothing"
+    );
+    assert_eq!(t.compose_text("media"), before);
+    assert!(a.plan_digest.as_deref().unwrap().starts_with("sha256:"));
+    // The fragment's content is part of what the plan digests.
+    let b = service::preflight(&t.ctx(), mk("httpd:latest"))
+        .await
+        .unwrap();
+    assert_ne!(a.plan_digest, b.plan_digest);
+}
+
+/// The same fragment create again: both writes are already there, so both
+/// steps skip and nothing on disk moves.
+#[tokio::test]
+async fn a_repeated_fragment_create_skips_both_writes() {
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.fragment = true;
+    service::create(&t.ctx(), r.clone()).await.unwrap();
+    let main = t.compose_text("media");
+    let frag = std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap();
+    let j = service::create(&t.ctx(), r).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    let st = statuses(&j);
+    assert!(st.contains(&("fragment".to_string(), Skipped)), "{:?}", st);
+    assert!(st.contains(&("compose".to_string(), Skipped)), "{:?}", st);
+    assert_eq!(t.compose_text("media"), main);
+    assert_eq!(
+        std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap(),
+        frag
+    );
+}
+
+/// A fragment file that is already there with different content is refused
+/// rather than overwritten.
+#[tokio::test]
+async fn a_fragment_that_differs_from_what_is_there_is_refused() {
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.fragment = true;
+    let before = t.compose_text("media");
+    std::fs::write(
+        t.lab.apps().join("media/api.compose.yaml"),
+        "services:\n  api:\n    image: httpd:latest\n",
+    )
+    .unwrap();
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:file_differs"), "{e:?}");
+    assert_eq!(t.compose_text("media"), before);
+    assert_eq!(
+        std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap(),
+        "services:\n  api:\n    image: httpd:latest\n"
+    );
+}
+
+/// A fragment file that already holds exactly what the run would write is
+/// left alone: its step skips and the run carries on.
+#[tokio::test]
+async fn a_fragment_that_already_holds_the_service_is_left_alone() {
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.fragment = true;
+    service::create(&t.ctx(), r.clone()).await.unwrap();
+    let frag = std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap();
+    // The include entry goes, so the service is gone from the render again
+    // and the create is live; the fragment file stays as it was written.
+    let main = t.compose_text("media");
+    let main = main
+        .lines()
+        .filter(|l| l.trim() != "include:" && !l.trim().ends_with("/api.compose.yaml"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), &main).unwrap();
+    let j = service::create(&t.ctx(), r).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert!(
+        statuses(&j).contains(&("fragment".to_string(), Skipped)),
+        "{}",
+        j.render()
+    );
+    assert_eq!(
+        std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap(),
+        frag
+    );
+    assert!(
+        t.compose_text("media").contains(&format!(
+            "include:\n  - {}",
+            t.lab.apps().join("media/api.compose.yaml").display()
+        )),
+        "{}",
+        t.compose_text("media")
+    );
+}
+
+/// A service the main compose file already defines is not moved into a
+/// fragment by a fragment create: it is the ordinary refusal.
+#[tokio::test]
+async fn a_fragment_create_leaves_a_service_in_the_main_file_alone() {
+    let Some(t) = T::new() else { return };
+    let before = t.compose_text("media");
+    let mut r = req("media", svc("web"));
+    r.fragment = true;
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert_eq!(
+        rule(&e).as_deref(),
+        Some("lifecycle:service_exists"),
+        "{e:?}"
+    );
+    assert_eq!(t.compose_text("media"), before);
+    assert!(!t.lab.apps().join("media/web.compose.yaml").exists());
+}
+
+/// A service that joins a network the project already declares: the fragment
+/// carries that declaration as the main file holds it, so the fragment
+/// stands on its own and the merge changes nothing.
+#[tokio::test]
+async fn a_fragment_declares_the_project_network_it_joins() {
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.fragment = true;
+    r.service.networks = vec!["net-media".into()];
+    service::create(&t.ctx(), r).await.unwrap();
+    let frag = std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap();
+    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&frag).unwrap();
+    assert_eq!(
+        y["networks"]["net-media"]["external"].as_bool(),
+        None,
+        "{frag}"
+    );
+    assert_eq!(
+        y["networks"]["net-media"]["name"].as_str(),
+        Some("net-media"),
+        "{frag}"
+    );
+    assert_eq!(
+        y["networks"]["net-media"]["internal"].as_bool(),
+        Some(true),
+        "{frag}"
+    );
+    assert!(
+        y["services"]["api"]["networks"]["net-media"].is_mapping(),
+        "{frag}"
+    );
+}
+
+/// A main file whose `include:` is flow style cannot be edited safely: the
+/// whole edit is left to the admin, same as the removal path.
+#[tokio::test]
+async fn a_flow_style_include_is_left_to_the_admin() {
+    let Some(t) = T::new() else { return };
+    let main = super::lab::MEDIA_COMPOSE.replace(
+        "name: media\n",
+        "name: media\ninclude: [extra/blank.yaml]\n",
+    );
+    std::fs::create_dir_all(t.lab.apps().join("media/extra")).unwrap();
+    std::fs::write(
+        t.lab.apps().join("media/extra/blank.yaml"),
+        "# nothing here\n",
+    )
+    .unwrap();
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), &main).unwrap();
+    let mut r = req("media", svc("api"));
+    r.fragment = true;
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:edit_by_hand"), "{e:?}");
+    assert_eq!(t.compose_text("media"), main);
+    assert!(!t.lab.apps().join("media/api.compose.yaml").exists());
+}
+
+/// The round trip: a fragment create and its removal leave no fragment file,
+/// no `include:` entry and no container behind.
+#[tokio::test]
+async fn a_fragment_service_and_its_file_go_together() {
+    let Some(t) = T::new() else { return };
+    let before = t.compose_text("media");
+    let mut r = req("media", svc("api"));
+    r.start = true;
+    r.fragment = true;
+    r.networks = vec![NetworkDef {
+        name: "net-api".into(),
+        internal: true,
+        external: false,
+    }];
+    r.service.networks = vec!["net-api".into()];
+    service::create(&t.ctx(), r).await.unwrap();
+    assert!(t.lab.apps().join("media/api.compose.yaml").is_file());
+    let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert!(
+        !t.lab.apps().join("media/api.compose.yaml").exists(),
+        "the fragment goes with the service"
+    );
+    assert_eq!(
+        t.compose_text("media"),
+        before,
+        "the include entry goes too"
+    );
+    assert!(
+        !t.lab.st().containers.iter().any(|c| c.name == "media-api"),
+        "{:?}",
+        t.lab.st().containers
+    );
+    assert!(
+        !t.lab.st().networks.iter().any(|n| n.name == "net-api"),
+        "{:?}",
+        t.lab.st().networks
+    );
 }
