@@ -362,7 +362,7 @@ pub async fn locate_node(
 
 /// Parse `text` for an edit: anchors, aliases, several documents and tabs
 /// are refused ("edit by hand").
-fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
+pub(crate) fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
     if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
         return Err(edit_by_hand(path, at));
     }
@@ -878,19 +878,30 @@ impl Block {
 
     /// The lines, re-indented: level `n` (2n spaces) at `base + n * step`.
     fn at(&self, base: usize, step: usize) -> Vec<String> {
-        self.lines
-            .iter()
-            .map(|l| {
-                let lead = l.len() - l.trim_start_matches(' ').len();
-                format!("{}{}", spaces(base + (lead / 2) * step), &l[lead..])
-            })
-            .collect()
+        indent_lines(&self.lines, base, step)
     }
+}
+
+/// `lines` re-indented: a line at level `n` (2n spaces) gets `base + n *
+/// step` spaces. One place decides the step, so a block an update writes is
+/// indented exactly as one a create writes.
+pub(crate) fn indent_lines(lines: &[String], base: usize, step: usize) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| {
+            let lead = l.len() - l.trim_start_matches(' ').len();
+            format!("{}{}", spaces(base + (lead / 2) * step), &l[lead..])
+        })
+        .collect()
 }
 
 /// The child keys of top-level `key`: its line and the indent and lines
 /// of its children, or `None` when the file has no such key.
-fn top_block(doc: &Doc<'_>, file: &str, key: &str) -> Result<Option<(usize, usize, Vec<usize>)>> {
+pub(crate) fn top_block(
+    doc: &Doc<'_>,
+    file: &str,
+    key: &str,
+) -> Result<Option<(usize, usize, Vec<usize>)>> {
     let top = doc.top_level();
     match doc.find_key(&top, 0, key) {
         None => Ok(None),
@@ -1403,7 +1414,11 @@ async fn plan_data(
 
 /// `rel` (beneath the project directory) resolved for a write as the
 /// caller.
-async fn seed_file(ctx: &LifecycleCtx<'_>, p: &ProjectCompose, rel: &str) -> Result<ResolvedFile> {
+pub(crate) async fn seed_file(
+    ctx: &LifecycleCtx<'_>,
+    p: &ProjectCompose,
+    rel: &str,
+) -> Result<ResolvedFile> {
     resolve_file(
         ctx.runner.as_ref(),
         ctx.inv,
@@ -2848,7 +2863,7 @@ fn include_path(including: &str, item: &Yaml) -> Option<String> {
 }
 
 /// The containers of `service` now: name and state.
-async fn service_containers(
+pub(crate) async fn service_containers(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     project: &ProjectName,
