@@ -7,10 +7,11 @@
 //
 // What a change adds is judged the way a create judges it: the same image
 // rules (through `scaffold::render_service`), the same compose render, the
-// same standards. Maps (`environment`, and `labels` beyond the temporary
-// marker) are not here yet: a change to one is left to `homelab_file_edit`.
+// same standards. The two maps (`environment` and `labels`) are edited
+// key by key, in whichever of the two spellings the file already uses, and
+// with the name and value rules a create applies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, PsFilter, RenderItem};
 use hlctrl_priv::proto::role::CallerKind;
@@ -22,12 +23,17 @@ use serde_yaml_ng::Value as Yaml;
 use crate::approval_gate::bind_denied;
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
-use crate::files::yaml_edit::{self, Change, Doc, Form, Mismatch, check_layout, render, spaces};
+use crate::files::yaml_edit::{
+    self, Change, Doc, Form, Mismatch, check_layout, key_line, render, spaces,
+};
 use crate::lifecycle::judge::ApprovalAsk;
 use crate::lifecycle::{Journal, Lifecycle, PlannedStep, Run, StepEnd};
 
 use super::ctx::LifecycleCtx;
-use super::scaffold::{self, CommandSpec, HealthcheckTest, Restart, ScaffoldService};
+use super::scaffold::{
+    self, CommandSpec, HealthcheckTest, Restart, ScaffoldService, env_key_ok, label_key_ok,
+    literal, quoted_value,
+};
 use super::service::{
     FileWrite, ProjectCompose, RenderedProject, edit_by_hand, indent_lines, parse_for_edit,
     plan_digest, refusal, seed_file, service_containers, top_block,
@@ -40,12 +46,13 @@ pub const UPDATE_OP: &str = "service.update";
 const SERVICES: &str = "services";
 const HEALTHCHECK: &str = "healthcheck";
 const LABELS: &str = "labels";
+const ENVIRONMENT: &str = "environment";
 const HC_KEYS: [&str; 2] = ["test", "interval"];
 
 /// The scalar changes one call makes to one service.
 ///
-/// A field that is `None` changes nothing. The maps (`environment`, `labels`)
-/// are not here: a change to one is `lifecycle:edit_by_hand`.
+/// A field that is `None` changes nothing. The two maps set a key (a string
+/// value) or take one out (`null`); an empty map asks for nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceChanges {
@@ -83,12 +90,35 @@ pub struct ServiceChanges {
     /// The memory limit with its unit (`"512m"`).
     #[serde(default)]
     pub mem_limit: Option<String>,
+    /// The `environment` entries to set (a value) or remove (`null`). Every
+    /// `$` is written doubled, so compose hands the container the text as
+    /// given.
+    #[serde(default)]
+    pub environment: Option<BTreeMap<String, Option<String>>>,
+    /// The `labels` entries to set (a value) or remove (`null`). The tool's
+    /// own `hlctrl.temporary` label is the `temporary` change's, not this
+    /// one's.
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl ServiceChanges {
-    /// Whether the call asks for anything.
+    /// Whether the call asks for anything. An empty map asks for nothing.
     pub fn is_empty(&self) -> bool {
-        self == &Self::default()
+        let none =
+            |m: &Option<BTreeMap<String, Option<String>>>| m.as_ref().is_none_or(|m| m.is_empty());
+        self.image.is_none()
+            && self.pin_reason.is_none()
+            && self.command.is_none()
+            && !self.clear_command
+            && self.restart.is_none()
+            && self.healthcheck.is_none()
+            && self.no_healthcheck.is_none()
+            && self.temporary.is_none()
+            && self.cpus.is_none()
+            && self.mem_limit.is_none()
+            && none(&self.environment)
+            && none(&self.labels)
     }
 }
 
@@ -128,6 +158,23 @@ impl Default for ServiceUpdateReq {
     }
 }
 
+/// One `environment` or `labels` entry the call writes.
+///
+/// `value` is the value as the file holds it: the caller's text with every
+/// `$` doubled, so compose interpolates nothing and hands the container what
+/// was asked. `mapping` and `item` are the entry in the two spellings a
+/// compose file uses for these sections, and the file's own spelling is the
+/// one written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub key: String,
+    pub value: String,
+    /// `KEY: "value"`.
+    pub mapping: String,
+    /// `- "KEY=value"`.
+    pub item: String,
+}
+
 /// One change to a service's block.
 ///
 /// `lines` are written at the standard 2-space step, the key line with no
@@ -144,6 +191,13 @@ pub enum Edit {
     Clear { key: &'static str },
     /// The temporary label, written (`on`) or cleared.
     Temporary { on: bool },
+    /// The service's `environment` or `labels`: `set` written, `unset` taken
+    /// out. A key the section does not hold is not in either.
+    Map {
+        section: &'static str,
+        set: Vec<Entry>,
+        unset: Vec<String>,
+    },
 }
 
 impl Edit {
@@ -161,6 +215,15 @@ impl Edit {
                 } else {
                     format!("{} removed", scaffold::TEMPORARY_LABEL)
                 }
+            }
+            Edit::Map {
+                section,
+                set,
+                unset,
+            } => {
+                let mut keys: Vec<String> = set.iter().map(|e| e.key.clone()).collect();
+                keys.extend(unset.iter().map(|k| format!("{k} removed")));
+                format!("{section}: {}", keys.join(", "))
             }
         }
     }
@@ -289,17 +352,166 @@ fn other_hc_keys(have: &Yaml, writing_test: bool) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One of the two map sections a service holds: the key it is written under,
+/// and the name and value rules a create applies to it.
+#[derive(Debug, Clone, Copy)]
+struct Section {
+    /// The service's key: `environment` or `labels`.
+    key: &'static str,
+    /// What one of its values is called in a refusal.
+    what: &'static str,
+    /// The longest value a create writes.
+    max: usize,
+    /// Its name rule.
+    name: fn(&str) -> Result<()>,
+}
+
+const SECTIONS: [Section; 2] = [
+    Section {
+        key: ENVIRONMENT,
+        what: "environment value",
+        max: 4096,
+        name: env_key_ok,
+    },
+    Section {
+        key: LABELS,
+        what: "label value",
+        max: 1024,
+        name: label_key_ok,
+    },
+];
+
+impl Section {
+    /// The entry the call writes for `key`=`value`, checked by the section's
+    /// rules: the value as the file holds it and the entry in each of the two
+    /// spellings.
+    fn entry(&self, key: &str, value: &str) -> Result<Entry> {
+        (self.name)(key)?;
+        let held = literal(value);
+        let mapping = format!("{key}: {}", quoted_value(self.what, value, self.max)?);
+        let item = serde_json::to_string(&format!("{key}={held}"))
+            .map_err(|e| invalid(format!("{} {key}: {e}", self.key)))?;
+        Ok(Entry {
+            key: key.to_string(),
+            value: held,
+            mapping,
+            item,
+        })
+    }
+}
+
+/// The section's entries as the file holds them, by name: each value as the
+/// file holds it, or `Null` for an entry with no value of its own (a bare
+/// `- KEY` item, a `KEY:` with nothing after it).
+///
+/// A section that is not there holds nothing, and so does one written a way
+/// this does not read: `apply` refuses those as `lifecycle:edit_by_hand`, so
+/// a name this does not see is never quietly left behind.
+fn held_entries(have: &Yaml, section: &str) -> BTreeMap<String, Yaml> {
+    let Some(value) = have.get(section).filter(|v| !v.is_null()) else {
+        return BTreeMap::new();
+    };
+    if let Some(m) = value.as_mapping() {
+        return m
+            .iter()
+            .map(|(k, v)| Some((k.as_str()?.to_string(), v.clone())))
+            .collect::<Option<BTreeMap<String, Yaml>>>()
+            .unwrap_or_default();
+    }
+    let mut out = BTreeMap::new();
+    for item in value.as_sequence().into_iter().flatten() {
+        let Some(raw) = item.as_str() else {
+            return BTreeMap::new();
+        };
+        let (name, value) = match raw.split_once('=') {
+            Some((name, value)) => (name, Yaml::String(value.to_string())),
+            None => (raw, Yaml::Null),
+        };
+        out.insert(name.to_string(), value);
+    }
+    out
+}
+
+/// The edit one map change makes to one section: the entries to write and the
+/// names to take out, with what the file already says left out. A name the
+/// section does not hold is no change at all, so a call that asks only for
+/// those leaves no edits.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`]: a name or a value the section's rules refuse.
+fn map_edit(
+    sec: &Section,
+    want: &BTreeMap<String, Option<String>>,
+    have: &Yaml,
+) -> Result<Option<Edit>> {
+    let current = held_entries(have, sec.key);
+    let mut set: Vec<Entry> = Vec::new();
+    let mut unset: Vec<String> = Vec::new();
+    for (name, value) in want {
+        match value {
+            Some(value) => {
+                let entry = sec.entry(name, value)?;
+                if current.get(name) != Some(&Yaml::String(entry.value.clone())) {
+                    set.push(entry);
+                }
+            }
+            None => {
+                (sec.name)(name)?;
+                if current.contains_key(name) {
+                    unset.push(name.clone());
+                }
+            }
+        }
+    }
+    if set.is_empty() && unset.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Edit::Map {
+        section: sec.key,
+        set,
+        unset,
+    }))
+}
+
+/// The `labels` map the call writes, or `None` when it changes no labels.
+///
+/// The temporary marker and a `labels` change write one section, so they are
+/// one edit: the marker becomes an entry of the map. Naming the marker both
+/// ways is one question with two answers, and refused.
+fn wanted_labels(c: &ServiceChanges) -> Result<Option<BTreeMap<String, Option<String>>>> {
+    let Some(labels) = &c.labels else {
+        return Ok(None);
+    };
+    let mut merged = labels.clone();
+    if let Some(on) = c.temporary {
+        if merged.contains_key(scaffold::TEMPORARY_LABEL) {
+            return Err(invalid(format!(
+                "give temporary or the {} label, not both: they are the same change",
+                scaffold::TEMPORARY_LABEL
+            )));
+        }
+        merged.insert(
+            scaffold::TEMPORARY_LABEL.to_string(),
+            if on { Some("true".into()) } else { None },
+        );
+    }
+    Ok(Some(merged))
+}
+
 /// The edits the changes ask for, in the order they are written, with the ones
 /// the file already satisfies left out: a change that asks for what the file
 /// says leaves no edits at all.
 ///
 /// # Errors
 ///
-/// [`HlError::InvalidInput`]: a change that asks for two things at once, or a
-/// value the tool would not create with. [`HlError::Denied`]
-/// (`lifecycle:edit_by_hand`): a healthcheck holding more than a test and an
-/// interval, which this would have to drop.
+/// [`HlError::InvalidInput`]: a change that asks for two things at once, a
+/// value the tool would not create with, or a name or value the `environment`
+/// or `labels` rules refuse. [`HlError::Denied`] (`lifecycle:edit_by_hand`): a
+/// healthcheck holding more than a test and an interval, which this would have
+/// to drop.
 pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Result<Vec<Edit>> {
+    let labels = wanted_labels(c)?;
     if c.pin_reason.is_some() && c.image.is_none() {
         return Err(invalid(
             "pin_reason goes with image: it is the comment on the image's line",
@@ -330,6 +542,8 @@ pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Resu
             Edit::Set { key, value, .. } => held(have, key).is_some_and(|h| &h == value),
             Edit::Clear { key } => held(have, key).is_none(),
             Edit::Temporary { on } => held_label(have, scaffold::TEMPORARY_LABEL).is_some() == *on,
+            // A map edit has already left out every key the file says.
+            Edit::Map { .. } => false,
         };
         if !same {
             out.push(e);
@@ -393,10 +607,148 @@ pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Resu
             }),
         );
     }
-    if let Some(on) = c.temporary {
+    // A `labels` change has already taken the temporary marker with it.
+    if let (Some(on), None) = (c.temporary, &labels) {
         push(&mut out, Some(Edit::Temporary { on }));
     }
+    for sec in SECTIONS {
+        let want = if sec.key == ENVIRONMENT {
+            c.environment.as_ref()
+        } else {
+            labels.as_ref()
+        };
+        if let Some(want) = want
+            && let Some(e) = map_edit(&sec, want, have)?
+        {
+            out.push(e);
+        }
+    }
     Ok(out)
+}
+
+/// The service's `environment` or `labels` as the file writes it.
+struct MapBlock {
+    /// The section's own key line.
+    at: usize,
+    /// The indent of its entries.
+    ind: usize,
+    /// Whether the entries are `- KEY=value` items rather than `KEY: value`.
+    list: bool,
+    /// The entry lines, in the file's order.
+    lines: Vec<usize>,
+    /// Which entry line each name is on.
+    names: BTreeMap<String, usize>,
+}
+
+/// The service's `section`, read from the text and checked against the value
+/// the file parses to. `Ok(None)`: the service has no such key line.
+///
+/// A section written in one line, an entry whose value is a block of text or
+/// spread over lines, and a list whose items the parse does not read back one
+/// per line are `lifecycle:edit_by_hand`: the parse check could not say what
+/// such an edit changed.
+fn map_block(
+    doc: &Doc<'_>,
+    file: &str,
+    keys: &[usize],
+    ind: usize,
+    section: &str,
+    value: Option<&Yaml>,
+) -> Result<Option<MapBlock>> {
+    let Some((at, form)) = doc.find_key(keys, ind, section) else {
+        return Ok(None);
+    };
+    if form != Form::Block {
+        return Err(edit_by_hand(
+            file,
+            format!("its {section} is written in one line"),
+        ));
+    }
+    let end = doc.block_end(at, ind);
+    let lind = doc.child_indent(at, ind + 2);
+    let list = doc.first_content(at, end).is_some_and(|f| {
+        let entry = &doc.body(f)[lind..];
+        entry == "-" || entry.starts_with("- ")
+    });
+    let mut lines: Vec<usize> = Vec::new();
+    let mut names: BTreeMap<String, usize> = BTreeMap::new();
+    for i in at + 1..end {
+        if doc.noise(i) {
+            continue;
+        }
+        if doc.indent(i) != lind {
+            return Err(edit_by_hand(
+                file,
+                format!("its {section} is not one entry per line"),
+            ));
+        }
+        let entry = &doc.body(i)[lind..];
+        if list {
+            if entry != "-" && !entry.starts_with("- ") {
+                return Err(edit_by_hand(
+                    file,
+                    format!("its {section} mixes items and keys"),
+                ));
+            }
+            lines.push(i);
+            continue;
+        }
+        let Some(key) = key_line(doc.body(i), lind) else {
+            return Err(edit_by_hand(
+                file,
+                format!("an entry of its {section} is not a `KEY: value` line"),
+            ));
+        };
+        if matches!(key.form, Form::Flow | Form::BlockScalar) {
+            return Err(edit_by_hand(
+                file,
+                format!("an entry of its {section} is not one line"),
+            ));
+        }
+        if names.insert(key.key.to_string(), lines.len()).is_some() {
+            return Err(edit_by_hand(
+                file,
+                format!("its {section} names one entry twice"),
+            ));
+        }
+        lines.push(i);
+    }
+    if list {
+        let Some(seq) = value.and_then(Yaml::as_sequence) else {
+            return Err(edit_by_hand(
+                file,
+                format!("its {section} is not a list of entries"),
+            ));
+        };
+        if seq.len() != lines.len() {
+            return Err(edit_by_hand(
+                file,
+                format!("its {section} items are not one per line"),
+            ));
+        }
+        for (i, item) in seq.iter().enumerate() {
+            let Some(raw) = item.as_str() else {
+                return Err(edit_by_hand(
+                    file,
+                    format!("an entry of its {section} is not `NAME=value`"),
+                ));
+            };
+            let name = raw.split_once('=').map_or(raw, |(name, _)| name);
+            if names.insert(name.to_string(), i).is_some() {
+                return Err(edit_by_hand(
+                    file,
+                    format!("its {section} names one entry twice"),
+                ));
+            }
+        }
+    }
+    Ok(Some(MapBlock {
+        at,
+        ind: lind,
+        list,
+        lines,
+        names,
+    }))
 }
 
 /// The file text with the service's block holding every edit, and the value it
@@ -544,6 +896,114 @@ pub fn apply(
                     Some((_, _)) => {
                         return Err(edit_by_hand(file, "its labels are written in one line"));
                     }
+                }
+            }
+            Edit::Map {
+                section,
+                set,
+                unset,
+            } => {
+                let top = Yaml::String(section.to_string());
+                let block = map_block(&doc, file, &keys, ind, section, svc.get(&top))?;
+                let Some(block) = block else {
+                    // The service has no such section: it goes in at the end of
+                    // its block, in mapping form.
+                    if set.is_empty() {
+                        continue;
+                    }
+                    let mut lines = vec![format!("{section}:")];
+                    let mut m = serde_yaml_ng::Mapping::default();
+                    for e in set {
+                        lines.push(format!("  {}", e.mapping));
+                        m.insert(Yaml::String(e.key.clone()), Yaml::String(e.value.clone()));
+                    }
+                    changes.push(doc.append_to_block(at, indent_lines(&lines, ind, step), order));
+                    svc.insert(top, Yaml::Mapping(m));
+                    continue;
+                };
+                // Which entries the call takes out, rewrites, and adds.
+                let entry = |e: &Entry| {
+                    if block.list {
+                        format!("{}- {}", spaces(block.ind), e.item)
+                    } else {
+                        format!("{}{}", spaces(block.ind), e.mapping)
+                    }
+                };
+                let mut drops: Vec<usize> = Vec::new();
+                for name in unset {
+                    if let Some(&i) = block.names.get(name) {
+                        drops.push(i);
+                    }
+                }
+                let mut rewrites: Vec<(usize, &Entry)> = Vec::new();
+                let mut adds: Vec<&Entry> = Vec::new();
+                for e in set {
+                    match block.names.get(&e.key) {
+                        Some(&i) => rewrites.push((i, e)),
+                        None => adds.push(e),
+                    }
+                }
+                drops.sort_unstable();
+                if adds.is_empty() && drops.len() == block.lines.len() {
+                    // Nothing is left in it: the section goes, key line and all.
+                    changes.push(doc.remove_block(block.at).0);
+                    svc.remove(&top);
+                    continue;
+                }
+                if svc.get(&top).is_none_or(|v| v.is_null()) {
+                    svc.insert(
+                        top.clone(),
+                        if block.list {
+                            Yaml::Sequence(Vec::new())
+                        } else {
+                            Yaml::Mapping(Default::default())
+                        },
+                    );
+                }
+                if block.list {
+                    let seq = svc
+                        .get_mut(&top)
+                        .and_then(Yaml::as_sequence_mut)
+                        .ok_or_else(|| {
+                            edit_by_hand(file, format!("its {section} is not a list of entries"))
+                        })?;
+                    for &(i, e) in &rewrites {
+                        seq[i] = Yaml::String(format!("{}={}", e.key, e.value));
+                        changes.push(Change::replace(block.lines[i], vec![entry(e)], order));
+                    }
+                    for &i in drops.iter().rev() {
+                        seq.remove(i);
+                        changes.push(doc.remove_item(block.lines[i]).0);
+                    }
+                    for e in &adds {
+                        seq.push(Yaml::String(format!("{}={}", e.key, e.value)));
+                    }
+                } else {
+                    let m = svc
+                        .get_mut(&top)
+                        .and_then(Yaml::as_mapping_mut)
+                        .ok_or_else(|| {
+                            edit_by_hand(file, format!("its {section} is not a mapping"))
+                        })?;
+                    for &(i, e) in &rewrites {
+                        changes.push(Change::replace(block.lines[i], vec![entry(e)], order));
+                    }
+                    for &i in &drops {
+                        changes.push(doc.remove_block(block.lines[i]).0);
+                    }
+                    for e in set {
+                        m.insert(Yaml::String(e.key.clone()), Yaml::String(e.value.clone()));
+                    }
+                    for name in unset {
+                        m.remove(Yaml::String(name.clone()));
+                    }
+                }
+                if !adds.is_empty() {
+                    changes.push(doc.append_to_block(
+                        block.at,
+                        adds.iter().map(|e| entry(e)).collect(),
+                        order,
+                    ));
                 }
             }
         }

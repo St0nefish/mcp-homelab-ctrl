@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, ItemStatus, RenderItem};
@@ -12,7 +13,7 @@ use hlctrl_priv::proto::ops::HolderTool;
 
 use super::ctx::LifecycleCtx;
 use super::lab::{AskingJudge, Filesystem, Lab, LabCompose};
-use super::scaffold::{CommandSpec, HealthcheckTest, Restart, ScaffoldService};
+use super::scaffold::{CommandSpec, HealthcheckTest, Restart, ScaffoldService, TEMPORARY_LABEL};
 use super::service_update::{self, ServiceChanges, ServiceUpdateReq};
 use super::{Journal, Outcome, StepStatus};
 use crate::caller::{CallerRole, TenantAllowance};
@@ -919,4 +920,589 @@ async fn new_items_of_the_candidate_are_in_the_ask() {
     assert_eq!(p.ask.op, "service.update");
     assert_eq!(p.ask.service.as_deref(), Some("web"));
     assert!(!p.ask.destructive);
+}
+
+/// `media`'s compose file with `block` as the web service's extra lines,
+/// already indented to the service's own keys.
+fn web_block(t: &T, block: &str) {
+    std::fs::write(
+        t.lab.apps().join("media/compose.yaml"),
+        format!("name: media\n\nservices:\n  web:\n    image: nginx:latest\n{block}    networks:\n      net-media: {{}}\n      net-rp-media: {{}}\n\nnetworks:\n  net-media:\n    name: net-media\n    internal: true\n  net-rp-media:\n    name: net-rp-media\n    external: true\n"),
+    )
+    .unwrap();
+}
+
+/// The map a call changes: each name set (`Some`) or removed (`None`).
+fn entries(items: &[(&str, Option<&str>)]) -> Option<BTreeMap<String, Option<String>>> {
+    Some(
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+            .collect(),
+    )
+}
+
+/// One call on `media`'s `web`, and the journal it must have.
+async fn update(t: &T, changes: ServiceChanges) -> Journal {
+    let ctx = t.ctx();
+    service_update::update(&ctx, req("media", "web", changes))
+        .await
+        .unwrap()
+}
+
+/// What compose hands the container for a value the file holds: nothing
+/// interpolates, and its `$$` comes back as one `$`.
+fn compose_reads(raw: &str) -> String {
+    assert!(
+        crate::lifecycle::service::interpolated_vars(raw).is_empty(),
+        "{raw:?} interpolates"
+    );
+    raw.replace("$$", "$")
+}
+
+/// The two maps in each of the two spellings a compose file uses: an existing
+/// entry is rewritten on its own line, a new one joins the form the file
+/// already uses, and a removal takes exactly its own entry out.
+#[tokio::test]
+async fn the_maps_are_edited_in_place_in_both_spellings() {
+    let Some(t) = T::new() else { return };
+    // The mapping spelling.
+    web_block(
+        &t,
+        "    environment:\n      TZ: \"UTC\"\n      LANG: \"en_US.UTF-8\"\n",
+    );
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", Some("Europe/Riga"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    environment:\n      TZ: \"Europe/Riga\"\n      LANG: \"en_US.UTF-8\"\n"),
+        "{text}"
+    );
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("LANG", None)]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    environment:\n      TZ: \"Europe/Riga\"\n"),
+        "{text}"
+    );
+    assert!(!text.contains("LANG"), "{text}");
+    // A new entry joins the mapping the file already uses.
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("API_TOKEN", Some("s3cret"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      TZ: \"Europe/Riga\"\n      API_TOKEN: \"s3cret\"\n    networks:"),
+        "{text}"
+    );
+    // The list spelling.
+    web_block(
+        &t,
+        "    environment:\n      - TZ=UTC\n      - LANG=en_US.UTF-8\n",
+    );
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", Some("Europe/Riga"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    environment:\n      - \"TZ=Europe/Riga\"\n      - LANG=en_US.UTF-8\n"),
+        "{text}"
+    );
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("LANG", None), ("API_TOKEN", Some("s3cret"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      - \"TZ=Europe/Riga\"\n      - \"API_TOKEN=s3cret\"\n    networks:"),
+        "{text}"
+    );
+    assert!(!text.contains("LANG"), "{text}");
+    // The same for labels, in the list spelling.
+    web_block(&t, "    labels:\n      - app=old\n");
+    update(
+        &t,
+        ServiceChanges {
+            labels: entries(&[("app", Some("media")), ("tier", Some("web"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    labels:\n      - \"app=media\"\n      - \"tier=web\"\n"),
+        "{text}"
+    );
+}
+
+/// A service with no `environment` gets one, in the mapping spelling, and
+/// loses the key line again when its last entry goes.
+#[tokio::test]
+async fn a_section_is_created_in_mapping_form_and_dropped_when_it_empties() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let set = ServiceChanges {
+        environment: entries(&[("TZ", Some("UTC"))]),
+        ..Default::default()
+    };
+    let j = update(&t, set).await;
+    assert_eq!(j.post_state["changed"][0], "environment: TZ");
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    environment:\n      TZ: \"UTC\"\n"),
+        "{text}"
+    );
+    // The same value again is nothing to write.
+    let set = ServiceChanges {
+        environment: entries(&[("TZ", Some("UTC"))]),
+        ..Default::default()
+    };
+    let j = update(&t, set).await;
+    assert!(
+        j.steps.iter().all(|s| s.status == Skipped),
+        "{}",
+        j.render()
+    );
+    assert_eq!(t.compose_text("media"), text);
+    // The last entry goes, and the empty section goes with it.
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", None)]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(!text.contains("environment"), "{text}");
+    assert!(text.contains("    image: nginx:latest\n"), "{text}");
+    // A service whose variables come from an `env_file` gets its own section
+    // beside it: this edits the `environment:` one and leaves the file alone.
+    web_block(&t, "    env_file: /srv/media/web.env\n");
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", Some("UTC"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    env_file: /srv/media/web.env\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    environment:\n      TZ: \"UTC\"\n"),
+        "{text}"
+    );
+    // The list spelling empties its section the same way.
+    web_block(&t, "    environment:\n      - TZ=UTC\n");
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", None)]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(!text.contains("environment"), "{text}");
+    assert!(text.contains("    image: nginx:latest\n"), "{text}");
+}
+
+/// A comment by an entry stays where it was: above an entry the call rewrites,
+/// and above one it takes out. A set and a removal in one call is one write.
+#[tokio::test]
+async fn a_comment_by_an_entry_stays() {
+    let Some(t) = T::new() else { return };
+    web_block(
+        &t,
+        "    environment:\n      # the zone the logs are in\n      TZ: \"UTC\"\n      # until \
+         the image sets it\n      LANG: \"C\"\n",
+    );
+    let j = update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("LANG", None), ("TZ", Some("Europe/Riga"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(j.post_state["changed"][0], "environment: TZ, LANG removed");
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      # the zone the logs are in\n      TZ: \"Europe/Riga\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("# until the image sets it"), "{text}");
+    assert!(!text.contains("LANG"), "{text}");
+}
+
+/// Every `$` reaches the container as given: the file holds it doubled, so
+/// compose interpolates nothing in it and `$$` gives back one `$`. Both
+/// spellings, and a label as well.
+#[tokio::test]
+async fn a_dollar_in_a_map_value_is_literal_to_compose() {
+    let Some(t) = T::new() else { return };
+    let names = ["PW", "APR", "VAR"];
+    let values = ["pa$$word", "$apr1$hash", "${X}"];
+    let mut items: Vec<(&str, Option<&str>)> = Vec::new();
+    for (i, v) in values.iter().enumerate() {
+        items.push((names[i], Some(*v)));
+    }
+    web_block(&t, "    environment:\n      OLD: \"x\"\n");
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&items),
+            labels: entries(&[("x.pw", Some("pa$$word"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(text.contains("      PW: \"pa$$$$word\"\n"), "{text}");
+    let web = web_def(&t);
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(
+            compose_reads(web["environment"][names[i]].as_str().unwrap()),
+            *v,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        compose_reads(web["labels"]["x.pw"].as_str().unwrap()),
+        "pa$$word",
+        "{text}"
+    );
+    // The list spelling holds the same text, and compose reads it the same.
+    web_block(&t, "    environment:\n      - OLD=x\n");
+    update(
+        &t,
+        ServiceChanges {
+            environment: entries(&items),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(text.contains("      - \"PW=pa$$$$word\"\n"), "{text}");
+    let seq = web_def(&t)["environment"].as_sequence().unwrap().clone();
+    for (i, v) in values.iter().enumerate() {
+        let held = seq
+            .iter()
+            .find_map(|item| {
+                item.as_str()
+                    .unwrap()
+                    .strip_prefix(&format!("{}=", names[i]))
+            })
+            .unwrap_or_else(|| panic!("{} is not in the list: {text}", names[i]));
+        assert_eq!(compose_reads(held), *v, "{text}");
+    }
+}
+
+/// A section this cannot read back entry by entry is left to
+/// `homelab_file_edit`: the section or an entry written in one line, a value
+/// that is a block of text, and an anchor anywhere in the file.
+#[tokio::test]
+async fn a_map_this_cannot_read_entry_by_entry_is_edited_by_hand() {
+    let Some(t) = T::new() else { return };
+    let env = || {
+        req(
+            "media",
+            "web",
+            ServiceChanges {
+                environment: entries(&[("TZ", Some("Europe/Riga"))]),
+                ..Default::default()
+            },
+        )
+    };
+    for block in [
+        // The whole section in one line.
+        "    environment: {TZ: UTC}\n",
+        // One entry in one line.
+        "    environment:\n      TZ: {a: b}\n",
+        // A value that is a block of text.
+        "    environment:\n      KEY: |\n        one\n        two\n",
+        // A folded value.
+        "    environment:\n      TZ: UTC\n      KEY: >-\n        folded\n",
+        // An entry that is not a `KEY: value` line.
+        "    environment:\n      TZ: UTC\n      - x\n",
+        // An anchor: the file is not this tool's to edit at all.
+        "    environment: &env\n      TZ: UTC\n",
+    ] {
+        web_block(&t, block);
+        let before = t.compose_text("media");
+        let e = service_update::update(&t.ctx(), env()).await.unwrap_err();
+        assert_eq!(
+            rule(&e).as_deref(),
+            Some("lifecycle:edit_by_hand"),
+            "{block}: {e:?}"
+        );
+        assert_eq!(t.compose_text("media"), before, "a refusal writes nothing");
+    }
+    // The same for labels.
+    for block in [
+        "    labels: [app=x]\n",
+        "    labels:\n      app: {a: b}\n",
+        "    labels:\n      app: |\n        one\n",
+    ] {
+        web_block(&t, block);
+        let before = t.compose_text("media");
+        let e = service_update::update(
+            &t.ctx(),
+            req(
+                "media",
+                "web",
+                ServiceChanges {
+                    labels: entries(&[("app", Some("y"))]),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            rule(&e).as_deref(),
+            Some("lifecycle:edit_by_hand"),
+            "{block}: {e:?}"
+        );
+        assert_eq!(t.compose_text("media"), before, "a refusal writes nothing");
+    }
+    assert!(t.lab.st().compose.is_empty());
+}
+
+/// Taking out a key the service does not have is nothing to do, and so is
+/// setting one to what the file already says: every step is skipped and
+/// nothing is written, snapshotted or started.
+#[tokio::test]
+async fn a_map_change_the_file_already_says_skips_every_step() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let before = t.compose_text("media");
+    let ctx = t.ctx();
+    let j = service_update::update(
+        &ctx,
+        apply(req(
+            "media",
+            "web",
+            ServiceChanges {
+                environment: entries(&[("NOPE", None)]),
+                labels: entries(&[("nope", None)]),
+                ..Default::default()
+            },
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Skipped), ("verify", Skipped)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(t.compose_text("media"), before);
+    assert!(t.lab.st().compose.is_empty(), "nothing was applied");
+    assert!(
+        !t.lab.st().datasets["tank/apps/media"]
+            .snapshots
+            .iter()
+            .any(|(n, _)| n.starts_with("pre-")),
+        "nothing was snapshotted"
+    );
+    // The same value, in the list spelling, is nothing to write either.
+    web_block(&t, "    environment:\n      - TZ=UTC\n");
+    let before = t.compose_text("media");
+    let j = update(
+        &t,
+        ServiceChanges {
+            environment: entries(&[("TZ", Some("UTC"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        j.steps.iter().all(|s| s.status == Skipped),
+        "{}",
+        j.render()
+    );
+    assert_eq!(t.compose_text("media"), before);
+}
+
+/// The name and value rules are a create's: a name it would not write and a
+/// value it would not write are refused here too, before anything runs.
+#[tokio::test]
+async fn a_name_or_value_the_create_rules_refuse_is_refused() {
+    let Some(t) = T::new() else { return };
+    web_block(&t, "    environment:\n      TZ: \"UTC\"\n");
+    let before = t.compose_text("media");
+    let long = "x".repeat(4097);
+    for changes in [
+        ServiceChanges {
+            environment: entries(&[("1BAD", Some("x"))]),
+            ..Default::default()
+        },
+        ServiceChanges {
+            environment: entries(&[("BAD NAME", Some("x"))]),
+            ..Default::default()
+        },
+        ServiceChanges {
+            environment: entries(&[("1BAD", None)]),
+            ..Default::default()
+        },
+        ServiceChanges {
+            environment: entries(&[("TZ", Some("two\nlines"))]),
+            ..Default::default()
+        },
+        ServiceChanges {
+            environment: entries(&[("TZ", Some(long.as_str()))]),
+            ..Default::default()
+        },
+        ServiceChanges {
+            labels: entries(&[("bad label!", Some("x"))]),
+            ..Default::default()
+        },
+    ] {
+        let e = service_update::update(&t.ctx(), req("media", "web", changes))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    }
+    assert_eq!(t.compose_text("media"), before, "a refusal writes nothing");
+    assert!(t.judge.asked().is_empty());
+}
+
+/// The temporary marker and a `labels` change write one section, so they are
+/// one edit. Naming the marker both ways is one question with two answers.
+#[tokio::test]
+async fn a_label_change_and_the_temporary_marker_are_one_edit() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let before = t.compose_text("media");
+    let e = service_update::update(
+        &t.ctx(),
+        req(
+            "media",
+            "web",
+            ServiceChanges {
+                temporary: Some(true),
+                labels: entries(&[(TEMPORARY_LABEL, Some("true"))]),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    assert_eq!(t.compose_text("media"), before, "a refusal writes nothing");
+    // Both at once: one `labels` block holds the caller's label and the marker.
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(true),
+            labels: entries(&[("app", Some("media"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    labels:\n      app: \"media\"\n      hlctrl.temporary: \"true\"\n"),
+        "{text}"
+    );
+    // Clearing the marker with a label change takes the marker alone.
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(false),
+            labels: entries(&[("tier", Some("web"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      app: \"media\"\n      tier: \"web\"\n"),
+        "{text}"
+    );
+    assert!(!text.contains("hlctrl.temporary"), "{text}");
+    // The marker on its own in `labels` is the caller's to write, as it is
+    // with a create that does not mark the service temporary.
+    update(
+        &t,
+        ServiceChanges {
+            labels: entries(&[(TEMPORARY_LABEL, Some("true"))]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      hlctrl.temporary: \"true\"\n"),
+        "{text}"
+    );
+}
+
+/// An empty map asks for nothing: on its own the call is refused, and with
+/// another change it adds no edit.
+#[tokio::test]
+async fn an_empty_map_asks_for_nothing() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let e = service_update::update(
+        &t.ctx(),
+        req(
+            "media",
+            "web",
+            ServiceChanges {
+                environment: Some(BTreeMap::new()),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    let j = update(
+        &t,
+        ServiceChanges {
+            restart: Some(Restart::Always),
+            environment: Some(BTreeMap::new()),
+            labels: Some(BTreeMap::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(statuses(&j), ids(&[("compose", Done), ("verify", Done)]));
+    let text = t.compose_text("media");
+    assert!(text.contains("    restart: always\n"), "{text}");
+    assert!(!text.contains("environment"), "{text}");
+    assert!(!text.contains("labels"), "{text}");
 }
