@@ -190,6 +190,8 @@ async fn describe_serves_each_kind_to_the_operator_without_secrets() {
     assert_eq!(out["kind"], "service");
     assert_eq!(out["env_keys"], json!(["DB_PASSWORD"]));
     assert!(!out.to_string().contains(ENV_SECRET), "{out}");
+    assert!(out["references"].is_object(), "{out}");
+    assert_eq!(out["temporary"], false, "{out}");
     // A service by its name alone.
     let Json(out) = server
         .homelab_describe(args(json!({"kind": "service", "name": "web"})))
@@ -248,5 +250,37 @@ async fn a_grant_describes_its_own_project_only() {
     }
     // A network of its project that the project does not use is concealed.
     let out = call(json!({"kind": "network", "name": "net-traefik", "project": "media"})).await;
+    assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+}
+
+#[tokio::test]
+async fn a_grant_describes_its_own_service_with_the_new_fields_and_no_others() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let apps = lab.apps().display().to_string();
+    let tenant = media_grant(&["describe.read"]);
+    let call = |v: Value| {
+        let server = &server;
+        let tenant = tenant.clone();
+        async move {
+            let Json(out) = principal::scope(tenant, server.homelab_describe(args(v))).await;
+            out.0
+        }
+    };
+    // Its own project's service, with the new fields.
+    let out = call(json!({"kind": "service", "name": "web", "project": "media"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert!(out["references"].is_object(), "{out}");
+    let data = out["data"].as_array().unwrap();
+    assert_eq!(data[0]["source"], format!("{apps}/media/data"), "{out}");
+    assert_eq!(data[0]["relative_path"], "data", "{out}");
+    assert_eq!(out["temporary"], false, "{out}");
+    // The lab serves no baseline: said so, not an error.
+    assert!(out["baseline"].is_null(), "{out}");
+    assert!(out["baseline_error"].is_string(), "{out}");
+    assert!(!out.to_string().contains(ENV_SECRET), "{out}");
+    // Another project's service is refused.
+    let out = call(json!({"kind": "service", "name": "proxy", "project": "traefik"})).await;
     assert_eq!(out["error"], "forbidden_by_grant", "{out}");
 }

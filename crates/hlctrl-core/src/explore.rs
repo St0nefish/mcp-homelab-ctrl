@@ -59,6 +59,8 @@ use crate::files::secrets::{key_names_a_secret, value_looks_random};
 use crate::fs::capability::Filesystem;
 use crate::fs::path::NormPath;
 use crate::inventory::{Inventory, NodeEntry};
+use crate::lifecycle::service::RenderedProject;
+use crate::node_policy::NodePolicy;
 use crate::priv_client::PrivClient;
 use crate::ssh::SshRunner;
 use crate::types::{ServiceMatch, SkippedNode, WhichResult};
@@ -447,12 +449,24 @@ struct Facts {
     /// standards read).
     render: Option<Value>,
     render_error: Option<String>,
-    /// The compose files as written (path, text), as the render read them.
-    raw: Vec<(String, String)>,
+    /// The compose files as written (path, text, and the
+    /// `${PROJECT_BASE_PATH}` the file resolves), as the render read them.
+    raw: Vec<(String, String, Option<String>)>,
     containers: Vec<ContainerRow>,
     drift: Option<BTreeMap<String, String>>,
     storage: Option<StorageKind>,
     dataset: Option<DatasetRef>,
+}
+
+/// What one pass of [`Explore::data_dirs`] reads a node with: the node's
+/// client and policy, the filesystem the inventory declares for it, and the
+/// caller's role for the project.
+struct NodeReads<'a> {
+    node: &'a str,
+    client: PrivClient,
+    policy: Arc<NodePolicy>,
+    filesystem: Filesystem,
+    role: Role,
 }
 
 fn invalid(m: impl Into<String>) -> HlError {
@@ -513,6 +527,22 @@ impl Explore<'_> {
         self.caller.role_for([project])
     }
 
+    /// What a pass reading the project's data directories on `node` needs:
+    /// the helper client and the policy fetched once, the inventory's
+    /// filesystem for the node, and the caller's role for `project`
+    /// (see [`NodeReads`]).
+    async fn reads<'n>(&self, node: &'n str, project: &ProjectName) -> Result<NodeReads<'n>> {
+        let client = self.client(node)?;
+        let policy = client.policy().await?;
+        Ok(NodeReads {
+            node,
+            client,
+            policy,
+            filesystem: self.entry(node)?.filesystem,
+            role: self.role(project),
+        })
+    }
+
     /// Stat `path` as `role`: `Some(kind)`, `None` when it does not exist.
     async fn stat(&self, client: &PrivClient, path: FsPathRef, role: Role) -> Result<Option<Kind>> {
         match client
@@ -557,6 +587,69 @@ impl Explore<'_> {
             Err(e) if is_transport(&e) => Err(e),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The data directories of the service whose `mounts` are `mounts`,
+    /// when its project directory is `dir`: the binds beneath the project
+    /// directory, each with how it is kept and the dataset it is.
+    async fn data_dirs(
+        &self,
+        reads: &NodeReads<'_>,
+        dir: Option<&str>,
+        mounts: &[Mount],
+    ) -> Result<Vec<DataDir>> {
+        let mut data = Vec::new();
+        for m in mounts.iter().filter(|m| m.kind == "bind") {
+            let (Some(dir), Some(src)) = (dir, &m.source) else {
+                continue;
+            };
+            let Some(rel) = relative_to(dir, src).filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let (storage, dataset) = match reads.policy.path_ref_str(src) {
+                Ok(r) => match self
+                    .stat(&reads.client, r.clone().into(), reads.role.clone())
+                    .await
+                {
+                    Ok(Some(Kind::Dir)) => {
+                        let ds = self
+                            .dataset_of(reads.node, &reads.client, &r, src, reads.role.clone())
+                            .await?;
+                        match (reads.filesystem, ds) {
+                            (Filesystem::Zfs, Some(d)) if d.is_root => {
+                                (Some(StorageKind::Dataset), Some(d.name))
+                            }
+                            (Filesystem::Btrfs, _) => match reads
+                                .client
+                                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+                                    path: r.clone(),
+                                    role: reads.role.clone(),
+                                })
+                                .await
+                            {
+                                Ok(Some(_)) => (Some(StorageKind::Subvolume), None),
+                                Err(e) if is_transport(&e) => return Err(e),
+                                _ => (Some(StorageKind::Directory), None),
+                            },
+                            _ => (Some(StorageKind::Directory), None),
+                        }
+                    }
+                    Ok(_) => (None, None),
+                    Err(e) if is_transport(&e) => return Err(e),
+                    Err(_) => (None, None),
+                },
+                Err(_) => (None, None),
+            };
+            data.push(DataDir {
+                source: src.clone(),
+                relative_path: rel,
+                target: m.target.clone(),
+                read_only: m.read_only,
+                storage,
+                dataset,
+            });
+        }
+        Ok(data)
     }
 
     async fn facts(&self, node: &str, project: &str) -> Result<Facts> {
@@ -616,7 +709,10 @@ impl Explore<'_> {
                     Some(s) => (
                         Some(s.render),
                         None,
-                        s.files.into_iter().map(|f| (f.path, f.text)).collect(),
+                        s.files
+                            .into_iter()
+                            .map(|f| (f.path, f.text, f.base_path))
+                            .collect(),
                     ),
                     None => (
                         None,
@@ -748,77 +844,13 @@ impl Explore<'_> {
         }
         let detail = detail_of(&f);
         let services = render_services(&f);
-        let client = self.client(node)?;
-        let policy = client.policy().await?;
-        let role = self.role(&f.project);
-        let filesystem = self.entry(node)?.filesystem;
+        let reads = self.reads(node, &f.project).await?;
         let mut rows = Vec::new();
         for summary in detail.services {
-            let temporary = services
-                .get(&summary.name)
-                .and_then(|d| d.get("labels"))
-                .is_some_and(|l| match l {
-                    Value::Object(m) => {
-                        m.get(crate::lifecycle::scaffold::TEMPORARY_LABEL)
-                            .and_then(Value::as_str)
-                            == Some("true")
-                    }
-                    Value::Array(a) => a.iter().any(|x| {
-                        x.as_str()
-                            == Some(&format!(
-                                "{}=true",
-                                crate::lifecycle::scaffold::TEMPORARY_LABEL
-                            ))
-                    }),
-                    _ => false,
-                });
-            let mut data = Vec::new();
-            for m in summary.mounts.iter().filter(|m| m.kind == "bind") {
-                let (Some(dir), Some(src)) = (&f.dir, &m.source) else {
-                    continue;
-                };
-                let Some(rel) = relative_to(dir, src).filter(|r| !r.is_empty()) else {
-                    continue;
-                };
-                let (storage, dataset) = match policy.path_ref_str(src) {
-                    Ok(r) => match self.stat(&client, r.clone().into(), role.clone()).await {
-                        Ok(Some(Kind::Dir)) => {
-                            let ds = self
-                                .dataset_of(node, &client, &r, src, role.clone())
-                                .await?;
-                            match (filesystem, ds) {
-                                (Filesystem::Zfs, Some(d)) if d.is_root => {
-                                    (Some(StorageKind::Dataset), Some(d.name))
-                                }
-                                (Filesystem::Btrfs, _) => match client
-                                    .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                                        path: r.clone(),
-                                        role: role.clone(),
-                                    })
-                                    .await
-                                {
-                                    Ok(Some(_)) => (Some(StorageKind::Subvolume), None),
-                                    Err(e) if is_transport(&e) => return Err(e),
-                                    _ => (Some(StorageKind::Directory), None),
-                                },
-                                _ => (Some(StorageKind::Directory), None),
-                            }
-                        }
-                        Ok(_) => (None, None),
-                        Err(e) if is_transport(&e) => return Err(e),
-                        Err(_) => (None, None),
-                    },
-                    Err(_) => (None, None),
-                };
-                data.push(DataDir {
-                    source: src.clone(),
-                    relative_path: rel,
-                    target: m.target.clone(),
-                    read_only: m.read_only,
-                    storage,
-                    dataset,
-                });
-            }
+            let temporary = is_temporary(services.get(&summary.name));
+            let data = self
+                .data_dirs(&reads, f.dir.as_deref(), &summary.mounts)
+                .await?;
             rows.push(ServiceRow {
                 summary,
                 temporary,
@@ -1354,6 +1386,56 @@ impl Explore<'_> {
             .and_then(|d| d.get("depends_on"))
             .map(keys_of)
             .unwrap_or_default();
+        // What the service references (and who shares each), read the way
+        // `homelab_service_remove` reads it: `null` when the project does not
+        // render, has no directory, or the render has no such service.
+        let references = match (&f.render, &f.dir) {
+            (Some(render), Some(dir)) if in_render => {
+                let rp = RenderedProject {
+                    dir: dir.clone(),
+                    render: render.clone(),
+                    files: f
+                        .raw
+                        .iter()
+                        .map(|(p, t, b)| (p.clone(), t.clone(), b.clone()))
+                        .collect(),
+                };
+                crate::lifecycle::service::references(service, &rp).ok()
+            }
+            _ => None,
+        };
+        // Its data directories, as `service_list` reports them.
+        let reads = self.reads(node, &f.project).await?;
+        let data = self
+            .data_dirs(
+                &reads,
+                f.dir.as_deref(),
+                mounts.get(service).map(Vec::as_slice).unwrap_or_default(),
+            )
+            .await?;
+        // Whether the rendered definition is marked temporary.
+        let temporary = is_temporary(services.get(service));
+        // The service's baseline entry, read for the caller's role: `null`
+        // with `baseline_error` when it cannot be read.
+        let (baseline, baseline_error) = match crate::compose_baseline::baseline(
+            self.runner.as_ref(),
+            &self.entry(node)?.ssh_host,
+            &self.cfg.deploy_user,
+            &f.project,
+            self.role(&f.project),
+        )
+        .await
+        {
+            Ok(b) => (
+                json!({
+                    "exists": b.exists,
+                    "entry": b.services.get(service).cloned(),
+                }),
+                None,
+            ),
+            Err(e) if is_transport(&e) => return Err(e),
+            Err(e) => (Value::Null, Some(e.to_string())),
+        };
         let mut next_calls = vec![
             next(
                 "homelab_logs",
@@ -1380,7 +1462,7 @@ impl Explore<'_> {
                 "read the service's block of the compose file as written",
             ));
         }
-        Ok(json!({
+        let mut v = json!({
             "kind": "service",
             "node": node,
             "project": f.project.as_str(),
@@ -1397,9 +1479,17 @@ impl Explore<'_> {
             "mounts": my_mounts,
             "depends_on": depends_on,
             "dataset": f.dataset,
+            "references": references,
+            "data": data,
+            "temporary": temporary,
+            "baseline": baseline,
             "render_error": f.render_error,
             "next": next_calls,
-        }))
+        });
+        if let Some(e) = baseline_error {
+            v["baseline_error"] = json!(e);
+        }
+        Ok(v)
     }
 
     /// Every string of `v` through the helper's `secret.scrub` for
@@ -1777,6 +1867,27 @@ pub fn default_node(inv: &Inventory, kind: DescribeKind) -> Result<String> {
 // Reading a render
 // ---------------------------------------------------------------------------
 
+/// Whether a rendered service definition is marked temporary: the
+/// [`crate::lifecycle::scaffold::TEMPORARY_LABEL`] label is `"true"`, in
+/// object or list form.
+fn is_temporary(def: Option<&Value>) -> bool {
+    def.and_then(|d| d.get("labels")).is_some_and(|l| match l {
+        Value::Object(m) => {
+            m.get(crate::lifecycle::scaffold::TEMPORARY_LABEL)
+                .and_then(Value::as_str)
+                == Some("true")
+        }
+        Value::Array(a) => a.iter().any(|x| {
+            x.as_str()
+                == Some(&format!(
+                    "{}=true",
+                    crate::lifecycle::scaffold::TEMPORARY_LABEL
+                ))
+        }),
+        _ => false,
+    })
+}
+
 fn render_services(f: &Facts) -> BTreeMap<String, Value> {
     f.render
         .as_ref()
@@ -2036,7 +2147,7 @@ fn refs_of(f: &Facts, service: &str, mounts: Option<&Vec<Mount>>) -> Refs {
 fn raw_service_values(f: &Facts, service: &str, key: &str) -> Vec<serde_yaml_ng::Value> {
     f.raw
         .iter()
-        .filter_map(|(_, text)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
+        .filter_map(|(_, text, _)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
         .filter_map(|y| {
             y.get("services")
                 .and_then(|s| s.get(service))
@@ -2050,7 +2161,7 @@ fn raw_service_values(f: &Facts, service: &str, key: &str) -> Vec<serde_yaml_ng:
 fn secret_file(f: &Facts, name: &str) -> Option<String> {
     f.raw
         .iter()
-        .filter_map(|(_, text)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
+        .filter_map(|(_, text, _)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
         .find_map(|y| {
             y.get("secrets")
                 .and_then(|s| s.get(name))

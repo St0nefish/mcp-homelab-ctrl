@@ -1201,10 +1201,12 @@ than by hand: each is one call that plans every step first and then runs them in
   projects; anything else is `none`.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
-  each with the other services that share it), `network`, `volume` or `dataset` (admin
-  only). It never returns an environment or `.env` value, only keys; anything in the
-  definition that is or looks like a secret is `<redacted>`. A tenant names the
-  `project` of a network or volume, and sees what its compose declares.
+  each with the other services that share it, plus its `references`, `data` and
+  `baseline` entry), `network`, `volume` or `dataset` (admin only). It never returns an
+  environment or `.env` value, only keys; anything in the definition that is or looks
+  like a secret is `<redacted>`. A tenant names the `project` of a network or volume,
+  and sees what its compose declares. Inspect one service with `homelab_describe` kind
+  `service` (its references, data and baseline) before editing or removing it.
 - A directory with no compose file is still a project, so the first compose file can be
   written into it; compose operations there return `not_found` (`no_compose_file`).
 - A project that is not found is usually in a hidden directory, in `archive` or

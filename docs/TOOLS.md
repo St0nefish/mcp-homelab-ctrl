@@ -1059,7 +1059,8 @@ and disagree resolve to `required`.
   `/project`, `/service`, `/project_dir`, `/compose_files`, `/env_file`,
   `/env_keys`, `/env_keys_error`, `/dataset`, `/render_error`, `/services`,
   `/networks`, `/volumes`, `/summary`, `/definition`, `/definition_withheld`,
-  `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/labels`, `/containers`,
+  `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/references`,
+  `/data`, `/baseline`, `/labels`, `/containers`,
   `/declared`, `/driver`, `/subnets`, `/compose_volume`, `/mountpoint`,
   `/properties`, `/projects`, `/baseline_error`, `/next/*/args`; `homelab_status` `/nodes/*/containers/*/name`,
   `/nodes/*/containers/*/image`, `/nodes/*/error`;
@@ -1301,8 +1302,20 @@ mode `never`, no `reason`. Find names with `homelab_which` first.
     without `environment`, redacted as below), `env_keys` (its environment
     keys as written in the compose files), `env_files`, `secrets` (`name`,
     `file`), `networks`, `mounts`, each of those four with `shared_with` (the
-    other services that reference the same item), `depends_on`, `dataset`
-    and `render_error`.
+    other services that reference the same item), `depends_on`,
+    `references` (what it references — its networks, named volumes, binds,
+    secrets, configs, env files and interpolated variables, each with
+    `shared_with` — and the services that depend on it in `dependents`;
+    `null` when the project does not render, has no directory, or the render
+    has no such service), `data` (its binds beneath the project directory,
+    each with its storage kind and dataset), `temporary` (its definition
+    carries the `hlctrl.temporary: "true"` label) and `baseline`
+    (`{exists, entry}`: the service's entry in the project's baseline record,
+    as `homelab_compose_baseline` reports it; `entry` null when the record or
+    seed preview has no such entry, `exists: false` for a seed preview,
+    `null` with `baseline_error` when the read failed), `dataset` and
+    `render_error`. For both callers: an admin sees any service, a tenant's
+    call is confined to its grant's projects.
   - `network`: for an operator, the live network: `id`, `driver`,
     `internal`, `subnets`, `project` (its compose label; `external: true`
     without one), `labels`, `containers` (`container`, `ipv4`),

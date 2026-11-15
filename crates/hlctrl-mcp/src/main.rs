@@ -2727,7 +2727,9 @@ impl HomelabServer {
                        baseline summary. `kind` service (`name`, and `project` when the name \
                        is not unique): its rendered definition with every secret redacted, \
                        its environment KEYS, env files, secrets, networks, mounts and \
-                       dependencies, which other services share each, and its dataset. \
+                       dependencies, which other services share each, its references (what \
+                       it uses, and which other services use it too), its data directories, \
+                       whether it is marked temporary, its baseline entry, and its dataset. \
                        `kind` network or volume (`name`, `node`; a project's with \
                        `project`): driver, project, attached or mounting containers, \
                        subnets, orphan. `kind` dataset (`name`, `node`; operator only): its \

@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hlctrl_priv::proto::Method;
-use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
-use serde_json::Value;
+use hlctrl_priv::proto::docker_ops::{
+    BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline, VolumeDetail, VolumeUser,
+};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::caller::{CallerRole, TenantAllowance};
@@ -375,6 +377,211 @@ async fn a_service_definition_never_carries_a_secret() {
         .unwrap();
     assert_eq!(net["shared_with"], serde_json::json!(["worker"]));
     assert_eq!(v["dataset"]["name"], "tank/apps/media");
+}
+
+#[tokio::test]
+async fn describe_service_carries_references_data_and_baseline() {
+    let Some(t) = T::new() else { return };
+    let apps = t.apps();
+    // The named volume in the long form a render has it.
+    std::fs::write(
+        t.lab.apps().join("media/compose.yaml"),
+        "name: media\n\nservices:\n  web:\n    image: nginx:latest\n    \
+         secrets:\n      - db\n    volumes:\n      - type: bind\n        source: ./data\n        \
+         target: /data\n      - type: volume\n        source: cache\n        target: /cache\n    \
+         networks:\n      net-media: {}\n  worker:\n    image: busybox:latest\n    \
+         volumes:\n      - type: volume\n        source: cache\n        target: /cache\n    \
+         networks:\n      - net-media\n\n\
+         volumes:\n  cache:\n    name: media-cache\n\n\
+         secrets:\n  db:\n    file: ./secrets/db.env\n\n\
+         networks:\n  net-media:\n    name: net-media\n    internal: true\n",
+    )
+    .unwrap();
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    // `references`: the same items as `mounts` and `networks`, each with
+    // the other services that reference it too.
+    let refs = &v["references"];
+    assert!(refs.is_object(), "{v}");
+    let cache = refs["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "cache")
+        .unwrap();
+    assert_eq!(cache["shared_with"], json!(["worker"]));
+    let net = refs["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "net-media")
+        .unwrap();
+    assert_eq!(net["shared_with"], json!(["worker"]));
+    let bind = refs["binds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["target"] == "/data")
+        .unwrap();
+    assert_eq!(bind["source"], format!("{apps}/media/data"));
+    assert_eq!(bind["in_project"], "data");
+    assert_eq!(bind["shared_with"], json!([]));
+    // The secret's file, resolved against the project directory.
+    assert_eq!(refs["secrets"][0]["name"], "db");
+    assert_eq!(
+        refs["secrets"][0]["detail"],
+        format!("{apps}/media/secrets/db.env")
+    );
+    // `data`: the binds beneath the project directory, with how they are
+    // kept (the bind outside it is not one).
+    let data = v["data"].as_array().unwrap();
+    assert_eq!(data.len(), 1, "{v}");
+    assert_eq!(data[0]["source"], format!("{apps}/media/data"));
+    assert_eq!(data[0]["relative_path"], "data");
+    assert_eq!(data[0]["target"], "/data");
+    assert_eq!(data[0]["storage"], "directory");
+    // Not a temporary service, and no secret value anywhere.
+    assert_eq!(v["temporary"], false);
+    assert!(!v.to_string().contains(ENV_SECRET), "{v}");
+    // The lab serves no baseline: said so, not an error.
+    assert!(v["baseline"].is_null(), "{v}");
+    assert!(v["baseline_error"].is_string(), "{v}");
+}
+
+#[tokio::test]
+async fn a_temporary_service_is_marked_temporary_in_describe_and_list() {
+    let Some(t) = T::new() else { return };
+    std::fs::write(
+        t.lab.apps().join("media/compose.yaml"),
+        "name: media\n\nservices:\n  web:\n    image: nginx:latest\n    \
+         volumes:\n      - ./data:/data\n  \
+         tmp:\n    image: busybox:latest\n    \
+         labels:\n      hlctrl.temporary: \"true\"\n",
+    )
+    .unwrap();
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("tmp".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["temporary"], true, "{v}");
+    assert!(v["data"].as_array().unwrap().is_empty(), "{v}");
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["temporary"], false, "{v}");
+    // `service_list` marks the same way, from the same helper.
+    let list = t
+        .ex(CallerRole::Admin)
+        .service_list(NODE, "media")
+        .await
+        .unwrap();
+    let tmp = list
+        .services
+        .iter()
+        .find(|s| s.summary.name == "tmp")
+        .unwrap();
+    assert!(tmp.temporary, "{list:?}");
+    assert!(
+        !list
+            .services
+            .iter()
+            .find(|s| s.summary.name == "web")
+            .unwrap()
+            .temporary,
+        "{list:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_service_of_an_unrendered_project_has_no_references() {
+    let Some(t) = T::new() else { return };
+    t.lab.unrenderable("media");
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    // The container still stands: the service is found, but nothing the
+    // render would say is reported.
+    assert!(v["references"].is_null(), "{v}");
+    assert!(v["definition"].is_null(), "{v}");
+    assert!(v["definition_withheld"].as_str().is_some(), "{v}");
+    assert!(v["render_error"].as_str().is_some(), "{v}");
+    assert!(v["data"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(v["temporary"], false);
+}
+
+#[tokio::test]
+async fn a_service_baseline_entry_is_null_without_a_record_entry() {
+    let Some(t) = T::new() else { return };
+    t.lab.h.on::<ComposeBaseline, _>(|_p| {
+        Ok(BaselineView {
+            exists: true,
+            origin: BaselineOrigin::AdminRun,
+            updated: None,
+            project_items: Vec::new(),
+            services: BTreeMap::from([(
+                "web".to_string(),
+                BaselineServiceView {
+                    definition_digest: None,
+                    built: false,
+                    items: Vec::new(),
+                },
+            )]),
+        })
+    });
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["baseline"]["exists"], true, "{v}");
+    assert!(v["baseline"]["entry"].is_object(), "{v}");
+    assert!(v.get("baseline_error").is_none(), "{v}");
+    // A service the record does not name: `entry` is null.
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("worker".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["baseline"]["exists"], true, "{v}");
+    assert!(v["baseline"]["entry"].is_null(), "{v}");
 }
 
 #[tokio::test]

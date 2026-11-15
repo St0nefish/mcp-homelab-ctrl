@@ -350,6 +350,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["projects"][0]["project"], "media", "{v}");
+        // A service description carries the tool's body fields: references,
+        // data, temporary and baseline.
+        let v = t.describe(&["describe", "service", "web"]).await.unwrap();
+        let apps = t.lab.apps().display().to_string();
+        assert!(v["references"].is_object(), "{v}");
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data[0]["source"], format!("{apps}/media/data"), "{v}");
+        assert_eq!(data[0]["relative_path"], "data", "{v}");
+        assert_eq!(v["temporary"], false, "{v}");
+        // The lab serves no baseline: said so, not an error.
+        assert!(v["baseline"].is_null(), "{v}");
+        assert!(v["baseline_error"].is_string(), "{v}");
         let e = t
             .describe(&["describe", "volume", "vol-*"])
             .await
