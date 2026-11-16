@@ -42,6 +42,13 @@ pub struct Rules<'a> {
     /// nested list, and its own refusal of the rest is worded apart. All are
     /// [`Error::BadMerge`].
     pub strict_merge: bool,
+    /// Refuse a raw NEL (U+0085), LINE SEPARATOR (U+2028) or PARAGRAPH
+    /// SEPARATOR (U+2029) anywhere in the text, a comment included
+    /// ([`Error::LineSeparator`]). This reader keeps them as characters
+    /// (YAML 1.2); a YAML 1.1 reader such as compose's breaks a line at
+    /// them, so the two would read different keys from one text. An escape
+    /// in a double-quoted scalar (`"\u2028"`) is not raw and passes.
+    pub line_separators: bool,
 }
 
 impl<'a> Rules<'a> {
@@ -54,8 +61,36 @@ impl<'a> Rules<'a> {
             leading_zero_ints: self.leading_zero_ints || other.leading_zero_ints,
             int_range: self.int_range || other.int_range,
             strict_merge: self.strict_merge || other.strict_merge,
+            line_separators: self.line_separators || other.line_separators,
         }
     }
+}
+
+/// The first raw NEL, U+2028 or U+2029 in `text`, as a refusal naming its
+/// code point and 1-indexed line and column (in characters). Lines are
+/// counted at `\n`, as the parser counts them.
+fn check_line_separators(text: &str) -> Result<(), Error> {
+    if !text.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+        return Ok(());
+    }
+    let (mut line, mut column) = (1u64, 1u64);
+    for c in text.chars() {
+        match c {
+            '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                return Err(Error::LineSeparator {
+                    code_point: c as u32,
+                    line,
+                    column,
+                });
+            }
+            '\n' => {
+                line += 1;
+                column = 1;
+            }
+            _ => column += 1,
+        }
+    }
+    Ok(())
 }
 
 /// Where the walk is: inside a mapping (and whether the next node is a key,
@@ -88,6 +123,9 @@ pub struct Summary {
 
 /// Walk `text` once and apply `rules`.
 pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
+    if rules.line_separators {
+        check_line_separators(text)?;
+    }
     let mut summary = Summary { has_content: false };
     let mut stack: Vec<Frame> = Vec::new();
     // The anchors defined on scalars, for a merge of an alias.
@@ -450,10 +488,15 @@ impl TagSite {
                 .and_then(|s| s.parse::<usize>().ok());
             let next = match (node, index) {
                 (Value::Sequence(items), Some(i)) => items.get(i),
-                (Value::Mapping(m), None) => m
-                    .iter()
-                    .find(|(k, _)| key_step(k).as_deref() == Some(step.as_str()))
-                    .map(|(_, v)| v),
+                // A string key whose step needed no escape is its own text:
+                // a keyed lookup. Any other key is compared step by step.
+                (Value::Mapping(m), None) => match plain_string_step(step) {
+                    Some(key) => m.get(key),
+                    None => m
+                        .iter()
+                        .find(|(k, _)| key_step(k).as_deref() == Some(step.as_str()))
+                        .map(|(_, v)| v),
+                },
                 _ => None,
             };
             match next {
@@ -463,6 +506,14 @@ impl TagSite {
         }
         true
     }
+}
+
+/// The string key of a step `s"text"` whose `Debug` quoting escaped nothing
+/// (no `\` inside), which is then the key's text as it is.
+fn plain_string_step(step: &str) -> Option<&str> {
+    step.strip_prefix("s\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .filter(|s| !s.contains('\\'))
 }
 
 /// The path step of a scalar mapping key, as [`tag_sites`] writes it from

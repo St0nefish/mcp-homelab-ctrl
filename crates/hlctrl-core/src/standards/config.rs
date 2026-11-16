@@ -226,9 +226,9 @@ struct RawSection {
     /// by name.
     #[serde(default)]
     socket_proxy_images: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     nodes: BTreeMap<String, RawNode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     exceptions: Vec<RawException>,
 }
 
@@ -237,7 +237,7 @@ struct RawSection {
 struct RawNode {
     #[serde(default)]
     pinned_range: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     egress: BTreeMap<String, String>,
     #[serde(default)]
     traefik_project: Option<String>,
@@ -252,7 +252,7 @@ struct RawNode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDatasets {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     props: BTreeMap<String, String>,
     #[serde(default)]
     sanoid_template: Option<String>,
@@ -588,6 +588,22 @@ standards:
     }
 
     #[test]
+    fn a_bare_key_of_the_section_loads_as_the_default() {
+        let c = StandardsConfig::from_server_yaml(
+            "standards:\n  enabled: true\n  traefik_project: t\n  nodes:\n  exceptions:\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c.nodes.is_empty() && c.exceptions.is_empty());
+        let c = StandardsConfig::from_server_yaml(
+            "standards:\n  enabled: true\n  traefik_project: t\n  nodes:\n    a:\n      egress:\n      datasets:\n        props:\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c.node("a").egress.is_empty());
+    }
+
+    #[test]
     fn an_invalid_section_is_refused_naming_why() {
         for (text, want) in [
             ("standards: {enabled: true}\n", "traefik_project"),
@@ -819,9 +835,8 @@ standards:
 
     #[test]
     fn a_null_where_a_string_is_wanted_is_refused() {
-        // characterized (serde-saphyr): a null into a `String` field is
-        // refused, where a plain `~` or `null` was read as that literal text
-        // (a property `atime: ~` became the value `~`).
+        // characterized: a null into a `String` field is refused (a property
+        // `atime: ~` is not the value `~`).
         for y in [
             format!("{HEAD}, nodes: {{a: {{datasets: {{props: {{atime: ~}}}}}}}}}}\n"),
             format!("{HEAD}, nodes: {{a: {{replica: {{node: null, prefix: p}}}}}}}}\n"),

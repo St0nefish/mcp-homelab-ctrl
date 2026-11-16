@@ -115,7 +115,7 @@ struct RawFile {
 struct RawDiscover {
     #[serde(default)]
     search: Option<Vec<RawSearch>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::null_default")]
     ignore: Vec<String>,
 }
 

@@ -117,9 +117,12 @@ An image-based safety check is never the answer to a security finding. Contain t
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
   depends on its lib, which owns `line`, the path newtypes and the YAML layer
   `yaml` (`serde-saphyr`; the only module that names the YAML library, and the
-  one place every crate reads and writes YAML: profiles `Config`, `Document` and
-  `DocumentMerged`, `scan` for tags and merge checks, a block-style writer; its
-  module docs are the contract). Each op that
+  one place every crate reads a YAML value and writes YAML: profiles `Config`,
+  `Document` and `DocumentMerged`, `scan` for tags and merge checks, a
+  block-style writer; its module docs are the contract). The exception is two
+  span-reporting event walkers in `hlctrl-core`, the standards YAML locator
+  (`standards::yaml`) and the redaction scan (`files::redact::scan`), which read
+  parser events through `saphyr-parser` directly for byte positions. Each op that
   judges or touches content carries the caller's `role` (`proto::role`: `admin`,
   or `tenant` with its projects and allowance). The helper applies the floor
   (`floor`, `ops::integrity`) to every role, the compose and path rules and the

@@ -311,12 +311,17 @@ impl<'de> Deserialize<'de> for ApprovalTtl {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GateSection {
+    // A bare key (`default:`, `unavailable:`, `honours_flag:`, `clients:`) or
+    // `~` reads as the type's default (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub default: GateSetting,
     /// The self-declared `clientInfo.name`s that honour the
     /// `anthropic/requiresUserInteraction` flag.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub honours_flag: Vec<String>,
     /// OAuth `client_id` (from the verified access token) to the gate its
     /// sessions use; `auto` is not a value, `none` is (D19).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub clients: BTreeMap<String, GateKind>,
     /// The gate of a session authenticated with the static token
     /// (`HOMELAB_MCP_TOKEN`); unset, `default` then `auto` decide, as for
@@ -328,6 +333,7 @@ pub struct GateSection {
     /// How long an approval link stays usable.
     pub link_ttl: ApprovalTtl,
     /// What a call does when no gate can ask in its session.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub unavailable: Unavailable,
     /// The most lines the client's elicitation dialog shows: in a session
     /// whose gate `auto` chose that can use both elicitation and
@@ -467,6 +473,21 @@ mod tests {
         }
         .map_err(|e| e.to_string())
         .and_then(ApprovalSection::checked)
+    }
+
+    #[test]
+    fn a_bare_gate_key_loads_as_the_default() {
+        let a = parse("gate:\n  honours_flag:\n  clients:\n  default:\n  unavailable:\n").unwrap();
+        // a bare list or map is empty, as written
+        assert!(a.gate.honours_flag.is_empty());
+        assert!(a.gate.clients.is_empty());
+        let d = GateSection::default();
+        assert_eq!(a.gate.default, d.default);
+        assert_eq!(a.gate.unavailable, d.unavailable);
+        for y in ["gate:\n  default: ~\n", "gate:\n  unavailable: ~\n"] {
+            let a = parse(y).unwrap_or_else(|e| panic!("{y:?}: {e}"));
+            assert_eq!(a.gate, d, "{y:?}");
+        }
     }
 
     #[test]
@@ -642,19 +663,21 @@ mod tests {
         ] {
             assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
         }
-        // characterized (serde-saphyr): an explicit null for a section is its
-        // default too (it was refused as a unit value)
+        // characterized: an explicit null for a section is its default too
         for y in ["gate: ~\n", "tools: ~\n", "triggers: ~\n"] {
             assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
         }
         // a null document is not; neither is a document that is not a mapping
-        // characterized (serde-saphyr): worded `expected mapping`
+        // characterized: worded `expected mapping`
         for y in ["~\n", "[]\n", "3\n"] {
             let e = parse(y).unwrap_err();
             assert!(e.contains("expected mapping"), "{y:?}: {e}");
         }
-        let e = parse("gate: {unavailable: ~}").unwrap_err();
-        assert!(e.contains("invalid type"), "{e}");
+        // a null `unavailable` is its default
+        assert_eq!(
+            parse("gate: {unavailable: ~}").unwrap(),
+            ApprovalSection::default()
+        );
         // Null is a value of an optional key.
         assert_eq!(
             parse("gate: {static_token: ~}").unwrap().gate.static_token,
@@ -688,10 +711,14 @@ mod tests {
     #[test]
     fn characterize_a_scalar_that_is_not_text_is_an_unknown_variant() {
         // characterized: an int, null or bool where an enum is expected is
-        // reported as an unknown variant spelled as its source text.
+        // reported as an unknown variant spelled as its source text, except
+        // a null `gate.default`, which is its default.
+        assert_eq!(
+            parse("gate: {default: ~}").unwrap().gate.default,
+            GateSetting::Auto
+        );
         for (y, text) in [
             ("gate: {default: 3}", "3"),
-            ("gate: {default: ~}", "~"),
             ("gate: {default: true}", "true"),
             ("triggers: {other: yes}", "yes"),
             ("triggers: {other: ~}", "~"),
@@ -715,8 +742,8 @@ mod tests {
                 .elicitation_max_lines,
             3
         );
-        // characterized (serde-saphyr): worded `invalid u64`, and a quoted
-        // number is read into the integer (it was a type error)
+        // characterized: worded `invalid u64`, and a quoted number is read into
+        // the integer
         for v in ["3.0", "-1"] {
             let e = parse(&format!("gate: {{elicitation_max_lines: {v}}}")).unwrap_err();
             assert!(e.contains("invalid u64"), "{v}: {e}");
@@ -745,7 +772,7 @@ mod tests {
                 .honours_flag,
             ["1"]
         );
-        // characterized (serde-saphyr): worded `expected sequence`
+        // characterized: worded `expected sequence`
         let e = parse("gate: {honours_flag: claude-code}").unwrap_err();
         assert!(e.contains("expected sequence"), "{e}");
     }
@@ -761,14 +788,12 @@ mod tests {
 
     #[test]
     fn characterize_repeats_anchors_tags_and_documents() {
-        // characterized (serde-saphyr): a repeated key of a free map is
-        // refused by the section's own parse too (it was accepted, last wins,
-        // and left to the policy file's duplicate-key pre-pass); a repeated
-        // field of a struct is refused.
+        // characterized: a repeated key of a free map is refused by the section's
+        // own parse; a repeated field of a struct is refused.
         let e = parse("gate: {clients: {cc: link, cc: link}}").unwrap_err();
         assert!(e.contains("duplicate"), "{e}");
         let e = parse("gate: {pending_ttl: 5m, pending_ttl: 6m}").unwrap_err();
-        // characterized (serde-saphyr): worded `duplicate mapping key`
+        // characterized: worded `duplicate mapping key`
         assert!(e.contains("duplicate mapping key `pending_ttl`"), "{e}");
         // Anchors and tags are accepted here too (the policy file's guard refuses anchors).
         parse("gate: &a {}").unwrap();
@@ -777,8 +802,12 @@ mod tests {
         // A trailing document end marker is fine; a second document is refused.
         parse("gate: {}\n...\n").unwrap();
         assert!(!parse("gate: {}\n---\ntools: {}\n").unwrap_err().is_empty());
-        // Syntax errors.
-        assert!(!parse("gate: {default:}").unwrap_err().is_empty());
+        // An empty flow value is a null `default`, its default.
+        assert_eq!(
+            parse("gate: {default:}").unwrap().gate.default,
+            GateSetting::Auto
+        );
+        // A syntax error.
         assert!(!parse("gate: [\n").unwrap_err().is_empty());
     }
 }

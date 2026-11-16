@@ -58,15 +58,14 @@ fn policy_minimal_forms_load() {
 
 #[test]
 fn policy_empty_and_content_free_inputs_are_refused() {
-    // characterized (serde-saphyr): an empty text is refused as an empty
-    // document (it was read as an empty mapping missing its first field)
+    // characterized: an empty text is refused as an empty document
     assert!(policy_parse_err("").contains("empty YAML document"));
     assert!(policy_parse_err("# only a comment\n").contains("empty YAML document"));
     assert!(policy_parse_err("---").contains("empty YAML document"));
     assert!(policy_parse_err("---\n").contains("empty YAML document"));
     assert!(policy_parse_err("\n\n").contains("empty YAML document"));
     // a null document is a type error, not an empty one
-    // characterized (serde-saphyr): worded `expected mapping`, not `invalid type`
+    // characterized: worded `expected mapping`
     assert!(policy_parse_err("~").contains("expected mapping"));
     assert!(policy_parse_err("null").contains("expected mapping"));
     // so are other non-mapping roots
@@ -78,8 +77,7 @@ fn policy_empty_and_content_free_inputs_are_refused() {
 
 #[test]
 fn policy_two_documents_are_refused() {
-    // characterized (serde-saphyr): worded `multiple found`, not `more than
-    // one document`
+    // characterized: worded `multiple found`
     let two = format!("{BASE}---\n{BASE}");
     assert!(policy_parse_err(&two).contains("multiple found"));
     // characterized: a trailing empty second document counts as a second one
@@ -91,8 +89,8 @@ fn policy_two_documents_are_refused() {
 fn policy_byte_order_mark_is_refused() {
     // characterized: a leading BOM fails, although the typed loaders of
     // `raw_refs` and `.hlctrl.yaml` accept a BOM
-    // characterized (serde-saphyr): the YAML library skips a leading BOM, so
-    // the policy loader refuses it by an explicit check, naming it
+    // characterized: the YAML library skips a leading BOM, so the policy loader
+    // refuses it by an explicit check, naming it
     let text = format!("\u{feff}{BASE}");
     match parse_policy(&text) {
         Err(LoadError::Parse { message }) => {
@@ -159,8 +157,7 @@ fn policy_retired_keys_are_named() {
 fn policy_retired_key_is_only_a_top_level_dotted_path() {
     // characterized: a retired key reached through a merge key is not found
     // (the merge is not applied), so the file fails on its `<<`
-    // characterized (serde-saphyr): refused as a merge key (`merge key not
-    // allowed`), where it was an unknown field
+    // characterized: refused as a merge key (`merge key not allowed`)
     let m = policy_parse_err(&format!("{BASE}<<: {{bind: 1}}\n"));
     assert!(m.contains("merge key not allowed"), "{m}");
 }
@@ -177,9 +174,8 @@ fn policy_tags_on_values_are_ignored() {
         policy_ok("version: 1\npeer_uid: !!int 1000\n").peer_uid(),
         1000
     );
-    // characterized (serde-saphyr): a core-schema tag types its node, so
-    // `!!str 1000` is the string "1000", refused for the integer field (it
-    // was read as the number)
+    // characterized: a core-schema tag types its node, so `!!str 1000` is the
+    // string "1000", refused for the integer field
     let m = policy_parse_err("version: 1\npeer_uid: !!str 1000\n");
     assert!(m.contains("invalid u32"), "{m}");
     policy_ok(&format!("{BASE}fs: !foo {{}}\n"));
@@ -188,8 +184,8 @@ fn policy_tags_on_values_are_ignored() {
 #[test]
 fn policy_merge_key_is_an_unknown_field() {
     // characterized: `<<` is not applied
-    // characterized (serde-saphyr): the configuration profile refuses a merge
-    // key as such (`merge key not allowed`), where it was an unknown field
+    // characterized: the configuration profile refuses a merge key as such
+    // (`merge key not allowed`)
     for text in [
         format!("{BASE}<<: {{fs: {{}}}}\n"),
         "version: 1\n<<: {peer_uid: 1000}\n".to_string(),
@@ -227,19 +223,17 @@ fn policy_integer_spellings() {
     );
     // characterized: a leading-zero integer is refused (it is not read as
     // octal, nor as decimal)
-    // characterized (serde-saphyr): worded `invalid u32` at its position,
-    // where it was `invalid type` naming the field
+    // characterized: worded `invalid u32` at its position
     let m = policy_parse_err("version: 1\npeer_uid: 01000\n");
     assert!(m.contains("invalid u32"), "{m}");
-    // characterized (serde-saphyr): a typed integer accepts an underscore
-    // and a quoted spelling (both were type errors)
+    // characterized: a typed integer accepts an underscore and a quoted spelling
     assert_eq!(policy_ok("version: 1\npeer_uid: 1_000\n").peer_uid(), 1000);
     assert_eq!(
         policy_ok("version: 1\npeer_uid: \"1000\"\n").peer_uid(),
         1000
     );
     // a float and a negative number are not a u32
-    // characterized (serde-saphyr): worded `invalid u32`, not `invalid type`
+    // characterized: worded `invalid u32`
     assert!(policy_parse_err("version: 1\npeer_uid: 1000.0\n").contains("invalid u32"));
     assert!(policy_parse_err("version: 1\npeer_uid: -1\n").contains("invalid u32"));
     // past the range is a refusal too
@@ -249,13 +243,12 @@ fn policy_integer_spellings() {
 #[test]
 fn policy_version_is_a_number_not_a_string() {
     assert_eq!(policy_ok(BASE).peer_uid(), 1000);
-    // characterized (serde-saphyr): a quoted number is read into the typed
-    // field (it was a type error naming `version`)
+    // characterized: a quoted number is read into the typed field
     assert_eq!(
         policy_ok("version: \"1\"\npeer_uid: 1000\n").peer_uid(),
         1000
     );
-    // characterized (serde-saphyr): worded `invalid u32`, not `invalid type`
+    // characterized: worded `invalid u32`
     assert!(policy_parse_err("version: 1.0\npeer_uid: 1000\n").contains("invalid u32"));
     // a wrong number is a policy-rule refusal, after a successful parse
     assert!(matches!(
@@ -281,14 +274,12 @@ fn policy_booleans_are_only_true_and_false() {
     assert_eq!(projects("TRUE"), Ok(true));
     assert_eq!(projects("False"), Ok(false));
     // YAML 1.1 spellings, a number and a null are not
-    // characterized (serde-saphyr): worded `invalid boolean`, not `invalid
-    // type`
+    // characterized: worded `invalid boolean`
     for bad in ["yes", "on", "y", "no", "off", "1", "~"] {
         let m = projects(bad).expect_err(bad);
         assert!(m.contains("invalid boolean"), "{bad}: {m}");
     }
-    // characterized (serde-saphyr): a quoted boolean is read into the typed
-    // field (it was a type error)
+    // characterized: a quoted boolean is read into the typed field
     assert_eq!(projects("\"true\""), Ok(true));
 }
 
@@ -308,9 +299,8 @@ fn policy_string_fields_take_any_scalar_as_its_text() {
             other => panic!("{value}: {other:?}"),
         }
     }
-    // characterized (serde-saphyr): a null (`~`, or an empty value) for a
-    // String field is a parse error; it was the text `~` or the empty
-    // string, refused by the field's rule
+    // characterized: a null (`~`, or an empty value) for a String field is a
+    // parse error
     for text in [
         with_root("").replace("/srv", "~"),
         format!("{BASE}roots:\n  r:\n    path:\n"),
@@ -328,10 +318,9 @@ fn policy_string_fields_take_any_scalar_as_its_text() {
 
 #[test]
 fn policy_null_for_a_collection_or_table_is_the_default() {
-    // characterized (serde-saphyr): an explicit `~` for a table or list is
-    // its default, as a bare key is (`~` was a type error; the library gives
-    // a bare key no other reading, so both are read through the schema's
-    // `null_default`, keeping a bare key loading)
+    // characterized: an explicit `~` for a table or list is its default, as a
+    // bare key is (the library gives a bare key no other reading, so both are
+    // read through the schema's `null_default`, keeping a bare key loading)
     for text in [
         format!("{BASE}roots: ~\n"),
         format!("{BASE}fs: ~\n"),
@@ -364,8 +353,7 @@ fn policy_a_root_name_must_be_a_valid_name() {
     let m = policy_parse_err(&format!("{BASE}roots:\n  1:\n    path: /srv\n"));
     assert!(m.contains("invalid root name"), "{m}");
     // a sequence key is not a string
-    // characterized (serde-saphyr): worded `expected string scalar`, not
-    // `invalid type`
+    // characterized: worded `expected string scalar`
     let m = policy_parse_err(&format!("{BASE}roots:\n  ? [a]\n  : {{path: /s}}\n"));
     assert!(m.contains("expected string scalar"), "{m}");
 }
@@ -462,9 +450,9 @@ fn guard_scalars_that_are_not_the_same_text_are_different_keys() {
     accepted("{1: a, 1.0: b}"); // an integer and a float
     accepted("{1.0: a, \"1\": b}");
     accepted("{yes: a, true: b}"); // `yes` is a string
-    // characterized (serde-saphyr): the parser compares a non-integer scalar
-    // key by its text, quoted or not, so `True` and `"True"` are refused as
-    // one key (the guard's own walk reads `True` as `true` and passes it)
+    // characterized: the parser compares a non-integer scalar key by its text,
+    // quoted or not, so `True` and `"True"` are refused as one key (the guard's
+    // own walk reads `True` as `true` and passes it)
     refused("{True: a, \"True\": b}");
     accepted("{\"\": a, ~: b}"); // empty string and null
     accepted("{1: a, 01: b}"); // a leading zero makes a string
@@ -475,9 +463,8 @@ fn guard_scalars_that_are_not_the_same_text_are_different_keys() {
 
 #[test]
 fn guard_a_tagged_key_is_the_untagged_key() {
-    // characterized (serde-saphyr): a tag on a key is ignored, as every read
-    // ignores it, so `{!foo a: 1, a: 2}` repeats `a` (a tag made the keys
-    // differ, and the guard passed it)
+    // characterized: a tag on a key is ignored, as every read ignores it, so
+    // `{!foo a: 1, a: 2}` repeats `a`
     assert_eq!(dup_key("{!foo a: 1, a: 2}"), "a");
     assert_eq!(dup_key("{!foo a: 1, !bar a: 2}"), "a");
 }
@@ -799,8 +786,7 @@ fn refs_plain_anchors_and_aliases_are_expanded() {
         [pair("", "a.yml")]
     );
     // an alias of an undefined anchor is refused
-    // characterized (serde-saphyr): worded `reference to unknown value`, not
-    // naming an anchor
+    // characterized: worded `reference to unknown value`
     assert!(
         refs_err("services:\n  a:\n    env_file: *undefined\n")
             .contains("reference to unknown value")
@@ -911,7 +897,7 @@ fn refs_syntax_duplicates_and_extra_documents_are_refused() {
     );
     assert!(refs_err("services:\n  a:\n    env_file: x\n    env_file: y\n").contains("duplicate"));
     // characterized: a second document is refused, not ignored
-    // characterized (serde-saphyr): worded `multiple found`
+    // characterized: worded `multiple found`
     assert!(
         refs_err("services:\n  a:\n    env_file: x\n---\nservices:\n  b:\n    env_file: y\n")
             .contains("multiple found")
@@ -950,9 +936,17 @@ fn hlctrl_content_free_files_search_nothing() {
     ] {
         assert_eq!(marker_discover(text), Discover::default(), "{text:?}");
     }
+    // a bare `search:` or `ignore:` key loads as the default (as `~` does)
+    for text in [
+        "discover:\n  ignore:\n",
+        "discover:\n  search:\n  ignore:\n",
+        "discover:\n  ignore: ~\n",
+    ] {
+        let d = marker_discover(text);
+        assert!(d.ignore.is_empty(), "{text:?}");
+    }
     // characterized: a bare null document is refused though an empty one is not
-    // characterized (serde-saphyr): worded `expected mapping`, not `invalid
-    // type`
+    // characterized: worded `expected mapping`
     for text in ["~", "null"] {
         assert!(marker_bad(text).contains("expected mapping"), "{text:?}");
     }
@@ -977,8 +971,7 @@ fn hlctrl_unknown_keys_are_ignored_but_not_unknown_types() {
         }]
     );
     // characterized: a merge key is never applied
-    // characterized (serde-saphyr): the configuration profile refuses it
-    // (`merge key not allowed`), where it was an ignored unknown key
+    // characterized: the configuration profile refuses it (`merge key not allowed`)
     assert!(marker_bad("<<: {discover: {}}\n").contains("merge key not allowed"));
 }
 
@@ -990,14 +983,11 @@ fn hlctrl_wrong_types_are_refused() {
         "discover: x\n",
         "discover: {search: [a]}\n",
         "discover: {search: [{path: a}, ~]}\n",
-        "discover: {ignore: ~}\n",
     ] {
-        // characterized (serde-saphyr): worded `expected mapping` or
-        // `expected sequence`, not `invalid type`
+        // characterized: worded `expected mapping` or `expected sequence`
         assert!(marker_bad(text).contains("expected"), "{text:?}");
     }
-    // characterized (serde-saphyr): worded `invalid i64` at its position, no
-    // longer naming `depth`
+    // characterized: worded `invalid i64` at its position
     for text in [
         "discover: {search: [{depth: 1.5}]}\n",
         "discover: {search: [{depth: yes}]}\n",
@@ -1006,8 +996,7 @@ fn hlctrl_wrong_types_are_refused() {
         let m = marker_bad(text);
         assert!(m.contains("invalid i64"), "{text:?}: {m}");
     }
-    // characterized (serde-saphyr): a quoted depth is read into the integer
-    // (it was a type error)
+    // characterized: a quoted depth is read into the integer
     assert_eq!(
         marker_discover("discover: {search: [{depth: \"2\"}]}\n").search[0].depth,
         2
@@ -1040,8 +1029,7 @@ fn hlctrl_string_fields_take_a_scalar_as_its_text() {
     // as their spelling, then judged as a path
     let d = marker_discover("discover: {ignore: [1, true]}\n");
     assert_eq!(d.ignore, [rel("1"), rel("true")]);
-    // characterized (serde-saphyr): a null in it is refused (it was the path
-    // `~`)
+    // characterized: a null in it is refused
     assert!(marker_bad("discover: {ignore: [1, true, ~]}\n").contains("null is not allowed"));
     assert_eq!(
         marker_discover("discover: {search: [{path: 5}]}\n").search[0].path,
@@ -1076,7 +1064,7 @@ fn hlctrl_duplicate_keys_and_second_documents_are_refused() {
     ] {
         assert!(marker_bad(text).contains("duplicate"), "{text:?}");
     }
-    // characterized (serde-saphyr): worded `multiple found`
+    // characterized: worded `multiple found`
     assert!(marker_bad("discover: {}\n---\ndiscover: {search: []}\n").contains("multiple found"));
 }
 

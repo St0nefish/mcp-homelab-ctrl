@@ -1643,8 +1643,7 @@ mod tests {
         for text in ["temporary: yes\n", "temporary: 1\n", "clear_command: on\n"] {
             assert!(ServiceChanges::parse(text).is_err(), "{text:?}");
         }
-        // characterized (serde-saphyr): a typed boolean ignores quoting, so a
-        // quoted `'true'` is `true`, where it was refused.
+        // characterized: a typed boolean ignores quoting, so a quoted `'true'` is `true`.
         assert_eq!(parse("temporary: 'true'\n").temporary, Some(true));
         assert!(parse("clear_command: true\n").clear_command);
     }

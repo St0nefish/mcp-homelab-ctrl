@@ -67,7 +67,10 @@ controller (hlctrl-mcp / hlctrl)                         node
   a document with merge keys applied), a document model that holds no tags, and a
   block-style writer; it is the only module that names the YAML library
   (`serde-saphyr`), and its module docs are the contract for what a read accepts and
-  refuses. The `server` feature (default) builds the helper. It depends
+  refuses. Two span-reporting event walkers in `hlctrl-core` (the standards YAML
+  locator `standards::yaml` and the redaction scan `files::redact::scan`) read
+  parser events through `saphyr-parser` directly for byte positions; every value is
+  read through `yaml`. The `server` feature (default) builds the helper. It depends
   on no other workspace crate. Build spec:
   `docs/decisions/node-privileged-helper.md`.
 - **`hlctrl-core`** (library) — shared logic: inventory, the SSH session pool

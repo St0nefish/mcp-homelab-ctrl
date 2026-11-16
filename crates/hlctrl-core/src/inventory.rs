@@ -164,7 +164,7 @@ struct NodeEntryDe {
     context: Option<String>,
     ssh_host: String,
     ssh_user: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     ssh_aliases: Vec<String>,
     #[serde(default)]
     docker_root: Option<String>,
@@ -172,7 +172,7 @@ struct NodeEntryDe {
     /// accepted ones ([`parse_filesystem`]).
     #[serde(default)]
     filesystem: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     roles: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -869,12 +869,22 @@ nodes:
         // mapping.
         let inv = Inventory::from_str("nodes:\n").unwrap();
         assert_eq!(inv.node_keys().count(), 0);
-        // characterized (serde-saphyr): an explicit `~` or `null` is the same
-        // null, so an empty inventory too, where it was refused ("unit value").
+        // characterized: an explicit `~` or `null` is the same null, so an empty
+        // inventory too.
         for text in ["nodes: ~\n", "nodes: null\n"] {
             let inv = Inventory::from_str(text).unwrap();
             assert_eq!(inv.node_keys().count(), 0, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_bare_list_key_of_a_node_loads_as_the_default() {
+        let inv = Inventory::from_str(
+            "nodes:\n  a:\n    ssh_host: h\n    ssh_user: u\n    ssh_aliases:\n    roles:\n",
+        )
+        .unwrap();
+        let n = inv.nodes.get("a").unwrap();
+        assert!(n.ssh_aliases.is_empty() && n.roles.is_empty());
     }
 
     #[test]
@@ -912,10 +922,9 @@ nodes:
 
     #[test]
     fn an_unknown_node_key_that_overflows_an_integer_is_tolerated() {
-        // characterized (serde-saphyr): the unknown-key map keeps only the keys
-        // (their values are skipped), so an integer past u64/i64 there is
-        // tolerated like any other unknown value, as at the file level; it
-        // refused the whole file.
+        // characterized: the unknown-key map keeps only the keys (their values are
+        // skipped), so an integer past u64/i64 there is tolerated like any other
+        // unknown value, as at the file level.
         let yaml = "nodes:\n    n:\n        ssh_host: h.lan\n        ssh_user: ops\n        big: 18446744073709551616\n";
         assert!(Inventory::from_str(yaml).is_ok());
         let ok = format!("{MIN_NODE}top: 18446744073709551616\n");
@@ -924,10 +933,8 @@ nodes:
 
     #[test]
     fn a_merge_key_in_a_node_is_refused() {
-        // characterized (serde-saphyr): nodes.yaml is read as a configuration
-        // file, where a merge key `<<` is refused as such. It was an unknown
-        // key: a node taking its fields from a merged anchor was missing them,
-        // and one beside the real fields was silently not applied.
+        // characterized: nodes.yaml is read as a configuration file, where a merge
+        // key `<<` is refused as such.
         for yaml in [
             "x-defaults: &d\n    ssh_host: h.lan\n    ssh_user: ops\nnodes:\n    n:\n        <<: *d\n",
             "x-defaults: &d\n    ssh_user: other\nnodes:\n    n:\n        <<: *d\n        ssh_host: h.lan\n        ssh_user: ops\n",
@@ -965,8 +972,7 @@ nodes:
             panic!("a repeated field must not load");
         };
         assert!(matches!(err, HlError::Config(_)), "{err:?}");
-        // characterized (serde-saphyr): a repeated node name is refused too,
-        // where the last entry silently replaced the earlier one.
+        // characterized: a repeated node name is refused too.
         let Err(err) = Inventory::from_str(
             "nodes:\n    n: {ssh_host: a, ssh_user: u}\n    m: {ssh_host: m, ssh_user: u}\n    n: {ssh_host: b, ssh_user: u}\n",
         ) else {
@@ -1019,8 +1025,7 @@ nodes:
         assert_eq!(n.docker_root, None);
         assert_eq!(n.roles, ["1", "true", "on"]);
         assert_eq!(n.ssh_aliases, ["1.5"]);
-        // characterized (serde-saphyr): a null in a list of strings is refused,
-        // where it was the text `null` or `~`.
+        // characterized: a null in a list of strings is refused.
         for list in ["roles: [a, null]", "ssh_aliases: [~]"] {
             let yaml = format!(
                 "nodes:\n    n:\n        ssh_host: h\n        ssh_user: u\n        {list}\n"
@@ -1039,8 +1044,7 @@ nodes:
                 .as_deref(),
             Some("null")
         );
-        // characterized (serde-saphyr): a null where a required string is
-        // wanted is refused, where it was the text `~`.
+        // characterized: a null where a required string is wanted is refused.
         let yaml = "nodes:\n    n:\n        ssh_host: ~\n        ssh_user: u\n";
         let Err(err) = Inventory::from_str(yaml) else {
             panic!("a null ssh_host must not load");
@@ -1062,8 +1066,7 @@ nodes:
                 "enabled: {text}"
             );
         }
-        // characterized (serde-saphyr): a typed boolean ignores quoting, so a
-        // quoted `'true'` is `true`, where it was refused.
+        // characterized: a typed boolean ignores quoting, so a quoted `'true'` is `true`.
         let inv = node_with("        enabled: 'true'\n").unwrap();
         assert!(inv.get("host-a").unwrap().enabled);
     }
@@ -1150,9 +1153,8 @@ nodes:
         // is read).
         let inv = node_with("        roles: !custom [a]\n").unwrap();
         assert_eq!(inv.get("host-a").unwrap().roles, ["a"]);
-        // characterized (serde-saphyr): on a key that falls into the
-        // tolerated-unknowns map it is tolerated too, where it failed the whole
-        // file.
+        // characterized: on a key that falls into the tolerated-unknowns map it is
+        // tolerated too.
         assert!(node_with("        future: !custom x\n").is_ok());
     }
 

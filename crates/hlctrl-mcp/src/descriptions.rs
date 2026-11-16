@@ -523,13 +523,12 @@ mod tests {
         ] {
             assert!(Descriptions::from_yaml(y).unwrap().is_empty(), "{y:?}");
         }
-        // characterized (serde-saphyr): an explicit null for a map is no
-        // overrides, as for `instructions` (it was refused as a unit value)
+        // characterized: an explicit null for a map is no overrides, as for `instructions`
         for y in ["tools: ~\n", "params: ~\n"] {
             assert!(Descriptions::from_yaml(y).unwrap().is_empty(), "{y:?}");
         }
         // a null document is refused, as a document that is not a mapping is
-        // characterized (serde-saphyr): worded `expected mapping`
+        // characterized: worded `expected mapping`
         for y in ["~\n", "[]\n", "3\n"] {
             assert!(parse_err(y).contains("expected mapping"), "{y:?}");
         }
@@ -560,8 +559,7 @@ mod tests {
             let e = parse_err(y);
             assert!(e.contains("did not match any variant"), "{y:?}: {e}");
         }
-        // characterized (serde-saphyr): a repeated field is a duplicate key
-        // with its position (it was the untagged enum's no-detail message)
+        // characterized: a repeated field is a duplicate key with its position
         let e = parse_err("instructions: {replace: x, replace: y}\n");
         assert!(e.contains("duplicate mapping key `replace`"), "{e}");
         let e = parse_err("instructions: !foo x\n");
@@ -570,7 +568,7 @@ mod tests {
 
     #[test]
     fn characterize_a_param_map_must_be_a_map() {
-        // characterized (serde-saphyr): worded `expected mapping`
+        // characterized: worded `expected mapping`
         for y in ["params: {t: ~}\n", "params: {t: [a]}\n"] {
             assert!(parse_err(y).contains("expected mapping"), "{y:?}");
         }
@@ -609,8 +607,7 @@ mod tests {
 
     #[test]
     fn characterize_keys_repeats_and_documents() {
-        // characterized (serde-saphyr): a repeated tool key is refused (it was
-        // accepted, last wins); an int key is read as text.
+        // characterized: a repeated tool key is refused; an int key is read as text.
         assert!(parse_err("tools: {t: x, t: y}\n").contains("duplicate"));
         assert_eq!(Descriptions::from_yaml("tools: {1: x}\n").unwrap().len(), 1);
         assert_eq!(

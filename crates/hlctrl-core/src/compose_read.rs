@@ -634,7 +634,7 @@ services:
             "services: [a]\n",
             "services:\n  a: [x]\n",
             "services:\n  a:\n    network_mode: [service:b]\n",
-            // characterized (serde-saphyr): `: : :` parses as nested empty-key
+            // characterized: `: : :` parses as nested empty-key
             // mappings (no services); an unclosed flow sequence is the syntax
             // error here.
             "services: [\n",
@@ -839,7 +839,7 @@ services:
 
     #[test]
     fn a_tagged_node_in_a_dependency_position_is_read_as_its_value() {
-        // characterized (serde-saphyr): a tag is dropped on read, so compose's
+        // characterized: a tag is dropped on read, so compose's
         // `!reset []` is the empty list it resets to (in one file, what compose
         // reads too) and `!override [b]` the list it holds.
         let g = ServiceGraph::parse("services:\n  a:\n    depends_on: !reset []\n").unwrap();
@@ -899,7 +899,7 @@ services:
     #[test]
     fn extract_nested_maps_and_lists_snapshot() {
         let doc = "services:\n  web:\n    image: nginx\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      A: b\n    deploy:\n      resources:\n        limits:\n          cpus: '0.5'\n    nested_list:\n      - - y\n        - z\n      - k: v\n        k2: v2\n";
-        // characterized (serde-saphyr): a quoted string is double-quoted, and
+        // characterized: a quoted string is double-quoted, and
         // `y` (a YAML 1.1 boolean) is quoted.
         assert_eq!(
             service_block(doc, "web"),
@@ -936,7 +936,7 @@ services:
     #[test]
     fn extract_quotes_strings_that_would_read_back_as_another_type() {
         let doc = "s:\n  a: \"on\"\n  b: \"yes\"\n  c: \"0644\"\n  d: \"1.0\"\n  e: \"null\"\n  f: \"true\"\n  g: \"~\"\n  h: \"\"\n  i: \"a: b\"\n  j: \"a #b\"\n  k: \" lead\"\n  l: \"@x\"\n  m: \"*x\"\n  n: \"- x\"\n  o: \"!x\"\n  p: \"&x\"\n  q: \"%x\"\n  r: \"{x\"\n  s: \"42\"\n  t: \"false\"\n  u: \"-1\"\n  v: \"1e3\"\n  w: \".inf\"\n";
-        // characterized (serde-saphyr): every string a YAML 1.1 or 1.2 reader
+        // characterized: every string a YAML 1.1 or 1.2 reader
         // would take for another type is double-quoted, `on`/`yes` included,
         // and so is the key `n` (a YAML 1.1 boolean).
         assert_eq!(
@@ -959,7 +959,7 @@ services:
         let doc = "s:\n  i: 42\n  neg: -7\n  f: 1.5\n  exp: 1e3\n  hex: 0x1F\n  oct: 0o17\n  inf: .inf\n  nan: .nan\n  big: 18446744073709551615\n  lead_zero: 0777\n";
         // characterized: `1e3` becomes `1000.0`, hex/octal become decimal, and
         // `0777` is a string (quoted), not an integer.
-        // characterized (serde-saphyr): double quotes, and the keys `inf` and
+        // characterized: double quotes, and the keys `inf` and
         // `nan` are quoted (a reader could take them for floats).
         assert_eq!(
             top_block(doc, "s"),
@@ -991,7 +991,7 @@ services:
     fn extract_scalar_blocks() {
         assert_eq!(top_block("s: hello\n", "s"), "hello\n");
         assert_eq!(top_block("s: 3\n", "s"), "3\n");
-        // characterized (serde-saphyr): `on` is quoted, double quotes.
+        // characterized: `on` is quoted, double quotes.
         assert_eq!(top_block("s: 'on'\n", "s"), "\"on\"\n");
         assert_eq!(top_block("s: '1.0'\n", "s"), "\"1.0\"\n");
         assert_eq!(top_block("s: true\n", "s"), "true\n");
@@ -1002,7 +1002,7 @@ services:
         let doc = "s:\n  1: one\n  true: tkey\n  2.5: fkey\n  ~: nullkey\n  '2': strkey\n";
         // characterized: non-string keys are kept typed; the null key is `null`.
         // A quoted '2' stays a quoted string key and is distinct from an int key.
-        // characterized (serde-saphyr): double quotes.
+        // characterized: double quotes.
         assert_eq!(
             top_block(doc, "s"),
             "1: one\ntrue: tkey\n2.5: fkey\nnull: nullkey\n\"2\": strkey\n"
@@ -1018,7 +1018,7 @@ services:
     #[test]
     fn extract_drops_tags_and_keeps_timestamps_as_strings() {
         let doc = "s:\n  tagged: !custom foo\n  date: 2024-01-02\n  ts: 2024-01-02T03:04:05Z\n  reset: !reset []\n";
-        // characterized (serde-saphyr): the document model holds no tag, so a
+        // characterized: the document model holds no tag, so a
         // custom tag (compose's `!reset` included) is dropped from the
         // extracted block; timestamps are strings, quoted on the way out.
         assert_eq!(
@@ -1033,7 +1033,7 @@ services:
         // characterized: an alias is written out in full; a `<<` merge key is
         // NOT applied by extraction (unlike ServiceGraph::parse): it stays a key
         // holding the expanded anchor.
-        // characterized (serde-saphyr): the key is written quoted, `"<<"`,
+        // characterized: the key is written quoted, `"<<"`,
         // which a reader takes as the ordinary key it is here.
         assert_eq!(
             top_block(doc, "s"),
@@ -1054,7 +1054,7 @@ services:
             extract(doc, &ComposeTarget::Volume("data".into()))
                 .unwrap()
                 .0,
-            // characterized (serde-saphyr): double quotes.
+            // characterized: double quotes.
             "driver: local\nlabels:\n  a: \"1\"\n"
         );
         assert_eq!(
@@ -1077,7 +1077,7 @@ services:
         let err = extract(doc, &ComposeTarget::Block("nope".into())).unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
         // Unparsable YAML is a Config error.
-        // characterized (serde-saphyr): `: : :` parses (nested empty-key
+        // characterized: `: : :` parses (nested empty-key
         // mappings), so an unclosed flow sequence stands in for unparsable.
         let err = extract("a: [\n", &ComposeTarget::Block("a".into())).unwrap_err();
         assert!(matches!(err, HlError::Config(_)), "{err:?}");

@@ -155,7 +155,7 @@ nodes:
 The file is read as plain YAML for every caller (it is the admin's configuration, read by the
 controller and the CLI): a repeated node name is refused (it does not keep the last), a `<<` merge
 key is refused, a null for a string field (`ssh_host: ~`, an empty `ssh_user:`) is refused, and a
-bare `nodes:` or `nodes: ~` is an empty inventory. A quoted boolean or number is accepted where
+bare `nodes:` or `nodes: ~` is an empty inventory, and a bare `ssh_aliases:` or `roles:` is an empty list. A quoted boolean or number is accepted where
 the field is a boolean or an integer (`enabled: "false"`).
 
 `ssh_host` and `ssh_user` are checked when the inventory loads, and an entry that fails is a
@@ -248,8 +248,12 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
-`approval` and `standards`; every key at every level is optional, a bare section key (`approval:`, `shared:`) is that
-section's default, and an unknown key, a repeated key, a `<<` merge key, a null for a string
+`approval` and `standards`; every key at every level is optional. A bare section key (`approval:`,
+`shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
+or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
+empty. A grant-shaped entry's own allowance lists (`shared.all.networks`, `shared.nodes.<node>.binds`, ...) must
+be given a value when written, and so must each entry of a map: `projects: {p: }` and `shared.nodes: {n1: }`
+are refused. An unknown key, a repeated key, a `<<` merge key, a null for a string
 value or a YAML anchor is a parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
 startup and, at a reload, leaves the previous policy in force.
 

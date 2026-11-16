@@ -410,16 +410,92 @@ fn merged_documents_follow_yaml_merge_precedence() {
     assert_eq!(v("<<: ~\n")["<<"], Value::Null);
 }
 
+#[test]
+fn many_aliases_of_few_anchors_read() {
+    // three anchors, three hundred services merging them
+    let mut merged = String::from(
+        "x-a: &a {restart: always}\nx-b: &b {init: true}\nx-c: &c {tty: false}\nservices:\n",
+    );
+    let mut plain = String::from("x-a: &a {restart: always}\nx-b: &b [1]\nx-c: &c z\nl:\n");
+    for i in 0..300 {
+        let anchor = ["a", "b", "c"][i % 3];
+        merged.push_str(&format!("  s{i}:\n    <<: *{anchor}\n    image: x\n"));
+        plain.push_str(&format!("- *{anchor}\n"));
+    }
+    let d = value_merged(&merged).unwrap();
+    assert_eq!(d["services"]["s299"]["tty"], Value::Bool(false));
+    assert_eq!(d["services"]["s0"]["restart"], s("always"));
+    let d = value(&plain).unwrap();
+    assert_eq!(d["l"].as_sequence().map(Vec::len), Some(300));
+    // a config read takes the same aliases
+    assert!(from_str::<BTreeMap<String, Value>>(&plain, Profile::Config).is_ok());
+}
+
+#[test]
+fn an_alias_bomb_is_refused() {
+    let mut text = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    for w in names.windows(2) {
+        let (prev, cur) = (w[0], w[1]);
+        text.push_str(&format!(
+            "{cur}: &{cur} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n"
+        ));
+    }
+    assert!(value(&text).is_err());
+    assert!(value_merged(&text).is_err());
+    assert!(from_str::<BTreeMap<String, Value>>(&text, Profile::Config).is_err());
+}
+
 // ------------------------------------------------------------ line breaks
 
 #[test]
 fn unicode_line_breaks_and_control_characters() {
-    // NEL, LS and PS are characters (YAML 1.2), in every scalar style
-    for ch in ['\u{85}', '\u{2028}', '\u{2029}'] {
-        assert_eq!(scalar(&format!("\"a{ch}b\"")), s(&format!("a{ch}b")));
-        assert_eq!(scalar(&format!("'a{ch}b'")), s(&format!("a{ch}b")));
-        assert_eq!(scalar(&format!("\" {ch}\"")), s(&format!(" {ch}")));
+    // a raw NEL, LS or PS is refused by a document read, in every scalar
+    // style and in a comment, naming the code point and its position
+    for (ch, cp) in [('\u{85}', 0x85), ('\u{2028}', 0x2028), ('\u{2029}', 0x2029)] {
+        for text in [
+            format!("x: 1\na: \"a{ch}b\"\n"),
+            format!("x: 1\na: 'a{ch}b'\n"),
+            format!("x: 1\na: a{ch}b\n"),
+            format!("x: 1\na: b # c{ch}d\n"),
+        ] {
+            for read in [value, value_merged] {
+                match read(&text) {
+                    Err(
+                        e @ Error::LineSeparator {
+                            code_point,
+                            line: 2,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(code_point, cp);
+                        let m = e.to_string();
+                        assert!(m.contains(&format!("U+{cp:04X}")), "{m}");
+                        assert!(!m.contains(ch) && !m.contains("a: "), "{m}");
+                    }
+                    other => panic!("{text:?}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            value(&format!("a: \"a{ch}b\"\n")).unwrap_err().column(),
+            Some(6)
+        );
+        // a typed read of a document profile refuses it too
+        assert!(matches!(
+            from_str::<BTreeMap<String, String>>(&format!("a: a{ch}b\n"), Profile::DocumentMerged),
+            Err(Error::LineSeparator { .. })
+        ));
+        // a config read keeps it as a character (YAML 1.2)
+        let c: BTreeMap<String, String> =
+            from_str(&format!("a: \" {ch}b\"\n"), Profile::Config).unwrap();
+        assert_eq!(c["a"], format!(" {ch}b"));
     }
+    // an escape is not raw: it reads as the character
+    assert_eq!(
+        scalar("\"a\\x85b\\u2028c\\u2029d\\Ne\\Lf\\Pg\""),
+        s("a\u{85}b\u{2028}c\u{2029}d\u{85}e\u{2028}f\u{2029}g")
+    );
     // raw C0 controls and DEL are refused in every style; tab is kept
     for ch in ['\u{1}', '\u{1b}', '\u{7f}'] {
         for style in ["\"a{}b\"", "'a{}b'", "a{}b"] {
@@ -711,7 +787,9 @@ fn output_round_trips() {
         "a:\n  b: [1, 2.5, x, 'on', '', ~, true]\n  c: {d: \"multi\\nline\"}\n",
         "- - a\n  - b\n- {}\n- []\n",
         "k: \" spaced \"\nl: \"tab\\there\"\nm: \"trailing\\n\\n\"\n",
-        "s: \"a\u{85}b\u{2028}c\"\n",
+        // the writer escapes NEL, LS and PS, so a document read takes its
+        // output back
+        "s: \"a\\x85b\\u2028c\\u2029\"\n",
         "? [a, b]\n: complex\n{x: 1}: map key\n",
         "a: \"  leading\\n  indented\\n\"\n",
     ] {
@@ -719,6 +797,10 @@ fn output_round_trips() {
         let text = to_string(&first).unwrap();
         assert_eq!(v(&text), first, "{doc:?} -> {text:?}");
     }
+    // a hand-built mapping with the keys "true" and true writes text a read
+    // refuses as a duplicate
+    let built = map(vec![(s("true"), n(1)), (Value::Bool(true), n(2))]);
+    assert!(value(&to_string(&built).unwrap()).is_err());
 }
 
 #[test]
@@ -731,8 +813,6 @@ fn layer_edge_behaviours() {
     assert_eq!(v("...\n"), Value::Null);
     // a float literal past f64 is .inf
     assert!(scalar("1e400").as_f64().is_some_and(f64::is_infinite));
-    // a raw NEL in a plain scalar is a character
-    assert_eq!(scalar("a\u{85}b"), s("a\u{85}b"));
     // only a plain `<<` merges
     assert_eq!(
         value_merged("m:\n  '<<': {a: 1}\n").unwrap()["m"]["<<"]["a"],

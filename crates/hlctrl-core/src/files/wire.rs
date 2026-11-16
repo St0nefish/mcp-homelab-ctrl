@@ -1230,10 +1230,9 @@ volumes: {}
     fn a_tagged_value_where_the_wiring_reads_is_refused_or_ignored() {
         // characterized: a custom tag on env_file makes the wiring refuse
         // rather than guess.
-        // characterized (serde-saphyr): the value is read as the list it holds,
-        // and the edit is refused by the check that the edit keeps every tag
-        // where it was (`yaml_edit::verify`), where the tagged value was "not a
-        // list".
+        // characterized: the value is read as the list it holds, and the edit is
+        // refused by the check that the edit keeps every tag where it was
+        // (`yaml_edit::verify`).
         let before = "services:\n  web:\n    image: x\n    env_file: !override\n      - .env\n";
         let m = refused(before, None, &env("a.env"));
         assert!(m.contains("edit it by hand"), "{m}");

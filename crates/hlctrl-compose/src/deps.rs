@@ -1530,14 +1530,12 @@ networks:
     #[test]
     fn characterize_a_document_that_is_not_a_map_is_refused() {
         // characterized: a bare `~` is refused (unit), unlike the empty document.
-        // characterized (serde-saphyr): worded `expected mapping`, not
-        // `invalid type`
+        // characterized: worded `expected mapping`
         for yaml in ["~\n", "foo", "- a\n"] {
             let e = load(yaml).expect_err(yaml);
             assert!(e.contains("expected mapping"), "{yaml:?}: {e}");
         }
-        // characterized (serde-saphyr): worded `expected mapping`, not
-        // `expected a map`
+        // characterized: worded `expected mapping`
         for yaml in ["services: [a]\n", "services: foo\n"] {
             let e = load(yaml).expect_err(yaml);
             assert!(e.contains("expected mapping"), "{yaml:?}: {e}");
@@ -1566,23 +1564,21 @@ networks:
             let c = load(yaml).unwrap_or_else(|e| panic!("{yaml:?}: {e}"));
             assert_eq!(c.services.keys().collect::<Vec<_>>(), [name], "{yaml:?}");
         }
-        // characterized (serde-saphyr): a null key is refused (it was the
-        // text `~`)
+        // characterized: a null key is refused
         let e = load("services:\n  ~:\n    image: x\n").expect_err("null key");
         assert!(e.contains("null is not allowed"), "{e}");
         let c = load("networks:\n  1: {}\n").unwrap();
         assert!(c.networks.contains_key("1"));
         // A sequence as a key is refused.
-        // characterized (serde-saphyr): worded `expected string scalar`
+        // characterized: worded `expected string scalar`
         let e = load("services:\n  ? [a]\n  : image: x\n").expect_err("sequence key");
         assert!(e.contains("expected string scalar"), "{e}");
     }
 
     #[test]
     fn characterize_duplicate_keys_are_refused() {
-        // characterized (serde-saphyr): a repeated map key is refused in every
-        // mapping, typed ones included (the later entry replaced the earlier
-        // one); the project is skipped with a warning
+        // characterized: a repeated map key is refused in every mapping, typed
+        // ones included; the project is skipped with a warning
         for yaml in [
             "services:\n  web: {a: 1}\n  web: {b: 2}\n",
             "networks:\n  a:\n    external: true\n  a: {}\n",
@@ -1607,9 +1603,8 @@ networks:
 
     #[test]
     fn characterize_merge_keys_are_applied() {
-        // characterized (serde-saphyr): `<<: *anchor` is expanded, as compose
-        // expands it, so the merged `external: true` is seen (the key stayed
-        // a plain `<<` entry and the network was judged owned)
+        // characterized: `<<: *anchor` is expanded, as compose expands it, so the
+        // merged `external: true` is seen
         let c =
             load("x-c: &c\n  external: true\n  name: shared\nnetworks:\n  backend:\n    <<: *c\n")
                 .unwrap();
@@ -1704,9 +1699,8 @@ networks:
             g.deps["n/consumer"],
             BTreeSet::from(["n/owner".to_string()])
         );
-        // characterized (serde-saphyr): a merge key is applied, so a project
-        // that merges the external flag in consumes the network and waits for
-        // its owner (it was judged a second owner: no edge)
+        // characterized: a merge key is applied, so a project that merges the
+        // external flag in consumes the network and waits for its owner
         let g = ProjectGraph::build(&projects(&[
             ("n/owner", "networks:\n  shared:\n    name: shared\n"),
             (

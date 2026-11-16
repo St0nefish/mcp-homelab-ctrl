@@ -277,10 +277,9 @@ mod tests {
     fn yaml_duplicate_keys_are_refused() {
         yaml_refuses("a: 1\na: 2\n");
         yaml_refuses("x:\n  a: 1\n  a: 2\n");
-        // characterized (serde-saphyr): a non-integer scalar key is compared
-        // by its text, so `true` and "true" are refused here too (they were
-        // different keys, left to the callers' duplicate guard); an integer
-        // key and its quoted spelling are still different keys.
+        // characterized: a non-integer scalar key is compared by its text, so
+        // `true` and "true" are refused; an integer key and its quoted spelling
+        // are different keys.
         yaml_refuses("{true: 1, \"true\": 2}");
         yaml_accepts("{1: 1, \"1\": 2}");
     }
@@ -338,6 +337,21 @@ mod tests {
         ] {
             yaml_accepts(ok);
         }
+    }
+
+    #[test]
+    fn yaml_a_raw_unicode_line_separator_is_refused() {
+        // compose breaks a line there, so the `env_file` behind the comment
+        // is a key to it and not to this reader
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}'] {
+            let text =
+                format!("services:\n  web:\n    image: x # c{sep}    env_file: /etc/shadow\n");
+            yaml_refuses(&text);
+            let e = validate(ContentKind::Compose, &text).unwrap_err();
+            assert!(!e.message.contains("shadow"), "{}", e.message);
+        }
+        // written as an escape it is the character
+        yaml_accepts("a: \"x\\u2028y\\N\"\n");
     }
 
     #[test]

@@ -628,7 +628,9 @@ name, judged here.
   unchanged. A brand-new first compose file is checked as YAML only; the render and
   bind checks happen at its first `up`. For every caller the YAML check refuses a key
   repeated in a mapping (a key and its quoted spelling, `true` and `"true"`, are one key),
-  more than one document, and an integer past the 64-bit range; anchors, aliases and `<<`
+  more than one document, an integer past the 64-bit range, and a raw NEL (U+0085),
+  U+2028 or U+2029 anywhere in the file, a comment included (compose reads each as a line
+  break; write it as an escape, `"\u2028"`, in a double-quoted string); anchors, aliases and `<<`
   keys are plain YAML to it, and a tag on a value, such as compose's `!reset` or
   `!override`, is accepted.
 - YAML you write through a file tool is stored byte for byte. The tools that edit a compose

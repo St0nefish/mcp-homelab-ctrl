@@ -422,12 +422,11 @@ clients:
         ] {
             assert!(!parse(y).unwrap().is_configured(), "{y:?}");
         }
-        // characterized (serde-saphyr): an explicit null `clients` is no
-        // clients too (it was refused as a unit value)
+        // characterized: an explicit null `clients` is no clients
         assert!(!parse("clients: ~\n").unwrap().is_configured());
         // an explicit null document is refused, as a document that is not a
         // mapping is
-        // characterized (serde-saphyr): worded `expected mapping`
+        // characterized: worded `expected mapping`
         for y in ["~\n", "[]\n", "3\n"] {
             assert!(parse(y).unwrap_err().contains("expected mapping"), "{y:?}");
         }
@@ -457,7 +456,7 @@ clients:
             .unwrap_err();
         assert!(e.contains("unknown variant `nope`"), "{e}");
         let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
-        // characterized (serde-saphyr): worded `invalid boolean`
+        // characterized: worded `invalid boolean`
         for v in ["yes", "~"] {
             let e =
                 parse(&format!("clients: {{boss: {{{allow}, admin_tools: {v}}}}}")).unwrap_err();
@@ -471,7 +470,7 @@ clients:
         ] {
             assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
         }
-        // characterized (serde-saphyr): worded `expected mapping`, `expected
+        // characterized: worded `expected mapping`, `expected
         // string scalar` and `expected sequence`
         let e = parse("clients: [a]").unwrap_err();
         assert!(e.contains("expected mapping"), "{e}");
@@ -497,8 +496,7 @@ clients:
         assert!(e.contains("is not an entry"), "{e}");
         let e = parse("clients: {boss: Owner}").unwrap_err();
         assert!(e.contains("is not an entry"), "{e}");
-        // characterized (serde-saphyr): a tag is ignored, so a tagged
-        // `owner` is the entry (it was not a string to the entry visitor)
+        // characterized: a tag is ignored, so a tagged `owner` is the entry
         let s = parse("clients: {boss: !foo owner}").unwrap();
         assert_eq!(s.entry("boss"), Some(&ClientEntry::Owner));
     }
@@ -511,10 +509,8 @@ clients:
 
     #[test]
     fn characterize_repeats_and_anchors_in_a_direct_parse() {
-        // characterized (serde-saphyr): a repeated client id is refused by the
-        // section's own parse too (it was accepted, and left to the policy
-        // file's duplicate-key pre-pass); an anchor is accepted (the policy
-        // file's anchor guard refuses it).
+        // characterized: a repeated client id is refused by the section's own
+        // parse; an anchor is accepted (the policy file's anchor guard refuses it).
         let e = parse("clients: {a: owner, a: owner}").unwrap_err();
         assert!(e.contains("duplicate"), "{e}");
         let s = parse("clients: &a {boss: owner}").unwrap();
@@ -524,7 +520,7 @@ clients:
             "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], allow: []}}",
         )
         .unwrap_err();
-        // characterized (serde-saphyr): worded `duplicate mapping key`
+        // characterized: worded `duplicate mapping key`
         assert!(e.contains("duplicate mapping key `allow`"), "{e}");
     }
 

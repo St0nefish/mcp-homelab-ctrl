@@ -815,8 +815,8 @@ async fn env_keys_of_a_tagged_environment_are_read() {
     let Some(v) = web_view(compose).await else {
         return;
     };
-    // characterized (serde-saphyr): a tag is dropped on read, so compose's
-    // `!override` mapping is read as the mapping it is; no key was listed.
+    // characterized: a tag is dropped on read, so compose's `!override` mapping is
+    // read as the mapping it is.
     assert_eq!(v["env_keys"], json!(["A"]));
 }
 
@@ -857,8 +857,8 @@ async fn service_secrets_are_the_names_of_a_list_in_either_form() {
 
 #[tokio::test]
 async fn service_secrets_given_as_a_mapping_or_a_scalar_are_not_listed() {
-    // characterized (serde-saphyr): a tagged list (`secrets: !override [db]`)
-    // is the list it holds, so it is listed like any other (it was not).
+    // characterized: a tagged list (`secrets: !override [db]`) is the list it
+    // holds, so it is listed like any other.
     let compose = "name: media\nservices:\n  web:\n    image: x\n    secrets: !override\n      - db\nsecrets:\n  db:\n    file: ./secrets/db.env\n";
     let Some(v) = web_view(compose).await else {
         return;

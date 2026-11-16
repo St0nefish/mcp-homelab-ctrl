@@ -2437,6 +2437,20 @@ services:
         assert!(e.0.contains("weird"), "{e}");
     }
 
+    /// Compose's parser breaks a line at a raw NEL, U+2028 or U+2029, so an
+    /// `env_file` behind one in a comment is a key to compose and not to this
+    /// reader: the text is refused rather than judged without it.
+    #[test]
+    fn raw_refs_refuse_a_key_hidden_behind_a_unicode_line_separator() {
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}'] {
+            let yaml =
+                format!("services:\n  web:\n    image: x # c{sep}    env_file: /etc/shadow\n");
+            let e = raw_refs(&yaml, "/p/web").unwrap_err();
+            assert!(e.0.contains(&format!("U+{:04X}", sep as u32)), "{e}");
+            assert!(!e.0.contains("shadow"), "{e}");
+        }
+    }
+
     /// `label_file`, `volumes_from: container:`, per-service build secrets,
     /// and an optional `env_file`.
     #[test]

@@ -3,6 +3,12 @@
 //! it, so that how a scalar is typed, what a duplicate key or a tag does, and
 //! how output is laid out are decided once.
 //!
+//! Two event walkers in `hlctrl-core` are the exception: the standards
+//! check's YAML locator (`standards::yaml`) and the redaction scan
+//! (`files::redact::scan`) need byte positions, so they read the parser's
+//! events through `saphyr-parser` directly. Neither builds a value; every
+//! value is read through this layer.
+//!
 //! # Reading
 //!
 //! A read names a [`Profile`]:
@@ -135,9 +141,16 @@
 //!   nothing and flatten a nested list, so the pre-pass refuses what it would
 //!   not.
 //!
-//! Aliases are expanded in every profile. A loader that refuses any anchor or
-//! alias (the node policy) does so with [`crate::yaml_guard`]'s lexical check,
-//! which a read does not run.
+//! Aliases are expanded in every profile. Any number of aliases may name the
+//! same anchor (three anchors merged into three hundred services read); the
+//! library's alias/anchor ratio heuristic is off. What bounds an expansion is
+//! the library's alias replay limits, at their defaults: at most a million
+//! replayed events in a read and a replay nesting depth of 64, so an alias
+//! bomb (each anchor a list of aliases of the one before) is refused. The
+//! other size budgets stay at the library's defaults, except
+//! [`Profile::Config`]'s tighter node, event and depth limits. A loader that
+//! refuses any anchor or alias (the node policy) does so with
+//! [`crate::yaml_guard`]'s lexical check, which a read does not run.
 //!
 //! ## Documents and encoding
 //!
@@ -158,9 +171,16 @@
 //! [`value`] and [`value_merged`] ([`Error::IntOutOfRange`]), not read as a
 //! float. A float literal past `f64` (`1e400`) is `.inf`.
 //!
-//! The next code points are characters, not line breaks (YAML 1.2): NEL
-//! (U+0085), U+2028 and U+2029 are kept as they are in quoted and plain
-//! scalars. A raw C0 control character or DEL is refused. A `|` block that
+//! A raw NEL (U+0085), U+2028 or U+2029 anywhere in the text, a comment
+//! included, is refused by a [`Profile::Document`] or
+//! [`Profile::DocumentMerged`] read ([`Error::LineSeparator`],
+//! [`Rules::line_separators`]): this reader takes them for characters (YAML
+//! 1.2), compose's YAML 1.1 parser for line breaks, so the two would read
+//! different keys from one text (`image: x # c<U+2028>env_file: ...` hides a
+//! key from this reader). Written as an escape in a double-quoted scalar
+//! (`"\u2028"`, `"\N"`) each reads as the character, and the writer escapes
+//! them, so its output reads back. A [`Profile::Config`] read keeps a raw one
+//! as a character. A raw C0 control character or DEL is refused. A `|` block that
 //! ends the text without a line break ends with one in the value (`"x\n"`).
 //! `!!binary` is read as its text.
 //!
@@ -171,7 +191,10 @@
 //! then it is double-quoted (`"0644"`, `"on"`, `"1:30"`, `"a: b"`, `" lead"`),
 //! and a mapping key the same way (`"y": x`, `"inf": .inf`). A float outside
 //! the plain range is in exponent form (`1.0e+16`), where [`Number`]'s
-//! `Display` is `1e16`. A [`Value`] written and read back is the same value.
+//! `Display` is `1e16`. A value this layer read, written and read back is the
+//! same value. A [`Value`] built by hand need not be writable: a mapping
+//! holding both the key `"true"` and the key `true` writes two keys a read
+//! takes for duplicates.
 //!
 //! The YAML library is pinned to an exact version in the workspace manifest:
 //! its option defaults decide much of the above, so an upgrade is re-checked
@@ -236,6 +259,13 @@ impl Profile {
             reject_unsupported_tags: false,
             no_schema: false,
             merge_keys: MergeKeyPolicy::AsOrdinary,
+            // Many aliases of few anchors is how a compose file shares a
+            // block (`<<: *defaults` on every service): the library's
+            // alias/anchor ratio heuristic is off. The replay limits
+            // (`alias_limits`, defaults) bound an alias expansion instead.
+            budget: serde_saphyr::budget! {
+                enforce_alias_anchor_ratio: false,
+            },
         };
         match self {
             Profile::Config => {
@@ -244,6 +274,7 @@ impl Profile {
                     max_nodes: CONFIG_MAX_NODES,
                     max_events: CONFIG_MAX_EVENTS,
                     max_depth: MAX_DEPTH,
+                    enforce_alias_anchor_ratio: false,
                 };
             }
             Profile::Document => {}
@@ -257,6 +288,8 @@ impl Profile {
         Rules {
             // The library merges a null as nothing; a null merge is refused.
             strict_merge: self == Profile::DocumentMerged,
+            // Compose's own parser breaks a line at these; this one would not.
+            line_separators: self != Profile::Config,
             ..Rules::default()
         }
     }

@@ -2419,9 +2419,8 @@ mod tests {
     fn section_a_merge_key_is_refused() {
         // characterized: `<<` with an inline mapping holds no anchor or alias, so
         // it passes the guard.
-        // characterized (serde-saphyr): server.yaml is read as a configuration
-        // file, where a merge key is refused as such; it was an unknown field
-        // of the `loki` mapping. Refused either way.
+        // characterized: server.yaml is read as a configuration file, where a merge
+        // key is refused as such.
         let e =
             LokiSection::from_server_yaml("loki:\n  <<: {url: http://loki:3100}\n").unwrap_err();
         assert!(e.to_string().contains("merge key"), "{e}");

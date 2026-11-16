@@ -294,7 +294,12 @@ struct RawPolicyConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SharedSection {
+    // A bare `all:` or `nodes:` is its default, as an absent one is. The
+    // allowance lists inside an entry are the wire type's and must be given
+    // a value.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     all: AllowanceFields,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     nodes: std::collections::BTreeMap<String, AllowanceFields>,
 }
 
@@ -1933,8 +1938,8 @@ mod yaml_characterization {
             assert!(!c.for_op("compose.up", None).require_reason, "{y:?}");
             assert!(!c.principals().is_configured(), "{y:?}");
         }
-        // characterized (serde-saphyr): a bare document end marker with no
-        // document is an empty document, the defaults (it was a syntax error).
+        // characterized: a bare document end marker with no document is an empty
+        // document, the defaults.
         let c = ok("...\n");
         assert!(c.ops.is_empty() && c.projects.is_empty());
         // A trailing `...` after a document is fine.
@@ -1943,8 +1948,7 @@ mod yaml_characterization {
 
     #[test]
     fn a_document_that_is_not_a_map_is_refused() {
-        // characterized (serde-saphyr): worded `expected mapping`, not
-        // `invalid type`
+        // characterized: worded `expected mapping`
         for y in ["[]\n", "foo\n", "3\n"] {
             assert!(err(y).contains("expected mapping"), "{y:?}");
         }
@@ -1990,16 +1994,14 @@ mod yaml_characterization {
         }
         // characterized: the YAML 1.1 words (`yes`, `Yes`, `on`) are
         // strings, so a bool field refuses them.
-        // characterized (serde-saphyr): worded `invalid boolean`, not
-        // `invalid type ... expected a boolean`
+        // characterized: worded `invalid boolean`
         for v in ["yes", "Yes", "on", "\"yes\"", "1"] {
             let e = err(&format!("default:\n  require_reason: {v}\n"));
             assert!(e.contains("invalid boolean"), "{v}: {e}");
         }
         let e = err("ops:\n  g: {require_reason: yes}\n");
         assert!(e.contains("invalid boolean"), "{e}");
-        // characterized (serde-saphyr): a quoted boolean is read into the
-        // typed field (it was a type error)
+        // characterized: a quoted boolean is read into the typed field
         assert!(
             ok("default:\n  require_reason: \"true\"\n")
                 .for_op("compose.up", None)
@@ -2015,7 +2017,7 @@ mod yaml_characterization {
             "default: foo\n",
             "ops:\n  compose.up: 3\n",
         ] {
-            // characterized (serde-saphyr): worded `expected mapping`
+            // characterized: worded `expected mapping`
             assert!(err(y).contains("expected mapping"), "{y:?}");
         }
     }
@@ -2024,9 +2026,8 @@ mod yaml_characterization {
     fn a_null_section_is_its_default() {
         // characterized: a key with no value (`ops:`) leaves the section at
         // its default.
-        // characterized (serde-saphyr): so does an explicit `~` (it was
-        // refused as a unit value): the library reads both as null, and a
-        // section field reads null as its default
+        // characterized: so does an explicit `~`: the library reads both as null, and
+        // a section field reads null as its default
         // (`hlctrl_priv::yaml::null_default`).
         for y in [
             "default:\n",
@@ -2040,10 +2041,31 @@ mod yaml_characterization {
         ] {
             ok(y);
         }
-        // characterized (serde-saphyr): a null entry of the `projects` map is
-        // refused, bare or `~` (a bare one was the default project policy)
+        // characterized: a null entry of the `projects` map is refused, bare or `~`
         for y in ["projects:\n  p:\n", "projects:\n  p: ~\n"] {
             assert!(err(y).contains("expected mapping"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_shared_section_key_loads_as_the_default() {
+        for y in [
+            "shared:\n",
+            "shared:\n  all:\n",
+            "shared:\n  nodes:\n",
+            "shared:\n  all:\n  nodes:\n",
+            "shared:\n  all: ~\n  nodes: ~\n",
+        ] {
+            ok(y);
+        }
+        // an allowance list inside an entry must be given a value, as must a
+        // node's entry itself
+        for y in [
+            "shared:\n  all:\n    networks:\n",
+            "shared:\n  all:\n    networks: ~\n",
+            "shared:\n  nodes:\n    n1:\n",
+        ] {
+            let _ = err(y);
         }
     }
 
@@ -2075,10 +2097,9 @@ mod yaml_characterization {
         ] {
             assert!(ok(y).ops.contains_key(key), "{y:?}");
         }
-        // characterized (serde-saphyr): a null key is refused (it was the
-        // text `~`)
+        // characterized: a null key is refused
         assert!(err("ops:\n  ~: {}\n").contains("null is not allowed"));
-        // characterized (serde-saphyr): worded `expected string scalar`
+        // characterized: worded `expected string scalar`
         assert!(err("ops:\n  ? [a]\n  : {}\n").contains("expected string scalar"));
     }
 
@@ -2146,7 +2167,7 @@ mod yaml_characterization {
     fn principals_section_errors_are_reported_through_the_file() {
         let e = err("principals:\n  clients: {boss: nope}\n");
         assert!(e.contains("is not an entry"), "{e}");
-        // characterized (serde-saphyr): a `clients` that is not a mapping is
+        // characterized: a `clients` that is not a mapping is
         // worded `expected mapping`
         for y in [
             "principals:\n  clients: [a]\n",
@@ -2165,8 +2186,8 @@ mod yaml_characterization {
         let e = err("principals:\n  clients:\n    boss: owner\n    boss: owner\n");
         assert!(e.contains("duplicate"), "{e}");
         let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
-        // characterized (serde-saphyr): worded `invalid boolean`; a quoted
-        // `"true"` is now read as the boolean (it was refused here)
+        // characterized: worded `invalid boolean`; a quoted `"true"` is read as the
+        // boolean
         let e = err(&format!(
             "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: yes}}}}\n"
         ));

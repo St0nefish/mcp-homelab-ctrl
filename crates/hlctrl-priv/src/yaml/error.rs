@@ -39,6 +39,17 @@ pub enum Error {
         "bad merge at line {line}, column {column}: merging needs a mapping or a list of mappings"
     )]
     BadMerge { line: u64, column: u64 },
+    /// A raw NEL (U+0085), U+2028 or U+2029 in a document read (see
+    /// [`super::scan::Rules::line_separators`]). `code_point` is the
+    /// character's scalar value; the text around it is never quoted.
+    #[error(
+        "raw U+{code_point:04X} at line {line}, column {column}: compose reads it as a line break; write it as an escape in a double-quoted string"
+    )]
+    LineSeparator {
+        code_point: u32,
+        line: u64,
+        column: u64,
+    },
     /// The document has no content (empty, whitespace, comments, or a bare
     /// `---`) and the target needs one.
     #[error("empty YAML document")]
@@ -64,7 +75,8 @@ impl Error {
             Error::Tag { line, .. }
             | Error::AmbiguousNumber { line, .. }
             | Error::IntOutOfRange { line, .. }
-            | Error::BadMerge { line, .. } => Some(*line),
+            | Error::BadMerge { line, .. }
+            | Error::LineSeparator { line, .. } => Some(*line),
             Error::Empty | Error::Encoding(_) | Error::Data(_) | Error::Emit(_) => None,
         }
     }
@@ -77,7 +89,8 @@ impl Error {
             Error::Tag { column, .. }
             | Error::AmbiguousNumber { column, .. }
             | Error::IntOutOfRange { column, .. }
-            | Error::BadMerge { column, .. } => Some(*column),
+            | Error::BadMerge { column, .. }
+            | Error::LineSeparator { column, .. } => Some(*column),
             Error::Empty | Error::Encoding(_) | Error::Data(_) | Error::Emit(_) => None,
         }
     }

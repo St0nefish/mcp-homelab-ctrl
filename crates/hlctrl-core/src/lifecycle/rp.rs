@@ -592,9 +592,8 @@ networks:
     fn a_tagged_networks_value_is_not_a_list_or_a_mapping() {
         // characterized: a custom tag (`!reset`, `!override`) on the networks
         // value makes the edit refused.
-        // characterized (serde-saphyr): the value is read as the list it holds,
-        // and the text check refuses the tagged key line (it is not block
-        // style), where the tagged value was "neither a list nor a mapping".
+        // characterized: the value is read as the list it holds, and the text check
+        // refuses the tagged key line (it is not block style).
         for tag in ["!reset", "!override", "!custom"] {
             let before = format!(
                 "services:\n  traefik:\n    image: t\n    networks: {tag}\n      - net-a\n"

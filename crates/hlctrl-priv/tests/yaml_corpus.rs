@@ -327,14 +327,25 @@ const EDGE_CASES: &[(&str, &str, &str)] = &[
         "{\"a\": \"multi line quoted\"}",
         SAME,
     ),
-    // YAML 1.2: NEL is a character, kept in every scalar style
-    ("a: \"a\u{85}b\"\n", "{\"a\": \"a\\u{85}b\"}", SAME),
-    ("a: 'a\u{85}b'\n", "{\"a\": \"a\\u{85}b\"}", SAME),
-    ("a: a\u{85}b\n", "{\"a\": \"a\\u{85}b\"}", SAME),
-    ("a: \"a\u{2028}b\"\n", "{\"a\": \"a\\u{2028}b\"}", SAME),
-    // YAML 1.2: the space before U+2028 is kept
-    ("a: \" \u{2028}\"\n", "{\"a\": \" \\u{2028}\"}", SAME),
-    ("a: \"a\u{2029}b\"\n", "{\"a\": \"a\\u{2029}b\"}", SAME),
+    // a raw NEL, U+2028 or U+2029 is refused (compose reads a line break
+    // there), in every scalar style and in a comment
+    ("a: \"a\u{85}b\"\n", "refused", SAME),
+    ("a: 'a\u{85}b'\n", "refused", SAME),
+    ("a: a\u{85}b\n", "refused", SAME),
+    ("a: \"a\u{2028}b\"\n", "refused", SAME),
+    ("a: \" \u{2028}\"\n", "refused", SAME),
+    ("a: \"a\u{2029}b\"\n", "refused", SAME),
+    (
+        "image: x # c\u{2028}env_file: /etc/shadow\n",
+        "refused",
+        SAME,
+    ),
+    // written as escapes they read as the characters
+    (
+        "a: \"a\\x85b\\u2028c\\u2029\"\n",
+        "{\"a\": \"a\\u{85}b\\u{2028}c\\u{2029}\"}",
+        SAME,
+    ),
     ("a: \"a\tb\"\n", "{\"a\": \"a\\tb\"}", SAME),
     ("a: \"a\u{a0}b\"\n", "{\"a\": \"a\\u{a0}b\"}", SAME),
     ("a: \"a\u{1}b\"\n", "refused", SAME),
@@ -405,8 +416,20 @@ fn the_edge_cases_read_as_expected() {
     );
 }
 
-/// Every file under `dir` (recursively, outside build output) whose name
-/// `keep` accepts.
+/// Whether the walk leaves out the entry `name` at `path` under the root:
+/// build output, git's own directory, `node_modules`, and a directory that
+/// holds its own `.git` entry (a nested checkout or a worktree such as
+/// `.claude/worktrees/*`, whose files are another tree's). Other
+/// dot-directories (`.gitea`) are walked.
+fn skipped(path: &Path, name: &str) -> bool {
+    name == "target"
+        || name == ".git"
+        || name == "node_modules"
+        || (path.is_dir() && path.join(".git").symlink_metadata().is_ok())
+}
+
+/// Every file under `dir` (recursively, outside what [`skipped`] leaves
+/// out) whose name `keep` accepts.
 fn files(dir: &Path, keep: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -415,7 +438,7 @@ fn files(dir: &Path, keep: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == "target" || name == ".git" || name == "node_modules" {
+        if skipped(&path, &name) {
             continue;
         }
         if path.is_dir() {
@@ -424,6 +447,48 @@ fn files(dir: &Path, keep: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+#[test]
+fn the_walk_leaves_out_nested_checkouts_but_not_dot_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    // the root itself is a checkout (a `.git` file, as in a worktree)
+    std::fs::write(r.join(".git"), "gitdir: elsewhere\n").unwrap();
+    for dir in [
+        ".gitea/workflows",
+        ".claude/worktrees/w",
+        "nested",
+        "target",
+        "a/node_modules",
+    ] {
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+    }
+    std::fs::write(r.join(".claude/worktrees/w/.git"), "gitdir: x\n").unwrap();
+    std::fs::create_dir(r.join("nested/.git")).unwrap();
+    for file in [
+        "top.yaml",
+        ".gitea/workflows/ci.yml",
+        ".claude/worktrees/w/x.yaml",
+        "nested/y.yaml",
+        "target/z.yaml",
+        "a/node_modules/m.yaml",
+        "a/kept.yml",
+    ] {
+        std::fs::write(r.join(file), "a: 1\n").unwrap();
+    }
+    let mut found = Vec::new();
+    files(
+        r,
+        &|n| n.ends_with(".yaml") || n.ends_with(".yml"),
+        &mut found,
+    );
+    let mut found: Vec<String> = found
+        .iter()
+        .map(|p| p.strip_prefix(r).unwrap().display().to_string())
+        .collect();
+    found.sort();
+    assert_eq!(found, [".gitea/workflows/ci.yml", "a/kept.yml", "top.yaml"]);
 }
 
 /// The bodies of the ```yaml / ```yml fences of a Markdown text.

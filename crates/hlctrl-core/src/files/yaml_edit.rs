@@ -348,12 +348,15 @@ pub fn verify(before: &str, after: &str, expected: &Value) -> std::result::Resul
     if &got != expected || hlctrl_priv::yaml_guard::find_anchor_or_alias(after).is_some() {
         return Err(Mismatch::Differs);
     }
-    let was = hlctrl_priv::yaml::scan::tag_sites(before);
-    let now = hlctrl_priv::yaml::scan::tag_sites(after);
-    let added = now.iter().any(|s| !was.contains(s));
-    let lost = was
-        .iter()
-        .any(|s| s.exists_in(expected) && !now.contains(s));
+    use std::collections::HashSet;
+    let was: HashSet<_> = hlctrl_priv::yaml::scan::tag_sites(before)
+        .into_iter()
+        .collect();
+    let now: HashSet<_> = hlctrl_priv::yaml::scan::tag_sites(after)
+        .into_iter()
+        .collect();
+    let added = !now.is_subset(&was);
+    let lost = was.difference(&now).any(|s| s.exists_in(expected));
     if added || lost {
         return Err(Mismatch::Differs);
     }
@@ -454,6 +457,35 @@ mod tests {
             verify("", "a: [\n", &expected),
             Err(Mismatch::Unparsable(_))
         ));
+    }
+
+    /// The tag comparison is set-based and a tag's node is looked up by key,
+    /// so a text with tens of thousands of tagged nodes verifies in
+    /// milliseconds.
+    #[test]
+    fn verify_of_many_tagged_nodes_is_quick_and_still_exact() {
+        const N: usize = 20_000;
+        let mut before = String::from("m:\n");
+        let mut untagged = String::from("m:\n");
+        for i in 0..N {
+            before.push_str(&format!("  k{i}: !reset [x]\n"));
+            untagged.push_str(&format!("  k{i}: [x]\n"));
+        }
+        let expected = expect(&before);
+        assert_eq!(verify(&before, &before, &expected), Ok(()));
+        // every tag dropped from a node that is still there
+        assert_eq!(
+            verify(&before, &untagged, &expected),
+            Err(Mismatch::Differs)
+        );
+        // one tag dropped, the last one
+        let one = before.replacen(&format!("k{}: !reset", N - 1), &format!("k{}:", N - 1), 1);
+        assert_eq!(verify(&before, &one, &expected), Err(Mismatch::Differs));
+        // a tag added
+        assert_eq!(
+            verify(&untagged, &before, &expected),
+            Err(Mismatch::Differs)
+        );
     }
 
     fn expect(text: &str) -> Value {
@@ -562,8 +594,8 @@ mod tests {
     #[test]
     fn verify_tagged_values_are_not_the_plain_value() {
         // characterized: an edit that adds or drops a custom tag differs.
-        // characterized (serde-saphyr): the parsed value holds no tag, so this
-        // is the tag check on the texts, not the value comparison.
+        // characterized: the parsed value holds no tag, so this is the tag check on
+        // the texts, not the value comparison.
         assert_eq!(
             verify("a: x\n", "a: !custom x\n", &expect("a: x\n")),
             Err(Mismatch::Differs)

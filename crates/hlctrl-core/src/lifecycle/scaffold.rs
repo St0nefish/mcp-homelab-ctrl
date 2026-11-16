@@ -65,7 +65,7 @@ pub struct ScaffoldService {
     #[serde(default)]
     pub probe: bool,
     /// Ports published on the node's `lan_ip` (the node needs one).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub publish: Vec<PublishPort>,
     /// Behind traefik, on the project's `net-rp-<slug>` (a scaffold needs
     /// `route`; an added service the project's own `net-rp-*` network).
@@ -84,26 +84,26 @@ pub struct ScaffoldService {
     /// Environment variables, `NAME: value` (`[A-Za-z_][A-Za-z0-9_]*`, one
     /// line each). A secret belongs in the project's `secrets/`
     /// (homelab_secret_set, homelab_secret_wire), not here.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub environment: BTreeMap<String, String>,
     /// More networks to join, by their key in the project's top-level
     /// `networks` (or one this call declares). A scaffold joins each as an
     /// external network.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub networks: Vec<String>,
     /// The restart policy (default `unless-stopped`).
     #[serde(default)]
     pub restart: Option<Restart>,
     /// Services of the project it starts after.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub depends_on: Vec<String>,
     /// Mounts beyond its data directories: a named volume by its key, or an
     /// absolute host path (a bind). A relative path is refused: a directory
     /// of the project is a `data` entry.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub mounts: Vec<MountSpec>,
     /// Labels, `key: value` (one line each).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub labels: BTreeMap<String, String>,
     /// Mark the service temporary (label `hlctrl.temporary: "true"`), for
     /// a service meant to be removed again.
@@ -204,10 +204,17 @@ fn invalid(m: impl Into<String>) -> HlError {
     HlError::InvalidInput { message: m.into() }
 }
 
-/// The text the comment-borne fields may hold: one line, no control
-/// character, not blank, at most `max` bytes.
+/// A control character (C0, DEL, C1, NEL among them) or U+2028/U+2029,
+/// which compose's YAML parser reads as a line break and a document read
+/// refuses raw.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// The text the comment-borne fields may hold: one line (no control
+/// character, U+2028 or U+2029), not blank, at most `max` bytes.
 pub(crate) fn one_line(what: &str, s: &str, max: usize) -> Result<()> {
-    let ok = !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+    let ok = !s.trim().is_empty() && s.len() <= max && !s.chars().any(breaks_a_line);
     if ok {
         Ok(())
     } else {
@@ -226,9 +233,10 @@ pub(crate) fn literal(s: &str) -> String {
 }
 
 /// A caller's value written quoted and literal ([`literal`]): one line (it
-/// may be blank), no control character, at most `max` bytes.
+/// may be blank), no control character, U+2028 or U+2029, at most `max`
+/// bytes.
 pub(crate) fn quoted_value(what: &str, s: &str, max: usize) -> Result<String> {
-    if s.len() > max || s.chars().any(char::is_control) {
+    if s.len() > max || s.chars().any(breaks_a_line) {
         return Err(invalid(format!(
             "{what} must be one line, at most {max} bytes"
         )));
@@ -794,6 +802,20 @@ mod tests {
             image_healthchecks: Default::default(),
             image_tools: Default::default(),
         }
+    }
+
+    /// A Unicode line break (NEL, U+2028, U+2029) is refused in a caller's
+    /// one-line field and quoted value, as a control character is: compose
+    /// would break the line there.
+    #[test]
+    fn unicode_line_breaks_are_refused_in_caller_values() {
+        for sep in ['\u{85}', '\u{2028}', '\u{2029}', '\u{1b}'] {
+            let s = format!("a{sep}b");
+            assert!(one_line("x", &s, 100).is_err(), "{sep:?}");
+            assert!(quoted_value("x", &s, 100).is_err(), "{sep:?}");
+        }
+        one_line("x", "a\u{a0}b", 100).unwrap();
+        quoted_value("x", "a\u{a0}b", 100).unwrap();
     }
 
     /// A caller's environment, label, command and healthcheck values are

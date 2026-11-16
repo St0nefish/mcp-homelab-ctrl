@@ -123,7 +123,7 @@ pub struct DataSpec {
     pub read_only: bool,
     /// ZFS properties beyond the inherited ones (`dataset` on ZFS only), as
     /// `homelab_project_create` takes them.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub props: BTreeMap<String, String>,
     /// The owner of the directory, dataset or subvolume made (a name or a
     /// numeric id), as `homelab_project_create` takes it.
@@ -136,7 +136,7 @@ pub struct DataSpec {
     #[serde(default)]
     pub mode: Option<String>,
     /// Files written into it before the service starts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub files: Vec<SeedFile>,
 }
 
@@ -190,11 +190,11 @@ pub struct ServiceCreateReq {
 #[serde(deny_unknown_fields)]
 pub struct ServiceDef {
     pub service: ScaffoldService,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub networks: Vec<NetworkDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub volumes: Vec<VolumeDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub data: Vec<DataSpec>,
     #[serde(default)]
     pub start: bool,
@@ -1506,7 +1506,25 @@ fn joined_nets(block: &Block) -> Vec<String> {
 /// in the project's main file. The fragment then renders on its own, and
 /// merging it into the main file changes nothing: a copy of a declaration is
 /// the same declaration.
-fn copied_block(file: &str, key: &str, def: &Yaml) -> Result<Block> {
+///
+/// `source` is the main file's text, where `def` was read from as the
+/// top-level `networks.<key>`. The value holds no tag, so a declaration
+/// with a custom tag in it (`!reset`, `!override`, on the key or any node
+/// beneath) is refused rather than copied without it.
+fn copied_block(file: &str, key: &str, def: &Yaml, source: &str) -> Result<Block> {
+    let prefix = [format!("s{:?}", "networks"), format!("s{key:?}")];
+    if let Some(site) = hlctrl_priv::yaml::scan::tag_sites(source)
+        .into_iter()
+        .find(|s| s.path.starts_with(&prefix))
+    {
+        return Err(edit_by_hand(
+            file,
+            format!(
+                "the declaration of network {key} holds the tag {}, which a copy would drop",
+                site.tag
+            ),
+        ));
+    }
     let lines = match def {
         Yaml::Null => vec![format!("{key}: {{}}")],
         Yaml::Mapping(m) if m.is_empty() => vec![format!("{key}: {{}}")],
@@ -1663,7 +1681,7 @@ async fn plan_fragment(
         .into_iter()
         .filter(|k| !nets.iter().any(|n| n.key == *k))
         .filter_map(|k| declared_nets.get(&k).cloned().map(|d| (k, d)))
-        .map(|(k, d)| copied_block(&resolved.path, &k, &d))
+        .map(|(k, d)| copied_block(&resolved.path, &k, &d, &p.text))
         .collect::<Result<Vec<_>>>()?;
     let mut frag_nets = nets.to_vec();
     frag_nets.extend(copied);
@@ -4822,7 +4840,7 @@ mod tests {
         let def = yaml(
             "name: front\ndriver: bridge\nipam:\n  config:\n    - subnet: 10.0.0.0/24\n      gateway: 10.0.0.1\nlabels:\n  a: '1'\n  b: 'on'\ninternal: true\n",
         );
-        let b = copied_block("f", "front", &def).unwrap();
+        let b = copied_block("f", "front", &def, "").unwrap();
         // characterized: sequences are not indented under their key, so a block
         // is "key:\n" + the serializer's own lines, each indented by two.
         assert_eq!(
@@ -4834,7 +4852,7 @@ mod tests {
                 "  ipam:",
                 "    config:",
                 "    - subnet: 10.0.0.0/24",
-                // characterized (serde-saphyr): a dotted number, `1` and the
+                // characterized: a dotted number, `1` and the
                 // YAML 1.1 boolean `on` are double-quoted.
                 "      gateway: \"10.0.0.1\"",
                 "  labels:",
@@ -4849,7 +4867,7 @@ mod tests {
     #[test]
     fn copied_block_of_an_empty_declaration_is_an_empty_flow_mapping() {
         let def = yaml("n: {}\n").get("n").cloned().unwrap();
-        let b = copied_block("f", "n", &def).unwrap();
+        let b = copied_block("f", "n", &def, "").unwrap();
         assert_eq!(b.lines, ["n: {}"]);
     }
 
@@ -4860,7 +4878,7 @@ mod tests {
         for text in ["n:\n", "n: ~\n"] {
             let def = yaml(text).get("n").cloned().unwrap();
             assert!(def.is_null());
-            let e = copied_block("f", "n", &def).unwrap_err();
+            let e = copied_block("f", "n", &def, "").unwrap_err();
             assert_eq!(
                 crate::error::envelope(&e)["rule"],
                 "lifecycle:edit_by_hand",
@@ -4873,7 +4891,7 @@ mod tests {
     fn copied_block_refuses_a_declaration_that_is_not_a_mapping() {
         for text in ["n: [a]\n", "n: 3\n", "n: text\n", "n: true\n"] {
             let def = yaml(text).get("n").cloned().unwrap();
-            let e = copied_block("f", "n", &def).unwrap_err();
+            let e = copied_block("f", "n", &def, "").unwrap_err();
             assert_eq!(
                 crate::error::envelope(&e)["rule"],
                 "lifecycle:edit_by_hand",
@@ -4887,9 +4905,8 @@ mod tests {
         let def = yaml(
             "a: 'on'\nb: 'yes'\nc: '0644'\nd: '1.0'\ne: 'null'\nf: 'true'\ng: ''\nh: 'a: b'\ni: ' x'\nj: 7\nk: 1.5\nl: false\nm: null\n",
         );
-        let b = copied_block("f", "n", &def).unwrap();
-        // characterized (serde-saphyr): every one is double-quoted, `on` and
-        // `yes` included (they were plain).
+        let b = copied_block("f", "n", &def, "").unwrap();
+        // characterized: every one is double-quoted, `on` and `yes` included.
         assert_eq!(
             b.lines,
             [
@@ -4915,8 +4932,8 @@ mod tests {
     #[test]
     fn copied_block_keeps_key_order_and_empty_collections() {
         let def = yaml("z: 1\na: {}\nm: []\nb:\n  y: {}\n");
-        let b = copied_block("f", "n", &def).unwrap();
-        // characterized (serde-saphyr): the key `y` (a YAML 1.1 boolean) is
+        let b = copied_block("f", "n", &def, "").unwrap();
+        // characterized: the key `y` (a YAML 1.1 boolean) is
         // quoted.
         assert_eq!(
             b.lines,
@@ -4933,9 +4950,34 @@ mod tests {
     }
 
     #[test]
+    fn copied_block_refuses_a_declaration_holding_a_custom_tag() {
+        for (source, tag) in [
+            (
+                "services: {}\nnetworks:\n  n:\n    labels: !reset {a: b}\n",
+                "!reset",
+            ),
+            ("networks:\n  n: !override\n    name: n\n", "!override"),
+            ("networks:\n  !reset n:\n    name: n\n", "!reset"),
+        ] {
+            let def = yaml(source)["networks"]["n"].clone();
+            let e = copied_block("f", "n", &def, source).unwrap_err();
+            assert_eq!(
+                crate::error::envelope(&e)["rule"],
+                "lifecycle:edit_by_hand",
+                "{source:?}"
+            );
+            assert!(e.to_string().contains(tag), "{e}");
+        }
+        // a tag elsewhere in the file does not stop the copy
+        let source = "networks:\n  n:\n    name: n\n  m: !reset {}\nservices:\n  w:\n    labels: !reset []\n";
+        let def = yaml(source)["networks"]["n"].clone();
+        copied_block("f", "n", &def, source).unwrap();
+    }
+
+    #[test]
     fn copied_block_of_a_multiline_string_uses_a_literal_block() {
         let def = yaml("d: \"one\\ntwo\\n\"\n");
-        let b = copied_block("f", "n", &def).unwrap();
+        let b = copied_block("f", "n", &def, "").unwrap();
         assert_eq!(b.lines, ["n:", "  d: |", "    one", "    two"]);
         assert_eq!(b.value, def);
     }
@@ -4945,7 +4987,7 @@ mod tests {
         let def = yaml(
             "image: nginx:latest\nports:\n  - \"80:80\"\ncommand: [\"sh\", \"-c\", \"echo hi\"]\nenvironment:\n  A: b\n  N: 1\n  F: false\nhealthcheck:\n  test: [\"CMD\", \"true\"]\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: \"0644\"\nenabled: \"true\"\nversion: \"1.0\"\nnote: \"null\"\n",
         );
-        // characterized (serde-saphyr): double quotes, and the key `N` (a YAML
+        // characterized: double quotes, and the key `N` (a YAML
         // 1.1 boolean) is quoted.
         assert_eq!(
             yaml_text(&def),
@@ -4967,8 +5009,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Tags are not refused by the guard and are kept in the value.
+        // A tag is not refused by the guard; the value holds the tagged
+        // node without its tag.
         let y = parse_for_edit("f", "a: !custom x\nb: 1\n").unwrap();
+        assert_eq!(y.get("a").and_then(Yaml::as_str), Some("x"));
         assert_eq!(y.get("b").and_then(Yaml::as_u64), Some(1));
         // The refusals all name the file and say to edit by hand.
         for text in [
@@ -5080,6 +5124,32 @@ mod tests {
     }
 
     #[test]
+    fn service_def_bare_list_and_map_keys_load_as_the_default() {
+        let d = ServiceDef::parse(
+            "service:\n  name: web\n  image: nginx\n  healthcheck: 'true'\n  publish:\n  environment:\n  networks:\n  depends_on:\n  mounts:\n  labels:\nnetworks:\nvolumes:\ndata:\n  - name: d\n    mount: /d\n    props:\n    files:\n",
+        )
+        .unwrap();
+        let s = &d.service;
+        assert!(s.publish.is_empty() && s.environment.is_empty() && s.networks.is_empty());
+        assert!(s.depends_on.is_empty() && s.mounts.is_empty() && s.labels.is_empty());
+        assert!(d.networks.is_empty() && d.volumes.is_empty());
+        assert!(d.data[0].props.is_empty() && d.data[0].files.is_empty());
+        // a JSON null reads the same
+        let j = ServiceDef::parse(
+            "{\"service\": {\"name\": \"web\", \"image\": \"nginx\", \"healthcheck\": \"true\", \"labels\": null}, \"networks\": null}",
+        )
+        .unwrap();
+        assert!(j.service.labels.is_empty() && j.networks.is_empty());
+        // a null where an entry of a list is wanted is still refused
+        assert!(
+            ServiceDef::parse(
+                "service: {name: web, image: nginx, healthcheck: 'true'}\nnetworks: [~]\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn service_def_scalars_read_as_their_spelling_in_string_fields() {
         // characterized: a bare number where a string is wanted keeps its text,
         // but a bare number or boolean where an untagged enum is wanted is refused
@@ -5125,8 +5195,7 @@ mod tests {
             // characterized: only `true` and `false` are booleans; a null is refused too.
             assert!(r.is_err(), "start: {b}");
         }
-        // characterized (serde-saphyr): a typed boolean ignores quoting, so a
-        // quoted `'true'` is `true`, where it was refused.
+        // characterized: a typed boolean ignores quoting, so a quoted `'true'` is `true`.
         let d = ServiceDef::parse(
             "service: {name: web, image: nginx, healthcheck: 'true'}\nstart: 'true'\n",
         )
