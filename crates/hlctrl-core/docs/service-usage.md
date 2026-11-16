@@ -691,6 +691,17 @@ name, judged here.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered
   config, a service gated by `profiles:` included.
+- `homelab_compose_remove` `rm` narrows to what you named, for both callers (the
+  `homelab_compose_remove` tool and `hlctrl compose rm`): naming one service removes
+  that service's stopped containers only, naming a container removes its service's,
+  and naming the project removes the whole project's. An explicit `services` list
+  wins over that. `down` and `rmi` are per project and always were: they stop and
+  remove the project's containers (and, for `rmi`, its images), whatever the name you
+  gave matched. Every answer carries `target` — the project, how your name matched
+  (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
+  never a guess. A service the compose file no longer defines (an orphan container that
+  still carries its labels) is `not_found`: `homelab_service_remove` takes a service
+  the file defines, and an orphan is removed on the node.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with

@@ -63,8 +63,8 @@ use hlctrl_core::types::{LogsResult, LogsSource};
 use hlctrl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
-    ComposeOp, TargetSelection, build_targets, fetch_yaml_for_targets, op_name, op_to_cmd,
-    render_event,
+    ComposeOp, Resolved, TargetSelection, build_targets, fetch_yaml_for_targets, op_name,
+    op_to_cmd, render_event, target_line,
 };
 
 // ---------------------------------------------------------------------------
@@ -1526,7 +1526,7 @@ async fn run_compose_cmd(
     // ------------------------------------------------------------------
     // Step 1: Build targets
     // ------------------------------------------------------------------
-    let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
+    let Resolved { targets, matched } = build_targets(runner.as_ref(), inv, cfg, &selection, op)
         .await
         .context("failed to build compose targets")?;
     let targets: Vec<_> = targets
@@ -1674,6 +1674,22 @@ async fn run_compose_cmd(
     // Headless:  --no-tui or not a tty.
     let use_tui = !json_mode && !no_tui && std::io::stdout().is_terminal();
     let use_json = json_mode || matches!(out, OutputFormat::Json);
+
+    // A removal says how its name matched and what it therefore acts on,
+    // before anything runs: `rm web` of a multi-service project is not the
+    // whole project, and the operator sees that here (#356).
+    if let Some(m) = &matched {
+        if use_json {
+            match serde_json::to_string(&serde_json::json!({ "target": m })) {
+                Ok(line) => println!("{line}"),
+                Err(e) => eprintln!("json serialize error: {e}"),
+            }
+        } else if use_tui {
+            eprintln!("{}", target_line(op_name(op), m));
+        } else {
+            println!("{}", target_line(op_name(op), m));
+        }
+    }
 
     let runner_dyn: Arc<dyn hlctrl_core::ssh::SshRunner> = runner;
     let targets_clone = targets.clone();

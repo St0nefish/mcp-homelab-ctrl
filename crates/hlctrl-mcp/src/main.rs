@@ -148,6 +148,7 @@ use hlctrl_core::{
     ssh_pool::SessionPool,
 };
 
+use hlctrl_core::discovery;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
@@ -2619,7 +2620,10 @@ struct ComposeLifecycleParams {
 /// Parameters for the `homelab_compose_remove` write tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeRemoveParams {
-    /// Service name whose compose project to remove from.
+    /// Service name whose compose project to remove from. `rm` of a service
+    /// (or a container) removes that service's stopped containers only; `rm`
+    /// of the project's own name, and every `down` and `rmi`, act on the whole
+    /// project. The answer's `target` says how this name matched.
     service: String,
     /// Restrict to a single node (required if service runs on multiple nodes).
     #[serde(default)]
@@ -2629,7 +2633,8 @@ struct ComposeRemoveParams {
     /// all images of the project's services.
     operation: ComposeRemoveOperation,
     /// Limit `rm` to these services of the compose project (optional; default
-    /// every service). Refused for `down` and `rmi`, which always act on the
+    /// the one service `service` names, or the whole project when it names the
+    /// project). Refused for `down` and `rmi`, which always act on the
     /// whole project. At most 64; no wildcards.
     #[serde(default)]
     services: Vec<String>,
@@ -5725,13 +5730,17 @@ impl HomelabServer {
                        `down` (op compose.down) runs `docker compose down`: it stops and removes \
                        the project's containers and networks; images and volumes are kept; it \
                        refuses `services`. operation `rm` (op compose.rm) \
-                       runs `docker compose rm -f`: it removes STOPPED containers (all of the \
-                       project's, or only the named `services`; named services with no \
-                       container at all are `ok: false`, `no_matching_containers`) and keeps \
-                       volumes. operation \
+                       runs `docker compose rm -f`: it removes STOPPED containers. Naming one \
+                       service (or one container) as `service` narrows `rm` to that service \
+                       alone; naming `services` narrows to those; naming the project removes \
+                       the whole project's. A narrowed or named service with no container at \
+                       all is `ok: false`, `no_matching_containers`, and one the project's \
+                       compose file does not define is `not_found`. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
                        the project's containers, networks AND all images of its services (a \
                        superset of `down`); named volumes are kept; `services` is not accepted. \
+                       Every answer carries `target`: the project it resolved to, how the name \
+                       matched (`project`, `service` or `container`) and what `rm` narrowed to. \
                        Images come back only by a later pull or rebuild. A reason is \
                        auto-logged as a changelog entry on success. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
@@ -6814,6 +6823,32 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
+        // ---- Step 3b: how the name matched, and what `rm` narrows to ----
+        //
+        // Only `homelab_compose_remove` reaches these three verbs —
+        // `homelab_compose`'s schema has none of them — so this is that tool's
+        // path. Every answer says how the caller's name matched the project it
+        // resolved to, and `rm` of a service removes that service's stopped
+        // containers rather than the whole project's (#356). The caller's own
+        // `services` wins; `down` and `rmi` echo the match and stay on the
+        // whole project, as they always did.
+        let is_remove = matches!(
+            p.operation,
+            ComposeOperation::Down | ComposeOperation::Rm | ComposeOperation::Rmi
+        );
+        let narrowed = matches!(p.operation, ComposeOperation::Rm)
+            .then(|| discovery::narrow_rm_services(&p.service, &auth.project, &p.services))
+            .flatten();
+        let target_match = is_remove
+            .then(|| discovery::TargetMatch::new(&p.service, &auth.project, narrowed.clone()));
+        // The narrowed name is a container's own label, not a name the caller
+        // typed: the same checks still apply before it reaches the helper.
+        if let Some(n) = &narrowed
+            && let Err(e) = hlctrl_compose::model::check_services(n)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+
         // ---- Step 4: the content approval ----
         //
         // An admin's verb that deploys the project's content (`up`,
@@ -6884,6 +6919,7 @@ impl HomelabServer {
                     pull: p.pull,
                 },
                 p.force_recreate,
+                narrowed.as_deref().unwrap_or(&[]),
             )
             .await
         {
@@ -6942,10 +6978,29 @@ impl HomelabServer {
                         "duration_ms": result.duration_ms,
                     });
                     echo_request(&mut body, &p, result.stage);
+                    attach_target(&mut body, target_match.as_ref());
                     return Json(ToolOutput::ok(body));
                 }
                 let mut body = (**error).clone();
                 echo_request(&mut body, &p, result.stage);
+                // A `rm` narrowed to one service that the project's compose
+                // file does not define — an orphan: its container carries the
+                // labels, the file no longer has the service — is the helper's
+                // `not_found`, and nothing this tool runs can remove it. Say
+                // which tool takes a service, and what an orphan needs.
+                if narrowed.is_some()
+                    && body.get("error").and_then(|e| e.as_str()) == Some("not_found")
+                    && let Some(msg) = body.get("message").and_then(|m| m.as_str())
+                {
+                    let msg = msg.to_string();
+                    body["message"] = json!(format!(
+                        "{msg}. The project's compose file does not define that service, so no \
+                         compose verb removes its container: homelab_service_remove takes a \
+                         service the file defines, and an orphan container is removed on the \
+                         node."
+                    ));
+                }
+                attach_target(&mut body, target_match.as_ref());
                 return Json(ToolOutput(body));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
@@ -6987,6 +7042,7 @@ impl HomelabServer {
             );
             // `stage` says whether the separate build or the `up` failed.
             echo_request(&mut body, &p, result.stage);
+            attach_target(&mut body, target_match.as_ref());
             if let Some(r) = &standards {
                 body["standards"] = r.to_value();
             }
@@ -7014,6 +7070,7 @@ impl HomelabServer {
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
         echo_request(&mut body, &p, result.stage);
+        attach_target(&mut body, target_match.as_ref());
         // The run recorded the render it ran in the baseline already (R11);
         // the approved items are added on top, so an item of a service the
         // run did not enable (a profile) is not asked about again either.
@@ -8277,6 +8334,17 @@ fn echo_request(
     if let Some(stage) = stage {
         obj.insert("stage".into(), json!(stage));
     }
+}
+
+/// Put a compose call's `target` on a `homelab_compose_remove` body: how the
+/// caller's name matched the project it resolved to, and what `rm` narrowed to
+/// (#356). Absent for every other tool, and on a body the call could not
+/// resolve a target for.
+fn attach_target(body: &mut Value, m: Option<&discovery::TargetMatch>) {
+    let (Some(m), Some(obj)) = (m, body.as_object_mut()) else {
+        return;
+    };
+    obj.insert("target".into(), json!(m));
 }
 
 /// `body` with `image_status` (which containers `up -d` would put on a new
@@ -12348,6 +12416,212 @@ mod tests {
             .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
             .await;
         assert_eq!(out.0["ok"], true, "{}", out.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // #356: what `homelab_compose_remove` matched, and what `rm` narrows to
+    // -----------------------------------------------------------------------
+
+    /// A `homelab_compose_remove` call naming `service` and no `services`.
+    fn remove_named(
+        operation: ComposeRemoveOperation,
+        service: &str,
+        services: &[&str],
+    ) -> Parameters<ComposeRemoveParams> {
+        Parameters(ComposeRemoveParams {
+            changelog: true,
+            service: service.to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: None,
+        })
+    }
+
+    /// The `compose.run` params a helper recorded.
+    fn compose_runs(h: &hlctrl_core::priv_client::testing::FakeHelper) -> Vec<serde_json::Value> {
+        use hlctrl_priv::proto::method::Method;
+        h.calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect()
+    }
+
+    /// #356: `rm` of a service removes that service's containers, not the
+    /// whole project's. The `compose.run` the helper sees names the one
+    /// service, and the answer says the name matched a service and what the
+    /// run was narrowed to.
+    #[tokio::test]
+    async fn compose_remove_rm_narrows_to_the_service_it_was_asked_for() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "web", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["web"]})],
+            "rm of a service must reach the helper narrowed to that service"
+        );
+    }
+
+    /// #356: `rm` of the project's own name is still the whole project — the
+    /// narrowing is of a service or a container, never of a project — and the
+    /// answer says the name matched the project.
+    #[tokio::test]
+    async fn compose_remove_rm_of_the_project_name_is_the_whole_project() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "myapp", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "project"}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm"})],
+            "rm of the project names no services"
+        );
+    }
+
+    /// #356: `rm` of a container name narrows to that container's service, and
+    /// the answer says the name matched a container.
+    #[tokio::test]
+    async fn compose_remove_rm_of_a_container_narrows_to_its_service() {
+        use hlctrl_priv::proto::docker_ops::{DockerPs, PsFilter};
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![]);
+        let rows = vec![compose_row("myapp", "web")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Name(n) if n.as_str() == "myapp-web" => rows.clone(),
+                // The run's own check that the named service has a container.
+                PsFilter::Project(project) if project.as_str() == "myapp" => rows.clone(),
+                _ => vec![],
+            })
+        });
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "myapp-web", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "container", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["web"]})]
+        );
+    }
+
+    /// #356: `down` and `rmi` echo how the name matched and stay on the whole
+    /// project: only `rm` narrows.
+    #[tokio::test]
+    async fn compose_remove_down_and_rmi_echo_the_target_and_stay_whole_project() {
+        for (op, verb) in [
+            (ComposeRemoveOperation::Down, "down"),
+            (ComposeRemoveOperation::Rmi, "rmi"),
+        ] {
+            let (_d, server, h) = compose_server_fixture();
+            let Json(out) = server
+                .homelab_compose_remove(remove_named(op, "web", &[]))
+                .await;
+            assert_eq!(out.0["ok"], true, "{op:?}: {}", out.0);
+            assert_eq!(
+                out.0["target"],
+                json!({"project": "myapp", "matched_as": "service"}),
+                "{op:?}: {}",
+                out.0
+            );
+            assert_eq!(
+                compose_runs(&h),
+                [json!({"role": "admin", "project": "myapp", "verb": verb})],
+                "{op:?} acts on the whole project"
+            );
+        }
+    }
+
+    /// #356: the caller's own `services` win over the narrowing: the run names
+    /// those, and the answer reports no narrowing.
+    #[tokio::test]
+    async fn compose_remove_named_services_win_over_the_narrowing() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &["db"], None))
+            .await;
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["db"]})],
+            "the caller's list, not the queried service: {}",
+            out.0
+        );
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service"}),
+            "{}",
+            out.0
+        );
+    }
+
+    /// #356: a service the project's compose file does not define (an orphan:
+    /// its container carries the labels) cannot be narrowed to a removal. The
+    /// helper's `not_found` comes back naming the tool that takes a service.
+    #[tokio::test]
+    async fn compose_remove_of_an_unrendered_service_names_service_remove() {
+        use hlctrl_priv::proto::docker_ops::{DockerPs, PsFilter};
+        use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![]);
+        let rows = vec![compose_row("myapp", "old")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "old" => rows.clone(),
+                _ => vec![],
+            })
+        });
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeRun, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::NotFound, "project myapp has no service \"old\"")
+                    .with("target", "old"),
+            )
+        });
+        let server = test_server(dir.path(), Arc::new(h));
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "old", &[]))
+            .await;
+        assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        let message = out.0["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("homelab_service_remove"),
+            "the orphan's answer names the tool that takes a service: {message}"
+        );
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["old"]}),
+            "{}",
+            out.0
+        );
     }
 
     /// A failed build ends the operation before the `up`: the body names the

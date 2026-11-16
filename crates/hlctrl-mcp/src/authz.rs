@@ -2441,6 +2441,11 @@ impl HomelabServer {
     /// project's one result, keyed as the scheduler keys it, with the node
     /// it ran on. `signal` is the signal of a `compose.kill` and `None` for
     /// every other op; any other pairing is refused.
+    ///
+    /// `narrow_to` runs a subset of what was authorized: a whole-project
+    /// authorization narrowed to the one service the caller's name denoted
+    /// (`homelab_compose_remove`'s `rm`, #356). It never widens one: a run
+    /// that already names services refuses it.
     pub(crate) async fn compose_run(
         &self,
         inv: &Inventory,
@@ -2448,6 +2453,7 @@ impl HomelabServer {
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
         build: hlctrl_compose::model::BuildOpts,
         force_recreate: bool,
+        narrow_to: &[String],
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
         if force_recreate && !matches!(auth.op(), "compose.up" | "compose.rebuild") {
@@ -2480,7 +2486,16 @@ impl HomelabServer {
             }
         };
         let m = &auth.project;
-        let services = auth.services.clone();
+        if !narrow_to.is_empty() && !auth.services.is_empty() {
+            return Err(HlError::denied(
+                "internal: a run that already names services cannot be narrowed further",
+            ));
+        }
+        let services = if narrow_to.is_empty() {
+            auth.services.clone()
+        } else {
+            narrow_to.to_vec()
+        };
         let entry = node_entry(inv, &m.node)?;
         let target = hlctrl_compose::model::ComposeTarget::new(
             &m.node,

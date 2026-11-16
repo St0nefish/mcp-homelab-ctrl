@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 
 use futures::future::join_all;
+use serde::{Deserialize, Serialize};
 
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::{
@@ -773,6 +774,99 @@ fn pick_representative(group: Vec<ServiceMatch>) -> ServiceMatch {
                 .then_with(|| a.container.cmp(&b.container))
         })
         .expect("group is never empty")
+}
+
+// ---------------------------------------------------------------------------
+// how a name matched
+// ---------------------------------------------------------------------------
+
+/// How a caller's name matched the location [`resolve_target`] resolved it to.
+///
+/// A compose verb that can act on one service has to know whether the caller
+/// named the project or one thing inside it: `rm web` of project `myapp` means
+/// `web`, and running it on the whole project instead silently widens what was
+/// asked. This is that distinction, and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedAs {
+    /// The name was the compose project's own label.
+    Project,
+    /// The name was one service's compose label.
+    Service,
+    /// The name was a container's name.
+    Container,
+}
+
+/// How a compose call's name matched, and what the call was narrowed to: the
+/// `target` object of a `homelab_compose_remove` answer, and the CLI's echo of
+/// the same. Both ingress paths render this one value, so they cannot drift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetMatch {
+    /// The compose project the call resolved to.
+    pub project: String,
+    /// How the caller's name matched it.
+    pub matched_as: MatchedAs,
+    /// The services the call ran on because the name narrowed it. Absent when
+    /// it ran on the whole project, or on the services the caller named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrowed_to: Option<Vec<String>>,
+}
+
+impl TargetMatch {
+    /// The echo of a call named `query` that resolved to `m` and ran on
+    /// `narrowed_to` (`None`: the whole project, or the caller's own list).
+    pub fn new(query: &str, m: &ServiceMatch, narrowed_to: Option<Vec<String>>) -> Self {
+        Self {
+            project: m.project.clone(),
+            matched_as: matched_as(query, m),
+            narrowed_to,
+        }
+    }
+}
+
+/// How `query` matched `m`, the location its matches resolved to.
+///
+/// [`which`] tries the project label, then the service label, then the
+/// container name, so a name that equals the project label matched as the
+/// project even when the project also holds a service of that name. A name
+/// that equals none of the three reached `m` through the fuzzy fallback (a
+/// substring of an image or a container name): it named something inside the
+/// project rather than the project, so it is read as naming that service and a
+/// verb that can narrow never widens a fuzzy alias to the whole project.
+pub fn matched_as(query: &str, m: &ServiceMatch) -> MatchedAs {
+    if query == m.project {
+        MatchedAs::Project
+    } else if query == m.container {
+        MatchedAs::Container
+    } else {
+        MatchedAs::Service
+    }
+}
+
+/// The compose services a `rm` must be narrowed to, or `None` when it runs on
+/// the whole project.
+///
+/// `Some` only when the caller named one service or one container rather than
+/// the project and named no `services` of its own: `docker compose rm -f` then
+/// gets exactly that service, so `hlctrl compose rm web` and
+/// `homelab_compose_remove` `rm` of `web` remove `web`'s stopped containers
+/// and not the whole project's. A caller's own `services` list always wins,
+/// and a name that is the project's own leaves the run on the whole project.
+///
+/// Call it for `rm` only: `down` and `rmi` act on the whole project and refuse
+/// `services`, and a lifecycle verb of `homelab_compose` is unchanged.
+pub fn narrow_rm_services(
+    query: &str,
+    m: &ServiceMatch,
+    caller_services: &[String],
+) -> Option<Vec<String>> {
+    if !caller_services.is_empty() {
+        return None;
+    }
+    match matched_as(query, m) {
+        MatchedAs::Project => None,
+        MatchedAs::Service | MatchedAs::Container => Some(vec![m.service.clone()]),
+    }
 }
 
 /// Resolve a list of `which` matches to exactly one **container**.
@@ -2307,6 +2401,78 @@ nodes:
         }
         assert_eq!(containers.len(), 1, "{containers:?}");
         assert_eq!(containers.into_iter().next().unwrap(), "traefik");
+    }
+
+    /// A project with three services, resolved to the `traefik` one.
+    fn one_location() -> ServiceMatch {
+        resolve_target(traefik_matches(), None).unwrap()
+    }
+
+    /// The name decides how the target matched: the project's own label is the
+    /// project, a container's name is that container, a service label is that
+    /// service — and a name that is none of the three (the fuzzy fallback) is
+    /// read as the service it reached, never as the whole project.
+    #[test]
+    fn matched_as_names_the_project_the_container_or_the_service() {
+        let m = one_location();
+        assert_eq!(m.project, "traefik");
+        assert_eq!(m.service, "traefik");
+        assert_eq!(matched_as("traefik", &m), MatchedAs::Project);
+        assert_eq!(matched_as("socket-proxy", &m), MatchedAs::Service);
+        assert_eq!(matched_as("whoami", &m), MatchedAs::Service);
+        // A container name that is not its service's name.
+        let container = make_match_full("nodeA", "myapp", "web", "myapp-web-1", "/p");
+        assert_eq!(matched_as("myapp-web-1", &container), MatchedAs::Container);
+        assert_eq!(matched_as("myapp", &container), MatchedAs::Project);
+        assert_eq!(matched_as("web", &container), MatchedAs::Service);
+        // Neither label, nor name: a fuzzy alias names something inside.
+        assert_eq!(matched_as("nginx", &container), MatchedAs::Service);
+    }
+
+    /// `rm` narrows to the one service the name denoted, and stays on the whole
+    /// project when the name was the project's own or the caller named its own
+    /// services. A container match narrows to that container's service.
+    #[test]
+    fn narrow_rm_services_narrows_a_service_or_a_container_only() {
+        let m = make_match_full("nodeA", "myapp", "web", "myapp-web", "/p");
+        assert_eq!(
+            narrow_rm_services("web", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+        assert_eq!(
+            narrow_rm_services("myapp-web", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+        assert_eq!(narrow_rm_services("myapp", &m, &[]), None);
+        // The caller's own list wins, whatever the name matched as.
+        assert_eq!(narrow_rm_services("web", &m, &["db".to_string()]), None);
+        assert_eq!(
+            narrow_rm_services("myapp-web", &m, &["db".to_string()]),
+            None
+        );
+        // A fuzzy alias narrows to what it reached rather than widening.
+        assert_eq!(
+            narrow_rm_services("nginx", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+    }
+
+    /// The echo carries the project, how the name matched, and the narrowing
+    /// only where there was one.
+    #[test]
+    fn target_match_echoes_the_project_the_match_and_the_narrowing() {
+        let m = make_match_full("nodeA", "myapp", "web", "myapp-web", "/p");
+        let narrowed = TargetMatch::new("web", &m, narrow_rm_services("web", &m, &[]));
+        assert_eq!(
+            serde_json::to_value(&narrowed).unwrap(),
+            serde_json::json!({"project": "myapp", "matched_as": "service",
+                               "narrowed_to": ["web"]})
+        );
+        let whole = TargetMatch::new("myapp", &m, narrow_rm_services("myapp", &m, &[]));
+        assert_eq!(
+            serde_json::to_value(&whole).unwrap(),
+            serde_json::json!({"project": "myapp", "matched_as": "project"})
+        );
     }
 
     #[test]

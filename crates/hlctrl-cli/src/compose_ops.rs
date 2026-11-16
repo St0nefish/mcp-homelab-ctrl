@@ -23,7 +23,7 @@ use hlctrl_compose::event::RunEvent;
 use hlctrl_compose::filter::{filter_targets, validate_patterns};
 use hlctrl_compose::model::{BuildOpts, ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
 use hlctrl_core::config::Config;
-use hlctrl_core::discovery;
+use hlctrl_core::discovery::{self, MatchedAs, TargetMatch};
 use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::proto::docker_ops::Signal;
@@ -321,11 +321,55 @@ impl TargetSelection {
 // build_targets
 // ---------------------------------------------------------------------------
 
+/// What a target selection resolved to: the compose targets to run, and, for
+/// the single-service path, how the name matched the project it resolved to
+/// and what `rm` narrowed to. `matched` is `None` when the selection named
+/// whole projects (`--node`, `--all-nodes`), where there is no name to match.
+#[derive(Debug)]
+pub struct Resolved {
+    pub targets: Vec<ComposeTarget>,
+    pub matched: Option<TargetMatch>,
+}
+
+/// The one line the human render shows for a resolved target: what the name
+/// matched, and what the verb therefore acts on.
+pub fn target_line(op: &str, m: &TargetMatch) -> String {
+    let project = escape_line(&m.project);
+    let services: Vec<String> = m
+        .narrowed_to
+        .clone()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| escape_line(s).into_owned())
+        .collect();
+    let joined = services.join(", ");
+    match (m.matched_as, services.first()) {
+        (MatchedAs::Project, _) => {
+            format!("matched project {project}: {op} acts on the whole project")
+        }
+        (MatchedAs::Service, Some(svc)) => {
+            format!("matched service {svc} of project {project}: {op} narrowed to {joined}")
+        }
+        (MatchedAs::Container, Some(svc)) => format!(
+            "matched container of service {svc} in project {project}: {op} narrowed to {joined}"
+        ),
+        (MatchedAs::Service, None) => format!(
+            "matched a service of project {project}: {op} acts on the whole project, \
+             not only what the name matched"
+        ),
+        (MatchedAs::Container, None) => format!(
+            "matched a container of project {project}: {op} acts on the whole project, \
+             not only what the name matched"
+        ),
+    }
+}
+
 /// Resolve a `TargetSelection` into a `Vec<ComposeTarget>`.
 ///
 /// - **Service path**: runs `discovery::which` + `resolve_target` to find the
 ///   unique matching compose file.  The `compose_path` comes from
-///   `ServiceMatch::compose_path`.
+///   `ServiceMatch::compose_path`. For `rm`, a name that denoted one service
+///   or one container narrows the run to that service (#356).
 /// - **Node path**: runs `discover_projects_on_node` for the named node.
 ///   `compose_path` comes from `DiscoveredProject::compose_path`.
 /// - **All-nodes path**: runs `discover_projects_on_node` concurrently for every
@@ -339,12 +383,30 @@ pub async fn build_targets(
     inv: &Inventory,
     cfg: &Config,
     selection: &TargetSelection,
-) -> Result<Vec<ComposeTarget>> {
+    op: ComposeOp,
+) -> Result<Resolved> {
     validate_patterns(&selection.include, &selection.exclude)?;
-    let raw = build_targets_raw(runner, inv, cfg, &selection.primary)
-        .await?
+    let (raw, matched) = build_targets_raw(
+        runner,
+        inv,
+        cfg,
+        &selection.primary,
+        op,
+        &selection.services,
+    )
+    .await?;
+    // The narrowing exists only when the caller named no services of its own,
+    // so this is the narrowed list, the caller's list, or empty.
+    let effective: Vec<String> = match &matched {
+        Some(m) => m
+            .narrowed_to
+            .clone()
+            .unwrap_or_else(|| selection.services.clone()),
+        None => selection.services.clone(),
+    };
+    let raw = raw
         .into_iter()
-        .map(|t| t.with_services(selection.services.clone()))
+        .map(|t| t.with_services(effective.clone()))
         .collect::<Vec<_>>();
 
     let filtered = filter_targets(raw, &selection.include, &selection.exclude)?;
@@ -355,41 +417,68 @@ pub async fn build_targets(
         ));
     }
 
-    Ok(filtered)
+    Ok(Resolved {
+        targets: filtered,
+        matched,
+    })
 }
 
-/// Build the unfiltered `Vec<ComposeTarget>` for the given primary selector.
+/// Build the unfiltered `Vec<ComposeTarget>` for the given primary selector,
+/// and the single-service path's target match.
 async fn build_targets_raw(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     primary: &PrimarySelector,
-) -> Result<Vec<ComposeTarget>> {
+    op: ComposeOp,
+    services: &[String],
+) -> Result<(Vec<ComposeTarget>, Option<TargetMatch>)> {
     match primary {
         PrimarySelector::Service { service, node } => {
-            build_targets_single_service(runner, inv, cfg, service, node.as_deref()).await
+            build_targets_single_service(runner, inv, cfg, service, node.as_deref(), op, services)
+                .await
         }
-        PrimarySelector::Node(node_name) => {
-            build_targets_for_node(runner, inv, cfg, node_name).await
-        }
-        PrimarySelector::AllNodes => build_targets_all_nodes(runner, inv, cfg).await,
+        PrimarySelector::Node(node_name) => Ok((
+            build_targets_for_node(runner, inv, cfg, node_name).await?,
+            None,
+        )),
+        PrimarySelector::AllNodes => Ok((build_targets_all_nodes(runner, inv, cfg).await?, None)),
     }
 }
 
 /// Single-service path: resolve via `which` + `resolve_target`.
+///
+/// For `rm` with no `--services`, a name that denoted one service or one
+/// container narrows the run to that service, so `hlctrl compose rm web`
+/// removes `web`'s stopped containers and not the whole project's (#356).
+/// The match is returned either way, so the answer says how it matched.
 async fn build_targets_single_service(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     service: &str,
     node: Option<&str>,
-) -> Result<Vec<ComposeTarget>> {
+    op: ComposeOp,
+    caller_services: &[String],
+) -> Result<(Vec<ComposeTarget>, Option<TargetMatch>)> {
     let which_result = discovery::which(runner, inv, cfg, service, node)
         .await
         .context("service discovery (which) failed")?;
 
     let matched = discovery::resolve_target(which_result.matches, node)
         .map_err(|e| anyhow!("could not resolve service '{}': {}", service, e))?;
+
+    let narrowed = (op == ComposeOp::Rm)
+        .then(|| discovery::narrow_rm_services(service, &matched, caller_services))
+        .flatten();
+    if let Some(n) = &narrowed {
+        hlctrl_compose::model::check_services(n)
+            .map_err(|e| anyhow!("could not resolve service '{service}': {e}"))?;
+    }
+    // Only the removal verbs report a match: they are the ones whose scope the
+    // name can narrow, and the ones `homelab_compose_remove` answers with.
+    let echo = matches!(op, ComposeOp::Rm | ComposeOp::Down | ComposeOp::Rmi)
+        .then(|| TargetMatch::new(service, &matched, narrowed));
 
     // Resolve the actual SSH host from the inventory entry.
     let ssh_host = inv
@@ -414,7 +503,7 @@ async fn build_targets_single_service(
         crate::CLI_CALLER,
     );
 
-    Ok(vec![target])
+    Ok((vec![target], echo))
 }
 
 /// Node path: discover all projects on a single named node.
@@ -1096,9 +1185,18 @@ nodes:
             .up("nodeb.lan", empty())
             .up("nodisroot.lan", empty());
 
-        let targets = build_targets_single_service(&runner, &test_inv(), &test_cfg(), "web", None)
-            .await
-            .expect("must resolve the multi-service project to one location");
+        let targets = build_targets_single_service(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "web",
+            None,
+            ComposeOp::Start,
+            &[],
+        )
+        .await
+        .expect("must resolve the multi-service project to one location")
+        .0;
 
         assert_eq!(
             targets.len(),
@@ -1117,6 +1215,209 @@ nodes:
         );
     }
 
+    /// #356, the CLI path: `hlctrl compose rm <service>` narrows to that
+    /// service, `rm <project>` stays the whole project, and `--services` wins
+    /// over the narrowing. Proven by the `compose.run` the helper records and
+    /// by the match the command reports.
+    #[tokio::test]
+    async fn compose_rm_narrows_to_the_service_and_a_project_name_does_not() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+        use hlctrl_priv::proto::method::Method;
+        let compose_path = "/docker/myapp/docker-compose.yml";
+        let rows = vec![
+            row("myapp-web", "myapp", "web", compose_path),
+            row("myapp-db", "myapp", "db", compose_path),
+        ];
+        let helper = || {
+            let rows = rows.clone();
+            let h = FakeHelper::new();
+            h.on::<DockerPs, _>(move |p| {
+                Ok(match &p.filter {
+                    PsFilter::Service(s) => rows
+                        .iter()
+                        .filter(|r| r.service.as_deref() == Some(s.as_str()))
+                        .cloned()
+                        .collect(),
+                    PsFilter::Project(pr) if pr.as_str() == "myapp" => rows.clone(),
+                    _ => vec![],
+                })
+            });
+            h.on::<ComposeRun, _>(|_| {
+                Ok(ExitResult {
+                    exit_code: 0,
+                    redactions: 0,
+                })
+            });
+            h
+        };
+        let empty = || {
+            let h = FakeHelper::new();
+            h.on::<DockerPs, _>(|_| Ok(vec![]));
+            h
+        };
+        let cmd = op_to_cmd(ComposeOp::Rm, None, BuildOpts::default()).unwrap();
+
+        // (a) `hlctrl compose rm web`: narrowed to `web`.
+        let h = helper();
+        let runner = Nodes::new()
+            .up("box4.lan", h.clone())
+            .up("nodeb.lan", empty())
+            .up("nodisroot.lan", empty());
+        let sel = TargetSelection {
+            primary: PrimarySelector::Service {
+                service: "web".to_string(),
+                node: None,
+            },
+            include: vec![],
+            exclude: vec![],
+            services: vec![],
+        };
+        let resolved = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Rm)
+            .await
+            .expect("rm of a service resolves");
+        assert_eq!(
+            resolved.matched,
+            Some(TargetMatch {
+                project: "myapp".into(),
+                matched_as: MatchedAs::Service,
+                narrowed_to: Some(vec!["web".into()]),
+            }),
+            "{:?}",
+            resolved.matched
+        );
+        assert_eq!(resolved.targets[0].services, ["web".to_string()]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        hlctrl_compose::dispatch::run_compose_streaming(&h, &resolved.targets[0], cmd, tx)
+            .await
+            .expect("the run completes");
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rm",
+                               "services": ["web"]}),
+            "rm of a service must reach the helper narrowed to that service"
+        );
+
+        // (b) `hlctrl compose rm myapp`: the whole project, matched as the project.
+        let h = helper();
+        let runner = Nodes::new()
+            .up("box4.lan", h.clone())
+            .up("nodeb.lan", empty())
+            .up("nodisroot.lan", empty());
+        let sel = TargetSelection {
+            primary: PrimarySelector::Service {
+                service: "myapp".to_string(),
+                node: None,
+            },
+            include: vec![],
+            exclude: vec![],
+            services: vec![],
+        };
+        let resolved = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Rm)
+            .await
+            .expect("rm of a project resolves");
+        assert_eq!(
+            resolved.matched,
+            Some(TargetMatch {
+                project: "myapp".into(),
+                matched_as: MatchedAs::Project,
+                narrowed_to: None,
+            }),
+            "{:?}",
+            resolved.matched
+        );
+        assert!(resolved.targets[0].services.is_empty());
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        hlctrl_compose::dispatch::run_compose_streaming(&h, &resolved.targets[0], cmd, tx)
+            .await
+            .expect("the run completes");
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rm"})
+        );
+
+        // (g) `--services db` wins: the run names `db`, not the queried `web`.
+        let h = helper();
+        let runner = Nodes::new()
+            .up("box4.lan", h.clone())
+            .up("nodeb.lan", empty())
+            .up("nodisroot.lan", empty());
+        let sel = TargetSelection {
+            primary: PrimarySelector::Service {
+                service: "web".to_string(),
+                node: None,
+            },
+            include: vec![],
+            exclude: vec![],
+            services: vec!["db".to_string()],
+        };
+        let resolved = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Rm)
+            .await
+            .expect("rm with --services resolves");
+        assert_eq!(
+            resolved.matched,
+            Some(TargetMatch {
+                project: "myapp".into(),
+                matched_as: MatchedAs::Service,
+                narrowed_to: None,
+            }),
+            "{:?}",
+            resolved.matched
+        );
+        assert_eq!(resolved.targets[0].services, ["db".to_string()]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        hlctrl_compose::dispatch::run_compose_streaming(&h, &resolved.targets[0], cmd, tx)
+            .await
+            .expect("the run completes");
+        assert_eq!(
+            h.calls_of(Method::ComposeRun)[0].params,
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rm",
+                               "services": ["db"]})
+        );
+    }
+
+    /// The one line the human render shows for each way a name can match.
+    #[test]
+    fn the_target_line_says_what_the_name_matched_and_what_the_verb_narrows_to() {
+        let narrowed = TargetMatch {
+            project: "myapp".into(),
+            matched_as: MatchedAs::Service,
+            narrowed_to: Some(vec!["web".into()]),
+        };
+        assert_eq!(
+            target_line("rm", &narrowed),
+            "matched service web of project myapp: rm narrowed to web"
+        );
+        let whole = TargetMatch {
+            project: "myapp".into(),
+            matched_as: MatchedAs::Project,
+            narrowed_to: None,
+        };
+        assert_eq!(
+            target_line("down", &whole),
+            "matched project myapp: down acts on the whole project"
+        );
+        let unmatched = TargetMatch {
+            project: "myapp".into(),
+            matched_as: MatchedAs::Container,
+            narrowed_to: None,
+        };
+        assert_eq!(
+            target_line("rmi", &unmatched),
+            "matched a container of project myapp: rmi acts on the whole project, \
+             not only what the name matched"
+        );
+        // A name the node reported is shown escaped, never obeyed.
+        let forged = TargetMatch {
+            project: "my\u{1b}app".into(),
+            matched_as: MatchedAs::Project,
+            narrowed_to: None,
+        };
+        assert!(
+            !target_line("rm", &forged).contains('\u{1b}'),
+            "the line escapes the node's name"
+        );
+    }
+
     #[tokio::test]
     async fn build_targets_node_path_returns_discovered_projects() {
         let runner = Nodes::new().up("box4.lan", box4());
@@ -1128,9 +1429,10 @@ nodes:
             services: vec![],
         };
 
-        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
             .await
-            .unwrap();
+            .unwrap()
+            .targets;
 
         assert_eq!(targets.len(), 2, "expected 2 targets; got: {targets:?}");
         let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
@@ -1149,9 +1451,10 @@ nodes:
             services: vec![],
         };
 
-        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
             .await
-            .unwrap();
+            .unwrap()
+            .targets;
 
         let myapp = targets.iter().find(|t| t.project == "myapp").unwrap();
         assert_eq!(myapp.ssh_host, "box4.lan");
@@ -1175,9 +1478,10 @@ nodes:
             services: vec![],
         };
 
-        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
             .await
-            .unwrap();
+            .unwrap()
+            .targets;
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].key, "box4/web");
@@ -1197,7 +1501,7 @@ nodes:
                 exclude,
                 services: vec![],
             };
-            let err = build_targets(&Nodes::new(), &test_inv(), &test_cfg(), &sel)
+            let err = build_targets(&Nodes::new(), &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("[bad"), "{err}");
@@ -1215,9 +1519,10 @@ nodes:
             services: vec![],
         };
 
-        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
             .await
-            .unwrap();
+            .unwrap()
+            .targets;
 
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].key, "box4/myapp");
@@ -1238,9 +1543,10 @@ nodes:
             services: vec![],
         };
 
-        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel)
+        let targets = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up)
             .await
-            .unwrap();
+            .unwrap()
+            .targets;
 
         // box4: 2 projects, nodeB: 1 project
         assert_eq!(targets.len(), 3, "expected 3 targets; got: {targets:?}");
@@ -1261,7 +1567,7 @@ nodes:
             exclude: vec![],
             services: vec![],
         };
-        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("nonexistent"));
     }
@@ -1275,7 +1581,7 @@ nodes:
             exclude: vec![],
             services: vec![],
         };
-        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("disabled"));
     }
@@ -1289,7 +1595,7 @@ nodes:
             exclude: vec![],
             services: vec![],
         };
-        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel).await;
+        let result = build_targets(&runner, &test_inv(), &test_cfg(), &sel, ComposeOp::Up).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("docker_root"));
     }

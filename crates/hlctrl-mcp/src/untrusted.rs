@@ -326,7 +326,14 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     (
         "homelab_compose_remove",
-        &["/stdout", "/containers/*/reported"],
+        &[
+            "/stdout",
+            "/containers/*/reported",
+            // The project and service names of `target` are the labels the
+            // node's containers carry, not names this server made.
+            "/target/project",
+            "/target/narrowed_to/*",
+        ],
     ),
     // A lifecycle journal: step details and errors carry compose output,
     // file diffs and helper messages; dependents quote host files.
@@ -643,6 +650,33 @@ mod tests {
                 "{p} reaches nothing"
             );
         }
+    }
+
+    /// #356: `homelab_compose_remove` echoes the project and the services a node
+    /// named in its labels, so both are marked wherever the answer carries them.
+    #[test]
+    fn compose_remove_target_paths_match_the_result() {
+        use hlctrl_core::discovery::{MatchedAs, TargetMatch};
+        let shapes = [
+            TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Container,
+                narrowed_to: Some(vec![s("web")]),
+            },
+            TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Project,
+                narrowed_to: None,
+            },
+        ]
+        .map(|t| {
+            json!({
+                "stdout": "o",
+                "containers": [{"reported": "myapp-web-1"}],
+                "target": t,
+            })
+        });
+        assert_paths_resolve_in("homelab_compose_remove", &shapes);
     }
 
     #[test]

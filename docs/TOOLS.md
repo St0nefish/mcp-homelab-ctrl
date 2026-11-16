@@ -1090,7 +1090,9 @@ and disagree resolve to `required`.
   `/mounts/*/source`, `/mounts/*/destination`, `/networks/*/name`,
   `/networks/*/aliases/*`, `/labels`, `/health/log/*/output`;
   `homelab_compose` and `homelab_compose_remove` `/stdout`,
-  `/containers/*/reported`; `homelab_infra_issue_search`
+  `/containers/*/reported`; `homelab_compose_remove` also
+  `/target/project` and `/target/narrowed_to/*`, the names its `target` echoes
+  are the labels the node's containers carry; `homelab_infra_issue_search`
   `/issues/*/title`, `/issues/*/labels/*`; `homelab_infra_issue_file`
   `/issue/title`, `/issue/labels/*`, `/duplicate_of/title`,
   `/duplicate_of/labels/*`; `homelab_lock_status`
@@ -4638,24 +4640,35 @@ except for its verbs and its approval mode (`always`). The helper locates the pr
 compose files and runs `docker compose`.
 
 - **Args:**
-  - `service` (required), `node` (optional — required if ambiguous).
+  - `service` (required), `node` (optional — required if ambiguous). For `rm` this
+    name also picks the scope: one service's label narrows the run to that service,
+    one container's name narrows it to that container's service, and the project's
+    own label leaves it on the whole project (#356). `down` and `rmi` act on the
+    whole project whatever the name matched.
   - `operation` (enum, required) — `down | rm | rmi`:
     - `down` runs `docker compose down`: it stops and removes the project's
       containers and networks; images and volumes are kept.
-    - `rm` runs `docker compose rm -f`: it removes **stopped** containers
-      (every service's, or only the named `services`'); running containers are
-      left alone, and volumes are kept. Naming `services` of which none has a
-      container is `ok: false`, `no_matching_containers` (see *No matching
-      containers* above); a whole-project `rm` is never judged this way.
+    - `rm` runs `docker compose rm -f`: it removes **stopped** containers. Naming
+      one service (or one container) as `service` narrows it to that service;
+      naming `services` narrows it to those; naming the project, or giving
+      neither, removes every service's. Running containers are left alone, and
+      volumes are kept. A narrowed or named service of which none has a container
+      is `ok: false`, `no_matching_containers` (see *No matching containers*
+      above); a whole-project `rm` is never judged this way. A service the
+      project's compose file does not define — an orphan: its container still
+      carries the labels — is `not_found`, and its message names
+      `homelab_service_remove`, which takes a service the file defines.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
       volumes are kept. It is a superset of `down`. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
-  - `services` (array of strings, optional, default empty = every service) —
+  - `services` (array of strings, optional, default empty) —
     valid for `rm` only, with the same checks as on `homelab_compose`
     (wildcards, malformed names and more than 64 names are `invalid_input`;
-    a name the project does not have is `not_found`). `down` and `rmi` always act on the whole project:
+    a name the project does not have is `not_found`). Empty means the one service
+    `service` names, or the whole project when `service` names the project; a
+    non-empty list wins over that narrowing. `down` and `rmi` always act on the whole project:
     either with a non-empty `services` is `invalid_input`, refused before any
     node is asked, any lock taken or anything run. The response echoes
     `services` when given.
@@ -4676,14 +4689,28 @@ compose files and runs `docker compose`.
   principals, *Grant enforcement*).
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
   [--services <a,b>] [--reason <text>] [--no-changelog]` (`--services`
-  for `rm` only), over the same functions and rules as the tool. The CLI also
+  for `rm` only), over the same functions and rules as the tool, including the
+  `rm` narrowing. Before the run it shows one line saying how the name matched
+  and what `rm` narrowed to (`matched service web of project myapp: rm narrowed to web`);
+  `-o json` carries the same `target` object as one NDJSON line first. The CLI also
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks
   for no confirmation: approval is the MCP edge's (the CLI is the admin).
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
-  with `"operation"` the one requested.
+  with `"operation"` the one requested. Every answer that resolved a target —
+  success and failure alike — carries
+
+  ```json
+  "target": {"project": "myapp", "matched_as": "service", "narrowed_to": ["web"]}
+  ```
+
+  `matched_as` is `project`, `service` or `container`: how the `service` argument
+  matched what the node reported. `narrowed_to` is present only when `rm` ran on
+  the services the name denoted rather than on the whole project or on the
+  caller's own `services`. `down` and `rmi` report the match and never a
+  narrowing.
 
 ### `homelab_dataset_destroy`
 
