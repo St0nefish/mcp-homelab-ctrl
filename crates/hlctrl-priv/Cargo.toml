@@ -31,6 +31,9 @@ ed25519-dalek = { workspace = true, optional = true }
 # is YAML. Not optional: `yaml_guard::check_duplicate_keys` is shared with the
 # controller-side policy parser.
 serde_yaml_ng = { workspace = true }
+# The YAML layer (`yaml`): the only module of the workspace that names it.
+serde-saphyr = { workspace = true }
+indexmap     = { workspace = true }
 
 [lints.clippy]
 # §6.4: every path-taking filesystem call is banned (the list is in this
