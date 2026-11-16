@@ -329,8 +329,8 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
         return Err(LoadError::Anchor { at });
     }
     let parse_error = |message: String| LoadError::Parse { message };
-    // A node policy is plain UTF-8 text: a byte order mark is refused, as it
-    // always has been, although the YAML library would skip a leading one.
+    // A node policy is plain UTF-8 text: a byte order mark is refused, although
+    // the YAML layer would skip a leading one.
     if text.starts_with('\u{feff}') {
         return Err(parse_error(
             "the file starts with a byte order mark; save it as UTF-8 without one".into(),

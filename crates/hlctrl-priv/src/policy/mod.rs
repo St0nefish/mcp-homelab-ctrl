@@ -635,8 +635,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::guard::{Operation, Target};
 
-    /// A policy from JSON (the same serde shape as the YAML; `serde_yaml_ng` is a
-    /// server-only dependency).
+    /// A policy from JSON (the same serde shape as the YAML).
     pub(crate) fn policy(v: serde_json::Value) -> Result<Policy, PolicyError> {
         let file: PolicyFile = serde_json::from_value(v).expect("shape");
         Policy::from_file(file)
