@@ -2801,6 +2801,51 @@ impl HomelabServer {
         Ok(out)
     }
 
+    /// Start `req` in a new, detached container of compose service `service`
+    /// of the authorized project (`compose.job_start`) and leave it. The
+    /// project sent is the one discovery resolved, never the caller's string;
+    /// the helper resolves `service` against the project's own rendered
+    /// services and names the container.
+    ///
+    /// The call's audit row records the project target with the compose
+    /// service and the argv (as [`Self::compose_oneshot_on`]), noted before
+    /// the run and again after it with the job id and the container.
+    pub(crate) async fn job_start_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        service: hlctrl_core::priv_client::proto::types::ServiceName,
+        req: node_ops::JobRequest,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::JobStartResult, HlError> {
+        auth.require("compose.job")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        noted["compose_service"] = json!(service.as_str());
+        let argv: Vec<&str> = req.argv.iter().map(|a| a.as_str()).collect();
+        let (argv, cut) = crate::exec_recorded_argv(&argv);
+        noted["argv"] = argv;
+        if cut {
+            noted["argv_truncated"] = json!(true);
+        }
+        audit::note_allowed(auth.op, noted.clone());
+        let project = node_ops::oneshot_project(m)?;
+        let out = node_ops::job_start(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            project,
+            service,
+            req,
+        )
+        .await?;
+        noted["job_id"] = json!(out.job_id);
+        noted["container"] = json!(out.container);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
     // ---- files -------------------------------------------------------------
 
     pub(crate) async fn list_dir_of(

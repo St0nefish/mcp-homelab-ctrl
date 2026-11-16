@@ -1714,6 +1714,32 @@ impl PrivClient {
         )
         .await
     }
+
+    /// `compose.job_start`: start one argv in a new, detached container of
+    /// one compose service and leave it (`docker compose run -d`), so a
+    /// long-running job outlives the call that started it. The reply names the
+    /// job; its output is not this call's.
+    ///
+    /// The project and the service are lookup keys this codebase resolved
+    /// itself, never a caller's string, and the container's name is the
+    /// helper's own (`<project>-<service>-job-<16 hex>`).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found` (no such project, or no such
+    /// service in the project's render); `denied` (`tenant_scope`,
+    /// `exec_into_privileged`); `conflict` (reason `too_many_jobs`, the
+    /// project's job containers at the cap); `invalid_input` (an argv element
+    /// the helper's grammar refuses); `locked`; `validation_failed` (compose
+    /// refused to render the project); `command_failed` (compose could not
+    /// start the container).
+    pub async fn compose_job_start(
+        &self,
+        params: &proto::docker_ops::ComposeJobStartParams,
+    ) -> Result<proto::docker_ops::JobStartResult, HlError> {
+        self.call::<proto::docker_ops::ComposeJobStart>(params)
+            .await
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -634,8 +634,8 @@ name, judged here.
 ## compose-operations
 
 - What asks and what is refused depends on the caller. Before a compose-file write
-  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `rebuild` and
-  `homelab_compose_run`, the server renders the project (every profile enabled) and looks
+  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `rebuild`,
+  `homelab_compose_run` and `homelab_job_start`, the server renders the project (every profile enabled) and looks
   at what nothing set up yet: items outside the project that are not in its baseline and
   not in the server's `shared` set. `start` and `restart` run the containers that exist
   and deploy nothing new, so they ask nothing.
@@ -727,6 +727,20 @@ name, judged here.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
+- **Long-running work: `homelab_job_start`, never `nohup`/`&` through
+  `homelab_docker_exec`; read its output with `homelab_logs`.** A job is the
+  one-shot's detached form (`docker compose run -d`): the call ends once the
+  container has started and the job outlives it, so nothing is killed by a call
+  timeout and no shell needs to be backgrounded inside another container. The
+  container is **not** removed automatically: read what it wrote with
+  `homelab_logs` naming the `container` the start returns, its status with
+  `homelab_job_status`, and remove it with `homelab_job_remove`. A project holds
+  at most 16 job containers, running or not; past that a start runs nothing
+  (`conflict`, reason `too_many_jobs`), so remove a finished job before starting
+  another. Everything else is the one-shot's: the service definition is the
+  container, the image is never pulled, dependencies are not started, and the
+  project lock is held while the container is created. A node needs a helper
+  that serves `compose.job_start` (`homelab_helper_update`).
 - A file that belongs **inside** a running container (a config file, a script, a
   public key) goes in with `homelab_docker_copy_in` (`hlctrl docker-copy-in`): the
   bytes are the call's own payload (`content` for text, `content_base64` for
@@ -741,7 +755,7 @@ name, judged here.
   the container, path, size and sha256 are. A node needs a helper that serves
   `docker.copy_in` (`homelab_helper_update`).
 - Exec (`homelab_docker_exec`), a copy-in (`homelab_docker_copy_in`) and
-  one-shots (`homelab_compose_run`) into a privileged
+  one-shots (`homelab_compose_run`) and jobs (`homelab_job_start`) into a privileged
   container or service (privileged mode, the host's pid or network namespace, a
   privileged capability, a device, a docker socket, a writable bind of a host system
   directory) depend on the caller. An operator session (admin) runs them; an exec into a
@@ -795,7 +809,8 @@ beyond it.
   definition, after the check passes and before compose runs. A later admin run replaces
   it. A run naming `services` records only the services it deploys (those and what they
   depend on), and asks only about theirs and the project's items; the other services
-  keep what was recorded. `start`, `restart` and a one-shot (`homelab_compose_run`)
+  keep what was recorded. `start`, `restart`, a one-shot (`homelab_compose_run`) and a
+  job (`homelab_job_start`)
   record nothing of their own: a one-shot's approved items are recorded, nothing else. What
   the user approved (a compose-file write or a run that added new items) is added to it
   as well, a profiled service the run did not start included. For you the baseline holds

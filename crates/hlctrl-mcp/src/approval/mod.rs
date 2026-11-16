@@ -107,6 +107,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_docker_exec",
     "homelab_docker_copy_in",
     "homelab_compose_run",
+    "homelab_job_start",
     "homelab_compose",
     "homelab_compose_remove",
     "homelab_file_edit",
@@ -189,6 +190,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_docker_exec", Dynamic),
         ("homelab_docker_copy_in", Dynamic),
         ("homelab_compose_run", Dynamic),
+        ("homelab_job_start", Dynamic),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
         ("homelab_changelog_add", Never),
@@ -1350,6 +1352,55 @@ impl crate::HomelabServer {
             project,
             "homelab_compose_run",
             "compose.oneshot",
+            target,
+            Some(service),
+            &[],
+            reasons,
+            None,
+        )
+        .await
+    }
+
+    /// The approval of an admin's `compose.job_start` of `service` in
+    /// `project`: exactly [`Self::approve_oneshot`]'s judgement — the
+    /// project's dry run read for that service, its `privileged` item, the
+    /// project being this server's own, or the tool's mode being `always`,
+    /// in one request — because the job's container is the one-shot's, only
+    /// left behind instead of removed. What was approved, to record once the
+    /// job started. A grant asks nothing (`oneshot_target` refuses its job in
+    /// this server's own project).
+    pub(crate) async fn approve_job_start(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        project: &hlctrl_core::types::ServiceMatch,
+        service: &str,
+        argv: &[String],
+    ) -> Result<Option<content::Approved>, HlError> {
+        let target = json!({
+            "node": project.node,
+            "project": project.project,
+            "compose_service": service,
+            "argv": argv,
+        });
+        let mut reasons = Vec::new();
+        if self.policy.current().approval().triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(project))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "a new detached container of service {service} of '{}' on {} runs the \
+                     command and is left behind, with this server's credentials and secrets",
+                    id.project, id.node
+                ),
+            });
+        }
+        self.approve_compose_render(
+            principal,
+            inv,
+            project,
+            "homelab_job_start",
+            "compose.job",
             target,
             Some(service),
             &[],

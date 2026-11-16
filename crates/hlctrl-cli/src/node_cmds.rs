@@ -255,6 +255,40 @@ pub struct ComposeRunArgs {
     argv: Vec<String>,
 }
 
+/// `job-start`'s arguments, as [`ComposeRunArgs`] without the run's bounds,
+/// which a detached run does not have.
+#[derive(Debug, clap::Args)]
+pub struct JobStartArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The compose service of that project the job runs in.
+    compose_service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// User to run as inside the container.
+    #[arg(long)]
+    user: Option<String>,
+    /// Absolute working directory inside the container.
+    #[arg(long)]
+    workdir: Option<String>,
+    /// Why; recorded in the changelog when given.
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this job; `--reason` still names the
+    /// lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "ARGV")]
+    argv: Vec<String>,
+}
+
 /// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
 #[derive(Debug, clap::Args)]
 pub struct SecretCopyArgs {
@@ -1478,6 +1512,26 @@ pub enum RuntimeCmd {
     /// the changelog when given.
     #[command(name = "compose-run")]
     ComposeRun(ComposeRunArgs),
+
+    /// Start a long-running job as a new detached container of one compose
+    /// service and leave it (`homelab_job_start`: `docker compose run -d
+    /// --no-deps -T --pull never`, no TTY, no stdin). NOT undoable.
+    ///
+    /// The job outlives this command: the call ends once the container has
+    /// started, and the container is never removed automatically. Read its
+    /// output with `hlctrl logs <container>` naming the `container` this
+    /// prints. `service` names the compose project, matched exactly (a
+    /// project, service or container name, never a substring; a project with
+    /// no container is found too); `compose_service` the service of it the
+    /// job runs in, resolved by the node against the project's own compose
+    /// config. The command is the argv after `--`, never a shell string. The
+    /// container is the service as its definition renders it, which must pass
+    /// the bind and capability checks `up` makes; the image is never pulled,
+    /// and dependencies are not started. A project may hold at most 16 job
+    /// containers, running or not; past that the call is refused
+    /// (`too_many_jobs`). `--reason` is recorded in the changelog when given.
+    #[command(name = "job-start")]
+    JobStart(JobStartArgs),
 
     /// File an infrastructure issue in the configured Gitea repository.
     ///
@@ -3399,6 +3453,62 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             .map_err(Into::into)
         }
 
+        RuntimeCmd::JobStart(JobStartArgs {
+            service,
+            compose_service,
+            node,
+            user,
+            workdir,
+            reason,
+            no_changelog,
+            yes: _,
+            argv,
+        }) => {
+            // The caller's values first, as the MCP tool does: a bad argv or
+            // service name costs no session.
+            let req = node_ops::job_request(&argv, user.as_deref(), workdir.as_deref())?;
+            let compose_service = node_ops::oneshot_service(&compose_service)?;
+            // Exactly by name, to one project (as the MCP tool).
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            node_ops::run_recorded_job(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                node_ops::JobSite {
+                    project: &m,
+                    service: compose_service.as_str(),
+                },
+                &argv,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::job_start(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER,
+                    project,
+                    compose_service.clone(),
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
         RuntimeCmd::InfraIssueFile {
             title,
             body,
@@ -3990,10 +4100,11 @@ mod tests {
 
     use clap::Parser;
 
-    use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs};
     use hlctrl_core::priv_client::proto::docker_ops::{
-        DfResult, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult, ImageRow,
+        ComposeJobStart, DfResult, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult,
+        ImageRow, JobStartResult,
     };
+    use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs};
     use hlctrl_core::priv_client::proto::fs_ops::{DirRemove, FileRemove};
     use hlctrl_core::priv_client::proto::method::Method;
     use hlctrl_core::priv_client::proto::ops::{LockKind, LockRef, LockStatus};
@@ -4352,6 +4463,24 @@ mod tests {
                 "migrate",
             ],
             &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--node",
+                "box4",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+                "--",
+                "manage",
+                "migrate",
+            ],
+            &[
                 "docker-copy-in",
                 "myapp",
                 "--path",
@@ -4401,6 +4530,7 @@ mod tests {
         for ok in [
             &["docker-exec", "myapp", "--", "ls"][..],
             &["compose-run", "myapp", "migrate", "--", "ls"],
+            &["job-start", "myapp", "migrate", "--", "ls"],
             &[
                 "sanoid",
                 "set",
@@ -4421,6 +4551,8 @@ mod tests {
             &["docker-exec", "myapp", "--reason", "why", "--"],
             &["compose-run", "myapp", "migrate", "--reason", "why"],
             &["compose-run", "myapp", "--reason", "why", "--", "ls"],
+            &["job-start", "myapp", "migrate", "--reason", "why"],
+            &["job-start", "myapp", "--reason", "why", "--", "ls"],
             // `docker-copy-in` names its source: both at once is refused by
             // the parser (`conflicts_with`); neither is refused until the
             // command runs.
@@ -8258,7 +8390,172 @@ mod tests {
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
-    // ---- secrets, against a canned helper ------------------------------------------
+    // ---- job-start, against a canned helper ----------------------------------------
+
+    fn job_helper() -> (FakeHelper, Inventory) {
+        let (h, inv) = file_helper();
+        h.on::<ComposeJobStart, _>(|_| {
+            Ok(JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "myapp-migrate-job-0123456789abcdef".into(),
+                project: "myapp".into(),
+                service: "migrate".into(),
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn job_start_sends_our_project_and_the_argv_verbatim() {
+        let (h, inv) = job_helper();
+        h.on::<ComposeJobStart, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la "]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            Ok(JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "myapp-migrate-job-0123456789abcdef".into(),
+                project: "myapp".into(),
+                service: "migrate".into(),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--reason",
+                "long job",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["job_id"], "0123456789abcdef");
+        assert_eq!(out["container"], "myapp-migrate-job-0123456789abcdef");
+        assert_eq!(out["changelog"]["logged"], false);
+        assert_eq!(
+            out["next"][0],
+            serde_json::json!({"tool": "homelab_logs",
+                               "args": {"service": "myapp-migrate-job-0123456789abcdef",
+                                        "node": "box4"},
+                               "why": "what the job has written so far"})
+        );
+        assert_eq!(h.calls_of(Method::ComposeJobStart).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn job_start_refuses_bad_input_before_any_session() {
+        let (h, inv) = job_helper();
+        for args in [
+            &["job-start", "myapp", "migrate", "-y", "--", ""][..],
+            &["job-start", "myapp", "web*", "-y", "--", "ls"],
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--user=-u",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--workdir",
+                "rel",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        // No argv at all is refused by the parser, before anything runs.
+        assert!(
+            Harness::try_parse_from(["hlctrl", "job-start", "myapp", "migrate", "--"]).is_err()
+        );
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    /// The job cap passes through structured, and records nothing: no
+    /// container was started.
+    #[tokio::test]
+    async fn job_start_keeps_a_helper_refusal_typed() {
+        let (h, inv) = job_helper();
+        h.on::<ComposeJobStart, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "16 jobs already")
+                .with("reason", "too_many_jobs"))
+        });
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict
+                    && error.data_str("reason") == Some("too_many_jobs")),
+            "{e:?}"
+        );
+        h.on::<ComposeJobStart, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no service")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "nope",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
 
     /// A resolver whose `op` prints `value`, written into `dir`.
     fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {

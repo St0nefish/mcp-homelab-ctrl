@@ -294,7 +294,7 @@ approval:
 to 1h.
 
 The compose triggers decide what an operator's compose-file write, `up`, `start`,
-`restart`, `rebuild` and `homelab_compose_run` ask about. The server dry-runs the render
+`restart`, `rebuild`, `homelab_compose_run` and `homelab_job_start` ask about. The server dry-runs the render
 on the node and looks only at the items nothing established yet: not in the project's
 baseline (what earlier admin runs and approvals recorded on the node), not admitted by
 `shared`.
@@ -309,7 +309,7 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
 - `other`: `ask` for every other new item (a capability, a device, a foreign volume, an
   unknown key, ...).
 - `exec_privileged` asks before `homelab_docker_exec` or `homelab_docker_copy_in`
-  into, and `homelab_compose_run` of, a
+  into, and `homelab_compose_run` or `homelab_job_start` of, a
   privileged container, and `self_target` before a call on the server's own project (Stage
   3.3).
 - `write_unlisted_path`: `ask` before an admin's file-tool write of a path no
@@ -1186,7 +1186,7 @@ ops list. Outside them it gets only:
   `secrets/`), for a backup service reading whole pools. A `binds` source at or above a
   projects root needs it.
 - **`exec_privileged: true`** (on the rule, beside `compose`): the rule's `docker.exec`,
-  `docker.copy_in` and `compose.oneshot` may reach a privileged container. Only on a rule
+  `docker.copy_in`, `compose.oneshot` and `compose.job` may reach a privileged container. Only on a rule
   that lists one of them.
 - **`server.yaml` `shared`**, which every grant gets without naming it.
 

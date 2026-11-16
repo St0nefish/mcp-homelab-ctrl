@@ -818,6 +818,15 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   removing a killed run's container. The server's own project is refused for
   a tenant (`self_target`) and asks an admin's approval (§6.5). Grantable on a
   project or root rule only.
+- `homelab_job_start` — the one-shot's detached form (`compose.job_start`:
+  `docker compose run -d --no-deps -T --pull never`, every flag static), which
+  leaves its container behind so long-running work outlives the call. Same
+  resolution, same lock, same render and bind and capability checks, same
+  approval and grant rules; the call ends once the container has started and
+  answers the job's identity (`job_id`, `container`), and at most 16 job
+  containers per project (`conflict`, `too_many_jobs`). Nothing streams and
+  nothing scrubs: the job's output is read afterwards with `homelab_logs`, and
+  the container is removed only by a later call.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -865,6 +874,8 @@ is the checklist, not a server guarantee.
   (a container rule, a project or a root rule, never a node rule) or in a new
   container of a compose service (project or root rule). Grantable; into a
   privileged container only when the rule sets `exec_privileged`.
+  `homelab_job_start`: the same argv detached (`compose.job_start`), its
+  container left behind; grantable on the same project or root rules.
 - [ ] `homelab_docker_copy_in`: one file the call carries written into a running
   container (`docker.copy_in`). Grantable on the same three rule kinds as
   `docker.exec`, never a node rule; into a privileged container only when the
@@ -1128,8 +1139,9 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   service uses outside its projects is admitted by its allowance. A rule on
   a `project`, `root`, `container` or `node` target may carry a `compose`
   allowance (the helper's `AllowanceFields`, optionally narrowed to some
-  `services`) and, when it lists `docker.exec`, `docker.copy_in` or
-  `compose.oneshot`, `exec_privileged`. `authorize` builds the witness's role from the
+  `services`) and, when it lists `docker.exec`, `docker.copy_in`,
+  `compose.oneshot` or `compose.job`,
+  `exec_privileged`. `authorize` builds the witness's role from the
   decision alone (`role::caller_for`): one allowance entry per rule covering
   the subject's project, whatever ops those rules list, for the rule's own
   `services` (a container rule's narrowed to its container's service), plus
@@ -1232,7 +1244,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `exec_privileged` (`homelab_docker_exec` or `homelab_docker_copy_in` into a
   container the helper judges privileged, `docker.container_inspect`;
   `homelab_compose_run` of a service
-  whose rendered items hold `privileged`), `self_target`,
+  whose rendered items hold `privileged`, and likewise `homelab_job_start`), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root
   the entries leave out), `write_unlisted_dataset` (a `homelab_dataset_create`
@@ -1241,7 +1253,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   property a tenant could not set), and the compose-content triggers
   (`new_network`, `new_bind`, `elevated`, `other`).
   Those read the helper's `compose.config` dry run before a compose-file
-  write and before `up`/`rebuild`/`homelab_compose_run` (`start`/`restart`
+  write and before `up`/`rebuild`/`homelab_compose_run`/`homelab_job_start` (`start`/`restart`
   deploy nothing new and ask nothing):
   the items nothing established yet (not in the project's baseline, not in
   `shared`) that a trigger fires for are asked about once, and once approved
@@ -1426,7 +1438,7 @@ controller decides:
   and the floor still bind it. A tenant never gets the absolute form (`denied`,
   rule `abs_path`). A refusal is a typed `denied` naming the rule.
 - **Compose content, per caller.** `compose.run`, `compose.build`,
-  `compose.oneshot` and `compose.config` check the rendered project: every host
+  `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
   container (`privileged`, `cap_add`, host namespaces, devices, `security_opt`,
   logging, networks and volumes outside the project, keys the check does not
@@ -1457,8 +1469,8 @@ controller decides:
     replace the record's items for the services the run deploys (the named
     services and what they depend on; every service when it names none) with
     the render's out-of-scope items, per service and per project, after the
-    check admits the run and before the verb. `start`, `restart` and
-    `compose.oneshot` record nothing: `start` and `restart` run the containers that
+    check admits the run and before the verb. `start`, `restart`,
+    `compose.oneshot` and `compose.job_start` record nothing: `start` and `restart` run the containers that
     exist and deploy no new content, and a one-shot's items are the owner's
     approval alone (the server adds only the items the owner approved, with
     `compose.baseline_add`). A **tenant**'s run never changes it: it reads the
@@ -1504,7 +1516,7 @@ controller decides:
     recorded definition (no allowance field admits it). A stale
     container is refused on `start`/`restart`.
   - **Exec into a privileged container** (`docker.exec`, `docker.copy_in`,
-    `compose.oneshot`):
+    `compose.oneshot`, `compose.job_start`):
     an admin's runs, behind the server's `exec_privileged` approval (§6.2);
     a tenant's needs `exec_privileged` in its allowance (`denied`, rule
     `exec_into_privileged`; default false).
@@ -1557,8 +1569,9 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   controller's source ranges. The node account opens no shell, command, TTY or
   forward; the command-running ops are `docker.exec`, an argv inside a
   container the controller resolved (`homelab_docker_exec`), and
-  `compose.oneshot`, an argv inside a new container of a compose service of a
-  project it resolved (`homelab_compose_run`), never on the host.
+  `compose.oneshot` and `compose.job_start`, an argv inside a new container of
+  a compose service of a
+  project it resolved (`homelab_compose_run`, `homelab_job_start`), never on the host.
   `docker.copy_in` (`homelab_docker_copy_in`) carries bytes, not a command, to
   one path in a container the controller resolved. The
   auth layer gates *callers*, not the container's own capability, so a compromise
@@ -1612,7 +1625,7 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
   one: it runs an argv in a resolved container only, with no flag that widens it;
-  nor is `compose.oneshot`, whose container is the service as its definition
+  nor is `compose.oneshot` or `compose.job_start`, whose container is the service as its definition
   renders it, with no flag that adds a mount, port, env, entrypoint or privilege;
   nor `docker.copy_in`, which writes the bytes one call carries to one absolute
   path in a resolved container and has no flag that writes anywhere else.

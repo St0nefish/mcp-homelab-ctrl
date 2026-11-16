@@ -2450,6 +2450,49 @@ struct ComposeRunParams {
     reason: Option<String>,
 }
 
+/// `homelab_job_start`: the same shape as [`ComposeRunParams`] without the
+/// run's bounds, which a detached run does not have. Unknown fields are
+/// refused, not ignored: a caller passing `env`, `volumes`, `ports`,
+/// `entrypoint`, `tty`, `privileged`, `name` or `detach` must learn that the
+/// call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobStartParams {
+    /// The compose project to run in: a project, service or container name,
+    /// matched exactly (never a substring). A project with no container is
+    /// found too.
+    service: String,
+    /// The compose service of that project the job runs, a new detached
+    /// container of it (`docker compose run -d`). Resolved by the node
+    /// against the project's own compose config, profiled services
+    /// included; a name it does not have is not_found.
+    compose_service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The command as an argv array: 1 to 64 elements, each 1 to 4096 bytes
+    /// with no NUL; the first is the program. Never a shell string: for a
+    /// pipeline or redirection pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Run as this user (`-u`; a name or uid[:gid]) (optional).
+    #[serde(default)]
+    user: Option<String>,
+    /// Absolute working directory inside the container (optional).
+    #[serde(default)]
+    workdir: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this job (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 use hlctrl_core::node_ops::exec_cut_argv;
 #[cfg(test)]
 use hlctrl_core::node_ops::{EXEC_ARGV_RECORD_MAX, EXEC_KILLED_NOTE, exec_may_have_run};
@@ -5655,6 +5698,79 @@ impl HomelabServer {
                 &p.argv,
                 p.reason.as_deref(),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
+            )
+            .await?;
+            if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
+                r.attach(&mut body);
+            }
+            Ok(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_start",
+        description = "Start a long-running job as a NEW detached container of one compose \
+                       service (`docker compose run -d`, no TTY, no stdin) through the node \
+                       helper, and leave it: the call ends once the container has started, and \
+                       the job outlives it. Use this, not homelab_compose_run, for work that \
+                       outlasts a call: homelab_compose_run is bounded and removes its \
+                       container. `service` names the compose project (matched exactly, never \
+                       a substring); `compose_service` the service of it to run, resolved \
+                       against the project's own compose config, profiled services included. \
+                       `argv` is an array, never a shell string. The container is the service \
+                       exactly as its definition renders it: no volume, port, env, entrypoint, \
+                       label, name, build, TTY, stdin or privilege can be added, and the \
+                       definition must pass the same bind and capability checks as `up` \
+                       (bind_denied otherwise; nothing runs). The image is never pulled: pull \
+                       first with homelab_compose `pull`. Dependencies are not started. Takes \
+                       the project lock while the container is created. A project may hold at \
+                       most 16 job containers, running or not; past that the call is `conflict` \
+                       with reason `too_many_jobs` and nothing runs. The container is NEVER \
+                       removed automatically: read its output with homelab_logs naming the \
+                       `container` this returns, its status with homelab_job_status, and \
+                       remove it with homelab_job_remove. Unknown arguments are refused. A \
+                       reason is auto-logged as a changelog entry naming the project, service, \
+                       job id and the program (argv[0]) only. Returns node, project, service, \
+                       job_id, container and `next` (the calls that follow). NOT undoable."
+    )]
+    async fn homelab_job_start(
+        &self,
+        Parameters(p): Parameters<JobStartParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.job";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad argv or service name costs no
+            // round trip.
+            let req = node_ops::job_request(&p.argv, p.user.as_deref(), p.workdir.as_deref())?;
+            let compose_service = node_ops::oneshot_service(&p.compose_service)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let approved = self
+                .approve_job_start(
+                    &principal,
+                    &inv,
+                    &project.0,
+                    compose_service.as_str(),
+                    &p.argv,
+                )
+                .await?;
+            let mut body = node_ops::run_recorded_job(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                node_ops::JobSite {
+                    project: &project.0,
+                    service: compose_service.as_str(),
+                },
+                &p.argv,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.job_start_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
             if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
@@ -26794,6 +26910,324 @@ nodes:
             );
         }
 
+        // ---- homelab_job_start ------------------------------------------------
+
+        fn job_call(
+            service: &str,
+            compose_service: &str,
+            argv: &[&str],
+        ) -> Parameters<JobStartParams> {
+            Parameters(JobStartParams {
+                service: service.into(),
+                compose_service: compose_service.into(),
+                node: None,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                user: None,
+                workdir: None,
+                reason: Some("long job".into()),
+                changelog: true,
+            })
+        }
+
+        fn job_start_result() -> hlctrl_priv::proto::docker_ops::JobStartResult {
+            hlctrl_priv::proto::docker_ops::JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "authelia-migrate-job-0123456789abcdef".into(),
+                project: "authelia".into(),
+                service: "migrate".into(),
+            }
+        }
+
+        fn on_job_start(h: &FakeHelper) {
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeJobStart, _>(|_| Ok(job_start_result()));
+        }
+
+        /// What every `compose.job_start` was sent: `[project, service, argv]`.
+        fn jobs_started(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::ComposeJobStart)
+                .iter()
+                .map(|c| json!([c.params["project"], c.params["service"], c.params["argv"]]))
+                .collect()
+        }
+
+        /// The resolved project and the named compose service get the argv as
+        /// given; the reply is the job's identity and the calls that follow it,
+        /// and the audit row records the project, the service, the argv and the
+        /// job. Nothing is streamed and no container is read first.
+        #[tokio::test]
+        async fn job_start_sends_the_argv_to_the_resolved_project() {
+            let (_d, server, h) = authelia();
+            on_job_start(&h);
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_job_start(job_call("authelia-whoami", "migrate", &["manage", "--"])),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["service"], "migrate");
+            assert_eq!(out["job_id"], "0123456789abcdef");
+            assert_eq!(out["container"], "authelia-migrate-job-0123456789abcdef");
+            assert_eq!(
+                out["next"],
+                json!([
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-migrate-job-0123456789abcdef", "node": "box1"},
+                     "why": "what the job has written so far"},
+                    {"tool": "homelab_job_status",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "whether the job is still running and what it exited with"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "remove the job's container once its output has been read"},
+                ])
+            );
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                jobs_started(&h),
+                [json!(["authelia", "migrate", ["manage", "--"]])]
+            );
+            assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_job_start", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("compose.job"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "project", "{t}");
+            assert_eq!(t["project"], "authelia", "{t}");
+            assert_eq!(t["compose_service"], "migrate", "{t}");
+            assert_eq!(t["argv"], json!(["manage", "--"]), "{t}");
+            assert_eq!(t["job_id"], "0123456789abcdef", "{t}");
+            assert_eq!(
+                t["container"], "authelia-migrate-job-0123456789abcdef",
+                "{t}"
+            );
+        }
+
+        /// The helper's job cap passes through with its code and data, and
+        /// records nothing: no container was started.
+        #[tokio::test]
+        async fn job_start_keeps_the_job_cap_structured() {
+            let (_d, server, h) = authelia();
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeJobStart, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "project authelia has 16 job containers already, the most is 16",
+                )
+                .with("reason", "too_many_jobs")
+                .with("jobs", 16u32))
+            });
+            let Json(out) = server
+                .homelab_job_start(job_call("authelia", "migrate", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "too_many_jobs", "{}", out.0);
+            assert_eq!(out.0["data"]["jobs"], 16, "{}", out.0);
+            assert!(jobs_started(&h).len() == 1);
+        }
+
+        /// Bad argv, compose service, user or workdir are `invalid_input`
+        /// before any node is asked; an unknown project is `not_found`, matched
+        /// exactly; a missing reason, where `server.yaml` requires one, is
+        /// `reason_required`. None reaches `compose.job_start`.
+        #[tokio::test]
+        async fn job_start_refusals_never_reach_the_helper() {
+            let (_d, mut server, h) = authelia();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.job: {require_reason: true}}")
+                    .unwrap(),
+            );
+            on_job_start(&h);
+            let asked = h.calls().len();
+            let bad: [fn(&mut JobStartParams); 6] = [
+                |p| p.argv.clear(),
+                |p| p.argv = vec!["a\0b".into()],
+                |p| p.compose_service = "web*".into(),
+                |p| p.compose_service = String::new(),
+                |p| p.user = Some("-u".into()),
+                |p| p.workdir = Some("relative".into()),
+            ];
+            for (i, f) in bad.iter().enumerate() {
+                let Parameters(mut p) = job_call("authelia", "authelia", &["id"]);
+                f(&mut p);
+                let Json(out) = server.homelab_job_start(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "case {i}: {}", out.0);
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for service in ["nothing-here", "authelia-whoa", "uthelia"] {
+                let Json(out) = server
+                    .homelab_job_start(job_call(service, "authelia", &["id"]))
+                    .await;
+                assert_eq!(out.0["error"], "not_found", "{service}: {}", out.0);
+            }
+            let Parameters(mut p) = job_call("authelia", "authelia", &["id"]);
+            p.reason = None;
+            let Json(out) = server.homelab_job_start(Parameters(p)).await;
+            assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored.
+        #[test]
+        fn job_start_params_refuse_unknown_fields() {
+            let base = json!({"service": "authelia", "compose_service": "authelia",
+                              "argv": ["id"], "reason": "r"});
+            assert!(serde_json::from_value::<JobStartParams>(base.clone()).is_ok());
+            for (k, v) in [
+                ("env", json!({"A": "b"})),
+                ("volumes", json!(["/:/host"])),
+                ("ports", json!(["80:80"])),
+                ("entrypoint", json!("sh")),
+                ("stdin", json!("data")),
+                ("tty", json!(true)),
+                ("detach", json!(true)),
+                ("name", json!("job-1")),
+                ("privileged", json!(true)),
+                ("timeout_secs", json!(5)),
+            ] {
+                let mut p = base.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<JobStartParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            let mut p = base;
+            p.as_object_mut().unwrap().remove("compose_service");
+            assert!(serde_json::from_value::<JobStartParams>(p).is_err());
+        }
+
+        /// An admin's job of a `privileged` service asks (`exec_privileged`,
+        /// from the dry run's items); declined, nothing runs. A service with
+        /// nothing the triggers fire for asks nothing.
+        #[tokio::test]
+        async fn job_start_of_a_privileged_service_asks() {
+            use approval::elicit::Answer;
+            use hlctrl_priv::baseline::item::Item;
+            use hlctrl_priv::proto::docker_ops::{ConfigReport, ItemStatus, RenderItem};
+            let (_d, server, h) = authelia();
+            on_job_start(&h);
+            h.with_config_report(ConfigReport {
+                ok: true,
+                items: vec![RenderItem {
+                    service: Some("migrate".into()),
+                    item: Item::Privileged,
+                    elevated: true,
+                    rule: "r".into(),
+                    status: ItemStatus::InBaseline,
+                }],
+                ..ConfigReport::default()
+            });
+            for (answer, runs) in [(Answer::Declined, 0), (Answer::Approved, 1)] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_job_start",
+                    &[answer],
+                    server.homelab_job_start(job_call("authelia-whoami", "migrate", &["x"])),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("privileged"), "{}", asked[0]);
+                assert_eq!(h.calls_of(Method::ComposeJobStart).len(), runs, "{}", out.0);
+            }
+        }
+
+        /// A service of this server's own project is refused for a grant
+        /// (`self_target`) before the helper is asked; an admin is asked, and
+        /// the job starts only once approved.
+        #[tokio::test]
+        async fn job_start_refuses_this_servers_own_project() {
+            let (_d, mut server, h) = authelia();
+            on_job_start(&h);
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "box1".into(),
+                service: None,
+            });
+            let tenant = grant(project_rule(&["compose.job"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+            let Json(out) = server
+                .homelab_job_start(job_call("authelia-whoami", "whoami", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_start",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("whoami"), "{asked:?}");
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), _) = in_asking_session(
+                "homelab_job_start",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(jobs_started(&h).len(), 1, "{:?}", h.methods());
+        }
+
+        /// A project rule covers its project and asks nothing; a root rule
+        /// every project of its root. A container rule never does, and neither
+        /// does a rule for another op.
+        #[tokio::test]
+        async fn job_start_grants_cover_projects_and_roots_only() {
+            let (_d, server, h) = authelia_in_roots();
+            on_job_start(&h);
+            let call = |service: &'static str, who: Principal| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        who,
+                        server.homelab_job_start(job_call(service, "migrate", &["id"])),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let project = grant(project_rule(&["compose.job"], "authelia"));
+            let out = call("authelia", project.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            assert_eq!(out["job_id"], "0123456789abcdef", "{out}");
+            let out = call("auth", project).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "compose.job");
+
+            let root = grant(json!({"allow": [{"ops": ["compose.job"],
+                "target": {"type": "root", "node": "box1", "root": "docker"}}]}));
+            let out = call("later", root).await;
+            assert_eq!(out["project"], "later", "{out}");
+
+            for other in [
+                grant(json!({"allow": [{"ops": ["docker.exec"],
+                    "target": {"type": "container", "node": "box1", "container": "authelia"}}]})),
+                grant(project_rule(
+                    &["docker.exec", "compose.oneshot"],
+                    "authelia",
+                )),
+            ] {
+                let out = call("authelia", other).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            }
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -27334,6 +27768,7 @@ nodes:
                 "homelab_compose",
                 "homelab_compose_remove",
                 "homelab_compose_run",
+                "homelab_job_start",
                 "homelab_docker_exec",
                 "homelab_file_write",
                 "homelab_file_edit",
@@ -28368,6 +28803,7 @@ nodes:
                 "homelab_compose_run" => {
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
                 }
+                "homelab_job_start" => with(json!({"compose_service": "jellyfin", "argv": ["id"]})),
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
@@ -28437,6 +28873,7 @@ nodes:
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
                 "homelab_docker_copy_in" => server.homelab_docker_copy_in(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
+                "homelab_job_start" => server.homelab_job_start(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,

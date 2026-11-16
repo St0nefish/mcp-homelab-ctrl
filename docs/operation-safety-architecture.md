@@ -91,7 +91,8 @@ whose containers, and for `up`/`start` whose dependencies' containers, it
 covers; `down` needs a project or root rule); a node
 rule grants one on everything on the node, and only explicitly, except
 `docker.exec` and `docker.copy_in`, which a node rule never grants (only a
-container, a project or a root rule), and `compose.oneshot`, which only a
+container, a project or a root rule), and `compose.oneshot` and `compose.job`,
+which only a
 project or a root rule grants. A grant's calls run as a tenant: every helper request carries a
 `tenant` role with the call's projects and the allowance the controller
 resolved from the authorization (DESIGN.md §6.1): the `compose` allowance of
@@ -262,7 +263,7 @@ Every operation falls in one class. The class is a property of the verb:
 | Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.session`, `lock.status`, `sanoid.get`, `path.*`, `dir.list`, `file.read`, `secret.{env_keys,list,scrub}`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys,rename_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df,networks,volumes,container_labels}`, `compose.{discover,locate,config,ps,baseline,drift}`, `host.ref_scan` |
 | Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `dir.remove_tree` (admin only; on a node with no snapshot backend nothing undoes it, and the response says so), `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete` (the file and secret tools take the snapshot); `zfs.rename` (renaming back undoes it; session-only, admin only); `dir.rename` (a project directory or btrfs subvolume renamed in its projects root; renaming back undoes it; admin only, refused while anything holds it) |
 | Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `btrfs.subvolume_create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `sanoid.set`, `sanoid.remove` (the file is replaced atomically; the result and changelog entry carry the before/after section), `compose.run` (all verbs), `compose.build`, `compose.baseline_add` (admin only; it adds to the record, which an admin run or the tenant ratchet rewrites), `docker.network_remove` (only a network nothing is attached to; `compose up` of its project recreates it), `secret.dir_ensure` (creates an empty `secrets/` only when missing), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
-| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `btrfs.subvolume_delete`, `btrfs.snapshot_delete`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.volume_remove` (the volume's data), `docker.exec` and `compose.oneshot` (the command's effects in the container, and through its mounts, are unknown to the server), `docker.copy_in` (the file it replaces is gone from the container, and what the container does with it is unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
+| Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `btrfs.subvolume_delete`, `btrfs.snapshot_delete`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.volume_remove` (the volume's data), `docker.exec` and `compose.oneshot` (the command's effects in the container, and through its mounts, are unknown to the server), `compose.job_start` (the same, and the container is left behind); `docker.copy_in` (the file it replaces is gone from the container, and what the container does with it is unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
 Classify by whether an action can be undone, not by whether it deletes bytes:
@@ -431,6 +432,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_docker_exec` | `docker.ps` (resolution), `docker.container_detail` (env names for the scrub), `docker.exec` | not undoable; output scrubbed |
 | `homelab_docker_copy_in` | `docker.ps` (resolution), `docker.container_inspect` (the privileged judgement for approval), `docker.copy_in` (its own input stream carries the bytes) | not undoable |
 | `homelab_compose_run` | `docker.ps`, `compose.locate` (resolution), `compose.oneshot`: under the project's EX lock, the render and the bind and capability checks of `up`, then `docker compose run --rm`; after a killed run `docker rm -f` of its container | not undoable; output scrubbed |
+| `homelab_job_start` | `docker.ps`, `compose.locate` (resolution), `compose.job_start`: under the project's EX lock, the project's job count, the render and the bind and capability checks of `up`, then `docker compose run -d` and `docker ps` by the helper's own name to confirm the container | not undoable; the container is left behind and removed only by a later call |
 | `homelab_lock_status` | `lock.status` | read |
 | `homelab_changelog_list` | none (controller-local) | read |
 | `homelab_changelog_add` | none (controller-local) | write |
@@ -449,7 +451,10 @@ and `compose.oneshot` two, `homelab_compose_run` and `hlctrl compose-run`; each
 pair runs one core implementation (`node_ops::run_recorded_exec`) with the same
 argument rules, and the CLI takes the argv after `--` and has no more reach than
 the tool (no shell string, TTY, stdin, `--privileged`, detach or environment
-flag).
+flag). `compose.job_start`, the one-shot's detached form, is the same pair again:
+`homelab_job_start` and `hlctrl job-start` over `node_ops::run_recorded_job`,
+with the same argument rules and no detach flag either — detaching is the op
+itself, never a caller's choice.
 
 **Two exec-shaped tools: `homelab_docker_exec` and `homelab_compose_run`.** No
 tool takes a command to run on a node's host. `homelab_docker_exec` takes an argv to run inside a container:
@@ -537,6 +542,19 @@ and asks an admin's approval (§4.5). A grant may
 carry `compose.oneshot` on a project or a root rule only: a container rule does
 not cover the new container, and a node rule is refused.
 
+`homelab_job_start` is that tool's detached form (`compose.job_start`): the same
+argv, the same resolution, the same lock, the same render and the same checks,
+with `run -d` where the one-shot has `run --rm`. What differs is only what
+happens to the container. The one-shot's is removed when its command exits, and
+its output is the call's; the job's is left behind, its output is read
+afterwards with `docker.logs`, and the call ends once the container has started.
+Because a job is not bounded by its call it is the tool for work that outlives
+one, and because it is not removed automatically it is capped: at most 16 job
+containers per project, counted under the same EX lock, past which the start is
+`conflict` (`too_many_jobs`) and nothing runs. The same grant targets apply
+(project or root rule only), the same self-target rule, and the same tenant
+`exec_privileged` judgement of the rendered service.
+
 ### 4.5 Self-targeting
 
 The calls that act on the compose project the MCP server runs in are guarded.
@@ -569,7 +587,7 @@ session's gate (trigger `approval.triggers.self_target`; §6), with one carve-ou
   workstation.
 - `pull`, and lifecycle verbs on the project's other services, ask.
 - `docker.exec` into one of its containers, `docker.copy_in` into one of them
-  and `compose.oneshot` in one of its services ask (one request with
+  and `compose.oneshot` or `compose.job_start` in one of its services ask (one request with
   `exec_privileged` when that fires too): the command runs with the server's
   credentials and secrets, and a file written into the container is one the
   server reads with them.
@@ -990,6 +1008,13 @@ a tenant's `exec_privileged` applied to the rendered service, the grant's scope 
 project or a root rule, never a container or a node rule) and the output scrub.
 A caller who may write the project's compose file can already
 change what `up` runs; the one-shot adds no flag that widens the service.
+
+**Reach of `homelab_job_start`.** The same reach as a one-shot, on the same
+controls, with one addition the caller cannot decline: the container is left
+behind. Its logs and any secret in them stay on the node until something removes
+the container, and they are read afterwards through `docker.logs`, which scrubs
+the project's secrets as the one-shot's own output does. The per-project cap of
+16 job containers is what bounds that accumulation; past it a start runs nothing.
 
 **Approval model.** Server-side `require_reason` plus the server-decided
 approval of §6, with no plan-hash binding, is what gates an admin's
@@ -1737,7 +1762,7 @@ directories, judged by the source path as written, without following
 symlinks), so against whoever creates the container it is a speed bump, not
 a boundary; the control on exec is not granting `docker.exec` broadly.
 
-For a tenant without `exec_privileged`, `compose.oneshot` judges the service it would create the same way
+For a tenant without `exec_privileged`, `compose.oneshot` and `compose.job_start` judge the service they would create the same way
 before anything runs (`ops::compose::refuse_privileged_service`), from the
 rendered config: `privileged` (or a `post_start`/`pre_stop` hook with
 `privileged: true`), `pid` or `network_mode` `host` (or an attachment to the
@@ -1911,7 +1936,8 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   service keeps its entry as recorded, so an item the owner was not asked about
   is never recorded by it. `start` and `restart` run what exists and record
   nothing; nor does `compose.oneshot`, whose container does not outlast its
-  command: the server records the items the owner approved for it
+  command, or `compose.job_start`, which deploys no new content either: the
+  server records the items the owner approved for either
   (`compose.baseline_add`). Only an admin changes it (below).
 - **A tenant run never changes it.** The record is read against the tenant's
   render, per service and per project (`baseline::ceiling`), and the run is
@@ -2415,6 +2441,7 @@ describes what the code does.
 | Compose standards (§8.9) | Done in code. `hlctrl_core::standards` (`config`, `yaml` on `saphyr-parser`, `rules`) over the `compose.config` report's additive `standards` sources; `server.yaml` `standards` (MCP and CLI read the same section); a tenant refused on compose-file writes, `homelab_secret_wire` and `up`/`rebuild`, the admin warned; `homelab_compose_standards` and `hlctrl compose standards`, which add `drift` findings (a running container's live `GwPriority`, from `docker.container_detail`); the live per-node `gw_priority` table in `homelab_usage` and `hlctrl usage` (`docker.networks`, read as the admin); further rules (published ports against the inventory's `lan_ip`, `no-new-privileges`, `cap_add` reasons, `privileged` named, a healthcheck of each service's own with the image's HEALTHCHECK as the suggestion, a comment on every non-`latest` tag), the healthcheck opt-out (`healthcheck_disabled`, a warning, a real check suggested from the image's files: the helper reads the image's overlay2 layers with `fsops::layers`, existence only, no symlink followed, whiteouts and opaque directories honoured; any other store gives no suggestion), image mounts admitted and their sources held to the image tag rules, and health drift (an `unhealthy` container, or one with no health that is not a commented opt-out), line comments read from the raw file through anchors and merge keys. Golden unit tests per rule, the role verdicts on each edge against canned helpers; no VM test exercises it. Partly checked: `extends` from a file outside the project and anchors are judged from the render but located only at the nearest raw key; an IPv6 subnet is not range-checked; an external network that does not exist and has no configured owner gets no `gw_priority` check; a cross-project network's single owner is checked only as "no project declares a reserved name". |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
+| Detached jobs | Done in code; no VM suite case. `compose.job_start` (`ops::compose::job_start`) is `compose.oneshot`'s detached form: the same EX project lock, pre-check, render, bind and capability checks and tenant privileged judgement, then `docker compose run -d --no-deps -T --pull never --name <project>-<service>-job-<16 hex>` with no `--rm`, so the container and its logs outlive the call. The project's job containers are counted under that lock first and 16 of them is `conflict` (`too_many_jobs`). Nothing is streamed and nothing is scrubbed: the reply is the job's identity, and its output is read afterwards with `docker.logs`. The container is removed only by a later call. `homelab_job_start` and `hlctrl job-start` over `node_ops::job_start` and `run_recorded_job`; grantable on project and root rules only, like `compose.oneshot`. A node needs a helper that serves `compose.job_start` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and the secret write tools (`homelab_secret_set`, `_generate`, `_copy`; `files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none); one taken by `homelab_snapshot_create` / `hlctrl snapshot-create` with `ttl` is stamped with that instead (unit-tested with a fake `zfs`; the VM suite checks the stamp on real ZFS). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on an applied push) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |

@@ -277,6 +277,9 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_compose_run",
         &["/stdout", "/stderr", "/baseline/error", "/baseline/changes"],
     ),
+    // The answer names only what the call itself named and what the helper
+    // named back (the job's container): no text from inside the container.
+    ("homelab_job_start", &[]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",

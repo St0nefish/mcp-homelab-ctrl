@@ -14,7 +14,7 @@
 //!   service), with `server.yaml` `shared` for the node an entry for every
 //!   service. Entries are never merged: the helper judges each alone. Its
 //!   `exec_privileged` is set when a covering rule listing `docker.exec`,
-//!   `docker.copy_in` or `compose.oneshot` sets it.
+//!   `docker.copy_in`, `compose.oneshot` or `compose.job` sets it.
 //!
 //! The projects of the wire role are the call's own, set where each
 //! helper request is built (`hlctrl_core::caller::CallerRole::role_for`).

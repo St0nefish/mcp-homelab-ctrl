@@ -32,9 +32,9 @@
 //! allowance ([`ComposeAllowance`]): what a tenant may use outside its
 //! projects in the compose content of a project the rule covers, for every
 //! service or only the ones it names in `services`. It applies whatever ops
-//! the rule lists. A rule listing `docker.exec`, `docker.copy_in` or
-//! `compose.oneshot` may set `exec_privileged`, which lets them reach a
-//! privileged container.
+//! the rule lists. A rule listing `docker.exec`, `docker.copy_in`,
+//! `compose.oneshot` or `compose.job` may set `exec_privileged`, which lets
+//! them reach a privileged container.
 //! `crate::role` resolves a call's allowance from these. A project target
 //! may name its `root`, for a project that does not exist yet. Every one of
 //! these is omitted from the stored JSON when unset, so a spec written
@@ -199,7 +199,7 @@ pub enum InvalidGrant {
     AllowanceEmpty { index: usize },
     #[error(
         "allow rule {index} sets exec_privileged but lists neither docker.exec, \
-         docker.copy_in nor compose.oneshot"
+         docker.copy_in, compose.oneshot nor compose.job"
     )]
     ExecPrivilegedUnused { index: usize },
     #[error(
@@ -853,9 +853,9 @@ pub enum Target {
 /// without one is stored as it always was.
 ///
 /// `compose` is the rule's compose allowance ([`ComposeAllowance`]) and
-/// `exec_privileged` whether its `docker.exec`, `docker.copy_in` and
-/// `compose.oneshot` may reach a privileged container. Neither is written
-/// when unset.
+/// `exec_privileged` whether its `docker.exec`, `docker.copy_in`,
+/// `compose.oneshot` and `compose.job` may reach a privileged container.
+/// Neither is written when unset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawRule")]
 pub struct AllowRule {
@@ -896,7 +896,12 @@ impl AllowRule {
 
 /// The ops that put something into a container that the container can then
 /// run or read: what `exec_privileged` governs.
-pub const EXEC_OPS: &[&str] = &["docker.exec", "docker.copy_in", "compose.oneshot"];
+pub const EXEC_OPS: &[&str] = &[
+    "docker.exec",
+    "docker.copy_in",
+    "compose.oneshot",
+    "compose.job",
+];
 
 /// An allow rule as written, its target not yet read: a target that names
 /// its type under the field's former name `kind` (and has no `type`) is
@@ -2165,9 +2170,9 @@ impl GrantStore {
                 if rule.lists_exec() && !rule.exec_privileged {
                     tracing::warn!(
                         grant = %id, rule = index,
-                        "grant rule lists docker.exec, docker.copy_in or compose.oneshot \
-                         without exec_privileged: it no longer reaches a privileged container; \
-                         set exec_privileged: true on the rule if it must"
+                        "grant rule lists docker.exec, docker.copy_in, compose.oneshot or \
+                         compose.job without exec_privileged: it no longer reaches a \
+                         privileged container; set exec_privileged: true on the rule if it must"
                     );
                     n += 1;
                 }
@@ -2532,7 +2537,8 @@ pub fn describe(spec: &GrantSpec) -> String {
         if rule.exec_privileged {
             lines.push(format!(
                 "Rule {n}: + exec into privileged containers: its `docker.exec`, \
-                 `docker.copy_in` and `compose.oneshot` may reach a privileged container."
+                 `docker.copy_in`, `compose.oneshot` and `compose.job` may reach a privileged \
+                 container."
             ));
         }
         for (key, approval) in &rule.approval {
@@ -3214,9 +3220,10 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                         root of the node needs secret_mounts (secret_mounts_required). The \
                         server's shared set (server.yaml shared) is added to every tenant's \
                         allowance on its node",
-            "exec_privileged": "optional bool on a rule listing docker.exec, docker.copy_in \
-                                or compose.oneshot (exec_privileged_unused otherwise): those \
-                                ops may reach a privileged container. Default false",
+            "exec_privileged": "optional bool on a rule listing docker.exec, docker.copy_in, \
+                                compose.oneshot or compose.job (exec_privileged_unused \
+                                otherwise): those ops may reach a privileged container. \
+                                Default false",
         },
         "compose_fields": compose_fields,
         "patch": {

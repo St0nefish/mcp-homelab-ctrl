@@ -156,6 +156,8 @@
 //!   container's compose project.
 //! - `compose.oneshot` — `homelab_compose_run`. Its project is the resolved
 //!   compose project.
+//! - `compose.job` — `homelab_job_start`. Its project is the resolved
+//!   compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)

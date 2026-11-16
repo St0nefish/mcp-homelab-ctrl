@@ -849,6 +849,7 @@ mod tests {
         // Every other op the helper does not serve is told to update too.
         for op in [
             "compose.oneshot",
+            "compose.job_start",
             "secret.generate",
             "secret.copy",
             "zfs.pools",

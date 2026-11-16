@@ -681,6 +681,11 @@ fn headline(req: &ApprovalRequest) -> String {
             gs("compose_service"),
             of()
         )),
+        "homelab_job_start" => at(format!(
+            "Start a detached job in service {}{}",
+            gs("compose_service"),
+            of()
+        )),
         "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),
         "homelab_docker_copy_in" => at(format!(
             "Write {} into container {}{}",

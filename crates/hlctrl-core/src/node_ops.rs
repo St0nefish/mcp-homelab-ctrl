@@ -1,7 +1,8 @@
 //! Node-scoped helper ops that name no service and no dataset: the docker
 //! image surface (`docker.image_ls`, `docker.df`, `docker.image_prune`),
 //! `docker.exec` into an already-resolved container, `compose.oneshot` in a
-//! service of an already-resolved compose project, and `lock.status`.
+//! service of an already-resolved compose project, `compose.job_start` in one
+//! of them (a detached run whose container is left behind), and `lock.status`.
 //!
 //! The caller names a node of the inventory; it is a lookup key, never a
 //! host. Every value a caller adds becomes the helper's own newtype in this
@@ -13,10 +14,11 @@ use std::time::Instant;
 
 use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeOneshot, ContainerPath, ContainerRef, CopyInMode, CopyInParams, CopyInSize, DfResult,
-    DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX, ExecArg, ExecOutputMax,
-    ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams, ImagePruneResult,
-    ImageRow, OneshotParams, PruneHours, PruneMode, VolumeDetail, VolumeLsResult,
+    ComposeJobStartParams, ComposeOneshot, ContainerPath, ContainerRef, CopyInMode, CopyInParams,
+    CopyInSize, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
+    ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
+    ImagePruneResult, ImageRow, JobStartResult, OneshotParams, PruneHours, PruneMode, VolumeDetail,
+    VolumeLsResult,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
@@ -617,6 +619,273 @@ pub fn oneshot_service(service: &str) -> Result<ServiceName> {
     ServiceName::parse(service).map_err(|e| HlError::InvalidInput {
         message: format!("compose_service: {e}"),
     })
+}
+
+// ---- compose.job_start ---------------------------------------------------
+
+/// What [`job_start`] runs: every value already the helper's own newtype
+/// (build one with [`job_request`]). A job has no timeout and no output cap:
+/// the call ends once the container is started, and what the job writes is
+/// read afterwards from its logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRequest {
+    /// 1..=[`EXEC_ARGV_MAX`] elements; run as argv, never through a shell.
+    pub argv: Vec<ExecArg>,
+    pub user: Option<ExecUser>,
+    pub workdir: Option<ExecWorkdir>,
+}
+
+/// The caller's raw values as a [`JobRequest`].
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for an empty argv or one over
+/// [`EXEC_ARGV_MAX`] elements, or an element, user or workdir the helper's
+/// newtype refuses. Nothing is stripped or rewritten: a bad value is refused
+/// whole.
+pub fn job_request(
+    argv: &[String],
+    user: Option<&str>,
+    workdir: Option<&str>,
+) -> Result<JobRequest> {
+    fn invalid(e: impl std::fmt::Display) -> HlError {
+        HlError::InvalidInput {
+            message: e.to_string(),
+        }
+    }
+    if argv.is_empty() || argv.len() > EXEC_ARGV_MAX {
+        return Err(invalid(format_args!(
+            "argv must have 1 to {EXEC_ARGV_MAX} elements"
+        )));
+    }
+    Ok(JobRequest {
+        argv: argv
+            .iter()
+            .map(|a| ExecArg::parse(a).map_err(invalid))
+            .collect::<Result<_>>()?,
+        user: user
+            .map(|u| ExecUser::parse(u).map_err(invalid))
+            .transpose()?,
+        workdir: workdir
+            .map(|w| ExecWorkdir::parse(w).map_err(invalid))
+            .transpose()?,
+    })
+}
+
+/// Start `req` in a new, detached container of compose service `service` of
+/// project `project` on `node` (`compose.job_start`: `docker compose run -d`,
+/// no `--rm`, no stdin, no TTY), and leave the container behind: its logs and
+/// exit code are read afterwards and it is removed by name.
+///
+/// `project` must be the project this codebase resolved itself (the one
+/// discovery returned for the caller's name), never the caller's string.
+/// `service` is a lookup key the helper resolves against the project's own
+/// rendered services. Both are already the helper's newtypes. The container's
+/// name is the helper's, never a caller's.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`]; the helper's errors (`not_found` for a project
+/// or service it does not have, `bind_denied` for a service definition the
+/// bind or capability checks refuse, `denied` for `exec_into_privileged`,
+/// `conflict` with `reason: too_many_jobs` when the project already holds
+/// [`hlctrl_priv::proto::docker_ops::JOB_MAX`] job containers, `locked`,
+/// `unreachable`, `helper_unavailable`, ...) as they are.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
+pub async fn job_start(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    project: ProjectName,
+    service: ServiceName,
+    req: JobRequest,
+) -> Result<JobStartResult> {
+    let client = node_client(runner, inv, user, node)?;
+    let params = ComposeJobStartParams {
+        role: caller.role_for([&project]),
+        project,
+        service,
+        argv: req.argv,
+        user: req.user,
+        workdir: req.workdir,
+    };
+    client.compose_job_start(&params).await
+}
+
+/// Where a [`job_start`] ran: the compose project discovery resolved, and the
+/// compose service the job runs, as the caller named it.
+#[derive(Debug, Clone, Copy)]
+pub struct JobSite<'a> {
+    pub project: &'a ServiceMatch,
+    pub service: &'a str,
+}
+
+/// The subject of a job's changelog entry: `<project>/<service> job <job_id>:
+/// <program>` ([`exec_changelog_program`]). Nothing else of the argv: the
+/// changelog is a git repository and the arguments can carry a secret. A call
+/// that failed before the helper named the job has no id to name (`job_id`
+/// `None`), so it says `job unknown`.
+pub fn job_changelog_subject(
+    site: JobSite<'_>,
+    job_id: Option<&str>,
+    argv: &[impl AsRef<str>],
+) -> String {
+    format!(
+        "{}/{} job {}: {}",
+        site.project.project,
+        site.service,
+        job_id.unwrap_or("unknown"),
+        exec_changelog_program(argv)
+    )
+}
+
+/// Whether a failed [`job_start`] may have left a container behind: false for
+/// every refusal the helper makes before it runs compose — the refusals
+/// [`exec_may_have_run`] refuses, plus the job cap, which is counted under the
+/// project lock before compose is reached and so started nothing.
+pub fn job_may_have_run(e: &HlError) -> bool {
+    match e {
+        // `too_many_jobs` is the only conflict this op can answer.
+        HlError::Helper { error, .. } if error.kind == hlctrl_priv::proto::ErrorKind::Conflict => {
+            false
+        }
+        other => exec_may_have_run(other),
+    }
+}
+
+/// The calls that follow a started job: its logs by the container the helper
+/// named, and its status and removal by the job id. `homelab_job_status` and
+/// `homelab_job_remove` are the tools that read and remove a job afterwards.
+pub fn job_next(site: JobSite<'_>, out: &JobStartResult) -> Vec<crate::explore::NextCall> {
+    use crate::explore::NextCall;
+    [
+        NextCall {
+            tool: "homelab_logs".to_string(),
+            args: serde_json::json!({
+                "service": out.container,
+                "node": site.project.node,
+            }),
+            why: "what the job has written so far".to_string(),
+        },
+        NextCall {
+            tool: "homelab_job_status".to_string(),
+            args: serde_json::json!({
+                "service": site.project.project,
+                "node": site.project.node,
+                "job_id": out.job_id,
+            }),
+            why: "whether the job is still running and what it exited with".to_string(),
+        },
+        NextCall {
+            tool: "homelab_job_remove".to_string(),
+            args: serde_json::json!({
+                "service": site.project.project,
+                "node": site.project.node,
+                "job_id": out.job_id,
+            }),
+            why: "remove the job's container once its output has been read".to_string(),
+        },
+    ]
+    .into()
+}
+
+/// The response body of a job started at `site`: the job's identity and the
+/// calls that follow it. The project and the service are the ones this
+/// codebase resolved and the caller named, not the helper's echo; the job id
+/// and the container are the helper's, since it chose them. The job's own
+/// output is not here: the call ended when the container started.
+pub fn job_response_body(
+    site: JobSite<'_>,
+    out: &JobStartResult,
+    changelog: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node": site.project.node,
+        "project": site.project.project,
+        "service": site.service,
+        "job_id": out.job_id,
+        "container": out.container,
+        "next": job_next(site, out),
+        "changelog": changelog,
+    })
+}
+
+/// Start a job at `site` through `run` and record it in the changelog (area
+/// `docker`, op `job`, subject [`job_changelog_subject`]), the one path both
+/// the CLI and the MCP server take for `compose.job_start`.
+///
+/// `run` is the call itself (the caller's own gate, then [`job_start`]). A
+/// failed call that [`job_may_have_run`] is still recorded, its subject
+/// suffixed `(outcome unknown: the call failed)`, and its error returned
+/// unchanged. A started job is recorded and answered with
+/// [`job_response_body`].
+///
+/// # Errors
+///
+/// Whatever `run` returns, as it is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the changelog's own inputs (reason, entry mode) travel beside the call's"
+)]
+pub async fn run_recorded_job(
+    cfg: &crate::config::Config,
+    git: &crate::git::GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    site: JobSite<'_>,
+    argv: &[String],
+    reason: Option<&str>,
+    mode: crate::changelog::EntryMode,
+    run: impl std::future::Future<Output = Result<JobStartResult>>,
+) -> Result<serde_json::Value> {
+    let out = match run.await {
+        Ok(out) => out,
+        Err(e) => {
+            // The container may have started (the session dropped, the helper
+            // failed after compose ran): record it, outcome unknown.
+            if job_may_have_run(&e) {
+                let subject = format!(
+                    "{} (outcome unknown: the call failed)",
+                    job_changelog_subject(site, None, argv)
+                );
+                crate::changelog::log_change(
+                    cfg,
+                    git,
+                    guard,
+                    crate::changelog::ChangeRecord {
+                        area: "docker",
+                        op: "job",
+                        node: &site.project.node,
+                        subject: &subject,
+                    },
+                    reason,
+                    crate::changelog::EntryMode::Write,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+    let subject = job_changelog_subject(site, Some(&out.job_id), argv);
+    let changelog = crate::changelog::log_change(
+        cfg,
+        git,
+        guard,
+        crate::changelog::ChangeRecord {
+            area: "docker",
+            op: "job",
+            node: &site.project.node,
+            subject: &subject,
+        },
+        reason,
+        mode,
+    )
+    .await;
+    Ok(job_response_body(site, &out, changelog))
 }
 
 // ---- docker.copy_in ------------------------------------------------------
@@ -1285,7 +1554,8 @@ pub async fn lock_status(
 #[cfg(test)]
 mod tests {
     use hlctrl_priv::proto::docker_ops::{
-        CopyInResult, DfRow, DockerContainerDetail, DockerCopyIn, DockerExec, ExecResult,
+        ComposeJobStart, CopyInResult, DfRow, DockerContainerDetail, DockerCopyIn, DockerExec,
+        ExecResult,
     };
     use hlctrl_priv::proto::ops::{Holder, HolderTool, LockMode};
     use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
@@ -2178,6 +2448,157 @@ mod tests {
             "{e:?}"
         );
         assert!(!exec_may_have_run(&e));
+    }
+
+    fn job_req(argv: &[&str]) -> JobRequest {
+        job_request(&strings(argv), None, None).unwrap()
+    }
+
+    fn job_result() -> JobStartResult {
+        JobStartResult {
+            job_id: "0123456789abcdef".into(),
+            container: "app-migrate-job-0123456789abcdef".into(),
+            project: "app".into(),
+            service: "migrate".into(),
+        }
+    }
+
+    /// The op params carry the project and service this codebase resolved and
+    /// the argv exactly as given; the reply is the job's identity, and the
+    /// body names the calls that follow it.
+    #[tokio::test]
+    async fn job_start_sends_our_project_and_service_and_names_the_job() {
+        let h = FakeHelper::new();
+        h.on::<ComposeJobStart, _>(|p| {
+            assert_eq!(p.project.as_str(), "app");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(ExecArg::as_str).collect();
+            assert_eq!(argv, ["manage", "migrate", " --plan "]);
+            assert_eq!(p.user.as_ref().map(ExecUser::as_str), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(ExecWorkdir::as_str), Some("/srv"));
+            Ok(job_result())
+        });
+        let req = job_request(
+            &strings(&["manage", "migrate", " --plan "]),
+            Some("app"),
+            Some("/srv"),
+        )
+        .unwrap();
+        let out = job_start(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            project(),
+            oneshot_service("migrate").unwrap(),
+            req,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.job_id, "0123456789abcdef");
+        assert_eq!(out.container, "app-migrate-job-0123456789abcdef");
+        assert_eq!(h.calls_of(Method::ComposeJobStart).len(), 1);
+        // The job's output is not this call's: nothing is streamed.
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 0);
+
+        let m = matched();
+        let site = JobSite {
+            project: &m,
+            service: "migrate",
+        };
+        let body = job_response_body(site, &out, serde_json::json!({}));
+        assert_eq!(body["node"], "box4");
+        assert_eq!(body["project"], "app");
+        assert_eq!(body["service"], "migrate");
+        assert_eq!(body["job_id"], "0123456789abcdef");
+        assert_eq!(body["container"], "app-migrate-job-0123456789abcdef");
+        assert_eq!(
+            body["next"],
+            serde_json::json!([
+                {"tool": "homelab_logs",
+                 "args": {"service": "app-migrate-job-0123456789abcdef", "node": "box4"},
+                 "why": "what the job has written so far"},
+                {"tool": "homelab_job_status",
+                 "args": {"service": "app", "node": "box4", "job_id": "0123456789abcdef"},
+                 "why": "whether the job is still running and what it exited with"},
+                {"tool": "homelab_job_remove",
+                 "args": {"service": "app", "node": "box4", "job_id": "0123456789abcdef"},
+                 "why": "remove the job's container once its output has been read"},
+            ])
+        );
+        // The changelog names the project, the service, the job and the
+        // program only, never the arguments.
+        assert_eq!(
+            job_changelog_subject(site, Some(&out.job_id), &strings(&["manage", "s3cr3t"])),
+            "app/migrate job 0123456789abcdef: manage"
+        );
+        assert_eq!(
+            job_changelog_subject(site, None, &strings(&["manage"])),
+            "app/migrate job unknown: manage"
+        );
+    }
+
+    #[test]
+    fn job_request_is_the_helpers_newtypes_or_refused_whole() {
+        assert_eq!(
+            job_request(&strings(&["id"]), None, None).unwrap().argv[0].as_str(),
+            "id"
+        );
+        for (argv, user, workdir) in [
+            (vec![], None, None),
+            (strings(&[""]), None, None),
+            (strings(&["a\0b"]), None, None),
+            (strings(&["id"]), Some("-u"), None),
+            (strings(&["id"]), None, Some("relative")),
+        ] {
+            assert!(
+                matches!(
+                    job_request(&argv, user, workdir),
+                    Err(HlError::InvalidInput { .. })
+                ),
+                "{argv:?} {user:?} {workdir:?}"
+            );
+        }
+    }
+
+    /// The job cap passes through as a structured `conflict` with its reason,
+    /// and records no changelog entry: nothing ran.
+    #[tokio::test]
+    async fn job_start_keeps_the_job_cap_typed() {
+        let h = FakeHelper::new();
+        h.on::<ComposeJobStart, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "the project has 16 jobs already")
+                    .with("reason", "too_many_jobs"),
+            )
+        });
+        let e = job_start(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            project(),
+            oneshot_service("migrate").unwrap(),
+            job_req(&["id"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict && error.data_str("reason") == Some("too_many_jobs")),
+            "{e:?}"
+        );
+        assert!(!job_may_have_run(&e));
+        // A refusal that ran nothing is not a changelog entry, and an
+        // `unreachable` after the request was sent is.
+        assert!(!job_may_have_run(&HlError::not_found("no service")));
+        assert!(job_may_have_run(&HlError::Unreachable {
+            node: "box4".into(),
+            message: "lost".into(),
+            outcome_unknown: true,
+        }));
     }
 
     #[test]
