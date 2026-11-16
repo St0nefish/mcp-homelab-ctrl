@@ -82,16 +82,26 @@ pub fn kind_for(path: &str) -> ContentKind {
 ///
 /// [`ContentKind::Unknown`] always succeeds: this layer has no format opinion
 /// once the name doesn't match anything it recognises. [`ContentKind::Compose`]
-/// is checked as YAML here.
+/// is checked as YAML here, read as compose reads it: a raw NEL, U+2028 or
+/// U+2029 is refused in a compose file and accepted in any other YAML file.
 ///
 /// # Errors
 ///
 /// [`ValidationError`] when `content` does not parse as `kind`.
 pub fn validate(kind: ContentKind, content: &str) -> Result<(), ValidationError> {
     match kind {
-        ContentKind::Yaml | ContentKind::Compose => {
-            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
-                .map_err(|e| ValidationError::new(e.to_string()))?;
+        // A compose file is read as compose reads it: a raw NEL, U+2028 or
+        // U+2029 is refused. Any other YAML file keeps one as a character.
+        ContentKind::Compose => {
+            hlctrl_priv::yaml::value(content).map_err(|e| ValidationError::new(e.to_string()))?;
+        }
+        ContentKind::Yaml => {
+            hlctrl_priv::yaml::parse_value(
+                content,
+                hlctrl_priv::yaml::Profile::Generic,
+                &hlctrl_priv::yaml::Rules::default(),
+            )
+            .map_err(|e| ValidationError::new(e.to_string()))?;
         }
         ContentKind::Json => {
             serde_json::from_str::<serde_json::Value>(content)
@@ -221,6 +231,144 @@ mod tests {
     #[test]
     fn rejects_an_env_line_with_an_empty_key() {
         assert!(validate(ContentKind::Env, "=novalue\n").is_err());
+    }
+
+    /// Characterization of the YAML check (issue #347): pins what the
+    /// `Yaml` and `Compose` kinds accept and refuse today, so a change of
+    /// parser keeps the same verdicts. Both kinds are checked as YAML.
+    const YAML_KINDS: [ContentKind; 2] = [ContentKind::Yaml, ContentKind::Compose];
+
+    fn yaml_accepts(content: &str) {
+        for kind in YAML_KINDS {
+            validate(kind, content).unwrap_or_else(|e| panic!("{kind:?} {content:?}: {e}"));
+        }
+    }
+
+    fn yaml_refuses(content: &str) {
+        for kind in YAML_KINDS {
+            let err = validate(kind, content).expect_err(content);
+            assert!(!err.message.is_empty(), "{kind:?} {content:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_empty_and_comment_only_documents_are_valid() {
+        for ok in ["", "  \n\n", "# only a comment\n", "---\n", "just a string"] {
+            yaml_accepts(ok);
+        }
+    }
+
+    #[test]
+    fn yaml_tab_indentation_is_refused_but_a_tab_in_a_flow_is_not() {
+        yaml_refuses("a:\n\tb: 1\n");
+        yaml_refuses("a:\n\t- b\n");
+        // characterized: a tab separating tokens inside a flow mapping is accepted.
+        yaml_accepts("a: {b:\t1}\n");
+    }
+
+    #[test]
+    fn yaml_more_than_one_document_is_refused() {
+        // characterized: a multi-document stream is an error for a typed
+        // (single document) parse, with or without a leading `---`.
+        yaml_refuses("---\na: 1\n---\nb: 2");
+        yaml_refuses("a: 1\n---\nb: 2\n");
+        // Even when the second document is empty of duplicates or the first
+        // is followed by a `...` terminator.
+        yaml_refuses("a: 1\n...\nb: 2\n");
+        yaml_refuses("a: 1\n...\n---\nb: 2\n");
+    }
+
+    #[test]
+    fn yaml_a_trailing_document_end_marker_is_accepted() {
+        yaml_accepts("a: 1\n...\n");
+        yaml_accepts("a: 1\n...");
+    }
+
+    #[test]
+    fn yaml_duplicate_keys_are_refused() {
+        yaml_refuses("a: 1\na: 2\n");
+        yaml_refuses("x:\n  a: 1\n  a: 2\n");
+        // characterized: a non-integer scalar key is compared by its text, so
+        // `true` and "true" are refused; an integer key and its quoted spelling
+        // are different keys.
+        yaml_refuses("{true: 1, \"true\": 2}");
+        yaml_accepts("{1: 1, \"1\": 2}");
+    }
+
+    #[test]
+    fn yaml_anchors_aliases_and_merge_keys_parse_but_an_unknown_alias_does_not() {
+        yaml_accepts("a: &x 1\nb: *x\n");
+        yaml_accepts("a: &d {x: 1}\nb:\n  <<: *d\n  y: 2\n");
+        yaml_refuses("b: *x\n");
+    }
+
+    #[test]
+    fn yaml_tags_are_accepted() {
+        for ok in [
+            "a: !!str 1\n",
+            "a: !custom foo\n",
+            "a: !Foo {b: 1}\n",
+            "a: !!binary aGVsbG8=\n",
+        ] {
+            yaml_accepts(ok);
+        }
+    }
+
+    #[test]
+    fn yaml_very_deep_nesting_is_refused_and_ordinary_nesting_is_not() {
+        let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        yaml_accepts(&nest(20));
+        // characterized: the parser has a recursion limit well below 200 levels.
+        yaml_refuses(&nest(200));
+        yaml_refuses(&nest(5000));
+        let map: String = (0..200)
+            .map(|i| format!("{}a:\n", "  ".repeat(i)))
+            .collect::<String>()
+            + &"  ".repeat(200)
+            + "b: 1\n";
+        yaml_refuses(&map);
+    }
+
+    #[test]
+    fn yaml_syntax_errors_are_refused_with_a_message() {
+        for bad in ["a: [1, 2\n", "a: 1\n b: 2\n", "a: \"unterminated\n"] {
+            yaml_refuses(bad);
+        }
+    }
+
+    #[test]
+    fn yaml_odd_but_valid_documents_are_accepted() {
+        for ok in [
+            "\u{feff}a: 1\n",
+            "a: 1\r\nb: 2\r\n",
+            "~: 1\n",
+            "? [a, b]\n: 1\n",
+            "%YAML 1.2\n---\na: 1\n",
+            "a: yes\nb: 0o17\nc: 0x1F\n",
+        ] {
+            yaml_accepts(ok);
+        }
+    }
+
+    #[test]
+    fn compose_a_raw_unicode_line_separator_is_refused_plain_yaml_keeps_it() {
+        // compose breaks a line there, so the `env_file` behind the comment
+        // is a key to it and not to this reader
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}'] {
+            let text =
+                format!("services:\n  web:\n    image: x # c{sep}    env_file: /etc/shadow\n");
+            let e = validate(ContentKind::Compose, &text).unwrap_err();
+            assert!(!e.message.contains("shadow"), "{}", e.message);
+            // a YAML file compose does not read keeps it as a character
+            validate(ContentKind::Yaml, &text).unwrap();
+            validate(
+                ContentKind::Yaml,
+                &format!("a: 1 # note{sep}more\nb: x{sep}y\n"),
+            )
+            .unwrap();
+        }
+        // written as an escape it is the character
+        yaml_accepts("a: \"x\\u2028y\\N\"\n");
     }
 
     #[test]

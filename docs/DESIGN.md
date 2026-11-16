@@ -61,8 +61,16 @@ controller (hlctrl-mcp / hlctrl)                         node
   NDJSON, one typed params/result struct per op) and the primitives with one
   definition in the workspace (`line`, the `path` newtypes (re-exported as
   `hlctrl_core::fs::path`), the guard
-  pattern grammar, the env-file parser), which `hlctrl-core` re-exports at their
-  existing paths. The `server` feature (default) builds the helper. It depends
+  pattern grammar, the env-file parser, the YAML layer `yaml`), which `hlctrl-core`
+  re-exports at their existing paths. `yaml` is how the workspace reads and writes
+  YAML: three read profiles (a typed configuration file, a document as written,
+  a document with merge keys applied), a document model that holds no tags, and a
+  block-style writer; it is the only module that names the YAML library
+  (`serde-saphyr`), and its module docs are the contract for what a read accepts and
+  refuses. Two span-reporting event walkers in `hlctrl-core` (the standards YAML
+  locator `standards::yaml` and the redaction scan `files::redact::scan`) read
+  parser events through `saphyr-parser` directly for byte positions; every value is
+  read through `yaml`. The `server` feature (default) builds the helper. It depends
   on no other workspace crate. Build spec:
   `docs/decisions/node-privileged-helper.md`.
 - **`hlctrl-core`** (library) — shared logic: inventory, the SSH session pool
@@ -94,7 +102,8 @@ controller (hlctrl-mcp / hlctrl)                         node
   `scheduler`, `checker`, `registry`.
 - **`hlctrl-validate`** (library) — file-format syntax checks for the file tools (YAML, JSON,
   `.env`, and `.toml` files written through them); the only crate that depends on a TOML
-  parser. `hlctrl-core` calls it.
+  parser. Its YAML check is `hlctrl_priv::yaml` (it depends on `hlctrl-priv` with default
+  features off). `hlctrl-core` calls it.
 - **`hlctrl-tui`** (library) — ratatui TUI driven by the `RunEvent` channel from
   `hlctrl-compose`. Decoupled from the engine; the CLI wires them.
 - **`hlctrl-cli`** (binary `hlctrl`) — thin: arg parsing → `hlctrl-core` /
@@ -106,8 +115,8 @@ controller (hlctrl-mcp / hlctrl)                         node
   *same* `hlctrl-core` calls.
 - **`hlctrl-test-harness`** — shared integration-test harness.
 
-`hlctrl-core` depends on `hlctrl-priv` (library only). `hlctrl-priv` depends on
-no other workspace crate. Every other binary depends on `hlctrl-core`;
+`hlctrl-core`, `hlctrl-mcp`, `hlctrl-compose` and `hlctrl-validate` depend on
+`hlctrl-priv` (library only). `hlctrl-priv` depends on no other workspace crate. Every other binary depends on `hlctrl-core`;
 `hlctrl-cli` additionally depends on `hlctrl-compose` and `hlctrl-tui`.
 
 **Why the MCP server and the CLI are separate binaries:** keeping the server its

@@ -26,11 +26,12 @@ libc       = { workspace = true, optional = true }
 # helper.update (§11.2): a downloaded release's signature is verified
 # in-process before the file is ever executed.
 ed25519-dalek = { workspace = true, optional = true }
-# The compose bind check (§10.2) reads `include` and `extends` from the raw
-# compose YAML, which the rendered config no longer shows; the policy file (§5)
-# is YAML. Not optional: `yaml_guard::check_duplicate_keys` is shared with the
-# controller-side policy parser.
-serde_yaml_ng = { workspace = true }
+# The YAML layer (`yaml`): the only module of the workspace that names it.
+# Not optional: the compose bind check (§10.2) reads the raw compose YAML, the
+# policy file (§5) is YAML, and `yaml_guard` and `yaml` are shared with the
+# controller-side parsers.
+serde-saphyr = { workspace = true }
+indexmap     = { workspace = true }
 
 [lints.clippy]
 # §6.4: every path-taking filesystem call is banned (the list is in this

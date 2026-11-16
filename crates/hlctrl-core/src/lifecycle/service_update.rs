@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, PsFilter, RenderItem};
 use hlctrl_priv::proto::role::CallerKind;
 use hlctrl_priv::proto::types::ServiceName;
+use hlctrl_priv::yaml::Value as Yaml;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use serde_yaml_ng::Value as Yaml;
 
 use crate::approval_gate::bind_denied;
 use crate::error::{HlError, Result};
@@ -104,15 +104,17 @@ pub struct ServiceChanges {
 
 impl ServiceChanges {
     /// `text` as YAML (JSON is YAML), as `hlctrl service-update --file`
-    /// holds it.
+    /// holds it. An empty document (or a null one) is the empty change.
     ///
     /// # Errors
     ///
     /// `InvalidInput` naming what did not parse.
     pub fn parse(text: &str) -> Result<Self> {
-        serde_yaml_ng::from_str(text).map_err(|e| HlError::InvalidInput {
-            message: format!("the service change does not parse: {e}"),
-        })
+        hlctrl_priv::yaml::from_str_opt(text, hlctrl_priv::yaml::Profile::Config)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| HlError::InvalidInput {
+                message: format!("the service change does not parse: {e}"),
+            })
     }
 
     /// Whether the call asks for anything. An empty map asks for nothing.
@@ -273,7 +275,7 @@ fn probe(service: &str, c: &ServiceChanges) -> Result<(String, Yaml)> {
 }
 
 fn parse_rendered(text: &str) -> Result<Yaml> {
-    serde_yaml_ng::from_str(text).map_err(|e| invalid(format!("the rendered service: {e}")))
+    hlctrl_priv::yaml::value(text).map_err(|e| invalid(format!("the rendered service: {e}")))
 }
 
 /// The lines of one key of the rendered service block (dedented to a 2-space
@@ -839,7 +841,7 @@ pub fn apply(
                         continue;
                     }
                     let mut lines = vec![format!("{section}:")];
-                    let mut m = serde_yaml_ng::Mapping::default();
+                    let mut m = hlctrl_priv::yaml::Mapping::default();
                     for e in set {
                         lines.push(format!("  {}", e.mapping));
                         m.insert(Yaml::String(e.key.clone()), Yaml::String(e.value.clone()));
@@ -936,7 +938,7 @@ pub fn apply(
         }
     }
     let after = render(&doc, changes);
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => Ok(after),
         Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
             file,
@@ -1435,4 +1437,246 @@ pub async fn update(ctx: &LifecycleCtx<'_>, req: ServiceUpdateReq) -> Result<Jou
 /// As [`plan_update`].
 pub async fn update_preflight(ctx: &LifecycleCtx<'_>, req: ServiceUpdateReq) -> Result<Journal> {
     Ok(plan_update(ctx, req).await?.journal())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::lifecycle::scaffold::{CommandSpec, HealthcheckTest, Restart};
+
+    fn parse(text: &str) -> ServiceChanges {
+        ServiceChanges::parse(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    fn refused(text: &str) -> String {
+        match ServiceChanges::parse(text).expect_err(text) {
+            HlError::InvalidInput { message } => message,
+            e => panic!("{text:?}: expected InvalidInput, got {e:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_input_is_an_empty_change() {
+        // characterized: an empty or comment-only document reads as every field at
+        // its default, not as a refusal.
+        for text in ["", "---\n", "# c\n"] {
+            assert!(parse(text).is_empty(), "{text:?}");
+        }
+        assert!(parse("{}\n").is_empty());
+        assert!(parse("environment: {}\n").is_empty());
+        assert!(parse("image: ~\n").is_empty());
+    }
+
+    #[test]
+    fn json_and_yaml_read_alike() {
+        let y = parse("image: nginx:latest\nrestart: always\ntemporary: true\ncpus: '1.5'\n");
+        let j = parse(
+            "{\"image\": \"nginx:latest\", \"restart\": \"always\", \"temporary\": true, \"cpus\": \"1.5\"}",
+        );
+        assert_eq!(y, j);
+        assert_eq!(y.restart, Some(Restart::Always));
+        assert_eq!(y.temporary, Some(true));
+    }
+
+    #[test]
+    fn unknown_and_misspelt_fields_are_named() {
+        let m = refused("image: x\nbogus: 1\n");
+        assert!(m.contains("unknown field"), "{m}");
+        assert!(m.contains("bogus"), "{m}");
+        let m = refused("pin-reason: x\n");
+        assert!(m.contains("unknown field"), "{m}");
+        assert!(m.starts_with("the service change does not parse"), "{m}");
+    }
+
+    #[test]
+    fn restart_is_read_by_name_and_no_is_not_a_boolean() {
+        // characterized: `no` is a plain string under YAML 1.2, so it names the
+        // policy; a real boolean does not.
+        for (text, want) in [
+            ("restart: no\n", Restart::No),
+            ("restart: \"no\"\n", Restart::No),
+            ("restart: 'no'\n", Restart::No),
+            ("restart: always\n", Restart::Always),
+            ("restart: on-failure\n", Restart::OnFailure),
+            ("restart: unless-stopped\n", Restart::UnlessStopped),
+        ] {
+            assert_eq!(parse(text).restart, Some(want), "{text:?}");
+        }
+        for text in [
+            "restart: false\n",
+            "restart: true\n",
+            "restart: 0\n",
+            "restart: Always\n",
+            "restart: sometimes\n",
+        ] {
+            let m = refused(text);
+            assert!(
+                m.contains("unknown variant") || m.contains("invalid type"),
+                "{text:?}: {m}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_is_a_string_or_an_argv_and_nothing_else() {
+        assert_eq!(
+            parse("command: echo hi\n").command,
+            Some(CommandSpec::Shell("echo hi".into()))
+        );
+        assert_eq!(
+            parse("command: ['echo', 'hi']\n").command,
+            Some(CommandSpec::Exec(vec!["echo".into(), "hi".into()]))
+        );
+        assert_eq!(
+            parse("command:\n  - echo\n  - hi\n").command,
+            Some(CommandSpec::Exec(vec!["echo".into(), "hi".into()]))
+        );
+        // characterized: an untagged enum sees the typed value, so a bare number
+        // or boolean is refused even though a plain `String` field takes its text.
+        for text in ["command: 5\n", "command: true\n", "command: {a: b}\n"] {
+            assert!(ServiceChanges::parse(text).is_err(), "{text:?}");
+        }
+        assert_eq!(
+            parse("command: '5'\n").command,
+            Some(CommandSpec::Shell("5".into()))
+        );
+        // An explicit null is no command.
+        assert_eq!(parse("command: ~\n").command, None);
+        // Items of an argv must be strings too: a bare number is refused.
+        assert!(ServiceChanges::parse("command: [sleep, 5]\n").is_err());
+        assert!(ServiceChanges::parse("command: [sleep, true]\n").is_err());
+        assert!(ServiceChanges::parse("command: [sleep, null]\n").is_err());
+    }
+
+    #[test]
+    fn healthcheck_is_a_shell_string_or_an_exec_array() {
+        assert_eq!(
+            parse("healthcheck: 'true'\n").healthcheck,
+            Some(HealthcheckTest::Shell("true".into()))
+        );
+        assert_eq!(
+            parse("healthcheck: [CMD, curl, -f]\n").healthcheck,
+            Some(HealthcheckTest::Exec(vec![
+                "CMD".into(),
+                "curl".into(),
+                "-f".into()
+            ]))
+        );
+        // A bare `true` is a boolean to an untagged enum.
+        assert!(ServiceChanges::parse("healthcheck: true\n").is_err());
+    }
+
+    #[test]
+    fn strings_take_the_spelling_of_a_scalar() {
+        let c =
+            parse("image: 5\ncpus: 1.5\nmem_limit: 512m\npin_reason: yes\nno_healthcheck: 0644\n");
+        assert_eq!(c.image.as_deref(), Some("5"));
+        assert_eq!(c.cpus.as_deref(), Some("1.5"));
+        assert_eq!(c.mem_limit.as_deref(), Some("512m"));
+        assert_eq!(c.pin_reason.as_deref(), Some("yes"));
+        assert_eq!(c.no_healthcheck.as_deref(), Some("0644"));
+        // characterized: a bare `~` or `null` in an `Option<String>` is absent.
+        let c = parse("image: ~\ncpus: null\nmem_limit:\n");
+        assert_eq!((c.image, c.cpus, c.mem_limit), (None, None, None));
+    }
+
+    #[test]
+    fn environment_and_labels_set_a_value_or_take_a_key_out() {
+        let c = parse(
+            "environment:\n  A: b\n  N: 1\n  F: true\n  GONE: ~\n  ALSO:\n  Q: '1'\n  EMPTY: ''\nlabels: {x: y, z: null}\n",
+        );
+        let env = c.environment.unwrap();
+        assert_eq!(env["A"].as_deref(), Some("b"));
+        assert_eq!(env["N"].as_deref(), Some("1"));
+        assert_eq!(env["F"].as_deref(), Some("true"));
+        assert_eq!(env["GONE"], None);
+        assert_eq!(env["ALSO"], None);
+        assert_eq!(env["Q"].as_deref(), Some("1"));
+        assert_eq!(env["EMPTY"].as_deref(), Some(""));
+        let labels = c.labels.unwrap();
+        assert_eq!(labels["x"].as_deref(), Some("y"));
+        assert_eq!(labels["z"], None);
+    }
+
+    #[test]
+    fn environment_values_of_the_wrong_shape_are_refused() {
+        for text in [
+            "environment: [A=b]\n",
+            "environment: x\n",
+            "environment: {A: [b]}\n",
+            "environment: {A: {b: c}}\n",
+            "labels: [a]\n",
+        ] {
+            assert!(ServiceChanges::parse(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn environment_keys_that_are_not_strings_read_as_text() {
+        // characterized: integer and boolean keys of a string-keyed map keep
+        // their spelling.
+        let c = parse("environment: {1: a, true: b}\n");
+        let env = c.environment.unwrap();
+        assert_eq!(env["1"].as_deref(), Some("a"));
+        assert_eq!(env["true"].as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_dollar_and_special_characters_in_a_value_are_kept_verbatim() {
+        let c = parse(
+            "environment:\n  A: ${B}\n  C: 'a: b # c'\n  D: \"x\\ty\"\n  E: |\n    l1\n    l2\n",
+        );
+        let env = c.environment.unwrap();
+        assert_eq!(env["A"].as_deref(), Some("${B}"));
+        assert_eq!(env["C"].as_deref(), Some("a: b # c"));
+        assert_eq!(env["D"].as_deref(), Some("x\ty"));
+        assert_eq!(env["E"].as_deref(), Some("l1\nl2\n"));
+    }
+
+    #[test]
+    fn booleans_are_strict() {
+        assert_eq!(parse("temporary: true\n").temporary, Some(true));
+        assert_eq!(parse("temporary: false\n").temporary, Some(false));
+        assert_eq!(parse("temporary: ~\n").temporary, None);
+        for text in ["temporary: yes\n", "temporary: 1\n", "clear_command: on\n"] {
+            assert!(ServiceChanges::parse(text).is_err(), "{text:?}");
+        }
+        // characterized: a typed boolean ignores quoting, so a quoted `'true'` is `true`.
+        assert_eq!(parse("temporary: 'true'\n").temporary, Some(true));
+        assert!(parse("clear_command: true\n").clear_command);
+    }
+
+    #[test]
+    fn a_merge_key_a_tag_and_an_alias() {
+        // An alias is expanded.
+        let c = parse("environment: &e {A: b}\nlabels: *e\n");
+        assert_eq!(c.labels, c.environment);
+        // characterized: `<<` is an unknown field, not a merge.
+        let m = refused("x: &d {image: nginx}\n<<: *d\n");
+        assert!(m.contains("unknown field"), "{m}");
+        // A custom tag on a value is dropped.
+        assert_eq!(
+            parse("image: !custom nginx\n").image.as_deref(),
+            Some("nginx")
+        );
+    }
+
+    #[test]
+    fn bad_yaml_and_duplicate_keys_are_refused() {
+        for text in [
+            "image: [\n",
+            "image: a\nimage: b\n",
+            "image: a\n---\nimage: b\n",
+            "- a\n",
+            "just text\n",
+        ] {
+            let m = refused(text);
+            assert!(
+                m.starts_with("the service change does not parse"),
+                "{text:?}: {m}"
+            );
+        }
+    }
 }

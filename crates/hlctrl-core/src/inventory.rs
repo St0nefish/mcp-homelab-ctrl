@@ -164,7 +164,7 @@ struct NodeEntryDe {
     context: Option<String>,
     ssh_host: String,
     ssh_user: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     ssh_aliases: Vec<String>,
     #[serde(default)]
     docker_root: Option<String>,
@@ -172,7 +172,7 @@ struct NodeEntryDe {
     /// accepted ones ([`parse_filesystem`]).
     #[serde(default)]
     filesystem: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     roles: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -184,7 +184,7 @@ struct NodeEntryDe {
     /// `fs_rules` and a near-miss of it (see [`is_fs_rules_typo`]) and the
     /// legacy `zfs` boolean.
     #[serde(flatten)]
-    unknown: std::collections::BTreeMap<String, serde_yaml_ng::Value>,
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 impl<'de> Deserialize<'de> for NodeEntry {
@@ -324,6 +324,8 @@ fn parse_filesystem(value: &str) -> std::result::Result<Filesystem, String> {
 
 #[derive(Deserialize)]
 struct InventoryFile {
+    /// A bare `nodes:` is an empty inventory.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     nodes: IndexMap<String, NodeEntry>,
 }
 
@@ -350,7 +352,8 @@ impl Inventory {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self> {
         let file: InventoryFile =
-            serde_yaml_ng::from_str(s).map_err(|e| HlError::Config(format!("nodes.yaml: {e}")))?;
+            hlctrl_priv::yaml::from_str(s, hlctrl_priv::yaml::Profile::Config)
+                .map_err(|e| HlError::Config(format!("nodes.yaml: {e}")))?;
         Ok(Self { nodes: file.nodes })
     }
 
@@ -634,7 +637,7 @@ nodes:
         // Serialized as a document, so control characters reach the check as
         // themselves rather than as a YAML syntax error.
         let doc = serde_json::json!({"nodes": {"n": {"ssh_host": host, "ssh_user": user}}});
-        Inventory::from_str(&serde_yaml_ng::to_string(&doc).unwrap())
+        Inventory::from_str(&hlctrl_priv::yaml::to_string(&doc).unwrap())
     }
 
     #[test]
@@ -842,6 +845,317 @@ nodes:
         for key in ["fs_rules", "fs-rules", "FS_RULES", "fsRules", "fs rules"] {
             assert_eq!(normalize_key(key), FS_RULES_KEY, "{key:?}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // YAML characterization
+    // -----------------------------------------------------------------------
+
+    const MIN_NODE: &str = "nodes:\n    n:\n        ssh_host: h.lan\n        ssh_user: ops\n";
+
+    #[test]
+    fn an_empty_or_nodes_less_file_is_a_config_error() {
+        for text in ["", "---\n", "# only a comment\n", "other: 1\n"] {
+            let Err(err) = Inventory::from_str(text) else {
+                panic!("{text:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{text:?}: {err:?}");
+            assert!(err.to_string().starts_with("config: nodes.yaml:"), "{err}");
+        }
+        // An empty mapping of nodes is a valid, empty inventory.
+        let inv = Inventory::from_str("nodes: {}\n").unwrap();
+        assert_eq!(inv.node_keys().count(), 0);
+        // characterized: a bare `nodes:` (an empty value) is read as an empty
+        // mapping.
+        let inv = Inventory::from_str("nodes:\n").unwrap();
+        assert_eq!(inv.node_keys().count(), 0);
+        // characterized: an explicit `~` or `null` is the same null, so an empty
+        // inventory too.
+        for text in ["nodes: ~\n", "nodes: null\n"] {
+            let inv = Inventory::from_str(text).unwrap();
+            assert_eq!(inv.node_keys().count(), 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_list_key_of_a_node_loads_as_the_default() {
+        let inv = Inventory::from_str(
+            "nodes:\n  a:\n    ssh_host: h\n    ssh_user: u\n    ssh_aliases:\n    roles:\n",
+        )
+        .unwrap();
+        let n = inv.nodes.get("a").unwrap();
+        assert!(n.ssh_aliases.is_empty() && n.roles.is_empty());
+    }
+
+    #[test]
+    fn a_document_that_is_not_a_mapping_is_a_config_error() {
+        for text in [
+            "- a\n- b\n",
+            "just text\n",
+            "42\n",
+            "nodes: [a]\n",
+            "nodes: x\n",
+            "nodes: {\n",
+        ] {
+            let Err(err) = Inventory::from_str(text) else {
+                panic!("{text:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{text:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_tolerated_whatever_their_shape() {
+        let yaml = format!(
+            "version: 3\nnotes: [a, b]\nmeta: {{x: !custom 1, y: null}}\n{MIN_NODE}trailer: 0x1F\n"
+        );
+        let inv = Inventory::from_str(&yaml).unwrap();
+        assert!(inv.contains("n"));
+    }
+
+    #[test]
+    fn unknown_node_keys_of_every_shape_are_tolerated() {
+        let yaml = "nodes:\n    n:\n        ssh_host: h.lan\n        ssh_user: ops\n        a: 1\n        b: [1, two, {c: d}]\n        c: null\n        e: 0x1F\n        f: 1e3\n        g: 'quoted'\n        h: |\n            multi\n            line\n        <<x: y\n";
+        let inv = Inventory::from_str(yaml).unwrap();
+        assert_eq!(inv.get("n").unwrap().ssh_host, "h.lan");
+    }
+
+    #[test]
+    fn an_unknown_node_key_that_overflows_an_integer_is_tolerated() {
+        // characterized: the unknown-key map keeps only the keys (their values are
+        // skipped), so an integer past u64/i64 there is tolerated like any other
+        // unknown value, as at the file level.
+        let yaml = "nodes:\n    n:\n        ssh_host: h.lan\n        ssh_user: ops\n        big: 18446744073709551616\n";
+        assert!(Inventory::from_str(yaml).is_ok());
+        let ok = format!("{MIN_NODE}top: 18446744073709551616\n");
+        assert!(Inventory::from_str(&ok).is_ok());
+    }
+
+    #[test]
+    fn a_merge_key_in_a_node_is_refused() {
+        // characterized: nodes.yaml is read as a configuration file, where a merge
+        // key `<<` is refused as such.
+        for yaml in [
+            "x-defaults: &d\n    ssh_host: h.lan\n    ssh_user: ops\nnodes:\n    n:\n        <<: *d\n",
+            "x-defaults: &d\n    ssh_user: other\nnodes:\n    n:\n        <<: *d\n        ssh_host: h.lan\n        ssh_user: ops\n",
+        ] {
+            let Err(err) = Inventory::from_str(yaml) else {
+                panic!("{yaml:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{err:?}");
+            assert!(err.to_string().contains("merge key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_alias_of_a_whole_node_is_a_copy() {
+        let yaml = "nodes:\n    a: &n\n        ssh_host: h.lan\n        ssh_user: ops\n    b: *n\n";
+        let inv = Inventory::from_str(yaml).unwrap();
+        assert_eq!(inv.get("b").unwrap().ssh_host, "h.lan");
+    }
+
+    #[test]
+    fn node_order_is_the_files_order() {
+        let yaml = "nodes:\n    zeta: {ssh_host: z, ssh_user: u}\n    alpha: {ssh_host: a, ssh_user: u}\n    mid: {ssh_host: m, ssh_user: u}\n";
+        let inv = Inventory::from_str(yaml).unwrap();
+        assert_eq!(
+            inv.node_keys().collect::<Vec<_>>(),
+            ["zeta", "alpha", "mid"]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_field_or_node_is_a_config_error() {
+        let Err(err) = Inventory::from_str(
+            "nodes:\n    n:\n        ssh_host: a\n        ssh_host: b\n        ssh_user: u\n",
+        ) else {
+            panic!("a repeated field must not load");
+        };
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+        // characterized: a repeated node name is refused too.
+        let Err(err) = Inventory::from_str(
+            "nodes:\n    n: {ssh_host: a, ssh_user: u}\n    m: {ssh_host: m, ssh_user: u}\n    n: {ssh_host: b, ssh_user: u}\n",
+        ) else {
+            panic!("a repeated node must not load");
+        };
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_required_field_is_named() {
+        for (yaml, field) in [
+            ("nodes:\n    n:\n        ssh_user: u\n", "ssh_host"),
+            ("nodes:\n    n:\n        ssh_host: h\n", "ssh_user"),
+        ] {
+            let Err(err) = Inventory::from_str(yaml) else {
+                panic!("{yaml:?} must not load");
+            };
+            assert!(err.to_string().contains("missing field"), "{err}");
+            assert!(err.to_string().contains(field), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_null_node_entry_is_a_config_error() {
+        for yaml in [
+            "nodes:\n    n:\n",
+            "nodes:\n    n: ~\n",
+            "nodes:\n    n: x\n",
+            "nodes:\n    n: [a]\n",
+        ] {
+            let Err(err) = Inventory::from_str(yaml) else {
+                panic!("{yaml:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{yaml:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn scalars_where_a_string_is_wanted_read_as_their_spelling() {
+        // characterized: a `String` field takes the plain scalar's own text, so
+        // numbers and booleans become strings; an `Option` field reads `null`
+        // as absent.
+        let yaml = "nodes:\n    n:\n        ssh_host: 10.0.0.5\n        ssh_user: 1234\n        context: null\n        docker_root: ~\n        roles: [1, true, on]\n        ssh_aliases: [1.5]\n";
+        let inv = Inventory::from_str(yaml).unwrap();
+        let n = inv.get("n").unwrap();
+        assert_eq!(n.ssh_host, "10.0.0.5");
+        assert_eq!(n.ssh_user, "1234");
+        assert_eq!(n.context, None);
+        assert_eq!(n.docker_root, None);
+        assert_eq!(n.roles, ["1", "true", "on"]);
+        assert_eq!(n.ssh_aliases, ["1.5"]);
+        // characterized: a null in a list of strings is refused.
+        for list in ["roles: [a, null]", "ssh_aliases: [~]"] {
+            let yaml = format!(
+                "nodes:\n    n:\n        ssh_host: h\n        ssh_user: u\n        {list}\n"
+            );
+            assert!(Inventory::from_str(&yaml).is_err(), "{list}");
+        }
+        // A quoted null is the string.
+        let yaml =
+            "nodes:\n    n:\n        ssh_host: h\n        ssh_user: u\n        context: 'null'\n";
+        assert_eq!(
+            Inventory::from_str(yaml)
+                .unwrap()
+                .get("n")
+                .unwrap()
+                .context
+                .as_deref(),
+            Some("null")
+        );
+        // characterized: a null where a required string is wanted is refused.
+        let yaml = "nodes:\n    n:\n        ssh_host: ~\n        ssh_user: u\n";
+        let Err(err) = Inventory::from_str(yaml) else {
+            panic!("a null ssh_host must not load");
+        };
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+    }
+
+    #[test]
+    fn booleans_are_strict_yaml_12() {
+        for (text, want) in [("true", true), ("false", false)] {
+            let inv = node_with(&format!("        enabled: {text}\n")).unwrap();
+            assert_eq!(inv.get("host-a").unwrap().enabled, want);
+        }
+        // characterized: `yes`/`no`/`on`/`off` are strings, not booleans, so
+        // they are refused.
+        for text in ["yes", "no", "on", "off", "1", "~"] {
+            assert!(
+                node_with(&format!("        enabled: {text}\n")).is_err(),
+                "enabled: {text}"
+            );
+        }
+        // characterized: a typed boolean ignores quoting, so a quoted `'true'` is `true`.
+        let inv = node_with("        enabled: 'true'\n").unwrap();
+        assert!(inv.get("host-a").unwrap().enabled);
+    }
+
+    #[test]
+    fn a_list_where_a_string_is_wanted_is_refused() {
+        for extra in [
+            "        roles: x\n",
+            "        ssh_aliases: {a: b}\n",
+            "        docker_root: [a]\n",
+            "        context: {a: b}\n",
+            "        helper: maybe\n",
+        ] {
+            assert!(node_with(extra).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_in_quoted_scalars_reach_the_ssh_check() {
+        // Escapes in a double-quoted scalar decode to the character, which the
+        // ssh_host/ssh_user check then refuses by name.
+        for esc in [
+            "\\x1b", "\\u0085", "\\u2028", "\\u2029", "\\x07", "\\x7f", "\\t", "\\n", "\\0",
+        ] {
+            let yaml =
+                format!("nodes:\n    n:\n        ssh_host: \"h{esc}h\"\n        ssh_user: u\n");
+            let Err(err) = Inventory::from_str(&yaml) else {
+                panic!("host with {esc} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{esc}: {err:?}");
+            assert!(err.to_string().contains("ssh_host"), "{esc}: {err}");
+            let yaml =
+                format!("nodes:\n    n:\n        ssh_host: h\n        ssh_user: \"u{esc}u\"\n");
+            let Err(err) = Inventory::from_str(&yaml) else {
+                panic!("user with {esc} must not load");
+            };
+            assert!(err.to_string().contains("ssh_user"), "{esc}: {err}");
+        }
+    }
+
+    #[test]
+    fn raw_control_characters_in_the_text_never_load() {
+        // A raw (unescaped) control character in a scalar is refused by the
+        // parser or by the ssh check; either way the file does not load.
+        for ch in [
+            "\u{1}", "\u{7}", "\u{1b}", "\u{7f}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let yaml =
+                format!("nodes:\n    n:\n        ssh_host: \"h{ch}h\"\n        ssh_user: u\n");
+            let Err(err) = Inventory::from_str(&yaml) else {
+                panic!("raw {ch:?} must not load");
+            };
+            assert!(matches!(err, HlError::Config(_)), "{ch:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn the_filesystem_value_is_read_through_a_string() {
+        // characterized: a bare number or boolean is its own text, so it is an
+        // unknown filesystem rather than a type error.
+        for bad in ["1", "true"] {
+            let Err(err) = node_with(&format!("        filesystem: {bad}\n")) else {
+                panic!("{bad} must not load");
+            };
+            assert!(
+                err.to_string().contains("zfs | btrfs | directory"),
+                "{bad}: {err}"
+            );
+        }
+        // characterized: an unquoted null is the absent value, so the default.
+        for null in ["~", "null", ""] {
+            let inv = node_with(&format!("        filesystem: {null}\n")).unwrap();
+            assert_eq!(
+                inv.get("host-a").unwrap().filesystem,
+                Filesystem::Directory,
+                "{null:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_tag_is_ignored() {
+        // characterized: a custom tag on a known field is dropped (the plain value
+        // is read).
+        let inv = node_with("        roles: !custom [a]\n").unwrap();
+        assert_eq!(inv.get("host-a").unwrap().roles, ["a"]);
+        // characterized: on a key that falls into the tolerated-unknowns map it is
+        // tolerated too.
+        assert!(node_with("        future: !custom x\n").is_ok());
     }
 
     #[test]

@@ -123,8 +123,8 @@ fn ids(v: &[(&str, StepStatus)]) -> Vec<(String, StepStatus)> {
 }
 
 /// A parsed YAML snippet, for comparing one declaration against another.
-fn m_of(text: &str) -> serde_yaml_ng::Value {
-    serde_yaml_ng::from_str(text).unwrap()
+fn m_of(text: &str) -> hlctrl_priv::yaml::Value {
+    hlctrl_priv::yaml::value(text).unwrap()
 }
 
 fn rule(e: &HlError) -> Option<String> {
@@ -176,7 +176,7 @@ async fn a_create_makes_the_data_writes_the_service_and_starts_it() {
     assert!(t.lab.st().datasets.contains_key("tank/apps/media/db"));
     assert!(t.lab.st().sanoid.contains_key("tank/apps/media/db"));
     let text = t.compose_text("media");
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
     assert!(y["services"]["web"].is_mapping(), "{text}");
     let api = &y["services"]["api"];
     assert_eq!(api["image"].as_str(), Some("nginx:latest"));
@@ -712,7 +712,7 @@ async fn a_removal_takes_what_only_the_service_used_and_keeps_the_rest() {
     let j = service::remove(&t.ctx(), req).await.unwrap();
     assert!(j.steps.iter().all(|s| s.status == Done), "{}", j.render());
     let text = t.compose_text("media");
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
     assert!(y["services"]["api"].is_null(), "{text}");
     assert!(y["services"]["web"].is_mapping(), "{text}");
     assert!(y["networks"]["backend"].is_null(), "{text}");
@@ -1612,7 +1612,7 @@ async fn a_fragment_create_writes_the_service_into_its_own_file() {
     );
     let frag_path = t.lab.apps().join("media/api.compose.yaml");
     let frag = std::fs::read_to_string(&frag_path).unwrap();
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&frag).unwrap();
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&frag).unwrap();
     assert_eq!(
         y["services"]["api"]["image"].as_str(),
         Some("nginx:latest"),
@@ -1639,7 +1639,7 @@ async fn a_fragment_create_writes_the_service_into_its_own_file() {
     // The main file gains the include entry and nothing else; its comments
     // and the other service are untouched.
     let main = t.compose_text("media");
-    let m: serde_yaml_ng::Value = serde_yaml_ng::from_str(&main).unwrap();
+    let m: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&main).unwrap();
     assert_eq!(
         m["include"].as_sequence().unwrap()[0],
         frag_path.to_str().unwrap(),
@@ -1819,7 +1819,7 @@ async fn a_fragment_declares_the_project_network_it_joins() {
     r.service.networks = vec!["net-media".into()];
     service::create(&t.ctx(), r).await.unwrap();
     let frag = std::fs::read_to_string(t.lab.apps().join("media/api.compose.yaml")).unwrap();
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&frag).unwrap();
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&frag).unwrap();
     assert_eq!(
         y["networks"]["net-media"]["external"].as_bool(),
         None,

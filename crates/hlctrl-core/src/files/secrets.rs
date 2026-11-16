@@ -175,7 +175,7 @@ pub fn lint_content(path: &str, content: &str) -> Vec<Finding> {
     // YAML is a superset of JSON, so one parser covers both. A file that does
     // not parse is not an error here — the lint falls back to a line scan
     // rather than refusing to report anything.
-    if let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content) {
+    if let Ok(value) = hlctrl_priv::yaml::value(content) {
         walk_yaml(&value, &mut findings);
         if !findings.is_empty() {
             return findings;
@@ -268,9 +268,9 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
+fn walk_yaml(value: &hlctrl_priv::yaml::Value, out: &mut Vec<Finding>) {
     match value {
-        serde_yaml_ng::Value::Mapping(map) => {
+        hlctrl_priv::yaml::Value::Mapping(map) => {
             for (k, v) in map {
                 if let (Some(key), Some(scalar)) = (k.as_str(), scalar_text(v)) {
                     push_finding(out, key, &scalar);
@@ -278,7 +278,7 @@ fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
                 walk_yaml(v, out);
             }
         }
-        serde_yaml_ng::Value::Sequence(items) => {
+        hlctrl_priv::yaml::Value::Sequence(items) => {
             for item in items {
                 walk_yaml(item, out);
             }
@@ -287,11 +287,11 @@ fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
     }
 }
 
-fn scalar_text(value: &serde_yaml_ng::Value) -> Option<String> {
+fn scalar_text(value: &hlctrl_priv::yaml::Value) -> Option<String> {
     match value {
-        serde_yaml_ng::Value::String(s) => Some(s.clone()),
-        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
-        serde_yaml_ng::Value::Bool(b) => Some(b.to_string()),
+        hlctrl_priv::yaml::Value::String(s) => Some(s.clone()),
+        hlctrl_priv::yaml::Value::Number(n) => Some(n.to_string()),
+        hlctrl_priv::yaml::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }
@@ -2142,6 +2142,100 @@ widgets:
             "{:?}",
             keys(&found)
         );
+    }
+
+    // ---- YAML characterization of the lint's walk ---------------------------
+
+    #[test]
+    fn yaml_number_and_bool_values_under_secret_names_are_flagged() {
+        let yaml = "db_password: 12345\napi_token: true\nclient_secret: 1.5\nsecret_x: false\nport: 5432\nratio: 1.5\nenabled: true\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        assert_eq!(
+            keys(&found),
+            ["db_password", "api_token", "client_secret", "secret_x"]
+        );
+        assert!(found.iter().all(|f| f.rule == LintRule::KeyName));
+    }
+
+    #[test]
+    fn yaml_scalars_that_are_not_strings_never_look_random() {
+        // Digits and booleans are excluded from the entropy rule, so a number
+        // or bool under an innocuous name is clean, however long.
+        let yaml = "big: 12345678901234567890\nflag: true\nfloat: 3.14159265358979323846\nhex: 0xDEADBEEF\nnull_value:\ntilde: ~\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        assert!(found.is_empty(), "{:?}", keys(&found));
+    }
+
+    #[test]
+    fn yaml_high_entropy_string_under_an_innocuous_name_is_flagged() {
+        let yaml = "name: Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\nquoted: \"Zx9pQ2rT7vLm4Ks8Wn3Yb6He\"\nsingle: 'Zx9pQ2rT7vLm4Ks8Wn3Yb6Hf'\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        assert_eq!(keys(&found), ["name", "quoted", "single"]);
+        assert!(found.iter().all(|f| f.rule == LintRule::HighEntropy));
+    }
+
+    #[test]
+    fn yaml_block_scalar_values_are_read_whole() {
+        let yaml = "key: |\n  Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\nother_token: >-\n  some words\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        // characterized: the literal block's trailing newline is whitespace in
+        // the value, which the shape check trims: the entropy rule still fires.
+        assert_eq!(keys(&found), ["key", "other_token"]);
+    }
+
+    #[test]
+    fn yaml_secret_keys_in_lists_of_maps_and_json_are_found() {
+        let yaml = "services:\n  - name: a\n    password: x\n  - - token: y\n";
+        assert_eq!(
+            keys(&lint_content("/srv/app/c.yaml", yaml)),
+            ["password", "token"]
+        );
+        let json = "{\"a\": {\"password\": \"x\", \"list\": [{\"api_key\": 1}]}}";
+        assert_eq!(
+            keys(&lint_content("/srv/app/c.json", json)),
+            ["password", "api_key"]
+        );
+    }
+
+    #[test]
+    fn yaml_non_string_keys_and_non_scalar_values_are_skipped_by_the_walk() {
+        // characterized: an integer or boolean key is not a name, so the tree walk
+        // finds nothing; a mapping under a secret name is not flagged by the walk
+        // either. With no finding the line-wise fallback runs and reports `1`
+        // (entropy) and `credentials` (name).
+        let yaml = "1: Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\ntrue: x\ncredentials:\n  user: bob\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        assert_eq!(keys(&found), ["1", "credentials"]);
+        // With a finding elsewhere, the walk's result stands alone.
+        let found = lint_content("/srv/app/c.yaml", &format!("{yaml}password: x\n"));
+        assert_eq!(keys(&found), ["password"]);
+    }
+
+    #[test]
+    fn yaml_aliases_and_merge_keys_do_not_break_the_walk() {
+        let yaml = "base: &b\n  password: x\nother:\n  <<: *b\n  name: y\n";
+        let found = lint_content("/srv/app/c.yaml", yaml);
+        assert!(keys(&found).contains(&"password"), "{:?}", keys(&found));
+    }
+
+    #[test]
+    fn yaml_tagged_values_and_empty_documents_are_clean() {
+        assert!(lint_content("/srv/app/c.yaml", "").is_empty());
+        assert!(lint_content("/srv/app/c.yaml", "---\n").is_empty());
+        assert!(lint_content("/srv/app/c.yaml", "# nothing\n").is_empty());
+        // characterized: a tagged scalar is not a plain scalar to the tree walk, so
+        // the walk finds nothing and the line-wise fallback reports the key.
+        let found = lint_content("/srv/app/c.yaml", "password: !custom x\n");
+        assert_eq!(keys(&found), ["password"]);
+        assert!(found.iter().all(|f| f.rule == LintRule::KeyName));
+    }
+
+    #[test]
+    fn yaml_duplicate_keys_fall_back_to_the_line_scan() {
+        // characterized: a duplicate key is a parse error, so the lint reads the
+        // file line by line instead and still reports both.
+        let found = lint_content("/srv/app/c.yaml", "password: a\npassword: b\n");
+        assert_eq!(keys(&found), ["password", "password"]);
     }
 
     #[test]

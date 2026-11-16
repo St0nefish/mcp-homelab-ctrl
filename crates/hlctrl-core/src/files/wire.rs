@@ -27,8 +27,8 @@
 //! write gate (an admin's content approval through the server, a tenant's
 //! refusals).
 
+use hlctrl_priv::yaml::{Mapping, Value};
 use serde_json::json;
-use serde_yaml_ng::{Mapping, Value};
 
 use crate::approval_gate::{ItemKey, WriteGate, item_key};
 use crate::caller::CallerRole;
@@ -167,7 +167,7 @@ fn wire_name(name: &str) -> Result<()> {
 /// The scalar `s` as YAML: plain when it reads back as that string, else
 /// double-quoted (a wired name holds no character a double quote escapes).
 fn scalar(s: &str) -> String {
-    match serde_yaml_ng::from_str::<Value>(s) {
+    match hlctrl_priv::yaml::value(s) {
         Ok(Value::String(v)) if v == s => s.to_string(),
         _ => format!("\"{s}\""),
     }
@@ -223,7 +223,7 @@ pub fn plan_wiring(
     if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(before) {
         return Err(by_hand(at));
     }
-    let parsed: Value = serde_yaml_ng::from_str(before)
+    let parsed: Value = hlctrl_priv::yaml::value(before)
         .map_err(|e| invalid(format!("the compose file does not parse as YAML: {e}")))?;
     let services = parsed
         .get("services")
@@ -246,7 +246,9 @@ pub fn plan_wiring(
             )));
         }
     };
-    let svc = &services[service.as_str()];
+    let svc = services
+        .get(service.as_str())
+        .ok_or_else(|| invalid(format!("the compose file defines no service {service:?}")))?;
     let need = needs(&parsed, svc, wiring)?;
     if need.is_empty() {
         return Ok(WirePlan {
@@ -262,7 +264,7 @@ pub fn plan_wiring(
 
     // The result must be the original plus exactly the intended additions.
     let expected = with_additions(parsed, &service, wiring, &need)?;
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => {}
         Err(Mismatch::Unparsable(e)) => {
             return Err(by_hand(format!("the edited file would not parse ({e})")));
@@ -368,7 +370,7 @@ fn env_entries(svc: &Value, var: &str, file_var: &str) -> Result<(bool, Option<S
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
         Value::Null => None,
-        other => serde_yaml_ng::to_string(other)
+        other => hlctrl_priv::yaml::to_string(other)
             .ok()
             .map(|s| s.trim_end().to_string()),
     };
@@ -1107,6 +1109,150 @@ volumes: {}
             file_var("PW", "pw").to_json(),
             json!({"file_var": "PW_FILE", "name": "pw", "target": "/run/secrets/pw"})
         );
+    }
+
+    // ── YAML characterization ────────────────────────────────────────────────
+
+    /// The message of the refusal for `PW_FILE: <value>` in a mapping
+    /// environment.
+    fn conflict_with(value: &str) -> String {
+        let before =
+            format!("services:\n  web:\n    image: x\n    environment:\n      PW_FILE: {value}\n");
+        refused(&before, None, &file_var("PW", "pw"))
+    }
+
+    #[test]
+    fn a_non_string_file_var_in_the_environment_is_shown_as_its_yaml_text() {
+        assert!(
+            conflict_with("1").contains("already sets PW_FILE to \"1\""),
+            "{}",
+            conflict_with("1")
+        );
+        assert!(conflict_with("true").contains("already sets PW_FILE to \"true\""));
+        assert!(conflict_with("1.5").contains("already sets PW_FILE to \"1.5\""));
+        assert!(conflict_with("[a, b]").contains("already sets PW_FILE to \"- a\\n- b\""));
+        assert!(conflict_with("{a: b}").contains("already sets PW_FILE to \"a: b\""));
+        // A string that only looks like another type is the string itself.
+        assert!(conflict_with("'1'").contains("already sets PW_FILE to \"1\""));
+        assert!(conflict_with("'true'").contains("already sets PW_FILE to \"true\""));
+    }
+
+    #[test]
+    fn a_null_file_var_in_the_environment_reads_as_an_empty_value() {
+        for v in ["null", "~", ""] {
+            let m = conflict_with(v);
+            assert!(m.contains("already sets PW_FILE to \"\""), "{v:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_direct_variable_of_any_type_is_a_conflict() {
+        for v in ["1", "true", "1.5", "[a]", "null", "x"] {
+            let before =
+                format!("services:\n  web:\n    image: x\n    environment:\n      PW: {v}\n");
+            let m = refused(&before, None, &file_var("PW", "pw"));
+            assert!(m.contains("already sets PW;"), "{v:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_list_environment_ignores_non_string_items() {
+        // characterized: `- 1` and `- true` are not strings, so they are skipped;
+        // the string `PW=x` is a direct setting.
+        let before = "services:\n  web:\n    image: x\n    environment:\n      - 1\n      - true\n      - PW=x\n";
+        let m = refused(before, None, &file_var("PW", "pw"));
+        assert!(m.contains("already sets PW;"), "{m}");
+        let before = "services:\n  web:\n    image: x\n    environment:\n      - 1\n      - true\n      - OTHER=x\n";
+        let after = wired(before, None, &file_var("PW", "pw"));
+        assert!(
+            after.contains("      - PW_FILE=/run/secrets/pw\n"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn an_environment_that_is_a_scalar_is_edited_by_hand() {
+        let before = "services:\n  web:\n    image: x\n    environment: 3\n";
+        let m = refused(before, None, &file_var("PW", "pw"));
+        assert!(m.contains("neither a mapping nor a list"), "{m}");
+    }
+
+    #[test]
+    fn a_wired_name_is_written_plain_when_it_reads_back_as_that_string() {
+        // characterized: names that read back as another YAML type are
+        // double-quoted; `on` and `yes` are strings under YAML 1.2 and stay plain.
+        for (name, item) in [
+            ("pw", "pw"),
+            ("on", "on"),
+            ("yes", "yes"),
+            ("true", "\"true\""),
+            ("false", "\"false\""),
+            ("null", "\"null\""),
+            ("123", "\"123\""),
+            ("1.5", "\"1.5\""),
+            ("1e3", "\"1e3\""),
+            // characterized: the YAML layer reads `0644` as a string, so it stays plain
+            // (YAML 1.2 would read it as the integer 644).
+            ("0644", "0644"),
+            ("0x1F", "\"0x1F\""),
+            ("0o17", "\"0o17\""),
+            ("a.b-c_d", "a.b-c_d"),
+        ] {
+            let before = "services:\n  web:\n    image: x\n";
+            let after = wired(before, None, &file_var("PW", name));
+            assert!(
+                after.contains(&format!("    secrets:\n      - {item}\n")),
+                "{name}: {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unparsable_compose_file_is_invalid_input() {
+        for before in [
+            "services: [\n",
+            "services:\n  web:\n\tx: 1\n",
+            "a: 1\na: 2\n",
+        ] {
+            let m = refused(before, None, &env("a.env"));
+            assert!(!m.is_empty(), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_compose_file_with_anchors_or_aliases_is_edited_by_hand() {
+        let before = "x-c: &c\n  image: x\nservices:\n  web:\n    <<: *c\n";
+        let m = refused(before, None, &env("a.env"));
+        assert!(m.contains("edit it by hand"), "{m}");
+    }
+
+    #[test]
+    fn a_tagged_value_where_the_wiring_reads_is_refused_or_ignored() {
+        // characterized: a custom tag on env_file makes the wiring refuse
+        // rather than guess.
+        // characterized: the value is read as the list it holds, and the edit is
+        // refused by the check that the edit keeps every tag where it was
+        // (`yaml_edit::verify`).
+        let before = "services:\n  web:\n    image: x\n    env_file: !override\n      - .env\n";
+        let m = refused(before, None, &env("a.env"));
+        assert!(m.contains("edit it by hand"), "{m}");
+    }
+
+    #[test]
+    fn an_empty_or_service_less_file_is_refused() {
+        for before in ["", "name: p\n", "services:\n", "services: ~\n"] {
+            let m = refused(before, None, &env("a.env"));
+            assert!(m.contains("services"), "{before:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_service_name_is_not_found_by_its_string() {
+        // characterized: `1:` is an integer key, so it is not a name the file
+        // defines (services are matched by string keys only).
+        let before = "services:\n  1:\n    image: x\n  web:\n    image: x\n";
+        let m = refused(before, Some("1"), &env("a.env"));
+        assert!(m.contains("defines no service"), "{m}");
     }
 }
 

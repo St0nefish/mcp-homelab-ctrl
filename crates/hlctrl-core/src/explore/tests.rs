@@ -751,6 +751,152 @@ fn env_keys_never_keep_values() {
     );
 }
 
+// ── YAML characterization: the raw compose text the service view reads ──────
+
+/// The service view of `web` in a `media` project whose compose file is
+/// `compose`; `None` when the lab cannot run here.
+async fn web_view(compose: &str) -> Option<Value> {
+    let t = T::new()?;
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), compose).unwrap();
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    Some(v)
+}
+
+#[tokio::test]
+async fn env_keys_of_a_mapping_environment_are_the_string_keys() {
+    let compose = "name: media\nservices:\n  web:\n    image: x\n    environment:\n      B: 1\n      A: true\n      C:\n      D: [x]\n      1: skipped\n      true: skipped-too\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    // characterized: keys are sorted; integer and boolean keys are not names.
+    assert_eq!(v["env_keys"], json!(["A", "B", "C", "D"]));
+}
+
+#[tokio::test]
+async fn env_keys_of_a_list_environment_are_the_names_before_the_equals_sign() {
+    let compose = "name: media\nservices:\n  web:\n    image: x\n    environment:\n      - B=1\n      - A\n      - 5\n      - true\n      - C=x=y\n      - 'D=quoted'\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    // characterized: a non-string list item is skipped.
+    assert_eq!(v["env_keys"], json!(["A", "B", "C", "D"]));
+}
+
+#[tokio::test]
+async fn env_keys_through_an_alias_and_a_merge_key() {
+    let compose =
+        "name: media\nx-env: &e\n  A: 1\nservices:\n  web:\n    image: x\n    environment: *e\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    assert_eq!(v["env_keys"], json!(["A"]));
+    let compose = "name: media\nx-env: &e\n  A: 1\nservices:\n  web:\n    image: x\n    environment:\n      <<: *e\n      B: 2\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    // characterized: the raw text is not merge-expanded, so the `<<` key itself
+    // is listed beside the real ones.
+    assert_eq!(v["env_keys"], json!(["<<", "B"]));
+}
+
+#[tokio::test]
+async fn env_keys_of_a_tagged_environment_are_read() {
+    let compose =
+        "name: media\nservices:\n  web:\n    image: x\n    environment: !override\n      A: 1\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    // characterized: a tag is dropped on read, so compose's `!override` mapping is
+    // read as the mapping it is.
+    assert_eq!(v["env_keys"], json!(["A"]));
+}
+
+#[tokio::test]
+async fn env_keys_of_an_empty_or_null_environment_are_none() {
+    for env in [
+        "    environment:\n",
+        "    environment: ~\n",
+        "    environment: {}\n",
+        "    environment: []\n",
+    ] {
+        let compose = format!("name: media\nservices:\n  web:\n    image: x\n{env}");
+        let Some(v) = web_view(&compose).await else {
+            return;
+        };
+        assert_eq!(v["env_keys"], json!([]), "{env:?}");
+    }
+}
+
+#[tokio::test]
+async fn service_secrets_are_the_names_of_a_list_in_either_form() {
+    let compose = "name: media\nservices:\n  web:\n    image: x\n    secrets:\n      - db\n      - source: other\n        target: t\n      - 5\n      - target: no-source\nsecrets:\n  db:\n    file: ./secrets/db.env\n  other:\n    file: /abs/other\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    let apps = v["project_dir"].as_str().unwrap().to_string();
+    let secrets = v["secrets"].as_array().unwrap();
+    let names: Vec<&str> = secrets
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    // characterized: a string item or a mapping's `source` names a secret; other
+    // items are skipped.
+    assert_eq!(names, ["db", "other"]);
+    assert_eq!(secrets[0]["file"], format!("{apps}/secrets/db.env"));
+    assert_eq!(secrets[1]["file"], "/abs/other");
+}
+
+#[tokio::test]
+async fn service_secrets_given_as_a_mapping_or_a_scalar_are_not_listed() {
+    // characterized: a tagged list (`secrets: !override [db]`) is the list it
+    // holds, so it is listed like any other.
+    let compose = "name: media\nservices:\n  web:\n    image: x\n    secrets: !override\n      - db\nsecrets:\n  db:\n    file: ./secrets/db.env\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    assert_eq!(v["secrets"][0]["name"], "db");
+    for secrets in ["    secrets:\n      db: {}\n", "    secrets: db\n"] {
+        let compose = format!(
+            "name: media\nservices:\n  web:\n    image: x\n{secrets}secrets:\n  db:\n    file: ./secrets/db.env\n"
+        );
+        let Some(v) = web_view(&compose).await else {
+            return;
+        };
+        assert_eq!(v["secrets"], json!([]), "{secrets:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_secret_file_that_is_not_a_string_is_not_placed() {
+    let compose = "name: media\nservices:\n  web:\n    image: x\n    secrets: [db]\nsecrets:\n  db:\n    file: 5\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    assert_eq!(v["secrets"][0]["name"], "db");
+    assert_eq!(v["secrets"][0]["file"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_unparsable_raw_compose_text_lists_no_keys() {
+    // characterized: the raw text that does not parse (a repeated key) is
+    // skipped by the key and secret readers; the describe call still answers.
+    let compose =
+        "name: media\nservices:\n  web:\n    image: x\n    environment:\n      A: 1\n      A: 2\n";
+    let Some(v) = web_view(compose).await else {
+        return;
+    };
+    assert_eq!(v["env_keys"], json!([]));
+}
+
 #[test]
 fn relative_to_is_component_wise() {
     assert_eq!(relative_to("/a/b", "/a/b").as_deref(), Some(""));

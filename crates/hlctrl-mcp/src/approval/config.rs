@@ -311,12 +311,17 @@ impl<'de> Deserialize<'de> for ApprovalTtl {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GateSection {
+    // A bare key (`default:`, `unavailable:`, `honours_flag:`, `clients:`) or
+    // `~` reads as the type's default (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub default: GateSetting,
     /// The self-declared `clientInfo.name`s that honour the
     /// `anthropic/requiresUserInteraction` flag.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub honours_flag: Vec<String>,
     /// OAuth `client_id` (from the verified access token) to the gate its
     /// sessions use; `auto` is not a value, `none` is (D19).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub clients: BTreeMap<String, GateKind>,
     /// The gate of a session authenticated with the static token
     /// (`HOMELAB_MCP_TOKEN`); unset, `default` then `auto` decide, as for
@@ -328,6 +333,7 @@ pub struct GateSection {
     /// How long an approval link stays usable.
     pub link_ttl: ApprovalTtl,
     /// What a call does when no gate can ask in its session.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub unavailable: Unavailable,
     /// The most lines the client's elicitation dialog shows: in a session
     /// whose gate `auto` chose that can use both elicitation and
@@ -406,10 +412,14 @@ impl Default for Triggers {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalSection {
+    // A null section is its default (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub gate: GateSection,
     /// Per tool, over [`super::DEFAULT_MODES`]; keys are current tool names
     /// ([`Self::checked`] refuses any other).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub tools: BTreeMap<String, ToolMode>,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub triggers: Triggers,
 }
 
@@ -455,10 +465,29 @@ impl ApprovalSection {
 mod tests {
     use super::*;
 
+    /// The section read alone: an empty document is the default section.
     fn parse(yaml: &str) -> Result<ApprovalSection, String> {
-        serde_yaml_ng::from_str::<ApprovalSection>(yaml)
-            .map_err(|e| e.to_string())
-            .and_then(ApprovalSection::checked)
+        match hlctrl_priv::yaml::from_str(yaml, hlctrl_priv::yaml::Profile::Config) {
+            Err(hlctrl_priv::yaml::Error::Empty) => Ok(ApprovalSection::default()),
+            other => other,
+        }
+        .map_err(|e| e.to_string())
+        .and_then(ApprovalSection::checked)
+    }
+
+    #[test]
+    fn a_bare_gate_key_loads_as_the_default() {
+        let a = parse("gate:\n  honours_flag:\n  clients:\n  default:\n  unavailable:\n").unwrap();
+        // a bare list or map is empty, as written
+        assert!(a.gate.honours_flag.is_empty());
+        assert!(a.gate.clients.is_empty());
+        let d = GateSection::default();
+        assert_eq!(a.gate.default, d.default);
+        assert_eq!(a.gate.unavailable, d.unavailable);
+        for y in ["gate:\n  default: ~\n", "gate:\n  unavailable: ~\n"] {
+            let a = parse(y).unwrap_or_else(|e| panic!("{y:?}: {e}"));
+            assert_eq!(a.gate, d, "{y:?}");
+        }
     }
 
     #[test]
@@ -615,5 +644,170 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("approval.gate.clients"), "{err}");
+    }
+
+    // Characterization of the YAML loading of the section (issue #347): what
+    // `parse` accepts and refuses today, so a change of YAML parser keeps the
+    // same behaviour. Substrings are serde's, never a parser's.
+
+    #[test]
+    fn characterize_empty_documents_are_the_defaults() {
+        for y in [
+            "",
+            "# only a comment\n",
+            "---\n",
+            "{}",
+            "gate:\n",
+            "gate: {}\n",
+            "tools:\n",
+        ] {
+            assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
+        }
+        // characterized: an explicit null for a section is its default too
+        for y in ["gate: ~\n", "tools: ~\n", "triggers: ~\n"] {
+            assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
+        }
+        // a null document is not; neither is a document that is not a mapping
+        // characterized: worded `expected mapping`
+        for y in ["~\n", "[]\n", "3\n"] {
+            let e = parse(y).unwrap_err();
+            assert!(e.contains("expected mapping"), "{y:?}: {e}");
+        }
+        // a null `unavailable` is its default
+        assert_eq!(
+            parse("gate: {unavailable: ~}").unwrap(),
+            ApprovalSection::default()
+        );
+        // Null is a value of an optional key.
+        assert_eq!(
+            parse("gate: {static_token: ~}").unwrap().gate.static_token,
+            None
+        );
+    }
+
+    #[test]
+    fn characterize_unknown_fields_and_variants_are_named() {
+        let e = parse("gate: {deafult: auto}").unwrap_err();
+        assert!(e.contains("unknown field `deafult`"), "{e}");
+        let e = parse("operator_approval: {}").unwrap_err();
+        assert!(e.contains("unknown field `operator_approval`"), "{e}");
+        let e = parse("triggers: {unknown: ask}").unwrap_err();
+        assert!(e.contains("unknown field `unknown`"), "{e}");
+        let e = parse("gate: {unavailable: {sometimes: allow}}").unwrap_err();
+        assert!(e.contains("unknown field `sometimes`"), "{e}");
+        let e = parse("gate: {default: sometimes}").unwrap_err();
+        assert!(e.contains("unknown variant `sometimes`"), "{e}");
+        let e = parse("tools: {homelab_compose: sometimes}").unwrap_err();
+        assert!(e.contains("unknown variant `sometimes`"), "{e}");
+        // Variants are exact: case matters and quoting does not.
+        let e = parse("gate: {default: Auto}").unwrap_err();
+        assert!(e.contains("unknown variant `Auto`"), "{e}");
+        assert_eq!(
+            parse("gate: {default: \"auto\"}").unwrap().gate.default,
+            GateSetting::Auto
+        );
+    }
+
+    #[test]
+    fn characterize_a_scalar_that_is_not_text_is_an_unknown_variant() {
+        // characterized: an int, null or bool where an enum is expected is
+        // reported as an unknown variant spelled as its source text, except
+        // a null `gate.default`, which is its default.
+        assert_eq!(
+            parse("gate: {default: ~}").unwrap().gate.default,
+            GateSetting::Auto
+        );
+        for (y, text) in [
+            ("gate: {default: 3}", "3"),
+            ("gate: {default: true}", "true"),
+            ("triggers: {other: yes}", "yes"),
+            ("triggers: {other: ~}", "~"),
+            ("tools: {homelab_compose: ~}", "~"),
+        ] {
+            let e = parse(y).unwrap_err();
+            assert!(e.contains(&format!("unknown variant `{text}`")), "{y}: {e}");
+        }
+        // A sequence where a gate kind is expected has no sensible message.
+        assert!(parse("gate: {clients: {cc: [link]}}").is_err());
+    }
+
+    #[test]
+    fn characterize_scalar_shapes() {
+        // characterized: an int may be written in hex; a float, a quoted
+        // string and a negative number are not a usize.
+        assert_eq!(
+            parse("gate: {elicitation_max_lines: 0x3}")
+                .unwrap()
+                .gate
+                .elicitation_max_lines,
+            3
+        );
+        // characterized: worded `invalid u64`, and a quoted number is read into
+        // the integer
+        for v in ["3.0", "-1"] {
+            let e = parse(&format!("gate: {{elicitation_max_lines: {v}}}")).unwrap_err();
+            assert!(e.contains("invalid u64"), "{v}: {e}");
+        }
+        assert_eq!(
+            parse("gate: {elicitation_max_lines: \"3\"}")
+                .unwrap()
+                .gate
+                .elicitation_max_lines,
+            3
+        );
+        // A duration is text: a bare number is refused, a quoted one is the same as unquoted.
+        let e = parse("gate: {pending_ttl: 300}").unwrap_err();
+        assert!(e.contains("not <n>s"), "{e}");
+        for y in ["gate: {pending_ttl: 90s}", "gate: {pending_ttl: \"90s\"}"] {
+            assert_eq!(
+                parse(y).unwrap().gate.pending_ttl.duration(),
+                Duration::from_secs(90)
+            );
+        }
+        // characterized: a number in a list of strings is read as its text.
+        assert_eq!(
+            parse("gate: {honours_flag: [1]}")
+                .unwrap()
+                .gate
+                .honours_flag,
+            ["1"]
+        );
+        // characterized: worded `expected sequence`
+        let e = parse("gate: {honours_flag: claude-code}").unwrap_err();
+        assert!(e.contains("expected sequence"), "{e}");
+    }
+
+    #[test]
+    fn characterize_non_string_map_keys_are_read_as_text() {
+        let a = parse("gate: {clients: {1: link}}").unwrap();
+        assert_eq!(a.gate.clients["1"], GateKind::Link);
+        // The key is then checked as a tool name.
+        let e = parse("tools: {1: always}").unwrap_err();
+        assert!(e.contains("no tool has this name"), "{e}");
+    }
+
+    #[test]
+    fn characterize_repeats_anchors_tags_and_documents() {
+        // characterized: a repeated key of a free map is refused by the section's
+        // own parse; a repeated field of a struct is refused.
+        let e = parse("gate: {clients: {cc: link, cc: link}}").unwrap_err();
+        assert!(e.contains("duplicate"), "{e}");
+        let e = parse("gate: {pending_ttl: 5m, pending_ttl: 6m}").unwrap_err();
+        // characterized: worded `duplicate mapping key`
+        assert!(e.contains("duplicate mapping key `pending_ttl`"), "{e}");
+        // Anchors and tags are accepted here too (the policy file's guard refuses anchors).
+        parse("gate: &a {}").unwrap();
+        parse("gate: !foo {}").unwrap();
+        parse("gate: {default: !!str auto}").unwrap();
+        // A trailing document end marker is fine; a second document is refused.
+        parse("gate: {}\n...\n").unwrap();
+        assert!(!parse("gate: {}\n---\ntools: {}\n").unwrap_err().is_empty());
+        // An empty flow value is a null `default`, its default.
+        assert_eq!(
+            parse("gate: {default:}").unwrap().gate.default,
+            GateSetting::Auto
+        );
+        // A syntax error.
+        assert!(!parse("gate: [\n").unwrap_err().is_empty());
     }
 }

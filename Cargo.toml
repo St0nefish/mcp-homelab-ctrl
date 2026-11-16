@@ -34,7 +34,11 @@ hlctrl-test-harness = { path = "crates/hlctrl-test-harness" }
 tokio        = { version = "1",    features = ["full"] }
 serde        = { version = "1",    features = ["derive"] }
 serde_json   = "1"
-serde_yaml_ng = "0.10"
+# The YAML library behind `hlctrl_priv::yaml`, the one module that may name it.
+# Pinned exactly: its option defaults and scalar resolution decide how every
+# YAML file the tools read is understood, so an upgrade is a reviewed commit.
+# Default features off: no comment capture, only (de)serialization.
+serde-saphyr = { version = "=2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 thiserror    = "2"
 anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
@@ -94,7 +98,7 @@ openssh      = { version = "0.11", default-features = false, features = ["native
 # `default-features = false` drops the `parallel` (rayon) and `native`
 # (tower-lsp/tokio/notify/...) feature sets, which are for the CLI and LSP
 # server. The library API we use needs neither.
-rumdl        = { version = "=0.3.2", default-features = false }
+rumdl        = { version = "=0.3.4", default-features = false }
 
 # Scratch space *outside* the repository for the changelog's out-of-tree commit
 # path (the rendered entry and a temp index), and throwaway repos in tests.

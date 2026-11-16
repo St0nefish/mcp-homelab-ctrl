@@ -163,6 +163,8 @@ impl<'de> Deserialize<'de> for ClientEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrincipalsSection {
+    // A null `clients:` is no clients (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     clients: BTreeMap<String, ClientEntry>,
 }
 
@@ -226,10 +228,14 @@ impl PrincipalsSection {
 mod tests {
     use super::*;
 
+    /// The section read alone: an empty document is the default section.
     fn parse(yaml: &str) -> Result<PrincipalsSection, String> {
-        serde_yaml_ng::from_str::<PrincipalsSection>(yaml)
-            .map_err(|e| e.to_string())
-            .and_then(PrincipalsSection::checked)
+        match hlctrl_priv::yaml::from_str(yaml, hlctrl_priv::yaml::Profile::Config) {
+            Err(hlctrl_priv::yaml::Error::Empty) => Ok(PrincipalsSection::default()),
+            other => other,
+        }
+        .map_err(|e| e.to_string())
+        .and_then(PrincipalsSection::checked)
     }
 
     const DBM: &str = "
@@ -398,5 +404,140 @@ clients:
             .unwrap_err();
             assert!(err.contains("root"), "{target}: {err}");
         }
+    }
+
+    // Characterization of the YAML loading of the section (issue #347): what
+    // `parse` accepts and refuses today, so a change of YAML parser keeps the
+    // same behaviour. Substrings are serde's, never a parser's.
+
+    #[test]
+    fn characterize_empty_documents_are_an_unconfigured_section() {
+        for y in [
+            "",
+            "# only a comment\n",
+            "---\n",
+            "{}",
+            "clients:\n",
+            "clients: {}\n",
+        ] {
+            assert!(!parse(y).unwrap().is_configured(), "{y:?}");
+        }
+        // characterized: an explicit null `clients` is no clients
+        assert!(!parse("clients: ~\n").unwrap().is_configured());
+        // an explicit null document is refused, as a document that is not a
+        // mapping is
+        // characterized: worded `expected mapping`
+        for y in ["~\n", "[]\n", "3\n"] {
+            assert!(parse(y).unwrap_err().contains("expected mapping"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn characterize_unknown_fields_name_the_field() {
+        let e = parse("clients: {boss: owner}\nextra: 1\n").unwrap_err();
+        assert!(e.contains("unknown field `extra`"), "{e}");
+        let e = parse(
+            "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], \
+             admin_tools: true, extra: 1}}",
+        )
+        .unwrap_err();
+        assert!(e.contains("unknown field `extra`"), "{e}");
+        let e = parse("clients: {boss: {1: 1}}").unwrap_err();
+        assert!(e.contains("unknown field `1`"), "{e}");
+    }
+
+    #[test]
+    fn characterize_missing_and_mistyped_fields_are_named() {
+        let e = parse("clients: {boss: {admin_tools: true}}").unwrap_err();
+        assert!(e.contains("missing field `allow`"), "{e}");
+        let e = parse("clients: {boss: {allow: [{ops: [compose.up]}]}}").unwrap_err();
+        assert!(e.contains("missing field `target`"), "{e}");
+        let e = parse("clients: {boss: {allow: [{ops: [compose.up], target: {type: nope}}]}}")
+            .unwrap_err();
+        assert!(e.contains("unknown variant `nope`"), "{e}");
+        let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
+        // characterized: worded `invalid boolean`
+        for v in ["yes", "~"] {
+            let e =
+                parse(&format!("clients: {{boss: {{{allow}, admin_tools: {v}}}}}")).unwrap_err();
+            assert!(e.contains("invalid boolean"), "{v}: {e}");
+        }
+        for y in [
+            "clients: {boss: 3}",
+            "clients: {boss: ~}",
+            "clients: {boss: [owner]}",
+            "clients: {boss: true}",
+        ] {
+            assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
+        }
+        // characterized: worded `expected mapping`, `expected
+        // string scalar` and `expected sequence`
+        let e = parse("clients: [a]").unwrap_err();
+        assert!(e.contains("expected mapping"), "{e}");
+        let e = parse("clients: {? [a]: owner}").unwrap_err();
+        assert!(e.contains("expected string scalar"), "{e}");
+        let e = parse("clients: {boss: {allow: ~}}").unwrap_err();
+        assert!(e.contains("expected sequence"), "{e}");
+    }
+
+    #[test]
+    fn characterize_an_entry_is_exactly_the_word_owner() {
+        for y in [
+            "clients: {boss: owner}",
+            "clients: {boss: 'owner'}",
+            "clients: {boss: \"owner\"}",
+            "clients:\n  boss: >-\n    owner\n",
+        ] {
+            let s = parse(y).unwrap_or_else(|e| panic!("{y:?}: {e}"));
+            assert_eq!(s.entry("boss"), Some(&ClientEntry::Owner), "{y:?}");
+        }
+        // characterized: a literal block scalar keeps its trailing newline, so it is not `owner`.
+        let e = parse("clients:\n  boss: |\n    owner\n").unwrap_err();
+        assert!(e.contains("is not an entry"), "{e}");
+        let e = parse("clients: {boss: Owner}").unwrap_err();
+        assert!(e.contains("is not an entry"), "{e}");
+        // characterized: a tag is ignored, so a tagged `owner` is the entry
+        let s = parse("clients: {boss: !foo owner}").unwrap();
+        assert_eq!(s.entry("boss"), Some(&ClientEntry::Owner));
+    }
+
+    #[test]
+    fn characterize_non_string_client_ids_are_read_as_text() {
+        let s = parse("clients: {1: owner}").unwrap();
+        assert_eq!(s.entry("1"), Some(&ClientEntry::Owner));
+    }
+
+    #[test]
+    fn characterize_repeats_and_anchors_in_a_direct_parse() {
+        // characterized: a repeated client id is refused by the section's own
+        // parse; an anchor is accepted (the policy file's anchor guard refuses it).
+        let e = parse("clients: {a: owner, a: owner}").unwrap_err();
+        assert!(e.contains("duplicate"), "{e}");
+        let s = parse("clients: &a {boss: owner}").unwrap();
+        assert!(s.is_configured());
+        // A repeated field of an entry is refused.
+        let e = parse(
+            "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], allow: []}}",
+        )
+        .unwrap_err();
+        // characterized: worded `duplicate mapping key`
+        assert!(e.contains("duplicate mapping key `allow`"), "{e}");
+    }
+
+    #[test]
+    fn characterize_documents_and_syntax() {
+        // A trailing document end marker is fine; a second document is refused.
+        assert!(
+            parse("clients: {boss: owner}\n...\n")
+                .unwrap()
+                .is_configured()
+        );
+        assert!(
+            !parse("clients: {boss: owner}\n---\nclients: {}\n")
+                .unwrap_err()
+                .is_empty()
+        );
+        assert!(!parse("clients: [\n").unwrap_err().is_empty());
+        assert!(!parse("clients:\n\tboss: owner\n").unwrap_err().is_empty());
     }
 }

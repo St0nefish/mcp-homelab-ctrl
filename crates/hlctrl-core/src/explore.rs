@@ -2134,11 +2134,11 @@ fn refs_of(f: &Facts, service: &str, mounts: Option<&Vec<Mount>>) -> Refs {
         secrets: raw_service_values(f, service, "secrets")
             .iter()
             .flat_map(|v| match v {
-                serde_yaml_ng::Value::Sequence(s) => s
+                hlctrl_priv::yaml::Value::Sequence(s) => s
                     .iter()
                     .filter_map(|x| match x {
-                        serde_yaml_ng::Value::String(n) => Some(n.clone()),
-                        serde_yaml_ng::Value::Mapping(m) => {
+                        hlctrl_priv::yaml::Value::String(n) => Some(n.clone()),
+                        hlctrl_priv::yaml::Value::Mapping(m) => {
                             m.get("source").and_then(|s| s.as_str()).map(str::to_string)
                         }
                         _ => None,
@@ -2152,10 +2152,10 @@ fn refs_of(f: &Facts, service: &str, mounts: Option<&Vec<Mount>>) -> Refs {
 }
 
 /// The values of `services.<service>.<key>` in each compose file as written.
-fn raw_service_values(f: &Facts, service: &str, key: &str) -> Vec<serde_yaml_ng::Value> {
+fn raw_service_values(f: &Facts, service: &str, key: &str) -> Vec<hlctrl_priv::yaml::Value> {
     f.raw
         .iter()
-        .filter_map(|(_, text, _)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
+        .filter_map(|(_, text, _)| hlctrl_priv::yaml::value(text).ok())
         .filter_map(|y| {
             y.get("services")
                 .and_then(|s| s.get(service))
@@ -2169,7 +2169,7 @@ fn raw_service_values(f: &Facts, service: &str, key: &str) -> Vec<serde_yaml_ng:
 fn secret_file(f: &Facts, name: &str) -> Option<String> {
     f.raw
         .iter()
-        .filter_map(|(_, text, _)| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok())
+        .filter_map(|(_, text, _)| hlctrl_priv::yaml::value(text).ok())
         .find_map(|y| {
             y.get("secrets")
                 .and_then(|s| s.get(name))
@@ -2184,7 +2184,7 @@ fn service_env_keys(f: &Facts, service: &str) -> Vec<String> {
     let mut keys = BTreeSet::new();
     for v in raw_service_values(f, service, "environment") {
         match v {
-            serde_yaml_ng::Value::Sequence(s) => {
+            hlctrl_priv::yaml::Value::Sequence(s) => {
                 for x in s {
                     if let Some(e) = x.as_str() {
                         let k = e.split_once('=').map_or(e, |(k, _)| k);
@@ -2192,7 +2192,7 @@ fn service_env_keys(f: &Facts, service: &str) -> Vec<String> {
                     }
                 }
             }
-            serde_yaml_ng::Value::Mapping(m) => {
+            hlctrl_priv::yaml::Value::Mapping(m) => {
                 for k in m.keys() {
                     if let Some(k) = k.as_str() {
                         keys.insert(k.to_string());

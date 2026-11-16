@@ -14,7 +14,7 @@
 //! to equal the parsed original with exactly the intended change, or
 //! nothing is written.
 
-use serde_yaml_ng::Value;
+use hlctrl_priv::yaml::Value;
 
 use crate::line::strip_line_ending;
 
@@ -82,6 +82,7 @@ pub fn key_line(body: &str, indent: usize) -> Option<KeyLine<'_>> {
 /// The file as lines, each with its line ending, and the analysis helpers.
 #[derive(Debug, Clone)]
 pub struct Doc<'a> {
+    text: &'a str,
     raw: Vec<&'a str>,
     eol: &'static str,
 }
@@ -89,9 +90,15 @@ pub struct Doc<'a> {
 impl<'a> Doc<'a> {
     pub fn new(text: &'a str) -> Self {
         Doc {
+            text,
             raw: text.split_inclusive('\n').collect(),
             eol: if text.contains("\r\n") { "\r\n" } else { "\n" },
         }
+    }
+
+    /// The text the document was read from.
+    pub fn text(&self) -> &'a str {
+        self.text
     }
 
     /// The number of lines.
@@ -321,18 +328,36 @@ pub fn check_layout(doc: &Doc<'_>) -> std::result::Result<(), String> {
 pub enum Mismatch {
     /// It does not parse; the parser's message.
     Unparsable(String),
-    /// It parses to something other than the expected value, or holds an
-    /// anchor or alias.
+    /// It parses to something other than the expected value, holds an
+    /// anchor or alias, or moved, dropped or added a tag.
     Differs,
 }
 
-/// The structural check of a text edit: `after` must parse to exactly
-/// `expected` (the parsed original with the intended change made) and hold
-/// no anchor or alias.
-pub fn verify(after: &str, expected: &Value) -> std::result::Result<(), Mismatch> {
+/// The structural check of a text edit of `before`: `after` must parse to
+/// exactly `expected` (the parsed original with the intended change made),
+/// hold no anchor or alias, and keep every tag where it was.
+///
+/// The parsed value holds no tag (compose's `!reset` and `!override` are
+/// dropped on read), so the tags are compared on the texts
+/// ([`hlctrl_priv::yaml::scan::tag_sites`]): `after` adds none, and every
+/// tag of `before` on a node `expected` still has is in `after` at the same
+/// place. An edit that rewrites a tagged node's line is therefore refused.
+pub fn verify(before: &str, after: &str, expected: &Value) -> std::result::Result<(), Mismatch> {
     let got: Value =
-        serde_yaml_ng::from_str(after).map_err(|e| Mismatch::Unparsable(e.to_string()))?;
+        hlctrl_priv::yaml::value(after).map_err(|e| Mismatch::Unparsable(e.to_string()))?;
     if &got != expected || hlctrl_priv::yaml_guard::find_anchor_or_alias(after).is_some() {
+        return Err(Mismatch::Differs);
+    }
+    use std::collections::HashSet;
+    let was: HashSet<_> = hlctrl_priv::yaml::scan::tag_sites(before)
+        .into_iter()
+        .collect();
+    let now: HashSet<_> = hlctrl_priv::yaml::scan::tag_sites(after)
+        .into_iter()
+        .collect();
+    let added = !now.is_subset(&was);
+    let lost = was.difference(&now).any(|s| s.exists_in(expected));
+    if added || lost {
         return Err(Mismatch::Differs);
     }
     Ok(())
@@ -424,14 +449,203 @@ mod tests {
 
     #[test]
     fn verify_wants_exactly_the_expected_value() {
-        let expected: Value = serde_yaml_ng::from_str("a: 1\n").unwrap();
-        assert_eq!(verify("a: 1 # c\n", &expected), Ok(()));
-        assert_eq!(verify("a: 2\n", &expected), Err(Mismatch::Differs));
-        assert_eq!(verify("a: &x 1\n", &expected), Err(Mismatch::Differs));
+        let expected: Value = hlctrl_priv::yaml::value("a: 1\n").unwrap();
+        assert_eq!(verify("", "a: 1 # c\n", &expected), Ok(()));
+        assert_eq!(verify("", "a: 2\n", &expected), Err(Mismatch::Differs));
+        assert_eq!(verify("", "a: &x 1\n", &expected), Err(Mismatch::Differs));
         assert!(matches!(
-            verify("a: [\n", &expected),
+            verify("", "a: [\n", &expected),
             Err(Mismatch::Unparsable(_))
         ));
+    }
+
+    /// The tag comparison is set-based and a tag's node is looked up by key,
+    /// so a text with tens of thousands of tagged nodes verifies in
+    /// milliseconds.
+    #[test]
+    fn verify_of_many_tagged_nodes_is_quick_and_still_exact() {
+        const N: usize = 20_000;
+        let mut before = String::from("m:\n");
+        let mut untagged = String::from("m:\n");
+        for i in 0..N {
+            before.push_str(&format!("  k{i}: !reset [x]\n"));
+            untagged.push_str(&format!("  k{i}: [x]\n"));
+        }
+        let expected = expect(&before);
+        assert_eq!(verify(&before, &before, &expected), Ok(()));
+        // every tag dropped from a node that is still there
+        assert_eq!(
+            verify(&before, &untagged, &expected),
+            Err(Mismatch::Differs)
+        );
+        // one tag dropped, the last one
+        let one = before.replacen(&format!("k{}: !reset", N - 1), &format!("k{}:", N - 1), 1);
+        assert_eq!(verify(&before, &one, &expected), Err(Mismatch::Differs));
+        // a tag added
+        assert_eq!(
+            verify(&untagged, &before, &expected),
+            Err(Mismatch::Differs)
+        );
+    }
+
+    fn expect(text: &str) -> Value {
+        hlctrl_priv::yaml::value(text).unwrap()
+    }
+
+    #[test]
+    fn verify_ignores_key_order_but_not_values() {
+        let expected = expect("a: 1\nb:\n  c: x\n  d: [1, 2]\n");
+        // characterized: mapping equality does not depend on key order, at any depth.
+        assert_eq!(
+            verify("", "b:\n  d: [1, 2]\n  c: x\na: 1\n", &expected),
+            Ok(())
+        );
+        // A list's order does matter.
+        assert_eq!(
+            verify("", "a: 1\nb:\n  c: x\n  d: [2, 1]\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 1\nb:\n  c: y\n  d: [1, 2]\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 1\nb:\n  c: x\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 1\nb:\n  c: x\n  d: [1, 2]\ne: 3\n", &expected),
+            Err(Mismatch::Differs)
+        );
+    }
+
+    #[test]
+    fn verify_distinguishes_types_that_print_alike() {
+        assert_eq!(
+            verify("", "a: '1'\n", &expect("a: 1\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 1\n", &expect("a: '1'\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 'true'\n", &expect("a: true\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("", "a:\n", &expect("a: null\n")), Ok(()));
+        assert_eq!(verify("", "a: ~\n", &expect("a: null\n")), Ok(()));
+        assert_eq!(
+            verify("", "a: null\n", &expect("{}\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("", "a: 1.0\n", &expect("a: 1\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("", "a: 0x10\n", &expect("a: 16\n")), Ok(()));
+    }
+
+    #[test]
+    fn verify_quoting_style_and_comments_do_not_matter() {
+        let expected = expect("a: x\nb: [1, 2]\n");
+        assert_eq!(
+            verify("", "a: \"x\" # c\nb:\n  - 1\n  - 2\n# tail\n", &expected),
+            Ok(())
+        );
+        assert_eq!(verify("", "---\na: 'x'\nb: [1,2]\n", &expected), Ok(()));
+    }
+
+    #[test]
+    fn verify_unparsable_input_carries_a_message() {
+        let expected = expect("a: 1\n");
+        for bad in [
+            "a: [\n",
+            "a: 1\n\tb: 2\n",
+            "a: 1\na: 2\n",
+            "a: 1\n---\nb: 2\n",
+        ] {
+            match verify("", bad, &expected) {
+                Err(Mismatch::Unparsable(m)) => assert!(!m.is_empty(), "{bad:?}"),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn verify_an_anchor_or_alias_is_a_difference_even_when_the_value_is_equal() {
+        let expected = expect("a: 1\nb: 1\n");
+        assert_eq!(
+            verify("", "a: &x 1\nb: *x\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("", "a: 1\nb: 1\n", &expected), Ok(()));
+    }
+
+    #[test]
+    fn verify_empty_documents() {
+        assert_eq!(verify("", "", &Value::Null), Ok(()));
+        assert_eq!(verify("", "---\n", &Value::Null), Ok(()));
+        assert_eq!(verify("", "# only a comment\n", &Value::Null), Ok(()));
+        assert_eq!(verify("", "{}\n", &expect("{}\n")), Ok(()));
+        assert_eq!(verify("", "", &expect("{}\n")), Err(Mismatch::Differs));
+    }
+
+    #[test]
+    fn verify_tagged_values_are_not_the_plain_value() {
+        // characterized: an edit that adds or drops a custom tag differs.
+        // characterized: the parsed value holds no tag, so this is the tag check on
+        // the texts, not the value comparison.
+        assert_eq!(
+            verify("a: x\n", "a: !custom x\n", &expect("a: x\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: !custom x\n", "a: x\n", &expect("a: x\n")),
+            Err(Mismatch::Differs)
+        );
+        // A tag moved to another node differs too.
+        assert_eq!(
+            verify(
+                "a: !reset []\nb: []\n",
+                "a: []\nb: !reset []\n",
+                &expect("a: []\nb: []\n")
+            ),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: !custom x\n", "a: !custom x\n", &expect("a: x\n")),
+            Ok(())
+        );
+        // A tag kept on a node whose value changed, or dropped with its node,
+        // is no difference.
+        assert_eq!(
+            verify(
+                "a: !override\n- x\nb: 1\n",
+                "a: !override\n- x\n- y\nb: 1\n",
+                &expect("a: [x, y]\nb: 1\n")
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify("a: !reset []\nb: 1\n", "b: 1\n", &expect("b: 1\n")),
+            Ok(())
+        );
+        // A tag on a key is kept with the key.
+        assert_eq!(
+            verify("!k a: 1\n", "a: 1\n", &expect("a: 1\n")),
+            Err(Mismatch::Differs)
+        );
+    }
+
+    #[test]
+    fn verify_merge_keys_are_not_applied() {
+        // characterized: `<<` is an ordinary key to the parser (and an alias
+        // is refused anyway), so a merge cannot hide behind equality.
+        assert_eq!(
+            verify("", "a:\n  <<: {x: 1}\n", &expect("a:\n  x: 1\n")),
+            Err(Mismatch::Differs)
+        );
     }
 
     #[test]

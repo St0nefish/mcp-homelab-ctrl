@@ -24,7 +24,6 @@ serde_json    = { workspace = true }
 thiserror     = { workspace = true }
 tokio         = { workspace = true }
 async-trait   = { workspace = true }
-serde_yaml_ng = { workspace = true }
 indexmap      = { workspace = true }
 shlex         = { workspace = true }
 chrono        = { workspace = true }

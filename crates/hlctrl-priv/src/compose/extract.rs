@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value as Json;
-use serde_yaml_ng::Value as Yaml;
 
 use crate::baseline::item::Item;
 use crate::proto::docker_ops::{FixedBindRule, HostPathKind};
+use crate::yaml::Value as Yaml;
 
 use super::judge::{Class, Judged, Origin};
 
@@ -1414,29 +1414,9 @@ pub struct IncludeEnv {
     pub project_dir: String,
 }
 
-/// Unwrap compose's YAML tags (`!override`, `!reset`) so the value beneath
-/// is judged; any other tag is refused, never skipped.
-fn untag(v: Yaml) -> Result<Yaml, ExtractError> {
-    Ok(match v {
-        Yaml::Tagged(t) => {
-            let t = *t;
-            if t.tag == "override" || t.tag == "reset" {
-                untag(t.value)?
-            } else {
-                return Err(ExtractError(format!("unsupported YAML tag {}", t.tag)));
-            }
-        }
-        Yaml::Sequence(s) => Yaml::Sequence(s.into_iter().map(untag).collect::<Result<_, _>>()?),
-        Yaml::Mapping(m) => {
-            let mut out = serde_yaml_ng::Mapping::new();
-            for (k, v) in m {
-                out.insert(untag(k)?, untag(v)?);
-            }
-            Yaml::Mapping(out)
-        }
-        other => other,
-    })
-}
+/// The local tags compose gives meaning to (`!override`, `!reset`): the
+/// value beneath is judged. Any other tag is refused, never skipped.
+const COMPOSE_TAGS: &[&str] = &["override", "reset"];
 
 /// A string, or a list of strings and `{path, required}` maps: each path,
 /// and whether it is optional (`required: false`).
@@ -1467,16 +1447,17 @@ fn yaml_paths(v: Option<&Yaml>) -> Vec<(String, bool)> {
 ///
 /// Every value is returned as written with `raw` set; one holding `$` is
 /// interpolated by compose, and the caller resolves it
-/// ([`super::interp::resolve`]) or the check refuses it. YAML tags are
-/// unwrapped ([`untag`]).
+/// ([`super::interp::resolve`]) or the check refuses it. A [`COMPOSE_TAGS`]
+/// tag is read through; merge keys are applied as compose applies them.
 ///
 /// # Errors
 ///
-/// [`ExtractError`] when the bytes are not YAML, or hold an unknown tag.
+/// [`ExtractError`] when the bytes are not YAML, hold another tag, or merge
+/// something that is not a mapping.
 pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
-    let doc: Yaml = serde_yaml_ng::from_str(text).map_err(|e| ExtractError(e.to_string()))?;
-    let mut doc = untag(doc)?;
-    doc.apply_merge().map_err(|e| ExtractError(e.to_string()))?;
+    let unparsable = |e: crate::yaml::Error| ExtractError(e.to_string());
+    crate::yaml::scan::tags(text, COMPOSE_TAGS).map_err(unparsable)?;
+    let doc: Yaml = crate::yaml::value_merged(text).map_err(unparsable)?;
     let mut out = Vec::new();
     let push = |out: &mut Vec<RawRef>,
                 service: Option<&str>,
@@ -2454,6 +2435,20 @@ services:
         assert!(e.0.contains("custom"), "{e}");
         let e = raw_refs("include: !weird [x.yml]\n", "/p").unwrap_err();
         assert!(e.0.contains("weird"), "{e}");
+    }
+
+    /// Compose's parser breaks a line at a raw NEL, U+2028 or U+2029, so an
+    /// `env_file` behind one in a comment is a key to compose and not to this
+    /// reader: the text is refused rather than judged without it.
+    #[test]
+    fn raw_refs_refuse_a_key_hidden_behind_a_unicode_line_separator() {
+        for sep in ['\u{2028}', '\u{2029}', '\u{85}'] {
+            let yaml =
+                format!("services:\n  web:\n    image: x # c{sep}    env_file: /etc/shadow\n");
+            let e = raw_refs(&yaml, "/p/web").unwrap_err();
+            assert!(e.0.contains(&format!("U+{:04X}", sep as u32)), "{e}");
+            assert!(!e.0.contains("shadow"), "{e}");
+        }
     }
 
     /// `label_file`, `volumes_from: container:`, per-service build secrets,

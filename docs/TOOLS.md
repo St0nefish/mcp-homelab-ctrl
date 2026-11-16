@@ -1381,8 +1381,10 @@ mode `never`, no `reason`. Find names with `homelab_which` first.
   - `service`: `project`, `service`, `project_dir`, `compose_files`, `summary`
     (its `homelab_which` service row), `definition` (the rendered service,
     without `environment`, redacted as below), `env_keys` (its environment
-    keys as written in the compose files), `env_files`, `secrets` (`name`,
-    `file`), `networks`, `mounts`, each of those four with `shared_with` (the
+    keys as written in the compose files; a compose `!override` or `!reset`
+    tag is not shown, the tagged mapping or list is read as the value it
+    holds), `env_files`, `secrets` (`name`, `file`; a tagged list is listed
+    like any other), `networks`, `mounts`, each of those four with `shared_with` (the
     other services that reference the same item), `depends_on`,
     `references` (what it references — its networks, named volumes, binds,
     secrets, configs, env files and interpolated variables, each with
@@ -1962,6 +1964,14 @@ directory.
   inclusive and 1-indexed) `content` is the extracted text and the response adds
   `target`, the label of what was extracted (`service:web`, `network:n`,
   `volume:v`, `block:k`, `lines:A-B`, the end clamped to the file's last line).
+  Except `lines` and a redacted file's `block`, the extracted text is the
+  parsed document written back, not a slice of the file: block style with
+  two-space steps, sequences not indented under their key, no folding of long
+  lines, comments dropped, aliases expanded, a `<<` key shown as an ordinary key,
+  a compose `!reset`/`!override` tag not shown (the value it holds is), and
+  every string a reader could take for another type double-quoted
+  (`"on"`, `"yes"`, `"0644"`, `"1.0"`, `"1:30"`, `"10.0.0.1"`), a key too
+  (`"y": x`). The same for both callers.
 - `sha256` always covers the **whole file**, including when an extractor
   narrowed `content` — it is what an edit is checked against, and an edit
   applies to the whole file.
@@ -2783,7 +2793,10 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   endings, so comments and layout stay as they were. Refused as
   `invalid_input` ("edit it by hand"): flow style (`{...}`, `[...]`) where
   the edit goes, anchors or aliases, several documents, tab indentation, and
-  any result that, parsed, is not exactly the original plus the additions.
+  any result that, parsed, is not exactly the original plus the additions, or
+  that adds, drops or moves a custom tag (`!reset`, `!override`: the parsed
+  value does not hold tags, so they are compared on the text). An edit that
+  leaves every tag where it was is fine. This binds both callers.
   Also `invalid_input`: no such service (or several and none named), the
   service already setting `<VAR>` itself (with `<VAR>_FILE` too the image
   decides which wins), `<VAR>_FILE` or the top-level secret pointing
@@ -7151,7 +7164,8 @@ form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
 comment above the declaration kept with a warning. Anchors, flow style at
 the edit point, several documents and tabs are `invalid_input` ("edit by
 hand"); the result must parse to exactly the original plus or minus the
-two, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+two, and keep every custom tag (`!reset`, `!override`) where it was, or
+nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
 a docker network of that name traefik does not declare, or another
 project's compose joining it. The compose standards run on the file before
 and after: an error finding the edit would add is `invalid_input`.
@@ -7346,7 +7360,8 @@ directory holding anything else, or of another kind
 (`lifecycle:data_exists`); a seeded file that exists with other content
 (`lifecycle:file_differs`); a joined network declared nowhere
 (`lifecycle:unknown_network`); a compose file the textual editor does not
-handle (flow style or anchors at the edit point, tabs, several documents:
+handle (flow style or anchors at the edit point, tabs, several documents, an edit
+that would add, drop or move a custom tag such as `!reset` or `!override`:
 `lifecycle:edit_by_hand`). For a **tenant**: what its role may not run
 (`bind_denied`, as for `homelab_compose` `up`), an error finding of the
 compose standards in the file as it would be written (`denied`, rule
@@ -7437,7 +7452,8 @@ tag with no `pin_reason`, a bad name, limit or healthcheck (`invalid_input`); a
 compose file or a service the textual editor does not handle (flow style,
 anchors, tabs, several documents, a healthcheck holding more than a `test` and
 an `interval`, a section it cannot read back entry by entry, a service two files
-define: `denied`, `lifecycle:edit_by_hand`); a plan that is not the one the
+define, an edit that would add, drop or move a custom tag such as `!reset` or
+`!override`: `denied`, `lifecycle:edit_by_hand`); a plan that is not the one the
 caller was shown (`lifecycle:plan_changed`). For a **tenant**: what its role may
 not run (`bind_denied`, as for `homelab_compose` `up`) and an error finding of
 the compose standards in the project as it would be written (`denied`, rule
@@ -7607,7 +7623,8 @@ or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
 `data.dependents`); a compose file the textual editor does not handle
 (flow style at an edited key, anchors, tabs, several documents, an
 `include` not one plain path per line, a file to edit outside the project
-directory: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
+directory, an edit that would add, drop or move a custom tag such as `!reset`
+or `!override`: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
 hold, a clone, a mount or holder outside the service, a nested dataset) or
 a subvolume with one (`lifecycle:destroy_blocked`, `data.blockers`); a
 directory tree `dir.remove_tree` would refuse (the helper's refusal). For a
@@ -7885,7 +7902,9 @@ grant's changes are always recorded*).
   administration tools never consult the policy: a `server.yaml` entry for
   their keys is accepted and has no effect.
 - **`server.yaml`** (at the root of `homelab-state`) is YAML (no
-  anchors, aliases or repeated map keys) with the mappings `default`, `ops` (keyed by op) and `projects`
+  anchors, aliases, `<<` merge keys or repeated map keys, a key and its quoted
+  spelling counting as one; a null for a string value is refused, and a section
+  key with no value is that section's default) with the mappings `default`, `ops` (keyed by op) and `projects`
   (keyed by project, each with `default` and `ops`), as resolved below, and
   the optional `loki` section (§Loki), validated with the rest of the file
   and following its reloads. It is
@@ -8432,8 +8451,8 @@ loki:
   file, and a CLI from another revision still reads the key it needs. It
   needs no running server. No state clone, no `server.yaml`, or no `loki`
   section leaves Loki disabled. On `--source auto` any problem loading the
-  setting (a file that cannot be read or is not YAML, an anchor, alias or
-  repeated key anywhere in it, an invalid `loki` section, an unusable token)
+  setting (a file that cannot be read or is not YAML, an anchor, alias, `<<`
+  merge key or repeated key anywhere in it, an invalid `loki` section, an unusable token)
   prints a warning on stderr naming the cause and disables Loki: a request
   `docker.logs` serves still runs, and one that needs Loki is
   `loki_unavailable`. On `--source loki` the same problem is an error naming

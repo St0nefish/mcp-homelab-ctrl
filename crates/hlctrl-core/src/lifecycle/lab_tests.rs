@@ -1675,3 +1675,51 @@ async fn a_teardown_removes_every_reverse_proxy_network_of_the_project() {
         );
     }
 }
+
+// ── YAML characterization of the lab's own reader ────────────────────────
+
+/// `project_dir` finds a project by its directory, else by the `name:` its
+/// compose file sets.
+#[test]
+fn project_dir_reads_the_name_the_compose_file_sets() {
+    use crate::lifecycle::lab::project_dir;
+    let root = tempfile::tempdir().unwrap();
+    let write = |dir: &str, text: &str| {
+        let d = root.path().join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("compose.yaml"), text).unwrap();
+    };
+    write("plain", "services: {}\n");
+    write("named", "name: other\nservices: {}\n");
+    write("quoted", "name: 'quoted-name'\n");
+    write("tagged", "name: !custom tagged-name\n");
+    write("numeric", "name: 123\n");
+    write("null-name", "name: ~\n");
+    write("broken", "name: [\n");
+    write("dup", "name: a\nname: b\n");
+    write("empty", "");
+    // A directory named for the project wins without reading the file.
+    assert_eq!(
+        project_dir(root.path(), "plain"),
+        Some(root.path().join("plain"))
+    );
+    assert_eq!(
+        project_dir(root.path(), "other"),
+        Some(root.path().join("named"))
+    );
+    assert_eq!(
+        project_dir(root.path(), "quoted-name"),
+        Some(root.path().join("quoted"))
+    );
+    // characterized: the string accessor looks through a custom tag.
+    assert_eq!(
+        project_dir(root.path(), "tagged-name"),
+        Some(root.path().join("tagged"))
+    );
+    // A bare number is not a string name, so it names nothing.
+    assert_eq!(project_dir(root.path(), "123"), None);
+    assert_eq!(project_dir(root.path(), "~"), None);
+    assert_eq!(project_dir(root.path(), "a"), None);
+    assert_eq!(project_dir(root.path(), "b"), None);
+    assert_eq!(project_dir(root.path(), "absent"), None);
+}

@@ -119,8 +119,9 @@ callers (a tenant inside its grant's projects): `env_file: ./secrets/<name>`
 for an env secret, or the service's `secrets: [<name>]`, the top-level
 `secrets.<name>.file` and `<VAR>_FILE: /run/secrets/<name>` for a whole one.
 It is a textual edit of block-style YAML (comments and layout kept; flow
-style, anchors and several documents refused), checked by parsing the result
-against the original plus the additions, by rendering the project before and
+style, anchors and several documents refused, and an edit that would add, drop or move
+a custom tag such as `!reset` or `!override`), checked by parsing the result
+against the original plus the additions, with the tags compared on the text, by rendering the project before and
 after (no new compose item), and written through the compose-file write
 path of §5 with its content gate (§7).
 
@@ -679,7 +680,8 @@ Deliver an existing secret to a compose service with no value in the compose fil
   either `env_file` (`NAME.env`) or `file_var` with `name`; `reason?`, `changelog?`.
 - The secret must exist (`not_found`). A repeat call changes nothing
   (`changed: false`). Anything the textual edit cannot do alone (flow style, anchors,
-  several documents, a variable the service also sets directly) is `invalid_input`.
+  several documents, a custom tag it would add, drop or move, a variable the service
+  also sets directly) is `invalid_input`.
 - It writes through §5 as `homelab_file_edit` does, with the content gate and approval of
   §7: an admin is asked only when the project already renders something new that nothing
   established, or is the server's own; a tenant is refused as any compose write is when

@@ -148,7 +148,7 @@ from the containers.
 
 ### 2.4 The policy file
 
-`/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases): written by the NixOS module (`services.hlctrl-priv.policy`) or the
+`/etc/hlctrl/policy.yaml` (YAML, no anchors, aliases or `<<` merge keys; read by the helper for every role): written by the NixOS module (`services.hlctrl-priv.policy`) or the
 Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both

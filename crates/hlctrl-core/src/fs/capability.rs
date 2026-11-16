@@ -292,11 +292,53 @@ mod tests {
         ] {
             assert_eq!(fs.to_string(), s);
             assert_eq!(serde_json::to_value(fs).unwrap(), s);
-            assert_eq!(serde_yaml_ng::from_str::<Filesystem>(s).unwrap(), fs);
+            assert_eq!(
+                hlctrl_priv::yaml::from_str::<Filesystem>(s, hlctrl_priv::yaml::Profile::Config)
+                    .unwrap(),
+                fs
+            );
         }
-        assert!(serde_yaml_ng::from_str::<Filesystem>("zsf").is_err());
-        assert!(serde_yaml_ng::from_str::<Filesystem>("plain").is_err());
+        assert!(
+            hlctrl_priv::yaml::from_str::<Filesystem>("zsf", hlctrl_priv::yaml::Profile::Config)
+                .is_err()
+        );
+        assert!(
+            hlctrl_priv::yaml::from_str::<Filesystem>("plain", hlctrl_priv::yaml::Profile::Config)
+                .is_err()
+        );
         assert_eq!(Filesystem::default(), Filesystem::Directory);
+    }
+
+    #[test]
+    fn filesystem_reads_a_quoted_or_bare_name_and_refuses_every_other_scalar() {
+        let read = |s: &str| {
+            hlctrl_priv::yaml::from_str::<Filesystem>(s, hlctrl_priv::yaml::Profile::Config)
+        };
+        for ok in ["zfs", "'zfs'", "\"btrfs\"", "directory"] {
+            assert!(read(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            // characterized: a custom tag on an enum's name is read as a variant
+            // tag, not dropped (it is dropped on a plain string).
+            "!custom zfs",
+            "",
+            "~",
+            "null",
+            "1",
+            "true",
+            "1.5",
+            "ZFS",
+            "'zfs '",
+            "' zfs'",
+            "[zfs]",
+            "{zfs: 1}",
+            "- zfs",
+            "zfs: 1",
+            "zfs\nbtrfs",
+            "zfs\n---\nbtrfs",
+        ] {
+            assert!(read(bad).is_err(), "{bad:?} must not read");
+        }
     }
 
     #[test]
