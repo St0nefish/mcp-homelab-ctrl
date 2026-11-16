@@ -201,7 +201,10 @@ An image-based safety check is never the answer to a security finding. Contain t
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
   one choke point (`authz`, `ops`, `grants`), with per-grant approval flags,
   per-rule compose allowances (resolved into the tenant role in `role`) and an
-  audit log. An operator's (admin's) calls are approved as the server decides
+  audit log. Once `server.yaml`'s `principals` section lists an OAuth client, an
+  operator's client must be listed (`owner`, or restricted to a grant-shaped
+  `allow`); it binds OAuth operators only (`principals`, `authz::permits`).
+  An operator's (admin's) calls are approved as the server decides
   (`approval`: gate per session or per call, per-tool modes, content triggers).
   An operator client or the static token whose gate is `none` in `server.yaml`
   (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted

@@ -451,16 +451,21 @@ impl Propagator {
         }
     }
 
-    /// When the policy in force has another `approval` section than
+    /// When the policy in force has another `approval` or `principals` section than
     /// `before`, send every recorded operator session
     /// `notifications/tools/list_changed`: which tools carry the approval
     /// flag, and whether `homelab_approve` is listed, follow it. Sent from a
     /// task of its own, so a slow peer never holds the data guard.
-    fn notify_if_approval_changed(&self, before: &crate::approval::config::ApprovalSection) {
+    fn notify_if_approval_changed(
+        &self,
+        before: &crate::approval::config::ApprovalSection,
+        principals_before: &crate::principals::PrincipalsSection,
+    ) {
         let Some(sessions) = &self.operator_sessions else {
             return;
         };
-        if self.policy.current().approval() == before {
+        let now = self.policy.current();
+        if now.approval() == before && now.principals() == principals_before {
             return;
         }
         let sessions = sessions.clone();
@@ -469,7 +474,7 @@ impl Propagator {
             info!(
                 sent = notified.sent,
                 pruned = notified.pruned,
-                "server.yaml approval section changed; operator sessions notified"
+                "server.yaml approval or principals section changed; operator sessions notified"
             );
         });
     }
@@ -843,10 +848,11 @@ impl Propagator {
         // stays reported until it is fixed.
         let path = self.cfg.server_config_path();
         let approval_before = self.policy.current().approval().clone();
+        let principals_before = self.policy.current().principals().clone();
         match self.policy.reload_if_changed(&path) {
             Ok(true) => {
                 steps.push(StepReport::new("server_config", None, Outcome::Ok));
-                self.notify_if_approval_changed(&approval_before);
+                self.notify_if_approval_changed(&approval_before, &principals_before);
             }
             Ok(false) => {}
             Err(e) => {

@@ -129,9 +129,28 @@ A rule listing `docker.exec`, `docker.copy_in`, `compose.oneshot` or `compose.jo
 
 impl HomelabServer {
     /// Whether `principal` is served the prompts: an operator, on a server
-    /// with a state directory (where grants live).
+    /// with a state directory (where grants live). An OAuth client the
+    /// `principals` section lists is served them when it is `owner`, or
+    /// restricted with `admin_tools` (the prompts walk through minting
+    /// grants); one it does not list is not.
     pub(crate) fn prompts_visible(&self, principal: &Principal) -> bool {
-        self.store.is_some() && matches!(principal, Principal::Operator { .. })
+        use crate::principals::Verdict;
+        if self.store.is_none() || !matches!(principal, Principal::Operator { .. }) {
+            return false;
+        }
+        if !principal.is_oauth_operator() {
+            return true;
+        }
+        match self
+            .policy
+            .current()
+            .principals()
+            .verdict(principal.client_id())
+        {
+            Verdict::Unrestricted => true,
+            Verdict::Restricted { admin_tools, .. } => admin_tools,
+            Verdict::Unlisted => false,
+        }
     }
 }
 

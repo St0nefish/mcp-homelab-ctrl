@@ -9,7 +9,9 @@
 //! per-project overrides so a project can be locked down harder than the
 //! global default.
 //!
-//! It also carries the `approval` section (`crate::approval::config`): which
+//! It also carries the `principals` section (`crate::principals`): which OAuth
+//! clients may use the operator route and what each may do; and the `approval`
+//! section (`crate::approval::config`): which
 //! gate asks an admin session's human, and which tools ask. Separately,
 //! `require_reason` is a server-enforced gate: a write tool called without a
 //! `reason` fails before anything else happens. Its `shared` set feeds the
@@ -214,6 +216,7 @@ use hlctrl_priv::proto::role::AllowanceFields;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::config::ApprovalSection;
+use crate::principals::PrincipalsSection;
 use crate::propagate::file_digest;
 
 /// Where the server's policy lives, relative to the state clone.
@@ -270,6 +273,7 @@ struct RawPolicyConfig {
     loki: Option<LokiSection>,
     shared: SharedSection,
     approval: ApprovalSection,
+    principals: PrincipalsSection,
     standards: Option<StandardsConfig>,
 }
 
@@ -310,6 +314,8 @@ pub struct PolicyConfig {
     shared: SharedSection,
     /// The `approval` section, its `tools` keys current tool names.
     approval: ApprovalSection,
+    /// The `principals` section: which OAuth clients may use the operator route.
+    principals: PrincipalsSection,
     /// The `standards` section (`hlctrl_core::standards`): `None` when the
     /// file has none (the checks are off).
     standards: Option<StandardsConfig>,
@@ -328,6 +334,9 @@ pub enum ParseCause {
     /// An `approval` value the section's own checks refuse
     /// ([`ApprovalSection::checked`]).
     Approval(String),
+    /// A `principals` value the section's own checks refuse
+    /// ([`PrincipalsSection::checked`]).
+    Principals(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -341,7 +350,7 @@ impl fmt::Display for ParseCause {
                 "shared.{at} is refused: the shared set widens every tenant, so it may not \
                  hold an elevated item (grant it to the one grant that needs it instead)"
             ),
-            ParseCause::Approval(why) => f.write_str(why),
+            ParseCause::Approval(why) | ParseCause::Principals(why) => f.write_str(why),
         }
     }
 }
@@ -353,7 +362,8 @@ impl std::error::Error for ParseCause {
             ParseCause::Anchor(_)
             | ParseCause::DuplicateKey(_)
             | ParseCause::Shared(_)
-            | ParseCause::Approval(_) => None,
+            | ParseCause::Approval(_)
+            | ParseCause::Principals(_) => None,
         }
     }
 }
@@ -759,6 +769,33 @@ pub fn warn_unknown_shared_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inven
     }
 }
 
+/// Warn, once at startup, about what the `principals` section leaves open
+/// with OAuth on: without it every OAuth client is the owner, and a listed
+/// client the env allowlist (`HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`, when
+/// set) does not admit never reaches the section.
+pub fn warn_principals(policy: &PolicyConfig, oauth_allowed_client_ids: &[String]) {
+    let principals = policy.principals();
+    if !principals.is_configured() {
+        tracing::info!(
+            "server.yaml has no principals section: every OAuth client the token check admits \
+             is the owner (list the owner's client as `owner` to restrict the rest)"
+        );
+        return;
+    }
+    if oauth_allowed_client_ids.is_empty() {
+        return;
+    }
+    for id in principals.client_ids() {
+        if !oauth_allowed_client_ids.iter().any(|a| a == id) {
+            tracing::warn!(
+                client_id = id,
+                "server.yaml principals lists a client that HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS \
+                 does not admit: its tokens are refused at the token check"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -775,6 +812,7 @@ impl PolicyConfig {
             loki: None,
             shared: SharedSection::default(),
             approval: ApprovalSection::default(),
+            principals: PrincipalsSection::default(),
             standards: None,
         }
     }
@@ -804,6 +842,9 @@ impl PolicyConfig {
         raw.approval = std::mem::take(&mut raw.approval)
             .checked()
             .map_err(|why| PolicyError::Parse(ParseCause::Approval(why)))?;
+        raw.principals = std::mem::take(&mut raw.principals)
+            .checked()
+            .map_err(|why| PolicyError::Parse(ParseCause::Principals(why)))?;
         Ok(Self::from_raw(raw))
     }
 
@@ -831,6 +872,7 @@ impl PolicyConfig {
             loki: raw.loki,
             shared: raw.shared,
             approval: raw.approval,
+            principals: raw.principals,
             standards: raw.standards,
         }
     }
@@ -843,6 +885,11 @@ impl PolicyConfig {
     /// The `approval` section ([`crate::approval`]).
     pub fn approval(&self) -> &ApprovalSection {
         &self.approval
+    }
+
+    /// The `principals` section ([`crate::principals`]).
+    pub fn principals(&self) -> &PrincipalsSection {
+        &self.principals
     }
 
     /// The shared set on `node`: `shared.all` ∪ `shared.nodes[node]`.
@@ -897,6 +944,31 @@ impl PolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principals_section_parses_and_a_bad_one_refuses_the_file() {
+        let p = PolicyConfig::from_yaml("principals:\n  clients:\n    boss: owner\n").unwrap();
+        assert!(p.principals().is_configured());
+        assert!(!PolicyConfig::defaults().principals().is_configured());
+        for bad in [
+            "principals:\n  clients:\n    boss: root\n",
+            "principals:\n  clients:\n    'a b': owner\n",
+            "principals:\n  clients: {}\n  extra: 1\n",
+        ] {
+            assert!(PolicyConfig::from_yaml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_principals_edit_keeps_the_running_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        std::fs::write(&path, "principals:\n  clients:\n    boss: owner\n").unwrap();
+        let shared = SharedPolicy::load(&path, None).unwrap();
+        std::fs::write(&path, "principals:\n  clients:\n    boss: nobody\n").unwrap();
+        assert!(shared.reload_if_changed(&path).is_err());
+        assert!(shared.current().principals().entry("boss").is_some());
+    }
 
     /// No op requires a reason by default: compose, secrets, sanoid and
     /// exec included.

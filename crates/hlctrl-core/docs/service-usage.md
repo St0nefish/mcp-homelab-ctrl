@@ -15,6 +15,10 @@ binds. There are two callers:
   never has to edit node policy to get past a refusal.
   An operator client the owner configured as trusted automation (approval gate `none`)
   is an admin that is never asked: see the approval paragraph under **principles**.
+  An operator client the owner registered as restricted (`principals` in `server.yaml`) is
+  an admin limited to the ops and targets of its rules: a call outside them is refused
+  (`forbidden_by_grant`) and the owner widens the entry; the compose and path rules above
+  still treat it as an admin.
 - **Tenant**: a grant token (`hlg_`), working on the projects its grant names. Inside them
   it may do everything. Outside them it is contained: whatever its project reaches beyond
   its own directory, networks and volumes is refused unless the grant's allowance admits
