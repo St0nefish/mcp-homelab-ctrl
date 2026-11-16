@@ -36,7 +36,7 @@ use super::scaffold::{
 };
 use super::service::{
     FileWrite, ProjectCompose, RenderedProject, edit_by_hand, indent_lines, parse_for_edit,
-    plan_digest, refusal, seed_file, service_containers, top_block,
+    plan_digest, refusal, seed_file, top_block,
 };
 
 /// What the steps are called, and what the approval and the audit call the op.
@@ -201,8 +201,6 @@ pub enum Edit {
     },
     /// The service's `key` and its block, taken out.
     Clear { key: &'static str },
-    /// The temporary label, written (`on`) or cleared.
-    Temporary { on: bool },
     /// The service's `environment` or `labels`: `set` written, `unset` taken
     /// out. A key the section does not hold is not in either.
     Map {
@@ -221,13 +219,6 @@ impl Edit {
                 .map(|l| l.trim().to_string())
                 .unwrap_or_default(),
             Edit::Clear { key } => format!("{key} removed"),
-            Edit::Temporary { on } => {
-                if *on {
-                    format!("{}: \"true\"", scaffold::TEMPORARY_LABEL)
-                } else {
-                    format!("{} removed", scaffold::TEMPORARY_LABEL)
-                }
-            }
             Edit::Map {
                 section,
                 set,
@@ -248,11 +239,6 @@ fn invalid(m: impl Into<String>) -> HlError {
 /// The value of one of the service's keys, as the file holds it.
 fn held(service: &Yaml, key: &str) -> Option<Yaml> {
     service.get(key).filter(|v| !v.is_null()).cloned()
-}
-
-/// The label's value, as the service's `labels` holds it.
-fn held_label(service: &Yaml, label: &str) -> Option<Yaml> {
-    service.get(LABELS).and_then(|l| l.get(label)).cloned()
 }
 
 /// The image, command, healthcheck and restart the call asks for, rendered by
@@ -346,13 +332,14 @@ fn mem_value(s: &str) -> Result<String> {
 
 /// The keys of the healthcheck the file holds, beyond the ones this writes.
 ///
-/// `disable` is allowed when the call writes a test: taking a disabled
-/// healthcheck back is what re-enabling it is.
-fn other_hc_keys(have: &Yaml, writing_test: bool) -> Vec<String> {
+/// `test`, `interval` and `disable` are this tool's own: a healthcheck of
+/// `{disable: true}` is what a `no_healthcheck` call writes, so the call again
+/// finds nothing it would have to drop, whichever of the two it is now writing.
+fn other_hc_keys(have: &Yaml) -> Vec<String> {
     let Some(hc) = held(have, HEALTHCHECK) else {
         return Vec::new();
     };
-    let allowed = |k: &str| HC_KEYS.contains(&k) || (writing_test && k == "disable");
+    let allowed = |k: &str| HC_KEYS.contains(&k) || k == "disable";
     hc.as_mapping()
         .map(|m| {
             m.keys()
@@ -488,14 +475,16 @@ fn map_edit(
 
 /// The `labels` map the call writes, or `None` when it changes no labels.
 ///
-/// The temporary marker and a `labels` change write one section, so they are
-/// one edit: the marker becomes an entry of the map. Naming the marker both
-/// ways is one question with two answers, and refused.
+/// The temporary marker is an entry of this map whether or not the call also
+/// names `labels`, so it is written by the same edit as a label is: both
+/// spellings of the section, and a marker the file holds as a `- key=value`
+/// item, are that edit's to read. Naming the marker both ways is one question
+/// with two answers, and refused.
 fn wanted_labels(c: &ServiceChanges) -> Result<Option<BTreeMap<String, Option<String>>>> {
-    let Some(labels) = &c.labels else {
+    if c.labels.is_none() && c.temporary.is_none() {
         return Ok(None);
-    };
-    let mut merged = labels.clone();
+    }
+    let mut merged = c.labels.clone().unwrap_or_default();
     if let Some(on) = c.temporary {
         if merged.contains_key(scaffold::TEMPORARY_LABEL) {
             return Err(invalid(format!(
@@ -553,7 +542,6 @@ pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Resu
         let same = match &e {
             Edit::Set { key, value, .. } => held(have, key).is_some_and(|h| &h == value),
             Edit::Clear { key } => held(have, key).is_none(),
-            Edit::Temporary { on } => held_label(have, scaffold::TEMPORARY_LABEL).is_some() == *on,
             // A map edit has already left out every key the file says.
             Edit::Map { .. } => false,
         };
@@ -580,8 +568,7 @@ pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Resu
         push(&mut out, Some(Edit::Clear { key: "command" }));
     }
     if c.healthcheck.is_some() || c.no_healthcheck.is_some() {
-        let writing_test = c.healthcheck.is_some();
-        let extra = other_hc_keys(have, writing_test);
+        let extra = other_hc_keys(have);
         if !extra.is_empty() {
             return Err(edit_by_hand(
                 file,
@@ -619,10 +606,8 @@ pub fn edits(c: &ServiceChanges, file: &str, service: &str, have: &Yaml) -> Resu
             }),
         );
     }
-    // A `labels` change has already taken the temporary marker with it.
-    if let (Some(on), None) = (c.temporary, &labels) {
-        push(&mut out, Some(Edit::Temporary { on }));
-    }
+    // A `labels` change and the temporary marker are one map edit: `wanted_labels`
+    // has already put the marker in the map, whichever of the two the call named.
     for sec in SECTIONS {
         let want = if sec.key == ENVIRONMENT {
             c.environment.as_ref()
@@ -840,76 +825,6 @@ pub fn apply(
                 }
                 svc.remove(Yaml::String(key.to_string()));
             }
-            Edit::Temporary { on } => {
-                let label = scaffold::TEMPORARY_LABEL;
-                let key = Yaml::String(label.to_string());
-                let top = Yaml::String(LABELS.to_string());
-                match doc.find_key(&keys, ind, LABELS) {
-                    None => {
-                        if *on {
-                            let body = indent_lines(
-                                &[format!("{LABELS}:"), format!("  {label}: \"true\"")],
-                                ind,
-                                step,
-                            );
-                            changes.push(doc.append_to_block(at, body, order));
-                            let mut m = serde_yaml_ng::Mapping::default();
-                            m.insert(key, Yaml::String("true".into()));
-                            svc.insert(top, Yaml::Mapping(m));
-                        }
-                    }
-                    Some((k, Form::Block)) => {
-                        let (lind, lkeys) = doc
-                            .children(k, doc.block_end(k, ind))
-                            .unwrap_or((ind + step, Vec::new()));
-                        let at_label = doc.find_key(&lkeys, lind, label).map(|(i, _)| i);
-                        match (at_label, lkeys.len(), on) {
-                            (Some(j), _, true) => {
-                                changes.push(Change::replace(
-                                    j,
-                                    vec![format!("{}{label}: \"true\"", spaces(lind))],
-                                    order,
-                                ));
-                                if let Some(m) = svc.get_mut(&top).and_then(Yaml::as_mapping_mut) {
-                                    m.insert(key, Yaml::String("true".into()));
-                                }
-                            }
-                            (Some(_), 1, false) => {
-                                // The label was the only one: the block goes with it.
-                                changes.push(doc.remove_block(k).0);
-                                svc.remove(&top);
-                            }
-                            (Some(j), _, false) => {
-                                changes.push(doc.remove_block(j).0);
-                                if let Some(m) = svc.get_mut(&top).and_then(Yaml::as_mapping_mut) {
-                                    m.remove(&key);
-                                }
-                            }
-                            (None, _, true) => {
-                                changes.push(doc.append_to_block(
-                                    k,
-                                    vec![format!("{}{label}: \"true\"", spaces(lind))],
-                                    order,
-                                ));
-                                match svc.get_mut(&top).and_then(Yaml::as_mapping_mut) {
-                                    Some(m) => {
-                                        m.insert(key, Yaml::String("true".into()));
-                                    }
-                                    None => {
-                                        let mut m = serde_yaml_ng::Mapping::default();
-                                        m.insert(key, Yaml::String("true".into()));
-                                        svc.insert(top, Yaml::Mapping(m));
-                                    }
-                                }
-                            }
-                            (None, _, false) => {}
-                        }
-                    }
-                    Some((_, _)) => {
-                        return Err(edit_by_hand(file, "its labels are written in one line"));
-                    }
-                }
-            }
             Edit::Map {
                 section,
                 set,
@@ -1043,8 +958,6 @@ pub struct ServiceUpdatePlan {
     pub file: FileWrite,
     /// The edits left to make. Empty: the file already says this.
     pub edits: Vec<Edit>,
-    /// Whether a container of the service runs now.
-    pub running: bool,
     pub steps: Vec<PlannedStep>,
     pub warnings: Vec<String>,
     pub ask: ApprovalAsk,
@@ -1192,9 +1105,6 @@ pub async fn plan_update(
         apply(&path, &file.before, &parsed, &s, &edits)?
     };
     let main = file.resolved.path == p.resolved.path;
-    let running = !service_containers(ctx, &node, &p.project, &s)
-        .await?
-        .is_empty();
 
     // What the change adds, judged as a create judges it: the render for the
     // caller, then the standards. A fragment is judged by the write gate and
@@ -1317,7 +1227,6 @@ pub async fn plan_update(
         service,
         file,
         edits,
-        running,
         steps,
         warnings,
         ask,
@@ -1327,8 +1236,9 @@ pub async fn plan_update(
 
 /// The ask, then the steps.
 ///
-/// The approval is part of the run: a call that only changes the file
-/// (`apply: false`) is judged by the write gate alone.
+/// The approval is part of the run whatever `apply` says: a plan that only
+/// changes the file is the same change to the compose file, and what the
+/// server asks about is what the change adds, not how far this call takes it.
 ///
 /// # Errors
 ///
@@ -1347,9 +1257,7 @@ pub async fn run_update(ctx: &LifecycleCtx<'_>, plan: ServiceUpdatePlan) -> Resu
             ),
         ));
     }
-    if plan.req.apply {
-        ctx.judge.approve(&plan.ask).await?;
-    }
+    ctx.judge.approve(&plan.ask).await?;
     let mut run = Run::new(plan.journal());
     let mut wrote = false;
     run.step("compose", async {
@@ -1379,19 +1287,16 @@ pub async fn run_update(ctx: &LifecycleCtx<'_>, plan: ServiceUpdatePlan) -> Resu
         })))
     })
     .await;
-    // Bring the service up to what the file now says. Skipped when nothing was
-    // written and a container of it is already running: the service is up to
-    // the file. Otherwise it runs, so a re-run after a failed `up` finishes
-    // the start the first one did not.
+    // Bring the service up to what the file now says. With `apply` this always
+    // runs: `compose up` of a service the file already describes is a no-op,
+    // and what the plan cannot tell from the file is whether the container it
+    // finds is the one this file describes. A stopped or created container,
+    // the old one of a change applied with `apply: false`, and the leftover of
+    // a run that failed here are all cases where the service is not up to the
+    // file, and guessing from "a container exists" would leave it that way.
     let mut started = false;
     if plan.req.apply {
         run.step("up", async {
-            if !wrote && plan.running {
-                return Ok(StepEnd::Skipped(format!(
-                    "nothing was written and a container of {} is running",
-                    plan.service
-                )));
-            }
             ctx.judge
                 .self_network(
                     &plan.project.node,

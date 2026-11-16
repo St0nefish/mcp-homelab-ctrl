@@ -1393,6 +1393,7 @@ struct ServiceCreateParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ServiceUpdateParams {
     /// The compose project the service is in (see homelab_which).
     project: String,
@@ -6799,7 +6800,8 @@ impl HomelabServer {
                        `true`) brings the service up to the file (`compose up`) and reads it \
                        back (`post_state`: it renders, its containers, `changed`); `false` \
                        writes the file and leaves the node's containers alone. A file that \
-                       already says this writes nothing and skips every step. Values are a \
+                       already says this writes nothing; with `apply` the service is still \
+                       brought up to it. Values are a \
                        create's: `:latest` or a commented pin, a digest refused, and \
                        environment, label, command and healthcheck values literal (each `$` \
                        written `$$`). Refused before anything runs: no such service \

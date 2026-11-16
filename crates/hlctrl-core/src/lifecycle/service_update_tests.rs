@@ -260,7 +260,11 @@ async fn each_key_lands_on_its_own_line_and_the_comments_stay() {
         text.contains("  net-media:\n    name: net-media\n"),
         "{text}"
     );
-    assert!(t.judge.asked().is_empty(), "an update asks once per run");
+    assert_eq!(
+        t.judge.asked().len(),
+        9,
+        "one ask per run, whatever it writes"
+    );
 }
 
 /// The image policy is a create's: a tag other than `latest` needs its
@@ -385,42 +389,38 @@ async fn an_image_change_starts_the_service_only_when_it_applies() {
             .any(|(p, v, s)| p == "media" && *v == ComposeVerb::Up && s == &["web".to_string()])
     );
     let asked = t.judge.asked();
-    assert_eq!(asked.len(), 1, "one approval, for the run");
-    assert_eq!(asked[0].op, "service.update");
-    assert_eq!(asked[0].service.as_deref(), Some("web"));
-    assert!(asked[0].steps.iter().any(|s| s.starts_with("compose up")));
+    assert_eq!(asked.len(), 2, "one approval per run, apply or not");
+    assert!(asked.iter().all(|a| a.op == "service.update"));
+    assert_eq!(asked[1].service.as_deref(), Some("web"));
+    assert!(asked[1].steps.iter().any(|s| s.starts_with("compose up")));
 }
 
-/// The file already says exactly this: nothing is written, nothing is
-/// snapshotted, nothing is started, and the run is complete.
+/// The file already says exactly this: nothing is written and nothing is
+/// snapshotted. Without `apply` no step runs at all; with it the `up` still
+/// runs, because a container of the service may be stopped, created, or the
+/// one an earlier call left behind.
 #[tokio::test]
-async fn a_no_op_skips_every_step() {
+async fn a_no_op_writes_nothing_and_apply_still_runs_the_up() {
     let Some(t) = T::new() else { return };
     t.web();
     let before = t.compose_text("media");
+    let same = || ServiceChanges {
+        restart: Some(Restart::UnlessStopped),
+        ..Default::default()
+    };
     let ctx = t.ctx();
-    let j = service_update::update(
-        &ctx,
-        apply(req(
-            "media",
-            "web",
-            ServiceChanges {
-                restart: Some(Restart::UnlessStopped),
-                ..Default::default()
-            },
-        )),
-    )
-    .await
-    .unwrap();
+    let j = service_update::update(&ctx, req("media", "web", same()))
+        .await
+        .unwrap();
     assert_eq!(
         statuses(&j),
-        ids(&[("compose", Skipped), ("up", Skipped), ("verify", Skipped)]),
+        ids(&[("compose", Skipped), ("verify", Skipped)]),
         "{}",
         j.render()
     );
     assert_eq!(j.outcome, Outcome::Complete);
     assert_eq!(t.compose_text("media"), before);
-    assert!(t.lab.st().compose.is_empty(), "nothing was applied");
+    assert!(t.lab.st().compose.is_empty(), "apply is false");
     assert!(
         !t.lab.st().datasets["tank/apps/media"]
             .snapshots
@@ -429,7 +429,38 @@ async fn a_no_op_skips_every_step() {
         "nothing was snapshotted"
     );
     assert!(j.post_state.is_null(), "nothing to read back");
-    // Every key asked for at once, all already there, is still a no-op.
+    // With `apply` the write is still nothing, and the `up` still runs: compose
+    // brings an unchanged service up, and only the run knows whether the
+    // container it finds is the one this file describes.
+    let ctx = t.ctx();
+    let j = service_update::update(&ctx, apply(req("media", "web", same())))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(j.outcome, Outcome::Complete);
+    assert_eq!(t.compose_text("media"), before);
+    assert!(
+        t.lab
+            .st()
+            .compose
+            .iter()
+            .any(|(p, v, s)| p == "media" && *v == ComposeVerb::Up && s == &["web".to_string()]),
+        "the up ran: {:?}",
+        t.lab.st().compose
+    );
+    assert!(
+        !t.lab.st().datasets["tank/apps/media"]
+            .snapshots
+            .iter()
+            .any(|(n, _)| n.starts_with("pre-")),
+        "nothing was snapshotted"
+    );
+    // Every key asked for at once, all already there, is still no write.
     let ctx = t.ctx();
     let j = service_update::update(
         &ctx,
@@ -452,6 +483,253 @@ async fn a_no_op_skips_every_step() {
         j.render()
     );
     assert_eq!(t.compose_text("media"), before);
+}
+
+/// A change applied with `apply: false` has to reach the container sometime:
+/// the call that applies the same change runs the `up` even though the file
+/// needs no write and a container of the service is already there.
+#[tokio::test]
+async fn a_change_applied_without_apply_is_brought_up_by_the_next_call() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let image = || ServiceChanges {
+        image: Some("httpd:latest".into()),
+        ..Default::default()
+    };
+    let j = service_update::update(&t.ctx(), req("media", "web", image()))
+        .await
+        .unwrap();
+    assert_eq!(statuses(&j), ids(&[("compose", Done), ("verify", Done)]));
+    assert!(t.lab.st().compose.is_empty(), "apply is false");
+    // The file says it, a container of the service runs, and the call applies:
+    // the service is not up to the file, and nothing here can tell that from
+    // the file alone.
+    let j = service_update::update(&t.ctx(), apply(req("media", "web", image())))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+    assert!(t.compose_text("media").contains("image: httpd:latest"));
+}
+
+/// A container that exists is not a service that is up to the file: an exited
+/// one is started by the call that changes nothing else.
+#[tokio::test]
+async fn a_no_edit_call_on_an_exited_service_runs_the_up() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let restart = || ServiceChanges {
+        restart: Some(Restart::Always),
+        ..Default::default()
+    };
+    service_update::update(&t.ctx(), req("media", "web", restart()))
+        .await
+        .unwrap();
+    // The container is there and stopped.
+    t.lab
+        .st()
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "media-web")
+        .expect("media-web")
+        .running = false;
+    let j = service_update::update(&t.ctx(), apply(req("media", "web", restart())))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(j.post_state["containers"][0]["state"], "running");
+}
+
+/// A run that failed at `up` left the container it had, running the old file.
+/// The same call again runs the `up` again: it does not read "a container is
+/// running" as "the service is up to the file".
+#[tokio::test]
+async fn a_rerun_after_a_failed_up_runs_the_up_again() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let mk = || {
+        apply(req(
+            "media",
+            "web",
+            ServiceChanges {
+                restart: Some(Restart::Always),
+                ..Default::default()
+            },
+        ))
+    };
+    t.lab.st().fail_compose.push(ComposeVerb::Up);
+    let e = service_update::update(&t.ctx(), mk()).await.unwrap_err();
+    let HlError::Lifecycle(l) = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        statuses(&l.journal),
+        ids(&[("compose", Done), ("up", Failed), ("verify", NotRun)])
+    );
+    assert!(t.compose_text("media").contains("restart: always"));
+    t.lab.st().fail_compose.clear();
+    let j = service_update::update(&t.ctx(), mk()).await.unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+}
+
+/// `healthcheck: {disable: true}` with its reason is what this tool writes, so
+/// the call again has nothing to drop: it plans no edits, and a different
+/// reason is no more a refusal than the same one.
+#[tokio::test]
+async fn a_healthcheck_this_tool_disabled_is_not_edited_by_hand() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let disable = |reason: &str| ServiceChanges {
+        no_healthcheck: Some(reason.into()),
+        ..Default::default()
+    };
+    service_update::update(&t.ctx(), req("media", "web", disable("a one-shot")))
+        .await
+        .unwrap();
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("    healthcheck: {disable: true}  # a one-shot\n"),
+        "{text}"
+    );
+    // The same call again: the healthcheck holds only what this tool wrote, so
+    // there is nothing to write.
+    let j = service_update::update(&t.ctx(), req("media", "web", disable("a one-shot")))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("verify", Skipped)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(t.compose_text("media"), text);
+    // A different reason is not a healthcheck this cannot edit either. The
+    // value is the one the file holds, so the line is left where it is.
+    let j = service_update::update(
+        &t.ctx(),
+        apply(req("media", "web", disable("nothing listens"))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+    assert!(
+        t.compose_text("media")
+            .contains("    healthcheck: {disable: true}"),
+        "{}",
+        t.compose_text("media")
+    );
+}
+
+/// The temporary marker is read and written in whichever spelling the file
+/// uses for `labels`: a `- hlctrl.temporary=true` item is the marker, so
+/// `temporary: false` takes it out of the list instead of reporting a change
+/// the file already says, and `temporary: true` adds an item, not a key.
+#[tokio::test]
+async fn the_temporary_marker_is_read_and_written_in_both_spellings() {
+    let Some(t) = T::new() else { return };
+    // The list spelling.
+    web_block(
+        &t,
+        "    labels:\n      - app=media\n      - hlctrl.temporary=true\n",
+    );
+    let j = update(
+        &t,
+        ServiceChanges {
+            temporary: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        j.steps.iter().all(|s| s.status == Skipped),
+        "{}",
+        j.render()
+    );
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(text.contains("    labels:\n      - app=media\n"), "{text}");
+    assert!(!text.contains("hlctrl.temporary"), "{text}");
+    // Back on, as an item of the list the file uses.
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      - app=media\n      - \"hlctrl.temporary=true\"\n"),
+        "{text}"
+    );
+    // The mapping spelling, which is what the marker wrote before.
+    web_block(&t, "    labels:\n      app: \"media\"\n");
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      app: \"media\"\n      hlctrl.temporary: \"true\"\n"),
+        "{text}"
+    );
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(false),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(!text.contains("hlctrl.temporary"), "{text}");
+    assert!(text.contains("      app: \"media\"\n"), "{text}");
+    // A marker with no value of its own is the marker too.
+    web_block(&t, "    labels:\n      - hlctrl.temporary\n");
+    update(
+        &t,
+        ServiceChanges {
+            temporary: Some(true),
+            ..Default::default()
+        },
+    )
+    .await;
+    let text = t.compose_text("media");
+    assert!(
+        text.contains("      - \"hlctrl.temporary=true\"\n"),
+        "{text}"
+    );
 }
 
 /// A preflight changes nothing, and its digest is what an apply must name.
@@ -1300,10 +1578,10 @@ async fn a_map_this_cannot_read_entry_by_entry_is_edited_by_hand() {
 }
 
 /// Taking out a key the service does not have is nothing to do, and so is
-/// setting one to what the file already says: every step is skipped and
-/// nothing is written, snapshotted or started.
+/// setting one to what the file already says: nothing is written or
+/// snapshotted, and with `apply` the service is still brought up to the file.
 #[tokio::test]
-async fn a_map_change_the_file_already_says_skips_every_step() {
+async fn a_map_change_the_file_already_says_writes_nothing() {
     let Some(t) = T::new() else { return };
     t.web();
     let before = t.compose_text("media");
@@ -1324,18 +1602,46 @@ async fn a_map_change_the_file_already_says_skips_every_step() {
     .unwrap();
     assert_eq!(
         statuses(&j),
-        ids(&[("compose", Skipped), ("up", Skipped), ("verify", Skipped)]),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
         "{}",
         j.render()
     );
     assert_eq!(t.compose_text("media"), before);
-    assert!(t.lab.st().compose.is_empty(), "nothing was applied");
+    assert!(
+        t.lab
+            .st()
+            .compose
+            .iter()
+            .all(|(_, v, _)| *v == ComposeVerb::Up),
+        "only the up ran: {:?}",
+        t.lab.st().compose
+    );
     assert!(
         !t.lab.st().datasets["tank/apps/media"]
             .snapshots
             .iter()
             .any(|(n, _)| n.starts_with("pre-")),
         "nothing was snapshotted"
+    );
+    // Without `apply` even the `up` is left out.
+    let ctx = t.ctx();
+    let j = service_update::update(
+        &ctx,
+        req(
+            "media",
+            "web",
+            ServiceChanges {
+                environment: entries(&[("NOPE", None)]),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        j.steps.iter().all(|s| s.status == Skipped),
+        "{}",
+        j.render()
     );
     // The same value, in the list spelling, is nothing to write either.
     web_block(&t, "    environment:\n      - TZ=UTC\n");

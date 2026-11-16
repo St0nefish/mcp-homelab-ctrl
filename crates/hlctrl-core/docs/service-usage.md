@@ -1250,7 +1250,9 @@ than by hand: each is one call that plans every step first and then runs them in
   `false` changes the file and leaves the node's containers alone. Run it with
   `preflight: true` first, then apply with the preflight's `plan_digest`: the call runs
   only that plan, and is refused (`lifecycle:plan_changed`) if the project changed since.
-  A file that already says this writes nothing and skips every step. Anything else in the
+  A file that already says this writes nothing; with `apply` the service is still brought
+  up to the file, since a container of it may be stopped or the one an earlier call left.
+  Anything else in the
   file — a `depends_on`, a port, a mount, a top-level declaration — is edited with the
   file tools, as before.
 - **Removing a service** is `homelab_service_remove` (`hlctrl service-remove`): one call

@@ -7359,7 +7359,8 @@ compose interpolates nothing in them, as with `homelab_service_create`.
 write, and the one compose file that defines the service is found among the
 project's files (a service two of them define is `lifecycle:edit_by_hand`). The
 change is made to that file as text: the key is rewritten on its own line, a key
-the service does not have is added in the standard order, and an `environment`
+the service does not have is added at the end of the service's block (several new
+keys keep the tool's own order among themselves), and an `environment`
 or `labels` entry is written in whichever spelling the file already uses
 (`KEY: value` or `- KEY=value`). Comments, key order and indentation stay and
 nothing else in the file moves; the edited text is parsed and must come out as
@@ -7372,8 +7373,11 @@ nothing.
 
 **Steps:** `compose` (the gated compose write: project lock, `pre-` snapshot,
 compare-and-swap on what the plan read, the standards; `skipped` when the file
-already says this), `up` (with `apply`: `compose up` of the service; skipped
-when nothing was written and a container of it runs), `verify` (the file holds
+already says this), `up` (with `apply`: `compose up` of the service; it runs
+even when nothing was written, because a container of the service may be
+stopped, created, or the one an earlier call left behind, and `compose up` of a
+service the file already describes is a no-op; without `apply` there is no `up`
+step), `verify` (the file holds
 what was written, the project renders the service, and a started one has a
 running container). The result's `post_state` holds the service, `rendered`,
 its containers with their state, and `changed`: what the change wrote, in words.
@@ -7399,8 +7403,9 @@ candidate render holds items no baseline holds that the server's content
 triggers ask about (reason `new_items`, as for `homelab_compose`), or the
 project is this server's own (`self_target`); once approved, the items join the
 project's baseline. Otherwise it runs unasked. The admin gets the standards
-findings the change adds as `warnings`. A grant is never asked. A call that
-only changes the file (`apply: false`) is judged by the write gate alone.
+findings the change adds as `warnings`. A grant is never asked. The ask is the
+same for a call that only changes the file (`apply: false`): what is asked about
+is what the change adds to the compose file, not how far this call takes it.
 
 **CLI:** `hlctrl service-update <project> <service> [--node N] [--image I
 [--pin R]] [--env NAME=VALUE]... [--unset-env NAME]... [--label key=value]...

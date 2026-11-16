@@ -6,7 +6,8 @@
 //! decline writes nothing), a grant creates inside its project only, its
 //! dataset data needs a `dataset.create` rule, and the list reads back. The
 //! update is tested the same way: the operator's change runs unasked, the
-//! preflight writes nothing and its digest is checked, risky content asks,
+//! preflight writes nothing and its digest is checked, risky content asks
+//! (including a change that only edits the file, which is asked the same way),
 //! a grant changes only its own project, a tenant is refused a project whose
 //! render holds a standards error, and `apply: false` runs no compose verb.
 
@@ -841,18 +842,23 @@ async fn a_tenant_is_refused_a_project_with_a_standards_error() {
     assert!(compose_text(&lab).contains("    restart: always\n"));
 }
 
-/// `apply: false` edits the file and runs no compose verb; a call that asks
-/// for nothing the file already says writes nothing and skips every step.
+/// `apply: false` edits the file and runs no compose verb, and a change with
+/// nothing risky in it is not asked; a call that asks for nothing the file
+/// already says writes nothing and skips every step.
 #[tokio::test]
 async fn an_update_can_edit_the_file_without_touching_the_containers() {
     let Some(lab) = Lab::new() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
-    let Json(out) = server
-        .homelab_service_update(args(update_args(json!({"apply": false}))))
-        .await;
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
     let out = out.0;
     assert!(out.get("error").is_none(), "{out}");
+    assert!(asked.is_empty(), "a plain change is not asked: {asked:?}");
     let st = statuses(&out);
     assert!(
         st.iter().any(|(id, s)| id == "compose" && s == "done"),
@@ -912,4 +918,111 @@ async fn an_update_edits_the_fragment_a_service_lives_in() {
     assert_ne!(before, after);
     // The project's own compose file is untouched: only the fragment moved.
     assert_eq!(photos_text(&lab), main);
+}
+
+/// `apply: false` is the same change to the compose file, so the ask applies to
+/// it too: this server's own project asks the owner even though nothing is
+/// started, and a grant is refused the project outright.
+#[tokio::test]
+async fn an_apply_false_change_asks_what_an_applied_one_asks() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = lab_server(&lab, tmp.path());
+    server.self_identity = Some(SelfIdentity {
+        project: "media".into(),
+        node: "box4".into(),
+        service: None,
+    });
+    let before = compose_text(&lab);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Declined],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+    assert_eq!(compose_text(&lab), before, "a decline writes nothing");
+    assert!(Lab::landed(tmp.path()).is_empty(), "nothing ran");
+    // Approved: the file changes, and no container is touched.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Approved],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(compose_text(&lab).contains("    restart: always\n"));
+    assert!(lab.st().compose.is_empty(), "apply is false");
+    // A grant is contained here rather than asked: it may not change what this
+    // server runs with, whatever the call would have written.
+    let tenant = grant_with(json!({"allow": [{"ops": ["service.update"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}));
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "self_target", "{}", out.0);
+}
+
+/// A change that adds compose content no baseline holds asks even when it only
+/// edits the file: the item is in the file this call writes, and a decline
+/// leaves the file as it was.
+#[tokio::test]
+async fn an_apply_false_change_that_adds_risky_content_asks() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().candidate_items = vec![RenderItem {
+        service: Some("web".into()),
+        item: Item::Privileged,
+        elevated: true,
+        rule: "privileged".into(),
+        status: ItemStatus::New,
+    }];
+    let before = compose_text(&lab);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Declined],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("privileged"), "{}", asked[0]);
+    assert_eq!(compose_text(&lab), before, "a decline writes nothing");
+    assert!(Lab::landed(tmp.path()).is_empty());
+    // Approved, the file is written and still no container is touched.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Approved],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(compose_text(&lab).contains("    restart: always\n"));
+    assert!(lab.st().compose.is_empty(), "apply is false");
+}
+
+/// An argument the tool does not take is refused when the call is decoded,
+/// never dropped beside a change that is.
+#[test]
+fn update_params_refuse_unknown_fields() {
+    let ok = update_args(json!({"environment": {"TZ": "UTC"}}));
+    assert!(serde_json::from_value::<ServiceUpdateParams>(ok.clone()).is_ok());
+    for (k, v) in [
+        ("mem_limt", json!("512m")),
+        ("cpu", json!("1.5")),
+        ("restart_policy", json!("always")),
+        ("no_healthchek", json!("a one-shot")),
+    ] {
+        let mut p = ok.clone();
+        p[k] = v;
+        let e = serde_json::from_value::<ServiceUpdateParams>(p).unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+    }
 }
