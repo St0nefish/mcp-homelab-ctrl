@@ -26,7 +26,7 @@
 //! `null`, `~` and an empty node are null; anything else plain (`1:30`, a
 //! date) is a string. A typed target is stricter about a leading zero (a
 //! typed integer refuses `0644`) and laxer about quoting and underscores
-//! (see the differences below). A duplicate key is refused in every
+//! (see Behaviour below). A duplicate key is refused in every
 //! mapping. Aliases are expanded; more than one document is refused. A
 //! leading byte order mark is accepted, one inside the document refused. A
 //! `!!binary` node is read as its text, not decoded.
@@ -39,23 +39,13 @@
 //! typed value out of a [`Value`].
 //!
 //! What the deserializer does not check itself, a pre-pass over the
-//! parser's events does ([`scan`]): emptiness, the merge refusals above, and,
-//! when a reader asks through [`Rules`], refused tags and leading-zero
-//! integers.
+//! parser's events does ([`scan`]): emptiness, the merge refusals above, the
+//! integer range of an untyped read, and, when a reader asks through
+//! [`Rules`], refused tags and leading-zero integers.
 //!
 //! The lexical checks of [`crate::yaml_guard`] (no anchor or alias at all,
 //! keys that differ only in scalar type) are not part of a read here: a
 //! loader that wants them runs them on the text first.
-//!
-//! # Tags
-//!
-//! The document model has no tagged node. A tag on a node is ignored by
-//! every profile: `version: !foo 1` reads `1`, and a core-schema tag types
-//! its node as it says (`!!str 1` is the string `"1"`). A reader that must
-//! not ignore tags refuses them first with [`scan::tags`] (or
-//! [`Rules::tags`]), naming the local tags it accepts. Tags stay ignored by
-//! default because that is what the configuration loaders did; refusing
-//! them is a per-reader choice.
 //!
 //! # Errors
 //!
@@ -76,59 +66,112 @@
 //! is its shortest round-trip form with a fraction (`1000.0`), in exponent
 //! form past that (`1.0e+16`).
 //!
-//! # Characterized differences vs serde_yaml_ng
+//! # Behaviour
 //!
-//! The reader and writer this layer replaces is `serde_yaml_ng`. Where the
-//! two differ (each pinned by a test here or in `tests/yaml_corpus.rs`):
+//! What each profile accepts and refuses, and how a typed read treats the
+//! scalars it is given. Each point is pinned by a test here or in
+//! `tests/yaml_corpus.rs`.
 //!
-//! - **Tags are not kept.** `serde_yaml_ng`'s value held a tagged node, so a
-//!   tag survived a read and a write (`reset: !reset []`); here it is
-//!   dropped on read. A tagged key and its untagged twin are therefore a
-//!   duplicate. A global tag no longer makes a scalar a string, and a
-//!   `!!timestamp` node is refused.
-//! - **Null is not a string.** `serde_yaml_ng` handed a `String` field the
-//!   source text of a null (`~`, `null`, or `""` for an empty node). Here a
-//!   null into a `String` is refused (the library has no option for it); a
-//!   field that may be null is an `Option<String>`. A number or a boolean
-//!   into a `String` field is still its text (`5` is `"5"`).
-//! - **Typed scalars ignore quoting.** A typed integer, float or boolean
-//!   accepts a quoted spelling (`"1000"`, `'true'`, `'.inf'`) and an
-//!   integer an underscore (`1_000`), where `serde_yaml_ng` refused both as
-//!   strings. `!!str 5` into an integer is refused, where it was read.
-//! - **Duplicate keys are refused in every mapping**, including a typed
-//!   `BTreeMap`/`HashMap`, where `serde_yaml_ng` kept the last value. A
-//!   non-integer scalar key is compared by its text, so `true` and `"true"`,
-//!   `1.0` and `"1.0"` are the same key (integer keys by value: `0x1F` and
-//!   `31` collide, `1` and `"1"` do not).
-//! - **An empty document into a typed value** is [`Error::Empty`] (or `None`
-//!   through [`from_str_opt`]), where `serde_yaml_ng` read it as an empty
-//!   mapping and reported the first missing field. A lone `...` is an empty
-//!   document, where it was a syntax error.
-//! - **Merging** (in [`Profile::DocumentMerged`], replacing
-//!   `serde_yaml_ng`'s `Value::apply_merge`): a quoted `'<<'` is an ordinary
-//!   key (it was merged); a merge inside a merged anchor is applied (it was
-//!   left as a `<<` key); two `<<` keys in one mapping both merge (it was a
-//!   duplicate key).
-//! - **NEL (U+0085) is a character, not a line break** (YAML 1.2): kept in a
-//!   quoted scalar, where `serde_yaml_ng` (YAML 1.1) folded it into a space,
-//!   and in a plain one, where it was a syntax error. U+2028/U+2029 are
-//!   kept, and a space before them is no longer dropped. A raw C0 control
-//!   character or DEL is still refused, as "unexpected character" rather
-//!   than "control characters are not allowed".
-//! - **A `|` block that ends the text without a line break** gains one
-//!   (`"x\n"`, where `serde_yaml_ng` read `"x"`).
-//! - **A float literal past `f64`** (`1e400`) is `.inf`, where it was a
-//!   string.
-//! - **Leniency of the library's parser**: `: : :` reads as nested
-//!   empty-key mappings, where it was a syntax error.
-//! - **Error messages** are the library's (see Errors): they no longer quote
-//!   the value found and do not name the field path.
-//! - **Output**: a quoted string uses double quotes (`"0644"`, not
-//!   `'0644'`); YAML 1.1 spellings (`on`, `yes`, `y`, `n`, `1:30`) and
-//!   dotted numbers (`10.0.0.1`) are quoted where `serde_yaml_ng` left them
-//!   plain, keys included (`"y": x`, `"inf": .inf`); a float past the plain
-//!   range is `1.0e+16` where it was `1e16` ([`Number`]'s `Display` keeps
-//!   `1e16`).
+//! ## Typed scalars
+//!
+//! A typed integer, float or boolean accepts a quoted spelling (`"1000"`,
+//! `'true'`, `'.inf'`) and an integer an underscore (`1_000`): a typed field
+//! reads the text it is given, whatever its quoting. A tag does not widen
+//! that: `!!str 5` into an integer is refused. A leading-zero integer
+//! (`0644`, `-01`) into an integer field is refused, so is an integer past the
+//! field's range, a float for an integer, and a YAML 1.1 boolean (`yes`,
+//! `on`, `y`, `1`) for a boolean; the capitalized `True` and `FALSE` are
+//! booleans. A number or a boolean into a `String` field is its text (`5`,
+//! `true`, `0x1F`, `0644`, `1.50` keep their spelling).
+//!
+//! ## Null
+//!
+//! A null into a `String` is refused (`~`, `null` or an empty node); a field
+//! that may be null is an `Option<String>`, which reads it as `None`. A null
+//! into a collection (a list, a map or a table) is refused too, unless the
+//! field is read with [`null_default`], which makes a bare `key:` or `key: ~`
+//! the type's default, as an absent key is. A document that is itself null is
+//! refused by a typed read of a mapping and is `None` through
+//! [`from_str_opt`].
+//!
+//! ## Duplicate keys
+//!
+//! A duplicate key is refused in every mapping, a typed
+//! `BTreeMap`/`HashMap` included (none keeps the last value). A tag on a key
+//! is ignored, so a tagged key and its untagged twin are duplicates. A
+//! non-integer scalar key is compared by its text, so `true` and `"true"`,
+//! `1.0` and `"1.0"`, `True` and `"True"` are the same key; integer keys are
+//! compared by value (`0x1F` and `31` collide) and `1` and `"1"` do not. A
+//! loader that must also refuse an integer key beside its quoted spelling
+//! (`123` and `"123"`, `~` and `"null"`) runs [`crate::yaml_guard`] on the
+//! text first; its collision check is [`scan::duplicate_key`], a walk over
+//! the parser's events that does not depend on the deserializer's own rule.
+//!
+//! ## Tags
+//!
+//! The document model has no tagged node, and every profile ignores a tag
+//! (`version: !foo 1` reads `1`) unless the reader refuses it first with
+//! [`scan::tags`] (or [`Rules::tags`]), naming the local tags it accepts;
+//! that is a per-reader choice. A tag is not kept: `reset: !reset []` reads as `reset: []`, and a tagged
+//! node is the value it holds. A core-schema tag types its node as it says
+//! (`!!str 1` is the string `"1"`), a global tag (`%TAG`) is ignored, and a
+//! `!!timestamp` node is refused. A writer that edits a text and must not lose
+//! a tag reads the tags with [`scan::tag_sites`] before and after the edit
+//! and checks that none moved, appeared or vanished ([`TagSite::exists_in`]).
+//!
+//! ## Merge keys, anchors and aliases
+//!
+//! [`Profile::Config`] refuses a `<<` key outright. [`Profile::Document`]
+//! reads it as an ordinary key. [`Profile::DocumentMerged`] applies it, as
+//! compose does:
+//!
+//! - only a plain `<<` is a merge key: a quoted `'<<'` is an ordinary key;
+//! - a local key beats a merged one, and in `<<: [a, b]` the earlier map wins;
+//! - a merge inside a merged anchor is applied;
+//! - two `<<` keys in one mapping both merge;
+//! - a merge of a scalar, a null (`<<:`, `<<: ~`), an alias of a scalar, or a
+//!   list holding a scalar, a null or a nested list is [`Error::BadMerge`].
+//!   This is [`Rules::strict_merge`]: the library alone would merge a null as
+//!   nothing and flatten a nested list, so the pre-pass refuses what it would
+//!   not.
+//!
+//! Aliases are expanded in every profile. A loader that refuses any anchor or
+//! alias (the node policy) does so with [`crate::yaml_guard`]'s lexical check,
+//! which a read does not run.
+//!
+//! ## Documents and encoding
+//!
+//! More than one document is refused. An empty document (nothing, whitespace,
+//! comments, a bare `---`, or a lone `...`) is [`Error::Empty`] through
+//! [`from_str`], `None` through [`from_str_opt`] and [`Value::Null`] through
+//! [`value`]. A leading byte order mark is skipped by the layer; a loader
+//! that must refuse one (the node policy) checks for it first. A byte order
+//! mark inside the document is refused. Input must be UTF-8
+//! ([`Error::Encoding`]).
+//!
+//! ## Numbers and scalars
+//!
+//! An untyped integer is decimal, `0x`, `0o` or `0b`. An untyped decimal with
+//! a leading zero (`0644`) or an underscore (`1_000`) is a string, and so are
+//! the YAML 1.1 words (`yes`, `on`, `y`) and dotted or colon forms
+//! (`10.0.0.1`, `1:30`). A plain integer past the 64-bit range is refused by
+//! [`value`] and [`value_merged`] ([`Error::IntOutOfRange`]), not read as a
+//! float. A float literal past `f64` (`1e400`) is `.inf`.
+//!
+//! The next code points are characters, not line breaks (YAML 1.2): NEL
+//! (U+0085), U+2028 and U+2029 are kept as they are in quoted and plain
+//! scalars. A raw C0 control character or DEL is refused. A `|` block that
+//! ends the text without a line break ends with one in the value (`"x\n"`).
+//! `!!binary` is read as its text.
+//!
+//! # Writer output
+//!
+//! [`to_string`] (see [Writing](self#writing)) leaves a string plain unless a
+//! reader could take it for another type or YAML syntax would need it quoted;
+//! then it is double-quoted (`"0644"`, `"on"`, `"1:30"`, `"a: b"`, `" lead"`),
+//! and a mapping key the same way (`"y": x`, `"inf": .inf`). A float outside
+//! the plain range is in exponent form (`1.0e+16`), where [`Number`]'s
+//! `Display` is `1e16`. A [`Value`] written and read back is the same value.
 //!
 //! The YAML library is pinned to an exact version in the workspace manifest:
 //! its option defaults decide much of the above, so an upgrade is re-checked

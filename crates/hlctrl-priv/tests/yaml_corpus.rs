@@ -3,9 +3,8 @@
 //! - [`EDGE_CASES`]: inputs at the edges of the YAML grammar and of the
 //!   layer's rules, each with the document value expected of a read as
 //!   written ([`yaml::value`]) and with merge keys applied
-//!   ([`yaml::value_merged`]), or `refused`. The expectations were checked
-//!   against the reader the layer replaced; the entries where the two differ
-//!   are the ones the layer's module docs list ("Characterized differences").
+//!   ([`yaml::value_merged`]), or `refused`. The rules behind them are the
+//!   layer's module docs ("Behaviour").
 //! - Every YAML file of the repository reads in both modes, except the
 //!   fixtures of a parse refusal ([`NOT_YAML`]), which are refused in both.
 //! - Every `yaml` fenced block of the repository's docs is read, or refused,

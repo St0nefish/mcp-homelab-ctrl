@@ -152,6 +152,12 @@ nodes:
     # helper: false             # node without the helper (e.g. a firewall)
 ```
 
+The file is read as plain YAML for every caller (it is the admin's configuration, read by the
+controller and the CLI): a repeated node name is refused (it does not keep the last), a `<<` merge
+key is refused, a null for a string field (`ssh_host: ~`, an empty `ssh_user:`) is refused, and a
+bare `nodes:` or `nodes: ~` is an empty inventory. A quoted boolean or number is accepted where
+the field is a boolean or an integer (`enabled: "false"`).
+
 `ssh_host` and `ssh_user` are checked when the inventory loads, and an entry that fails is a
 configuration error naming the field (the file does not load; nothing is stripped). Each must be
 non-empty, must not start with `-`, and must not contain whitespace, control characters, `@`,
@@ -167,7 +173,8 @@ address is not compared with anything; a port on every interface is still a find
 
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in
-`crates/hlctrl-priv/src/policy/schema.rs`; unknown keys are rejected; no YAML anchors):
+`crates/hlctrl-priv/src/policy/schema.rs`; unknown keys are rejected; no YAML anchors or
+aliases; no `<<` merge keys; a table or list key with no value is empty):
 
 ```yaml
 version: 1
@@ -241,8 +248,9 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
-`approval` and `standards`; every key at every level is optional, and an unknown key or a YAML anchor is a
-parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
+`approval` and `standards`; every key at every level is optional, a bare section key (`approval:`, `shared:`) is that
+section's default, and an unknown key, a repeated key, a `<<` merge key, a null for a string
+value or a YAML anchor is a parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
 startup and, at a reload, leaves the previous policy in force.
 
 `shared` (tenant only) is what every grant may use outside its projects without its spec
@@ -1284,7 +1292,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 |---|---|
 | `hlctrl privileges --check` says unreachable | ssh as `hlctrl` from the controller with `-i $SSH_IDENTITY_FILE`; `from=` includes the controller's address; the Match block is active (`sshd -T -C user=hlctrl,...`) |
 | `helper_unavailable` | `systemctl status hlctrl-priv.socket`; `/run/hlctrl-priv.sock` is `root:hlctrl 660`; `journalctl -u 'hlctrl-priv@*'` for the policy error |
-| Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); no YAML anchors, duplicate keys or unknown keys |
+| Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); for every role (the floor): no YAML anchors or aliases, `<<` merge keys, duplicate keys (a key and its quoted spelling, `true` and `"true"`, count as one), unknown keys, byte order mark or empty file; a YAML tag on a value is ignored |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
 | Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, a retired `HL_CONFIG_*` or `HL_STATE_WEBHOOK_BRANCH` variable set, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |

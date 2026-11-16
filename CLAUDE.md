@@ -115,7 +115,11 @@ An image-based safety check is never the answer to a security finding. Contain t
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
   helper: runs as root, socket-activated, and serves a closed set of typed
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
-  depends on its lib, which owns `line` and the path newtypes. Each op that
+  depends on its lib, which owns `line`, the path newtypes and the YAML layer
+  `yaml` (`serde-saphyr`; the only module that names the YAML library, and the
+  one place every crate reads and writes YAML: profiles `Config`, `Document` and
+  `DocumentMerged`, `scan` for tags and merge checks, a block-style writer; its
+  module docs are the contract). Each op that
   judges or touches content carries the caller's `role` (`proto::role`: `admin`,
   or `tenant` with its projects and allowance). The helper applies the floor
   (`floor`, `ops::integrity`) to every role, the compose and path rules and the
@@ -123,7 +127,8 @@ An image-based safety check is never the answer to a security finding. Contain t
   from tool output (`ops::scrub`).
 - `crates/hlctrl-validate` (lib) — file-format syntax checks for the file tools (YAML,
   JSON, `.env`, and `.toml` files written through them). The only crate that depends on a
-  TOML parser; no other crate may parse TOML. `hlctrl-core` calls it.
+  TOML parser; no other crate may parse TOML. Its YAML check is `hlctrl_priv::yaml`
+  (`hlctrl-priv` with default features off). `hlctrl-core` calls it.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
   discovery, compose-file reads, changelog, the project lifecycles
   (`lifecycle`: create, route, rename, teardown, drift; plan then journaled

@@ -163,8 +163,7 @@ fn typed_integers() {
     ] {
         let _ = conf_err(&format!("n: {t}\n"));
     }
-    // characterized difference: a typed integer accepts an underscore and a
-    // quoted spelling, which serde_yaml_ng refused as strings
+    // a typed integer accepts an underscore and a quoted spelling
     for (t, want) in [("1_000", 1000), ("\"1000\"", 1000), ("'1_0'", 10)] {
         assert_eq!(conf(&format!("n: {t}\n")).unwrap().n, want, "{t}");
     }
@@ -188,8 +187,7 @@ fn typed_booleans_are_the_core_spellings_only() {
     for t in ["yes", "on", "y", "no", "off", "1"] {
         let _ = conf_err(&format!("n: 1\nb: {t}\n"));
     }
-    // characterized difference: a quoted boolean is a boolean to a typed
-    // field, which serde_yaml_ng refused as a string
+    // a quoted boolean is a boolean to a typed field
     assert_eq!(conf("n: 1\nb: \"true\"\n").unwrap().b, Some(true));
     assert_eq!(conf("n: 1\nb: 'False'\n").unwrap().b, Some(false));
 }
@@ -212,7 +210,7 @@ fn a_string_field_takes_a_number_or_boolean_as_its_text_but_not_null() {
     // null into an Option<String> is None
     assert_eq!(conf("n: 1\ns: ~\n").unwrap().s, None);
     assert_eq!(conf("n: 1\ns:\n").unwrap().s, None);
-    // null into a String is refused (characterized difference)
+    // null into a String is refused
     #[derive(Debug, Deserialize)]
     #[allow(dead_code)]
     struct Plain {
@@ -311,9 +309,8 @@ fn duplicate_keys_are_refused_everywhere() {
     // the null forms and the empty string
     let m = v("{1: a, \"1\": b, 1.0: c, true: d, ~: f, \"\": g, \"null\": h, \"~\": i}");
     assert_eq!(m.as_mapping().map(Mapping::len), Some(8));
-    // characterized: any other scalar key is compared by its text, quoted or
-    // not, so these are duplicates (serde_yaml_ng's parser let them through,
-    // to be caught by `yaml_guard`)
+    // any other scalar key is compared by its text, quoted or not, so these
+    // are duplicates
     for t in [
         "{true: a, \"true\": b}",
         "{1.0: a, \"1.0\": b}",
@@ -471,7 +468,7 @@ fn errors_are_one_line_with_a_position_and_do_not_quote_the_value() {
             "n: 1\n---\nn: 2\n",
             "only single YAML document expected but multiple found at line 3, column 1",
         ),
-        // characterized: a syntax error inside a value the target reads
+        // a syntax error inside a value the target reads
         // typed is reported as the type it expected
         ("n: [", "expected string scalar at line 1, column 4"),
         ("n: [1]\n", "expected string scalar at line 1, column 4"),
@@ -725,7 +722,7 @@ fn output_round_trips() {
 }
 
 #[test]
-fn characterized_differences_from_serde_yaml_ng() {
+fn layer_edge_behaviours() {
     // `0b` is an integer when untyped
     assert_eq!(scalar("0b101"), n(5));
     // a `|` block that ends the text without a line break gains one

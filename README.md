@@ -43,9 +43,11 @@ Tool Serves", and recorded in
 
 - **`hlctrl-priv`** (library + binary `hlctrl-priv`) — the node-side privileged helper:
   runs as root on each node and serves a closed set of typed JSON-RPC ops. Every node
-  operation goes through it.
+  operation goes through it. Its library also hosts the YAML layer (`yaml`) that every
+  crate reads and writes YAML through.
 - **`hlctrl-validate`** (library) — syntax checks (YAML, JSON, `.env`, `.toml`) for files
-  written through the file tools.
+  written through the file tools; it takes `hlctrl-priv`'s library (default features off)
+  for the YAML check.
 - **`hlctrl-core`** (library) — all shared logic: inventory, SSH dispatch, service
   discovery, compose-file reads, changelog, and the client for the node-side
   `hlctrl-priv` helper.

@@ -1,6 +1,6 @@
-//! Characterization of how the YAML loaders of this crate read text, through
-//! their public functions (issue #347). It pins today's behaviour before the
-//! YAML library is replaced: a case marked `characterized:` is one where the
+//! How the YAML loaders of this crate read text, through their public
+//! functions: the node policy, `.hlctrl.yaml`, `yaml_guard` and the compose
+//! reference extraction. A case marked `characterized:` is one where the
 //! behaviour is not what the loader's docs would suggest. Messages are matched
 //! by substring (`unknown field`, `missing field`, ...), never whole, and never
 //! by a parser's line or column.

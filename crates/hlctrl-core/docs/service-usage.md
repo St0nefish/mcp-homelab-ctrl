@@ -134,7 +134,13 @@ and `label_file` are all checked as host paths. The check runs on `up`, `rebuild
 and a lighter pre-check runs on every compose verb. Relative paths resolve against the
 project directory. A path written with variables (`${PROJECT_BASE_PATH}/x.env`) is
 judged as the path it resolves to, by the same rules as that path written out (see
-**env-and-interpolation**).
+**env-and-interpolation**). The check reads each compose file the way compose does: merge
+keys (`<<: *base`) are applied, and a `!reset` or `!override` tag is read through. Any
+other tag, a merge of something that is not a mapping, a repeated key or a file that is
+not YAML makes the files uncheckable, which is `validation_failed` ("a compose file
+cannot be checked") for every caller. The ordering of projects in a compose run over
+several projects reads each file the same way: a network or volume that gets
+`external: true` from a merged anchor is consumed by the project, not owned by it.
 
 In scope for every caller (the report's `rule` names it):
 
@@ -355,7 +361,8 @@ name, judged here.
   - `env_file` `NAME.env`: `env_file: ./secrets/NAME.env`, when it does not.
   - The secret must exist first (`not_found` otherwise). A second call changes nothing
     (`changed: false`). Flow style, anchors, several documents, a variable the service
-    also sets directly, or an edit that would change anything else is `invalid_input`:
+    also sets directly, an edit that would add, drop or move a `!reset` or `!override`
+    tag, or an edit that would change anything else is `invalid_input`:
     edit the file by hand then. It writes like `homelab_file_edit` (lock, `pre-`
     snapshot, compare-and-swap); recreate the service afterwards.
   - **Admin session:** it asks only when the project already renders something new that
@@ -619,7 +626,22 @@ name, judged here.
   enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`
   are syntax-checked by name. A failure is `validation_failed` and the file is
   unchanged. A brand-new first compose file is checked as YAML only; the render and
-  bind checks happen at its first `up`.
+  bind checks happen at its first `up`. For every caller the YAML check refuses a key
+  repeated in a mapping (a key and its quoted spelling, `true` and `"true"`, are one key),
+  more than one document, and an integer past the 64-bit range; anchors, aliases and `<<`
+  keys are plain YAML to it, and a tag on a value, such as compose's `!reset` or
+  `!override`, is accepted.
+- YAML you write through a file tool is stored byte for byte. The tools that edit a compose
+  file for you (`homelab_service_create`, `homelab_service_update`, `homelab_service_remove`,
+  `homelab_secret_wire`, `homelab_project_route`) make a textual edit that keeps the
+  file's comments and layout and never re-quotes what it does not touch; the
+  declarations they copy into a service fragment are written back from the parsed file,
+  and so is what a `homelab_file_read` extractor (`service_block`, `network`, `volume`,
+  `block` of a file that is not redacted) returns: block style, double quotes where a plain
+  string would read as another type (`"on"`, `"0644"`, `"1:30"`), no comments, and no
+  `!reset` or `!override` tag shown. An edit that would add, drop or move such a tag is
+  refused (`lifecycle:edit_by_hand`; `invalid_input` for `homelab_secret_wire`): make it
+  with `homelab_file_edit`. This applies to every caller.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
 - A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
   moved there as a write would; failing content is `validation_failed` and is not moved.
@@ -1239,7 +1261,8 @@ than by hand: each is one call that plans every step first and then runs them in
   node (the result says so). Pick `dataset` for data that needs its own snapshots,
   quota or properties, such as a database; `dir` for the rest. `files` seeds the
   directory. The file's comments and other services are kept; a file in flow style or
-  with anchors is refused (`lifecycle:edit_by_hand`): edit it with the file tools. The
+  with anchors, or an edit that would add, drop or move a `!reset` or `!override` tag, is
+  refused (`lifecycle:edit_by_hand`): edit it with the file tools. The
   same call again finishes a run that stopped; another definition under an existing
   name is refused (`lifecycle:service_exists`). `homelab_service_list` shows each
   service's state, drift, whether it is temporary, and its data with its storage.
