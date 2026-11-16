@@ -18,7 +18,7 @@ yanked = "deny"
 ignore = [
   # unsafe-libyaml has no maintained release. It is reached through serde_yaml_ng (the YAML
   # layer of hlctrl-core, -compose, -priv, -validate and -mcp, ~70 call sites) and through
-  # serde_yaml, which rumdl 0.3.2 still depends on. Only the maintenance status is flagged,
+  # serde_yaml, which rumdl 0.3.4 still depends on. Only the maintenance status is flagged,
   # no vulnerability. Replace: move the five crates to a YAML crate that does not link
   # unsafe-libyaml (e.g. serde-saphyr) and bump rumdl once it drops serde_yaml.
   { id = "RUSTSEC-2024-0449", reason = "unmaintained, no vulnerability; replace serde_yaml_ng and bump rumdl once it drops serde_yaml" },
