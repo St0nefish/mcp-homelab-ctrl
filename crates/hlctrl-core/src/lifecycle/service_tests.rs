@@ -1077,6 +1077,286 @@ async fn a_tenant_leaves_volumes_and_trees_for_the_owner() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// service::remove of an orphan: the render no longer defines the service
+// ---------------------------------------------------------------------------
+
+/// A container of `media` whose service its compose file no longer defines.
+/// `oneoff` gives it the label docker gives a compose one-off (a job).
+fn orphan(t: &T, name: &str, service: &str, running: bool, oneoff: bool) {
+    let mut st = t.lab.st();
+    st.containers.push(super::lab::Ctr {
+        name: name.into(),
+        project: "media".into(),
+        service: service.into(),
+        running,
+        labels: if oneoff {
+            [("com.docker.compose.oneoff".to_string(), "True".to_string())].into()
+        } else {
+            Default::default()
+        },
+    });
+}
+
+/// A service the compose file no longer defines, whose containers still
+/// carry its labels: the plan is those containers and nothing else, the run
+/// removes them, and the compose file is not touched.
+#[tokio::test]
+async fn an_orphan_removal_takes_the_containers_and_nothing_else() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", false, false);
+    let before = t.compose_text("media");
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(pre.outcome, Outcome::Planned);
+    assert_eq!(
+        statuses(&pre),
+        ids(&[("orphan_rm:media-old", NotRun), ("verify", NotRun)])
+    );
+    assert_eq!(names(&pre.removed, "orphan_container"), ["media-old"]);
+    assert_eq!(
+        pre.removed[0].detail.as_deref(),
+        Some("exited"),
+        "{:?}",
+        pre.removed
+    );
+    assert!(
+        pre.kept.is_empty() && pre.removed.len() == 1,
+        "nothing else is traced: {}",
+        pre.render()
+    );
+    let left: Vec<&str> = pre.left_for_you.iter().map(|l| l.kind.as_str()).collect();
+    assert!(left.contains(&"anonymous_volume"), "{left:?}");
+    assert!(left.contains(&"data"), "{left:?}");
+    assert!(
+        pre.left_for_you
+            .iter()
+            .any(|l| l.what.contains("anonymous volumes") && l.why.contains("without -v")),
+        "{:?}",
+        pre.left_for_you
+    );
+    assert!(
+        pre.left_for_you
+            .iter()
+            .any(|l| l.why.contains("no service definition remains")),
+        "{:?}",
+        pre.left_for_you
+    );
+    assert!(
+        pre.warnings.iter().any(|w| w.contains("remove_data")),
+        "{:?}",
+        pre.warnings
+    );
+    assert!(t.judge.asked().is_empty(), "a preflight asks nothing");
+    assert_eq!(
+        t.compose_text("media"),
+        before,
+        "a preflight writes nothing"
+    );
+
+    let mut req = rm("media", "old");
+    req.plan_digest = pre.plan_digest.clone();
+    let j = service::remove(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert_eq!(
+        statuses(&j),
+        ids(&[("orphan_rm:media-old", Done), ("verify", Done)])
+    );
+    assert_eq!(
+        t.compose_text("media"),
+        before,
+        "the file holds no such service"
+    );
+    {
+        let st = t.lab.st();
+        assert!(!st.containers.iter().any(|c| c.name == "media-old"));
+        assert!(st.containers.iter().any(|c| c.name == "media-web"));
+    }
+    assert_eq!(j.post_state["service_exists"], false, "{:?}", j.post_state);
+    assert_eq!(j.post_state["ok"], true);
+    let asked = t.judge.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].op, "service.remove");
+    assert!(asked[0].destructive);
+    assert!(
+        asked[0]
+            .steps
+            .iter()
+            .any(|s| s.contains("orphan container media-old")),
+        "{:?}",
+        asked[0].steps
+    );
+    // The same call again: no container carries the label, so there is
+    // nothing to remove.
+    let e = service::remove(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+}
+
+/// A running orphan is stopped first: the plan says so in its step and its
+/// item, and the node's helper refuses a running container without `stop`,
+/// so a run that completes proves the plan asked for it.
+#[tokio::test]
+async fn a_running_orphan_is_stopped_and_then_removed() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", true, false);
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pre.removed[0].detail.as_deref(),
+        Some("running: stopped first, then removed"),
+        "{:?}",
+        pre.removed
+    );
+    let step = pre
+        .steps
+        .iter()
+        .find(|s| s.id == "orphan_rm:media-old")
+        .unwrap();
+    assert!(
+        step.action
+            .starts_with("stop and remove orphan container media-old")
+            && step
+                .action
+                .contains("it is running, so it is stopped first"),
+        "{}",
+        step.action
+    );
+    let j = service::remove(&t.ctx(), rm("media", "old")).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
+}
+
+/// A compose one-off of the same service label is left for the job tools:
+/// it is not in the plan, it is warned of, and it is still there after.
+#[tokio::test]
+async fn job_containers_are_left_out_and_warned_of() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", false, false);
+    orphan(&t, "media-old-job-0123456789abcdef", "old", false, true);
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(names(&pre.removed, "orphan_container"), ["media-old"]);
+    assert!(
+        pre.warnings
+            .iter()
+            .any(|w| w.contains("job container") && w.contains("media-old-job-0123456789abcdef")),
+        "{:?}",
+        pre.warnings
+    );
+    let j = service::remove(&t.ctx(), rm("media", "old")).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    let st = t.lab.st();
+    assert!(
+        st.containers
+            .iter()
+            .any(|c| c.name == "media-old-job-0123456789abcdef"),
+        "the job container stays"
+    );
+    assert!(!st.containers.iter().any(|c| c.name == "media-old"));
+    drop(st);
+    assert_eq!(
+        j.post_state["job_containers"],
+        serde_json::json!(["media-old-job-0123456789abcdef"]),
+        "{:?}",
+        j.post_state
+    );
+    assert_eq!(j.post_state["ok"], true);
+}
+
+/// A name the render does not define and no container carries is the same
+/// `not_found` it always was; a name only job containers carry is too.
+#[tokio::test]
+async fn a_name_nothing_carries_is_not_found() {
+    let Some(t) = T::new() else { return };
+    let e = service::remove_preflight(&t.ctx(), rm("media", "ghost"))
+        .await
+        .unwrap_err();
+    let m = match e {
+        HlError::NotFound { message, .. } => message,
+        e => panic!("not a not_found: {e:?}"),
+    };
+    assert!(
+        m.contains("renders no service ghost") && m.contains("no container"),
+        "{m}"
+    );
+    orphan(&t, "media-old-job-0123456789abcdef", "old", false, true);
+    let e = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap_err();
+    let m = match e {
+        HlError::NotFound { message, .. } => message,
+        e => panic!("not a not_found: {e:?}"),
+    };
+    assert!(m.contains("job containers"), "{m}");
+}
+
+/// The container set is part of the plan: a container that appeared since
+/// the preflight is a different plan, refused before anything runs.
+#[tokio::test]
+async fn an_orphan_plan_that_changed_is_plan_changed() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", false, false);
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    orphan(&t, "media-old-2", "old", false, false);
+    let mut req = rm("media", "old");
+    req.plan_digest = pre.plan_digest.clone();
+    let e = service::remove(&t.ctx(), req).await.unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:plan_changed"));
+    assert!(t.lab.st().containers.iter().any(|c| c.name == "media-old"));
+    // The new plan takes both.
+    let j = service::remove(&t.ctx(), rm("media", "old")).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert_eq!(
+        statuses(&j),
+        ids(&[
+            ("orphan_rm:media-old", Done),
+            ("orphan_rm:media-old-2", Done),
+            ("verify", Done),
+        ])
+    );
+}
+
+/// A run whose containers went away between the plan and the run skips
+/// every step and is complete, not an error.
+#[tokio::test]
+async fn an_orphan_run_with_nothing_left_skips_every_step() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", false, false);
+    let plan = service::plan_remove(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    t.lab.st().containers.retain(|c| c.service != "old");
+    let j = service::run_remove(&t.ctx(), plan).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert_eq!(
+        statuses(&j),
+        ids(&[("orphan_rm:media-old", Skipped), ("verify", Done)])
+    );
+    assert_eq!(j.post_state["ok"], true);
+}
+
+/// A grant removes the orphan containers of a project it works on: the
+/// helper takes the call for its own project. (Whether the caller is asked
+/// is the server's decision, not this one.)
+#[tokio::test]
+async fn a_tenant_removes_the_orphans_of_its_own_project() {
+    let Some(t) = T::new() else { return };
+    orphan(&t, "media-old", "old", true, false);
+    let tenant = CallerRole::Tenant(TenantAllowance::none());
+    let j = service::remove(&t.ctx_as(tenant), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, Outcome::Complete, "{}", j.render());
+    assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
+}
+
 /// `owner`, `group` and `mode` of a `data` entry reach what is made: the
 /// mode of a plain directory, the owner and mode of a child dataset; a bad
 /// mode is refused before anything runs.

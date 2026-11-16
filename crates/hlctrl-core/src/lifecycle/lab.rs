@@ -31,12 +31,13 @@ use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::HelperError;
 use hlctrl_priv::proto::docker_ops::{
     ComposeConfig, ComposeDiscover, ComposeDrift, ComposeLocate, ComposeRun, ComposeVerb,
-    ConfigReport, ContainerLabelsResult, ContainerLabelsRow, ContainerRow, DiscoverResult,
-    DiscoveredProject, DockerContainerLabels, DockerNetworkRemove, DockerNetworks, DockerPs,
-    DockerVolumeLs, DockerVolumeRemove, DockerVolumes, DriftContainer, DriftResult, DriftStatus,
-    ExitResult, LocateResult, NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult,
-    ProjectSource, PsFilter, StandardsFile, StandardsSources, VolumeDetail, VolumeLsResult,
-    VolumeRemoveResult, VolumeUser, VolumesResult, WellKnownLabel,
+    ConfigReport, ContainerLabelsResult, ContainerLabelsRow, ContainerRemoveKind,
+    ContainerRemoveResult, ContainerRow, DiscoverResult, DiscoveredProject, DockerContainerLabels,
+    DockerContainerRemove, DockerNetworkRemove, DockerNetworks, DockerPs, DockerVolumeLs,
+    DockerVolumeRemove, DockerVolumes, DriftContainer, DriftResult, DriftStatus, ExitResult,
+    LocateResult, NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult, ProjectSource,
+    PsFilter, StandardsFile, StandardsSources, VolumeDetail, VolumeLsResult, VolumeRemoveResult,
+    VolumeUser, VolumesResult, WellKnownLabel,
 };
 use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
 use hlctrl_priv::proto::host_ops::{HostRefScan, RefMatch, RefScanResult};
@@ -1188,6 +1189,82 @@ impl Lab {
                         ports: vec![],
                     })
                     .collect())
+            });
+        }
+        {
+            // `docker.container_remove`: the same judgement the helper makes.
+            // The kind the request named must hold, a running container needs
+            // `stop`, and nothing is removed when either fails.
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<DockerContainerRemove, _>(move |p| {
+                let mut st = state.lock().unwrap();
+                let name = p.container.as_str().to_string();
+                let i = st
+                    .containers
+                    .iter()
+                    .position(|c| c.name == name)
+                    .ok_or_else(|| not_found(name.clone()))?;
+                let c = st.containers[i].clone();
+                let project = ProjectName::parse(&c.project).map_err(|_| not_found(&c.project))?;
+                if !role_holds(&p.role, &project) {
+                    return Err(tenant_scope(&c.project));
+                }
+                match p.kind {
+                    ContainerRemoveKind::Orphan => {
+                        let dir = project_dir(&root, c.project.as_str())
+                            .unwrap_or_else(|| root.join(&c.project));
+                        let text =
+                            std::fs::read_to_string(dir.join("compose.yaml")).unwrap_or_default();
+                        if report(&dir, &text).services.contains(&c.service) {
+                            return Err(HelperError::new(
+                                ErrorKind::Conflict,
+                                format!("service {} is still in the project's config", c.service),
+                            )
+                            .with("reason", "not_orphan")
+                            .with("target", c.name));
+                        }
+                    }
+                    ContainerRemoveKind::Job => {
+                        let head = format!("{}-{}-job-", c.project, c.service);
+                        let hex = c.name.strip_prefix(head.as_str()).unwrap_or_default();
+                        let oneoff = c
+                            .labels
+                            .get("com.docker.compose.oneoff")
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let job_hex = hex.len() == 16
+                            && hex
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                        if !job_hex || !oneoff.eq_ignore_ascii_case("true") {
+                            return Err(HelperError::new(
+                                ErrorKind::Conflict,
+                                format!("container {} is not a job container", c.name),
+                            )
+                            .with("reason", "not_a_job")
+                            .with("target", c.name));
+                        }
+                    }
+                }
+                if c.running && !p.stop {
+                    return Err(HelperError::new(
+                        ErrorKind::Conflict,
+                        format!("container {} is running; pass stop to remove it", c.name),
+                    )
+                    .with("reason", "running")
+                    .with("target", c.name));
+                }
+                st.containers.remove(i);
+                for n in &mut st.networks {
+                    n.members.retain(|m| m.container != c.name);
+                }
+                Ok(ContainerRemoveResult {
+                    container: c.name.clone(),
+                    id: format!("{:0>64}", c.name.len()),
+                    project: c.project.clone(),
+                    service: c.service.clone(),
+                    removed: true,
+                })
             });
         }
 

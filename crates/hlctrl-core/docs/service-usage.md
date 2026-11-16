@@ -707,8 +707,8 @@ name, judged here.
   gave matched. Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
   never a guess. A service the compose file no longer defines (an orphan container that
-  still carries its labels) is `not_found`: `homelab_service_remove` takes a service
-  the file defines, and an orphan is removed on the node.
+  still carries its labels) is `not_found`: `homelab_service_remove` removes the
+  containers of a service the file no longer defines.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with
@@ -1193,6 +1193,16 @@ than by hand: each is one call that plans every step first and then runs them in
   project's only service is refused (`lifecycle:last_service`: use
   `homelab_project_teardown`), and so is one other services depend on
   (`lifecycle:service_has_dependents`). The same call again finishes a run that stopped.
+- **An orphan service — one the compose files no longer define, whose containers still
+  carry the project and service labels (what `homelab_drift` lists under
+  `orphan_containers`) — is removed with `homelab_service_remove` too**, for both callers:
+  the admin is asked as for any removal, a grant does it inside a project its grant
+  covers. The plan is one step per container (a running one is stopped first), and
+  `docker rm` runs **without `-v`**, so the containers' anonymous volumes are left: they
+  show as orphans in `homelab_docker_volumes`. Nothing else is traced — no definition
+  remains to say what the service used — so no data, volume, network, env key or file is
+  touched and `remove_data` has no effect. Job containers of that label are left for the
+  job tools and listed in `warnings`.
 - **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's
   traefik, or takes it away. Join the network from the project's own compose file.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
@@ -1209,9 +1219,9 @@ than by hand: each is one call that plans every step first and then runs them in
 - **`homelab_drift`** compares a node's running projects with their compose files and
   with **standards**; it changes nothing. Its `orphan_containers` check (admin only, node-wide)
   lists containers, stopped ones too, whose compose service is no longer in the project's
-  render: `homelab_compose_remove` cannot name them, because they are not in compose, and no
-  tool removes a container by name. Put the service back in the file, or ask the owner to
-  `docker rm` the container on the node. A project that does not render is listed as
+  render: `homelab_compose_remove` cannot name them, because they are not in compose.
+  `homelab_service_remove` removes them (see the orphan bullet above); put the service back
+  in the file instead if it was removed by mistake. A project that does not render is listed as
   `unverifiable`, not as orphans.
 
 | | Admin | Tenant |

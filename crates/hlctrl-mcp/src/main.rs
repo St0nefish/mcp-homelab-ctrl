@@ -6279,7 +6279,19 @@ impl HomelabServer {
                        render has no such service, no container of it is left, `residual` \
                        lists what the plan named and the node still has). `remove_data` \
                        defaults to true (a clean removal); `false` keeps the data \
-                       directories, datasets and volumes. Refused before anything runs: the \
+                       directories, datasets and volumes. A service the project's compose files \
+                       no longer define, whose containers still carry its labels (what \
+                       `homelab_drift` reports as an orphan), is removed the same way: the plan \
+                       is then one step per container (`orphan_rm:<container>`: docker stops a \
+                       running one, then removes it with `docker rm` without -v, so its \
+                       anonymous volumes stay) and `verify` (no container of the project \
+                       carries that service label). Nothing is traced for an orphan — no \
+                       definition remains to trace from — so no data, volume, network, env key \
+                       or file is touched, `remove_data` has no effect (said in `warnings`), \
+                       `left_for_you` names the anonymous volumes and the untraced data, and \
+                       job containers of that label are left for the job tools and listed in \
+                       `warnings`. A name the render lacks that no container carries is \
+                       `not_found`. Refused before anything runs: the \
                        project's only service (`lifecycle:last_service`: use \
                        homelab_project_teardown), a service others depend on \
                        (`lifecycle:service_has_dependents`, listed), a compose file this tool \
@@ -6526,8 +6538,8 @@ impl HomelabServer {
                        `orphan_networks` (networks a compose project created that nothing \
                        has any more), `orphan_containers` (containers, stopped ones too, \
                        whose compose service is no longer in the project's render: \
-                       `{orphans, unverifiable}`; compose cannot name them, no tool removes \
-                       one), `rp_networks` (a net-rp-* only traefik is on), \
+                       `{orphans, unverifiable}`; compose cannot name them, \
+                       homelab_service_remove removes them), `rp_networks` (a net-rp-* only traefik is on), \
                        `routed_labels` (traefik.enable=true without a valid \
                        traefik.docker.network), `container_config` (containers created from \
                        another config than the files render: `stale`, `orphan_service`, and \
@@ -7003,18 +7015,18 @@ impl HomelabServer {
                 // A `rm` narrowed to one service that the project's compose
                 // file does not define — an orphan: its container carries the
                 // labels, the file no longer has the service — is the helper's
-                // `not_found`, and nothing this tool runs can remove it. Say
-                // which tool takes a service, and what an orphan needs.
+                // `not_found`: compose has no service to name to `docker
+                // compose rm`. Say which tool takes the containers instead.
                 if narrowed.is_some()
                     && body.get("error").and_then(|e| e.as_str()) == Some("not_found")
                     && let Some(msg) = body.get("message").and_then(|m| m.as_str())
                 {
                     let msg = msg.to_string();
                     body["message"] = json!(format!(
-                        "{msg}. The project's compose file does not define that service, so no \
-                         compose verb removes its container: homelab_service_remove takes a \
-                         service the file defines, and an orphan container is removed on the \
-                         node."
+                        "{msg}. The project's compose file no longer defines that service, so no \
+                         compose verb has a service to name: homelab_service_remove removes the \
+                         containers of a service the file no longer defines (its orphans), and \
+                         leaves its anonymous volumes."
                     ));
                 }
                 attach_target(&mut body, target_match.as_ref());

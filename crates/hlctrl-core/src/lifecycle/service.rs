@@ -40,7 +40,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hlctrl_priv::proto::docker_ops::{ComposeVerb, PsFilter, RenderItem, StandardsSources};
+use hlctrl_priv::proto::docker_ops::{
+    ComposeVerb, ContainerRef, ContainerRemoveKind, ContainerRow, PsFilter, RenderItem,
+    StandardsSources,
+};
 use hlctrl_priv::proto::fs_ops::{
     DirCreate, DirCreateParams, DirList, DirListParams, PathResolve, PathResolveParams,
 };
@@ -2595,6 +2598,21 @@ pub enum StorageRemoval {
     Subvolume { at: PathRef, abs: String },
 }
 
+/// One container of an orphan-only removal: its service is gone from the
+/// project's render, so the helper's `docker.container_remove` takes it.
+#[derive(Debug, Clone)]
+pub struct OrphanRemoval {
+    /// The container name, as `docker ps` lists it.
+    pub name: String,
+    /// The full id the plan read; the helper resolves the name again.
+    pub id: String,
+    /// Its state when the plan was made.
+    pub state: String,
+    /// It was running: the helper stops it first, which is what removing the
+    /// service asks for.
+    pub stop: bool,
+}
+
 /// One compose file the removal rewrites.
 #[derive(Debug, Clone)]
 pub struct FileWrite {
@@ -2630,6 +2648,11 @@ pub struct ServiceRemovePlan {
     /// includes them stops including them.
     pub deletes: Vec<ResolvedFile>,
     pub env: Option<EnvEdit>,
+    /// The containers of an orphan-only removal: a service the render no
+    /// longer defines, whose containers still carry its labels. Empty for a
+    /// service the render defines; one step per container, and nothing else
+    /// is traced.
+    pub orphans: Vec<OrphanRemoval>,
     pub removed: Vec<RemovalItem>,
     pub kept: Vec<RemovalItem>,
     pub left: Vec<LeftItem>,
@@ -2912,9 +2935,14 @@ fn joined(v: &[String]) -> String {
 
 /// Plan a removal: every read and every refusal; nothing changes.
 ///
+/// A service the render does not define is not a refusal on its own: when
+/// the project's containers still carry its labels the plan is their removal
+/// (`plan_orphans`), and only when none does is it `not_found`.
+///
 /// # Errors
 ///
-/// `not_found` (the project, the service), `denied` with rule
+/// `not_found` (the project, the service and no container carrying it),
+/// `denied` with rule
 /// `lifecycle:last_service`, `lifecycle:service_has_dependents`,
 /// `lifecycle:edit_by_hand`, `lifecycle:destroy_blocked`,
 /// `lifecycle:plan_changed`; `bind_denied` (a tenant's render); the reads'.
@@ -2934,14 +2962,7 @@ pub async fn plan_remove(
     let node = p.node.clone();
     let services = p.rendered.services();
     if !services.contains_key(&s) {
-        return Err(HlError::NotFound {
-            message: format!(
-                "project {} on {node} renders no service {s} (homelab_service_list lists its \
-                 services)",
-                p.project
-            ),
-            data: Default::default(),
-        });
+        return plan_orphans(ctx, req, p, service).await;
     }
     if services.len() == 1 {
         return Err(refusal(
@@ -3884,19 +3905,7 @@ pub async fn plan_remove(
     if let Some(want) = &req.plan_digest
         && *want != digest
     {
-        let mut data = crate::error::ErrorData::new();
-        data.insert("rule".into(), "lifecycle:plan_changed".into());
-        data.insert("reason".into(), "plan_changed".into());
-        data.insert("plan_digest".into(), json!(digest));
-        data.insert("expected".into(), json!(want));
-        return Err(HlError::Denied {
-            message: format!(
-                "the removal of {s} from {project} is not the plan {want} named: the project \
-                 changed since that preflight; nothing was changed. Preflight again and review \
-                 the new plan"
-            ),
-            data,
-        });
+        return Err(plan_changed(&s, project, want, &digest));
     }
     let ask = ApprovalAsk {
         op: REMOVE_OP.to_string(),
@@ -3923,8 +3932,236 @@ pub async fn plan_remove(
         writes,
         deletes,
         env,
+        orphans: Vec::new(),
         removed,
         kept,
+        left,
+        steps,
+        warnings,
+        ask,
+        digest,
+    })
+}
+
+/// The refusal of a plan that is not the one the caller's digest named.
+fn plan_changed(service: &str, project: &str, want: &str, digest: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("rule".into(), "lifecycle:plan_changed".into());
+    data.insert("reason".into(), "plan_changed".into());
+    data.insert("plan_digest".into(), json!(digest));
+    data.insert("expected".into(), json!(want));
+    HlError::Denied {
+        message: format!(
+            "the removal of {service} from {project} is not the plan {want} named: the project \
+             changed since that preflight; nothing was changed. Preflight again and review the \
+             new plan"
+        ),
+        data,
+    }
+}
+
+/// The hex characters a compose one-off's name ends with. The node's helper
+/// requires the same of `docker.container_remove` with kind `job`.
+const JOB_HEX_LEN: usize = 16;
+
+/// Whether `name` is the job container of `project`'s `service`: a compose
+/// one-off named `<project>-<service>-job-<hex>`, the same name the node's
+/// helper requires of `docker.container_remove` with kind `job`.
+fn is_job_container(name: &str, project: &str, service: &str) -> bool {
+    let head = format!("{project}-{service}-job-");
+    name.strip_prefix(head.as_str()).is_some_and(|hex| {
+        hex.len() == JOB_HEX_LEN
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The project's containers that carry `service` as their compose service
+/// label, running or not, split into the orphans a removal takes and the job
+/// containers it leaves to the job tools.
+///
+/// The same listing the drift check and the discovery use (`docker.ps`,
+/// filtered to the project): a container of another project that somehow
+/// carries the name is not looked at.
+async fn labelled_containers(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &ProjectName,
+    service: &str,
+) -> Result<(Vec<ContainerRow>, Vec<ContainerRow>)> {
+    let entry = ctx.entry(node)?;
+    let rows = crate::discovery::ps_on_node(
+        ctx.runner.as_ref(),
+        &entry.ssh_host,
+        &ctx.cfg.deploy_user,
+        PsFilter::Project(project.clone()),
+        true,
+    )
+    .await?
+    .into_iter()
+    .filter(|c| {
+        c.project.as_deref() == Some(project.as_str()) && c.service.as_deref() == Some(service)
+    })
+    .collect::<Vec<_>>();
+    Ok(rows
+        .into_iter()
+        .partition(|c| !is_job_container(&c.name, project.as_str(), service)))
+}
+
+/// Plan the removal of a service the project's render no longer defines:
+/// the containers that still carry its labels, and nothing else.
+///
+/// No definition remains to trace from, so no data, volume, network, env key
+/// or file is classified: `remove_data` has no effect, and what the old
+/// service used is left in place and said so. Job containers (compose
+/// one-offs of the same service label) are left out of the plan and listed
+/// in `warnings`: the job tools remove those. The last-service rule and the
+/// dependents check do not apply: an orphan is not one of the project's
+/// services.
+///
+/// # Errors
+///
+/// `not_found` (no container of the project carries the label),
+/// `lifecycle:plan_changed`; the reads'.
+async fn plan_orphans(
+    ctx: &LifecycleCtx<'_>,
+    req: ServiceRemoveReq,
+    p: ProjectCompose,
+    service: ServiceName,
+) -> Result<ServiceRemovePlan> {
+    let s = service.as_str().to_string();
+    let node = p.node.clone();
+    let project = p.project.as_str().to_string();
+    let (mut orphans, jobs) = labelled_containers(ctx, &node, &p.project, &s).await?;
+    if orphans.is_empty() {
+        let why = if jobs.is_empty() {
+            format!(
+                "and no container of the project carries the service label {s} \
+                 (homelab_service_list lists its services, homelab_drift its orphans)"
+            )
+        } else {
+            format!(
+                "and the {} container(s) of the project that do carry it are job containers, \
+                 which the job tools remove",
+                jobs.len()
+            )
+        };
+        return Err(HlError::NotFound {
+            message: format!("project {project} on {node} renders no service {s} {why}"),
+            data: Default::default(),
+        });
+    }
+    // Deterministic: docker lists most-recently-started first.
+    orphans.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut steps = Vec::new();
+    let mut removed = Vec::new();
+    let mut plan_orphans = Vec::new();
+    for c in &orphans {
+        let running = c.state == crate::discovery::STATE_RUNNING;
+        let mut action = format!(
+            "{} orphan container {} of service {s} on {node} (its service is gone from the \
+             project's compose files; docker rm without -v, so its anonymous volumes stay)",
+            if running { "stop and remove" } else { "remove" },
+            c.name,
+        );
+        if running {
+            action.push_str(
+                ": it is running, so it is stopped first — that is what removing the service \
+                 asks for",
+            );
+        }
+        steps.push(PlannedStep::new(&format!("orphan_rm:{}", c.name), action));
+        removed.push(
+            RemovalItem::new("orphan_container", &c.name).detail(if running {
+                "running: stopped first, then removed".to_string()
+            } else {
+                c.state.clone()
+            }),
+        );
+        plan_orphans.push(OrphanRemoval {
+            name: c.name.clone(),
+            id: c.id.clone(),
+            state: c.state.clone(),
+            stop: running,
+        });
+    }
+    steps.push(PlannedStep::new(
+        "verify",
+        format!("check no container of {project} carries the service label {s} any more"),
+    ));
+
+    let left = vec![
+        LeftItem::new(
+            "anonymous_volume",
+            &node,
+            "the anonymous volumes of the removed containers",
+            "anonymous volumes are not removed (docker rm is run without -v): once the \
+             container is gone they show as orphans in homelab_docker_volumes",
+        ),
+        LeftItem::new(
+            "data",
+            &node,
+            "the data the service used",
+            "data is not traced: no service definition remains to say what it used, so no \
+             bind, dataset, volume, network, env key or file is removed",
+        ),
+    ];
+    let mut warnings = vec![format!(
+        "remove_data has no effect on {s}: the project's compose files no longer define it, so \
+         there is nothing to trace its data from and only its containers are removed"
+    )];
+    if !jobs.is_empty() {
+        let names: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
+        warnings.push(format!(
+            "{} job container(s) carry this label: {}; remove them with the job tools",
+            jobs.len(),
+            joined(&names)
+        ));
+    }
+
+    // The digest covers the container set: a container that appeared, went
+    // away or changed state since the preflight is a different plan.
+    let set: Vec<String> = orphans
+        .iter()
+        .map(|c| format!("orphan\t{}\t{}\t{}", c.name, c.id, c.state))
+        .collect();
+    let set_refs: Vec<&str> = set.iter().map(String::as_str).collect();
+    let digest = plan_digest(&steps, &set_refs);
+    if let Some(want) = &req.plan_digest
+        && *want != digest
+    {
+        return Err(plan_changed(&s, &project, want, &digest));
+    }
+    let ask = ApprovalAsk {
+        op: REMOVE_OP.to_string(),
+        node: node.clone(),
+        project,
+        steps: steps.iter().map(|s| s.action.clone()).collect(),
+        destructive: true,
+        rp_change: None,
+        unlisted_datasets: Vec::new(),
+        props: Vec::new(),
+        self_target: None,
+        new_items: Vec::new(),
+        project_dir: Some(p.dir.clone()),
+        service: Some(s),
+    };
+    Ok(ServiceRemovePlan {
+        req,
+        project: p,
+        service,
+        paths: Vec::new(),
+        volumes: Vec::new(),
+        networks: Vec::new(),
+        stores: Vec::new(),
+        writes: Vec::new(),
+        deletes: Vec::new(),
+        env: None,
+        orphans: plan_orphans,
+        removed,
+        kept: Vec::new(),
         left,
         steps,
         warnings,
@@ -4081,14 +4318,46 @@ async fn write_compose(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Resu
 pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Result<Journal> {
     ctx.judge.approve(&plan.ask).await?;
     let mut run = Run::new(plan.journal());
+    if plan.orphans.is_empty() {
+        run_service_steps(&mut run, ctx, &plan).await;
+    } else {
+        run_orphan_steps(&mut run, ctx, &plan).await;
+    }
+    let mut post = Value::Null;
+    run.step("verify", async {
+        let v = removal_post_state(ctx, &plan).await?;
+        post = v.clone();
+        Ok(StepEnd::Done(v))
+    })
+    .await;
+    for r in post["residual"].as_array().into_iter().flatten() {
+        let what = r.as_str().unwrap_or_default().to_string();
+        run.warn(format!("planned for removal and still present: {what}"));
+        run.left(LeftItem::new(
+            "residual",
+            plan.project.node.as_str(),
+            what,
+            "its step ended, and the node still has it: remove it by hand",
+        ));
+    }
+    for w in &plan.warnings {
+        run.warn(w.clone());
+    }
+    run.journal_mut().post_state = post;
+    run.finish()
+}
+
+/// The steps of a service the render defines: its containers, its data and
+/// what docker holds, the compose files, then `.env`.
+async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
     let p = &plan.project;
     let node = p.node.as_str();
-    run.step("stop", remove_verb(ctx, &plan, ComposeVerb::Stop))
+    run.step("stop", remove_verb(ctx, plan, ComposeVerb::Stop))
         .await;
-    run.step("rm", remove_verb(ctx, &plan, ComposeVerb::Rm))
+    run.step("rm", remove_verb(ctx, plan, ComposeVerb::Rm))
         .await;
     for x in &plan.paths {
-        run.step(&format!("path:{}", x.rel), remove_path(ctx, &plan, x))
+        run.step(&format!("path:{}", x.rel), remove_path(ctx, plan, x))
             .await;
     }
     for v in &plan.volumes {
@@ -4172,7 +4441,7 @@ pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Resu
             }
         }
     }
-    run.step("compose", write_compose(ctx, &plan)).await;
+    run.step("compose", write_compose(ctx, plan)).await;
     if let Some(e) = &plan.env {
         run.step("env", async {
             let entry = ctx.entry(node)?.clone();
@@ -4195,28 +4464,48 @@ pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Resu
         })
         .await;
     }
-    let mut post = Value::Null;
-    run.step("verify", async {
-        let v = removal_post_state(ctx, &plan).await?;
-        post = v.clone();
-        Ok(StepEnd::Done(v))
-    })
-    .await;
-    for r in post["residual"].as_array().into_iter().flatten() {
-        let what = r.as_str().unwrap_or_default().to_string();
-        run.warn(format!("planned for removal and still present: {what}"));
-        run.left(LeftItem::new(
-            "residual",
-            node,
-            what,
-            "its step ended, and the node still has it: remove it by hand",
-        ));
+}
+
+/// The steps of an orphan-only removal: one per container, in the plan's
+/// order. A container the node no longer has is skipped, so a re-run of a
+/// partial removal finishes it and a run whose containers all went away is
+/// complete, not an error.
+async fn run_orphan_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
+    for o in &plan.orphans {
+        run.step(
+            &format!("orphan_rm:{}", o.name),
+            remove_orphan(ctx, plan, o),
+        )
+        .await;
     }
-    for w in &plan.warnings {
-        run.warn(w.clone());
+}
+
+/// Remove one orphan container through the node's helper. The helper
+/// resolves the name itself and refuses anything that is not an orphan of
+/// that project; a container that is already gone is skipped.
+async fn remove_orphan(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceRemovePlan,
+    o: &OrphanRemoval,
+) -> Result<StepEnd> {
+    let p = &plan.project;
+    let container = ContainerRef::parse(&o.name).map_err(|e| invalid(e.to_string()))?;
+    match ctx
+        .client(&p.node)?
+        .docker_container_remove(
+            &container,
+            ContainerRemoveKind::Orphan,
+            o.stop,
+            &ctx.role_for(&p.project),
+        )
+        .await
+    {
+        Ok(r) => Ok(StepEnd::Done(json!({
+            "container": r.container, "id": r.id, "service": r.service,
+        }))),
+        Err(HlError::NotFound { .. }) => Ok(StepEnd::Skipped(format!("{} does not exist", o.name))),
+        Err(e) => Err(e),
     }
-    run.journal_mut().post_state = post;
-    run.finish()
 }
 
 /// The project after a removal: no service of that name in the render, no
@@ -4230,6 +4519,9 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
     let p = &plan.project;
     let node = p.node.as_str();
     let s = plan.service.as_str();
+    if !plan.orphans.is_empty() {
+        return orphan_post_state(ctx, plan).await;
+    }
     let entry = ctx.entry(node)?;
     let check = crate::files::validate::dry_run(
         ctx.runner.as_ref(),
@@ -4325,6 +4617,37 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
         "containers": containers,
         "residual": residual,
         "ok": residual.is_empty(),
+    }))
+}
+
+/// The project after an orphan-only removal: no container of it carries the
+/// service label any more, except the job containers the plan left to the
+/// job tools. Nothing else was planned, so nothing else is read back.
+///
+/// # Errors
+///
+/// [`HlError::Compose`] when a container of the project still carries the
+/// label; the reads'.
+async fn orphan_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Result<Value> {
+    let p = &plan.project;
+    let s = plan.service.as_str();
+    let (left, jobs) = labelled_containers(ctx, &p.node, &p.project, s).await?;
+    if !left.is_empty() {
+        let names: Vec<String> = left.iter().map(|c| c.name.clone()).collect();
+        return Err(HlError::Compose(format!(
+            "{} still has containers of {s}: {}",
+            p.project,
+            joined(&names)
+        )));
+    }
+    let jobs: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
+    Ok(json!({
+        "service": s,
+        "service_exists": false,
+        "containers": [],
+        "job_containers": jobs,
+        "residual": [],
+        "ok": true,
     }))
 }
 

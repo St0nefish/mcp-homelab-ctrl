@@ -4699,9 +4699,10 @@ compose files and runs `docker compose`.
       volumes are kept. A narrowed or named service of which none has a container
       is `ok: false`, `no_matching_containers` (see *No matching containers*
       above); a whole-project `rm` is never judged this way. A service the
-      project's compose file does not define — an orphan: its container still
+      project's compose file no longer defines — an orphan: its container still
       carries the labels — is `not_found`, and its message names
-      `homelab_service_remove`, which takes a service the file defines.
+      `homelab_service_remove`, which removes the containers of a service the
+      file no longer defines.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
       volumes are kept. It is a superset of `down`. The
@@ -6920,9 +6921,34 @@ container of it is left (else `verify` fails), and `residual` lists what
 the plan named that the node still has (each also in `left_for_you`;
 `ok` is `false`).
 
-**Refused before anything runs:** a service the project does not render
-(`not_found`); the project's only service (`denied`, rule
-`lifecycle:last_service`: use `homelab_project_teardown`); a service other
+**An orphan service.** A name the project's render does not define, whose
+containers are still on the node carrying the project and service labels
+(what `homelab_drift` reports under `orphan_containers`), is removed by the
+same call. The plan is then the containers and nothing else: one step per
+container, `orphan_rm:<container>` (`docker.container_remove`, kind
+`orphan`: docker stops a running container first — which is what removing
+the service asked for — then removes it with `docker rm` **without `-v`**,
+so its anonymous volumes stay), then `verify` (no container of the project
+carries that service label any more). `removed` lists each as
+`orphan_container` with its state, and a running one says it is stopped
+first. There is no definition left to trace from, so no data, volume,
+network, env key or file is classified: `remove_data` has no effect (said
+in `warnings`), `left_for_you` always names the anonymous volumes of the
+removed containers and the data that is not traced, and the compose files
+are not touched. The last-service rule and the dependents check do not
+apply: an orphan is not one of the project's services. Compose one-offs of
+that label (`<project>-<service>-job-<hex>`) are left out of the plan and
+listed in `warnings` for the job tools. `plan_digest` covers the container
+set, so a container that appeared, went away or changed state since the
+preflight is `lifecycle:plan_changed`; a run whose containers are already
+gone skips every step and is complete. A name the render lacks that no
+container of the project carries is `not_found`. Both callers: the admin is
+asked as for any removal; a grant does it inside its own projects, never
+asked, and outside them is refused as ever.
+
+**Refused before anything runs:** a service the project does not render and
+no container carries (`not_found`); the project's only service (`denied`,
+rule `lifecycle:last_service`: use `homelab_project_teardown`); a service other
 services `depends_on`, take the network of (`network_mode: service:...`)
 or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
 `data.dependents`); a compose file the textual editor does not handle
@@ -7152,9 +7178,10 @@ service, container, state, image}], unverifiable: [{project, error}]}`. A
 project whose render fails, or that has no compose files left, is listed
 in `unverifiable` and none of its containers is called an orphan; a
 container without both labels is never looked at. Compose cannot name an
-orphan (a `homelab_compose_remove` `rm` takes rendered services), and no tool removes a container by name:
-the owner removes it on the node (`docker rm`) or puts the service back in
-the file. This check is node-wide (admin only); `rp_networks`:
+orphan (a `homelab_compose_remove` `rm` takes rendered services):
+`homelab_service_remove` removes an orphan service's containers, and
+`hlctrl service-remove` / the tool are the way to do it for both callers.
+This check is node-wide (admin only); `rp_networks`:
 each `net-rp-*` only the traefik project's containers are on;
 `routed_labels`: a `traefik.enable=true` container without
 `traefik.docker.network`, or naming a network it is not on;

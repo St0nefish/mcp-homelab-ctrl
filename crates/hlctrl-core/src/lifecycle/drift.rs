@@ -234,7 +234,7 @@ async fn policy_paths(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
 /// fails (or that has no compose files left) is `unverifiable`, never
 /// reported as orphans. A container without a compose project or service
 /// label is not looked at. Compose cannot name an orphan to
-/// `homelab_compose_remove`, and no tool removes one.
+/// `homelab_compose_remove`; `super::service` removes one's containers.
 async fn orphan_containers(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
     use hlctrl_priv::proto::docker_ops::{
         ComposeConfig, ConfigParams, ContainerRow, DockerPs, DockerPsParams, PsFilter,

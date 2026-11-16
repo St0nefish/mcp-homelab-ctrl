@@ -1651,6 +1651,38 @@ impl PrivClient {
         })
         .await
     }
+
+    /// `docker.container_remove`: remove one container the helper resolves
+    /// itself, and only when it turns out to be what `kind` says: an orphan
+    /// (its service is gone from the project's rendered config) or a finished
+    /// job (a compose one-off). `container` is a lookup key: the helper
+    /// resolves it against `docker ps -a` and only the full id it found
+    /// reaches docker. `stop` removes a running container, stopping it first;
+    /// without it a running container is a `conflict`. The container's volumes
+    /// are never removed.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found` (no such container); `denied`
+    /// (`tenant_scope`); `conflict` (reason `not_orphan`, `not_a_job`,
+    /// `running`, `changed`); `locked`.
+    pub async fn docker_container_remove(
+        &self,
+        container: &proto::docker_ops::ContainerRef,
+        kind: proto::docker_ops::ContainerRemoveKind,
+        stop: bool,
+        role: &Role,
+    ) -> Result<proto::docker_ops::ContainerRemoveResult, HlError> {
+        self.call::<proto::docker_ops::DockerContainerRemove>(
+            &proto::docker_ops::ContainerRemoveParams {
+                container: container.clone(),
+                kind,
+                stop,
+                role: role.clone(),
+            },
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------

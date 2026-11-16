@@ -2110,6 +2110,81 @@ mod tests {
             );
         }
 
+        /// `service-remove` of a service the compose file no longer defines
+        /// (an orphan): the plan names the containers that still carry its
+        /// labels, and the apply removes them and leaves the file alone.
+        #[tokio::test]
+        async fn service_remove_takes_an_orphan_containers() {
+            let Some(t) = Run::new() else { return };
+            t.lab
+                .st()
+                .containers
+                .push(hlctrl_core::lifecycle::lab::Ctr {
+                    name: "media-old".into(),
+                    project: "media".into(),
+                    service: "old".into(),
+                    running: true,
+                    labels: Default::default(),
+                });
+            let compose =
+                || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            let before = compose();
+            let landed = Lab::landed(t.tmp.path()).len();
+            let (r, out) = t
+                .run(&["service-remove", "media", "old", "--preflight"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let pre = out.last().unwrap();
+            assert_eq!(pre["outcome"], "planned", "{pre}");
+            assert_eq!(
+                pre["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["id"].as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>(),
+                ["orphan_rm:media-old", "verify"]
+            );
+            assert!(
+                pre["steps"][0]["action"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with("stop and remove orphan container")),
+                "{pre}"
+            );
+            assert!(
+                pre["removed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["kind"] == "orphan_container" && i["name"] == "media-old"),
+                "{pre}"
+            );
+            assert_eq!(compose(), before);
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed);
+            let (r, out) = t
+                .run(&[
+                    "service-remove",
+                    "media",
+                    "old",
+                    "--reason",
+                    "the old service is gone",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "complete", "{j}");
+            assert_eq!(j["post_state"]["ok"], true, "{j}");
+            assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
+            assert!(t.lab.st().containers.iter().any(|c| c.name == "media-web"));
+            assert_eq!(compose(), before, "the file never named it");
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed + 1);
+            // Nothing carries the label now: the same call is a not-found.
+            let (r, _) = t.run(&["service-remove", "media", "old"]).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        }
+
         /// `service-update`: the preflight prints the plan and its digest and
         /// changes nothing and logs nothing; a stale `--plan-digest` is
         /// refused; the apply edits the one service in place, brings it up

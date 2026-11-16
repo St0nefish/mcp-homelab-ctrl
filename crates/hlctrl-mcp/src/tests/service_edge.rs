@@ -419,6 +419,124 @@ async fn a_grant_removes_in_its_project_only() {
     assert!(photos().contains("  web:"));
 }
 
+/// A container whose service the compose file no longer defines (an orphan)
+/// is removed by this tool: the operator is asked as for any removal, and a
+/// grant does it inside its own project and is refused outside it.
+#[tokio::test]
+async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let orphan = |project: &str, name: &str| {
+        let mut st = lab.st();
+        st.containers.push(hlctrl_core::lifecycle::lab::Ctr {
+            name: name.into(),
+            project: project.into(),
+            service: "old".into(),
+            running: false,
+            labels: Default::default(),
+        });
+    };
+    orphan("media", "media-old");
+    let landed = Lab::landed(tmp.path()).len();
+    let before = compose_text(&lab);
+    let Json(pre) = server
+        .homelab_service_remove(args(remove_args(
+            json!({"preflight": true, "service": "old"}),
+        )))
+        .await;
+    assert!(pre.0.get("error").is_none(), "{}", pre.0);
+    assert_eq!(
+        statuses(&pre.0),
+        vec![
+            ("orphan_rm:media-old".to_string(), "not_run".to_string()),
+            ("verify".to_string(), "not_run".to_string())
+        ]
+    );
+    assert!(
+        pre.0["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "orphan_container" && i["name"] == "media-old"),
+        "{}",
+        pre.0
+    );
+    assert_eq!(compose_text(&lab), before);
+    assert_eq!(Lab::landed(tmp.path()).len(), landed);
+    // Declined: the container stays.
+    let digest = pre.0["plan_digest"].clone();
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[Answer::Declined],
+        server.homelab_service_remove(args(remove_args(
+            json!({"service": "old", "plan_digest": digest}),
+        ))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].contains("orphan container media-old"),
+        "{}",
+        asked[0]
+    );
+    assert!(lab.st().containers.iter().any(|c| c.name == "media-old"));
+    // Approved: it is gone, the file is untouched, and the call is logged.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[Answer::Approved],
+        server.homelab_service_remove(args(remove_args(
+            json!({"service": "old", "plan_digest": digest}),
+        ))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert!(!lab.st().containers.iter().any(|c| c.name == "media-old"));
+    assert_eq!(compose_text(&lab), before);
+    assert_eq!(out.0["post_state"]["ok"], true, "{}", out.0);
+    assert_eq!(out.0["changelog"]["logged"], true, "{}", out.0);
+    assert_eq!(Lab::landed(tmp.path()).len(), landed + 1);
+
+    // A grant: its own project only, never asked.
+    let Json(out) = server
+        .homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": [{"name": "web", "image": "nginx:latest",
+                                       "healthcheck": "true"}]}})))
+        .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    orphan("photos", "photos-old");
+    orphan("media", "media-old");
+    let tenant = grant_with(
+        json!({"allow": [{"ops": ["service.remove", "service.remove_preflight"],
+        "target": {"type": "project", "node": "box4", "project": "photos"}}]}),
+    );
+    let Json(out) = principal::scope(
+        tenant.clone(),
+        server.homelab_service_remove(args(remove_args(json!({"service": "old"})))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(lab.st().containers.iter().any(|c| c.name == "media-old"));
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_remove",
+        &[],
+        principal::scope(
+            tenant,
+            server.homelab_service_remove(args(remove_args(
+                json!({"project": "photos", "service": "old"}),
+            ))),
+        ),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(!lab.st().containers.iter().any(|c| c.name == "photos-old"));
+    assert!(lab.st().containers.iter().any(|c| c.name == "media-old"));
+}
+
 /// `fragment: true` at the tool edge: the service lands in its own fragment
 /// and the project's compose file only gains the `include:` entry — for the
 /// operator, and for a grant inside its own project. Outside its project the
