@@ -56,7 +56,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 Several tools perform more than one operation, each under its own op key
 (§Per-operation policy; `ops.rs` `TOOL_OPS`), and the call's arguments pick
 which one before anything is authorized: `homelab_compose_remove` by
-`operation` (`compose.down`, `compose.rm`, `compose.rmi`),
+`operation` (`compose.down`, `compose.rm`, `compose.rmi`) and by `preflight`
+(`compose.remove_preflight`),
 `homelab_file_read` by whether it names a directory (`file.read`,
 `file.list`), `homelab_file_write` and `homelab_file_remove` by `kind`
 (`file.write` / `dir.create`, `file.remove` / `dir.remove`, and
@@ -637,12 +638,12 @@ and disagree resolve to `required`.
   a read-back.
 - **Preflight.** A destructive call can be asked what it would do, without
   doing it: either a `preflight` argument on the tool itself
-  (`homelab_file_remove`, the lifecycle tools) or its own `…_preflight` tool
+  (`homelab_file_remove`, `homelab_compose_remove`, the lifecycle tools) or its own `…_preflight` tool
   (`homelab_dataset_destroy_preflight`). A preflight changes nothing — no lock,
   no snapshot, no changelog entry — and asks the admin nothing, so it is a read
   of the node's state and nothing else. It judges the target exactly as the call
   would, and a refusal the call would answer with is in the result (a
-  `would_refuse` envelope for `homelab_file_remove`, `blockers` for the destroy
+  `would_refuse` envelope for `homelab_file_remove` and `homelab_compose_remove`, `blockers` for the destroy
   preflight, the journal for a lifecycle tool), with the call `ok`: a preflight
   reports, it does not fail for the thing it is checking. What is refused of the
   *call* — a malformed request, an op outside a grant, a node that is down — is
@@ -4813,17 +4814,21 @@ compose files and runs `docker compose`.
   - `changelog` (bool, optional, default `true`) — as on `homelab_compose`
     (operator principals only: a grant's call with `false` is
     `invalid_input`).
+  - `preflight` (bool, optional, default `false`) — report what the call would do
+    and change nothing (**Preflight** below).
 - An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
-  call, in every permission mode, and no allow rule suppresses that.
+  call, in every permission mode, and no allow rule suppresses that. A
+  `preflight` asks nothing: it returns before the call's approvals settle.
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
   `compose.rmi`), picked from `operation` before policy and grant are checked;
-  all three act on the
+  a `preflight` is `compose.remove_preflight` instead, so a grant sees what a
+  removal would do only when its rules say so. All four act on the
   whole project, so a grant rule needs a `project`, `root` or `node` target — never a
   `container` target (refused when the grant is created; §Routes and
   principals, *Grant enforcement*).
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
-  [--services <a,b>] [--reason <text>] [--no-changelog]` (`--services`
+  [--services <a,b>] [--reason <text>] [--preflight] [--no-changelog]` (`--services`
   for `rm` only), over the same functions and rules as the tool, including the
   `rm` narrowing. Before the run it shows one line saying how the name matched
   and what `rm` narrowed to (`matched service web of project myapp: rm narrowed to web`);
@@ -4832,6 +4837,11 @@ compose files and runs `docker compose`.
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks
   for no confirmation: approval is the MCP edge's (the CLI is the admin).
+  `--preflight` is the tool's preflight, the same function and the same result:
+  it prints the target line, one line per container with what the verb would do
+  to it, the images, networks and volumes, and the refusal if the call would
+  raise one; no TUI starts, nothing is logged, and `--preflight` on an op that
+  removes nothing (`up`, `start`, `check`, …) is refused before any node is asked.
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested. Every answer that resolved a target —
@@ -4846,6 +4856,43 @@ compose files and runs `docker compose`.
   the services the name denoted rather than on the whole project or on the
   caller's own `services`. `down` and `rmi` report the match and never a
   narrowing.
+
+**Preflight** (`preflight: true`, op `compose.remove_preflight`): what the
+removal would do, without doing it. The name is resolved and narrowed exactly as
+the removal resolves and narrows it, and the preflight then reads what the
+removal reads first: the project's containers, stopped ones included
+(`docker.ps`) and, for `down` and `rmi`, the networks its compose files declare
+(`compose.networks`). It takes no project lock, takes no snapshot, asks the admin
+nothing, writes no changelog entry and runs no compose command.
+
+- **Returns:** `{ "node", "project", "operation", "target"?, "containers": [ {
+  "name", "service", "state", "would": "remove" | "keep_running" |
+  "stop_and_remove" } ], "images"?: [names], "networks"?: [names],
+  "networks_omitted"?, "volumes": "kept", "would_refuse"? }`. `containers` are
+  the ones the verb would act on, so an `rm` narrowed to a service lists that
+  service's only. `would` is `keep_running` for a running container an `rm`
+  leaves alone, `stop_and_remove` for one `down` or `rmi` stops first, and
+  `remove` for one the verb takes as it stands. `images` is present for `rmi`
+  only, named as the node names it on those containers; `networks` for `down`
+  and `rmi` only, and only the networks compose owns — an `external` network is
+  never removed, so it is never listed. None of the three verbs passes docker's
+  `-v`, which is what `volumes: "kept"` says. `node` and `target` are absent only
+  when the name resolved to no project at all, which is what `would_refuse`
+  then says.
+- **The networks are the admin's.** A grant's answer leaves `networks` out and
+  carries `"networks_omitted": "admin only"`: a project's networks are other
+  projects' reach, which is the grant's boundary, not the caller's to see. When
+  the node cannot render the project the field says that instead, and
+  `containers` is still there.
+- A refusal the real call would answer with is in `would_refuse`, in that
+  refusal's own envelope, and the call is `ok`: this server's own project
+  (`self_target`), a network this server's own container is attached to
+  (`self_network`), and an `rm` narrowed or named to services of which not one
+  has a container (`no_matching_containers`). A failure of the reading, or a
+  refusal of the *call* — a name that resolves to no project (`not_found`) or
+  to more than one (`ambiguous`), a malformed request (`invalid_input`), an op
+  outside the grant (`forbidden_by_grant`), a node that is down (`unreachable`)
+  — is still an error.
 
 ### `homelab_dataset_destroy`
 

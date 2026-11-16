@@ -114,6 +114,11 @@ const SELF_LIFECYCLE_WHY: &str = "stopping or recreating the server's own contai
      `hlctrl compose` from a workstation, or redeploy through a published release";
 use crate::{audit, grants};
 
+/// The op key of `homelab_compose_remove` with `preflight: true`. Its own key,
+/// so a grant that may remove a project does not thereby learn what a removal
+/// of it would do: the rule has to list this one.
+pub(crate) const COMPOSE_REMOVE_PREFLIGHT_OP: &str = "compose.remove_preflight";
+
 // ---------------------------------------------------------------------------
 // The witness
 // ---------------------------------------------------------------------------
@@ -2436,6 +2441,36 @@ fn grant_create_check(
 
 impl HomelabServer {
     // ---- compose -----------------------------------------------------------
+
+    /// What the compose removal `auth` was authorized for would do, from the
+    /// reads the removal does first: the project's containers, the images and
+    /// networks it would take, and nothing else. No lock is opened, no compose
+    /// command runs, nothing is snapshotted and nothing is logged. The witness
+    /// must have been made for the preflight's own op key, so a grant that
+    /// allows the removal does not allow this unless it says so.
+    pub(crate) async fn compose_remove_preflight_of(
+        &self,
+        auth: &Authorized<Compose>,
+        inv: &Inventory,
+        operation: hlctrl_core::discovery::RemoveOp,
+        services: &[String],
+        target: hlctrl_core::discovery::TargetMatch,
+    ) -> Result<hlctrl_core::discovery::RemovePreflight, HlError> {
+        auth.require(COMPOSE_REMOVE_PREFLIGHT_OP)?;
+        let m = &auth.project;
+        hlctrl_core::discovery::remove_preflight(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &m.node,
+            &m.project,
+            &auth.caller(),
+            operation,
+            services,
+            Some(target),
+        )
+        .await
+    }
 
     /// Run the authorized op on the authorized project, on exactly the
     /// services it was authorized for (none: the whole project): the

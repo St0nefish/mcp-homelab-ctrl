@@ -2803,6 +2803,17 @@ struct ComposeRemoveParams {
     /// grant, always).
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// project lock, no compose command, no approval prompt, no changelog
+    /// entry. It resolves the target exactly as the removal does and reads the
+    /// project's containers (`down` and `rmi` the whole project, `rm` the
+    /// services it would name), the images `rmi` would remove and, for
+    /// `down` and `rmi`, the project's networks — the last admin only. A
+    /// protection the removal would raise against the target is `would_refuse`
+    /// and the call is still `ok`. `changelog` and `reason` have no effect: a
+    /// preflight never logs.
+    #[serde(default)]
+    preflight: bool,
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
@@ -6225,12 +6236,23 @@ impl HomelabServer {
                        auto-logged as a changelog entry on success. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: check \
-                       homelab_status before retrying."
+                       homelab_status before retrying. `preflight: true` reports what the call \
+                       would do and changes nothing: no lock, no compose command, no approval \
+                       prompt, no changelog entry. It lists the project's containers with what \
+                       each would meet (`remove`, `keep_running` or `stop_and_remove`), the \
+                       images `rmi` would remove, and for `down` and `rmi` the networks it \
+                       would remove — admin only, a tenant gets `networks_omitted`. Volumes \
+                       are `kept`. A protection the call would raise (this server's own \
+                       project, a network it is attached to, an `rm` of services with no \
+                       container) is `would_refuse`, and the preflight is still ok."
     )]
     async fn homelab_compose_remove(
         &self,
         Parameters(p): Parameters<ComposeRemoveParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.compose_remove_preflight(p).await;
+        }
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
@@ -6244,6 +6266,116 @@ impl HomelabServer {
             changelog: p.changelog,
         })
         .await
+    }
+
+    /// `homelab_compose_remove` with `preflight: true`: what the removal would
+    /// do, from the reads it does first. The target resolves gathering its
+    /// approvals and the call returns before they settle, so the admin is
+    /// asked nothing; no lock is opened, no compose command runs and nothing
+    /// is logged. The target is resolved under its own op key, so a grant
+    /// reaches it only through a rule that lists that key, and the two
+    /// protections the real call raises against the target — this server's own
+    /// project and a network this server is attached to — are reported as
+    /// `would_refuse` rather than failing the call.
+    async fn compose_remove_preflight(&self, p: ComposeRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = authz::COMPOSE_REMOVE_PREFLIGHT_OP;
+        let remove = match p.operation {
+            ComposeRemoveOperation::Down => discovery::RemoveOp::Down,
+            ComposeRemoveOperation::Rm => discovery::RemoveOp::Rm,
+            ComposeRemoveOperation::Rmi => discovery::RemoveOp::Rmi,
+        };
+        // The refusals the real call makes before it touches a node, made
+        // here too: a preflight of a call that cannot run is refused the same
+        // way, not answered with an empty report.
+        if matches!(
+            p.operation,
+            ComposeRemoveOperation::Down | ComposeRemoveOperation::Rmi
+        ) && !p.services.is_empty()
+        {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: format!(
+                    "`services` is not valid for operation {}, which acts on the whole \
+                     project; use operation rm to limit a removal to services",
+                    remove.as_str()
+                ),
+            }));
+        }
+        if let Err(e) = hlctrl_compose::model::check_services(&p.services) {
+            return Json(ToolOutput::err(&e));
+        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let resolved = approval::deferring(async {
+            let (inv, auth) = self
+                .compose_target(&principal, OP, &p.service, p.node.as_deref(), &p.services)
+                .await?;
+            self.enforce_policy(OP, Some(&auth.project.project), p.reason.as_deref())?;
+            Ok::<_, HlError>((inv, auth))
+        })
+        .await;
+        let (inv, auth) = match resolved {
+            Ok(r) => r,
+            // The real call would be refused here: say so, do not fail.
+            Err(e) if discovery::remove_refusal(&e).is_some() => {
+                return Json(ToolOutput::ok(
+                    serde_json::to_value(discovery::RemovePreflight::refused(
+                        None, &p.service, remove, &e,
+                    ))
+                    .expect("a preflight is plain data"),
+                ));
+            }
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // The same narrowing the real call runs with, and the same checks on
+        // the name it produces.
+        let narrowed = matches!(p.operation, ComposeRemoveOperation::Rm)
+            .then(|| discovery::narrow_rm_services(&p.service, &auth.project, &p.services))
+            .flatten();
+        if let Some(n) = &narrowed
+            && let Err(e) = hlctrl_compose::model::check_services(n)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let target = discovery::TargetMatch::new(&p.service, &auth.project, narrowed.clone());
+        let services = narrowed.unwrap_or_else(|| p.services.clone());
+        // The network protection is judged with the verb the call would run,
+        // not with the preflight's own op key: it is a property of the
+        // removal, and a preflight reports it rather than failing for it.
+        if let Err(e) = self
+            .self_network_gate(
+                compose_op_key(&p.operation.as_operation()),
+                &inv,
+                &auth.project,
+            )
+            .await
+        {
+            return match discovery::remove_refusal(&e) {
+                Some(_) => {
+                    let mut pre = discovery::RemovePreflight::refused(
+                        Some(&auth.project.node),
+                        &auth.project.project,
+                        remove,
+                        &e,
+                    );
+                    pre.target = Some(target);
+                    Json(ToolOutput::ok(
+                        serde_json::to_value(pre).expect("a preflight is plain data"),
+                    ))
+                }
+                None => Json(ToolOutput::err(&e)),
+            };
+        }
+        match self
+            .compose_remove_preflight_of(&auth, &inv, remove, &services, target)
+            .await
+        {
+            Ok(pre) => Json(ToolOutput::ok(
+                serde_json::to_value(pre).expect("a preflight is plain data"),
+            )),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
     }
 
     #[tool(
@@ -12607,6 +12739,7 @@ mod tests {
             operation,
             services: services.iter().map(|s| s.to_string()).collect(),
             reason: reason.map(str::to_string),
+            preflight: false,
         })
     }
 
@@ -12928,6 +13061,7 @@ mod tests {
             operation,
             services: services.iter().map(|s| s.to_string()).collect(),
             reason: None,
+            preflight: false,
         })
     }
 
@@ -13071,6 +13205,348 @@ mod tests {
             "{}",
             out.0
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #356: `preflight: true` — what a removal would do, none of the removal
+    //
+    // Every test here proves the same about the node: no `compose.run`, no
+    // lock session, no changelog entry, and the admin asked nothing.
+    // -----------------------------------------------------------------------
+
+    /// A `homelab_compose_remove` preflight call naming `service`.
+    fn remove_pre(
+        operation: ComposeRemoveOperation,
+        service: &str,
+        services: &[&str],
+    ) -> Parameters<ComposeRemoveParams> {
+        Parameters(ComposeRemoveParams {
+            changelog: true,
+            service: service.to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: None,
+            preflight: true,
+        })
+    }
+
+    /// A `docker.ps` row of `project`/`service` in `state`, on `image`.
+    fn pre_row(
+        project: &str,
+        service: &str,
+        state: &str,
+        image: &str,
+    ) -> hlctrl_priv::proto::docker_ops::ContainerRow {
+        hlctrl_priv::proto::docker_ops::ContainerRow {
+            state: state.to_string(),
+            image: image.to_string(),
+            ..compose_row(project, service)
+        }
+    }
+
+    /// The server for the preflight tests: `myapp` with one running and one
+    /// stopped `web` container and one stopped `db` container, and a project
+    /// render with one network compose owns and one external one.
+    fn pre_server(
+        rows: Vec<hlctrl_priv::proto::docker_ops::ContainerRow>,
+    ) -> (
+        tempfile::TempDir,
+        HomelabServer,
+        hlctrl_core::priv_client::testing::FakeHelper,
+    ) {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeNetworks, NetworksReport, ProjectNetwork, PsFilter,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let rows = std::sync::Arc::new(rows);
+        let h = compose_helper(vec![]);
+        let for_ps = std::sync::Arc::clone(&rows);
+        h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) => for_ps
+                    .iter()
+                    .filter(|r| r.service.as_deref() == Some(s.as_str()))
+                    .cloned()
+                    .collect(),
+                PsFilter::Project(project) => for_ps
+                    .iter()
+                    .filter(|r| r.project.as_deref() == Some(project.as_str()))
+                    .cloned()
+                    .collect(),
+                PsFilter::Name(n) => for_ps
+                    .iter()
+                    .filter(|r| r.name == n.as_str())
+                    .cloned()
+                    .collect(),
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeNetworks, _>(|_| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![
+                    ProjectNetwork {
+                        key: "default".into(),
+                        name: "myapp_default".into(),
+                        external: false,
+                        rendered: Default::default(),
+                        live: None,
+                    },
+                    ProjectNetwork {
+                        key: "ext".into(),
+                        name: "net-shared".into(),
+                        external: true,
+                        rendered: Default::default(),
+                        live: None,
+                    },
+                ],
+                redactions: 0,
+            })
+        });
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        (dir, server, h)
+    }
+
+    /// The project's containers as `myapp` lists them: a running `web`, a
+    /// stopped `web` and a stopped `db`.
+    fn pre_rows() -> Vec<hlctrl_priv::proto::docker_ops::ContainerRow> {
+        vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "web", "exited", "web:latest"),
+            pre_row("myapp", "db", "exited", "db:latest"),
+        ]
+    }
+
+    /// `rm` of a service previews that service only, narrowed exactly as the
+    /// real call narrows: the running container is kept, the stopped one goes,
+    /// and no `compose.run` reaches the node.
+    #[tokio::test]
+    async fn compose_remove_preflight_rm_reports_the_narrowed_target_and_runs_nothing() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "web", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(out.0["node"], "nodeA", "{}", out.0);
+        assert_eq!(out.0["project"], "myapp", "{}", out.0);
+        assert_eq!(out.0["operation"], "rm", "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            out.0["containers"],
+            json!([
+                {"name": "myapp-web", "service": "web", "state": "running", "would": "keep_running"},
+                {"name": "myapp-web", "service": "web", "state": "exited", "would": "remove"},
+            ]),
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["volumes"], "kept", "{}", out.0);
+        assert!(out.0.get("would_refuse").is_none(), "{}", out.0);
+        assert!(out.0.get("networks").is_none(), "{}", out.0);
+        assert!(out.0.get("images").is_none(), "{}", out.0);
+        // Nothing was run, locked or logged.
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(out.0.get("changelog").is_none(), "{}", out.0);
+    }
+
+    /// `down` previews the whole project whatever the name matched: every
+    /// container goes, a running one after being stopped, and the admin is
+    /// shown the networks compose would remove.
+    #[tokio::test]
+    async fn compose_remove_preflight_down_reports_every_container_and_the_networks() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Down, "web", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service"}),
+            "{}",
+            out.0
+        );
+        let would: Vec<&str> = out.0["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["would"].as_str().unwrap())
+            .collect();
+        assert_eq!(would, ["stop_and_remove", "remove", "remove"], "{}", out.0);
+        assert_eq!(out.0["networks"], json!(["myapp_default"]), "{}", out.0);
+        assert!(out.0.get("networks_omitted").is_none(), "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A grant inside its scope previews without being asked anything, and
+    /// never sees the project's network list.
+    #[tokio::test]
+    async fn compose_remove_preflight_down_omits_the_networks_for_a_grant() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let grant = grant_with(json!({"allow": [{
+            "ops": ["compose.remove_preflight"],
+            "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}));
+        let mut p = remove_pre(ComposeRemoveOperation::Down, "web", &[]);
+        p.0.reason = Some("checking".into());
+        let Json(out) = principal::scope(grant, server.homelab_compose_remove(p)).await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(out.0.get("networks").is_none(), "{}", out.0);
+        assert_eq!(out.0["networks_omitted"], "admin only", "{}", out.0);
+        assert_eq!(
+            out.0["containers"].as_array().unwrap().len(),
+            3,
+            "{}",
+            out.0
+        );
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A grant that may remove but not preview is refused, and a grant whose
+    /// rule names another project is refused too: the preflight is its own op.
+    #[tokio::test]
+    async fn compose_remove_preflight_outside_the_grant_is_forbidden() {
+        let (_d, server, h) = pre_server(pre_rows());
+        for spec in [
+            json!({"allow": [{
+                "ops": ["compose.down", "compose.rm", "compose.rmi"],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}),
+            json!({"allow": [{
+                "ops": ["compose.remove_preflight"],
+                "target": {"type": "project", "node": "nodeA", "project": "other"}}]}),
+        ] {
+            let mut p = remove_pre(ComposeRemoveOperation::Down, "web", &[]);
+            p.0.reason = Some("checking".into());
+            let Json(out) =
+                principal::scope(grant_with(spec), server.homelab_compose_remove(p)).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+        // Discovery is what finds the target, and it runs before the scope
+        // check for the real call too; nothing is run and nothing locked.
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+    }
+
+    /// `rmi` previews the images of the containers it would take, once each.
+    #[tokio::test]
+    async fn compose_remove_preflight_rmi_reports_the_images() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rmi, "myapp", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(
+            out.0["images"],
+            json!(["web:latest", "db:latest"]),
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["networks"], json!(["myapp_default"]), "{}", out.0);
+        assert_eq!(out.0["volumes"], "kept", "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A name that resolves to no project is the real call's error and stays
+    /// this call's error: a preflight reports what a removal would do to a
+    /// target, it does not invent one.
+    #[tokio::test]
+    async fn compose_remove_preflight_of_an_unknown_service_is_an_error() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "ghost", &[]))
+            .await;
+        assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        assert!(out.0.get("would_refuse").is_none(), "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A `down` of the project that owns a network this server is attached to
+    /// is refused by the real call; the preflight reports that refusal in an
+    /// ok result and asks the admin nothing.
+    #[tokio::test]
+    async fn compose_remove_preflight_reports_a_self_network_refusal() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        let mut p = traefik_remove(ComposeRemoveOperation::Down);
+        p.preflight = true;
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(Parameters(p)),
+        )
+        .await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(out.0["would_refuse"]["error"], "self_network", "{}", out.0);
+        assert_eq!(
+            out.0["would_refuse"]["data"]["reason"], "removes",
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["project"], "traefik", "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "traefik", "matched_as": "project"}),
+            "{}",
+            out.0
+        );
+        assert!(out.0["volumes"].is_string(), "{}", out.0);
+        assert!(
+            h.calls_of(Method::ComposeRun).is_empty(),
+            "{:?}",
+            h.methods()
+        );
+    }
+
+    /// The real call asks; the preflight of the same call asks nothing, and
+    /// still answers with the target it resolved.
+    #[tokio::test]
+    async fn compose_remove_preflight_asks_the_admin_nothing_the_real_call_asks() {
+        use approval::elicit::Answer;
+        let (_d, server, _h) = pre_server(pre_rows());
+        let (Json(real), asked_real) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "web", &[])),
+        )
+        .await;
+        assert_eq!(real.0["ok"], true, "{}", real.0);
+        assert_eq!(asked_real.len(), 1, "{asked_real:?}");
+
+        let (_d, server, h) = pre_server(pre_rows());
+        let (Json(pre), asked_pre) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "web", &[])),
+        )
+        .await;
+        assert!(pre.0.get("error").is_none(), "{}", pre.0);
+        assert!(asked_pre.is_empty(), "{asked_pre:?}");
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// `services` on a verb that acts on the whole project is refused before
+    /// any node is asked, exactly as the real call refuses it.
+    #[tokio::test]
+    async fn compose_remove_preflight_refuses_services_on_down_like_the_real_call() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Down, "web", &["db"]))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
     }
 
     /// #356: a service the project's compose file does not define (an orphan:
@@ -13466,6 +13942,7 @@ mod tests {
             operation: op,
             services: vec![],
             reason: None,
+            preflight: false,
             changelog: true,
         }
     }
@@ -13710,6 +14187,7 @@ mod tests {
                     operation: op,
                     services: vec![],
                     reason: Some("test".into()),
+                    preflight: false,
                 })),
             )
             .await;
@@ -23734,6 +24212,7 @@ nodes:
                 operation: ComposeRemoveOperation::Rm,
                 services: vec![],
                 reason: None,
+                preflight: false,
             });
             let Json(out) =
                 progress::scope(Some(sink), server.homelab_compose_remove(remove)).await;
@@ -26367,6 +26846,7 @@ nodes:
                     operation: ComposeRemoveOperation::Down,
                     services: vec![],
                     reason: Some("test".into()),
+                    preflight: false,
                 })),
             )
             .await;
@@ -26389,6 +26869,7 @@ nodes:
                         operation,
                         services,
                         reason: Some("test".into()),
+                        preflight: false,
                     })),
                 )
                 .await;
@@ -28499,7 +28980,10 @@ nodes:
             // tool performs.
             assert_eq!(rows[3]["tool"], "homelab_compose_remove");
             assert_eq!(rows[3]["decision"], "deny");
-            assert_eq!(rows[3]["op"], "compose.down,compose.rm,compose.rmi");
+            assert_eq!(
+                rows[3]["op"],
+                "compose.down,compose.rm,compose.rmi,compose.remove_preflight"
+            );
             assert!(rows[3]["target"].is_null());
         }
 

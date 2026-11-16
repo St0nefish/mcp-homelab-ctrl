@@ -728,6 +728,23 @@ name, judged here.
   never a guess. A service the compose file no longer defines (an orphan container that
   still carries its labels) is `not_found`: `homelab_service_remove` removes the
   containers of a service the file no longer defines.
+- **Preflight first, if you want to know before you act.** `preflight: true` on
+  `homelab_compose_remove` (`hlctrl compose down|rm|rmi <service> --preflight`)
+  answers `{node, project, operation, target, containers, images?, networks?,
+  networks_omitted?, volumes, would_refuse?}` from the same reads the removal
+  makes, and changes nothing: no lock, no snapshot, no changelog entry, no compose
+  command, and nothing is asked of the admin. Each container says what the verb
+  would do to it — `remove`, `keep_running` (a running container an `rm` leaves
+  alone) or `stop_and_remove` — `images` is what `rmi` would remove, `networks`
+  what `down` and `rmi` would remove, and `volumes` says `kept`, because none of
+  the three verbs touches volumes. A refusal the removal would make comes back as
+  `would_refuse` in an `ok` result, so this is how you learn that a call would
+  meet `self_network`, or that an `rm` you narrowed has no containers at all,
+  without making it.
+  - **admin:** any project, and the project's networks.
+  - **tenant:** its own op (`compose.remove_preflight`) on its projects, and no
+    networks: its answer says `networks_omitted: "admin only"` instead, because
+    a project's networks are other projects' reach.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with

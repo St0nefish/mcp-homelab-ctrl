@@ -353,6 +353,13 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             // node's containers carry, not names this server made.
             "/target/project",
             "/target/narrowed_to/*",
+            // A preflight names the containers, images and networks the node
+            // reports, and what it would do to each.
+            "/containers/*/name",
+            "/containers/*/service",
+            "/containers/*/state",
+            "/images/*",
+            "/networks/*",
         ],
     ),
     // A lifecycle journal: step details and errors carry compose output,
@@ -674,10 +681,12 @@ mod tests {
 
     /// #356: `homelab_compose_remove` echoes the project and the services a node
     /// named in its labels, so both are marked wherever the answer carries them.
+    /// A preflight names the same labels, and the containers, images and
+    /// networks the node reports beside them.
     #[test]
     fn compose_remove_target_paths_match_the_result() {
         use hlctrl_core::discovery::{MatchedAs, TargetMatch};
-        let shapes = [
+        let mut shapes: Vec<Value> = [
             TargetMatch {
                 project: s("myapp"),
                 matched_as: MatchedAs::Container,
@@ -695,7 +704,26 @@ mod tests {
                 "containers": [{"reported": "myapp-web-1"}],
                 "target": t,
             })
-        });
+        })
+        .to_vec();
+        shapes.push(json!({
+            "project": "myapp",
+            "operation": "down",
+            "target": TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Project,
+                narrowed_to: None,
+            },
+            "containers": [{
+                "name": "myapp-web-1",
+                "service": "web",
+                "state": "running",
+                "would": "stop_and_remove",
+            }],
+            "images": ["img:latest"],
+            "networks": ["myapp_default"],
+            "volumes": "kept",
+        }));
         assert_paths_resolve_in("homelab_compose_remove", &shapes);
     }
 

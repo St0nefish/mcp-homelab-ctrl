@@ -111,6 +111,104 @@ pub fn op_name(op: ComposeOp) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// The removal preflight
+// ---------------------------------------------------------------------------
+
+/// The removal verb `--preflight` can report on, or `None` for an op that
+/// removes nothing (`up`, `start`, `check`, ...). The same three verbs
+/// `homelab_compose_remove` takes.
+pub fn remove_op(op: ComposeOp) -> Option<discovery::RemoveOp> {
+    match op {
+        ComposeOp::Down => Some(discovery::RemoveOp::Down),
+        ComposeOp::Rm => Some(discovery::RemoveOp::Rm),
+        ComposeOp::Rmi => Some(discovery::RemoveOp::Rmi),
+        _ => None,
+    }
+}
+
+/// What a removal would do to one container, as one word: the tool's own
+/// `would` value, so the CLI and the tool name the outcome alike.
+fn would_word(would: discovery::Would) -> &'static str {
+    use discovery::Would as W;
+    match would {
+        W::Remove => "remove",
+        W::KeepRunning => "keep_running",
+        W::StopAndRemove => "stop_and_remove",
+    }
+}
+
+/// The human rendering of one target's removal preflight: what the name
+/// matched, then one line per container, then the images, networks and
+/// volumes, then the refusal if the real call would have raised one. Every
+/// name came off the node, so every one is escaped.
+pub fn preflight_lines(key: &str, pre: &discovery::RemovePreflight) -> Vec<String> {
+    let mut out = Vec::new();
+    let esc = |s: &str| escape_line(s).into_owned();
+    match &pre.target {
+        Some(m) => out.push(target_line(&pre.operation, m)),
+        None => out.push(format!(
+            "{key}: {} would {}",
+            esc(&pre.project),
+            pre.operation
+        )),
+    }
+    if let Some(body) = &pre.would_refuse {
+        let message = body
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("refused");
+        out.push(format!(
+            "  would refuse: {} ({})",
+            esc(message),
+            esc(body
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error"))
+        ));
+    }
+    if pre.containers.is_empty() && pre.would_refuse.is_none() {
+        out.push("  no containers".to_string());
+    }
+    for c in &pre.containers {
+        out.push(format!(
+            "  {} ({} {}) -> {}",
+            esc(&c.name),
+            esc(&c.service),
+            esc(&c.state),
+            would_word(c.would)
+        ));
+    }
+    if let Some(images) = &pre.images {
+        if images.is_empty() {
+            out.push("  images: none".to_string());
+        } else {
+            out.push(format!(
+                "  images: {}",
+                images.iter().map(|i| esc(i)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if let Some(networks) = &pre.networks {
+        if networks.is_empty() {
+            out.push("  networks: none".to_string());
+        } else {
+            out.push(format!(
+                "  networks: {}",
+                networks
+                    .iter()
+                    .map(|n| esc(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    } else if let Some(why) = &pre.networks_omitted {
+        out.push(format!("  networks: {why}"));
+    }
+    out.push(format!("  volumes: {}", pre.volumes));
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Compose standards
 // ---------------------------------------------------------------------------
 
@@ -779,8 +877,9 @@ pub mod tests {
     use hlctrl_core::test_nodes::Nodes;
     use hlctrl_priv::policy::schema::FsSection;
     use hlctrl_priv::proto::docker_ops::{
-        ComposeDiscover, ComposeLocate, ContainerRow, DiscoveredProject as Found, DockerPs,
-        LocateResult, ProjectSource, PsFilter,
+        ComposeDiscover, ComposeLocate, ComposeNetworks, ComposeRun, ContainerRow,
+        DiscoveredProject as Found, DockerPs, LocateResult, NetworkSpec, NetworksReport,
+        ProjectNetwork, ProjectSource, PsFilter,
     };
     use hlctrl_priv::proto::error::{ErrorKind, HelperError};
     use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
@@ -2010,6 +2109,242 @@ nodes:
             .await
             .unwrap();
         assert!(r.success && r.error.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // The removal preflight (`--preflight`)
+    // -----------------------------------------------------------------------
+
+    /// A `docker.ps` row of the fixture's `myapp` on box4.
+    fn pre_row(service: &str, state: &str, image: &str) -> ContainerRow {
+        ContainerRow {
+            id: format!("{:0>64}", service.len()),
+            name: format!("myapp-{service}"),
+            state: state.to_string(),
+            status: state.to_string(),
+            image: image.to_string(),
+            project: Some("myapp".to_string()),
+            service: Some(service.to_string()),
+            working_dir: None,
+            config_files: None,
+            ports: vec![],
+        }
+    }
+
+    /// A helper that lists `rows` and renders two of the project's networks:
+    /// one compose owns, one external. It answers no `compose.run`: a
+    /// preflight that ran one would have changed the node.
+    fn pre_helper(rows: Vec<ContainerRow>) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(move |_| Ok(rows.clone()));
+        h.on::<ComposeRun, _>(|_| panic!("a preflight runs no compose command"));
+        h.on::<ComposeNetworks, _>(|_| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![
+                    ProjectNetwork {
+                        key: "default".into(),
+                        name: "myapp_default".into(),
+                        external: false,
+                        rendered: NetworkSpec::default(),
+                        live: None,
+                    },
+                    ProjectNetwork {
+                        key: "ext".into(),
+                        name: "net-shared".into(),
+                        external: true,
+                        rendered: NetworkSpec::default(),
+                        live: None,
+                    },
+                ],
+                redactions: 0,
+            })
+        });
+        h
+    }
+
+    /// `--preflight` is the three removal verbs and nothing else: an op that
+    /// removes nothing has no plan to report, and the CLI refuses the flag
+    /// for it.
+    #[test]
+    fn preflight_names_the_removal_verbs_only() {
+        assert_eq!(remove_op(ComposeOp::Down), Some(discovery::RemoveOp::Down));
+        assert_eq!(remove_op(ComposeOp::Rm), Some(discovery::RemoveOp::Rm));
+        assert_eq!(remove_op(ComposeOp::Rmi), Some(discovery::RemoveOp::Rmi));
+        for op in [
+            ComposeOp::Up,
+            ComposeOp::Pull,
+            ComposeOp::Start,
+            ComposeOp::Restart,
+            ComposeOp::Stop,
+            ComposeOp::Rebuild,
+            ComposeOp::Kill,
+            ComposeOp::Check,
+            ComposeOp::Standards,
+        ] {
+            assert_eq!(remove_op(op), None, "{} removes nothing", op_name(op));
+        }
+    }
+
+    /// The same core read for all three verbs, on the canned helper: `rm`
+    /// keeps the running container and takes the stopped one, `down` stops
+    /// everything and names the network compose owns (never the external
+    /// one), `rmi` adds the images. Nothing reaches `compose.run`, and each
+    /// report renders its lines.
+    #[tokio::test]
+    async fn preflight_reports_each_verb_and_runs_no_compose_command() {
+        use hlctrl_core::caller::CallerRole;
+        use hlctrl_core::discovery::RemoveOp;
+        use hlctrl_priv::proto::method::Method;
+        let rows = || {
+            vec![
+                pre_row("web", "running", "web:latest"),
+                pre_row("web", "exited", "web:latest"),
+                pre_row("db", "exited", "postgres:16"),
+            ]
+        };
+        let pre = |verb: RemoveOp, services: &[&str]| {
+            let h = pre_helper(rows());
+            let runner = Nodes::new().up("box4.lan", h.clone());
+            let services: Vec<String> = services.iter().map(|s| s.to_string()).collect();
+            async move {
+                let pre = discovery::remove_preflight(
+                    &runner,
+                    &test_inv(),
+                    &test_cfg(),
+                    "box4",
+                    "myapp",
+                    &CallerRole::Admin,
+                    verb,
+                    &services,
+                    None,
+                )
+                .await
+                .unwrap();
+                let methods = h.methods();
+                assert!(methods.contains(&Method::DockerPs), "{methods:?}");
+                assert!(
+                    !methods.contains(&Method::ComposeRun),
+                    "a preflight removes nothing: {methods:?}"
+                );
+                assert!(h.sessions().is_empty(), "a preflight takes no lock");
+                pre
+            }
+        };
+
+        let rm = pre(RemoveOp::Rm, &["web"]).await;
+        assert_eq!(rm.operation, "rm");
+        assert_eq!(
+            rm.containers
+                .iter()
+                .map(|c| (c.name.as_str(), c.state.as_str(), c.would))
+                .collect::<Vec<_>>(),
+            [
+                ("myapp-web", "running", discovery::Would::KeepRunning),
+                ("myapp-web", "exited", discovery::Would::Remove),
+            ]
+        );
+        assert!(rm.images.is_none() && rm.networks.is_none(), "{rm:?}");
+        let lines = preflight_lines("box4/myapp", &rm);
+        assert_eq!(lines[0], "box4/myapp: myapp would rm");
+        assert!(
+            lines.contains(&"  myapp-web (web running) -> keep_running".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"  volumes: kept".to_string()), "{lines:?}");
+
+        let down = pre(RemoveOp::Down, &[]).await;
+        assert_eq!(down.operation, "down");
+        assert_eq!(
+            down.containers
+                .iter()
+                .filter(|c| c.would == discovery::Would::StopAndRemove)
+                .count(),
+            1,
+            "{down:?}"
+        );
+        assert_eq!(
+            down.networks.as_deref(),
+            Some(&["myapp_default".to_string()][..])
+        );
+        assert!(down.networks_omitted.is_none(), "{down:?}");
+        assert!(down.images.is_none(), "{down:?}");
+        let lines = preflight_lines("box4/myapp", &down);
+        assert!(
+            lines.contains(&"  networks: myapp_default".to_string()),
+            "{lines:?}"
+        );
+
+        let rmi = pre(RemoveOp::Rmi, &[]).await;
+        assert_eq!(rmi.operation, "rmi");
+        assert_eq!(
+            rmi.images.as_deref(),
+            Some(&["web:latest".to_string(), "postgres:16".to_string()][..])
+        );
+        assert_eq!(
+            rmi.networks.as_deref(),
+            Some(&["myapp_default".to_string()][..])
+        );
+        let lines = preflight_lines("box4/myapp", &rmi);
+        assert!(
+            lines.contains(&"  images: web:latest, postgres:16".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    /// What the rendering says when the call would be refused, when the
+    /// networks are not the caller's to see, and when a name came off a node
+    /// with an escape in it.
+    #[test]
+    fn preflight_lines_render_a_refusal_an_omission_and_an_escape() {
+        use hlctrl_core::discovery::{RemoveOp, Would};
+        let refused = discovery::RemovePreflight::refused(
+            Some("box4"),
+            "myapp",
+            RemoveOp::Down,
+            &hlctrl_core::HlError::SelfNetwork {
+                message: "it would remove net-hlctrl, a network this server is attached to"
+                    .to_string(),
+                data: serde_json::Map::new(),
+            },
+        );
+        let lines = preflight_lines("box4/myapp", &refused);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  would refuse:") && l.contains("self_network")),
+            "{lines:?}"
+        );
+
+        let mut omitted = discovery::RemovePreflight {
+            node: Some("box4".into()),
+            project: "myapp".into(),
+            operation: "down".into(),
+            target: None,
+            containers: vec![discovery::ContainerWould {
+                name: "myapp-we\u{1b}[2Jb".into(),
+                service: "web".into(),
+                state: "running".into(),
+                would: Would::StopAndRemove,
+            }],
+            images: None,
+            networks: None,
+            networks_omitted: Some("admin only".into()),
+            volumes: discovery::VOLUMES_KEPT,
+            would_refuse: None,
+        };
+        let lines = preflight_lines("box4/myapp", &omitted);
+        assert!(
+            lines.contains(&"  networks: admin only".to_string()),
+            "{lines:?}"
+        );
+        let shown = lines.join("\n");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(shown.contains("\\u{1b}"), "{shown:?}");
+        // An empty project says so rather than printing nothing.
+        omitted.containers.clear();
+        assert!(preflight_lines("box4/myapp", &omitted).contains(&"  no containers".to_string()));
     }
 
     #[test]

@@ -57,6 +57,7 @@ use hlctrl_core::display_escape::escape_line;
 use hlctrl_priv::proto::docker_ops::RenderItem;
 use serde_json::Value;
 
+use super::gate::{DIALOG_WIDTH, dialog_columns};
 use super::{ApprovalRequest, Reason};
 
 /// Most bytes of one item line (and of a cut line of a diff).
@@ -1010,11 +1011,45 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
     if let Some(r) = t.get("reason").filter(|r| !r.is_null()) {
         out.push(capped(&format!("Agent's reason: {}", shown(r)), ITEM_MAX));
     }
-    out.push(format!(
-        "Tool: {} ({})",
-        escape_line(&req.tool),
-        escape_line(&req.op)
-    ));
+    out.extend(tool_lines(&escape_line(&req.tool), &escape_line(&req.op)));
+    out
+}
+
+/// The summary's closing line: the tool and its op keys. A tool of several
+/// ops names more than the elicitation dialog shows whole, and a summary the
+/// dialog cannot show is never elicited ([`DIALOG_WIDTH`], D20) — so the list
+/// continues onto further lines instead of pushing the ask to
+/// `homelab_approve`. Nothing is cut: a single key wider than the dialog
+/// stands on its own line.
+fn tool_lines(tool: &str, op: &str) -> Vec<String> {
+    let whole = format!("Tool: {tool} ({op})");
+    if dialog_columns(&whole) <= DIALOG_WIDTH {
+        return vec![whole];
+    }
+    // Continuation lines align under the first op key.
+    let lead = |first: bool| {
+        if first {
+            format!("Tool: {tool} (")
+        } else {
+            " ".repeat(6)
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for key in op.split(',') {
+        if line.is_empty() {
+            line.push_str(key);
+            continue;
+        }
+        let joined = format!("{line},{key}");
+        if dialog_columns(&format!("{}{joined})", lead(out.is_empty()))) > DIALOG_WIDTH {
+            out.push(format!("{}{line},", lead(out.is_empty())));
+            line = key.to_string();
+        } else {
+            line = joined;
+        }
+    }
+    out.push(format!("{}{line})", lead(out.is_empty())));
     out
 }
 

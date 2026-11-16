@@ -388,7 +388,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     ),
     entry(
         "homelab_compose_remove",
-        &["compose.down", "compose.rm", "compose.rmi"],
+        &[
+            "compose.down",
+            "compose.rm",
+            "compose.rmi",
+            "compose.remove_preflight",
+        ],
         Project,
         true,
     ),
@@ -975,7 +980,15 @@ mod tests {
         let r = for_tool("homelab_compose_remove").expect("entry");
         assert_eq!(r.target, TargetKind::Project);
         assert_eq!(r.also, None);
-        assert_eq!(r.ops, ["compose.down", "compose.rm", "compose.rmi"]);
+        assert_eq!(
+            r.ops,
+            [
+                "compose.down",
+                "compose.rm",
+                "compose.rmi",
+                "compose.remove_preflight"
+            ]
+        );
         assert!(r.grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().grantable);
         assert!(!for_tool("homelab_secret_set").unwrap().is_admin());
@@ -1014,7 +1027,12 @@ mod tests {
             ),
             (
                 "homelab_compose_remove",
-                &["compose.down", "compose.rm", "compose.rmi"],
+                &[
+                    "compose.down",
+                    "compose.rm",
+                    "compose.rmi",
+                    "compose.remove_preflight",
+                ],
             ),
             ("homelab_docker_usage", &["docker.image_ls", "docker.df"]),
             ("homelab_logs", &["logs.read", "logs.host_read"]),
@@ -1076,6 +1094,7 @@ mod tests {
             "compose.down",
             "compose.rm",
             "compose.rmi",
+            "compose.remove_preflight",
             "logs.read",
             "logs.host_read",
             "container.inspect",
@@ -1118,6 +1137,23 @@ mod tests {
         }))
         .expect("down on a project rule");
         assert!(grant_sees("homelab_compose_remove", &down));
+        // The preflight is its own op key: a grant reaches it through a rule
+        // that lists it, on the same project rule the removals need, and a
+        // grant that may remove is not thereby allowed to preview.
+        let pre: crate::grants::GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["compose.remove_preflight"],
+                       "target": {"type": "project", "node": "box1", "project": "authelia"}}]
+        }))
+        .expect("the removal preflight on a project rule");
+        assert!(grant_sees("homelab_compose_remove", &pre));
+        let on_container = on_container(serde_json::json!(["compose.remove_preflight"]));
+        assert!(
+            on_container
+                .unwrap_err()
+                .to_string()
+                .contains("compose.remove_preflight"),
+            "the preflight is no more container-scopable than the removal"
+        );
     }
 
     /// `docker.exec` may be granted on a container, a project or a root

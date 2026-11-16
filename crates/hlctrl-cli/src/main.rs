@@ -64,7 +64,7 @@ use hlctrl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
     ComposeOp, Resolved, TargetSelection, build_targets, fetch_yaml_for_targets, op_name,
-    op_to_cmd, render_event, target_line,
+    op_to_cmd, remove_op, render_event, target_line,
 };
 
 // ---------------------------------------------------------------------------
@@ -570,6 +570,16 @@ enum Cmd {
         /// which changes nothing.
         #[arg(long)]
         reason: Option<String>,
+
+        /// `down`, `rm` and `rmi` only: report what the removal would do and
+        /// change nothing. No project lock is taken, no compose command runs,
+        /// nothing is snapshotted and no changelog entry is written; the TUI
+        /// never starts. The answer is the tool's own fields: the project's
+        /// containers with what each would meet, the images `rmi` would
+        /// remove, the networks `down` and `rmi` would remove, and a refusal
+        /// the real call would have raised.
+        #[arg(long)]
+        preflight: bool,
 
         /// Write no changelog entry for this run. Without `--reason` no entry
         /// is written either; the CLI requires no reason.
@@ -1304,12 +1314,20 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             pull,
             force_recreate,
             reason,
+            preflight,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
             let force_recreate =
                 hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate)?;
+            if preflight && remove_op(op).is_none() {
+                return Err(anyhow!(
+                    "--preflight is for down, rm and rmi: {} removes nothing",
+                    op_name(op)
+                )
+                .into());
+            }
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1335,6 +1353,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 out,
                 registry,
                 reason.as_deref(),
+                preflight,
                 EntryMode::from_flag(!no_changelog),
             )
             .await?;
@@ -1521,6 +1540,7 @@ async fn run_compose_cmd(
     out: OutputFormat,
     check_registry: bool,
     reason: Option<&str>,
+    preflight: bool,
     mode: EntryMode,
 ) -> Result<()> {
     // ------------------------------------------------------------------
@@ -1533,6 +1553,62 @@ async fn run_compose_cmd(
         .into_iter()
         .map(|t| t.with_force_recreate(force_recreate))
         .collect();
+
+    // ------------------------------------------------------------------
+    // Step 1b: the removal preflight — the reads of the removal, none of the
+    // removal. No scheduler, no TUI, no changelog, no prompt.
+    // ------------------------------------------------------------------
+    if preflight {
+        let verb = remove_op(op).expect("--preflight is refused for a non-removal op");
+        let mut reports = Vec::new();
+        let mut failed = false;
+        for t in &targets {
+            let report = discovery::remove_preflight(
+                runner.as_ref(),
+                inv,
+                cfg,
+                &t.node,
+                &t.project,
+                &t.caller,
+                verb,
+                &t.services,
+                matched.clone(),
+            )
+            .await;
+            match report {
+                Ok(pre) => reports.push((t.key.clone(), Ok(pre))),
+                Err(e) => {
+                    failed = true;
+                    reports.push((t.key.clone(), Err(e)));
+                }
+            }
+        }
+        let use_json = json_mode || matches!(out, OutputFormat::Json);
+        let report_error = |key: &str, e: &hlctrl_core::HlError| {
+            eprintln!("{key}: {}", escape_line(&format!("preflight failed: {e}")))
+        };
+        for (key, report) in &reports {
+            match report {
+                Ok(pre) => {
+                    if use_json {
+                        match serde_json::to_string(pre) {
+                            Ok(line) => println!("{line}"),
+                            Err(e) => eprintln!("json serialize error: {e}"),
+                        }
+                    } else {
+                        for line in compose_ops::preflight_lines(key, pre) {
+                            println!("{line}");
+                        }
+                    }
+                }
+                Err(e) => report_error(key, e),
+            }
+        }
+        if failed {
+            process::exit(1);
+        }
+        return Ok(());
+    }
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
