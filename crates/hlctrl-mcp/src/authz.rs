@@ -3032,6 +3032,22 @@ impl HomelabServer {
         file_remove::preview_dir_tree(self.runner.as_ref(), auth).await
     }
 
+    /// What removing `auth` would do, from the reads the removal does first:
+    /// no lock, no snapshot, no changelog. The witness must have been made for
+    /// the preflight's own op key, so a grant that allows the removal does not
+    /// allow this unless it says so, and the tree preflight — which names what
+    /// a tenant may not list — stays the admin's.
+    pub(crate) async fn preflight_removal_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        op: &str,
+        kind: hlctrl_core::files::model::EntryKind,
+        recursive: bool,
+    ) -> Result<file_remove::Preflight, HlError> {
+        auth.require(op)?;
+        file_remove::preflight(self.runner.as_ref(), auth, kind, recursive).await
+    }
+
     pub(crate) async fn remove_dir_tree_of(
         &self,
         inv: &Inventory,

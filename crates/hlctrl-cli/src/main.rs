@@ -2435,6 +2435,74 @@ fn format_job_removal(out: &mut String, v: &serde_json::Value) {
     }
 }
 
+/// A removal preflight (`hlctrl file-remove --preflight`, `hlctrl dir-remove
+/// --preflight`): `would` beside `kind`, which no other result carries. What
+/// would happen, in a line, then the directory's entries, then the refusal if
+/// the real call would be refused.
+fn format_remove_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    let what = format!("{} {}", str_field(v, "kind"), str_field(v, "path"));
+    if v.get("would").and_then(|w| w.as_str()) == Some("nothing") {
+        let _ = match node {
+            "" => writeln!(out, "would do nothing: nothing is at {what}"),
+            node => writeln!(out, "would do nothing: nothing is at {what} on {node}"),
+        };
+    } else {
+        let _ = match node {
+            "" => write!(out, "would remove {what}"),
+            node => write!(out, "would remove {what} on {node}"),
+        };
+        if let Some(before) = v.get("before") {
+            let _ = write!(
+                out,
+                " ({} bytes, mode {}, {}:{})",
+                before.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                str_field(before, "mode"),
+                str_field(before, "owner"),
+                str_field(before, "group"),
+            );
+        }
+        if let Some(n) = v.get("entry_count").and_then(|n| n.as_u64()) {
+            let _ = write!(out, ", {n} entries beneath it");
+            if let Some(b) = v.get("bytes").and_then(|b| b.as_u64()) {
+                let _ = write!(out, ", {b} bytes");
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
+        for e in entries {
+            let _ = writeln!(out, "  {}", e.as_str().unwrap_or_default());
+        }
+        if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+            out.push_str("  (the listing stops at the node's entry bound)\n");
+        }
+    }
+    if let Some(r) = v.get("would_refuse") {
+        let detail = r
+            .get("data")
+            .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
+            .and_then(|r| r.as_str());
+        let why = match (str_field(r, "kind"), detail) {
+            ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
+            (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
+            ("", None) => str_field(r, "error").to_string(),
+            (k, None) => format!("{} {k}", str_field(r, "error")),
+        };
+        let message = str_field(r, "message");
+        let _ = writeln!(
+            out,
+            "would refuse: {why}{}",
+            if message.is_empty() {
+                String::new()
+            } else {
+                format!(": {message}")
+            }
+        );
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2497,6 +2565,14 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         && v.get("job_id").and_then(|j| j.as_str()).is_some()
     {
         format_job_removal(&mut out, v);
+        return out;
+    }
+
+    // A removal preflight (`hlctrl file-remove --preflight`, `hlctrl
+    // dir-remove --preflight`): `would` beside `kind`, which no other result
+    // carries.
+    if v.get("would").and_then(|w| w.as_str()).is_some() && v.get("kind").is_some() {
+        format_remove_preflight(&mut out, v);
         return out;
     }
 
@@ -3062,6 +3138,66 @@ mod tests {
         }));
         assert!(shown.contains("\"exists\": false"), "{shown}");
         assert!(shown.contains("gone: the node no longer has it"), "{shown}");
+    }
+
+    /// A removal preflight renders what would happen, the directory's entries,
+    /// and the refusal the real call would answer with. Its `exists` is the
+    /// target's, not a read-back, so the removal's "gone:" line must not
+    /// appear beside it.
+    #[test]
+    fn a_removal_preflight_renders_what_it_would_do() {
+        let shown = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "path": "/srv/apps/myapp/conf", "kind": "dir", "exists": true,
+            "before": {"kind": "dir", "size": 4096, "owner": "app", "group": "app", "mode": "0755"},
+            "entries": ["/srv/apps/myapp/conf/a.yml"], "truncated": true, "would": "remove",
+            "would_refuse": {
+                "error": "helper", "kind": "conflict", "message": "/srv/apps/myapp/conf is not empty",
+                "data": {"reason": "not_empty"}
+            }
+        }));
+        assert!(
+            shown.contains(
+                "would remove dir /srv/apps/myapp/conf on box4 (4096 bytes, mode 0755, app:app)"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("  /srv/apps/myapp/conf/a.yml"), "{shown}");
+        assert!(
+            shown.contains("(the listing stops at the node's entry bound)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "would refuse: helper conflict not_empty: /srv/apps/myapp/conf is not empty"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("gone:"), "{shown}");
+        assert!(!shown.contains("WARNING"), "{shown}");
+
+        // Nothing at the path: one line, and nothing else.
+        let nothing = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "path": "/srv/apps/myapp/conf/x.yml", "kind": "file",
+            "exists": false, "would": "nothing"
+        }));
+        assert_eq!(
+            nothing,
+            "would do nothing: nothing is at file /srv/apps/myapp/conf/x.yml on box4\n"
+        );
+
+        // A tree preflight carries the dry run's counts instead of a listing,
+        // and a target that never resolved carries no node.
+        let tree = format_table_value_raw(&serde_json::json!({
+            "path": "conf", "kind": "dir", "exists": true,
+            "before": {"kind": "dir", "size": 4096, "owner": "app", "group": "app", "mode": "0755"},
+            "bytes": 3456, "entry_count": 12, "would": "remove"
+        }));
+        assert!(
+            tree.starts_with(
+                "would remove dir conf (4096 bytes, mode 0755, app:app), 12 entries beneath it, 3456 bytes"
+            ),
+            "{tree}"
+        );
     }
 
     #[test]

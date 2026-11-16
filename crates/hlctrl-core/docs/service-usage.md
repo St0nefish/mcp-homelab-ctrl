@@ -39,6 +39,11 @@ server's `shared` set (`server.yaml`); the owner changes both.
   `service`, and read its `kind`, `bindings` and `notes`: they say whether the path is a
   project directory, a directory a service binds, a dataset's mountpoint or something
   else, and what removing it would take with it.
+- A removal can be asked what it would do before it is made: `homelab_file_remove` with
+  `preflight: true` (`hlctrl file-remove --preflight`, `hlctrl dir-remove --preflight`)
+  answers with the target's state, what would go, and any refusal the real call would
+  give, and changes nothing. A dataset destroy has its own
+  `homelab_dataset_destroy_preflight`.
 - Everything on a node is done by the node helper as typed operations. There is no
   shell, no `docker` CLI and no way to run an arbitrary command on a host. Files are
   read and written with the file tools, compose is run with the compose tools, and
@@ -623,6 +628,18 @@ name, judged here.
     the link; what it points at is untouched.
   - **tenant:** not available (`forbidden_by_grant`): remove files one at a time and
     directories once they are empty.
+- **Preflight first, if you want to know before you act.** `preflight: true`
+  (`hlctrl file-remove --preflight`, `hlctrl dir-remove --preflight`, the tree as
+  `hlctrl dir-remove --recursive --preflight`) answers `{exists, before, entries?,
+  entry_count?, bytes?, would, would_refuse?}` from the same reads the removal makes,
+  and changes nothing: no lock, no snapshot, no changelog entry, and nothing is asked
+  of the admin. A refusal the removal would make comes back as `would_refuse` in an
+  `ok` result, so this is how you learn why a path would be refused without trying it;
+  `would` is `nothing` only when nothing is at the path. `read_sha256` is not compared:
+  a preflight never reads the content.
+  - **admin:** any path, the tree included.
+  - **tenant:** its own ops (`file.remove_preflight`, `dir.remove_preflight`) on its
+    projects; the tree preflight is not grantable, like the tree itself.
 - A removal reads the node back and answers `exists`: `false` once the node no
   longer has the path, `null` when the re-stat itself failed (the removal still
   succeeded). A path that is somehow still there is `verify_failed`, not a

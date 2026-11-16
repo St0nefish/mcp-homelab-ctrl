@@ -90,8 +90,9 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "secret.set",
     "secret.check",
     // A recursive removal is the admin's `rm -r`; a grant removes files and
-    // empty directories one at a time.
+    // empty directories one at a time. Its preflight is the same reach.
     "dir.remove_tree",
+    "dir.remove_tree_preflight",
     // The project lifecycles that reach beyond a project: traefik, the
     // replica, other projects' references, node policy.
     "project.route",

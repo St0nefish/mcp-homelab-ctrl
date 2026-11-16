@@ -65,8 +65,9 @@
 //!
 //! An ungrantable op is reserved to operator principals: `secret.set` (a value
 //! from the server's 1Password account) and `secret.check` (its dry run),
-//! `dir.remove_tree` (`homelab_file_remove` with `recursive`, a grantable
-//! tool whose other ops a grant may list: [`ToolOps::operator_ops`]), and
+//! `dir.remove_tree` and its preflight (`homelab_file_remove` with
+//! `recursive`, a grantable tool whose other ops a grant may list:
+//! [`ToolOps::operator_ops`]), and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator signed in with OAuth, whatever its scopes ([`ToolOps::admin`]).
@@ -497,15 +498,24 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_file_attrs", &["file.attrs"], Path, true),
-    // A recursive removal (`recursive`) is the operator's `rm -r` alone.
+    // A recursive removal (`recursive`) is the operator's `rm -r` alone, and
+    // so is its preflight. The file and empty-directory preflights are reads
+    // of the same reach as the ops they preflight.
     operator_only(
         entry(
             "homelab_file_remove",
-            &["file.remove", "dir.remove", "dir.remove_tree"],
+            &[
+                "file.remove",
+                "dir.remove",
+                "dir.remove_tree",
+                "file.remove_preflight",
+                "dir.remove_preflight",
+                "dir.remove_tree_preflight",
+            ],
             Path,
             true,
         ),
-        &["dir.remove_tree"],
+        &["dir.remove_tree", "dir.remove_tree_preflight"],
     ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
     // Secrets: listing names is grantable, and so are generating a value
@@ -993,7 +1003,14 @@ mod tests {
             ("homelab_file_write", &["file.write", "dir.create"]),
             (
                 "homelab_file_remove",
-                &["file.remove", "dir.remove", "dir.remove_tree"],
+                &[
+                    "file.remove",
+                    "dir.remove",
+                    "dir.remove_tree",
+                    "file.remove_preflight",
+                    "dir.remove_preflight",
+                    "dir.remove_tree_preflight",
+                ],
             ),
             (
                 "homelab_compose_remove",

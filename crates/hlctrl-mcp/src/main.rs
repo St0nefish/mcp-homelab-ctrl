@@ -1964,6 +1964,15 @@ struct FileRemoveParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// project lock, no snapshot, no approval prompt, no changelog entry. The
+    /// reads are the ones the removal does first — the path resolution and
+    /// policy judgement, the stat, the directory listing (or, with
+    /// `recursive`, the tree dry run). A refusal the removal would make is in
+    /// `would_refuse` and the call is still `ok`. `changelog` has no effect: a
+    /// preflight never logs.
+    #[serde(default)]
+    preflight: bool,
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
@@ -4412,7 +4421,17 @@ impl HomelabServer {
                        link, never followed. The response's `entries` and `bytes` say what \
                        went. Returns the post-state: `exists` is false once the node no longer \
                        has the path (null when it could not be re-read); a path still there \
-                       after the removal reported success is `verify_failed`."
+                       after the removal reported success is `verify_failed`. `preflight: \
+                       true` reports what the call would do and changes nothing: no lock, no \
+                       snapshot, no approval prompt, no changelog entry. It reads the path \
+                       (`before`), lists a directory (`entries`, `truncated`), and for a tree \
+                       dry-runs it (`entry_count`, `bytes`); `would` is `nothing` when the \
+                       path does not exist. It does not read the file's content, so \
+                       `read_sha256` is not compared. A refusal the removal would make (a \
+                       blocked path, \
+                       a non-empty directory without `recursive`, a nested mount, a hard \
+                       link, a bound) is `would_refuse`, and the preflight is still ok. The \
+                       tree preflight is operators only, like the tree removal."
     )]
     async fn homelab_file_remove(
         &self,
@@ -4436,12 +4455,72 @@ impl HomelabServer {
         }
     }
 
+    /// `homelab_file_remove` with `preflight: true`: what the removal would
+    /// do, from the reads it would do first. The target resolves gathering
+    /// its approvals and the call returns before it settles them, so a
+    /// preflight asks the admin nothing; nothing is locked, snapshotted or
+    /// logged. A refusal of the path is reported as `would_refuse`, not as
+    /// this call's error.
+    async fn remove_preflight(
+        &self,
+        p: &FileRemoveParams,
+        op: &'static str,
+        kind: EntryKind,
+        recursive: bool,
+    ) -> Json<ToolOutput> {
+        let core_kind = match kind {
+            EntryKind::File => hlctrl_core::files::model::EntryKind::File,
+            EntryKind::Dir => hlctrl_core::files::model::EntryKind::Dir,
+        };
+        let result: Result<Value, HlError> = async {
+            let principal = Self::caller()?;
+            let address = file_address(&p.service, &p.root, &p.node)?;
+            let target = approval::deferring(self.file_target(
+                &principal,
+                op,
+                &address,
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            ))
+            .await;
+            let (_inv, resolved) = match target {
+                Ok(t) => t,
+                // The removal would be refused here: say so, do not fail.
+                Err(e) if file_remove::removal_refusal(&e).is_some() => {
+                    return Ok(serde_json::to_value(file_remove::Preflight::refused(
+                        p.node.as_deref(),
+                        &p.path,
+                        core_kind,
+                        &e,
+                    ))
+                    .expect("a preflight is plain data"));
+                }
+                Err(e) => return Err(e),
+            };
+            let pre = self
+                .preflight_removal_of(&resolved, op, core_kind, recursive)
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
+        }
+        .await;
+        match result {
+            Ok(v) => Json(ToolOutput::ok(v)),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
     /// `homelab_file_remove` of a directory and everything in it
     /// (`dir.remove_tree`). The target is resolved and authorized gathering
     /// its approvals; the helper's dry run then counts what would go, and the
     /// one approval asked shows that count beside the rest. The removal
     /// itself judges every entry again, under the lock.
     async fn remove_tree_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "dir.remove_tree_preflight", EntryKind::Dir, true)
+                .await;
+        }
         const OP: &str = "dir.remove_tree";
         let result: Result<Value, HlError> = async {
             let principal = Self::caller()?;
@@ -4503,6 +4582,11 @@ impl HomelabServer {
             Ok(x) => x,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "file.remove_preflight", EntryKind::File, false)
+                .await;
+        }
         let (inv, resolved) = match self
             .mutation_target(
                 "file.remove",
@@ -4598,6 +4682,11 @@ impl HomelabServer {
 
     /// `homelab_file_remove` of an empty directory (`dir.remove`).
     async fn remove_dir_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "dir.remove_preflight", EntryKind::Dir, false)
+                .await;
+        }
         let (inv, resolved) = match self
             .mutation_target(
                 "dir.remove",
@@ -17009,6 +17098,7 @@ nodes:
                 recursive: false,
                 read_sha256: sha.map(str::to_string),
                 reason: None,
+                preflight: false,
             }
         }
 
@@ -17748,6 +17838,282 @@ nodes:
                 .is_err(),
                 "dir.remove_tree is ungrantable"
             );
+        }
+
+        // ---- the preflight -------------------------------------------------
+        //
+        // `preflight: true` is the removal's reads without the removal. Every
+        // test here asserts the same about the node: no `lock.session`, no
+        // write op, and the file still on disk.
+
+        fn pre(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                preflight: true,
+                ..rm(path, None)
+            }
+        }
+
+        fn predir(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                kind: EntryKind::Dir,
+                ..pre(path)
+            }
+        }
+
+        fn pretree(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                recursive: true,
+                ..predir(path)
+            }
+        }
+
+        /// A file preflight reports the stat and what the call would do, and
+        /// the node records no write op, no lock session and no changelog
+        /// attempt; the file is still there afterwards.
+        #[tokio::test]
+        async fn file_remove_preflight_reports_the_stat_and_changes_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let mut p = pre("conf/a.yml");
+            p.reason = Some("tidy up".into());
+            let Json(out) = n.server.homelab_file_remove(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "box4");
+            assert_eq!(out.0["path"], n.app("conf/a.yml").display().to_string());
+            assert_eq!(out.0["kind"], "file");
+            assert_eq!(out.0["exists"], true);
+            assert_eq!(out.0["would"], "remove");
+            assert_eq!(out.0["before"]["kind"], "file");
+            assert_eq!(out.0["before"]["size"], 5);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // A preflight logs nothing: not even the attempt the real call makes.
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
+            assert!(n.helper.sessions().is_empty(), "a preflight takes no lock");
+            for op in ["file.remove", "dir.remove", "dir.remove_tree"] {
+                assert!(!n.ran(op), "{op} ran");
+            }
+            assert!(
+                !n.data.path().join("changes").exists(),
+                "no changelog entry"
+            );
+        }
+
+        /// Nothing at the path: the removal would be `not_found`, and the
+        /// preflight says there is nothing to do, without refusing.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_missing_path_would_do_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pre("conf/gone.yml")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert_eq!(out.0["would"], "nothing");
+            assert!(out.0.get("before").is_none(), "{:?}", out.0);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A directory with entries is the removal's own refusal, in the
+        /// helper's envelope, and the preflight is still ok. The entries are
+        /// listed.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_non_empty_directory_reports_the_refusal() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(predir("conf")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["kind"], "dir");
+            assert_eq!(out.0["exists"], true);
+            let r = &out.0["would_refuse"];
+            assert_eq!(r["error"], "helper", "{:?}", out.0);
+            assert_eq!(r["kind"], "conflict");
+            assert_eq!(r["data"]["reason"], "not_empty");
+            let entries = out.0["entries"].as_array().expect("entries");
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.as_str().is_some_and(|e| e.ends_with("conf/a.yml"))),
+                "{entries:?}"
+            );
+            assert!(n.app("conf/a.yml").exists());
+            assert!(n.helper.sessions().is_empty());
+            assert!(!n.ran("dir.remove"));
+        }
+
+        /// A refused path is reported the same way: the removal would be
+        /// denied, so the preflight says so and is still ok.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_secret_path_reports_the_denial() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pre("secrets/tok")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert!(n.app("secrets/tok").exists());
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A tree preflight is the helper's dry run: the counts come back, the
+        /// real removal never runs, and nothing is locked.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_tree_counts_it_and_never_removes() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("conf/sub")).unwrap();
+            std::fs::write(n.app("conf/sub/b.txt"), "0123456789").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pretree("conf")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove");
+            assert_eq!(out.0["before"]["kind"], "dir");
+            // a.yml (5 bytes), sub, sub/b.txt (10 bytes).
+            assert_eq!(out.0["entry_count"], 3, "{:?}", out.0);
+            assert_eq!(out.0["bytes"], 15, "{:?}", out.0);
+            assert!(n.app("conf/sub/b.txt").exists());
+            assert!(n.helper.sessions().is_empty(), "a dry run needs no lock");
+            // The dry run is the same op as the removal, so what says nothing
+            // was removed is that the tree is still there and the op ran once.
+            let dry = n
+                .helper
+                .logged()
+                .iter()
+                .filter(|c| c.op == "dir.remove_tree")
+                .count();
+            assert_eq!(dry, 1, "one dry run, no removal");
+        }
+
+        /// An entry the dry run refuses is the removal's refusal, listed as
+        /// the helper lists it, and the call is ok.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_tree_with_a_secret_reports_it() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("data")).unwrap();
+            std::fs::write(n.app("data/x"), "x").unwrap();
+            std::fs::write(n.app("data/id_ed25519"), "k").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pretree("data")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["would_refuse"].to_string().contains("secret_name"),
+                "{:?}",
+                out.0
+            );
+            assert!(n.app("data/x").exists() && n.app("data/id_ed25519").exists());
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A preflight is a read: the admin is never asked, not even on this
+        /// server's own project, while the removal itself still asks once.
+        #[tokio::test]
+        async fn file_remove_preflight_never_asks_the_admin() {
+            use approval::elicit::Answer;
+            let Some(mut n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "box4".into(),
+                service: None,
+            });
+            for p in [pre("conf/a.yml"), predir("conf"), pretree("conf")] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_file_remove",
+                    &[Answer::Declined],
+                    n.server.homelab_file_remove(Parameters(p)),
+                )
+                .await;
+                assert!(out.0.get("error").is_none(), "{:?}", out.0);
+                assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            }
+            assert!(n.app("conf/a.yml").exists());
+            // The same call without `preflight` still asks, once.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Declined],
+                n.server
+                    .homelab_file_remove(Parameters(rm("conf/a.yml", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        /// A grant may preflight a file or an empty directory it may remove,
+        /// unasked. The tree preflight is not grantable, so a grant is refused
+        /// it exactly as it is refused the tree; a path outside the grant is
+        /// `forbidden_by_grant`, not a report.
+        #[tokio::test]
+        async fn file_remove_preflight_follows_the_grant() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let g = grant_with(json!({"allow": [{
+                "ops": ["file.remove", "dir.remove", "file.remove_preflight", "dir.remove_preflight"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(pre("conf/a.yml"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove");
+            assert!(n.app("conf/a.yml").exists());
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(predir("conf"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["reason"], "not_empty");
+            // The tree preflight is the operator's, like the tree itself.
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(pretree("conf"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["dir.remove_tree_preflight"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+                .is_err(),
+                "dir.remove_tree_preflight is ungrantable"
+            );
+            // A grant that cannot remove the file cannot preflight it either.
+            let other = grant_with(json!({"allow": [{
+                "ops": ["file.remove"],
+                "target": {"type": "project", "node": "box4", "project": "elsewhere"}}]}));
+            let Json(out) = principal::scope(
+                other,
+                n.server.homelab_file_remove(Parameters(pre("conf/a.yml"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
         }
 
         /// A rename's audit row names both paths, not only the destination.

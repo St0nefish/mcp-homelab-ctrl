@@ -60,7 +60,9 @@ which one before anything is authorized: `homelab_compose_remove` by
 `homelab_file_read` by whether it names a directory (`file.read`,
 `file.list`), `homelab_file_write` and `homelab_file_remove` by `kind`
 (`file.write` / `dir.create`, `file.remove` / `dir.remove`, and
-`dir.remove_tree` for `homelab_file_remove`'s `recursive`),
+`dir.remove_tree` for `homelab_file_remove`'s `recursive`) and, for
+`homelab_file_remove`, by `preflight` (each of its three ops has a
+`…_preflight` key of its own),
 `homelab_dataset_set` by `inherit` (`dataset.set`,
 `dataset.inherit`), `homelab_docker_usage` by `view` (`docker.image_ls`,
 `docker.df`), `homelab_snapshot_create` by whether it names an existing
@@ -630,7 +632,24 @@ and disagree resolve to `required`.
     what is left rather than lose it to an error.
   A removal that reported it changed nothing (a `noop`, or an unheld snapshot
   release) leaves the field out entirely. Tools that read state back say so in
-  their **Returns**; `exists` is not a general field on every result.
+  their **Returns**; `exists` is not a general field on every result. A
+  preflight's `exists` is the target as it stands before anything happens, not
+  a read-back.
+- **Preflight.** A destructive call can be asked what it would do, without
+  doing it: either a `preflight` argument on the tool itself
+  (`homelab_file_remove`, the lifecycle tools) or its own `…_preflight` tool
+  (`homelab_dataset_destroy_preflight`). A preflight changes nothing — no lock,
+  no snapshot, no changelog entry — and asks the admin nothing, so it is a read
+  of the node's state and nothing else. It judges the target exactly as the call
+  would, and a refusal the call would answer with is in the result (a
+  `would_refuse` envelope for `homelab_file_remove`, `blockers` for the destroy
+  preflight, the journal for a lifecycle tool), with the call `ok`: a preflight
+  reports, it does not fail for the thing it is checking. What is refused of the
+  *call* — a malformed request, an op outside a grant, a node that is down — is
+  an error as usual. Each preflight has its own op key, so a grant reaches it
+  only when its rule lists that key; a preflight that would name what a tenant
+  may not list is not grantable at all. A grant's preflight of a tool that
+  declares `reason` still carries one, since the rule is the tool's.
 - **Target resolution:** `service` is resolved across nodes via the same logic
   as `homelab_which`, which returns one match per **container** — every
   container of a multi-service compose project, not just a representative one.
@@ -2171,16 +2190,20 @@ names (restoring from it is manual).
   **Addressing**), `path` (relative to the service directory or root),
   `kind?` (`file` | `dir`, default `file`), `recursive?` (default `false`;
   with `kind: dir` only), `read_sha256?`, `reason?`, `changelog?` (as for
-  `homelab_file_edit`).
+  `homelab_file_edit`), `preflight?` (default `false`, §*Preflight* below).
 - `kind` and `recursive` decide the op: `file` is `file.remove`, `dir` is
-  `dir.remove`, `dir` with `recursive` is `dir.remove_tree`. `read_sha256`
-  with `dir`, and `recursive` with `file`, are `invalid_input`, before
-  anything is resolved. Each is an `always` call, the tool's (§Conventions,
+  `dir.remove`, `dir` with `recursive` is `dir.remove_tree`. Each of the three
+  has a preflight key of its own (`file.remove_preflight`,
+  `dir.remove_preflight`, `dir.remove_tree_preflight`), which `preflight: true`
+  calls instead. `read_sha256` with `dir`, and `recursive` with `file`, are
+  `invalid_input`, before anything is resolved. Each is an `always` call, the
+  tool's (§Conventions,
   *Approval*), never flagged: the server asks once, with any `self_target` or
-  `write_unlisted_path` reason of the call in the same prompt.
+  `write_unlisted_path` reason of the call in the same prompt. A `preflight`
+  call is not one of those: it asks nothing, of the admin or of a grant.
   Tier: write. A grant needs the op of the kind it asks for;
   `dir.remove_tree` is never grantable (a grant's call is
-  `forbidden_by_grant`).
+  `forbidden_by_grant`), and neither is its preflight.
 
 **Removing a file** (kind `file`, op `file.remove`):
 
@@ -2262,14 +2285,56 @@ the helper refuses a tenant role too, `denied` rule `admin_only`):
   `limit_exceeded`.
 - **CLI.** One command per kind, over the same functions: `hlctrl file-remove
   (<service> | --root R) [--node N] --path P [--read-sha256 H] [--reason R]
-  [--yes]` and `hlctrl dir-remove (<service> | --root R) [--node N] --path P
-  [--recursive | -r] [--reason R] [--yes]` (`--recursive` is
+  [--preflight] [--yes]` and `hlctrl dir-remove (<service> | --root R)
+  [--node N] --path P [--recursive | -r] [--reason R] [--preflight] [--yes]`
+  (`--recursive` is
   `dir.remove_tree`, with the same refusals; the CLI is the admin and does no
   dry run first, as nothing asks). Neither asks for a confirmation (the `pre-`
   snapshot makes the removal recoverable), and `--yes` is accepted and
   ignored. Each prints the post-state under the result (`gone`, or a warning
   that the node still has it, or that its state could not be read back);
-  `-o json` carries the same `exists` field.
+  `-o json` carries the same `exists` field. `--preflight` is the tool's
+  preflight, the same function and the same result: the tree preflight is
+  `hlctrl dir-remove --recursive --preflight`. It prints what would happen
+  (`would remove dir <path> on <node> (<size>, mode <mode>, <owner>:<group>)`,
+  or `would do nothing: nothing is at <path>`), then the entries, then the
+  refusal; `-o json` carries the body as the tool returns it, and there is no
+  post-state line, since nothing was removed.
+
+**Preflight** (`preflight: true`, the kind's `…_preflight` op): what the removal
+would do, without doing it. The target is resolved and judged exactly as the
+removal judges it — the same policy, the same floor, the same secret rule — and
+then the preflight reads what the removal reads first: `path.stat` for either
+kind, `dir.list` for an empty-directory removal, and `dir.remove_tree` as a dry
+run for a tree. It takes no project lock, takes no snapshot, asks nothing, writes
+no changelog entry and removes nothing.
+
+- `read_sha256` is not compared: a preflight never reads the file's content, so the
+  token is validated for form (`invalid_input` for anything that is not 64 lowercase
+  hex) and otherwise ignored.
+- A refusal the real call would answer with is in `would_refuse`, in that
+  refusal's own envelope, and the call is `ok`: a preflight reports what would
+  happen, it does not fail for the thing it is checking. A failure of the
+  reading itself, or a refusal of the *call* — a malformed request
+  (`invalid_input`), an op outside the grant (`forbidden_by_grant`), a node that
+  is down (`unreachable`) — is still an error.
+- **Returns:** `{ "node", "path" (absolute), "kind", "exists", "before"?:
+  { "kind", "size", "owner", "group", "mode" }, "entries"?: [absolute paths],
+  "truncated"?, "bytes"?, "entry_count"?, "would": "remove" | "nothing",
+  "would_refuse"? }`. `would` is `nothing` only when nothing is at the path;
+  something that is there but would be refused is `would: "remove"` beside its
+  `would_refuse`. `entries` is the directory's listing as `homelab_file_read`
+  of a directory shows it, same cap and same `truncated`; it is absent for a
+  file, and for a tree, which carries the dry run's `entry_count` and `bytes`
+  instead. A non-empty directory without `recursive` carries the removal's own
+  refusal: `helper`, `kind` `conflict`, `data.reason` `not_empty`. `node` is
+  absent only when the target did not resolve at all, which is what
+  `would_refuse` then says.
+- The tree preflight is the admin's, like the tree removal: it is not grantable,
+  and a grant's call is `forbidden_by_grant`. The other two follow the grant: a
+  grant needs `file.remove_preflight` or `dir.remove_preflight` to ask for them,
+  and what its scope does not cover is refused as an error, not reported in
+  `would_refuse`.
 
 ### `homelab_file_rename`
 
@@ -8775,7 +8840,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
-| `homelab_file_remove` | `file.remove`, `dir.remove`, `dir.remove_tree` | path | yes (`dir.remove_tree`: **no**, operators) |
+| `homelab_file_remove` | `file.remove`, `dir.remove`, `dir.remove_tree`, and their preflights (`file.remove_preflight`, `dir.remove_preflight`, `dir.remove_tree_preflight`) | path | yes (`dir.remove_tree` and its preflight: **no**, operators) |
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |

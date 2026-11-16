@@ -1658,7 +1658,7 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   admits `privileged` (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
   `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only the ops
   `grants.rs` `UNGRANTABLE_OPS` names (`secret.set`, its dry run `secret.check`, the
-  recursive `dir.remove_tree`, the project lifecycles that reach beyond a project, the
+  recursive `dir.remove_tree` and its preflight, the project lifecycles that reach beyond a project, the
   baseline changes) and the grant, sandbox, audit and approval categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.

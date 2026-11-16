@@ -762,7 +762,8 @@ pub enum FileTreeCmd {
     /// through the pre-removal snapshot it prints.
     ///
     /// Takes the project lock and a `pre-` snapshot first, as a write does.
-    /// `--reason` is recorded in the changelog.
+    /// `--reason` is recorded in the changelog. `--preflight` reports what the
+    /// removal would do and changes nothing.
     #[command(name = "file-remove")]
     FileRemove {
         #[command(flatten)]
@@ -777,6 +778,11 @@ pub enum FileTreeCmd {
         /// `file-read`) names.
         #[arg(long)]
         read_sha256: Option<String>,
+        /// Report what the removal would do and change nothing: no lock, no
+        /// snapshot, no changelog entry. A refusal the removal would make is
+        /// reported as `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -828,7 +834,9 @@ pub enum FileTreeCmd {
     /// `--recursive` a directory and everything in it. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
-    /// `--reason` is recorded in the changelog.
+    /// `--reason` is recorded in the changelog. `--preflight` reports what the
+    /// removal would do and changes nothing; with `--recursive` it is the
+    /// tree dry run.
     #[command(name = "dir-remove")]
     DirRemove {
         #[command(flatten)]
@@ -846,6 +854,12 @@ pub enum FileTreeCmd {
         /// nothing. Symlinks are removed as links, never followed.
         #[arg(long, short = 'r')]
         recursive: bool,
+        /// Report what the removal would do and change nothing: no lock, no
+        /// snapshot, no changelog entry. With `--recursive` this is the tree
+        /// dry run, and it reports `entry_count` and `bytes`. A refusal the
+        /// removal would make is reported as `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -2028,6 +2042,32 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
     }
 }
 
+/// `--preflight` for `file-remove` and `dir-remove`: what the removal would
+/// do, from the reads it would do first. Nothing is locked, snapshotted or
+/// logged, and nothing is removed. A refusal the removal itself would answer
+/// with is reported as `would_refuse`; anything else is the command's error.
+async fn remove_preflight(
+    env: &Env<'_>,
+    address: &FileAddress,
+    node: &Option<String>,
+    path: &str,
+    kind: hlctrl_core::files::model::EntryKind,
+    recursive: bool,
+) -> Result<Value> {
+    let pre = match file_target(env, address, path).await {
+        Ok(resolved) => {
+            file_remove::preflight(env.runner.as_ref(), &resolved, kind, recursive).await?
+        }
+        Err(e) => match e.downcast_ref::<HlError>() {
+            Some(hl) if file_remove::removal_refusal(hl).is_some() => {
+                file_remove::Preflight::refused(node.as_deref(), path, kind, hl)
+            }
+            _ => return Err(e),
+        },
+    };
+    Ok(serde_json::to_value(pre)?)
+}
+
 /// [`execute`] for the file removal, rename, directory and compose-baseline commands.
 async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
@@ -2038,10 +2078,23 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             read_sha256,
             reason,
             no_changelog,
+            preflight,
             yes: _,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
-            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
+            let address = file_address(&addr, &node)?;
+            if preflight {
+                return remove_preflight(
+                    env,
+                    &address,
+                    &node,
+                    &path,
+                    hlctrl_core::files::model::EntryKind::File,
+                    false,
+                )
+                .await;
+            }
+            let resolved = file_target(env, &address, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -2112,9 +2165,22 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             recursive,
             reason,
             no_changelog,
+            preflight,
             yes: _,
         } => {
-            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
+            let address = file_address(&addr, &node)?;
+            if preflight {
+                return remove_preflight(
+                    env,
+                    &address,
+                    &node,
+                    &path,
+                    hlctrl_core::files::model::EntryKind::Dir,
+                    recursive,
+                )
+                .await;
+            }
+            let resolved = file_target(env, &address, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -6230,6 +6296,225 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::Locked { .. }), "{e:?}");
+    }
+
+    // ---- `--preflight` -----------------------------------------------------
+    //
+    // A preflight reports what the removal would do, from the reads it would
+    // do first. It opens no lock session, so nothing is locked, snapshotted,
+    // asked or logged, and no removal op runs.
+
+    fn dir_stat() -> Stat {
+        Stat {
+            kind: Kind::Dir,
+            size: 4096,
+            ..stat()
+        }
+    }
+
+    fn list_entry(rel: &str) -> hlctrl_core::priv_client::proto::fs_ops::DirEntry {
+        hlctrl_core::priv_client::proto::fs_ops::DirEntry {
+            rel: rel.into(),
+            kind: Kind::File,
+            size: 4,
+            mtime_ns: 1_700_000_000_500_000_000,
+            uid: Some(1),
+            gid: Some(1),
+            owner: Some("app".into()),
+            group: Some("app".into()),
+            mode: Some(0o100644),
+            nlink: Some(1),
+            symlink_target: None,
+        }
+    }
+
+    #[test]
+    fn preflight_parses_on_both_removals() {
+        assert!(matches!(
+            parse(&["file-remove", "myapp", "--path", "a", "--preflight"]),
+            NodeCmd::FileTree(FileTreeCmd::FileRemove {
+                preflight: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "dir-remove",
+                "myapp",
+                "--path",
+                "d",
+                "--preflight",
+                "--recursive"
+            ]),
+            NodeCmd::FileTree(FileTreeCmd::DirRemove {
+                preflight: true,
+                recursive: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_remove_preflight_reports_the_target_and_touches_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(stat()));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "conf/a.yml",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["kind"], "file", "{out}");
+        assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["exists"], true);
+        assert_eq!(out["before"]["mode"], "0644");
+        assert_eq!(out["before"]["size"], 4);
+        assert_eq!(out["would"], "remove");
+        // Not a removal result: no applied change, no changelog, no read-back.
+        assert!(out.get("applied").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(h.calls_of(Method::FileRemove).is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_remove_preflight_of_a_missing_path_would_do_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such file")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "conf/gone.yml",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exists"], false, "{out}");
+        assert_eq!(out["would"], "nothing");
+        assert!(out.get("before").is_none(), "{out}");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        assert!(h.sessions().is_empty());
+    }
+
+    /// A non-empty directory is the removal's `not_empty`, reported as a
+    /// refusal with the entries beside it, not as a failed command.
+    #[tokio::test]
+    async fn dir_remove_preflight_reports_a_refusal_and_the_entries() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirList, DirListResult, PathStat};
+        let (h, inv) = file_helper();
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::DirRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(dir_stat()));
+        h.on::<DirList, _>(|_| {
+            Ok(DirListResult {
+                entries: vec![list_entry("a.yml")],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-remove", "myapp", "--path", "conf", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["kind"], "dir", "{out}");
+        assert_eq!(out["exists"], true);
+        assert_eq!(out["entries"][0], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["would_refuse"]["error"], "helper");
+        assert_eq!(out["would_refuse"]["kind"], "conflict");
+        assert_eq!(out["would_refuse"]["data"]["reason"], "not_empty");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::DirRemove).is_empty());
+    }
+
+    /// `--recursive --preflight` is the tree removal's dry run: the counts
+    /// come back, the tree stays where it is.
+    #[tokio::test]
+    async fn dir_remove_preflight_of_a_tree_is_the_helpers_dry_run() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirRemoveTree, DirRemoveTreeResult, PathStat,
+        };
+        let (h, inv) = file_helper();
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::DirRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(dir_stat()));
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(p.dry_run, "only the dry run");
+            Ok(DirRemoveTreeResult {
+                entries: 12,
+                bytes: 3456,
+                removed: false,
+                before: Some(dir_stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "dir-remove",
+                "myapp",
+                "--path",
+                "conf",
+                "--recursive",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["entry_count"], 12, "{out}");
+        assert_eq!(out["bytes"], 3456);
+        assert_eq!(out["would"], "remove");
+        assert!(h.sessions().is_empty());
+        let calls = h.calls_of(Method::DirRemoveTree);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["dry_run"], true);
+    }
+
+    /// A target the node's floor refuses is a refusal the preflight reports,
+    /// not a command that fails.
+    #[tokio::test]
+    async fn dir_remove_preflight_reports_a_denied_target() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Denied, "secret path")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "secrets/api.key",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would_refuse"]["error"], "denied", "{out}");
+        assert_eq!(out["exists"], false);
+        assert!(h.sessions().is_empty());
     }
 
     // ---- the read-back after a removal -------------------------------------
