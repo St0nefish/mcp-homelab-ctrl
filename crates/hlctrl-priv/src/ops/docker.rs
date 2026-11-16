@@ -1064,16 +1064,35 @@ pub fn rm_cmd<'a>(
         .map_err(argv_err)
 }
 
+/// Whether `hex` is the suffix a job container's name ends with: exactly
+/// [`JOB_HEX_LEN`] lowercase hex.
+fn is_job_hex(hex: &str) -> bool {
+    hex.len() == JOB_HEX_LEN
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Whether `name` is the job name of `project`'s `service`:
 /// `<project>-<service>-job-` and then exactly [`JOB_HEX_LEN`] lowercase hex.
 fn is_job_name(name: &str, project: &str, service: &str) -> bool {
     let head = format!("{project}-{service}-job-");
-    name.strip_prefix(head.as_str()).is_some_and(|hex| {
-        hex.len() == JOB_HEX_LEN
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    name.strip_prefix(head.as_str()).is_some_and(is_job_hex)
+}
+
+/// Whether `name` is the job name of *some* service of `project`:
+/// `<project>-<service>-job-<16 hex>`, the service's own name in the middle.
+/// `compose.job_start` counts a project's jobs with this, before it knows
+/// which service its next job runs.
+pub fn is_project_job_name(name: &str, project: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{project}-")) else {
+        return false;
+    };
+    // The last `-job-` is the one that matters: a service name may hold `-`.
+    let Some((service, hex)) = rest.rsplit_once("-job-") else {
+        return false;
+    };
+    !service.is_empty() && is_job_hex(hex)
 }
 
 /// `conflict` (reason `not_orphan`): the container is not an orphan, so

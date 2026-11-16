@@ -152,6 +152,63 @@ impl OneshotName {
 
 str_value!(OneshotName);
 
+/// The name `compose.job_start` gives its detached one-off container:
+/// `<project>-<service>-job-<16 hex>`, the suffix drawn from `getrandom`.
+/// Only the helper builds one: the op's `job_id` is those 16 hex, and a
+/// request never names a container for a run. The name is also what
+/// `docker.container_remove` (kind `job`) recognises a job container by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobName {
+    name: String,
+    id: String,
+}
+
+impl JobName {
+    /// A fresh name for a job of `service` in `project`.
+    ///
+    /// # Errors
+    ///
+    /// `internal` when `getrandom` fails.
+    pub fn generate(
+        project: &ProjectName,
+        service: &ServiceName,
+    ) -> Result<Self, crate::proto::error::HelperError> {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd)
+            .map_err(|e| crate::proto::error::HelperError::internal(format!("getrandom: {e}")))?;
+        let id: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self {
+            name: format!("{}-{}-job-{id}", project.as_str(), service.as_str()),
+            id,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    /// The 16 hex characters the name ends with: the op's `job_id`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+str_value!(JobName);
+
+/// `docker ps --filter` value for a container name: one element, `name=<n>`.
+/// Docker matches it as a substring of the name, so a caller that wants one
+/// exact name picks it out of the rows. The name here is always the helper's
+/// own (`compose.job_start`'s [`JobName`]), never a request's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameFilter<'a>(pub &'a str);
+
+impl Sealed for NameFilter<'_> {}
+impl ArgValue for NameFilter<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Owned(OsString::from(format!("name={}", self.0)))
+    }
+}
+
 /// `docker ps --filter` value for a compose label: one element,
 /// `label=com.docker.compose.project=<p>` or `…service=<s>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +365,32 @@ mod tests {
         );
         let u = UntilHours(PruneHours::parse(24).unwrap());
         assert_eq!(u.to_arg(), OsStr::new("until=24h"));
+        let n = NameFilter("web-web-job-0123456789abcdef");
+        assert_eq!(n.to_arg(), OsStr::new("name=web-web-job-0123456789abcdef"));
+    }
+
+    /// A job name is `<project>-<service>-job-<16 lowercase hex>`, and its
+    /// `id` is exactly the suffix the name ends with. Two are never equal.
+    #[test]
+    fn job_names() {
+        let p = ProjectName::parse("web").unwrap();
+        let s = ServiceName::parse("worker").unwrap();
+        let a = JobName::generate(&p, &s).unwrap();
+        let b = JobName::generate(&p, &s).unwrap();
+        let head = "web-worker-job-";
+        for n in [&a, &b] {
+            let text = n.as_str();
+            let suffix = text.strip_prefix(head).expect(text);
+            assert_eq!(suffix.len(), 16, "{n:?}");
+            assert_eq!(n.id(), suffix);
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                "{n:?}"
+            );
+        }
+        assert_ne!(a, b);
     }
 
     #[test]

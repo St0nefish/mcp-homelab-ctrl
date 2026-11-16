@@ -2852,6 +2852,58 @@ pub struct OneshotResult {
     pub container_left: bool,
 }
 
+/// `compose.job_start` (§10.5.1, §11.10): start one argv in a new container
+/// of one compose service and leave it (`docker compose run -d`), so a
+/// long-running job is not bounded by the call that started it. The reply is
+/// the job's identity, not its output: the container's logs and exit code
+/// are read afterwards with `docker.logs` and `docker.container_detail`,
+/// and the container is removed by `docker.container_remove` (kind `job`).
+pub struct ComposeJobStart;
+
+impl Op for ComposeJobStart {
+    const METHOD: Method = Method::ComposeJobStart;
+    type Params = ComposeJobStartParams;
+    type Result = JobStartResult;
+}
+
+/// How many job containers one project may have, running or not.
+pub const JOB_MAX: usize = 16;
+
+/// `compose.job_start`'s request. The service is a lookup key into the
+/// project's own rendered services; every flag of the run is the op's own,
+/// and the container's name is the helper's, never the request's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComposeJobStartParams {
+    pub project: ProjectName,
+    pub service: ServiceName,
+    /// 1..=[`EXEC_ARGV_MAX`] elements (checked by the handler).
+    pub argv: Vec<ExecArg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<ExecUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<ExecWorkdir>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// `compose.job_start`'s result: the job the run started, as the helper
+/// named it and as docker lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct JobStartResult {
+    /// The 16 lowercase hex the container's name ends with: the handle a
+    /// later call names the job by.
+    pub job_id: String,
+    /// The container's name: `<project>-<service>-job-<job_id>`.
+    pub container: String,
+    /// The project the service belongs to.
+    pub project: String,
+    /// The service the job runs.
+    pub service: String,
+}
+
 /// `compose.networks`: the project's top-level networks as compose renders
 /// them (every profile enabled), each beside the live docker network of
 /// that name. Reads only; the admin's alone (`denied`, rule `admin_only`,
@@ -3760,6 +3812,79 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<OneshotResult>(serde_json::to_value(left).unwrap()).unwrap(),
             left
+        );
+    }
+
+    /// `compose.job_start` takes exactly its typed fields: no flag of
+    /// `docker compose run` beyond them is representable, and a request
+    /// never names the container.
+    #[test]
+    fn job_start_params_are_closed_and_validated_on_decode() {
+        let base = json!({"project": "web", "service": "web", "argv": ["id"], "role": "admin"});
+        let p: ComposeJobStartParams = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!((p.user.as_ref(), p.workdir.as_ref()), (None, None));
+        assert_eq!(serde_json::to_value(&p).unwrap(), base);
+        let full = json!({"project": "web", "service": "web", "argv": ["id"],
+                          "user": "www-data", "workdir": "/app", "role": "admin"});
+        let p: ComposeJobStartParams = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(p.user.as_ref().unwrap().as_str(), "www-data");
+        assert_eq!(p.workdir.as_ref().unwrap().as_str(), "/app");
+        assert_eq!(serde_json::to_value(&p).unwrap(), full);
+        for (k, v) in [
+            ("tty", json!(true)),
+            ("stdin", json!(true)),
+            ("env", json!(["A=1"])),
+            ("volumes", json!(["/:/h"])),
+            ("ports", json!(["80:80"])),
+            ("entrypoint", json!("sh")),
+            ("privileged", json!(true)),
+            ("name", json!("x")),
+            ("container", json!("web-1")),
+            ("rm", json!(true)),
+            ("detach", json!(true)),
+            ("timeout_secs", json!(5)),
+            ("max_output_bytes", json!(10)),
+            ("argv", json!(["a".repeat(4097)])),
+            ("argv", json!([""])),
+            ("user", json!("-u")),
+            ("workdir", json!("app")),
+        ] {
+            let mut bad = base.clone();
+            bad[k] = v;
+            assert!(
+                serde_json::from_value::<ComposeJobStartParams>(bad).is_err(),
+                "{k}"
+            );
+        }
+        let mut no_role = base.clone();
+        no_role.as_object_mut().unwrap().remove("role");
+        let e =
+            crate::proto::ops::parse_params::<ComposeJobStartParams>(no_role.as_object().cloned())
+                .unwrap_err();
+        assert_eq!(e.kind, crate::proto::error::ErrorKind::Schema);
+        assert_eq!(e.data["field"], json!("role"), "{e:?}");
+    }
+
+    #[test]
+    fn job_start_result_round_trips() {
+        let r = JobStartResult {
+            job_id: "0123456789abcdef".into(),
+            container: "web-web-job-0123456789abcdef".into(),
+            project: "web".into(),
+            service: "web".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({
+                "job_id": "0123456789abcdef",
+                "container": "web-web-job-0123456789abcdef",
+                "project": "web",
+                "service": "web",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<JobStartResult>(serde_json::to_value(&r).unwrap()).unwrap(),
+            r
         );
     }
 

@@ -67,7 +67,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
 case "$1" in
-ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *\"mounts\"*) cat "$T/fx/volume_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
+ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *\"mounts\"*) cat "$T/fx/volume_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *name=*) if [ -e "$T/fx/ps_none" ]; then exit 0; fi; n=; for a in "$@"; do case "$a" in name=*) n=${a#name=} ;; esac; done; printf '{"id":"@JOBID@","names":"%s","state":"exited","status":"Exited (0)","image":"nginx","ports":"","project":"web","service":"web","working_dir":"","config_files":"","created":"2024-05-01 10:20:30 +0200 CEST"}\n' "$n" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -143,6 +143,12 @@ compose)
     *' leak') cat "$T/fx/leak.out"; printf 'e %s\n' "$(cat "$T/fx/leak.out")" >&2; exit 0 ;;
     *) printf 'out\n'; printf 'err\n' >&2; exit 4 ;;
     esac ;;
+  # A detached run answers with the container it started, the way
+  # `docker compose run -d` does, and says nothing of the job itself.
+  *" run -d "*)
+    if [ -e "$T/fx/run_d.fail" ]; then echo 'Error: no such image: nginx' >&2; exit 125; fi
+    n=; prev=; for a in "$@"; do if [ "$prev" = "--name" ]; then n=$a; fi; prev=$a; done
+    printf '%s\n' "$n" ;;
   *) printf '{"status":"ok"}\n'; if [ -e "$T/fx/run.out" ]; then cat "$T/fx/run.out"; cat "$T/fx/run.out" >&2; fi; secret; printf 'progress\n' >&2 ;;
   esac ;;
 esac
@@ -219,7 +225,8 @@ impl Fx {
         let r = root.display().to_string();
         let script = root.join("bin/docker");
         // Not `std::fs::write`: see `write_script` (ETXTBSY under parallel tests).
-        crate::exec::testing::write_script(&script, &SCRIPT.replace("@T@", &r));
+        let script_body = SCRIPT.replace("@T@", &r).replace("@JOBID@", &id('a'));
+        crate::exec::testing::write_script(&script, &script_body);
 
         let fx =
             |name: &str, body: String| std::fs::write(root.join("fx").join(name), body).unwrap();
@@ -3027,6 +3034,403 @@ fn oneshot_holds_the_project_lock_while_it_runs() {
     assert_eq!(held["key"]["kind"], "project");
     assert_eq!(held["mode"], "ex");
     assert_eq!(ok(&h.join().unwrap())["timed_out"], true);
+}
+
+// ---------------------------------------------------------------------------
+// compose.job_start
+// ---------------------------------------------------------------------------
+
+/// The detached `run` invocations among the fake docker's runs.
+fn job_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| {
+            r.argv[0] == "compose"
+                && r.argv.contains(&"run".to_string())
+                && r.argv.contains(&"-d".to_string())
+        })
+        .collect()
+}
+
+/// The `--name` a `compose.job_start` run was given.
+fn job_name(run: &Run) -> String {
+    let i = run.argv.iter().position(|a| a == "--name").expect("--name");
+    run.argv[i + 1].clone()
+}
+
+/// The `docker ps -a --filter label=…` rows the job cap counts: `jobs` job
+/// containers of project `web`, `others` of its containers that are not
+/// one-offs, and always one one-off whose name is not a job name.
+fn job_ps(fx: &Fx, jobs: usize, others: usize) {
+    let row = |names: &str, oneoff: &str| {
+        format!(
+            r#"{{"names":"{names}","image":"nginx","service":"web","oneoff":"{oneoff}","config_hash":"h"}}"#
+        )
+    };
+    let mut body = String::new();
+    for i in 0..jobs {
+        body.push_str(&row(&format!("web-web-job-{i:016x}"), "True"));
+        body.push('\n');
+    }
+    for i in 0..others {
+        body.push_str(&row(&format!("web-web-{}", i + 1), "False"));
+        body.push('\n');
+    }
+    body.push_str(&row("web-web-run-1", "True"));
+    body.push('\n');
+    std::fs::write(fx.path("fx/hash_ps.out"), body).unwrap();
+}
+
+/// The argv is `compose.oneshot`'s with `-d` where the one-shot has `--rm`,
+/// the container is named by the helper, the call carries none of the job's
+/// output, and nothing is removed.
+#[test]
+fn job_start_runs_the_service_detached_and_names_the_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (out, err, r) = fx.call_in(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id", "--", "-u"],
+               "user": "www-data", "workdir": "/app"}),
+        None,
+    );
+    assert!(out.is_empty() && err.is_empty(), "{out:?} {err:?}");
+    let runs = job_runs(&fx);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let name = job_name(&runs[0]);
+    // The name is the one `docker.container_remove` (kind `job`) removes.
+    assert!(super::is_job_name(&name, "web", "web"), "{name}");
+    let id = name.strip_prefix("web-web-job-").expect(&name).to_string();
+    assert_eq!(id.len(), 16, "{name}");
+    assert_eq!(
+        ok(&r),
+        &json!({"job_id": id, "container": name, "project": "web", "service": "web"}),
+        "{r}"
+    );
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "-d",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &name,
+        "-u",
+        "www-data",
+        "-w",
+        "/app",
+        "--",
+        "web",
+        "id",
+        "--",
+        "-u",
+    ]));
+    assert_eq!(runs[0].argv, want);
+    assert_eq!(runs[0].cwd, fx.path("apps/web").display().to_string());
+    // The config was rendered and judged first; nothing else ran, and the
+    // container is left where it is.
+    assert!(
+        fx.runs()
+            .iter()
+            .any(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "rm"));
+
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["true"]}),
+        None,
+    );
+    let runs = job_runs(&fx);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    // A second job is a second container, with a name of its own.
+    let name2 = job_name(run);
+    assert_ne!(name2, name);
+    let id2 = name2
+        .strip_prefix("web-web-job-")
+        .expect(&name2)
+        .to_string();
+    assert_eq!(ok(&r)["job_id"], id2.as_str(), "{r}");
+    assert_ne!(ok(&r)["job_id"], id.as_str(), "{r}");
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "-d",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &name2,
+        "--",
+        "web",
+        "true",
+    ]));
+    assert_eq!(run.argv, want);
+    // No `--rm` anywhere: the container stays so its logs can be read.
+    assert!(!run.argv.iter().any(|a| a == "--rm"), "{run:?}");
+    let at = |w: &str| run.argv.iter().position(|a| a == w).unwrap();
+    let before_service = &run.argv[at("run")..at("--")];
+    for flag in [
+        "-v",
+        "--volume",
+        "-p",
+        "--publish",
+        "-P",
+        "--service-ports",
+        "--cap-add",
+        "--entrypoint",
+        "--build",
+        "-l",
+        "--label",
+        "-e",
+        "--env",
+        "--env-file",
+        "-t",
+        "--tty",
+        "--privileged",
+        "-i",
+        "--rm",
+    ] {
+        assert!(
+            !before_service.iter().any(|a| a == flag),
+            "{flag} in {run:?}"
+        );
+    }
+}
+
+#[test]
+fn job_start_refuses_bad_input_before_anything_runs() {
+    let Some(fx) = Fx::new() else { return };
+    let many: Vec<String> = (0..65).map(|i| format!("a{i}")).collect();
+    for params in [
+        json!({"project": "web", "service": "web", "argv": []}),
+        json!({"project": "web", "service": "web", "argv": many}),
+        json!({"project": "web", "service": "web", "argv": ["a".repeat(4097)]}),
+        json!({"project": "web", "service": "web", "argv": [""]}),
+        json!({"project": "web", "service": "-web", "argv": ["x"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "user": "-u"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "workdir": "app"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "tty": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "stdin": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "env": ["A=1"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "volumes": ["/:/h"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "entrypoint": "sh"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "name": "n"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "detach": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "rm": false}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "timeout_secs": 5}),
+    ] {
+        fx.clear_log();
+        let r = fx.call("compose.job_start", params.clone());
+        assert_eq!(err_kind(&r), "schema", "{params}: {r}");
+        assert!(fx.runs().is_empty(), "{params}: docker ran");
+    }
+}
+
+#[test]
+fn job_start_of_an_unknown_project_or_service_is_not_found() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for (project, service) in [("nope", "web"), ("web", "nope")] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.job_start",
+            json!({"project": project, "service": service, "argv": ["id"]}),
+        );
+        assert_eq!(err_kind(&r), "not_found", "{project}/{service}: {r}");
+        assert!(job_runs(&fx).is_empty(), "{project}/{service}");
+    }
+}
+
+/// At most [`JOB_MAX`] job containers per project, counted under the lock the
+/// start takes: the 17th is `conflict` (`too_many_jobs`) and runs nothing.
+/// Ordinary containers, and one-offs that are not job names, do not count.
+#[test]
+fn job_start_caps_a_project_at_its_job_containers() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let params = json!({"project": "web", "service": "web", "argv": ["true"]});
+    job_ps(&fx, 15, 20);
+    fx.clear_log();
+    let r = fx.call("compose.job_start", params.clone());
+    assert_eq!(ok(&r)["service"], "web", "{r}");
+    assert_eq!(job_runs(&fx).len(), 1, "{:?}", fx.runs());
+
+    job_ps(&fx, 16, 0);
+    fx.clear_log();
+    let r = fx.call("compose.job_start", params);
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "too_many_jobs");
+    assert_eq!(r["error"]["data"]["target"], "web");
+    assert!(job_runs(&fx).is_empty(), "{:?}", fx.runs());
+}
+
+/// A tenant starts a job only in its own projects.
+#[test]
+fn job_start_confines_a_tenant_to_its_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    for role in [tenant(&["other"], true), tenant(&[], true)] {
+        fx.clear_log();
+        let (_, _, r) = fx.call_in("compose.job_start", as_role(params.clone(), &role), None);
+        assert_eq!(err_kind(&r), "denied", "{role}: {r}");
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+        assert_eq!(r["error"]["data"]["target"], "web");
+        assert!(fx.runs().is_empty(), "{role}: {:?}", fx.runs());
+    }
+    for role in [tenant(&["web"], false), admin()] {
+        let (_, _, r) = fx.call_in("compose.job_start", as_role(params.clone(), &role), None);
+        assert!(r.get("result").is_some(), "{role}: {r}");
+    }
+}
+
+/// The same bind and capability checks `compose.oneshot` makes: a tenant is
+/// refused the render, an admin is not, and a tenant whose allowance admits
+/// a privileged service but not `exec_privileged` is refused the job.
+#[test]
+fn job_start_with_a_bad_bind_or_capability_runs_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    fx.set_config(config_json(&root, "/etc"));
+    let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(r["error"]["data"]["violations"][0]["rule"], "not_allowed");
+    assert!(job_runs(&fx).is_empty());
+    // The admin runs it.
+    let r = fx.call_as("compose.job_start", params.clone(), &admin());
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(job_runs(&fx).len(), 1);
+
+    fx.clear_log();
+    let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+    cfg["services"]["web"]["privileged"] = json!(true);
+    fx.set_config(cfg.to_string());
+    let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(
+        r["error"]["data"]["violations"][0]["rule"],
+        "capability:privileged"
+    );
+    assert!(job_runs(&fx).is_empty());
+    // A tenant whose allowance names `privileged` is past the check (and
+    // then refused the job in a privileged service, which it was not
+    // granted).
+    let holder = tenant_holding(&["web"], json!({"privileged": true}));
+    let r = fx.call_as("compose.job_start", params, &holder);
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+    assert!(job_runs(&fx).is_empty());
+}
+
+/// A privileged service, or one on the host's network, is still a privileged
+/// container for a job: the same roles that `compose.oneshot` admits are
+/// admitted here, and a job records no baseline either way.
+#[test]
+fn job_start_of_a_privileged_service_follows_the_role() {
+    let cases: [(Value, &str, Value); 3] = [
+        (json!({"privileged": true}), "privileged", json!(true)),
+        (json!({"host_network": true}), "network_mode", json!("host")),
+        (
+            json!({"privileged": true}),
+            "post_start",
+            json!([{"command": ["true"], "privileged": true}]),
+        ),
+    ];
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    for (field, key, value) in cases {
+        let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+        cfg["services"]["web"][key] = value;
+        fx.set_config(cfg.to_string());
+        let holds = |exec_privileged: bool| {
+            tenant_allowance(
+                &["web"],
+                json!({"all": field.clone(), "exec_privileged": exec_privileged}),
+            )
+        };
+        fx.clear_log();
+        let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+        assert_eq!(err_kind(&r), "bind_denied", "{key}: {r}");
+        assert!(job_runs(&fx).is_empty());
+        let r = fx.call_as("compose.job_start", params.clone(), &holds(false));
+        assert_eq!(err_kind(&r), "denied", "{key}: {r}");
+        assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+        assert!(job_runs(&fx).is_empty());
+        for role in [holds(true), admin()] {
+            let r = fx.call_as("compose.job_start", params.clone(), &role);
+            assert!(r.get("result").is_some(), "{key} {role}: {r}");
+            assert!(fx.record().is_none(), "{key} {role}: a job left a record");
+        }
+    }
+}
+
+/// The run is checked: a `docker compose run -d` that answers with success
+/// and leaves no container of the name the helper gave is an internal error,
+/// not a job that was started.
+#[test]
+fn job_start_reports_a_run_that_left_no_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/ps_none"), "").unwrap();
+    let r = fx.call(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "job_not_found");
+    let name = job_name(&job_runs(&fx)[0]);
+    assert_eq!(r["error"]["data"]["target"], name.as_str(), "{r}");
+}
+
+/// Compose's own refusal is `command_failed` with its stderr; the container
+/// is not looked for, because there is none.
+#[test]
+fn job_start_reports_what_compose_refuses() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/run_d.fail"), "").unwrap();
+    let r = fx.call(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        r["error"]["data"]["stderr"], "Error: no such image: nginx\n",
+        "{r}"
+    );
+    assert!(
+        fx.runs()
+            .iter()
+            .all(|r| !r.argv.iter().any(|a| a.starts_with("name="))),
+        "{:?}",
+        fx.runs()
+    );
 }
 
 #[test]

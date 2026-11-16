@@ -745,7 +745,7 @@ shape see an op schema mismatch.
   `docker.container_inspect`, `docker.container_detail`, `docker.networks`, `docker.volumes`,
   `docker.container_labels` and `docker.network_remove`; `docker.volume_ls`,
   `docker.volume_remove`, `docker.container_remove` and `docker.copy_in`; `compose.config`, `compose.run`,
-  `compose.build`, `compose.oneshot`, `compose.ps`, `compose.baseline`, `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove`, `compose.drift` and `compose.networks`; the `zfs.*` mutations (with
+  `compose.build`, `compose.oneshot`, `compose.job_start`, `compose.ps`, `compose.baseline`, `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove`, `compose.drift` and `compose.networks`; the `zfs.*` mutations (with
   `zfs.destroy_keys` and `zfs.rename_keys`) and `zfs.diff` and `zfs.resolve_path`; the `btrfs.*`
   mutations (with `btrfs.snapshots` and `btrfs.destroy_preflight`, which share their params) and
   `btrfs.usage`, `btrfs.subvolumes` and `btrfs.subvolume_show`; `proc.mount_holders`,
@@ -819,7 +819,7 @@ shape see an op schema mismatch.
     `admin_only`); a tenant's run reads it as the ceiling and never changes it;
   - `stale_container` on `start`/`restart` (`ops::compose::refuse_stale`;
     `docs/operation-safety-architecture.md` §8.5): tenant only;
-  - exec and one-shots into a privileged container (§10.5, §10.5.1, §10.6): an admin runs
+  - exec and one-shots into a privileged container (§10.5, §10.5.1, §10.5.2, §10.6): an admin runs
     them; a tenant needs `exec_privileged`;
   - `docker.exec`, `docker.logs`, `docker.container_inspect`, `docker.container_detail`,
     `docker.container_remove`,
@@ -1651,7 +1651,7 @@ No op returns a secret value, for either role. One set per op, built in
   outside every policy root has no `secrets/` of its own: the admin gets the node-wide set
   for it. **The node-wide set is the admin's alone**: a tenant is refused the op
   (`denied`, rule `tenant_scope`). The admin's compose ops (`compose.config`, `compose.run`,
-  `compose.build`, `compose.oneshot`) add, in full, every `env_file`, include `env_file` and
+  `compose.build`, `compose.oneshot`, `compose.job_start`) add, in full, every `env_file`, include `env_file` and
   `.env` the project's compose files name in another directory's `secrets/`
   (`Secrets::compose_read`), since compose's own errors can quote a line of them; a tenant's
   add only what the project's containers hold of those files (`Secrets::compose_delivered`),
@@ -1778,7 +1778,7 @@ and `ProjectName` stays the type of compose project resolution (§10.1) only.
 |---|---|
 | Path mutation inside a project directory (`<root with projects=true>/<project>/…`) | EX `project(<project>)` |
 | Path mutation outside any project directory | None (the CAS still applies) |
-| `compose.run` (every verb), `compose.build`, `compose.oneshot` | EX `project(p)` |
+| `compose.run` (every verb), `compose.build`, `compose.oneshot`, `compose.job_start` | EX `project(p)` |
 | `compose.config` | SH `project(p)` |
 | `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove` | EX `project(p)` |
 | Dataset op that is EX on target `D` (set, inherit, share, destroy_snapshot, release_hold) | EX `D`, SH every proper ancestor of `D` |
@@ -2559,11 +2559,46 @@ $DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>�
   `not_found` from docker counts as removed). A run that ended on its own is removed by
   compose (`--rm`).
 
+### 10.5.2 `compose.job_start`
+
+The detached form of §10.5.1: a job that outlives the call that started it. Argv, cwd
+`<fd:dir>` (§6.5), after the pre-check, the service resolution of §10.1, the render and the
+bind and capability checks of `compose.run up` (§10.2, §10.10), all under EX `project(p)`
+held for the run — and, under that same lock, the job cap below:
+
+```text
+$DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>…] run -d
+  --no-deps -T --pull never --name <p>-<service>-job-<16 hex> [-u <user>] [-w <workdir>]
+  -- <service> <argv…>
+```
+
+- The same `service`, `argv`, `user` and `workdir` as §10.5.1, and the same refusals
+  (`not_found`, `bind_denied`, `validation_failed`, `denied` `exec_into_privileged`); an
+  admin is judged by the floor only, exactly as there.
+- `-d` where the one-shot has `--rm`, and nothing else changes: every flag is still a static
+  fragment, so no volume, port, env, env file, entrypoint, label, build, TTY or privilege
+  flag is representable, and `--name` is the helper's own
+  (`docker::args::JobName`, 8 bytes from `getrandom`), never a request's.
+- **Cap.** At most 16 job containers per project, running or not: the containers of the
+  project's `docker ps -a` listing whose `com.docker.compose.oneoff` is `True` and whose
+  name is `<p>-<service>-job-<16 hex>`. The count is taken under the EX lock the start
+  takes, so two starts cannot both pass it; past it the op is `conflict`
+  (reason `too_many_jobs`) and nothing runs.
+- **No `--rm`.** The container stays after it exits, so its logs and exit code are read
+  afterwards (`docker.logs`, `docker.container_detail`) and it is removed by
+  `docker.container_remove` kind `job` (§11.9), which recognises exactly this name.
+- The client returns once the container is created and started, so nothing is streamed and
+  nothing is killed on a timeout: the reply is `{job_id, container, project, service}`,
+  `job_id` the 16 hex the name ends with. Compose's own failure is `command_failed` with its
+  stderr (scrubbed, §8.2). The helper then lists the container by that exact name
+  (`docker ps -a --filter name=<name>`); a run that reported success without leaving it is
+  `internal` (reason `job_not_found`).
+
 ### 10.6 What "privileged" means
 
 One predicate (`privilege::PrivilegeFacts::is_privileged`, `crates/hlctrl-priv/src/privilege.rs`,
 shared with the controller) says whether a container is root-equivalent on the host. It
-decides a **tenant's** exec and one-shot (§10.5, §10.5.1), which are refused a privileged
+decides a **tenant's** exec, one-shot and job (§10.5, §10.5.1, §10.5.2), which are refused a privileged
 target unless the allowance has `exec_privileged`. For an **admin** the helper refuses
 nothing; the same answer (`docker.container_inspect`'s `privileged`) is what the server's
 `exec_privileged` approval trigger reads before it asks the owner. A container is privileged
@@ -2810,13 +2845,15 @@ The server's `shared` section refuses a key by this same definition
 own but widens every tenant at once.
 
 **Lifecycle** (`ops::compose::prepare`, for the runs that judge the render: `compose.run`
-`up`, `rebuild`, `start`, `restart`, `compose.build` and `compose.oneshot`).
+`up`, `rebuild`, `start`, `restart`, `compose.build`, `compose.oneshot` and
+`compose.job_start`).
 
 - A tenant's record is read first. The pre-check (§10.2 step 1) is decided with its
   items minus the elevated ones (`Baseline::provisional`), which need the render.
 - **Admin:** after the full check admits a run that deploys the render (`up`, `rebuild`
-  and `compose.build`; `start` and `restart` run the containers that exist, and a
-  `compose.oneshot` container is removed when its command ends, so those record nothing)
+  and `compose.build`; `start` and `restart` run the containers that exist, a
+  `compose.oneshot` container is removed when its command ends, and a `compose.job_start`
+  container is a one-off, which a seed skips, so those record nothing)
   and before the verb (R11), the record gets the render's items
   (`baseline::admin_record`): every item of an
   OutOfScope finding of the pre-check and the full check, per service and per project. A
@@ -3372,7 +3409,8 @@ container that exits between the two is left out; docker being absent is
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}`; `report_shared?: AllowanceFields` (report only: an item it would admit, matched as a tenant allowance is, is `in_shared`; it admits nothing) | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule, written?, detail?}], items: [{service?, item: Item, elevated, rule, status: in_baseline\|in_allowance\|in_shared\|new}], refusals: [BindViolation], baseline: recorded\|seeded\|none, depends_on?: {service: [service]}, redactions?}`; `depends_on` is each rendered service's dependencies, every `depends_on` edge, what a run naming services deploys besides them; `rule` is the rule that allowed or refused the path (§10.3). The project renders with every profile it declares enabled (`config --profiles`). `items` holds every out-of-scope item of the render once per service, `elevated` from `baseline::item::elevated`, its status the first of: the baseline holds it (§10.11), the tenant's allowance admits it, `report_shared` would, nothing does (an item several entries name takes the least admitted). `refusals` is what a run by this role would refuse. When the pre-check refuses, compose is not run: `ok` is false, `host_paths` and `refusals` hold the pre-check's verdicts, and `baseline` is `none` unless a record was read | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --profiles`, then `… --profile <each> config --format json`, cwd `<fd:dir>` (§6.5); with no record, the seed's `docker ps -a` and `docker inspect` (§10.11). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up`, `rebuild`, `start` and `restart`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target check stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`): a tenant is refused (`self_target`), an admin is asked once (approval trigger `self_target`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (needs Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
-| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target check stays on the controller, as for `compose.run` |
+| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target check stays on the controller, as for `compose.run`. Its detached form, which leaves its container behind, is `compose.job_start` (§10.5.2) |
+| `compose.job_start` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?` | `{job_id, container, project, service}` | EX P (own) | - | none yet | §10.5.2 | `compose.oneshot`'s detached form: the same pre-check, service resolution, bind check and capability check of `compose.run` `up`, and the same privileged judgement of the rendered service for a tenant without `exec_privileged` (an admin is judged by the floor only); a refusal is `bind_denied`, `validation_failed`, `denied` or `not_found`, and nothing runs. Before the run, under the same EX lock: at most 16 job containers per project (`conflict`, reason `too_many_jobs`), counted as the project's one-offs whose name is `<project>-<service>-job-<16 hex>`. The run is `docker compose run -d` (no `--rm`: the container stays for `docker.logs`, `docker.container_detail` and `docker.container_remove` kind `job`), so nothing is streamed and the job outlives the call; compose's own failure is `command_failed` with its scrubbed stderr, and a run that left no container of the name the helper gave is `internal` (`job_not_found`). A tenant only for its own projects (`tenant_scope`) |
 | `compose.baseline` | `project` | `{exists, origin: admin_run\|seed, updated?, project_items: [Item], services: {<svc>: {definition_digest?, built, items: [{item: Item, elevated}]}}}`. With no record, `exists` is false and the view is a seed preview of the running containers (origin `seed`, no `updated`, no elevated item) | SH P | - | `compose_baseline::baseline` (`crates/hlctrl-core/src/compose_baseline.rs`), via `homelab_compose_baseline` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-baseline` (`crates/hlctrl-cli/src/node_cmds.rs`) | `docker ps -a` and `docker inspect --type container --format BASELINE_FORMAT -- <id>` per container of the project, for a preview only | Read (§10.11). A tenant only for one of its projects (`tenant_scope`); an unreadable record is `conflict` (`baseline_unreadable`) for either role |
 | `compose.baseline_add` | `project`; `items: [{service?: ServiceName, item: Item}]` (1..=256); `dry_run?` | `{created, added, changes: [BaselineChange]}`: `created` when no readable record existed (one was seeded, then the items added), `added` the items the record did not already admit | EX P (own) | - | `compose_baseline::add` (`crates/hlctrl-core/src/compose_baseline.rs`), through `PrivClient::compose_baseline_add`, from the server's approval flow once the owner approved items (or trusted automation's would-be ask was audited `approved_upstream`), and as `homelab_compose_baseline_add` and `hlctrl compose-baseline-add` (`compose_baseline::add_item`) | `$DOCKER compose … config --profiles` and the render with every profile; with no record, the seed's `docker ps -a` and `docker inspect` | Write (§10.11). Admin only (the server sends it with the admin role): a tenant is `denied` (`admin_only`) before anything is read. Items are checked first (`schema`); a service the render does not define is `not_found`; a project that does not render is `validation_failed`. Union by coverage, origin `admin_run`; an elevated item pins its service by the render's definition digest |
 | `compose.baseline_set` | `project`; `service: ServiceName`; `dry_run?` | `{created, changes: [BaselineChange]}` | EX P (own) | - | `compose_baseline::set` (`crates/hlctrl-core/src/compose_baseline.rs`), via `homelab_compose_baseline_set` (`crates/hlctrl-mcp/src/baseline_change.rs`) and `hlctrl compose-baseline-set` (`crates/hlctrl-cli/src/node_cmds.rs`) | the pre-check and full check of `compose.run` `up` (`compose config --profiles`, the render with every profile); with no record, the seed's `docker ps -a` and `docker inspect` | Write (§10.11). Admin only: a tenant is `denied` (`admin_only`) before anything is read. The service's entry becomes the render's items for it; a service the project does not define is `not_found`, a project that does not render `validation_failed`, a refused render `bind_denied`. Origin `admin_run`; nothing is written when the record already is as asked or with `dry_run` |

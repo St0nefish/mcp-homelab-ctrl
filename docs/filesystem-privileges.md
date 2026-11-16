@@ -438,7 +438,9 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   commands are two argvs the helper runs inside containers, never on the host:
   `docker.exec` (`homelab_docker_exec`) in a container it resolved, and
   `compose.oneshot` (`homelab_compose_run`) in a new container of a compose service it
-  resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
+  resolved (`docker compose run --rm`); `compose.job_start` starts the same container
+  detached (`docker compose run -d`), for a job that outlives the call. Neither needs a
+  privilege beyond the `docker`
   calls the helper already makes as root. What the command can reach is the container's: in a privileged
   container that is root on the node. The caller's role decides whether the helper execs
   into one: for an admin it does (the server asks the owner first, trigger
@@ -475,6 +477,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
   removes the one-off container by the name it gave it (`docker rm -f`).
+- `compose.job_start` is that one-shot detached (`docker compose run -d`): the same reads,
+  the same judgements and the same lock, plus a count of the project's job containers
+  (`docker ps -a` of its one-offs, at most 16) taken under that lock before the run. It
+  streams nothing — the call ends once the container is created and started — and leaves the
+  container behind, so its logs and exit code are read afterwards and `docker.container_remove`
+  removes it. A refusal of the render runs nothing, as for the one-shot.
 - `docker.copy_in` writes one caller-supplied file into a running container. It needs no
   privilege beyond the `docker` calls the helper already makes as root: the bytes travel as
   the op's input stream (capped at `STREAM_IN_COPY`), are held in memory only for the call,
