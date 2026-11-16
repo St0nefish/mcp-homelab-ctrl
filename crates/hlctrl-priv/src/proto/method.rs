@@ -126,6 +126,7 @@ methods! {
     DockerNetworkRemove => "docker.network_remove",
     DockerVolumeLs => "docker.volume_ls",
     DockerVolumeRemove => "docker.volume_remove",
+    DockerContainerRemove => "docker.container_remove",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -248,6 +249,7 @@ impl Method {
             | Method::DockerImagePrune
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
+            | Method::DockerContainerRemove
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
@@ -328,6 +330,7 @@ impl Method {
             | Method::DockerContainerLabels
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
+            | Method::DockerContainerRemove
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
@@ -448,6 +451,7 @@ mod tests {
             Method::NfsdUnlockFilesystem,
             Method::DockerExec,
             Method::DockerImagePrune,
+            Method::DockerContainerRemove,
             Method::ComposeRun,
             Method::ComposeBuild,
             Method::ComposeOneshot,

@@ -17,7 +17,7 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::logs_result;
+use super::{ONEOFF_LABEL, logs_result};
 use crate::compose::project::ComposeProjectResolver;
 use crate::docker::parse;
 use crate::exec::{ChildStatus, ExecError};
@@ -96,6 +96,7 @@ image)
   esac ;;
 system) case "$*" in *" -v "*) cat "$T/fx/df_v.out" ;; *) cat "$T/fx/df.out" ;; esac ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
+stop) if [ -e "$T/fx/stop.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; rm) if [ -e "$T/fx/volume_rm.fail" ]; then echo "Error response from daemon: remove x: volume is in use - [abc]" >&2; exit 1; fi ;; esac ;;
 network) case "$2" in
   ls) cat "$T/fx/network_ls.out" ;;
@@ -7544,4 +7545,346 @@ fn compose_drift_is_scoped_to_a_tenants_projects() {
         &tenant(&["web"], false),
     );
     assert!(r.get("error").is_none(), "{r}");
+}
+
+// ---------------------------------------------------------------------------
+// docker.container_remove
+// ---------------------------------------------------------------------------
+
+/// A job container's name: project `web`, service `web`, 16 lowercase hex.
+const JOB: &str = "web-web-job-0123456789abcdef";
+
+/// A running job container of the same service.
+const JOB_RUN: &str = "web-web-job-0000000000000000";
+
+/// Containers for `docker.container_remove`, and the project's rendered
+/// services (`web 1111`): `web` is still in the config, `old` is not.
+///
+/// - `web-web-1` (running): service `web`, still rendered;
+/// - `web-old-1` (stopped): service `old`, gone from the config;
+/// - [`JOB`] (stopped) and [`JOB_RUN`] (running): one-offs of service `web`;
+/// - `web-web-job-0123456789ABCDEF`: a name that only looks like a job;
+/// - `web-old-job-0123456789abcdef`: the job name of another service;
+/// - `loose-1`: no compose labels at all.
+fn container_remove_fixture(fx: &Fx) {
+    let row = |i: char, name: &str, state: &str, project: &str, service: &str| {
+        format!(
+            r#"{{"id":"{i64}","names":"{name}","state":"{state}","status":"Up","image":"nginx","ports":"","project":"{project}","service":"{service}","working_dir":"","config_files":""}}"#,
+            i64 = id(i)
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        row('a', "web-web-1", "running", "web", "web")
+            + &row('c', "web-old-1", "exited", "web", "old")
+            + &row('d', JOB, "exited", "web", "web")
+            + &row('e', JOB_RUN, "running", "web", "web")
+            + &row('f', "web-web-job-0123456789ABCDEF", "exited", "web", "web")
+            + &row('9', "web-old-job-0123456789abcdef", "exited", "web", "web")
+            + &row('7', "loose-1", "exited", "", ""),
+    )
+    .unwrap();
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\n").unwrap();
+}
+
+/// The inspect of a container whose `com.docker.compose.oneoff` label is
+/// `oneoff` (absent when empty).
+fn oneoff_inspect(fx: &Fx, oneoff: &str) {
+    let mut line = json!({
+        "id": id('d'),
+        "name": format!("/{JOB}"),
+        "image": "sha256:1",
+        "config_image": "nginx",
+        "state": "exited",
+        "pid": 0,
+        "privileged": false,
+        "pid_mode": "",
+        "network_mode": "bridge",
+        "cap_add": Value::Null,
+        "devices": Value::Null,
+        "mounts": [],
+        "labels": {
+            "com.docker.compose.project": "web",
+            "com.docker.compose.service": "web",
+        }
+    });
+    if !oneoff.is_empty() {
+        line["labels"]
+            .as_object_mut()
+            .unwrap()
+            .insert(ONEOFF_LABEL.to_string(), json!(oneoff));
+    }
+    std::fs::write(fx.path("fx/inspect.out"), format!("{line}\n")).unwrap();
+}
+
+/// The `docker rm` and `docker stop` runs, in the order docker ran them.
+fn container_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.argv.first().map(String::as_str),
+                Some("rm") | Some("stop")
+            )
+        })
+        .collect()
+}
+
+/// The argv of every `docker rm` and `docker stop`, as one list for asserting.
+fn container_argv(fx: &Fx) -> Vec<Vec<String>> {
+    container_runs(fx).into_iter().map(|r| r.argv).collect()
+}
+
+#[test]
+fn container_remove_removes_an_orphan_by_its_resolved_id() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "container": "web-old-1",
+            "id": id('c'),
+            "project": "web",
+            "service": "old",
+            "removed": true,
+        }),
+        "{r}"
+    );
+    // The id the helper resolved, and nothing else: no force, no volumes.
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('c')])]);
+}
+
+#[test]
+fn container_remove_refuses_a_service_the_config_still_renders() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    // `web` is in the render, so its container is the project's own.
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-web-1", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_orphan");
+    assert_eq!(r["error"]["data"]["target"], "web-web-1");
+    // A container with no compose labels belongs to no project's config.
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "loose-1", "kind": "orphan"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_orphan");
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_removes_a_finished_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "container": JOB,
+            "id": id('d'),
+            "project": "web",
+            "service": "web",
+            "removed": true,
+        }),
+        "{r}"
+    );
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('d')])]);
+}
+
+#[test]
+fn container_remove_refuses_what_is_not_a_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    // A plain container of the project: docker does not call it a one-off.
+    oneoff_inspect(&fx, "False");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-web-1", "kind": "job"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    // A one-off whose name is not the job name of its own service.
+    oneoff_inspect(&fx, "True");
+    for name in [
+        "web-web-job-0123456789ABCDEF",
+        "web-old-job-0123456789abcdef",
+        "web-web-1",
+        "loose-1",
+    ] {
+        let r = fx.call(
+            "docker.container_remove",
+            json!({"container": name, "kind": "job"}),
+        );
+        assert_eq!(r["error"]["data"]["reason"], "not_a_job", "{name}");
+    }
+    // The name is the job name, but docker does not call it a one-off.
+    oneoff_inspect(&fx, "False");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    // No label at all.
+    oneoff_inspect(&fx, "");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_refuses_a_running_container_without_stop() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "running");
+    assert_eq!(r["error"]["data"]["target"], JOB_RUN);
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_stops_a_running_container_before_removing_it() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job", "stop": true}),
+    );
+    assert_eq!(ok(&r)["removed"], true, "{r}");
+    assert_eq!(
+        container_argv(&fx),
+        vec![
+            strs(&["stop", "-t", "10", "--", &id('e')]),
+            strs(&["rm", "--", &id('e')]),
+        ]
+    );
+}
+
+#[test]
+fn container_remove_reports_a_failed_stop_and_removes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    std::fs::write(fx.path("fx/stop.fail"), "").unwrap();
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job", "stop": true}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        container_argv(&fx),
+        vec![strs(&["stop", "-t", "10", "--", &id('e')])]
+    );
+}
+
+#[test]
+fn container_remove_reports_a_failed_removal() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    std::fs::write(fx.path("fx/rm.fail"), "").unwrap();
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('c')])]);
+}
+
+#[test]
+fn container_remove_checks_the_container_and_its_params() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "gone", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "not_found", "{r}");
+    // The newtype refuses what docker would not name, before docker runs.
+    for bad in ["web_*", "web/../x", "-x", "", "web web", "web?1"] {
+        let r = fx.call(
+            "docker.container_remove",
+            json!({"container": bad, "kind": "orphan"}),
+        );
+        assert_eq!(err_kind(&r), "schema", "{bad}");
+    }
+    // A kind outside the closed set, and an unknown member, are schema.
+    for params in [
+        json!({"container": "web-old-1", "kind": "whatever"}),
+        json!({"container": "web-old-1", "kind": "orphan", "force": true}),
+        json!({"container": "web-old-1"}),
+    ] {
+        let r = fx.call("docker.container_remove", params.clone());
+        assert_eq!(err_kind(&r), "schema", "{params}");
+    }
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_scopes_a_tenant_to_its_projects_containers() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    for name in ["web-old-1", "loose-1"] {
+        let r = fx.call_as(
+            "docker.container_remove",
+            json!({"container": name, "kind": "orphan"}),
+            &tenant(&["other"], false),
+        );
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{name}");
+    }
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+    let r = fx.call_as(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(ok(&r)["removed"], true, "{r}");
 }

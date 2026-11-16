@@ -515,6 +515,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   is `docker volume rm -- <name>` of a volume the helper resolved from `docker volume ls`,
   under the labelled project's lock. Both are root's docker, nothing beyond that privilege.
   A volume any container mounts is refused, and the listing is the admin's.
+- `docker.container_remove` is `docker rm -- <id>` of a container the helper resolved from
+  `docker ps -a`, under the labelled project's lock, and with `stop` also `docker stop -t 10
+  -- <id>` of that same id first; the orphan check runs `docker compose config --profiles`
+  and `config --hash *` as the other compose reads do, and the job check one `docker inspect`.
+  All are root's docker, nothing beyond that privilege. It removes a container docker itself
+  lists, never forces one, and never removes a volume.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from

@@ -1512,6 +1512,65 @@ pub struct VolumeRemoveResult {
     pub project: Option<String>,
 }
 
+/// `docker.container_remove`: remove one container the helper resolved by
+/// name, and only when it is what the request says it is: an orphan (its
+/// service is no longer in the project's rendered config) or a finished job
+/// (a compose one-off named `<project>-<service>-job-<16 hex>`).
+pub struct DockerContainerRemove;
+
+impl Op for DockerContainerRemove {
+    const METHOD: Method = Method::DockerContainerRemove;
+    type Params = ContainerRemoveParams;
+    type Result = ContainerRemoveResult;
+}
+
+/// Which container `docker.container_remove` may remove: a closed set, so
+/// nothing else is representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerRemoveKind {
+    /// A container that carries both compose labels, whose service is absent
+    /// from the project's rendered services with every profile enabled.
+    Orphan,
+    /// A compose one-off: its name is `<project>-<service>-job-<16 lowercase
+    /// hex>` for its own labels, and `com.docker.compose.oneoff` is `True`.
+    Job,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRemoveParams {
+    /// A lookup key into `docker ps -a`.
+    pub container: ContainerRef,
+    /// What the container must turn out to be. Anything else is a `conflict`.
+    pub kind: ContainerRemoveKind,
+    /// Remove a running container too: `docker stop` first, with the helper's
+    /// own grace. Without it a running container is `conflict`
+    /// (reason `running`).
+    #[serde(default)]
+    pub stop: bool,
+    /// Who the request is made for. A tenant removes only a container one of
+    /// its own projects labels.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerRemoveResult {
+    /// The container's name, as `docker ps` lists it.
+    pub container: String,
+    /// The full 64-hex id that was removed.
+    pub id: String,
+    /// Its `com.docker.compose.project` label.
+    pub project: String,
+    /// Its `com.docker.compose.service` label.
+    pub service: String,
+    /// Always true: a removal that did not happen is an error.
+    pub removed: bool,
+}
+
 /// A container label `docker.container_labels` may read: a closed set, so
 /// no other label (and no value a label might carry for an app) is
 /// representable.

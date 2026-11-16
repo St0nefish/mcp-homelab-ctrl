@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::scrub::Secrets;
 use super::{Runtime, denied};
+use crate::compose::{self, Files};
 use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
@@ -31,6 +32,9 @@ use crate::proto::docker_ops::{
     ContainerLabelsParams, ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels,
     DockerNetworks, DockerVolumes, LABEL_ROWS_MAX, NETWORK_MEMBERS_MAX, NETWORKS_MAX,
     NetworksResult, VOLUMES_MAX, VolumeRow, VolumesParams, VolumesResult, WellKnownLabel,
+};
+use crate::proto::docker_ops::{
+    ContainerRemoveKind, ContainerRemoveParams, ContainerRemoveResult, DockerContainerRemove,
 };
 use crate::proto::docker_ops::{
     DockerVolumeLs, DockerVolumeRemove, VOLUME_USERS_MAX, VolumeDetail, VolumeLsParams,
@@ -87,6 +91,10 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerVolumeRemove, _>(move |ctx, p| {
         volume_remove(&r, ctx, &Caller::of(&p.role), &p)
+    });
+    let r = rt.clone();
+    d.register::<DockerContainerRemove, _>(move |ctx, p| {
+        container_remove(&r, ctx, &Caller::of(&p.role), &p)
     });
 }
 
@@ -989,5 +997,191 @@ fn volume_remove(
     Ok(VolumeRemoveResult {
         name: info.name,
         project,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// docker.container_remove
+// ---------------------------------------------------------------------------
+
+/// The label docker gives a `docker compose run` one-off container.
+pub const ONEOFF_LABEL: &str = "com.docker.compose.oneoff";
+
+/// The hex characters a job container's name ends with.
+pub const JOB_HEX_LEN: usize = 16;
+
+/// `docker stop -t 10 -- <id>`: the id the helper resolved, never the
+/// caller's string. The grace is the helper's own; no code path emits `-f`
+/// or another `--time`.
+pub fn stop_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+) -> Result<Cmd<'a>, HelperError> {
+    docker::cmd(program)
+        .lits(&["stop", "-t", "10"])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)
+}
+
+/// `docker rm -- <id>`: the id the helper resolved. Never `-f` (a running
+/// container is stopped first, or the removal is refused) and never `-v`:
+/// the container's volumes stay, whatever the caller asked.
+pub fn rm_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+) -> Result<Cmd<'a>, HelperError> {
+    docker::cmd(program)
+        .lit("rm")
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)
+}
+
+/// Whether `name` is the job name of `project`'s `service`:
+/// `<project>-<service>-job-` and then exactly [`JOB_HEX_LEN`] lowercase hex.
+fn is_job_name(name: &str, project: &str, service: &str) -> bool {
+    let head = format!("{project}-{service}-job-");
+    name.strip_prefix(head.as_str()).is_some_and(|hex| {
+        hex.len() == JOB_HEX_LEN
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// `conflict` (reason `not_orphan`): the container is not an orphan, so
+/// nothing was removed.
+fn not_orphan(name: &str, why: &str) -> HelperError {
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!("container {name} is not an orphan: {why}"),
+    )
+    .with("reason", "not_orphan")
+    .with("target", name)
+}
+
+/// `conflict` (reason `not_a_job`): the container is not a finished job, so
+/// nothing was removed.
+fn not_a_job(name: &str, why: &str) -> HelperError {
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!("container {name} is not a job container: {why}"),
+    )
+    .with("reason", "not_a_job")
+    .with("target", name)
+}
+
+/// `docker.container_remove`: `p.container` is resolved against `docker ps -a`
+/// and only the full id found there reaches docker. Under the labelled
+/// project's EX lock the container is resolved again and judged for the kind
+/// the request named: an orphan's service must be gone from the project's
+/// rendered config (every profile enabled), a job's name must be the job name
+/// of its own labels and docker must call it a one-off. A running container
+/// is removed only with `stop`, and then stopped first, never forced; the
+/// removal never takes the container's volumes.
+fn container_remove(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    caller: &Caller,
+    p: &ContainerRemoveParams,
+) -> Result<ContainerRemoveResult, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
+    let project = found.row.project.clone();
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: only the admin reaches
+        // here (a tenant was refused above), and there is no project lock.
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    // The container again under the lock: what is removed is what the kind
+    // check below was made against.
+    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    if found.row.project != project {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "container {} changed while it was being removed",
+                found.row.name
+            ),
+        )
+        .with("reason", "changed")
+        .with("target", found.row.name.as_str()));
+    }
+    let name = found.row.name.as_str();
+    let service = found.row.service.as_deref();
+    let (Some(project), Some(service)) = (project.as_deref(), service) else {
+        return Err(match p.kind {
+            ContainerRemoveKind::Orphan => {
+                not_orphan(name, "it carries no compose project and service labels")
+            }
+            ContainerRemoveKind::Job => {
+                not_a_job(name, "it carries no compose project and service labels")
+            }
+        });
+    };
+    match p.kind {
+        ContainerRemoveKind::Orphan => {
+            let wanted = ProjectName::parse(project).map_err(|_| {
+                not_orphan(name, "its project label names no project the helper knows")
+            })?;
+            let o = compose::open(rt, &wanted)?;
+            let refused = |stderr: String| {
+                compose::validation_failed("docker compose config refused the project", &stderr)
+            };
+            // Every profile: a profiled service's container is the project's,
+            // as `compose.drift` counts them.
+            let profiles = compose::profiles(rt, &o, &Files::Real)?.map_err(refused)?;
+            let rendered =
+                compose::config_hashes(rt, &o, &Files::Real, &profiles)?.map_err(refused)?;
+            if rendered.contains_key(service) {
+                return Err(not_orphan(
+                    name,
+                    &format!("service {service} is still in the project's config"),
+                ));
+            }
+        }
+        ContainerRemoveKind::Job => {
+            if !is_job_name(name, project, service) {
+                return Err(not_a_job(
+                    name,
+                    &format!("its name is not {project}-{service}-job-<{JOB_HEX_LEN} hex>"),
+                ));
+            }
+            let info = docker::inspect(&rt.programs, &found.id)?;
+            let oneoff = info
+                .labels
+                .get(ONEOFF_LABEL)
+                .map(String::as_str)
+                .unwrap_or_default();
+            if !oneoff.eq_ignore_ascii_case("true") {
+                return Err(not_a_job(
+                    name,
+                    &format!("{ONEOFF_LABEL} is {oneoff:?}, not True"),
+                ));
+            }
+        }
+    }
+    if found.row.state == "running" {
+        if !p.stop {
+            return Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!("container {name} is running; pass stop to remove it"),
+            )
+            .with("reason", "running")
+            .with("target", name));
+        }
+        let program = docker::docker(&rt.programs)?;
+        capture_ok(&stop_cmd(program, &found.id)?)?;
+    }
+    let program = docker::docker(&rt.programs)?;
+    capture_ok(&rm_cmd(program, &found.id)?)?;
+    Ok(ContainerRemoveResult {
+        container: name.to_string(),
+        id: found.id.as_str().to_string(),
+        project: project.to_string(),
+        service: service.to_string(),
+        removed: true,
     })
 }
