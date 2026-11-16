@@ -485,6 +485,70 @@ async fn a_no_op_writes_nothing_and_apply_still_runs_the_up() {
     assert_eq!(t.compose_text("media"), before);
 }
 
+/// Only a call that does something is asked. A no-op without `apply` writes
+/// nothing and runs nothing, so there is no change for the owner to weigh and
+/// every step skips; a no-op with `apply` runs the `up`, and an edit changes
+/// the compose file, so both are asked exactly as before.
+#[tokio::test]
+async fn only_a_call_that_does_something_is_asked() {
+    let Some(t) = T::new() else { return };
+    t.web();
+    let same = || ServiceChanges {
+        restart: Some(Restart::UnlessStopped),
+        ..Default::default()
+    };
+    // No edit and no `up`: asked nothing, and every step skips.
+    let ctx = t.ctx();
+    let j = service_update::update(&ctx, req("media", "web", same()))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("verify", Skipped)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(j.outcome, Outcome::Complete);
+    assert!(
+        t.judge.asked().is_empty(),
+        "a call that writes and runs nothing is not asked"
+    );
+    // The same no-op with `apply`: the `up` runs, which changes what is
+    // running, so it is asked.
+    let ctx = t.ctx();
+    let j = service_update::update(&ctx, apply(req("media", "web", same())))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("compose", Skipped), ("up", Done), ("verify", Done)]),
+        "{}",
+        j.render()
+    );
+    assert_eq!(t.judge.asked().len(), 1, "the up is asked for");
+    // An edit with `apply: false`: the file changes, so it is asked the same
+    // way it always was.
+    let ctx = t.ctx();
+    service_update::update(
+        &ctx,
+        req(
+            "media",
+            "web",
+            ServiceChanges {
+                restart: Some(Restart::OnFailure),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        t.judge.asked().len(),
+        2,
+        "an edit is asked even when it is not applied"
+    );
+}
+
 /// A change applied with `apply: false` has to reach the container sometime:
 /// the call that applies the same change runs the `up` even though the file
 /// needs no write and a container of the service is already there.

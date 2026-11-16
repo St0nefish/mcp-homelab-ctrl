@@ -6817,7 +6817,8 @@ impl HomelabServer {
                        anything its role may not run (`bind_denied`). Asks the owner once, \
                        listing every step, only when the change adds compose items no baseline \
                        holds (the content triggers) or the project is this server's own \
-                       (`self_target`); a plain change runs unasked. A grant changes services \
+                       (`self_target`); a plain change runs unasked, and so does one that changes \
+                       nothing and applies nothing. A grant changes services \
                        of its own projects and is never asked. Returns the journal; a failed \
                        step is `lifecycle_incomplete`, and re-running the call finishes it."
     )]

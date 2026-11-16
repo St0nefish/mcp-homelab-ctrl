@@ -1008,6 +1008,100 @@ async fn an_apply_false_change_that_adds_risky_content_asks() {
     assert!(lab.st().compose.is_empty(), "apply is false");
 }
 
+/// A call that changes nothing and applies nothing is asked nothing, even on
+/// this server's own project: it writes no file and runs no `up`, so there is
+/// no change for the owner to weigh. An edit to the own project is still asked
+/// (`self_target`), and so is a no-op that applies, because the `up` runs. A
+/// harmless edit somewhere else is asked nothing at all.
+#[tokio::test]
+async fn a_service_update_asks_only_when_it_changes_something() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = lab_server(&lab, tmp.path());
+    server.self_identity = Some(SelfIdentity {
+        project: "media".into(),
+        node: "box4".into(),
+        service: None,
+    });
+    with_photos(&server, &lab).await;
+    // A harmless edit that is not applied, on a project that is not this
+    // server's own: no trigger, so nothing is asked.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[],
+        server.homelab_service_update(args(json!({
+            "node": "box4", "project": "photos", "service": "web",
+            "reason": "a restart policy", "restart": "always", "apply": false,
+        }))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(photos_text(&lab).contains("    restart: always\n"));
+    // The own project, and the file already says it: no edit, no `up`, and no
+    // ask. Every step skips and the journal is complete.
+    let media = compose_text(&lab);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Approved],
+        server.homelab_service_update(args(json!({
+            "node": "box4", "project": "media", "service": "web",
+            "reason": "nothing to change", "image": "nginx:latest", "apply": false,
+        }))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert!(
+        asked.is_empty(),
+        "a call that writes and runs nothing is not asked: {asked:?}"
+    );
+    assert_eq!(compose_text(&lab), media, "nothing was written");
+    assert!(statuses(&out).iter().all(|(_, s)| s == "skipped"), "{out}");
+    // An edit to the own project, unapplied: the file that decides what this
+    // server runs with changes, so the owner is asked.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Approved],
+        server.homelab_service_update(args(update_args(json!({"apply": false})))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+    assert!(compose_text(&lab).contains("    restart: always\n"));
+    // The same call again, now that the file says it, and applied: the write is
+    // nothing, but `up` runs, so it is asked. (The lab's fake docker cannot
+    // answer this server's own-network guard, so the step fails after the ask;
+    // what is under test here is that the ask came first and the plan went on
+    // to the `up`.)
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Approved],
+        server.homelab_service_update(args(update_args(json!({"apply": true})))),
+    )
+    .await;
+    assert_eq!(
+        asked.len(),
+        1,
+        "the up is a change to a running service: {asked:?}"
+    );
+    assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+    let out = out.0;
+    // The ask came before the step ran, and the plan went on to the `up`; the
+    // step itself fails here only because the fake docker cannot answer the
+    // own-network guard.
+    assert_eq!(out["error"].as_str(), Some("lifecycle_incomplete"), "{out}");
+    assert!(
+        out["data"]["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s["id"] == "up" && s["status"] == "failed"),
+        "the plan reached the `up`: {out}"
+    );
+}
+
 /// An argument the tool does not take is refused when the call is decoded,
 /// never dropped beside a change that is.
 #[test]

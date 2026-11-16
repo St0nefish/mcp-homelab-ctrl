@@ -7451,7 +7451,10 @@ project is this server's own (`self_target`); once approved, the items join the
 project's baseline. Otherwise it runs unasked. The admin gets the standards
 findings the change adds as `warnings`. A grant is never asked. The ask is the
 same for a call that only changes the file (`apply: false`): what is asked about
-is what the change adds to the compose file, not how far this call takes it.
+is what the change adds to the compose file, not how far this call takes it. A call
+that does neither — the file already says what was asked, and `apply` is false —
+writes nothing and runs nothing, and is asked nothing, on this server's own
+project too.
 
 **CLI:** `hlctrl service-update <project> <service> [--node N] [--image I
 [--pin R]] [--env NAME=VALUE]... [--unset-env NAME]... [--label key=value]...

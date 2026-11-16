@@ -3937,13 +3937,13 @@ fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<
 /// can grow between the stat and the open — so the same bounded reader
 /// `--stdin` uses carries the limit here too.
 fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
-    if let Ok(size) = std::fs::metadata(path).map(|m| m.len()) {
-        if size > node_ops::COPY_IN_MAX_BYTES {
-            return Err(anyhow!(
-                "{path} is {size} bytes; the limit is {} bytes",
-                node_ops::COPY_IN_MAX_BYTES
-            ));
-        }
+    if let Ok(size) = std::fs::metadata(path).map(|m| m.len())
+        && size > node_ops::COPY_IN_MAX_BYTES
+    {
+        return Err(anyhow!(
+            "{path} is {size} bytes; the limit is {} bytes",
+            node_ops::COPY_IN_MAX_BYTES
+        ));
     }
     let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
     read_bounded(file).with_context(|| format!("reading {path}"))
@@ -9468,7 +9468,6 @@ mod tests {
     }
 
     /// A resolver whose `op` prints `value`, written into `dir`.
-
     fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
         Arc::new(hlctrl_core::resolver::test_stub::value_resolver(
             dir,

@@ -1236,9 +1236,12 @@ pub async fn plan_update(
 
 /// The ask, then the steps.
 ///
-/// The approval is part of the run whatever `apply` says: a plan that only
+/// A plan that does something is asked whatever `apply` says: a plan that only
 /// changes the file is the same change to the compose file, and what the
 /// server asks about is what the change adds, not how far this call takes it.
+/// A plan that does nothing — no edit, and no `up` because `apply` is false —
+/// is asked nothing: every step skips, and an approval for a call that writes
+/// and runs nothing is friction that protects nothing.
 ///
 /// # Errors
 ///
@@ -1257,7 +1260,12 @@ pub async fn run_update(ctx: &LifecycleCtx<'_>, plan: ServiceUpdatePlan) -> Resu
             ),
         ));
     }
-    ctx.judge.approve(&plan.ask).await?;
+    // Something to approve: an edit to the compose file, or an `up` that
+    // changes what a running service is. Neither, and the call writes and runs
+    // nothing, so the owner is not stopped for it.
+    if !plan.edits.is_empty() || plan.req.apply {
+        ctx.judge.approve(&plan.ask).await?;
+    }
     let mut run = Run::new(plan.journal());
     let mut wrote = false;
     run.step("compose", async {
