@@ -3,6 +3,7 @@
 //! - [`args`] — the typed argv values (`ContainerId`, the label filter, …).
 //! - [`parse`] — pure parsers over docker's output, each fed by a fixed
 //!   Go template that renders one JSON object per row.
+//! - [`tar`] — the one-entry ustar archive `docker.copy_in` writes and reads.
 //! - The runners below: every one builds its argv from static fragments and
 //!   typed values, runs it through `exec` with the cleared environment
 //!   (`DOCKER_CONFIG=/root/.docker`, so registry credentials are root's own
@@ -17,6 +18,7 @@
 
 pub mod args;
 pub mod parse;
+pub mod tar;
 
 use std::collections::{BTreeSet, HashMap};
 

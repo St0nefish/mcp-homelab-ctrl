@@ -127,6 +127,7 @@ methods! {
     DockerVolumeLs => "docker.volume_ls",
     DockerVolumeRemove => "docker.volume_remove",
     DockerContainerRemove => "docker.container_remove",
+    DockerCopyIn => "docker.copy_in",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -250,6 +251,7 @@ impl Method {
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
             | Method::DockerContainerRemove
+            | Method::DockerCopyIn
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
@@ -331,6 +333,7 @@ impl Method {
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
             | Method::DockerContainerRemove
+            | Method::DockerCopyIn
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
@@ -452,6 +455,7 @@ mod tests {
             Method::DockerExec,
             Method::DockerImagePrune,
             Method::DockerContainerRemove,
+            Method::DockerCopyIn,
             Method::ComposeRun,
             Method::ComposeBuild,
             Method::ComposeOneshot,

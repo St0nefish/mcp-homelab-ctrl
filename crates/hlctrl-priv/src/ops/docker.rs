@@ -18,6 +18,7 @@ use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::lock::KeySet;
+use crate::proto::docker_ops::DockerCopyIn;
 use crate::proto::docker_ops::{
     BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult, NetworkRow,
 };
@@ -42,6 +43,7 @@ use crate::proto::docker_ops::{
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
+use crate::proto::method::Method;
 use crate::proto::ops::LockMode;
 use crate::proto::ops::NoParams;
 use crate::proto::types::LockName;
@@ -95,6 +97,17 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerContainerRemove, _>(move |ctx, p| {
         container_remove(&r, ctx, &Caller::of(&p.role), &p)
+    });
+    // `docker.copy_in`'s typed contract is in the catalogue and its params
+    // decode, but the copy-in itself is not implemented yet. Registering it
+    // anyway keeps `meta.hello`'s op list the whole catalogue — a client
+    // reads an op it omits as missing (§4.6) — and answers every call with
+    // the same `unsupported_operation` an unregistered method gets, so a
+    // call is refused whole rather than half-run.
+    d.register::<DockerCopyIn, _>(|_ctx, _p| {
+        Err(HelperError::unsupported_operation(
+            Method::DockerCopyIn.as_str(),
+        ))
     });
 }
 

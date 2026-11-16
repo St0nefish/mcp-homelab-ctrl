@@ -17,7 +17,7 @@ use super::frame::limits;
 use super::method::Method;
 use super::ops::{NoParams, Op};
 use super::role::Role;
-use super::stream::StreamIn;
+use super::stream::{Sha256Hex, StreamIn};
 use super::types::{NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
 
 fn name_error(what: &'static str, value: &str, rule: &'static str) -> NameError {
@@ -115,6 +115,55 @@ docker_newtype!(
     ContainerName,
     "container name",
     container_name_rule
+);
+
+/// `PATH_MAX`, the longest path a container accepts.
+pub const CONTAINER_PATH_MAX: usize = 4096;
+
+fn container_path_rule(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() {
+        return Err("must not be empty");
+    }
+    if s.len() > CONTAINER_PATH_MAX {
+        return Err("at most 4096 bytes");
+    }
+    if s.chars().any(char::is_control) {
+        return Err("must not contain NUL or control characters");
+    }
+    if !s.starts_with('/') {
+        return Err("must be absolute (leading `/`)");
+    }
+    if s == "/" {
+        return Err("must name a file, not `/` itself");
+    }
+    if s.ends_with('/') {
+        return Err("must not end with `/`");
+    }
+    // `s` starts with `/`, so the components are what follows it.
+    for component in s[1..].split('/') {
+        match component {
+            "" => return Err("must not contain an empty component (`//`)"),
+            "." => return Err("must not contain a `.` component"),
+            ".." => return Err("must not contain a `..` component"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+docker_newtype!(
+    /// A path inside a container (`docker.copy_in`, §11.9): absolute,
+    /// 1..=4096 bytes, no NUL or control character, no empty, `.` or `..`
+    /// component, no trailing `/`, and not `/` itself. Like
+    /// [`crate::proto::types::RelPath`] nothing is collapsed: a value that is
+    /// not already in this form is refused, so there is exactly one spelling
+    /// of every path and the helper never repairs a caller's value. A doubled
+    /// `/` is refused rather than read as one, and so is a `..`, which is what
+    /// keeps the spelling the container resolves and the spelling the request
+    /// named the same path.
+    ContainerPath,
+    "container path",
+    container_path_rule
 );
 
 docker_newtype!(
@@ -545,6 +594,48 @@ macro_rules! bounded_u32 {
 
         impl From<$name> for u32 {
             fn from(v: $name) -> u32 {
+                v.0
+            }
+        }
+    };
+}
+
+/// Declare a `u64` newtype bounded on decode, as [`bounded_u32!`] does for a
+/// `u32`. Used where the bound is a stream limit, which is a `u64`.
+macro_rules! bounded_u64 {
+    ($(#[$meta:meta])* $name:ident, $what:literal, $min:expr, $max:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
+        #[serde(try_from = "u64", into = "u64")]
+        pub struct $name(u64);
+
+        impl $name {
+            /// # Errors
+            ///
+            /// [`NameError`] outside the range.
+            pub fn parse(v: u64) -> Result<Self, NameError> {
+                if ($min..=$max).contains(&v) {
+                    Ok(Self(v))
+                } else {
+                    Err(name_error($what, &v.to_string(), concat!("must be in ", stringify!($min), "..=", stringify!($max))))
+                }
+            }
+
+            pub const fn get(self) -> u64 {
+                self.0
+            }
+        }
+
+        impl TryFrom<u64> for $name {
+            type Error = NameError;
+            fn try_from(v: u64) -> Result<Self, NameError> {
+                Self::parse(v)
+            }
+        }
+
+        impl From<$name> for u64 {
+            fn from(v: $name) -> u64 {
                 v.0
             }
         }
@@ -1569,6 +1660,79 @@ pub struct ContainerRemoveResult {
     pub service: String,
     /// Always true: a removal that did not happen is an error.
     pub removed: bool,
+}
+
+/// `docker.copy_in`: put one file into a container from the request's input
+/// stream, which the params declare exactly (`size` and `sha256`) before a
+/// byte of it is read.
+pub struct DockerCopyIn;
+
+impl Op for DockerCopyIn {
+    const METHOD: Method = Method::DockerCopyIn;
+    type Params = CopyInParams;
+    type Result = CopyInResult;
+    const INPUT_MAX: u64 = limits::STREAM_IN_COPY;
+}
+
+bounded_u64!(
+    /// `docker.copy_in` `size`: the bytes the input stream carries,
+    /// 0..=[`limits::STREAM_IN_COPY`].
+    CopyInSize,
+    "size",
+    0,
+    limits::STREAM_IN_COPY
+);
+
+bounded_u32!(
+    /// `docker.copy_in` `mode`: the file's mode — the 12 permission bits,
+    /// `0..=0o7777`, and nothing above them.
+    CopyInMode,
+    "mode",
+    0,
+    0o7777
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CopyInParams {
+    /// A lookup key into `docker ps -a`.
+    pub container: ContainerRef,
+    /// The path the file lands at inside the container.
+    pub path: ContainerPath,
+    /// The exact number of bytes the input stream carries.
+    pub size: CopyInSize,
+    /// The sha256 of those bytes: the stream must hash to this.
+    pub sha256: Sha256Hex,
+    /// The mode to give the file; absent asks the helper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CopyInMode>,
+    /// The owner uid to give the file; absent asks the helper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// The owner gid to give the file; absent asks the helper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// Whether a file already at `path` may be replaced.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct CopyInResult {
+    /// The path the file was written to, as the request named it.
+    pub path: ContainerPath,
+    /// The bytes written.
+    pub size: u64,
+    /// The sha256 of what the container holds at `path`.
+    pub sha256: Sha256Hex,
+    /// The file was read back from the container and hashed to `sha256`.
+    pub verified: bool,
+    /// Whether a file that was already there was replaced.
+    pub replaced: bool,
 }
 
 /// A container label `docker.container_labels` may read: a closed set, so
@@ -3596,6 +3760,185 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<OneshotResult>(serde_json::to_value(left).unwrap()).unwrap(),
             left
+        );
+    }
+
+    /// A path inside a container is absolute, already in its one spelling,
+    /// and never `/` itself. Nothing is collapsed or trimmed: a doubled `/`,
+    /// a `.` or a `..` component, and a trailing `/` are refusals.
+    #[test]
+    fn container_paths_are_absolute_and_already_normal() {
+        for ok in [
+            "/a",
+            "/etc/app.conf",
+            "/a/b/c",
+            "/a b",
+            "/a..b",
+            "/a~b",
+            &format!("/{}", "a".repeat(4095)),
+        ] {
+            assert!(ContainerPath::parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "/",
+            "//",
+            "a",
+            "a/b",
+            "./a",
+            "/a/",
+            "/a//b",
+            "/a/./b",
+            "/a/../b",
+            "/..",
+            "/a\u{0}b",
+            "/a\nb",
+            &format!("/{}", "a".repeat(4096)),
+        ] {
+            assert!(ContainerPath::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A `ContainerPath` is validated on decode, so a params struct never
+    /// holds a raw path string.
+    #[test]
+    fn container_path_validates_on_decode() {
+        assert_eq!(
+            serde_json::from_value::<ContainerPath>(json!("/etc/app.conf"))
+                .unwrap()
+                .as_str(),
+            "/etc/app.conf"
+        );
+        assert_eq!(
+            serde_json::to_value(ContainerPath::parse("/etc/app.conf").unwrap()).unwrap(),
+            json!("/etc/app.conf")
+        );
+        for bad in [
+            json!("etc/app.conf"),
+            json!("/a/../b"),
+            json!("/"),
+            json!(42),
+        ] {
+            assert!(
+                serde_json::from_value::<ContainerPath>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// `docker.copy_in` takes exactly its typed fields, and each one is
+    /// validated on decode: the stream's size and digest, the mode's 12
+    /// permission bits, the container and path grammars.
+    #[test]
+    fn copy_in_params_are_closed_and_validated_on_decode() {
+        let base = json!({
+            "container": "web-1",
+            "path": "/etc/app.conf",
+            "size": 5,
+            "sha256": Sha256Hex::of(b"hello").as_str(),
+            "role": "admin",
+        });
+        let p: CopyInParams = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(p.size.get(), 5);
+        assert_eq!((p.mode, p.uid, p.gid), (None, None, None));
+        assert!(!p.overwrite);
+        // Only the absent optionals drop out of the wire form; a bool is
+        // always carried, as in every other params struct here.
+        let mut wire = base.clone();
+        wire["overwrite"] = json!(false);
+        assert_eq!(serde_json::to_value(&p).unwrap(), wire);
+
+        let full = json!({
+            "container": "web-1",
+            "path": "/etc/app.conf",
+            "size": 0,
+            "sha256": Sha256Hex::of(b"").as_str(),
+            "mode": 0o4755,
+            "uid": 0,
+            "gid": 1000,
+            "overwrite": true,
+            "role": "admin",
+        });
+        let p: CopyInParams = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(p.mode.map(CopyInMode::get), Some(0o4755));
+        assert!(p.overwrite);
+        assert_eq!(serde_json::to_value(&p).unwrap(), full);
+
+        for (k, v) in [
+            ("size", json!(limits::STREAM_IN_COPY + 1)),
+            ("size", json!(-1)),
+            ("size", json!("5")),
+            ("mode", json!(0o10000)),
+            ("mode", json!(-1)),
+            ("uid", json!(-1)),
+            ("sha256", json!("0".repeat(63))),
+            (
+                "sha256",
+                json!(Sha256Hex::of(b"hello").to_string().to_uppercase()),
+            ),
+            (
+                "sha256",
+                json!("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            ),
+            ("path", json!("etc/app.conf")),
+            ("path", json!("/a/../b")),
+            ("container", json!("-x")),
+            ("container", json!("web/1")),
+            ("overwrite", json!("yes")),
+            ("argv", json!(["sh"])),
+            ("stdin", json!(true)),
+            ("tty", json!(true)),
+        ] {
+            let mut bad = base.clone();
+            bad[k] = v;
+            assert!(
+                serde_json::from_value::<CopyInParams>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+
+        let mut no_role = base.clone();
+        no_role.as_object_mut().unwrap().remove("role");
+        let e = crate::proto::ops::parse_params::<CopyInParams>(no_role.as_object().cloned())
+            .unwrap_err();
+        assert_eq!(e.kind, crate::proto::error::ErrorKind::Schema);
+        assert_eq!(e.data["field"], json!("role"), "{e:?}");
+    }
+
+    /// The input stream a `docker.copy_in` request may declare is bounded by
+    /// the copy limit, the way `docker.exec`'s stdin is bounded by its own.
+    #[test]
+    fn copy_in_takes_the_copy_stream_limit() {
+        assert_eq!(DockerCopyIn::INPUT_MAX, limits::STREAM_IN_COPY);
+        assert_eq!(
+            CopyInSize::parse(limits::STREAM_IN_COPY).unwrap().get(),
+            limits::STREAM_IN_COPY
+        );
+        assert!(CopyInSize::parse(limits::STREAM_IN_COPY + 1).is_err());
+    }
+
+    #[test]
+    fn copy_in_result_round_trips() {
+        let r = CopyInResult {
+            path: ContainerPath::parse("/etc/app.conf").unwrap(),
+            size: 5,
+            sha256: Sha256Hex::of(b"hello"),
+            verified: true,
+            replaced: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({
+                "path": "/etc/app.conf",
+                "size": 5,
+                "sha256": Sha256Hex::of(b"hello").as_str(),
+                "verified": true,
+                "replaced": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<CopyInResult>(serde_json::to_value(&r).unwrap()).unwrap(),
+            r
         );
     }
 }
