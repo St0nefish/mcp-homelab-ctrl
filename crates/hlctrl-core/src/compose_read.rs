@@ -723,4 +723,375 @@ services:
         assert_eq!(label, Some("lines:2-4".to_string()));
         assert_eq!(extracted, "b\nc\nd");
     }
+
+    // ── YAML characterization: merge keys, anchors, re-serialization ─────────
+    //
+    // These pin the YAML reader/writer's current behaviour through the public
+    // entry points so they survive a change of YAML library.
+
+    #[test]
+    fn merge_key_with_a_single_anchor_is_applied() {
+        let g = ServiceGraph::parse(
+            "x-common: &common\n  depends_on: [cache]\nservices:\n  web:\n    <<: *common\n    image: x\n  cache:\n    image: c\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["web"]).unwrap(), set(&["web", "cache"]));
+    }
+
+    #[test]
+    fn merge_key_with_a_list_of_anchors_unions_distinct_keys() {
+        let g = ServiceGraph::parse(
+            "x-a: &a\n  depends_on: [cache]\nx-b: &b\n  links: ['db:alias']\nservices:\n  web:\n    <<: [*a, *b]\n    image: x\n  cache:\n    image: c\n  db:\n    image: d\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["web"]).unwrap(), set(&["web", "cache", "db"]));
+    }
+
+    #[test]
+    fn a_local_key_overrides_the_merged_one() {
+        let g = ServiceGraph::parse(
+            "x-a: &a\n  depends_on: [cache]\nservices:\n  web:\n    <<: *a\n    depends_on: [other]\n    image: x\n  cache:\n    image: c\n  other:\n    image: o\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["web"]).unwrap(), set(&["web", "other"]));
+    }
+
+    #[test]
+    fn the_earlier_anchor_in_a_merge_list_wins_a_shared_key() {
+        let g = ServiceGraph::parse(
+            "x-a: &a\n  depends_on: [first]\nx-b: &b\n  depends_on: [second]\nservices:\n  web:\n    <<: [*a, *b]\n    image: x\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["web"]).unwrap(), set(&["web", "first"]));
+    }
+
+    #[test]
+    fn an_anchored_service_aliased_whole_is_a_copy() {
+        let g = ServiceGraph::parse(
+            "services:\n  a: &svc\n    image: x\n    depends_on: [c]\n  b: *svc\n  c:\n    image: c\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["b"]).unwrap(), set(&["b", "c"]));
+    }
+
+    #[test]
+    fn the_services_mapping_itself_may_be_merged() {
+        let g = ServiceGraph::parse(
+            "x-svcs: &svcs\n  a:\n    image: x\n    depends_on: [b]\n  b:\n    image: y\nservices:\n  <<: *svcs\n  c:\n    image: z\n",
+        )
+        .unwrap();
+        assert!(g.has("a"));
+        assert!(g.has("b"));
+        assert!(g.has("c"));
+        assert_eq!(g.closure(["a"]).unwrap(), set(&["a", "b"]));
+    }
+
+    #[test]
+    fn empty_and_services_less_files_have_no_services() {
+        for yaml in [
+            "",
+            "---\n",
+            "# only a comment\n",
+            "services:\n",
+            "services: ~\n",
+            "name: p\n",
+        ] {
+            let g = ServiceGraph::parse(yaml).unwrap();
+            assert!(!g.has("a"), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_mapping_document_has_no_services() {
+        // characterized: a scalar or a list at the document root is not refused;
+        // it simply defines no service.
+        for yaml in ["just a string\n", "- a\n- b\n", "42\n"] {
+            let g = ServiceGraph::parse(yaml).unwrap();
+            assert!(!g.has("a"), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn an_integer_service_name_is_refused() {
+        let err = ServiceGraph::parse("services:\n  1:\n    image: x\n").unwrap_err();
+        assert!(matches!(err, HlError::Compose(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_boolean_looking_service_name_is_a_string_key() {
+        // characterized: `on`/`yes` are plain strings (YAML 1.2 core schema), so
+        // they are legal service names.
+        let g =
+            ServiceGraph::parse("services:\n  on:\n    image: x\n  yes:\n    image: y\n").unwrap();
+        assert!(g.has("on"));
+        assert!(g.has("yes"));
+    }
+
+    #[test]
+    fn a_duplicate_key_is_refused() {
+        let err =
+            ServiceGraph::parse("services:\n  a:\n    image: x\n  a:\n    image: y\n").unwrap_err();
+        assert!(matches!(err, HlError::Compose(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_tagged_node_in_a_dependency_position_is_refused() {
+        // characterized: a custom-tagged value (compose's `!reset`/`!override`)
+        // is not read as the plain value; the dependency key is malformed.
+        let err = ServiceGraph::parse("services:\n  a:\n    depends_on: !reset []\n").unwrap_err();
+        assert!(matches!(err, HlError::Compose(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_tagged_node_outside_the_dependency_keys_is_ignored() {
+        let g = ServiceGraph::parse(
+            "services:\n  a:\n    image: x\n    ports: !override\n      - '80:80'\n    depends_on: [b]\n  b:\n    image: y\n",
+        )
+        .unwrap();
+        assert_eq!(g.closure(["a"]).unwrap(), set(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_service_name_that_is_a_number_like_string_is_a_string() {
+        let g = ServiceGraph::parse("services:\n  '1':\n    image: x\n").unwrap();
+        assert!(g.has("1"));
+    }
+
+    #[test]
+    fn an_integer_that_overflows_is_a_parse_error_not_a_panic() {
+        // characterized: serde_yaml_ng's Value cannot hold an integer past u64/i64,
+        // so it is a parse error (Compose for the graph).
+        let err =
+            ServiceGraph::parse("services:\n  a:\n    image: x\n    big: 18446744073709551616\n")
+                .unwrap_err();
+        assert!(matches!(err, HlError::Compose(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_merge_key_with_a_scalar_value_is_refused() {
+        let e = ServiceGraph::parse("services:\n  a:\n    <<: 3\n    image: x\n").unwrap_err();
+        assert!(matches!(e, HlError::Compose(_)), "{e:?}");
+    }
+
+    /// The service block of `content`, via the public `extract`.
+    fn service_block(content: &str, name: &str) -> String {
+        extract(content, &ComposeTarget::ServiceBlock(name.into()))
+            .unwrap()
+            .0
+    }
+
+    /// The top-level block `key` of `content`, via the public `extract`.
+    fn top_block(content: &str, key: &str) -> String {
+        extract(content, &ComposeTarget::Block(key.into()))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn extract_nested_maps_and_lists_snapshot() {
+        let doc = "services:\n  web:\n    image: nginx\n    ports:\n      - \"80:80\"\n      - \"443:443\"\n    environment:\n      A: b\n    deploy:\n      resources:\n        limits:\n          cpus: '0.5'\n    nested_list:\n      - - y\n        - z\n      - k: v\n        k2: v2\n";
+        assert_eq!(
+            service_block(doc, "web"),
+            "image: nginx\nports:\n- 80:80\n- 443:443\nenvironment:\n  A: b\ndeploy:\n  resources:\n    limits:\n      cpus: '0.5'\nnested_list:\n- - y\n  - z\n- k: v\n  k2: v2\n"
+        );
+    }
+
+    #[test]
+    fn extract_preserves_key_order() {
+        let doc = "s:\n  zebra: 1\n  alpha: 2\n  mid: 3\n";
+        assert_eq!(top_block(doc, "s"), "zebra: 1\nalpha: 2\nmid: 3\n");
+    }
+
+    #[test]
+    fn extract_multiline_strings_snapshot() {
+        let doc = "s:\n  a: \"line one\\nline two\\n\"\n  b: |\n    first\n    second\n  c: |-\n    first\n    second\n  d: \"no trailing\\nnewline\"\n  e: >\n    folded\n    text\n";
+        assert_eq!(
+            top_block(doc, "s"),
+            "a: |\n  line one\n  line two\nb: |\n  first\n  second\nc: |-\n  first\n  second\nd: |-\n  no trailing\n  newline\ne: |\n  folded text\n"
+        );
+    }
+
+    #[test]
+    fn extract_a_long_string_is_not_folded() {
+        let long = "a".repeat(150);
+        let spaced = format!("{} bbb ccc ddd", "a".repeat(110));
+        let doc = format!("s:\n  long: \"{long}\"\n  spaced: \"{spaced}\"\n");
+        assert_eq!(
+            top_block(&doc, "s"),
+            format!("long: {long}\nspaced: {spaced}\n")
+        );
+    }
+
+    #[test]
+    fn extract_quotes_strings_that_would_read_back_as_another_type() {
+        let doc = "s:\n  a: \"on\"\n  b: \"yes\"\n  c: \"0644\"\n  d: \"1.0\"\n  e: \"null\"\n  f: \"true\"\n  g: \"~\"\n  h: \"\"\n  i: \"a: b\"\n  j: \"a #b\"\n  k: \" lead\"\n  l: \"@x\"\n  m: \"*x\"\n  n: \"- x\"\n  o: \"!x\"\n  p: \"&x\"\n  q: \"%x\"\n  r: \"{x\"\n  s: \"42\"\n  t: \"false\"\n  u: \"-1\"\n  v: \"1e3\"\n  w: \".inf\"\n";
+        // characterized: `on`/`yes` stay plain (YAML 1.2 core booleans only);
+        // `0644`, `1.0`, `null`, `true` and friends are single-quoted.
+        assert_eq!(
+            top_block(doc, "s"),
+            "a: on\nb: yes\nc: '0644'\nd: '1.0'\ne: 'null'\nf: 'true'\ng: '~'\nh: ''\ni: 'a: b'\nj: 'a #b'\nk: ' lead'\nl: '@x'\nm: '*x'\nn: '- x'\no: '!x'\np: '&x'\nq: '%x'\nr: '{x'\ns: '42'\nt: 'false'\nu: '-1'\nv: '1e3'\nw: '.inf'\n"
+        );
+    }
+
+    #[test]
+    fn extract_non_ascii_and_control_characters() {
+        let doc = "s:\n  u: \"héllo ✓\"\n  t: \"a\\tb\"\n  sq: 'it''s'\n  dq: \"say \\\"hi\\\"\"\n";
+        assert_eq!(
+            top_block(doc, "s"),
+            "u: héllo ✓\nt: \"a\\tb\"\nsq: it's\ndq: say \"hi\"\n"
+        );
+    }
+
+    #[test]
+    fn extract_numbers_are_normalized() {
+        let doc = "s:\n  i: 42\n  neg: -7\n  f: 1.5\n  exp: 1e3\n  hex: 0x1F\n  oct: 0o17\n  inf: .inf\n  nan: .nan\n  big: 18446744073709551615\n  lead_zero: 0777\n";
+        // characterized: `1e3` becomes `1000.0`, hex/octal become decimal, and
+        // `0777` is a string (quoted), not an integer.
+        assert_eq!(
+            top_block(doc, "s"),
+            "i: 42\nneg: -7\nf: 1.5\nexp: 1000.0\nhex: 31\noct: 15\ninf: .inf\nnan: .nan\nbig: 18446744073709551615\nlead_zero: '0777'\n"
+        );
+    }
+
+    #[test]
+    fn extract_booleans_and_nulls() {
+        let doc = "s:\n  t: true\n  f: false\n  a: null\n  b: ~\n  c:\n";
+        // characterized: every null spelling is written back as `null`.
+        assert_eq!(
+            top_block(doc, "s"),
+            "t: true\nf: false\na: null\nb: null\nc: null\n"
+        );
+    }
+
+    #[test]
+    fn extract_empty_collections() {
+        let doc = "s:\n  m: {}\n  l: []\n  nested:\n    m: {}\n";
+        assert_eq!(top_block(doc, "s"), "m: {}\nl: []\nnested:\n  m: {}\n");
+        assert_eq!(top_block("s: {}\n", "s"), "{}\n");
+        assert_eq!(top_block("s: []\n", "s"), "[]\n");
+        assert_eq!(top_block("s:\n", "s"), "null\n");
+        assert_eq!(top_block("s: ~\n", "s"), "null\n");
+    }
+
+    #[test]
+    fn extract_scalar_blocks() {
+        assert_eq!(top_block("s: hello\n", "s"), "hello\n");
+        assert_eq!(top_block("s: 3\n", "s"), "3\n");
+        assert_eq!(top_block("s: 'on'\n", "s"), "on\n");
+        assert_eq!(top_block("s: '1.0'\n", "s"), "'1.0'\n");
+        assert_eq!(top_block("s: true\n", "s"), "true\n");
+    }
+
+    #[test]
+    fn extract_integer_boolean_and_null_keys() {
+        let doc = "s:\n  1: one\n  true: tkey\n  2.5: fkey\n  ~: nullkey\n  '2': strkey\n";
+        // characterized: non-string keys are kept typed; the null key is `null`.
+        // A quoted '2' stays a quoted string key and is distinct from an int key.
+        assert_eq!(
+            top_block(doc, "s"),
+            "1: one\ntrue: tkey\n2.5: fkey\nnull: nullkey\n'2': strkey\n"
+        );
+    }
+
+    #[test]
+    fn extract_complex_keys() {
+        let doc = "s:\n  ? [a, b]\n  : complexkey\n";
+        assert_eq!(top_block(doc, "s"), "? - a\n  - b\n: complexkey\n");
+    }
+
+    #[test]
+    fn extract_keeps_tags_and_timestamps_as_written() {
+        let doc = "s:\n  tagged: !custom foo\n  date: 2024-01-02\n  ts: 2024-01-02T03:04:05Z\n  reset: !reset []\n";
+        // characterized: a custom tag survives; timestamps are plain strings.
+        assert_eq!(
+            top_block(doc, "s"),
+            "tagged: !custom foo\ndate: 2024-01-02\nts: 2024-01-02T03:04:05Z\nreset: !reset []\n"
+        );
+    }
+
+    #[test]
+    fn extract_expands_aliases_and_does_not_apply_merge_keys() {
+        let doc = "s:\n  a1: &anc\n    k: v\n  a2: *anc\n  m:\n    <<: *anc\n    k2: v2\n";
+        // characterized: an alias is written out in full; a `<<` merge key is
+        // NOT applied by extraction (unlike ServiceGraph::parse): it stays a key
+        // holding the expanded anchor.
+        assert_eq!(
+            top_block(doc, "s"),
+            "a1:\n  k: v\na2:\n  k: v\nm:\n  <<:\n    k: v\n  k2: v2\n"
+        );
+    }
+
+    #[test]
+    fn extract_nested_sections_snapshot() {
+        let doc = "networks:\n  front:\n    driver: bridge\n    ipam:\n      config:\n        - subnet: 10.0.0.0/24\nvolumes:\n  data:\n    driver: local\n    labels:\n      a: '1'\n  plain:\n";
+        assert_eq!(
+            extract(doc, &ComposeTarget::Network("front".into()))
+                .unwrap()
+                .0,
+            "driver: bridge\nipam:\n  config:\n  - subnet: 10.0.0.0/24\n"
+        );
+        assert_eq!(
+            extract(doc, &ComposeTarget::Volume("data".into()))
+                .unwrap()
+                .0,
+            "driver: local\nlabels:\n  a: '1'\n"
+        );
+        assert_eq!(
+            extract(doc, &ComposeTarget::Volume("plain".into()))
+                .unwrap()
+                .0,
+            "null\n"
+        );
+    }
+
+    #[test]
+    fn extract_labels_and_errors() {
+        let doc = "services:\n  web:\n    image: x\n";
+        let (_, label) = extract(doc, &ComposeTarget::ServiceBlock("web".into())).unwrap();
+        assert_eq!(label.as_deref(), Some("service:web"));
+        let err = extract(doc, &ComposeTarget::ServiceBlock("nope".into())).unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        let err = extract(doc, &ComposeTarget::Network("n".into())).unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        let err = extract(doc, &ComposeTarget::Block("nope".into())).unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        // Unparsable YAML is a Config error.
+        let err = extract(": : :", &ComposeTarget::Block("a".into())).unwrap_err();
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+    }
+
+    #[test]
+    fn extract_from_a_non_mapping_document() {
+        // characterized: indexing a scalar or list root by key finds nothing, so
+        // the section is reported as not found rather than a parse error.
+        for doc in ["just a string\n", "- a\n- b\n", ""] {
+            let err = extract(doc, &ComposeTarget::Block("a".into())).unwrap_err();
+            assert!(matches!(err, HlError::NotFound { .. }), "{doc:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn extract_refuses_a_multi_document_stream() {
+        // characterized: a second document is a parse error (Config), not
+        // silently ignored.
+        let err = extract("a: 1\n---\nb: 2\n", &ComposeTarget::Block("a".into())).unwrap_err();
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+    }
+
+    #[test]
+    fn extract_refuses_an_integer_that_overflows() {
+        // characterized: past u64/i64 the value cannot be held at all.
+        let err = extract(
+            "s:\n  big: 18446744073709551616\n",
+            &ComposeTarget::Block("s".into()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+    }
+
+    #[test]
+    fn extract_refuses_a_duplicate_key() {
+        let err = extract("s:\n  a: 1\n  a: 2\n", &ComposeTarget::Block("s".into())).unwrap_err();
+        assert!(matches!(err, HlError::Config(_)), "{err:?}");
+    }
 }

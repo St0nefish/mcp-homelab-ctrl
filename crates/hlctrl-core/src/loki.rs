@@ -2249,6 +2249,121 @@ mod tests {
         }
     }
 
+    // ── YAML characterization of the section reader ──────────────────────────
+
+    #[test]
+    fn section_null_or_empty_loki_is_disabled() {
+        let read = LokiSection::from_server_yaml;
+        for text in ["loki:\n", "loki: ~\n", "loki: null\n", "---\n", "{}\n"] {
+            assert_eq!(read(text).unwrap(), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn section_that_is_not_a_mapping_is_refused_by_rule_not_by_value() {
+        let read = LokiSection::from_server_yaml;
+        for (text, secret) in [
+            ("loki: http://u:SECRETPW@loki:3100\n", "SECRETPW"),
+            ("loki: SECRETPW\n", "SECRETPW"),
+            ("loki: [SECRETPW]\n", "SECRETPW"),
+            ("loki: 12345\n", "12345"),
+            ("loki: true\n", "true"),
+            ("loki: 'SECRETPW'\n", "SECRETPW"),
+        ] {
+            let e = read(text).expect_err(text);
+            assert!(matches!(e, SectionError::Yaml(_)), "{text}: {e:?}");
+            let m = e.to_string();
+            assert!(m.contains("must be a mapping"), "{text}: {m}");
+            assert!(!m.contains(secret), "{text}: {m}");
+        }
+    }
+
+    #[test]
+    fn section_names_an_unknown_or_missing_field_and_never_a_value() {
+        let read = LokiSection::from_server_yaml;
+        let e = read("loki:\n  url: http://loki:3100\n  tokn: SECRETPW\n").unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("unknown field"), "{m}");
+        assert!(m.contains("tokn"), "{m}");
+        assert!(!m.contains("SECRETPW") && !m.contains("loki:3100"), "{m}");
+
+        let e = read("loki:\n  other: SECRETPW\n").unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{e}");
+
+        let e = read("loki: {}\n").unwrap_err();
+        assert!(e.to_string().contains("missing field"), "{e}");
+    }
+
+    #[test]
+    fn section_url_of_the_wrong_type_is_refused_without_echoing_a_value() {
+        let read = LokiSection::from_server_yaml;
+        for text in [
+            "loki:\n  url: 12345\n",
+            "loki:\n  url: true\n",
+            "loki:\n  url: ~\n",
+            "loki:\n  url:\n",
+            "loki:\n  url: {a: SECRETPW}\n",
+            "loki:\n  url: [SECRETPW]\n",
+        ] {
+            let e = read(text).expect_err(text);
+            assert!(matches!(e, SectionError::Yaml(_)), "{text}: {e:?}");
+            assert!(!e.to_string().contains("SECRETPW"), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn section_url_is_read_from_every_scalar_style() {
+        let read = LokiSection::from_server_yaml;
+        for text in [
+            "loki:\n  url: http://loki:3100\n",
+            "loki:\n  url: 'http://loki:3100'\n",
+            "loki:\n  url: \"http://loki:3100\"\n",
+            "loki:\n  url: >-\n    http://loki:3100\n",
+            "loki: {url: http://loki:3100}\n",
+            "{\"loki\": {\"url\": \"http://loki:3100\"}}\n",
+        ] {
+            assert_eq!(
+                read(text).unwrap(),
+                Some(section("http://loki:3100")),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_text_that_is_not_a_mapping_at_the_root_is_refused() {
+        let read = LokiSection::from_server_yaml;
+        // characterized: a list or a scalar document is not a `LokiOnly`.
+        for text in ["- a\n- b\n", "just a string\n", "42\n", "[\n"] {
+            let e = read(text).expect_err(text);
+            assert!(matches!(e, SectionError::Yaml(_)), "{text}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn section_ignores_other_keys_of_any_type_and_tags() {
+        let read = LokiSection::from_server_yaml;
+        assert_eq!(
+            read(
+                "x: !custom 1\ny: 18446744073709551615\nz: 0x1F\nloki:\n  url: http://loki:3100\n"
+            )
+            .unwrap(),
+            Some(section("http://loki:3100"))
+        );
+    }
+
+    #[test]
+    fn section_a_merge_key_is_not_an_alias_but_is_an_ordinary_key() {
+        // characterized: `<<` with an inline mapping holds no anchor or alias, so
+        // it passes the guard; in the `loki` mapping it is an unknown field.
+        let e =
+            LokiSection::from_server_yaml("loki:\n  <<: {url: http://loki:3100}\n").unwrap_err();
+        assert!(
+            e.to_string().contains("unknown field") || e.to_string().contains("missing field"),
+            "{e}"
+        );
+    }
+
     /// A repeated `loki:` key is refused as a duplicate, exactly as the
     /// server's `PolicyConfig::from_yaml` refuses it.
     #[test]

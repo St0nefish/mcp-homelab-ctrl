@@ -708,6 +708,179 @@ standards:
         }
     }
 
+    // ── YAML characterization of the section reader ──────────────────────────
+
+    const HEAD: &str = "standards: {enabled: true, traefik_project: t";
+
+    #[test]
+    fn a_section_that_is_not_a_mapping_is_refused() {
+        for text in [
+            "standards: 3\n",
+            "standards: true\n",
+            "standards: text\n",
+            "standards: [a]\n",
+        ] {
+            let e = StandardsConfig::from_server_yaml(text).expect_err(text);
+            assert!(matches!(e, SectionError::Yaml(_)), "{text}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_null_section_is_none_or_refused_consistently() {
+        for text in ["", "---\n", "# c\n", "{}\n", "other: 1\n"] {
+            assert!(
+                StandardsConfig::from_server_yaml(text).unwrap().is_none(),
+                "{text:?}"
+            );
+        }
+        // characterized: a null `standards` is the absent section; an empty
+        // mapping is a section missing its required keys.
+        for text in ["standards:\n", "standards: ~\n", "standards: null\n"] {
+            assert_eq!(
+                StandardsConfig::from_server_yaml(text).unwrap(),
+                None,
+                "{text:?}"
+            );
+        }
+        let e = StandardsConfig::from_server_yaml("standards: {}\n").unwrap_err();
+        assert!(e.to_string().contains("missing field"), "{e}");
+    }
+
+    #[test]
+    fn a_document_that_is_not_a_mapping_is_refused() {
+        for text in ["- a\n- b\n", "just text\n", "42\n", "standards: [\n"] {
+            let e = StandardsConfig::from_server_yaml(text).expect_err(text);
+            assert!(matches!(e, SectionError::Yaml(_)), "{text:?}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_named() {
+        for (text, want) in [
+            (
+                "standards: {enabled: true, traefik_project: t, bogus: 1}\n",
+                "unknown field",
+            ),
+            (
+                "standards: {enabled: true, traefik_project: t, nodes: {a: {bogus: 1}}}\n",
+                "unknown field",
+            ),
+            (
+                "standards: {enabled: true, traefik_project: t, exceptions: [{project: p, rules: [], reason: r, bogus: 1}]}\n",
+                "unknown field",
+            ),
+            ("standards: {enabled: true}\n", "traefik_project"),
+            ("standards: {traefik_project: t}\n", "enabled"),
+            (
+                "standards: {enabled: true, traefik_project: t, exceptions: [{rules: [standards:image_digest], reason: r}]}\n",
+                "missing field",
+            ),
+        ] {
+            let e = StandardsConfig::from_server_yaml(text)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn scalar_type_mismatches_are_refused() {
+        for text in [
+            "standards: {enabled: 'yes', traefik_project: t}\n",
+            "standards: {enabled: 1, traefik_project: t}\n",
+            "standards: {enabled: true, traefik_project: [t]}\n",
+            "standards: {enabled: true, traefik_project: {a: b}}\n",
+            "standards: {enabled: true, traefik_project: t, exceptions: x}\n",
+            "standards: {enabled: true, traefik_project: t, nodes: [a]}\n",
+        ] {
+            assert!(StandardsConfig::from_server_yaml(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_scalar_where_a_string_is_wanted_reads_as_its_text() {
+        // characterized: a bare number or boolean is accepted where a string is
+        // wanted, and keeps its text; `on` and `no` are plain strings.
+        let y = format!(
+            "{HEAD}, nodes: {{a: {{datasets: {{props: {{recordsize: 128K, atime: off, compression: on, copies: 2, readonly: true, quota: 1e3, mode: 0644}}}}}}}}}}\n"
+        );
+        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
+        let props = c.node("a").datasets.unwrap().props;
+        assert_eq!(props["recordsize"], "128K");
+        assert_eq!(props["atime"], "off");
+        assert_eq!(props["compression"], "on");
+        assert_eq!(props["copies"], "2");
+        assert_eq!(props["readonly"], "true");
+        assert_eq!(props["quota"], "1e3");
+        assert_eq!(props["mode"], "0644");
+    }
+
+    #[test]
+    fn a_null_where_a_string_is_wanted_reads_as_its_spelling() {
+        // characterized: serde_yaml_ng hands a plain `~` or `null` to a `String`
+        // field as that literal text, rather than refusing a null.
+        let y = format!("{HEAD}, nodes: {{a: {{datasets: {{props: {{atime: ~}}}}}}}}}}\n");
+        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
+        assert_eq!(c.node("a").datasets.unwrap().props["atime"], "~");
+        let y = format!("{HEAD}, nodes: {{a: {{replica: {{node: null, prefix: p}}}}}}}}\n");
+        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
+        assert_eq!(c.node("a").replica.unwrap().node, "null");
+        let c =
+            StandardsConfig::from_server_yaml("standards: {enabled: true, traefik_project: ~}\n")
+                .unwrap()
+                .unwrap();
+        assert_eq!(c.traefik_project, "~");
+    }
+
+    #[test]
+    fn a_numeric_key_is_read_as_its_text() {
+        // characterized: integer and boolean keys of a string-keyed map read as
+        // their text.
+        let y = format!("{HEAD}, nodes: {{1: {{pinned_range: 10.0.0.0/8}}, true: {{}}}}}}\n");
+        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
+        assert!(c.node("1").pinned_range.is_some());
+    }
+
+    #[test]
+    fn the_section_is_read_from_block_flow_and_json_alike() {
+        let block = "standards:\n  enabled: true\n  traefik_project: t\n";
+        let flow = "standards: {enabled: true, traefik_project: t}\n";
+        let json = "{\"standards\": {\"enabled\": true, \"traefik_project\": \"t\"}}";
+        let a = StandardsConfig::from_server_yaml(block).unwrap().unwrap();
+        let b = StandardsConfig::from_server_yaml(flow).unwrap().unwrap();
+        let c = StandardsConfig::from_server_yaml(json).unwrap().unwrap();
+        assert_eq!(a.traefik_project, "t");
+        assert_eq!(a.traefik_project, b.traefik_project);
+        assert_eq!(a.traefik_project, c.traefik_project);
+    }
+
+    #[test]
+    fn anchors_aliases_and_duplicate_keys_are_refused_before_reading() {
+        let e = StandardsConfig::from_server_yaml(
+            "x: &a {enabled: true, traefik_project: t}\nstandards: *a\n",
+        )
+        .unwrap_err();
+        assert!(matches!(e, SectionError::Anchor(_)), "{e:?}");
+        let e = StandardsConfig::from_server_yaml(
+            "standards: {enabled: true, traefik_project: t}\nstandards: {enabled: true, traefik_project: u}\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, SectionError::DuplicateKey(_) | SectionError::Yaml(_)),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn other_keys_of_any_shape_are_ignored() {
+        let c = StandardsConfig::from_server_yaml(
+            "x: !custom 1\nbig: 18446744073709551615\nloki: 5\nstandards:\n  enabled: true\n  traefik_project: t\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c.enabled);
+    }
+
     #[test]
     fn cidr_containment() {
         let r = Cidr::parse("198.51.128.0/17").unwrap();

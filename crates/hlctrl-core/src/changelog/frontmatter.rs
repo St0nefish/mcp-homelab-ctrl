@@ -566,6 +566,268 @@ mod tests {
         );
     }
 
+    // ── YAML characterization of the frontmatter reader ──────────────────────
+
+    fn fm(block: &str) -> String {
+        format!("---\n{block}---\n")
+    }
+
+    fn summary_of(block: &str) -> String {
+        parse(&fm(&format!("date: d\nsummary: {block}\n")))
+            .unwrap_or_else(|e| panic!("{block:?}: {e:?}"))
+            .summary
+    }
+
+    fn refused(block: &str) -> String {
+        match parse(&fm(block)).expect_err(block) {
+            HlError::Schema { field, message } => {
+                assert_eq!(field, "frontmatter");
+                message
+            }
+            other => panic!("{block:?}: expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_summary_is_the_empty_string() {
+        assert_eq!(summary_of(""), "");
+        assert_eq!(summary_of("\"\""), "");
+        assert_eq!(summary_of("''"), "");
+    }
+
+    #[test]
+    fn a_null_or_scalar_summary_reads_as_its_spelling() {
+        // characterized: a `String` field takes the plain scalar's own text, so
+        // `null`, `~`, numbers and booleans are strings, never errors.
+        assert_eq!(summary_of("null"), "null");
+        assert_eq!(summary_of("~"), "~");
+        assert_eq!(summary_of("\"null\""), "null");
+        assert_eq!(summary_of("42"), "42");
+        assert_eq!(summary_of("true"), "true");
+        assert_eq!(summary_of("1.50"), "1.50");
+    }
+
+    #[test]
+    fn a_collection_summary_is_refused() {
+        assert!(refused("date: d\nsummary: [a]\n").contains("summary"));
+        assert!(refused("date: d\nsummary: {a: b}\n").contains("summary"));
+    }
+
+    #[test]
+    fn an_unquoted_date_stays_text() {
+        // characterized: a bare date or timestamp is not a typed date; it is the
+        // text as written.
+        for (written, want) in [
+            ("2026-06-06", "2026-06-06"),
+            ("2026-06-06T01:02:03Z", "2026-06-06T01:02:03Z"),
+            ("20260606", "20260606"),
+        ] {
+            let e = parse(&fm(&format!("date: {written}\nsummary: s\n"))).unwrap();
+            assert_eq!(e.date, want);
+        }
+        // An empty date is the empty string.
+        let e = parse(&fm("date:\nsummary: s\n")).unwrap();
+        assert_eq!(e.date, "");
+    }
+
+    #[test]
+    fn missing_required_fields_are_named() {
+        assert!(refused("summary: s\n").contains("missing field `date`"));
+        assert!(refused("date: d\n").contains("missing field `summary`"));
+    }
+
+    #[test]
+    fn issues_are_unsigned_integers() {
+        let issues = |v: &str| {
+            parse(&fm(&format!("date: d\nsummary: s\nissues: {v}\n")))
+                .unwrap()
+                .issues
+        };
+        assert_eq!(issues("[1]"), [1]);
+        assert_eq!(issues("[1, 2]"), [1, 2]);
+        assert_eq!(issues("[18446744073709551615]"), [u64::MAX]);
+        // characterized: hex integers are read.
+        assert_eq!(issues("[0x10]"), [16]);
+        assert_eq!(issues("\n  - 1\n  - 2"), [1, 2]);
+        assert_eq!(issues(""), Vec::<u64>::new());
+        assert_eq!(issues("[]"), Vec::<u64>::new());
+        for bad in [
+            "[\"1\"]",
+            "[-1]",
+            "[1.5]",
+            "[1.0]",
+            "[true]",
+            "[~]",
+            "[18446744073709551616]",
+            "7",
+            "x",
+        ] {
+            let m = refused(&format!("date: d\nsummary: s\nissues: {bad}\n"));
+            assert!(m.contains("issues"), "{bad}: {m}");
+            assert!(m.contains("invalid type"), "{bad}: {m}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_null_list_is_refused_but_an_empty_one_is_empty() {
+        // characterized: `tags:` (empty) is an empty list; `tags: ~` is refused.
+        let e = parse(&fm("date: d\nsummary: s\ntags:\nnodes:\n")).unwrap();
+        assert!(e.tags.is_empty() && e.nodes.is_empty());
+        for key in ["tags", "nodes", "issues"] {
+            let m = refused(&format!("date: d\nsummary: s\n{key}: ~\n"));
+            assert!(m.contains(key), "{key}: {m}");
+        }
+        for key in ["tags", "nodes"] {
+            let m = refused(&format!("date: d\nsummary: s\n{key}: x\n"));
+            assert!(m.contains(key), "{key}: {m}");
+        }
+    }
+
+    #[test]
+    fn list_items_of_any_scalar_type_read_as_their_spelling() {
+        let e = parse(&fm(
+            "date: d\nsummary: s\ntags: [1, true, null, 1.5, on]\nnodes: [a, \"b\", 'c']\n",
+        ))
+        .unwrap();
+        assert_eq!(e.tags, ["1", "true", "null", "1.5", "on"]);
+        assert_eq!(e.nodes, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_unknown_key_is_ignored_and_a_repeated_one_is_refused() {
+        let e = parse(&fm("date: d\nsummary: s\nbogus: 1\n")).unwrap();
+        assert_eq!(e.summary, "s");
+        let m = refused("date: d\nsummary: s\nsummary: t\n");
+        assert!(m.contains("duplicate"), "{m}");
+    }
+
+    #[test]
+    fn a_tag_on_a_value_is_dropped() {
+        assert_eq!(summary_of("!custom s"), "s");
+    }
+
+    #[test]
+    fn an_alias_is_expanded_and_a_merge_key_is_not_applied() {
+        let e = parse(&fm("date: &a d\nsummary: *a\n")).unwrap();
+        assert_eq!(e.summary, "d");
+        // characterized: `<<` is an ordinary key, so merged fields are missing.
+        let m = refused("x: &a {date: d, summary: s}\n<<: *a\n");
+        assert!(m.contains("missing field"), "{m}");
+    }
+
+    #[test]
+    fn a_frontmatter_that_is_not_a_mapping_is_refused() {
+        let m = refused("- a\n- b\n");
+        assert!(m.contains("invalid type"), "{m}");
+        let m = refused("just text\n");
+        assert!(m.contains("invalid type"), "{m}");
+        // A comment-only block has no fields.
+        assert!(refused("# just a comment\n").contains("missing field"));
+        // No lines at all between the fences has no closing fence to find.
+        let err = parse("---\n---\n").unwrap_err();
+        assert!(matches!(err, HlError::Schema { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn bad_yaml_is_a_schema_error_naming_the_field() {
+        for block in [
+            ": bad: yaml: [\n",
+            "date: d\nsummary: a: b\n",
+            "date: d\nsummary: s\nnodes:\n\t- a\n",
+            "date: d\nsummary: \"\\q\"\n",
+        ] {
+            let m = refused(block);
+            assert!(!m.is_empty(), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_plain_scalar_is_not_part_of_it() {
+        assert_eq!(summary_of("a #b"), "a");
+        assert_eq!(summary_of("\"a #b\""), "a #b");
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_hides_the_first_key() {
+        // characterized: a BOM on the first frontmatter line is part of its key.
+        let m = refused("\u{feff}date: d\nsummary: s\n");
+        assert!(m.contains("missing field"), "{m}");
+    }
+
+    #[test]
+    fn raw_c0_controls_and_del_in_any_scalar_style_are_refused() {
+        for ch in ["\u{1}", "\u{1b}", "\u{7f}"] {
+            for style in ["\"a{}b\"", "'a{}b'", "a{}b"] {
+                let block = format!("date: d\nsummary: {}\n", style.replace("{}", ch));
+                let m = refused(&block);
+                assert!(m.contains("control characters"), "{block:?}: {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn tab_and_nbsp_pass_through_raw_in_a_quoted_scalar() {
+        assert_eq!(summary_of("\"a\tb\""), "a\tb");
+        assert_eq!(summary_of("\"a\u{a0}b\""), "a\u{a0}b");
+    }
+
+    #[test]
+    fn a_raw_nel_in_a_quoted_scalar_is_folded_to_a_space() {
+        // characterized: NEL (U+0085) is a line break to the reader, so line
+        // folding replaces it, and the whitespace around it, with one space.
+        assert_eq!(summary_of("\"a\u{85}b\""), "a b");
+        assert_eq!(summary_of("\"a \u{85} b\""), "a b");
+        assert_eq!(summary_of("'a\u{85}b'"), "a b");
+    }
+
+    #[test]
+    fn a_raw_line_or_paragraph_separator_in_a_quoted_scalar_is_kept() {
+        // characterized: U+2028 and U+2029 are kept as characters, but a space
+        // before one is dropped (the one hazard the escaper exists for).
+        assert_eq!(summary_of("\"a\u{2028}b\""), "a\u{2028}b");
+        assert_eq!(summary_of("\"a\u{2029}b\""), "a\u{2029}b");
+        assert_eq!(summary_of("\" \u{2028}\""), "\u{2028}");
+    }
+
+    #[test]
+    fn a_raw_nel_in_a_plain_scalar_is_a_parse_error() {
+        let m = refused("date: d\nsummary: a\u{85}b\n");
+        assert!(!m.is_empty());
+    }
+
+    #[test]
+    fn yaml_escape_sequences_decode() {
+        assert_eq!(summary_of("\"a\\x85b\""), "a\u{85}b");
+        assert_eq!(summary_of("\"a\\u2028b\""), "a\u{2028}b");
+        assert_eq!(
+            summary_of("\"\\N\\L\\P\\_\""),
+            "\u{85}\u{2028}\u{2029}\u{a0}"
+        );
+        assert_eq!(summary_of("\"\\e\\a\\v\\f\\0\""), "\u{1b}\u{7}\u{b}\u{c}\0");
+        assert_eq!(summary_of("\"\\U0001F600\""), "\u{1F600}");
+        assert_eq!(summary_of("\"\\/\""), "/");
+        assert_eq!(summary_of("\"\\ x\""), " x");
+        assert_eq!(summary_of("\"\\t\\n\\r\\\\\\\"\""), "\t\n\r\\\"");
+    }
+
+    #[test]
+    fn multi_line_scalars_fold_or_keep_their_breaks() {
+        assert_eq!(summary_of("\"a\n  b\""), "a b");
+        // The closing fence takes the last line break, so a literal block keeps no
+        // trailing one here.
+        assert_eq!(summary_of("|\n  a\n  b"), "a\nb");
+        assert_eq!(summary_of(">-\n  a\n  b"), "a b");
+    }
+
+    #[test]
+    fn a_second_yaml_document_marker_in_the_block_ends_the_frontmatter() {
+        // characterized: the closing fence is the first `\n---`, so a line that
+        // starts `---` anywhere ends the block and the rest is the body.
+        let e = parse(&fm("date: d\nsummary: s\n--- \nx: 1\n")).unwrap();
+        assert_eq!(e.summary, "s");
+        assert!(e.body.is_some());
+    }
+
     #[test]
     fn parse_missing_fence_returns_schema_error() {
         let content = "date: \"2026-06-06\"\nsummary: \"oops\"\n";

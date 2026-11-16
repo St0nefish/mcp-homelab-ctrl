@@ -399,4 +399,130 @@ clients:
             assert!(err.contains("root"), "{target}: {err}");
         }
     }
+
+    // Characterization of the YAML loading of the section (issue #347): what
+    // `parse` accepts and refuses today, so a change of YAML parser keeps the
+    // same behaviour. Substrings are serde's, never a parser's.
+
+    #[test]
+    fn characterize_empty_documents_are_an_unconfigured_section() {
+        for y in [
+            "",
+            "# only a comment\n",
+            "---\n",
+            "{}",
+            "clients:\n",
+            "clients: {}\n",
+        ] {
+            assert!(!parse(y).unwrap().is_configured(), "{y:?}");
+        }
+        // characterized: an empty document is the default, an explicit null is not.
+        for y in ["~\n", "clients: ~\n", "[]\n", "3\n"] {
+            assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn characterize_unknown_fields_name_the_field() {
+        let e = parse("clients: {boss: owner}\nextra: 1\n").unwrap_err();
+        assert!(e.contains("unknown field `extra`"), "{e}");
+        let e = parse(
+            "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], \
+             admin_tools: true, extra: 1}}",
+        )
+        .unwrap_err();
+        assert!(e.contains("unknown field `extra`"), "{e}");
+        let e = parse("clients: {boss: {1: 1}}").unwrap_err();
+        assert!(e.contains("unknown field `1`"), "{e}");
+    }
+
+    #[test]
+    fn characterize_missing_and_mistyped_fields_are_named() {
+        let e = parse("clients: {boss: {admin_tools: true}}").unwrap_err();
+        assert!(e.contains("missing field `allow`"), "{e}");
+        let e = parse("clients: {boss: {allow: [{ops: [compose.up]}]}}").unwrap_err();
+        assert!(e.contains("missing field `target`"), "{e}");
+        let e = parse("clients: {boss: {allow: [{ops: [compose.up], target: {type: nope}}]}}")
+            .unwrap_err();
+        assert!(e.contains("unknown variant `nope`"), "{e}");
+        let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
+        for v in ["yes", "~"] {
+            let e =
+                parse(&format!("clients: {{boss: {{{allow}, admin_tools: {v}}}}}")).unwrap_err();
+            assert!(e.contains("expected a boolean"), "{v}: {e}");
+        }
+        for y in [
+            "clients: [a]",
+            "clients: {boss: 3}",
+            "clients: {boss: ~}",
+            "clients: {boss: [owner]}",
+            "clients: {boss: true}",
+            "clients: {? [a]: owner}",
+        ] {
+            assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
+        }
+        let e = parse("clients: {boss: {allow: ~}}").unwrap_err();
+        assert!(e.contains("invalid type"), "{e}");
+    }
+
+    #[test]
+    fn characterize_an_entry_is_exactly_the_word_owner() {
+        for y in [
+            "clients: {boss: owner}",
+            "clients: {boss: 'owner'}",
+            "clients: {boss: \"owner\"}",
+            "clients:\n  boss: >-\n    owner\n",
+        ] {
+            let s = parse(y).unwrap_or_else(|e| panic!("{y:?}: {e}"));
+            assert_eq!(s.entry("boss"), Some(&ClientEntry::Owner), "{y:?}");
+        }
+        // characterized: a literal block scalar keeps its trailing newline, so it is not `owner`.
+        let e = parse("clients:\n  boss: |\n    owner\n").unwrap_err();
+        assert!(e.contains("is not an entry"), "{e}");
+        let e = parse("clients: {boss: Owner}").unwrap_err();
+        assert!(e.contains("is not an entry"), "{e}");
+        // characterized: a tagged scalar is not a string to the entry visitor.
+        let e = parse("clients: {boss: !foo owner}").unwrap_err();
+        assert!(e.contains("invalid type"), "{e}");
+    }
+
+    #[test]
+    fn characterize_non_string_client_ids_are_read_as_text() {
+        let s = parse("clients: {1: owner}").unwrap();
+        assert_eq!(s.entry("1"), Some(&ClientEntry::Owner));
+    }
+
+    #[test]
+    fn characterize_repeats_and_anchors_in_a_direct_parse() {
+        // characterized: a repeated client id is not an error for the section's
+        // own parse (the policy file's duplicate-key pre-pass refuses it);
+        // an anchor is accepted too (the policy file's anchor guard refuses it).
+        let s = parse("clients: {a: owner, a: owner}").unwrap();
+        assert_eq!(s.client_ids().collect::<Vec<_>>(), ["a"]);
+        let s = parse("clients: &a {boss: owner}").unwrap();
+        assert!(s.is_configured());
+        // A repeated field of an entry is refused.
+        let e = parse(
+            "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], allow: []}}",
+        )
+        .unwrap_err();
+        assert!(e.contains("duplicate field `allow`"), "{e}");
+    }
+
+    #[test]
+    fn characterize_documents_and_syntax() {
+        // A trailing document end marker is fine; a second document is refused.
+        assert!(
+            parse("clients: {boss: owner}\n...\n")
+                .unwrap()
+                .is_configured()
+        );
+        assert!(
+            !parse("clients: {boss: owner}\n---\nclients: {}\n")
+                .unwrap_err()
+                .is_empty()
+        );
+        assert!(!parse("clients: [\n").unwrap_err().is_empty());
+        assert!(!parse("clients:\n\tboss: owner\n").unwrap_err().is_empty());
+    }
 }

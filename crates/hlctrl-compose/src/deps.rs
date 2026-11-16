@@ -1485,4 +1485,195 @@ networks:
         assert!(!w.chars().any(char::is_control), "{w:?}");
         assert!(w.contains("n/p\\u{1b}[2J"), "{w}");
     }
+
+    // -----------------------------------------------------------------------
+    // Characterization of the compose YAML loader (issue #347): pins what
+    // `ComposeFile` and `ProjectGraph::build` read today, so a change of YAML
+    // parser keeps the same behaviour.
+    // -----------------------------------------------------------------------
+
+    fn load(yaml: &str) -> std::result::Result<ComposeFile, String> {
+        serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn characterize_empty_documents_are_an_empty_compose_file() {
+        for yaml in [
+            "",
+            "  \n",
+            "# only a comment\n",
+            "---\n",
+            "{}",
+            "services:\n",
+        ] {
+            let c = load(yaml).unwrap_or_else(|e| panic!("{yaml:?}: {e}"));
+            assert!(c.networks.is_empty() && c.volumes.is_empty() && c.services.is_empty());
+        }
+    }
+
+    #[test]
+    fn characterize_a_document_that_is_not_a_map_is_refused() {
+        // characterized: a bare `~` is refused (unit), unlike the empty document.
+        for yaml in ["~\n", "foo", "- a\n"] {
+            let e = load(yaml).expect_err(yaml);
+            assert!(e.contains("invalid type"), "{yaml:?}: {e}");
+        }
+        for yaml in ["services: [a]\n", "services: foo\n"] {
+            let e = load(yaml).expect_err(yaml);
+            assert!(e.contains("expected a map"), "{yaml:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn characterize_services_map_keeps_every_body() {
+        let c = load("services:\n  web:\n    image: x\n  db:\n    image: y\n").unwrap();
+        assert_eq!(c.services.keys().collect::<Vec<_>>(), ["db", "web"]);
+        // Null service bodies are kept as null values, not dropped or refused.
+        let c = load("services:\n  web:\n  db: ~\n").unwrap();
+        assert_eq!(c.services.keys().collect::<Vec<_>>(), ["db", "web"]);
+        assert!(c.services.values().all(serde_yaml_ng::Value::is_null));
+    }
+
+    #[test]
+    fn characterize_non_string_service_names_are_read_as_text() {
+        // characterized: an int, bool, null or float key is accepted and
+        // becomes the key's source text (a null key is `~`).
+        for (yaml, name) in [
+            ("services:\n  1:\n    image: x\n", "1"),
+            ("services:\n  true:\n    image: x\n", "true"),
+            ("services:\n  ~:\n    image: x\n", "~"),
+            ("services:\n  1.5:\n    image: x\n", "1.5"),
+        ] {
+            let c = load(yaml).unwrap_or_else(|e| panic!("{yaml:?}: {e}"));
+            assert_eq!(c.services.keys().collect::<Vec<_>>(), [name], "{yaml:?}");
+        }
+        let c = load("networks:\n  1: {}\n").unwrap();
+        assert!(c.networks.contains_key("1"));
+        // A sequence as a key is refused.
+        let e = load("services:\n  ? [a]\n  : image: x\n").expect_err("sequence key");
+        assert!(e.contains("expected a string"), "{e}");
+    }
+
+    #[test]
+    fn characterize_duplicate_keys_are_accepted_last_wins() {
+        // characterized: a repeated map key is not an error for this typed
+        // parse; the later entry replaces the earlier one.
+        let c = load("services:\n  web: {a: 1}\n  web: {b: 2}\n").unwrap();
+        assert_eq!(c.services.len(), 1);
+        let body = serde_yaml_ng::to_string(&c.services["web"]).unwrap();
+        assert!(body.contains("b: 2") && !body.contains("a: 1"), "{body}");
+        let c = load("networks:\n  a:\n    external: true\n  a: {}\n").unwrap();
+        assert!(!c.networks["a"].as_ref().unwrap().external.is_external());
+    }
+
+    #[test]
+    fn characterize_anchors_and_aliases_resolve() {
+        let c = load("x-common: &c\n  external: true\nnetworks:\n  backend: *c\n").unwrap();
+        assert!(
+            c.networks["backend"]
+                .as_ref()
+                .unwrap()
+                .external
+                .is_external()
+        );
+        assert!(load("networks:\n  a: *missing\n").is_err());
+    }
+
+    #[test]
+    fn characterize_merge_keys_are_not_applied() {
+        // characterized: `<<: *anchor` is not expanded; the key stays a
+        // plain `<<` entry, so the merged `external: true` is not seen.
+        let c =
+            load("x-c: &c\n  external: true\n  name: shared\nnetworks:\n  backend:\n    <<: *c\n")
+                .unwrap();
+        let def = c.networks["backend"].as_ref().unwrap();
+        assert!(!def.external.is_external());
+        assert_eq!(def.name, None);
+        let c = load("x-c: &c {image: x}\nservices:\n  web:\n    <<: *c\n").unwrap();
+        let body = serde_yaml_ng::to_string(&c.services["web"]).unwrap();
+        assert!(body.starts_with("<<:"), "{body}");
+        assert_eq!(c.services["web"]["image"], serde_yaml_ng::Value::Null);
+    }
+
+    #[test]
+    fn characterize_external_flag_shapes() {
+        // A map is external; a null or absent value is not.
+        let c = load("networks:\n  a:\n    external:\n      name: foo\n").unwrap();
+        assert!(c.networks["a"].as_ref().unwrap().external.is_external());
+        let c = load("networks:\n  a:\n    external:\n").unwrap();
+        assert!(!c.networks["a"].as_ref().unwrap().external.is_external());
+        // characterized: a quoted "true", the YAML 1.1 word `yes`, an int
+        // and a sequence match no variant: the file is refused.
+        for v in ["\"true\"", "yes", "1", "[a]"] {
+            let e = load(&format!("networks:\n  a:\n    external: {v}\n")).expect_err(v);
+            assert!(e.contains("ExternalFlag"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn characterize_network_bodies_and_names() {
+        let c = load("networks:\n  a:\n  b: ~\n").unwrap();
+        assert!(c.networks["a"].is_none() && c.networks["b"].is_none());
+        // A scalar `name` that is not text is read as its text; null is none.
+        let c = load("networks:\n  a:\n    name: 5\n").unwrap();
+        assert_eq!(c.networks["a"].as_ref().unwrap().name.as_deref(), Some("5"));
+        let c = load("networks:\n  a:\n    name:\n").unwrap();
+        assert_eq!(c.networks["a"].as_ref().unwrap().name, None);
+        // Unknown fields and top-level keys are ignored.
+        let c = load("version: '3'\nname: x\nnetworks:\n  a:\n    driver: bridge\n    foo: 1\n")
+            .unwrap();
+        assert_eq!(c.networks.len(), 1);
+    }
+
+    #[test]
+    fn characterize_tags_bom_and_unreadable_documents() {
+        let c = load("services:\n  web: !foo {a: 1}\n").unwrap();
+        assert_eq!(c.services.len(), 1);
+        assert!(load("\u{feff}networks: {}\n").is_ok());
+        // Two documents, tab indentation and a syntax error are refused.
+        for bad in [
+            "services: {}\n---\nnetworks: {}\n",
+            "services:\n\tweb: {}\n",
+            "services: [\n",
+        ] {
+            assert!(load(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn characterize_build_reads_the_loader_through_the_graph() {
+        let g = ProjectGraph::build(&projects(&[
+            ("n/owner", "networks:\n  shared:\n    name: shared\n"),
+            (
+                "n/consumer",
+                "x-c: &c\n  external: true\n  name: shared\nnetworks:\n  shared: *c\n",
+            ),
+            ("n/empty", ""),
+            ("n/null", "~\n"),
+            ("n/two-docs", "networks: {}\n---\nnetworks: {}\n"),
+        ]))
+        .unwrap();
+        // characterized: empty YAML parses; `~` and two documents are skipped
+        // with a warning; every key stays in the graph.
+        assert_eq!(g.deps.len(), 5);
+        assert!(g.deps["n/empty"].is_empty());
+        assert!(g.deps["n/null"].is_empty());
+        assert!(g.deps["n/two-docs"].is_empty());
+        // The alias is resolved, so the consumer waits for the owner.
+        assert_eq!(
+            g.deps["n/consumer"],
+            BTreeSet::from(["n/owner".to_string()])
+        );
+        // A merge key is not applied, so a project that only merges the
+        // external flag in owns the network: two owners, no edge.
+        let g = ProjectGraph::build(&projects(&[
+            ("n/owner", "networks:\n  shared:\n    name: shared\n"),
+            (
+                "n/merged",
+                "x-c: &c\n  external: true\nnetworks:\n  shared:\n    <<: *c\n    name: shared\n",
+            ),
+        ]))
+        .unwrap();
+        assert!(g.deps["n/merged"].is_empty());
+    }
 }

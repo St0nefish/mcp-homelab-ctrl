@@ -1348,3 +1348,132 @@ mod tests {
         assert_eq!(shown_label_value(&exact), exact);
     }
 }
+
+/// Characterization of how `declared_name` reads a compose file's YAML
+/// (issue #347): pinned before the YAML library is replaced.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+mod yaml_characterization {
+    use super::*;
+
+    /// The name declared by `bodies`, one compose file each, in order.
+    fn declared(bodies: &[&[u8]]) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
+            let name = format!("c{i}.yaml");
+            std::fs::write(dir.path().join(&name), body).unwrap();
+            files.push(RelPath::parse(&name).unwrap());
+        }
+        let fd = rustix::fs::open(
+            dir.path(),
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        declared_name(&fd, &files, 1 << 20).map(|p| p.as_str().to_string())
+    }
+
+    fn one(body: &str) -> Option<String> {
+        declared(&[body.as_bytes()])
+    }
+
+    #[test]
+    fn a_plain_or_quoted_string_name_is_declared() {
+        assert_eq!(one("name: foo\n").as_deref(), Some("foo"));
+        assert_eq!(one("name: \"foo\"\n").as_deref(), Some("foo"));
+        assert_eq!(one("name: 'foo'\n").as_deref(), Some("foo"));
+        assert_eq!(one("{name: foo}\n").as_deref(), Some("foo"));
+        assert_eq!(one("name: \"123\"\n").as_deref(), Some("123"));
+        assert_eq!(one("services: {}\nname: foo\n").as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn compose_tags_on_the_name_are_read_through() {
+        assert_eq!(one("name: !reset foo\n").as_deref(), Some("foo"));
+        assert_eq!(one("name: !override foo\n").as_deref(), Some("foo"));
+        assert_eq!(one("name: !!str foo\n").as_deref(), Some("foo"));
+        // characterized: an unknown tag on the value is read through here
+        // (raw_refs refuses the same tag)
+        assert_eq!(one("name: !foo foo\n").as_deref(), Some("foo"));
+        // characterized: a tag on the document root does not hide the name
+        assert_eq!(one("!foo\nname: foo\n").as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_string_or_not_a_valid_name_is_not_declared() {
+        // characterized: an unquoted number is an integer, not a string
+        assert_eq!(one("name: 123\n"), None);
+        assert_eq!(one("name: true\n"), None);
+        assert_eq!(one("name: ~\n"), None);
+        assert_eq!(one("name:\n"), None);
+        assert_eq!(one("name: {a: b}\n"), None);
+        assert_eq!(one("name: [foo]\n"), None);
+        // an uppercase name is not a valid project name; one with `$` interpolates
+        assert_eq!(one("name: Foo\n"), None);
+        assert_eq!(one("name: foo bar\n"), None);
+        assert_eq!(one("name: ${X}\n"), None);
+        // a block scalar keeps its trailing newline, which is not a valid name
+        assert_eq!(one("name: |\n  foo\n"), None);
+    }
+
+    #[test]
+    fn only_the_top_level_name_counts() {
+        assert_eq!(one("services:\n  name: foo\n"), None);
+        assert_eq!(one("- name: foo\n"), None);
+        assert_eq!(one(""), None);
+        assert_eq!(one("# only a comment\n"), None);
+        assert_eq!(one("~\n"), None);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_declares_nothing() {
+        assert_eq!(one("name: [\n"), None);
+        assert_eq!(declared(&[b"name: fo\xffo\n"]), None);
+        // a duplicate key anywhere fails the parse
+        assert_eq!(one("name: a\nname: b\n"), None);
+        assert_eq!(one("x: 1\nx: 2\nname: foo\n"), None);
+        // characterized: more than one document fails the parse
+        assert_eq!(one("name: a\n---\nname: b\n"), None);
+    }
+
+    #[test]
+    fn anchors_and_a_byte_order_mark_are_parsed() {
+        assert_eq!(one("name: &n foo\nx: *n\n").as_deref(), Some("foo"));
+        assert_eq!(
+            declared(&[b"\xef\xbb\xbfname: foo\n"]).as_deref(),
+            Some("foo")
+        );
+    }
+
+    #[test]
+    fn a_merge_key_does_not_supply_the_name() {
+        // characterized: `<<` is not applied, so a merged `name` is not seen
+        assert_eq!(one("<<: {name: foo}\n"), None);
+        assert_eq!(one("x: &a {name: foo}\n<<: *a\n"), None);
+    }
+
+    #[test]
+    fn the_last_file_with_a_usable_name_wins() {
+        assert_eq!(
+            declared(&[b"name: first\n", b"name: second\n"]).as_deref(),
+            Some("second")
+        );
+        // a later file without a usable name, or that does not parse, keeps the earlier
+        assert_eq!(
+            declared(&[b"name: first\n", b"services: {}\n"]).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            declared(&[b"name: first\n", b"name: [\n"]).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            declared(&[b"name: first\n", b"name: ${X}\n"]).as_deref(),
+            Some("first")
+        );
+    }
+}

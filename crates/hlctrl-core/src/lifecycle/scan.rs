@@ -559,6 +559,96 @@ mod tests {
         );
         assert!(external_joins("[").is_empty());
     }
+
+    // ── YAML characterization of external_joins ──────────────────────────────
+
+    #[test]
+    fn external_joins_of_empty_or_unusable_input_is_empty() {
+        for text in [
+            "",
+            "---\n",
+            "# c\n",
+            "networks:\n",
+            "networks: ~\n",
+            "networks: []\n",
+            "networks: x\n",
+            "- a\n- b\n",
+            "just text\n",
+            "networks:\n  a: ~\n  b:\n",
+        ] {
+            assert!(external_joins(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn external_must_be_the_boolean_true() {
+        let text = "networks:\n  a:\n    external: true\n  b:\n    external: 'true'\n  c:\n    external: yes\n  d:\n    external: 1\n  e:\n    external: false\n  f:\n    external:\n  g:\n    external: {name: x}\n";
+        // characterized: `yes`, `1` and quoted `true` are not booleans.
+        assert_eq!(external_joins(text), vec![(Some(2), "a".to_string())]);
+    }
+
+    #[test]
+    fn a_non_string_name_falls_back_to_the_key() {
+        let text = "networks:\n  a:\n    external: true\n    name: 5\n  b:\n    external: true\n    name: [x]\n  c:\n    external: true\n    name: null\n";
+        assert_eq!(
+            external_joins(text),
+            vec![
+                (Some(2), "a".to_string()),
+                (Some(5), "b".to_string()),
+                (Some(8), "c".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn non_string_network_keys_are_skipped() {
+        let text = "networks:\n  1:\n    external: true\n  true:\n    external: true\n  ~:\n    external: true\n  ok:\n    external: true\n";
+        assert_eq!(external_joins(text), vec![(Some(8), "ok".to_string())]);
+    }
+
+    #[test]
+    fn a_merge_key_is_not_applied_so_a_merged_external_is_missed() {
+        // characterized: `<<` is an ordinary key to the reader.
+        let text = "x-ext: &e\n  external: true\nnetworks:\n  a:\n    <<: *e\n  b:\n    <<: *e\n    external: true\n";
+        assert_eq!(external_joins(text), vec![(Some(6), "b".to_string())]);
+    }
+
+    #[test]
+    fn an_aliased_network_is_read_whole() {
+        let text = "x: &e\n  external: true\n  name: net-x\nnetworks:\n  a: *e\n";
+        assert_eq!(external_joins(text), vec![(Some(5), "net-x".to_string())]);
+    }
+
+    #[test]
+    fn a_tagged_network_value_is_read_through_its_tag() {
+        // characterized: `get` and `as_bool` look through a custom tag (unlike a
+        // direct match on the value kind), so a tagged mapping or flag is still seen.
+        let text =
+            "networks:\n  a: !custom\n    external: true\n  b:\n    external: !custom true\n";
+        assert_eq!(
+            external_joins(text),
+            vec![(Some(2), "a".to_string()), (Some(4), "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_key_or_second_document_is_unusable() {
+        assert!(
+            external_joins("networks:\n  a:\n    external: true\n  a:\n    external: true\n")
+                .is_empty()
+        );
+        assert!(external_joins("networks:\n  a:\n    external: true\n---\nx: 1\n").is_empty());
+    }
+
+    #[test]
+    fn the_line_is_the_first_line_starting_with_the_key() {
+        // characterized: placement is textual (`<key>:` after the indent), so a
+        // flow-style declaration is still placed.
+        let text = "networks: {a: {external: true}}\n";
+        assert_eq!(external_joins(text), vec![(None, "a".to_string())]);
+        let text = "networks:\n  a:\n    external: true\n    name: a\n";
+        assert_eq!(external_joins(text), vec![(Some(2), "a".to_string())]);
+    }
 }
 
 #[cfg(test)]

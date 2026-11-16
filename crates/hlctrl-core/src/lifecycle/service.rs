@@ -4808,4 +4808,351 @@ mod tests {
         assert!(parse_for_edit("f", "x: &a 1\ny: *a\n").is_err());
         assert!(parse_for_edit("f", "a:\n\tb: 1\n").is_err());
     }
+
+    // ── YAML characterization: block text spliced into files ─────────────────
+
+    fn yaml(text: &str) -> Yaml {
+        serde_yaml_ng::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn copied_block_of_a_networks_declaration_is_block_style_with_2_space_steps() {
+        let def = yaml(
+            "name: front\ndriver: bridge\nipam:\n  config:\n    - subnet: 10.0.0.0/24\n      gateway: 10.0.0.1\nlabels:\n  a: '1'\n  b: 'on'\ninternal: true\n",
+        );
+        let b = copied_block("f", "front", &def).unwrap();
+        // characterized: sequences are not indented under their key, so a block
+        // is "key:\n" + the serializer's own lines, each indented by two.
+        assert_eq!(
+            b.lines,
+            [
+                "front:",
+                "  name: front",
+                "  driver: bridge",
+                "  ipam:",
+                "    config:",
+                "    - subnet: 10.0.0.0/24",
+                "      gateway: 10.0.0.1",
+                "  labels:",
+                "    a: '1'",
+                "    b: on",
+                "  internal: true",
+            ]
+        );
+        assert_eq!(b.value, def);
+    }
+
+    #[test]
+    fn copied_block_of_an_empty_declaration_is_an_empty_flow_mapping() {
+        let def = yaml("n: {}\n").get("n").cloned().unwrap();
+        let b = copied_block("f", "n", &def).unwrap();
+        assert_eq!(b.lines, ["n: {}"]);
+    }
+
+    #[test]
+    fn copied_block_of_a_null_declaration_is_refused() {
+        // characterized: a null declaration (`n:` / `n: ~`) is rendered as `n: {}`,
+        // which parses to an empty mapping, not null, so the copy check refuses it.
+        for text in ["n:\n", "n: ~\n"] {
+            let def = yaml(text).get("n").cloned().unwrap();
+            assert!(def.is_null());
+            let e = copied_block("f", "n", &def).unwrap_err();
+            assert_eq!(
+                crate::error::envelope(&e)["rule"],
+                "lifecycle:edit_by_hand",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copied_block_refuses_a_declaration_that_is_not_a_mapping() {
+        for text in ["n: [a]\n", "n: 3\n", "n: text\n", "n: true\n"] {
+            let def = yaml(text).get("n").cloned().unwrap();
+            let e = copied_block("f", "n", &def).unwrap_err();
+            assert_eq!(
+                crate::error::envelope(&e)["rule"],
+                "lifecycle:edit_by_hand",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copied_block_round_trips_scalars_that_need_quoting() {
+        let def = yaml(
+            "a: 'on'\nb: 'yes'\nc: '0644'\nd: '1.0'\ne: 'null'\nf: 'true'\ng: ''\nh: 'a: b'\ni: ' x'\nj: 7\nk: 1.5\nl: false\nm: null\n",
+        );
+        let b = copied_block("f", "n", &def).unwrap();
+        // characterized: `on` and `yes` stay plain; the others are single-quoted.
+        assert_eq!(
+            b.lines,
+            [
+                "n:",
+                "  a: on",
+                "  b: yes",
+                "  c: '0644'",
+                "  d: '1.0'",
+                "  e: 'null'",
+                "  f: 'true'",
+                "  g: ''",
+                "  h: 'a: b'",
+                "  i: ' x'",
+                "  j: 7",
+                "  k: 1.5",
+                "  l: false",
+                "  m: null",
+            ]
+        );
+        assert_eq!(b.value, def);
+    }
+
+    #[test]
+    fn copied_block_keeps_key_order_and_empty_collections() {
+        let def = yaml("z: 1\na: {}\nm: []\nb:\n  y: {}\n");
+        let b = copied_block("f", "n", &def).unwrap();
+        assert_eq!(
+            b.lines,
+            ["n:", "  z: 1", "  a: {}", "  m: []", "  b:", "    y: {}"]
+        );
+    }
+
+    #[test]
+    fn copied_block_of_a_multiline_string_uses_a_literal_block() {
+        let def = yaml("d: \"one\\ntwo\\n\"\n");
+        let b = copied_block("f", "n", &def).unwrap();
+        assert_eq!(b.lines, ["n:", "  d: |", "    one", "    two"]);
+        assert_eq!(b.value, def);
+    }
+
+    #[test]
+    fn yaml_text_of_a_service_definition_is_exact() {
+        let def = yaml(
+            "image: nginx:latest\nports:\n  - \"80:80\"\ncommand: [\"sh\", \"-c\", \"echo hi\"]\nenvironment:\n  A: b\n  N: 1\n  F: false\nhealthcheck:\n  test: [\"CMD\", \"true\"]\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: \"0644\"\nenabled: \"true\"\nversion: \"1.0\"\nnote: \"null\"\n",
+        );
+        assert_eq!(
+            yaml_text(&def),
+            "image: nginx:latest\nports:\n- 80:80\ncommand:\n- sh\n- -c\n- echo hi\nenvironment:\n  A: b\n  N: 1\n  F: false\nhealthcheck:\n  test:\n  - CMD\n  - 'true'\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: '0644'\nenabled: 'true'\nversion: '1.0'\nnote: 'null'\n"
+        );
+    }
+
+    #[test]
+    fn parse_for_edit_reads_what_it_can_and_names_the_rest() {
+        // A file left with no key at all parses to null, not to an empty mapping.
+        for text in ["", "---\n", "# only a comment\n", "\n\n"] {
+            assert!(parse_for_edit("f", text).unwrap().is_null(), "{text:?}");
+        }
+        assert!(
+            parse_for_edit("f", "{}\n")
+                .unwrap()
+                .as_mapping()
+                .unwrap()
+                .is_empty()
+        );
+        // Tags are not refused by the guard and are kept in the value.
+        let y = parse_for_edit("f", "a: !custom x\nb: 1\n").unwrap();
+        assert_eq!(y.get("b").and_then(Yaml::as_u64), Some(1));
+        // The refusals all name the file and say to edit by hand.
+        for text in [
+            "a: [\n",
+            "a: 1\na: 2\n",
+            "a: 1\n---\nb: 2\n",
+            "a:\n\tb: 1\n",
+            "a: &x 1\nb: *x\n",
+            "<<: {a: 1}\nb: *m\n",
+        ] {
+            let e = parse_for_edit("f", text).unwrap_err();
+            assert_eq!(
+                crate::error::envelope(&e)["rule"],
+                "lifecycle:edit_by_hand",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_for_edit_does_not_apply_merge_keys() {
+        // characterized: a `<<` merge key is kept as an ordinary key, so an edit
+        // plans against the file as written, not as compose reads it.
+        let y = parse_for_edit("f", "a:\n  <<: {x: 1}\n  y: 2\n").unwrap();
+        let a = y.get("a").unwrap().as_mapping().unwrap();
+        assert_eq!(a.len(), 2);
+        assert!(a.contains_key("<<"));
+    }
+
+    #[test]
+    fn yaml_text_of_scalars_and_null() {
+        assert_eq!(yaml_text(&Yaml::Null), "null\n");
+        assert_eq!(yaml_text(&yaml("5")), "5\n");
+        assert_eq!(yaml_text(&yaml("'a b'")), "a b\n");
+        assert_eq!(yaml_text(&yaml("{}")), "{}\n");
+    }
+
+    #[test]
+    fn a_fragment_text_is_the_service_then_each_declaration_block() {
+        let svc = Block::new(
+            "api",
+            vec![
+                "api:".into(),
+                "  image: x".into(),
+                "  networks:".into(),
+                "    front:".into(),
+                "  ports:".into(),
+                "    - '80:80'".into(),
+            ],
+            "f",
+        )
+        .unwrap();
+        let net = Block::new(
+            "front",
+            vec!["front:".into(), "  driver: bridge".into()],
+            "f",
+        )
+        .unwrap();
+        let vol = Block::new("data", vec!["data: {}".into()], "f").unwrap();
+        assert_eq!(
+            fragment_text(
+                &svc,
+                &[
+                    ("networks", vec![net]),
+                    ("volumes", vec![vol]),
+                    ("secrets", vec![])
+                ]
+            ),
+            "services:\n  api:\n    image: x\n    networks:\n      front:\n    ports:\n      - '80:80'\nnetworks:\n  front:\n    driver: bridge\nvolumes:\n  data: {}\n"
+        );
+    }
+
+    #[test]
+    fn a_block_whose_lines_do_not_parse_is_refused() {
+        // characterized: Block::new parses its own text; a tab indent and a
+        // bad flow collection are both parse errors, a different key is its own
+        // refusal.
+        for lines in [
+            vec!["n:".to_string(), "\tx: 1".to_string()],
+            vec!["n: [a".to_string()],
+            vec!["other: 1".to_string()],
+        ] {
+            let e = Block::new("n", lines.clone(), "f").unwrap_err();
+            assert_eq!(
+                crate::error::envelope(&e)["rule"],
+                "lifecycle:edit_by_hand",
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_def_parse_reads_json_and_yaml_alike() {
+        let y = ServiceDef::parse(
+            "service:\n  name: web\n  image: nginx\n  healthcheck: 'true'\nnetworks:\n  - {name: front, internal: true}\ndata:\n  - name: d\n    mount: /d\n    storage: dataset\nstart: true\n",
+        )
+        .unwrap();
+        let j = ServiceDef::parse(
+            "{\"service\": {\"name\": \"web\", \"image\": \"nginx\", \"healthcheck\": \"true\"}, \"networks\": [{\"name\": \"front\", \"internal\": true}], \"data\": [{\"name\": \"d\", \"mount\": \"/d\", \"storage\": \"dataset\"}], \"start\": true}",
+        )
+        .unwrap();
+        assert_eq!(y.service, j.service);
+        assert_eq!(y.service.name, "web");
+        assert_eq!(y.networks, j.networks);
+        assert!(y.networks[0].internal);
+        assert_eq!(y.data, j.data);
+        assert_eq!(y.data[0].storage, DataStorage::Dataset);
+        assert!(y.start && j.start && !y.fragment);
+    }
+
+    #[test]
+    fn service_def_scalars_read_as_their_spelling_in_string_fields() {
+        // characterized: a bare number where a string is wanted keeps its text,
+        // but a bare number or boolean where an untagged enum is wanted is refused
+        // (an untagged enum sees the typed value, not its text).
+        let d = ServiceDef::parse("service: {name: 8080, image: nginx, healthcheck: 'true'}\n")
+            .unwrap();
+        assert_eq!(d.service.name, "8080");
+        let d = ServiceDef::parse(
+            "service: {name: web, image: nginx, healthcheck: 'true'}\ndata:\n  - {name: d, mount: /d, props: {recordsize: 128K, copies: 2, atime: off}}\n",
+        )
+        .unwrap();
+        assert_eq!(d.data[0].props["copies"], "2");
+        assert_eq!(d.data[0].props["atime"], "off");
+        for hc in ["5", "true", "{a: b}"] {
+            assert!(
+                ServiceDef::parse(&format!(
+                    "service: {{name: web, image: nginx, healthcheck: {hc}}}\n"
+                ))
+                .is_err(),
+                "healthcheck: {hc}"
+            );
+        }
+        let d = ServiceDef::parse(
+            "service: {name: web, image: nginx, healthcheck: [CMD, curl, 'x']}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            d.service.healthcheck,
+            Some(crate::lifecycle::scaffold::HealthcheckTest::Exec(vec![
+                "CMD".into(),
+                "curl".into(),
+                "x".into()
+            ]))
+        );
+    }
+
+    #[test]
+    fn service_def_booleans_are_strict() {
+        for b in ["yes", "'true'", "1", "on", "~"] {
+            let r = ServiceDef::parse(&format!(
+                "service: {{name: web, image: nginx, healthcheck: 'true'}}\nstart: {b}\n"
+            ));
+            // characterized: only `true` and `false` are booleans; a null is refused too.
+            assert!(r.is_err(), "start: {b}");
+        }
+        let d = ServiceDef::parse(
+            "service: {name: web, image: nginx, healthcheck: 'true'}\nstart: false\nfragment: true\n",
+        )
+        .unwrap();
+        assert!(!d.start && d.fragment);
+    }
+
+    #[test]
+    fn service_def_with_an_alias_or_a_merge_key() {
+        let d = ServiceDef::parse("x: &s {name: web, image: nginx, healthcheck: 'true'}\n");
+        // characterized: an unknown top-level key is refused (deny_unknown_fields).
+        assert!(d.is_err());
+        let d = ServiceDef::parse(
+            "service: &s {name: web, image: nginx, healthcheck: 'true'}\nnetworks: []\n",
+        )
+        .unwrap();
+        assert_eq!(d.service.name, "web");
+        // A merge key is an unknown key of the service, not a merge.
+        let e = ServiceDef::parse(
+            "base: &b {image: nginx}\nservice:\n  <<: *b\n  name: web\n  healthcheck: 'true'\n",
+        )
+        .unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    }
+
+    #[test]
+    fn service_def_parse_refuses_bad_input_with_a_named_message() {
+        for text in [
+            "",
+            "- a\n- b\n",
+            "just text\n",
+            "service: [\n",
+            "service:\n  name: web\n  image: nginx\n  bogus: 1\n",
+            "service:\n  name: web\n  image: nginx\nbogus: 1\n",
+        ] {
+            let e = ServiceDef::parse(text).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{text:?}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn service_def_parse_message_names_an_unknown_or_missing_field() {
+        let e = ServiceDef::parse("service:\n  name: web\n  image: nginx\nbogus: 1\n").unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("unknown field") || m.contains("bogus"), "{m}");
+        let e = ServiceDef::parse("networks: []\n").unwrap_err();
+        assert!(e.to_string().contains("missing field"), "{e}");
+    }
 }

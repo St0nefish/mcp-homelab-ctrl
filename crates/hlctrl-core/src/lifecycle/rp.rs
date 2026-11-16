@@ -536,4 +536,154 @@ networks:
         }
         assert!(parse_slug("abcdefghijklmnop").is_ok());
     }
+
+    // ── YAML characterization ────────────────────────────────────────────────
+
+    fn why(before: &str, svc: &str) -> String {
+        plan_add(before, svc, "x").unwrap_err().to_string()
+    }
+
+    #[test]
+    fn empty_and_non_compose_input_defines_no_service() {
+        for before in [
+            "",
+            "---\n",
+            "# just a comment\n",
+            "name: p\n",
+            "services:\n",
+        ] {
+            let e = why(before, "traefik");
+            assert!(e.contains("defines no service"), "{before:?}: {e}");
+        }
+        // A document that is not a mapping at all.
+        for before in ["- a\n- b\n", "just text\n", "42\n"] {
+            assert!(plan_add(before, "traefik", "x").is_err(), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn unparsable_input_is_edited_by_hand() {
+        for before in [
+            "services: [\n",
+            "services:\n  traefik:\n    image: t\n  traefik:\n    image: u\n",
+            "services:\n  traefik:\n\timage: t\n",
+            "a: 1\n---\nb: 2\n",
+        ] {
+            let e = why(before, "traefik");
+            assert!(e.contains("edit it by hand"), "{before:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn anchors_and_aliases_are_refused_before_parsing() {
+        for before in [
+            "x: &a [n]\nservices:\n  traefik:\n    image: t\n    networks: *a\n",
+            "services:\n  traefik: &t\n    image: t\n",
+        ] {
+            let e = why(before, "traefik");
+            assert!(
+                e.contains("anchor") || e.contains("alias"),
+                "{before:?}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tagged_networks_value_is_not_a_list_or_a_mapping() {
+        // characterized: a custom tag (`!reset`, `!override`) makes the value
+        // neither null, a list nor a mapping, so the edit is refused.
+        for tag in ["!reset", "!override", "!custom"] {
+            let before = format!(
+                "services:\n  traefik:\n    image: t\n    networks: {tag}\n      - net-a\n"
+            );
+            let e = why(&before, "traefik");
+            assert!(e.contains("neither a list nor a mapping"), "{tag}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_null_or_empty_networks_key_is_edited_by_hand() {
+        // characterized: a `networks:` with no entries (empty, `~` or `null`)
+        // reads as a null value, which the text edit cannot extend.
+        for nets in [
+            "    networks:\n",
+            "    networks: ~\n",
+            "    networks: null\n",
+        ] {
+            let before = format!("services:\n  traefik:\n    image: t\n{nets}");
+            let e = plan_add(&before, "traefik", "x").unwrap_err().to_string();
+            assert!(e.contains("edit it by hand"), "{nets:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_list_item_is_not_an_attachment() {
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - 1\n      - true\n      - net-a\n";
+        let after = plan_add(before, "traefik", "x").unwrap().unwrap().after;
+        assert!(
+            after.contains("      - net-a\n      - net-rp-x\n"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn a_declaration_is_found_by_name_not_only_by_key() {
+        // characterized: a network declared under another key with `name:
+        // net-rp-x` counts as declared, and the service attaches by that key.
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - other\nnetworks:\n  other:\n    name: net-rp-x\n    internal: true\n";
+        let after = plan_add(before, "traefik", "x").unwrap();
+        assert_eq!(after, None, "already attached by its key");
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - net-a\nnetworks:\n  other:\n    name: net-rp-x\n";
+        let after = plan_add(before, "traefik", "x").unwrap().unwrap().after;
+        assert!(after.contains("      - net-a\n      - other\n"), "{after}");
+        assert!(!after.contains("  net-rp-x:\n"), "{after}");
+    }
+
+    #[test]
+    fn a_non_string_name_falls_back_to_the_key() {
+        let before = "services:\n  traefik:\n    image: t\nnetworks:\n  net-rp-x:\n    name: 5\n";
+        let after = plan_add(before, "traefik", "x").unwrap().unwrap().after;
+        assert!(
+            after.contains("    networks:\n      - net-rp-x\n"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn the_new_declaration_copies_the_sibling_key_order_and_driver() {
+        let before = "services:\n  traefik:\n    image: t\nnetworks:\n  net-rp-a:\n    driver: bridge\n    name: net-rp-a\n    internal: true\n";
+        let after = plan_add(before, "traefik", "b").unwrap().unwrap().after;
+        assert!(
+            after.ends_with(
+                "  net-rp-b:\n    driver: bridge\n    name: net-rp-b\n    internal: true\n"
+            ),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn the_result_must_parse_to_the_original_plus_the_edit() {
+        // The edit's verification reads the result back: a file whose own
+        // structure makes the text edit change more than intended is refused.
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - net-a  # keep\n";
+        let after = plan_add(before, "traefik", "x").unwrap().unwrap().after;
+        assert!(after.contains("# keep"), "{after}");
+    }
+
+    #[test]
+    fn remove_handles_quoted_and_commented_entries() {
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - net-rp-x # tail\n      - net-a\nnetworks:\n  net-rp-x:\n    name: net-rp-x\n";
+        let r = plan_remove(before, "traefik", "x").unwrap().unwrap();
+        assert!(!r.after.contains("net-rp-x"), "{}", r.after);
+        assert!(r.after.contains("      - net-a\n"), "{}", r.after);
+    }
+
+    #[test]
+    fn remove_with_a_quoted_list_entry_is_edited_by_hand() {
+        // characterized: the line match is textual, so a quoted entry is not
+        // recognised even though it parses to the same string.
+        let before = "services:\n  traefik:\n    image: t\n    networks:\n      - \"net-rp-x\"\n";
+        let e = plan_remove(before, "traefik", "x").unwrap_err().to_string();
+        assert!(e.contains("not a plain line"), "{e}");
+    }
 }

@@ -223,6 +223,121 @@ mod tests {
         assert!(validate(ContentKind::Env, "=novalue\n").is_err());
     }
 
+    /// Characterization of the YAML check (issue #347): pins what the
+    /// `Yaml` and `Compose` kinds accept and refuse today, so a change of
+    /// parser keeps the same verdicts. Both kinds are checked as YAML.
+    const YAML_KINDS: [ContentKind; 2] = [ContentKind::Yaml, ContentKind::Compose];
+
+    fn yaml_accepts(content: &str) {
+        for kind in YAML_KINDS {
+            validate(kind, content).unwrap_or_else(|e| panic!("{kind:?} {content:?}: {e}"));
+        }
+    }
+
+    fn yaml_refuses(content: &str) {
+        for kind in YAML_KINDS {
+            let err = validate(kind, content).expect_err(content);
+            assert!(!err.message.is_empty(), "{kind:?} {content:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_empty_and_comment_only_documents_are_valid() {
+        for ok in ["", "  \n\n", "# only a comment\n", "---\n", "just a string"] {
+            yaml_accepts(ok);
+        }
+    }
+
+    #[test]
+    fn yaml_tab_indentation_is_refused_but_a_tab_in_a_flow_is_not() {
+        yaml_refuses("a:\n\tb: 1\n");
+        yaml_refuses("a:\n\t- b\n");
+        // characterized: a tab separating tokens inside a flow mapping is accepted.
+        yaml_accepts("a: {b:\t1}\n");
+    }
+
+    #[test]
+    fn yaml_more_than_one_document_is_refused() {
+        // characterized: a multi-document stream is an error for a typed
+        // (single document) parse, with or without a leading `---`.
+        yaml_refuses("---\na: 1\n---\nb: 2");
+        yaml_refuses("a: 1\n---\nb: 2\n");
+        // Even when the second document is empty of duplicates or the first
+        // is followed by a `...` terminator.
+        yaml_refuses("a: 1\n...\nb: 2\n");
+        yaml_refuses("a: 1\n...\n---\nb: 2\n");
+    }
+
+    #[test]
+    fn yaml_a_trailing_document_end_marker_is_accepted() {
+        yaml_accepts("a: 1\n...\n");
+        yaml_accepts("a: 1\n...");
+    }
+
+    #[test]
+    fn yaml_duplicate_keys_are_refused() {
+        yaml_refuses("a: 1\na: 2\n");
+        yaml_refuses("x:\n  a: 1\n  a: 2\n");
+        // characterized: keys of different scalar types are different keys
+        // here (the duplicate guard for `true` and "true" is in the callers).
+        yaml_accepts("{true: 1, \"true\": 2}");
+    }
+
+    #[test]
+    fn yaml_anchors_aliases_and_merge_keys_parse_but_an_unknown_alias_does_not() {
+        yaml_accepts("a: &x 1\nb: *x\n");
+        yaml_accepts("a: &d {x: 1}\nb:\n  <<: *d\n  y: 2\n");
+        yaml_refuses("b: *x\n");
+    }
+
+    #[test]
+    fn yaml_tags_are_accepted() {
+        for ok in [
+            "a: !!str 1\n",
+            "a: !custom foo\n",
+            "a: !Foo {b: 1}\n",
+            "a: !!binary aGVsbG8=\n",
+        ] {
+            yaml_accepts(ok);
+        }
+    }
+
+    #[test]
+    fn yaml_very_deep_nesting_is_refused_and_ordinary_nesting_is_not() {
+        let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        yaml_accepts(&nest(20));
+        // characterized: the parser has a recursion limit well below 200 levels.
+        yaml_refuses(&nest(200));
+        yaml_refuses(&nest(5000));
+        let map: String = (0..200)
+            .map(|i| format!("{}a:\n", "  ".repeat(i)))
+            .collect::<String>()
+            + &"  ".repeat(200)
+            + "b: 1\n";
+        yaml_refuses(&map);
+    }
+
+    #[test]
+    fn yaml_syntax_errors_are_refused_with_a_message() {
+        for bad in ["a: [1, 2\n", "a: 1\n b: 2\n", "a: \"unterminated\n"] {
+            yaml_refuses(bad);
+        }
+    }
+
+    #[test]
+    fn yaml_odd_but_valid_documents_are_accepted() {
+        for ok in [
+            "\u{feff}a: 1\n",
+            "a: 1\r\nb: 2\r\n",
+            "~: 1\n",
+            "? [a, b]\n: 1\n",
+            "%YAML 1.2\n---\na: 1\n",
+            "a: yes\nb: 0o17\nc: 0x1F\n",
+        ] {
+            yaml_accepts(ok);
+        }
+    }
+
     #[test]
     fn unknown_always_passes() {
         validate(ContentKind::Unknown, "whatever garbage $$$ {{{ this is").unwrap();

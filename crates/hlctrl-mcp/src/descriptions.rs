@@ -490,4 +490,142 @@ mod tests {
             .expect_err("only top-level properties are addressable");
         assert!(matches!(err, DescriptionsError::UnknownParam { .. }));
     }
+
+    // Characterization of the YAML loading (issue #347): what `from_yaml`
+    // accepts and refuses today, so a change of YAML parser keeps the same
+    // behaviour. Parse errors are matched by serde's own substrings.
+
+    fn parse_err(y: &str) -> String {
+        match Descriptions::from_yaml(y) {
+            Err(e @ DescriptionsError::Parse(_)) => {
+                assert_eq!(e.to_string(), "failed to parse descriptions file");
+                std::error::Error::source(&e)
+                    .expect("a parse error has its cause")
+                    .to_string()
+            }
+            other => panic!("{y:?}: expected a parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn characterize_empty_documents_override_nothing() {
+        for y in [
+            "",
+            "---\n",
+            "# only a comment\n",
+            "{}",
+            "instructions:\n",
+            "instructions: ~\n",
+            "tools:\n",
+        ] {
+            assert!(Descriptions::from_yaml(y).unwrap().is_empty(), "{y:?}");
+        }
+        // characterized: an explicit null for a map is refused, for `instructions` it is not.
+        for y in ["~\n", "[]\n", "3\n", "tools: ~\n", "params: ~\n"] {
+            assert!(parse_err(y).contains("invalid type"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn characterize_unknown_fields_are_named() {
+        for (y, name) in [("bogus: 1\n", "bogus"), ("instruction: x\n", "instruction")] {
+            let e = parse_err(y);
+            assert!(e.contains(&format!("unknown field `{name}`")), "{y:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn characterize_an_untagged_entry_reports_no_detail() {
+        // characterized: a bad entry is "data did not match any variant of
+        // untagged enum Text", whatever was wrong with it.
+        for y in [
+            "tools: {t: {prepend: x}}\n",
+            "tools: {t: {replace: x, bogus: 1}}\n",
+            "tools: {t: ~}\n",
+            "tools: {t: 5}\n",
+            "tools: {t: true}\n",
+            "params: {t: {p: ~}}\n",
+            "instructions: 3\n",
+            "instructions: {replace: 3}\n",
+            "instructions: {replace: x, replace: y}\n",
+        ] {
+            let e = parse_err(y);
+            assert!(e.contains("did not match any variant"), "{y:?}: {e}");
+        }
+        let e = parse_err("instructions: !foo x\n");
+        assert!(e.contains("untagged"), "{e}");
+    }
+
+    #[test]
+    fn characterize_a_param_map_must_be_a_map() {
+        for y in ["params: {t: ~}\n", "params: {t: [a]}\n"] {
+            assert!(parse_err(y).contains("expected a map"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn characterize_a_null_edit_is_no_edit() {
+        assert!(matches!(
+            Descriptions::from_yaml("instructions: {replace: ~}\n"),
+            Err(DescriptionsError::NoEdit { .. })
+        ));
+    }
+
+    #[test]
+    fn characterize_scalar_text_forms() {
+        for (y, text) in [
+            ("instructions: |\n  multi\n  line\n", "multi\nline\n"),
+            ("instructions: >-\n  folded\n  text\n", "folded text"),
+            ("instructions: 'it''s'\n", "it's"),
+            ("instructions: \"tab\\there\"\n", "tab\there"),
+            ("instructions: yes\n", "yes"),
+            ("instructions: !!str 3\n", "3"),
+            ("instructions: &a x\n", "x"),
+            ("\u{feff}instructions: x\n", "x"),
+            ("instructions: x\n...\n", "x"),
+        ] {
+            let d = Descriptions::from_yaml(y).unwrap_or_else(|e| panic!("{y:?}: {e}"));
+            assert_eq!(d.instructions("S"), text, "{y:?}");
+        }
+        // characterized: a one-element sequence of text is read as that text.
+        let d = Descriptions::from_yaml("instructions: [a]\n").unwrap();
+        assert_eq!(d.instructions("S"), "a");
+        let d = Descriptions::from_yaml("tools: {t: [a]}\n").unwrap();
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn characterize_keys_repeats_and_documents() {
+        // characterized: a repeated tool key is accepted (last wins), and an
+        // int key is read as text.
+        assert_eq!(
+            Descriptions::from_yaml("tools: {t: x, t: y}\n")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(Descriptions::from_yaml("tools: {1: x}\n").unwrap().len(), 1);
+        assert_eq!(
+            Descriptions::from_yaml("tools: {t: {replace: x}, u: {append: y}}\n")
+                .unwrap()
+                .len(),
+            2
+        );
+        // A second document is refused.
+        let e = parse_err("instructions: x\n---\ntools: {}\n");
+        assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn characterize_syntax_errors_are_parse_errors() {
+        for y in [
+            "instructions: [\n",
+            "tools:\n\tt: x\n",
+            "instructions: \"unterminated\n",
+            "tools:\n  t: x: y\n",
+            "tools: {t:}\n",
+        ] {
+            assert!(!parse_err(y).is_empty(), "{y:?}");
+        }
+    }
 }

@@ -434,6 +434,123 @@ mod tests {
         ));
     }
 
+    fn expect(text: &str) -> Value {
+        serde_yaml_ng::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn verify_ignores_key_order_but_not_values() {
+        let expected = expect("a: 1\nb:\n  c: x\n  d: [1, 2]\n");
+        // characterized: mapping equality does not depend on key order, at any depth.
+        assert_eq!(verify("b:\n  d: [1, 2]\n  c: x\na: 1\n", &expected), Ok(()));
+        // A list's order does matter.
+        assert_eq!(
+            verify("a: 1\nb:\n  c: x\n  d: [2, 1]\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: 1\nb:\n  c: y\n  d: [1, 2]\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: 1\nb:\n  c: x\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: 1\nb:\n  c: x\n  d: [1, 2]\ne: 3\n", &expected),
+            Err(Mismatch::Differs)
+        );
+    }
+
+    #[test]
+    fn verify_distinguishes_types_that_print_alike() {
+        assert_eq!(
+            verify("a: '1'\n", &expect("a: 1\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: 1\n", &expect("a: '1'\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(
+            verify("a: 'true'\n", &expect("a: true\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("a:\n", &expect("a: null\n")), Ok(()));
+        assert_eq!(verify("a: ~\n", &expect("a: null\n")), Ok(()));
+        assert_eq!(verify("a: null\n", &expect("{}\n")), Err(Mismatch::Differs));
+        assert_eq!(
+            verify("a: 1.0\n", &expect("a: 1\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("a: 0x10\n", &expect("a: 16\n")), Ok(()));
+    }
+
+    #[test]
+    fn verify_quoting_style_and_comments_do_not_matter() {
+        let expected = expect("a: x\nb: [1, 2]\n");
+        assert_eq!(
+            verify("a: \"x\" # c\nb:\n  - 1\n  - 2\n# tail\n", &expected),
+            Ok(())
+        );
+        assert_eq!(verify("---\na: 'x'\nb: [1,2]\n", &expected), Ok(()));
+    }
+
+    #[test]
+    fn verify_unparsable_input_carries_a_message() {
+        let expected = expect("a: 1\n");
+        for bad in [
+            "a: [\n",
+            "a: 1\n\tb: 2\n",
+            "a: 1\na: 2\n",
+            "a: 1\n---\nb: 2\n",
+        ] {
+            match verify(bad, &expected) {
+                Err(Mismatch::Unparsable(m)) => assert!(!m.is_empty(), "{bad:?}"),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn verify_an_anchor_or_alias_is_a_difference_even_when_the_value_is_equal() {
+        let expected = expect("a: 1\nb: 1\n");
+        assert_eq!(
+            verify("a: &x 1\nb: *x\n", &expected),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("a: 1\nb: 1\n", &expected), Ok(()));
+    }
+
+    #[test]
+    fn verify_empty_documents() {
+        assert_eq!(verify("", &Value::Null), Ok(()));
+        assert_eq!(verify("---\n", &Value::Null), Ok(()));
+        assert_eq!(verify("# only a comment\n", &Value::Null), Ok(()));
+        assert_eq!(verify("{}\n", &expect("{}\n")), Ok(()));
+        assert_eq!(verify("", &expect("{}\n")), Err(Mismatch::Differs));
+    }
+
+    #[test]
+    fn verify_tagged_values_are_not_the_plain_value() {
+        // characterized: a custom tag is part of the value, so it differs.
+        assert_eq!(
+            verify("a: !custom x\n", &expect("a: x\n")),
+            Err(Mismatch::Differs)
+        );
+        assert_eq!(verify("a: !custom x\n", &expect("a: !custom x\n")), Ok(()));
+    }
+
+    #[test]
+    fn verify_merge_keys_are_not_applied() {
+        // characterized: `<<` is an ordinary key to the parser (and an alias
+        // is refused anyway), so a merge cannot hide behind equality.
+        assert_eq!(
+            verify("a:\n  <<: {x: 1}\n", &expect("a:\n  x: 1\n")),
+            Err(Mismatch::Differs)
+        );
+    }
+
     #[test]
     fn layout_refuses_tabs_and_several_documents() {
         assert!(check_layout(&Doc::new("---\na: 1\n")).is_ok());

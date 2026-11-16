@@ -300,6 +300,36 @@ mod tests {
     }
 
     #[test]
+    fn filesystem_reads_a_quoted_or_bare_name_and_refuses_every_other_scalar() {
+        let read = serde_yaml_ng::from_str::<Filesystem>;
+        for ok in ["zfs", "'zfs'", "\"btrfs\"", "directory"] {
+            assert!(read(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            // characterized: a custom tag on an enum's name is read as a variant
+            // tag, not dropped (it is dropped on a plain string).
+            "!custom zfs",
+            "",
+            "~",
+            "null",
+            "1",
+            "true",
+            "1.5",
+            "ZFS",
+            "'zfs '",
+            "' zfs'",
+            "[zfs]",
+            "{zfs: 1}",
+            "- zfs",
+            "zfs: 1",
+            "zfs\nbtrfs",
+            "zfs\n---\nbtrfs",
+        ] {
+            assert!(read(bad).is_err(), "{bad:?} must not read");
+        }
+    }
+
+    #[test]
     fn capability_wire_names_match_serde() {
         for c in Capability::ALL {
             assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());

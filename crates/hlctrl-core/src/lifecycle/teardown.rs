@@ -756,3 +756,102 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     run.warn(scan::NOT_CHECKED);
     run.finish()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(text: &str, included: bool) -> ComposeFile {
+        ComposeFile {
+            path: "/srv/app/compose.yaml".into(),
+            text: text.into(),
+            included,
+        }
+    }
+
+    fn text(files: Vec<ComposeFile>) -> ComposeText {
+        ComposeText {
+            files,
+            render_error: None,
+            read_error: None,
+        }
+    }
+
+    fn sets(yaml: &str) -> Option<bool> {
+        text(vec![file(yaml, false)]).sets_name()
+    }
+
+    #[test]
+    fn a_string_name_is_set_and_everything_else_is_not() {
+        assert_eq!(sets("name: app\nservices: {}\n"), Some(true));
+        assert_eq!(sets("name: 'app'\n"), Some(true));
+        assert_eq!(sets("name: \"\"\n"), Some(true));
+        // characterized: a quoted number is a string; a bare one is not read as
+        // one, nor is null, a list or a boolean.
+        assert_eq!(sets("name: '5'\n"), Some(true));
+        assert_eq!(sets("name: 5\n"), Some(false));
+        assert_eq!(sets("name: true\n"), Some(false));
+        assert_eq!(sets("name: ~\n"), Some(false));
+        assert_eq!(sets("name:\n"), Some(false));
+        assert_eq!(sets("name: [a]\n"), Some(false));
+        assert_eq!(sets("name: {a: b}\n"), Some(false));
+    }
+
+    #[test]
+    fn a_file_without_name_or_that_is_not_a_mapping_sets_none() {
+        for yaml in [
+            "",
+            "---\n",
+            "# c\n",
+            "services: {}\n",
+            "- name: a\n",
+            "just text\n",
+        ] {
+            assert_eq!(sets(yaml), Some(false), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn an_unparsable_file_sets_none() {
+        for yaml in [
+            "name: [\n",
+            "name: a\nname: b\n",
+            "name: a\n---\nname: b\n",
+            "a:\n\tb: 1\n",
+        ] {
+            assert_eq!(sets(yaml), Some(false), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn an_included_file_does_not_count_and_any_named_file_does() {
+        let t = text(vec![
+            file("services: {}\n", false),
+            file("name: inc\n", true),
+        ]);
+        assert_eq!(t.sets_name(), Some(false));
+        let t = text(vec![
+            file("services: {}\n", false),
+            file("name: a\n", false),
+        ]);
+        assert_eq!(t.sets_name(), Some(true));
+        assert_eq!(text(Vec::new()).sets_name(), Some(false));
+    }
+
+    #[test]
+    fn a_name_through_an_alias_or_a_tag() {
+        // An alias is expanded, so it is a string.
+        assert_eq!(sets("x: &n app\nname: *n\n"), Some(true));
+        // characterized: the string accessor looks through a custom tag.
+        assert_eq!(sets("name: !custom app\n"), Some(true));
+        // A merge key is not applied: a name that only a merge supplies is unseen.
+        assert_eq!(sets("x: &d {name: app}\n<<: *d\n"), Some(false));
+    }
+
+    #[test]
+    fn a_read_error_means_unknown() {
+        let mut t = text(vec![file("name: a\n", false)]);
+        t.read_error = Some(Arc::new(HlError::Config("x".into())));
+        assert_eq!(t.sets_name(), None);
+    }
+}

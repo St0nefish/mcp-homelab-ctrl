@@ -1878,3 +1878,271 @@ mod tests {
         );
     }
 }
+
+/// Characterization of the YAML loading of `server.yaml` (issue #347): pins
+/// what [`PolicyConfig::from_yaml`] accepts and refuses today, through the
+/// public entry point only, so a change of YAML parser keeps the same
+/// behaviour. Error text is matched by serde's own substrings, never by a
+/// parser's message or position.
+#[cfg(test)]
+mod yaml_characterization {
+    use super::*;
+
+    fn err(yaml: &str) -> String {
+        match PolicyConfig::from_yaml(yaml) {
+            Ok(_) => panic!("{yaml:?} must not parse"),
+            Err(e) => {
+                assert_eq!(e.code(), "parse", "{yaml:?}");
+                let msg = e.to_string();
+                assert!(!msg.is_empty());
+                msg
+            }
+        }
+    }
+
+    fn ok(yaml: &str) -> PolicyConfig {
+        PolicyConfig::from_yaml(yaml).unwrap_or_else(|e| panic!("{yaml:?}: {e}"))
+    }
+
+    #[test]
+    fn empty_documents_give_the_defaults() {
+        for y in [
+            "",
+            "# only a comment\n",
+            "---\n",
+            "~\n",
+            "null\n",
+            "{}\n",
+            "---\n...\n",
+        ] {
+            let c = ok(y);
+            assert!(c.ops.is_empty() && c.projects.is_empty(), "{y:?}");
+            assert!(!c.for_op("compose.up", None).require_reason, "{y:?}");
+            assert!(!c.principals().is_configured(), "{y:?}");
+        }
+        // characterized: a bare document end marker with no document is a syntax error.
+        err("...\n");
+        // A trailing `...` after a document is fine.
+        ok("default: {}\n...\n");
+    }
+
+    #[test]
+    fn a_document_that_is_not_a_map_is_refused() {
+        for y in ["[]\n", "foo\n", "3\n"] {
+            assert!(err(y).contains("invalid type"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_by_name() {
+        let e = err("bogus: 1\n");
+        assert!(e.contains("unknown field `bogus`"), "{e}");
+        let e = err("default:\n  require_reason: true\n  bogus: 1\n");
+        assert!(e.contains("unknown field `bogus`"), "{e}");
+        let e = err("ops:\n  compose.up:\n    require_resaon: true\n");
+        assert!(e.contains("unknown field `require_resaon`"), "{e}");
+        let e = err("projects:\n  p:\n    bogus: {}\n");
+        assert!(e.contains("unknown field"), "{e}");
+    }
+
+    #[test]
+    fn unknown_variants_and_missing_fields_are_named() {
+        let e = err("approval:\n  gate:\n    default: sometimes\n");
+        assert!(e.contains("unknown variant `sometimes`"), "{e}");
+        let e = err("approval:\n  gate: {static_token: auto}\n");
+        assert!(e.contains("unknown variant `auto`"), "{e}");
+        let e = err("approval:\n  triggers: {exec_privileged: maybe}\n");
+        assert!(e.contains("unknown variant"), "{e}");
+        let e = err("principals:\n  clients: {boss: owner, c: {admin_tools: true}}\n");
+        assert!(e.contains("missing field `allow`"), "{e}");
+        let e = err("principals:\n  clients: {boss: owner, c: {allow: [{ops: [compose.up]}]}}\n");
+        assert!(e.contains("missing field `target`"), "{e}");
+    }
+
+    #[test]
+    fn a_bool_is_only_a_yaml_core_schema_bool() {
+        for y in [
+            "default:\n  require_reason: true\n",
+            "default:\n  require_reason: True\n",
+            "default:\n  require_reason: TRUE\n",
+            "default:\n  require_reason: !!bool true\n",
+            "default:\n  require_reason: ~\n",
+            "default:\n  require_reason:\n",
+        ] {
+            ok(y);
+        }
+        // characterized: the YAML 1.1 words (`yes`, `Yes`, `on`) and quoted
+        // booleans are strings, so a bool field refuses them.
+        for v in ["yes", "Yes", "on", "\"yes\"", "\"true\"", "1"] {
+            let e = err(&format!("default:\n  require_reason: {v}\n"));
+            assert!(e.contains("invalid type"), "{v}: {e}");
+            assert!(e.contains("expected a boolean"), "{v}: {e}");
+        }
+        let e = err("ops:\n  g: {require_reason: yes}\n");
+        assert!(e.contains("expected a boolean"), "{e}");
+    }
+
+    #[test]
+    fn a_section_of_the_wrong_type_is_refused() {
+        for y in [
+            "default: 3\n",
+            "default: []\n",
+            "default: foo\n",
+            "ops:\n  compose.up: 3\n",
+        ] {
+            assert!(err(y).contains("invalid type"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_section_is_not_the_same_as_a_null_one() {
+        // characterized: a key with no value (`ops:`) leaves the section at
+        // its default, but an explicit `~` is refused as a unit value.
+        for y in [
+            "default:\n",
+            "ops:\n",
+            "projects:\n  p:\n",
+            "approval:\n",
+            "principals:\n",
+        ] {
+            ok(y);
+        }
+        for y in [
+            "default: ~\n",
+            "ops: ~\n",
+            "projects:\n  p: ~\n",
+            "approval: ~\n",
+            "principals: ~\n",
+        ] {
+            assert!(err(y).contains("invalid type"), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_repeated_across_scalar_types_is_the_duplicate_key_error() {
+        for y in [
+            "ops:\n  g: {true: {}, \"true\": {}}\n",
+            "ops:\n  true: {}\n  \"true\": {}\n",
+            "ops:\n  1: {}\n  \"1\": {}\n",
+        ] {
+            let e = PolicyConfig::from_yaml(y).expect_err(y);
+            assert!(
+                matches!(e, PolicyError::Parse(ParseCause::DuplicateKey(_))),
+                "{y:?}: {e}"
+            );
+            assert!(e.to_string().contains("duplicate map key"), "{y:?}: {e}");
+        }
+        // The same-typed repeat is refused by the YAML parser's own check.
+        let e = err("ops:\n  a: {}\n  a: {}\n");
+        assert!(e.contains("duplicate"), "{e}");
+    }
+
+    #[test]
+    fn non_string_scalar_keys_are_read_as_text() {
+        // characterized: an int, bool or null key is accepted in a string-keyed map.
+        for (y, key) in [
+            ("ops:\n  1: {}\n", "1"),
+            ("ops:\n  true: {require_reason: true}\n", "true"),
+            ("ops:\n  ~: {}\n", "~"),
+        ] {
+            assert!(ok(y).ops.contains_key(key), "{y:?}");
+        }
+        assert!(err("ops:\n  ? [a]\n  : {}\n").contains("expected a string"));
+    }
+
+    #[test]
+    fn anchors_and_aliases_are_refused_with_their_position() {
+        for (y, line, column, mark) in [
+            ("a: &x 1\nb: *x\n", 1, 4, '&'),
+            ("a: &x 1\n", 1, 4, '&'),
+            ("ops: *x\n", 1, 6, '*'),
+        ] {
+            let e = PolicyConfig::from_yaml(y).expect_err(y);
+            assert!(
+                matches!(
+                    &e,
+                    PolicyError::Parse(ParseCause::Anchor(a))
+                        if (a.line, a.column, a.mark) == (line, column, mark)
+                ),
+                "{y:?}: {e}"
+            );
+            assert!(
+                e.to_string()
+                    .contains(&format!("line {line}, column {column}")),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_errors_are_parse_errors() {
+        for y in [
+            "ops: [\n",
+            "ops: {\n",
+            "ops:\n\tx: {}\n",
+            "ops:\n  x: {require_reason: true\n",
+        ] {
+            assert!(!err(y).is_empty(), "{y:?}");
+        }
+    }
+
+    #[test]
+    fn more_than_one_document_is_refused() {
+        // characterized: a multi-document stream is a parse error.
+        err("---\ndefault: {}\n---\nops: {}\n");
+        err("default: {}\n---\n");
+    }
+
+    #[test]
+    fn tags_and_a_byte_order_mark_are_accepted() {
+        ok("ops:\n  x: !foo {}\n");
+        ok("default: !!map {}\n");
+        ok("\u{feff}default: {}\n");
+    }
+
+    #[test]
+    fn approval_section_errors_are_reported_through_the_file() {
+        let e = err("approval:\n  gate: {deafult: auto}\n");
+        assert!(e.contains("unknown field `deafult`"), "{e}");
+        let e = err("approval:\n  operator_approval: {}\n");
+        assert!(e.contains("unknown field `operator_approval`"), "{e}");
+        let e = err("approval:\n  gate: {default: none}\n");
+        assert!(e.contains("may not be `none`"), "{e}");
+    }
+
+    #[test]
+    fn principals_section_errors_are_reported_through_the_file() {
+        let e = err("principals:\n  clients: {boss: nope}\n");
+        assert!(e.contains("is not an entry"), "{e}");
+        for y in [
+            "principals:\n  clients: [a]\n",
+            "principals:\n  clients: 3\n",
+            "principals:\n  clients: {boss: 3}\n",
+            "principals:\n  clients: {boss: ~}\n",
+            "principals:\n  clients: {boss: [owner]}\n",
+            "principals:\n  clients: {boss: true}\n",
+        ] {
+            assert!(err(y).contains("invalid type"), "{y:?}");
+        }
+        let e = err("principals:\n  clients:\n    boss: owner\n    boss: owner\n");
+        assert!(e.contains("duplicate"), "{e}");
+        let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
+        for v in ["yes", "\"true\""] {
+            let e = err(&format!(
+                "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: {v}}}}}\n"
+            ));
+            assert!(e.contains("expected a boolean"), "{v}: {e}");
+        }
+        let e = err(&format!(
+            "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: true, admin_tools: false}}}}\n"
+        ));
+        assert!(e.contains("duplicate"), "{e}");
+        let e = err(
+            "principals:\n  clients: {boss: owner, c: {allow: [{ops: [compose.up], target: {type: nope}}]}}\n",
+        );
+        assert!(e.contains("unknown variant `nope`"), "{e}");
+        // characterized: a numeric or boolean client id is read as its text.
+        ok("principals:\n  clients: {1: owner}\n");
+        ok("principals:\n  clients: {true: owner}\n");
+    }
+}

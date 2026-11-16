@@ -1108,6 +1108,147 @@ volumes: {}
             json!({"file_var": "PW_FILE", "name": "pw", "target": "/run/secrets/pw"})
         );
     }
+
+    // ── YAML characterization ────────────────────────────────────────────────
+
+    /// The message of the refusal for `PW_FILE: <value>` in a mapping
+    /// environment.
+    fn conflict_with(value: &str) -> String {
+        let before =
+            format!("services:\n  web:\n    image: x\n    environment:\n      PW_FILE: {value}\n");
+        refused(&before, None, &file_var("PW", "pw"))
+    }
+
+    #[test]
+    fn a_non_string_file_var_in_the_environment_is_shown_as_its_yaml_text() {
+        assert!(
+            conflict_with("1").contains("already sets PW_FILE to \"1\""),
+            "{}",
+            conflict_with("1")
+        );
+        assert!(conflict_with("true").contains("already sets PW_FILE to \"true\""));
+        assert!(conflict_with("1.5").contains("already sets PW_FILE to \"1.5\""));
+        assert!(conflict_with("[a, b]").contains("already sets PW_FILE to \"- a\\n- b\""));
+        assert!(conflict_with("{a: b}").contains("already sets PW_FILE to \"a: b\""));
+        // A string that only looks like another type is the string itself.
+        assert!(conflict_with("'1'").contains("already sets PW_FILE to \"1\""));
+        assert!(conflict_with("'true'").contains("already sets PW_FILE to \"true\""));
+    }
+
+    #[test]
+    fn a_null_file_var_in_the_environment_reads_as_an_empty_value() {
+        for v in ["null", "~", ""] {
+            let m = conflict_with(v);
+            assert!(m.contains("already sets PW_FILE to \"\""), "{v:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_direct_variable_of_any_type_is_a_conflict() {
+        for v in ["1", "true", "1.5", "[a]", "null", "x"] {
+            let before =
+                format!("services:\n  web:\n    image: x\n    environment:\n      PW: {v}\n");
+            let m = refused(&before, None, &file_var("PW", "pw"));
+            assert!(m.contains("already sets PW;"), "{v:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_list_environment_ignores_non_string_items() {
+        // characterized: `- 1` and `- true` are not strings, so they are skipped;
+        // the string `PW=x` is a direct setting.
+        let before = "services:\n  web:\n    image: x\n    environment:\n      - 1\n      - true\n      - PW=x\n";
+        let m = refused(before, None, &file_var("PW", "pw"));
+        assert!(m.contains("already sets PW;"), "{m}");
+        let before = "services:\n  web:\n    image: x\n    environment:\n      - 1\n      - true\n      - OTHER=x\n";
+        let after = wired(before, None, &file_var("PW", "pw"));
+        assert!(
+            after.contains("      - PW_FILE=/run/secrets/pw\n"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn an_environment_that_is_a_scalar_is_edited_by_hand() {
+        let before = "services:\n  web:\n    image: x\n    environment: 3\n";
+        let m = refused(before, None, &file_var("PW", "pw"));
+        assert!(m.contains("neither a mapping nor a list"), "{m}");
+    }
+
+    #[test]
+    fn a_wired_name_is_written_plain_when_it_reads_back_as_that_string() {
+        // characterized: names that read back as another YAML type are
+        // double-quoted; `on` and `yes` are strings under YAML 1.2 and stay plain.
+        for (name, item) in [
+            ("pw", "pw"),
+            ("on", "on"),
+            ("yes", "yes"),
+            ("true", "\"true\""),
+            ("false", "\"false\""),
+            ("null", "\"null\""),
+            ("123", "\"123\""),
+            ("1.5", "\"1.5\""),
+            ("1e3", "\"1e3\""),
+            // characterized: serde_yaml_ng reads `0644` as a string, so it stays plain
+            // (YAML 1.2 would read it as the integer 644).
+            ("0644", "0644"),
+            ("0x1F", "\"0x1F\""),
+            ("0o17", "\"0o17\""),
+            ("a.b-c_d", "a.b-c_d"),
+        ] {
+            let before = "services:\n  web:\n    image: x\n";
+            let after = wired(before, None, &file_var("PW", name));
+            assert!(
+                after.contains(&format!("    secrets:\n      - {item}\n")),
+                "{name}: {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unparsable_compose_file_is_invalid_input() {
+        for before in [
+            "services: [\n",
+            "services:\n  web:\n\tx: 1\n",
+            "a: 1\na: 2\n",
+        ] {
+            let m = refused(before, None, &env("a.env"));
+            assert!(!m.is_empty(), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_compose_file_with_anchors_or_aliases_is_edited_by_hand() {
+        let before = "x-c: &c\n  image: x\nservices:\n  web:\n    <<: *c\n";
+        let m = refused(before, None, &env("a.env"));
+        assert!(m.contains("edit it by hand"), "{m}");
+    }
+
+    #[test]
+    fn a_tagged_value_where_the_wiring_reads_is_refused_or_ignored() {
+        // characterized: a custom tag on env_file is not a list, a string or
+        // null, so the wiring refuses rather than guessing.
+        let before = "services:\n  web:\n    image: x\n    env_file: !override\n      - .env\n";
+        let m = refused(before, None, &env("a.env"));
+        assert!(m.contains("env_file is not a list"), "{m}");
+    }
+
+    #[test]
+    fn an_empty_or_service_less_file_is_refused() {
+        for before in ["", "name: p\n", "services:\n", "services: ~\n"] {
+            let m = refused(before, None, &env("a.env"));
+            assert!(m.contains("services"), "{before:?}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_service_name_is_not_found_by_its_string() {
+        // characterized: `1:` is an integer key, so it is not a name the file
+        // defines (services are matched by string keys only).
+        let before = "services:\n  1:\n    image: x\n  web:\n    image: x\n";
+        let m = refused(before, Some("1"), &env("a.env"));
+        assert!(m.contains("defines no service"), "{m}");
+    }
 }
 
 /// `secret_wire_matched` against the helper's real file ops over a tempdir,
