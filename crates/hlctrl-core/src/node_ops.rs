@@ -1300,9 +1300,13 @@ pub async fn job_status(
             .await
         {
             Ok(d) => d,
-            // The container went away between the listing and the detail, or
-            // docker cannot read it: it is not in the answer.
-            Err(_) => continue,
+            // The container went away between the listing and the detail: it
+            // is not in the answer. Anything else — the node went down, the
+            // call was refused, the lock was held — is not this container's
+            // absence, and a caller that got a short list would read it as
+            // "these are all the jobs", so it is the caller's to see.
+            Err(HlError::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
         };
         // The one-off label is what makes a job a job; a container that
         // carries the name without it is a look-alike, and is not listed.
@@ -3865,6 +3869,63 @@ mod tests {
         assert_eq!(jobs[0].exit_code, 0);
         assert_eq!(jobs[0].finished_at, "0001-01-01T00:00:00Z");
         assert!(jobs[0].oom_killed);
+    }
+
+    /// A job whose detail cannot be read because its container is gone is left
+    /// out of the answer. A node that stops answering is not: a short list
+    /// reads as "these are all the jobs", so that failure is the caller's.
+    #[tokio::test]
+    async fn job_status_propagates_a_failure_that_is_not_an_absent_container() {
+        let h = jobs_helper(job_rows(vec![
+            job_row("app", "migrate", "0123456789abcdef"),
+            job_row("app", "seed", "1111111111111111"),
+        ]));
+        h.on::<DockerContainerDetail, _>(|p| {
+            if p.container.as_str() == "app-seed-job-1111111111111111" {
+                return Err(HelperError::new(ErrorKind::NotFound, "no such container"));
+            }
+            Ok(detail(
+                p.container.as_str(),
+                "running",
+                0,
+                Some(ONEOFF_TRUE),
+            ))
+        });
+        let jobs = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 1, "the gone job is left out: {jobs:?}");
+        assert_eq!(jobs[0].service, "migrate");
+
+        // The same call, and the node stops answering for every container.
+        h.on::<DockerContainerDetail, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::Unavailable,
+                "the helper went away",
+            ))
+        });
+        let e = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "helper", "{body}");
+        assert_eq!(body["kind"], "unavailable", "{body}");
     }
 
     /// One job by id; an id the project has no job for — including a

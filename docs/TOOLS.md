@@ -1158,7 +1158,16 @@ and disagree resolve to `required`.
   `homelab_compose` and `homelab_compose_remove` `/stdout`,
   `/containers/*/reported`; `homelab_compose_remove` also
   `/target/project` and `/target/narrowed_to/*`, the names its `target` echoes
-  are the labels the node's containers carry; `homelab_infra_issue_search`
+  are the labels the node's containers carry, and, for its preflight,
+  `/containers/*/name`, `/containers/*/service`, `/containers/*/state`,
+  `/images/*`, `/networks/*` and `/would_refuse/message`,
+  `/would_refuse/data`; `homelab_file_remove` `/entries/*` (a preflight's
+  listing) and the same two `/would_refuse/*` paths; `homelab_secret_delete`
+  `/keys/*` and the same two; `homelab_docker_volume_remove` also, for its
+  preflight, `/driver`, `/size`, `/compose_volume`, `/containers/*/container`
+  and the same two: a preflight's `would_refuse` quotes the refusal the real
+  call would answer with, which names what the node said;
+  `homelab_infra_issue_search`
   `/issues/*/title`, `/issues/*/labels/*`; `homelab_infra_issue_file`
   `/issue/title`, `/issue/labels/*`, `/duplicate_of/title`,
   `/duplicate_of/labels/*`; `homelab_lock_status`
@@ -2330,7 +2339,11 @@ no changelog entry and removes nothing.
   of a directory shows it, same cap and same `truncated`; it is absent for a
   file, and for a tree, which carries the dry run's `entry_count` and `bytes`
   instead. A non-empty directory without `recursive` carries the removal's own
-  refusal: `helper`, `kind` `conflict`, `data.reason` `not_empty`. `node` is
+  refusal: `helper`, `kind` `conflict`, `data.reason` `not_empty`. A path of
+  the wrong kind carries it too — `data.reason` `kind`, the same message the
+  helper raises: `file.remove` takes a regular file and `dir.remove` takes a
+  directory, and the preflight says so rather than reporting a removal the
+  call would refuse. `node` is
   absent only when the target did not resolve at all, which is what
   `would_refuse` then says.
 - The tree preflight is the admin's, like the tree removal: it is not grantable,
@@ -6951,7 +6964,10 @@ through these tools, whatever they are named.
   — `finished_at` is docker's never value (`0001-01-01T00:00:00Z`) while the job
   runs. `next` names, for every job listed, `homelab_logs` with its container
   and `homelab_job_remove` with its id. A project with no jobs answers
-  `jobs: []` — that is not `not_found`.
+  `jobs: []` — that is not `not_found`. A job whose container went away between
+  the listing and the detail is left out; any other failure of that read — the
+  node down, the call refused, the lock held — is the call's error, not a
+  shorter list, because a shorter list reads as "these are all the jobs".
 - **Errors:** `invalid_input`, `not_found` (no such project, or no job with that
   id), `ambiguous` (+`candidates`), `unknown_node`, `forbidden_by_grant`,
   `denied` (rule `tenant_scope`, a grant naming a project it does not hold),

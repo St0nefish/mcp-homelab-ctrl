@@ -226,7 +226,16 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         ],
     ),
     ("homelab_secret_wire", WRITE_WITH_STANDARDS),
-    ("homelab_file_remove", &[]),
+    (
+        "homelab_file_remove",
+        &[
+            // A preflight names a directory's entries as its listing shows
+            // them, and its refusal quotes what the helper named.
+            "/entries/*",
+            "/would_refuse/message",
+            "/would_refuse/data",
+        ],
+    ),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),
     ("homelab_dataset_set", &[]),
@@ -377,6 +386,9 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/containers/*/state",
             "/images/*",
             "/networks/*",
+            // A preflight's refusal quotes what the node named.
+            "/would_refuse/message",
+            "/would_refuse/data",
         ],
     ),
     // A lifecycle journal: step details and errors carry compose output,
@@ -741,7 +753,51 @@ mod tests {
             "networks": ["myapp_default"],
             "volumes": "kept",
         }));
+        // A refusal: the envelope the real call would answer with, quoting
+        // what the node named.
+        let refuse = hlctrl_core::error::HlError::Denied {
+            message: s("this is this server's own project"),
+            data: serde_json::Map::from_iter([(s("rule"), json!("self_target"))]),
+        };
+        let refused = serde_json::to_value(hlctrl_core::discovery::RemovePreflight::refused(
+            Some("box4"),
+            "myapp",
+            hlctrl_core::discovery::RemoveOp::Down,
+            &refuse,
+        ))
+        .unwrap();
+        shapes.push(refused.clone());
         assert_paths_resolve_in("homelab_compose_remove", &shapes);
+        // The refusal's own text is the node's, and is marked.
+        let marked = paths("homelab_compose_remove");
+        for p in ["/would_refuse/message", "/would_refuse/data"] {
+            assert!(!resolve(p, &refused).is_empty(), "{p} reaches nothing");
+            assert!(marked.contains(&p), "{p} is not marked");
+        }
+    }
+
+    /// #356: `homelab_file_remove`'s preflight names a directory's entries as
+    /// the node's listing shows them, and its refusal quotes what the helper
+    /// named. Both are the node's text.
+    #[test]
+    fn file_remove_preflight_paths_match_the_result() {
+        use hlctrl_core::files::model::EntryKind;
+        use hlctrl_core::files::remove::Preflight;
+        let refuse = hlctrl_core::error::HlError::Denied {
+            message: s("that path is a project's secret"),
+            data: serde_json::Map::from_iter([(s("rule"), json!("secret_path"))]),
+        };
+        let mut pre = Preflight::refused(Some("box4"), "/srv/app/secrets", EntryKind::Dir, &refuse);
+        pre.entries = Some(vec![s("id_rsa")]);
+        pre.entry_count = Some(1);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_paths_resolve("homelab_file_remove", &body);
+        // The listing and the refusal are the node's text, and are marked.
+        let marked = paths("homelab_file_remove");
+        for p in ["/entries/*", "/would_refuse/message", "/would_refuse/data"] {
+            assert!(!resolve(p, &body).is_empty(), "{p} reaches nothing");
+            assert!(marked.contains(&p), "{p} is not marked");
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ use hlctrl_priv::proto::fs_ops::{
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::Sha256Hex;
-use hlctrl_priv::proto::types::{Mutated, RemoveExpect, Stat};
+use hlctrl_priv::proto::types::{Kind, Mutated, RemoveExpect, Stat};
 use hlctrl_priv::proto::{ErrorKind, HelperError};
 use serde::Serialize;
 use serde_json::Value;
@@ -522,6 +522,33 @@ pub async fn preflight(
     pre.exists = true;
     pre.would = Would::Remove;
     pre.before = Some(Observed::from(&st));
+    // The removal's own refusal for the wrong kind of thing, said before the
+    // reads that would only fail the same way. `file.remove` takes a regular
+    // file and `dir.remove` takes a directory; the wording is the helper's,
+    // from the error it raises, so the preflight cannot drift from the call it
+    // is describing. A preflight that reported `remove` here would promise a
+    // removal the real call refuses to make.
+    let expected = match (kind, st.kind) {
+        (EntryKind::File, Kind::Dir) => Some("regular file"),
+        (EntryKind::Dir, Kind::File) => Some("directory"),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        let why = hlctrl_priv::fsops::FsOpError::WrongKind {
+            what: "the target",
+            expected,
+            found: st.kind,
+        };
+        return refused(
+            pre,
+            HlError::Helper {
+                node: resolved.node.clone(),
+                error: Box::new(
+                    HelperError::new(ErrorKind::Conflict, why.to_string()).with("reason", "kind"),
+                ),
+            },
+        );
+    }
     if kind != EntryKind::Dir {
         return Ok(pre);
     }
@@ -1438,6 +1465,52 @@ mod tests {
         ] {
             assert!(h.calls_of(m).is_empty(), "{m:?}");
         }
+    }
+
+    /// A preflight of the wrong kind of thing says so the way the removal
+    /// does, instead of promising a removal the real call refuses to make.
+    #[tokio::test]
+    async fn preflight_of_the_wrong_kind_reports_the_removals_refusal() {
+        // `kind: file` where a directory is.
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::File, false).await.unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["exists"], true);
+        assert_eq!(body["before"]["kind"], "dir");
+        assert_eq!(body["would_refuse"]["error"], "helper", "{body}");
+        assert_eq!(body["would_refuse"]["kind"], "conflict", "{body}");
+        assert_eq!(body["would_refuse"]["data"]["reason"], "kind", "{body}");
+        assert!(
+            body["would_refuse"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file"),
+            "{body}"
+        );
+        // The stat answered it; nothing was listed.
+        assert!(h.calls_of(Method::DirList).is_empty());
+
+        // `kind: dir` where a regular file is.
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::File, 7)));
+        let r = at(&h, "conf/a.yml").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, false).await.unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would_refuse"]["data"]["reason"], "kind", "{body}");
+        assert!(
+            body["would_refuse"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a directory"),
+            "{body}"
+        );
+        assert!(
+            h.calls_of(Method::DirList).is_empty(),
+            "no listing was needed"
+        );
+        assert!(h.sessions().is_empty());
     }
 
     /// Nothing at the path: the removal's own answer is `not_found`, and the
