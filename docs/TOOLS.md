@@ -49,7 +49,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_remove`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -557,8 +557,9 @@ and disagree resolve to `required`.
   needing approval asks the user or answers `approval_required` for
   `homelab_approve` (listed only in `approve_tool` sessions; an
   `approval_declined` answer, `timeout` included, means nothing ran), that one
-  service is added or removed with `homelab_service_create` and
-  `homelab_service_remove` rather than hand-built file and dataset calls, and
+  service is added, changed or removed with `homelab_service_create`,
+  `homelab_service_update` and `homelab_service_remove` rather than hand-built
+  file and dataset calls, and
   preflight before destroy. The instructions are capped in length by a test.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
@@ -6341,9 +6342,10 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ## Project lifecycle tools — tier: write (operators)
 
-Create, tear down, rename and route compose projects, and add a service to
-one, as one call each. The logic is `hlctrl_core::lifecycle`, shared with
-the `hlctrl project-*` and `hlctrl service-*` commands.
+Create, tear down, rename and route compose projects, and add, change or
+remove one service of a project, as one call each. The logic is
+`hlctrl_core::lifecycle`, shared with the `hlctrl project-*` and
+`hlctrl service-*` commands.
 
 **Plan, then execute.** A call first plans: every read and dry run, and
 every check that could stop it. A refusal at plan time changes nothing. The
@@ -6367,8 +6369,8 @@ step's own error in `cause`.
 
 **Approval.** One prompt per call, listing every step (reason kind
 `lifecycle_steps`), together with whatever the plan fires: `rp_change`,
-`write_unlisted_dataset`, `dataset_props`, `self_target`, and for a
-service create `new_items`. A `dynamic`
+`write_unlisted_dataset`, `dataset_props`, `self_target`, and for a service
+create or update `new_items`. A `dynamic`
 lifecycle tool whose plan fires none runs unasked; an `always` one
 (`homelab_project_teardown`, `homelab_project_rename`,
 `homelab_service_remove`) asks every operator call.
@@ -6379,8 +6381,8 @@ lifecycle tool whose plan fires none runs unasked; an `always` one
 
 **Grants.** The lifecycle ops that reach beyond one project
 (`project.route`, `project.teardown*`, `project.rename*`) are not grantable;
-`service.create*` and `service.remove*` are, on a rule covering the
-project.
+`service.create*`, `service.update*` and `service.remove*` are, on a rule
+covering the project.
 
 **Storage, per node filesystem.** Create, teardown and rename work on every
 filesystem the inventory supports. The node's inventory `filesystem` decides
@@ -6645,6 +6647,90 @@ name=image[,routed][,egress][,probe][,port=N][,publish=H:C]... | --file
 `--file` holds the tool's `service`, `networks`, `volumes`, `data`, `start` and
 `fragment` (`lifecycle::service::ServiceDef`); the service's flags are refused
 beside it. `-o json` prints the journal.
+
+### `homelab_service_update`
+
+Change one service of an existing compose project in place, in one call. Ops
+`service.update` and (with `preflight: true`) `service.update_preflight`; mode
+`dynamic`. Grantable on a rule whose target covers the project; never on a node
+rule. Applies to both callers: the admin is asked only when the change adds
+risky compose content; a grant is never asked and is contained to its projects.
+
+**Arguments:** `project` (see `homelab_which`); `node?` (needed only when the
+project exists on more than one node); `service` (the service, as the compose
+file names it); then the change, each key optional and a key that is absent
+changes nothing: `image?` (with `pin_reason?` for a tag that is not `latest`; a
+digest is refused), `command?` (a string the container's shell splits, or an
+argv array) or `clear_command?` (take the command out, leaving the image's
+own), `restart?` (`no`, `always`, `on-failure`, `unless-stopped`),
+`healthcheck?` (a string run by the container's shell, or an argv array) or
+`no_healthcheck?` (the reason written on its `disable` line), `temporary?`
+(`true` labels the service `hlctrl.temporary: "true"`, `false` takes the label
+off), `cpus?` (a decimal, `1.5`), `mem_limit?` (with its unit, `512m`),
+`environment?: {NAME: value|null}` and `labels?: {key: value|null}` — a value
+sets the entry, `null` takes it out, and an empty map asks for nothing;
+`apply?` (default `true`: `compose up` of the service after the write; `false`
+changes the file and leaves the node's containers alone); `preflight?`;
+`plan_digest?`; `reason?`; `changelog?`. The values of `environment`, `labels`,
+`command` and the healthcheck are literal: each `$` is written as `$$`, so
+compose interpolates nothing in them, as with `homelab_service_create`.
+
+**Plan.** The project is located and read as the caller resolves it for a
+write, and the one compose file that defines the service is found among the
+project's files (a service two of them define is `lifecycle:edit_by_hand`). The
+change is made to that file as text: the key is rewritten on its own line, a key
+the service does not have is added in the standard order, and an `environment`
+or `labels` entry is written in whichever spelling the file already uses
+(`KEY: value` or `- KEY=value`). Comments, key order and indentation stay and
+nothing else in the file moves; the edited text is parsed and must come out as
+the old text plus exactly these entries, or nothing is written. The candidate
+file is rendered by the node's compose as the caller. A change the file already
+says leaves the plan with no edits. `preflight: true` returns the journal with
+every step `not_run` and a `plan_digest` (`sha256:...` over the step and the
+before and after text; the same plan gives the same digest), and changes
+nothing.
+
+**Steps:** `compose` (the gated compose write: project lock, `pre-` snapshot,
+compare-and-swap on what the plan read, the standards; `skipped` when the file
+already says this), `up` (with `apply`: `compose up` of the service; skipped
+when nothing was written and a container of it runs), `verify` (the file holds
+what was written, the project renders the service, and a started one has a
+running container). The result's `post_state` holds the service, `rendered`,
+its containers with their state, and `changed`: what the change wrote, in words.
+Each step checks its own end state first, so the same call again finishes a run
+that stopped part-way.
+
+**Refused before anything runs:** no such node, project or service
+(`not_found`, the project's services are named); no change asked
+(`invalid_input`); a value the tool would not create with — a digest, a pinned
+tag with no `pin_reason`, a bad name, limit or healthcheck (`invalid_input`); a
+compose file or a service the textual editor does not handle (flow style,
+anchors, tabs, several documents, a healthcheck holding more than a `test` and
+an `interval`, a section it cannot read back entry by entry, a service two files
+define: `denied`, `lifecycle:edit_by_hand`); a plan that is not the one the
+caller was shown (`lifecycle:plan_changed`). For a **tenant**: what its role may
+not run (`bind_denied`, as for `homelab_compose` `up`) and an error finding of
+the compose standards in the project as it would be written (`denied`, rule
+`standards`). This server's own project: a grant is refused (`self_target`); the
+admin is asked (reason `self_target`).
+
+**Approval:** the admin is asked once, every step listed, only when the
+candidate render holds items no baseline holds that the server's content
+triggers ask about (reason `new_items`, as for `homelab_compose`), or the
+project is this server's own (`self_target`); once approved, the items join the
+project's baseline. Otherwise it runs unasked. The admin gets the standards
+findings the change adds as `warnings`. A grant is never asked. A call that
+only changes the file (`apply: false`) is judged by the write gate alone.
+
+**CLI:** `hlctrl service-update <project> <service> [--node N] [--image I
+[--pin R]] [--env NAME=VALUE]... [--unset-env NAME]... [--label key=value]...
+[--unset-label key]... [--command S | --command-exec '["argv",...]' |
+--clear-command] [--health CMD | --health-exec '["argv",...]' | --no-health
+REASON] [--restart no|always|on-failure|unless-stopped] [--temporary |
+--no-temporary] [--cpus X] [--mem-limit M] [--no-apply] [--preflight]
+[--plan-digest D] [--file <yaml|json>] [--reason R] [--no-changelog]`.
+`--file` holds the tool's change (`lifecycle::service_update::ServiceChanges`):
+the flags are refused beside it. `-o json` prints the journal.
 
 ### `homelab_service_list`
 

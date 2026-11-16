@@ -452,6 +452,15 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     )),
+    // A service changed in place: a grant changes a service of a project it
+    // is granted (its compose write is judged as the grant's file writes
+    // are), never on a whole node.
+    no_node_rule(entry(
+        hlctrl_core::explore::SERVICE_UPDATE_TOOL,
+        &["service.update", "service.update_preflight"],
+        Project,
+        true,
+    )),
     // A service taken out of a project: a grant removes one of a project it
     // is granted (its compose writes judged as the grant's file writes are;
     // volumes, trees and datasets left for the operator), never on a whole
@@ -1143,8 +1152,9 @@ mod tests {
 
     /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`,
     /// `homelab_secret_wire`, `homelab_secret_delete`,
-    /// `homelab_project_create`, `homelab_service_create` and
-    /// `homelab_service_remove` are the tools a node rule may not carry.
+    /// `homelab_project_create`, `homelab_service_create`,
+    /// `homelab_service_update` and `homelab_service_remove` are the tools a
+    /// node rule may not carry.
     #[test]
     fn only_command_tools_and_secret_copy_and_delete_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
@@ -1157,6 +1167,7 @@ mod tests {
             [
                 "homelab_project_create",
                 "homelab_service_create",
+                "homelab_service_update",
                 "homelab_service_remove",
                 "homelab_secret_copy",
                 "homelab_secret_wire",

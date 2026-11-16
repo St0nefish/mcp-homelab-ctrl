@@ -73,10 +73,11 @@ const PATH_RENDERS: usize = 8;
 /// `next` calls name too.
 pub const DESCRIBE_TOOL: &str = "homelab_describe";
 
-/// The MCP tools that list a project's services and add one: their one
-/// name, which the `next` calls name too.
+/// The MCP tools that list a project's services, add one, change one and
+/// take one out: their one name, which the `next` calls name too.
 pub const SERVICE_LIST_TOOL: &str = "homelab_service_list";
 pub const SERVICE_CREATE_TOOL: &str = "homelab_service_create";
+pub const SERVICE_UPDATE_TOOL: &str = "homelab_service_update";
 pub const SERVICE_REMOVE_TOOL: &str = "homelab_service_remove";
 
 /// What replaces a value that is, or may be, a secret.
@@ -868,6 +869,13 @@ impl Explore<'_> {
                 DESCRIBE_TOOL,
                 json!({"kind": "service", "project": project, "name": s.summary.name, "node": node}),
                 "one service's full definition (each service by its name)",
+            ));
+            next_calls.push(next(
+                SERVICE_UPDATE_TOOL,
+                json!({"project": project, "node": node, "service": s.summary.name,
+                       "image": "<image>", "preflight": true}),
+                "change one service's image, command, environment or limits in one call \
+                 (preflight first)",
             ));
             next_calls.push(next(
                 SERVICE_REMOVE_TOOL,
@@ -2329,6 +2337,13 @@ fn detail_of(f: &Facts) -> ProjectDetail {
         json!({"project": project, "node": node, "service": {"name": "<name>", "image": "<image>"},
                "preflight": true}),
         "add a service with its data directories in one call (preflight first)",
+    ));
+    next_calls.push(next(
+        SERVICE_UPDATE_TOOL,
+        json!({"project": project, "node": node, "service": "<name>", "image": "<image>",
+               "preflight": true}),
+        "change one service's image, command, environment or limits in one call (preflight \
+         first)",
     ));
     next_calls.push(next(
         SERVICE_REMOVE_TOOL,

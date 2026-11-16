@@ -1386,6 +1386,77 @@ struct ServiceCreateParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceUpdateParams {
+    /// The compose project the service is in (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service to change, as the compose file names it.
+    service: String,
+    /// The image: `:latest`, or another tag with `pin_reason`. A digest is
+    /// refused.
+    #[serde(default)]
+    image: Option<String>,
+    /// Why the image's tag is not `latest`, as the comment on its line.
+    #[serde(default)]
+    pin_reason: Option<String>,
+    /// `environment` entries to set (a value) or remove (`null`). Every `$`
+    /// is written doubled, so compose hands the container the text as given.
+    #[serde(default)]
+    environment: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// `labels` entries to set (a value) or remove (`null`). The tool's own
+    /// `hlctrl.temporary` label is the `temporary` change's, not this one's.
+    #[serde(default)]
+    labels: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// The command: one string compose splits as a shell would, or an argv
+    /// array.
+    #[serde(default)]
+    command: Option<hlctrl_core::lifecycle::scaffold::CommandSpec>,
+    /// Take the command out, leaving the image's own.
+    #[serde(default)]
+    clear_command: bool,
+    /// The healthcheck's test: a string runs in the container's shell, an
+    /// array is exec'd without one.
+    #[serde(default)]
+    healthcheck: Option<hlctrl_core::lifecycle::scaffold::HealthcheckTest>,
+    /// Why the service has no healthcheck, as the comment on its
+    /// `healthcheck: {disable: true}` line.
+    #[serde(default)]
+    no_healthcheck: Option<String>,
+    /// The restart policy.
+    #[serde(default)]
+    restart: Option<hlctrl_core::lifecycle::scaffold::Restart>,
+    /// Mark the service temporary (the `hlctrl.temporary` label), or clear
+    /// it.
+    #[serde(default)]
+    temporary: Option<bool>,
+    /// The CPU limit, as a decimal (`"1.5"`).
+    #[serde(default)]
+    cpus: Option<String>,
+    /// The memory limit with its unit (`"512m"`).
+    #[serde(default)]
+    mem_limit: Option<String>,
+    /// `false` changes the file and leaves the node's containers alone
+    /// (default `true`: `compose up` of the service afterwards).
+    #[serde(default = "default_true")]
+    apply: bool,
+    /// Plan only: return the steps and their `plan_digest`, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// The `plan_digest` of the preflight this call applies: refused
+    /// (`lifecycle:plan_changed`) when the plan made now differs.
+    #[serde(default)]
+    plan_digest: Option<String>,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ServiceRemoveParams {
     /// The compose project the service is in (see homelab_which).
     project: String,
@@ -5961,6 +6032,148 @@ impl HomelabServer {
             }
             let resolved = plan.project.resolved.clone();
             let mut journal = svc::run(&ctx, plan).await?;
+            let items = judge.take_asked();
+            if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
+                let approved = approval::content::Approved {
+                    node: resolved.node.clone(),
+                    tool: TOOL,
+                    host: resolved.host.clone(),
+                    user: resolved.user.clone(),
+                    project,
+                    items,
+                };
+                if let Some(rec) = self
+                    .record_approved(Some(approved), p.reason.as_deref())
+                    .await
+                    && let Value::Object(post) = &mut journal.post_state
+                {
+                    post.insert("baseline".into(), rec.baseline);
+                    post.insert("history".into(), rec.history);
+                }
+            }
+            Ok(journal)
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_service_update",
+        description = "Change one service of an existing compose project in place, in one \
+                       journaled call. The keys it takes are edited in the compose file as \
+                       text, so its comments, key order and indentation stay and nothing else \
+                       in the file moves: `image` (with `pin_reason` for a tag that is not \
+                       `latest`), `command` (a string the container's shell splits, or an argv \
+                       array) or `clear_command`, `restart`, `healthcheck` or `no_healthcheck` \
+                       (its reason), `temporary` (the `hlctrl.temporary` label, set or \
+                       cleared), `cpus`, `mem_limit`, and the `environment` and `labels` \
+                       entries to set (a value) or remove (`null`), each written in whichever \
+                       spelling the file already uses. The file that defines the service is \
+                       found among the project's compose files; the edited text must parse as \
+                       the old text plus exactly these changes, or nothing is written. \
+                       `preflight: true` returns the plan and its `plan_digest`, changing \
+                       nothing; apply with that digest, and a plan that has since changed is \
+                       refused (`denied`, rule `lifecycle:plan_changed`). `apply` (default \
+                       `true`) brings the service up to the file (`compose up`) and reads it \
+                       back (`post_state`: it renders, its containers, `changed`); `false` \
+                       writes the file and leaves the node's containers alone. A file that \
+                       already says this writes nothing and skips every step. Values are a \
+                       create's: `:latest` or a commented pin, a digest refused, and \
+                       environment, label, command and healthcheck values literal (each `$` \
+                       written `$$`). Refused before anything runs: no such service \
+                       (`not_found`), no change asked (`invalid_input`), a compose file or a \
+                       service the textual edit does not handle (flow style, anchors, tabs, a \
+                       healthcheck holding more than a test and an interval, a service two \
+                       files define: `lifecycle:edit_by_hand`), and for a grant an error \
+                       finding of the compose standards (`denied`, rule `standards`) or \
+                       anything its role may not run (`bind_denied`). Asks the owner once, \
+                       listing every step, only when the change adds compose items no baseline \
+                       holds (the content triggers) or the project is this server's own \
+                       (`self_target`); a plain change runs unasked. A grant changes services \
+                       of its own projects and is never asked. Returns the journal; a failed \
+                       step is `lifecycle_incomplete`, and re-running the call finishes it."
+    )]
+    async fn homelab_service_update(
+        &self,
+        Parameters(p): Parameters<ServiceUpdateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service_update::{
+            self as svc_update, ServiceChanges, ServiceUpdateReq,
+        };
+        const TOOL: &str = hlctrl_core::explore::SERVICE_UPDATE_TOOL;
+        let op: &'static str = if p.preflight {
+            "service.update_preflight"
+        } else {
+            "service.update"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, op, &p.project, p.node.as_deref())
+                .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc_update::plan_update(
+                &ctx,
+                ServiceUpdateReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    changes: ServiceChanges {
+                        image: p.image.clone(),
+                        pin_reason: p.pin_reason.clone(),
+                        command: p.command.clone(),
+                        clear_command: p.clear_command,
+                        restart: p.restart,
+                        healthcheck: p.healthcheck.clone(),
+                        no_healthcheck: p.no_healthcheck.clone(),
+                        temporary: p.temporary,
+                        cpus: p.cpus.clone(),
+                        mem_limit: p.mem_limit.clone(),
+                        environment: p.environment.clone(),
+                        labels: p.labels.clone(),
+                    },
+                    apply: p.apply,
+                    plan_digest: p.plan_digest.clone(),
+                },
+            )
+            .await?;
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            let resolved = plan.project.resolved.clone();
+            let mut journal = svc_update::run_update(&ctx, plan).await?;
             let items = judge.take_asked();
             if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
                 let approved = approval::content::Approved {
@@ -27168,6 +27381,10 @@ nodes:
                     "service": {"name": "x", "image": "nginx", "no_healthcheck": "r"}
                 }),
                 "homelab_service_list" => json!({"node": "nodeA", "project": "jellyfin"}),
+                "homelab_service_update" => json!({
+                    "node": "nodeA", "project": "jellyfin", "service": "api",
+                    "reason": "r", "image": "nginx:latest"
+                }),
                 "homelab_service_remove" => {
                     json!({"node": "nodeA", "project": "jellyfin", "service": "x", "reason": "r"})
                 }
@@ -27234,6 +27451,7 @@ nodes:
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
                 "homelab_service_create" => server.homelab_service_create(p(args)).await,
                 "homelab_service_list" => server.homelab_service_list(p(args)).await,
+                "homelab_service_update" => server.homelab_service_update(p(args)).await,
                 "homelab_service_remove" => server.homelab_service_remove(p(args)).await,
                 "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,

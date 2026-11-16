@@ -353,6 +353,18 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/post_state",
         ],
     ),
+    // A service update's journal, as a service create's: the step details
+    // carry the file diff and the node's compose output, and `post_state`
+    // is what the node reports back.
+    (
+        "homelab_service_update",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/warnings/*",
+            "/post_state",
+        ],
+    ),
     // A service removal's journal, as a project lifecycle's, with what it
     // found on the node: the items it removes and keeps (names, paths and
     // docker names from the compose files and the node) and what it read

@@ -103,6 +103,18 @@ pub struct ServiceChanges {
 }
 
 impl ServiceChanges {
+    /// `text` as YAML (JSON is YAML), as `hlctrl service-update --file`
+    /// holds it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` naming what did not parse.
+    pub fn parse(text: &str) -> Result<Self> {
+        serde_yaml_ng::from_str(text).map_err(|e| HlError::InvalidInput {
+            message: format!("the service change does not parse: {e}"),
+        })
+    }
+
     /// Whether the call asks for anything. An empty map asks for nothing.
     pub fn is_empty(&self) -> bool {
         let none =
