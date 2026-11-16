@@ -1746,29 +1746,81 @@ pub struct CopyInOutcome {
     pub replaced: bool,
 }
 
+/// Why a copy-in's write was not confirmed. The helper answers `verified:
+/// false` for two different things, and what the caller does next differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyInUnverified {
+    /// The container took the write and then would not give the file back, so
+    /// nothing says whether the bytes are there.
+    ReadBackFailed,
+    /// The container gave back a file, and it is not the one that was sent.
+    Mismatch,
+}
+
+impl CopyInUnverified {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadBackFailed => "read_back_failed",
+            Self::Mismatch => "mismatch",
+        }
+    }
+}
+
 impl CopyInOutcome {
-    /// The refusal of a write the container would not read back: the helper
-    /// reported `verified: false`, so nothing confirms the bytes are there.
-    /// `data` carries `what`, `exists: false`, `verified: false` and every
-    /// name the call used, so the caller can say what it cannot confirm
-    /// without re-reading its own request.
-    fn verify_failed(&self) -> HlError {
+    /// The refusal of a write the container would not confirm. `data` carries
+    /// `reason` (which of the two failures it was), `exists: false`,
+    /// `verified: false` and every name the call used, so the caller can say
+    /// what it cannot confirm without re-reading its own request — and so
+    /// [`unverified_copy_in`] can find the write again on the other side of
+    /// the error.
+    fn verify_failed(&self, why: CopyInUnverified) -> HlError {
         let mut data = crate::error::ErrorData::new();
         data.insert("what".into(), "upload".into());
+        data.insert("reason".into(), why.as_str().into());
         data.insert("exists".into(), serde_json::Value::Bool(false));
         data.insert("verified".into(), serde_json::Value::Bool(false));
+        data.insert("node".into(), self.node.clone().into());
+        data.insert("container".into(), self.container.clone().into());
         data.insert("path".into(), self.path.clone().into());
         data.insert("size".into(), self.size.into());
         data.insert("sha256".into(), self.sha256.clone().into());
+        data.insert("replaced".into(), self.replaced.into());
         HlError::VerifyFailed {
-            message: format!(
-                "container {} wrote {} but would not give the file back to be hashed; \
-                 nothing confirms the bytes arrived",
-                self.container, self.path
-            ),
+            message: match why {
+                CopyInUnverified::ReadBackFailed => format!(
+                    "container {} took {} and then would not give the file back to be hashed; \
+                     nothing confirms the bytes arrived",
+                    self.container, self.path
+                ),
+                CopyInUnverified::Mismatch => format!(
+                    "container {} gave back a different file than the {} bytes it was sent for {}; \
+                     what it holds now is sha256 {}",
+                    self.container, self.size, self.path, self.sha256
+                ),
+            },
             data,
         }
     }
+}
+
+/// The write behind a [`HlError::VerifyFailed`] from [`docker_copy_in`]: what
+/// the container may or may not hold now. `None` for any other error, so a
+/// caller that records what a call did can tell a write it cannot confirm
+/// from a call that never wrote anything.
+pub fn unverified_copy_in(e: &HlError) -> Option<CopyInOutcome> {
+    let HlError::VerifyFailed { data, .. } = e else {
+        return None;
+    };
+    let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    Some(CopyInOutcome {
+        node: text("node")?,
+        container: text("container")?,
+        path: text("path")?,
+        size: data.get("size").and_then(serde_json::Value::as_u64)?,
+        sha256: text("sha256")?,
+        verified: false,
+        replaced: data.get("replaced").and_then(serde_json::Value::as_bool)?,
+    })
 }
 
 /// Write `bytes` to `req.path` in `container` on `node` (`docker.copy_in`).
@@ -1805,6 +1857,7 @@ pub async fn docker_copy_in(
     bytes: &[u8],
 ) -> Result<CopyInOutcome> {
     let client = node_client(runner, inv, user, node)?;
+    let declared = req.sha256.as_str().to_string();
     let params = CopyInParams {
         container: container.clone(),
         path: req.path,
@@ -1827,7 +1880,15 @@ pub async fn docker_copy_in(
         replaced: r.replaced,
     };
     if !out.verified {
-        return Err(out.verify_failed());
+        // The helper reports the digest it read back, so the declared one
+        // comes back only when there was no read-back to speak of: a file that
+        // came back different carries that file's digest.
+        let why = if out.sha256 == declared {
+            CopyInUnverified::ReadBackFailed
+        } else {
+            CopyInUnverified::Mismatch
+        };
+        return Err(out.verify_failed(why));
     }
     Ok(out)
 }
@@ -1851,12 +1912,17 @@ pub fn copy_in_response_body(
 }
 
 /// The body of a copy-in's changelog entry: `<container>:<path> (<n> bytes,
-/// sha256 <x>)`. Never the content: the changelog is a git repository, and a
+/// sha256 <x>)`, with `, UNVERIFIED` on a write the container would not
+/// confirm. Never the content: the changelog is a git repository, and a
 /// file put into a container is often one that holds a secret.
 pub fn copy_in_changelog_subject(out: &CopyInOutcome) -> String {
     format!(
-        "{}:{} ({} bytes, sha256 {})",
-        out.container, out.path, out.size, out.sha256
+        "{}:{} ({} bytes, sha256 {}){}",
+        out.container,
+        out.path,
+        out.size,
+        out.sha256,
+        if out.verified { "" } else { ", UNVERIFIED" }
     )
 }
 
@@ -1866,10 +1932,12 @@ pub fn copy_in_changelog_subject(out: &CopyInOutcome) -> String {
 /// `docker.copy_in`.
 ///
 /// `run` is the call itself ([`docker_copy_in`], after the caller's own
-/// gate). Only a write the container read back is recorded: every refusal the
-/// helper makes is made before it writes anything, and a write it could not
-/// read back records nothing it can vouch for — that call's error carries the
-/// path, size and digest instead.
+/// gate). Every other refusal the helper makes is made before it writes
+/// anything, so nothing else is recorded. A write the container would not
+/// read back is the exception: it may well have landed, and "the tool wrote
+/// this and cannot confirm it" is exactly what someone reading the changelog
+/// later needs to see, so it is recorded with [`CopyInOutcome::verified`]
+/// false and the subject's `UNVERIFIED` marker. The call still fails.
 ///
 /// # Errors
 ///
@@ -1882,7 +1950,30 @@ pub async fn run_recorded_copy_in(
     mode: crate::changelog::EntryMode,
     run: impl std::future::Future<Output = Result<CopyInOutcome>>,
 ) -> Result<serde_json::Value> {
-    let out = run.await?;
+    let out = match run.await {
+        Ok(out) => out,
+        Err(e) => {
+            let Some(out) = unverified_copy_in(&e) else {
+                return Err(e);
+            };
+            let subject = copy_in_changelog_subject(&out);
+            let changelog = crate::changelog::log_change(
+                cfg,
+                git,
+                guard,
+                crate::changelog::ChangeRecord {
+                    area: "docker",
+                    op: "copy_in",
+                    node: &out.node,
+                    subject: &subject,
+                },
+                reason,
+                mode,
+            )
+            .await;
+            return Err(attach_changelog(e, &changelog));
+        }
+    };
     let subject = copy_in_changelog_subject(&out);
     let changelog = crate::changelog::log_change(
         cfg,
@@ -1899,6 +1990,19 @@ pub async fn run_recorded_copy_in(
     )
     .await;
     Ok(copy_in_response_body(&out, changelog))
+}
+
+/// Put an unverified copy-in's changelog row into the error that carries the
+/// write, so the caller sees the record the call left behind along with the
+/// refusal.
+fn attach_changelog(e: HlError, changelog: &serde_json::Value) -> HlError {
+    match e {
+        HlError::VerifyFailed { message, mut data } => {
+            data.insert("changelog".into(), changelog.clone());
+            HlError::VerifyFailed { message, data }
+        }
+        other => other,
+    }
 }
 
 /// What a killed exec leaves behind, said in its response.
@@ -4311,6 +4415,14 @@ mod tests {
             )
         );
         assert!(!subject.contains("hunter2"), "{subject}");
+
+        // A write the container would not confirm says so in the entry.
+        let out = CopyInOutcome {
+            verified: false,
+            ..out
+        };
+        let subject = copy_in_changelog_subject(&out);
+        assert!(subject.ends_with(", UNVERIFIED"), "{subject}");
     }
 
     /// The stream the helper is sent is the file, and it is declared by the
@@ -4422,5 +4534,185 @@ mod tests {
             "{body}"
         );
         assert_eq!(h.calls_of(Method::DockerCopyIn).len(), 1);
+    }
+
+    /// The two failures behind the helper's `verified: false` are told apart,
+    /// and the error carries every name the call used: which of the two it
+    /// was changes what the caller does next.
+    #[tokio::test]
+    async fn an_unverified_copy_in_says_which_kind_of_unverified_it_is() {
+        let h = FakeHelper::new();
+        let inventory = inv();
+        let name = || ContainerRef::parse("app-web-1").unwrap();
+        // There was no read-back to speak of, so the digest the result carries
+        // is the one that was declared.
+        h.on::<DockerCopyIn, _>(|_| Ok(copy_in_result(false)));
+        let e = docker_copy_in(
+            &h,
+            &inventory,
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            name(),
+            copy_req(b"abc"),
+            b"abc",
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "verify_failed", "{body}");
+        assert_eq!(body["data"]["reason"], "read_back_failed", "{body}");
+        assert_eq!(body["data"]["node"], "box4", "{body}");
+        assert_eq!(body["data"]["container"], "app-web-1", "{body}");
+        assert_eq!(body["data"]["replaced"], false, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("would not give the file back")
+        );
+        assert!(unverified_copy_in(&e).is_some(), "{body}");
+
+        // The read-back came back a different file, and its digest is that
+        // file's, not the one that was sent.
+        h.on::<DockerCopyIn, _>(|_| {
+            let mut r = copy_in_result(false);
+            r.sha256 = Sha256Hex::of(b"something else");
+            r.replaced = true;
+            Ok(r)
+        });
+        let e = docker_copy_in(
+            &h,
+            &inventory,
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            name(),
+            copy_req(b"abc"),
+            b"abc",
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["data"]["reason"], "mismatch", "{body}");
+        assert_eq!(body["data"]["replaced"], true, "{body}");
+        assert_eq!(
+            body["data"]["sha256"],
+            Sha256Hex::of(b"something else").as_str(),
+            "{body}"
+        );
+        assert!(body["message"].as_str().unwrap().contains("different file"));
+
+        // Anything else is not a write that cannot be confirmed.
+        assert!(
+            unverified_copy_in(&HlError::InvalidInput {
+                message: "no".into()
+            })
+            .is_none()
+        );
+    }
+
+    /// A write the container would not confirm is still a write: it may well
+    /// have landed, so the changelog records it, marked, and the call still
+    /// fails with the same error.
+    #[tokio::test]
+    async fn an_unverified_copy_in_is_recorded_as_unverified() {
+        let Some(lab) = crate::lifecycle::lab::Lab::new() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let state = lab.state_repo(tmp.path());
+        let cfg = crate::config::Config::with_state_root(&state);
+        let git = crate::git::GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        let h = FakeHelper::new();
+        h.on::<DockerCopyIn, _>(|_| Ok(copy_in_result(false)));
+
+        let e = run_recorded_copy_in(
+            &cfg,
+            &git,
+            &guard,
+            Some("rotate the token"),
+            crate::changelog::EntryMode::Write,
+            docker_copy_in(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                Role::Admin,
+                ContainerRef::parse("app-web-1").unwrap(),
+                copy_req(b"abc"),
+                b"abc",
+            ),
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "verify_failed", "{body}");
+        assert_eq!(body["data"]["changelog"]["logged"], true, "{body}");
+
+        let landed = crate::lifecycle::lab::Lab::landed(tmp.path());
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        let entry = git_show(tmp.path(), &landed[0]);
+        assert!(entry.contains("UNVERIFIED"), "{entry}");
+        assert!(entry.contains("app-web-1:/etc/app.conf"), "{entry}");
+        assert!(entry.contains("rotate the token"), "{entry}");
+        assert!(!entry.contains("hunter2"), "{entry}");
+    }
+
+    /// A refusal that wrote nothing records nothing.
+    #[tokio::test]
+    async fn a_copy_in_that_never_wrote_is_not_recorded() {
+        let Some(lab) = crate::lifecycle::lab::Lab::new() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let state = lab.state_repo(tmp.path());
+        let cfg = crate::config::Config::with_state_root(&state);
+        let git = crate::git::GitRepo::new(&cfg.state_root);
+        let guard = tokio::sync::RwLock::new(());
+        let h = FakeHelper::new();
+        h.on::<DockerCopyIn, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "a file is already there")
+                    .with("reason", "exists"),
+            )
+        });
+
+        let e = run_recorded_copy_in(
+            &cfg,
+            &git,
+            &guard,
+            Some("rotate the token"),
+            crate::changelog::EntryMode::Write,
+            docker_copy_in(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                Role::Admin,
+                ContainerRef::parse("app-web-1").unwrap(),
+                copy_req(b"abc"),
+                b"abc",
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
+        assert!(
+            crate::lifecycle::lab::Lab::landed(tmp.path()).is_empty(),
+            "nothing was written, so nothing was recorded"
+        );
+    }
+
+    /// One entry as it landed in [`Lab::state_repo`]'s remote.
+    fn git_show(tmp: &std::path::Path, path: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["show", &format!("master:{path}")])
+            .current_dir(tmp.join("state.git"))
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git show {path}");
+        String::from_utf8_lossy(&out.stdout).to_string()
     }
 }

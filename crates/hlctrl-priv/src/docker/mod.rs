@@ -80,6 +80,33 @@ pub fn says_not_found(c: &Captured) -> bool {
     t.contains("No such container") || t.contains("No such object") || t.contains("No such image")
 }
 
+/// Whether a failed `docker cp` *read* says nothing is at the path inside the
+/// container.
+///
+/// The wording is the client's and the daemon's, not this code's, and it has
+/// changed between versions, so every one this is known to answer with counts:
+///
+/// - `Error response from daemon: Could not find the file <path> in container
+///   <id>`, what a current client prints for `docker cp <id>:<missing> -`;
+/// - `Error: No such container:path: <id>:<path>`, what older ones print;
+/// - the daemon's own stat failure, `lstat <path>: no such file or directory`,
+///   which some versions print on its own. That one is an assumption: it is not
+///   re-checked against a live daemon here, and it is matched only alongside
+///   the two wordings this suite does print.
+///
+/// [`says_not_found`] is deliberately not widened: its other callers ask about
+/// a container, an object or an image, and a path-level wording must not
+/// answer those. And an unexplained failure is never read as an absence:
+/// `docker.copy_in` writes over what a probe could not read only when docker
+/// itself said the path is missing.
+pub fn says_path_absent(c: &Captured) -> bool {
+    let t = &c.stderr().text;
+    says_not_found(c)
+        || (t.contains("Could not find the file") && t.contains(" in container"))
+        || t.contains("No such container:path")
+        || (t.contains("lstat ") && t.contains("no such file or directory"))
+}
+
 fn not_found(target: &str, what: &str) -> HelperError {
     HelperError::new(
         ErrorKind::NotFound,

@@ -1539,10 +1539,12 @@ pub enum RuntimeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// The mode to give the file: three or four octal digits (default 0644).
+        /// The mode to give the file: three or four octal digits. Unnamed, a
+        /// replaced file keeps its mode; a new file is 0644.
         #[arg(long)]
         mode: Option<String>,
         /// The owner to give the file, `uid:gid`, both decimal numbers.
+        /// Unnamed, a replaced file keeps its owner; a new file is 0:0.
         #[arg(long)]
         owner: Option<String>,
         /// Replace a file that is already at the path.
@@ -3928,20 +3930,23 @@ fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<
     }
 }
 
-/// The bytes of `path`, refused before they are read when the file is bigger
-/// than [`node_ops::COPY_IN_MAX_BYTES`]: both sizes are named, and a huge
-/// file is never pulled into memory to find that out.
+/// The bytes of `path`, refused when the file is bigger than
+/// [`node_ops::COPY_IN_MAX_BYTES`]: both sizes are named. The limit is
+/// enforced by the read, not by the size check — a special file's metadata
+/// says 0 for whatever it likes (`/proc` does, and a fifo always), and a file
+/// can grow between the stat and the open — so the same bounded reader
+/// `--stdin` uses carries the limit here too.
 fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
-    let size = std::fs::metadata(path)
-        .with_context(|| format!("reading {path}"))?
-        .len();
-    if size > node_ops::COPY_IN_MAX_BYTES {
-        return Err(anyhow!(
-            "{path} is {size} bytes; the limit is {} bytes",
-            node_ops::COPY_IN_MAX_BYTES
-        ));
+    if let Ok(size) = std::fs::metadata(path).map(|m| m.len()) {
+        if size > node_ops::COPY_IN_MAX_BYTES {
+            return Err(anyhow!(
+                "{path} is {size} bytes; the limit is {} bytes",
+                node_ops::COPY_IN_MAX_BYTES
+            ));
+        }
     }
-    std::fs::read(path).with_context(|| format!("reading {path}"))
+    let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
+    read_bounded(file).with_context(|| format!("reading {path}"))
 }
 
 /// At most [`node_ops::COPY_IN_MAX_BYTES`] of `r`, plus one byte to notice
@@ -8575,6 +8580,52 @@ mod tests {
         assert_eq!(read_bounded(&b"hello"[..]).unwrap(), b"hello");
         let over = vec![b'x'; node_ops::COPY_IN_MAX_BYTES as usize + 1];
         let msg = read_bounded(&over[..]).unwrap_err().to_string();
+        assert!(msg.contains("more than 16777216"), "{msg}");
+        assert!(msg.contains("the limit is 16777216"), "{msg}");
+    }
+
+    /// A file whose own size is a lie — a fifo reports 0 bytes for whatever
+    /// streams through it — is still stopped at the limit, because the limit
+    /// is enforced by reading no further, not by the stat.
+    #[test]
+    fn docker_copy_in_bounds_a_file_that_reports_no_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stream");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            eprintln!("skipping: mkfifo is not available");
+            return;
+        }
+        let limit = node_ops::COPY_IN_MAX_BYTES as usize;
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let Ok(mut f) = std::fs::File::options().write(true).open(&fifo) else {
+                    return;
+                };
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut left = limit + 2;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    // The reader stops at the limit and hangs up; the rest of
+                    // the bytes have nowhere to go, and that is the answer.
+                    if f.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+            })
+        };
+        let msg = format!(
+            "{:#}",
+            read_bounded_file(fifo.to_str().unwrap()).unwrap_err()
+        );
+        writer.join().unwrap();
         assert!(msg.contains("more than 16777216"), "{msg}");
         assert!(msg.contains("the limit is 16777216"), "{msg}");
     }

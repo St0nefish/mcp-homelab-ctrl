@@ -6433,15 +6433,23 @@ is the CLI counterpart (see *CLI* below).
   neither is `invalid_input`, `sha256?` (64 lowercase hex: checked **here**,
   before anything is sent; a mismatch is `invalid_input` and no node is
   contacted), `mode?` (three or four octal digits, at most `2777`, the same
-  spelling `homelab_file_attrs` takes; default `0644`), `owner?` (`uid:gid`,
-  both decimal numbers — a name is refused, because there is no `chown` inside
-  a container to resolve one; default `0:0`), `overwrite?` (default `false`),
+  spelling `homelab_file_attrs` takes; default: the mode of the file that is
+  already there, or `0644` for a new file), `owner?` (`uid:gid`, both decimal
+  numbers — a name is refused, because there is no `chown` inside a container to
+  resolve one; default: the owner of the file that is already there, or `0:0`
+  for a new file), `overwrite?` (default `false`),
   `reason?` (required only where `server.yaml` sets `require_reason` for
   `docker.copy_in`, and for a grant), `changelog?` (default `true`; `false`
   writes no entry, and is refused for a grant). A value outside these rules is
   `invalid_input`, refused whole, before any node is asked. An argument the
   tool does not take (`encoding`, `append`, `mkdir`, `source`, any other) is
   refused when the call is decoded, never ignored.
+- **A replacement keeps what it replaces.** With no `mode` or `owner`, the file
+  that arrives gets the mode and the owner the file it replaces had: the helper
+  reads them off the same probe that shows a file is there, so copying an app's
+  `0600` config over itself neither makes it world-readable nor hands it to
+  root. A call that names either decides it. A file that is not there yet gets
+  `0644` and `0:0`.
 - **Size limit.** At most **16777216 bytes (16 MiB) decoded** — the helper's
   own stream limit for the op. More is `invalid_input` naming both the size it
   was given and the limit. A `content_base64` text longer than what 16 MiB can
@@ -6472,13 +6480,21 @@ is the CLI counterpart (see *CLI* below).
   that stopped between the two listings is `conflict` (`not_running`,
   `changed`). A probe docker refuses for another reason is that error, and one
   that answers nothing at all is an internal error — neither is ever read as an
-  absent path and written over.
+  absent path and written over. What does mean "absent" is docker's own words
+  for it (`Could not find the file … in container …`, the older `No such
+  container:path: …`, the daemon's `lstat …: no such file or directory`), never
+  a guess from a silence.
 - **A write that cannot be read back is not a success.** The helper reads the
   file back and hashes it; if it does not get exactly the declared bytes, the
-  call is `verify_failed` with `data` `{what: "upload", exists: false,
-  verified: false, path, size, sha256}` — the bytes may or may not be there,
-  and the answer says which is unknown rather than claiming either. Such a call
-  writes no changelog entry: its error carries the path, size and digest.
+  call is `verify_failed` with `data` `{what: "upload", reason, exists: false,
+  verified: false, node, container, path, size, sha256, replaced}` — the bytes
+  may or may not be there, and the answer says which is unknown rather than
+  claiming either. `reason` is `read_back_failed` when the container took the
+  write and then would not give the file back, and `mismatch` when it gave back
+  a different file (its `sha256` is that file's). The write is recorded: the
+  changelog entry names it with `, UNVERIFIED` and its row is in
+  `data.changelog`, because a write nobody can confirm is exactly what someone
+  reading the log later needs to find.
 - Mode `dynamic` by default (§Conventions, *Approval*): it carries no
   `_meta["anthropic/requiresUserInteraction"]` flag, and a grant's `approval`
   map can set it for that grant (`"homelab_docker_copy_in": "required"`). Tier:
@@ -6519,12 +6535,13 @@ is the CLI counterpart (see *CLI* below).
   content is in it. The changelog entry (git-tracked) has `reason` as its
   summary, tags `docker` and `copy_in`, the node, and a body naming the
   container, the path, the size and the digest: `<container>:<path> (<n>
-  bytes, sha256 <x>)` (`node_ops::copy_in_changelog_subject`). Only a write the
-  container read back is recorded.
+  bytes, sha256 <x>)` (`node_ops::copy_in_changelog_subject`), with
+  `, UNVERIFIED` on a write the container would not confirm. Every other
+  refusal is made before anything is written, and records nothing.
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
-  `unreachable`, `verify_failed` (+`what`, `exists`, `verified`, `path`, `size`,
-  `sha256`), `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
+  `unreachable`, `verify_failed` (+`what`, `reason`, `exists`, `verified`,
+  `node`, `container`, `path`, `size`, `sha256`, `replaced`, `changelog`), `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
   `target`), `helper` (kind `conflict` with `data.reason` `exists`,
   `not_a_file`, `not_running`, `changed` or `checksum_mismatch`; or
   `helper_unavailable`), and for an operator the approval codes
@@ -6537,8 +6554,10 @@ is the CLI counterpart (see *CLI* below).
   `node_ops::docker_copy_in`), so the same input is refused for the same
   reason, the service resolves exactly as for the tool, and the printed fields
   and the changelog entry are the tool's. The bytes come from `--from FILE` or
-  `--stdin`, exactly one (`--from` refuses a file whose size is over the limit
-  before reading it; `--stdin` reads at most one byte past it). `--reason` is
+  `--stdin`, exactly one; both read at most one byte past the limit, so a
+  source that reports no size of its own — a fifo, a `/proc` file — cannot fill
+  memory. `--from` names the file's size as well when its metadata knows it.
+  `--reason` is
   optional; given, it is the changelog summary, and without it no entry is
   written. Nothing is asked: the CLI is the admin, and there is no approval
   gate on it. The self-target refusal and the policy engine are the server's;

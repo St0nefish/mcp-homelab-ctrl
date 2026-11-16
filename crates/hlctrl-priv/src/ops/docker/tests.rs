@@ -91,18 +91,26 @@ exec)
 cp)
   # A write (`cp -- - <id>:<dir>`) keeps the tar it was fed and puts it where
   # a read will find it; a read (`cp -- <id>:<path> -`) serves that, or says
-  # what docker says when nothing is there.
+  # what docker says when nothing is there. The fixtures that describe what was
+  # there before anything was written stop describing it after the write.
   if [ "$3" = "-" ]; then
     if [ -e "$T/fx/cp.fail" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
     cat > "$T/fx/cp_in.bin"
     if [ -e "$T/fx/cp_corrupt" ]; then cat "$T/fx/cp_corrupt" > "$T/fx/cp_out"; else cat "$T/fx/cp_in.bin" > "$T/fx/cp_out"; fi
+    rm -f "$T/fx/cp_tail" "$T/fx/cp_absent"
     exit 0
   fi
   if [ -e "$T/fx/cp_in.bin" ] && [ -e "$T/fx/cp_readfail" ]; then echo 'Error: failure' >&2; exit 1; fi
   if [ -e "$T/fx/cp_readall" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
   if [ -e "$T/fx/cp_silent" ]; then exit 0; fi
+  if [ -e "$T/fx/cp_absent" ]; then cat "$T/fx/cp_absent" >&2; exit 1; fi
+  # The probe's read, dribbled: the first tar block's worth of bytes, a pause,
+  # then the rest in one full pipe read.
+  if [ -e "$T/fx/cp_tail" ]; then cat "$T/fx/cp_out"; sleep 0.3; dd if="$T/fx/cp_tail" bs=65536 2>/dev/null; exit 0; fi
   if [ -e "$T/fx/cp_out" ]; then cat "$T/fx/cp_out"; exit 0; fi
-  echo "Error: No such container:path: $3" >&2
+  # The container is resolved to an id before the probe runs, so a path that is
+  # not there is the daemon's own refusal, not the CLI's "No such container:path".
+  echo "Error response from daemon: Could not find the file ${3#*:} in container ${3%%:*}" >&2
   exit 1 ;;
 image)
   case "$2" in
@@ -8429,6 +8437,20 @@ fn read_returns_nothing(fx: &Fx) {
     std::fs::write(fx.path("fx/cp_silent"), "").unwrap();
 }
 
+/// The fake docker fails every read with `line`, so a test can put one of
+/// docker's own wordings on the wire.
+fn read_fails_with(fx: &Fx, line: &str) {
+    std::fs::write(fx.path("fx/cp_absent"), format!("{line}\n")).unwrap();
+}
+
+/// The fake docker dribbles the probe's read: the first 256 bytes of
+/// `archive` — less than a tar block, so no header yet — a pause, then the
+/// rest in one read of a full pipe.
+fn read_dribbles(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_out"), &archive[..256]).unwrap();
+    std::fs::write(fx.path("fx/cp_tail"), &archive[256..]).unwrap();
+}
+
 /// The bytes the fake docker was fed on the write's stdin.
 fn uploaded(fx: &Fx) -> Vec<u8> {
     std::fs::read(fx.path("fx/cp_in.bin")).expect("the write ran")
@@ -8946,4 +8968,117 @@ fn copy_in_puts_the_mode_and_the_owner_in_the_header() {
     let entry = tar::read_one(&uploaded(&fx2)).unwrap();
     assert_eq!(entry.mode, 0o644, "the helper's default mode");
     assert_eq!((entry.uid, entry.gid), (0, 0));
+}
+
+/// "Nothing is at this path" is docker's to say, and it has said it more than
+/// one way across versions. The helper reads the absence only from those
+/// wordings: every other failure of the read stays an error, because writing
+/// over a path docker would not read is writing blind.
+#[test]
+fn copy_in_reads_dockers_own_words_for_a_missing_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    for wording in [
+        "Error response from daemon: Could not find the file /etc/app.conf in container web-1",
+        "Error: No such container:path: web-1:/etc/app.conf",
+        "Error response from daemon: lstat /etc/app.conf: no such file or directory",
+    ] {
+        fx.clear_log();
+        read_fails_with(&fx, wording);
+        let r = copy_in(
+            &fx,
+            copy_params("web-1", "/etc/app.conf", COPY_BODY),
+            COPY_BODY,
+        );
+        assert_eq!(ok(&r)["replaced"], false, "{wording}: {r}");
+        assert_eq!(ok(&r)["verified"], true, "{wording}: {r}");
+        assert_eq!(
+            copy_argv(&fx).len(),
+            3,
+            "{wording}: the probe, the write and the read-back"
+        );
+    }
+}
+
+/// Overwriting a file keeps the mode and the owner the container already had,
+/// unless the request names its own. Replacing an app's 0600 file with a
+/// root-owned 0644 one is a change nobody asked for, and one the container
+/// would only have to undo.
+#[test]
+fn copy_in_keeps_the_replaced_files_mode_and_owner() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    existing(
+        &fx,
+        &tar::write_one("app.conf", b"what was there", 0o600, 1000, 1000, 0).unwrap(),
+    );
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!(entry.mode, 0o600, "the mode the container holds, not 0644");
+    assert_eq!(
+        (entry.uid, entry.gid),
+        (1000, 1000),
+        "and the owner it holds"
+    );
+    // A request that names them still decides.
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true, "mode": 0o640, "uid": 7, "gid": 8}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!((entry.mode, entry.uid, entry.gid), (0o640, 7, 8));
+}
+
+/// The probe stops at the header however the bytes arrive. A first read of
+/// less than a block, then a full pipe of the rest, is the case the capture
+/// limit has to leave room for: a limit of exactly one read refuses the second
+/// one, and the copy fails over a file docker had read without complaint.
+#[test]
+fn copy_in_stops_a_probe_that_dribbles_at_the_header() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_dribbles(&fx, &existing_file("app.conf", &vec![b'x'; 256 * 1024]));
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(
+        copy_argv(&fx).len(),
+        3,
+        "the probe, the write and the read-back"
+    );
 }

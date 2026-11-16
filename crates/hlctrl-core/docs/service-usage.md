@@ -798,9 +798,15 @@ name, judged here.
   4096 bytes, the content sits in the container's process list, and nothing
   checks that it arrived whole. A file already at `path` needs `overwrite`; a
   directory or a symlink there is never replaced (`conflict`, reason
-  `not_a_file`). Nothing is written when the call is refused. The write is not
+  `not_a_file`). With no `mode` or `owner` the file that arrives keeps the mode
+  and owner the one it replaced had, so a secret file stays `0600` and stays the
+  app's; a new file is `0644` `0:0` unless you say otherwise. Nothing is written
+  when the call is refused. The write is not
   undoable. The content is in no answer, audit record or changelog entry — only
-  the container, path, size and sha256 are. A node needs a helper that serves
+  the container, path, size and sha256 are. A container that took the write and
+  would not give the file back makes the call `verify_failed`, and the changelog
+  entry for it says `UNVERIFIED`: the file may be there, and re-reading it is on
+  you. A node needs a helper that serves
   `docker.copy_in` (`homelab_helper_update`).
 - Exec (`homelab_docker_exec`), a copy-in (`homelab_docker_copy_in`) and
   one-shots (`homelab_compose_run`) and jobs (`homelab_job_start`) into a privileged

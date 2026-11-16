@@ -809,7 +809,8 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   cp` of a one-entry tar the helper builds). The helper probes the target first:
   an existing file needs `overwrite`, a directory or a link is never replaced;
   it reads the file back and hashes it, and a write it cannot confirm is
-  `verify_failed`, not a success. Not undoable. Nothing comes back out of the
+  `verify_failed`, not a success, recorded in the changelog as `UNVERIFIED`.
+  Not undoable. Nothing comes back out of the
   container but the path, size and digest, so there is no output to scrub. When
   the self identity is configured, the server's own container is refused for a
   tenant (`self_target`) and asks an admin's approval (§6.5). Its changelog

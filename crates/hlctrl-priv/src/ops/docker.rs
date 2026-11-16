@@ -1285,8 +1285,9 @@ pub fn cp_write_cmd<'a>(
 enum Existing {
     /// Nothing is there.
     Absent,
-    /// A regular file is.
-    RegularFile,
+    /// A regular file is, with the mode and owner its own tar header carries:
+    /// overwriting it keeps them unless the request names its own.
+    RegularFile { mode: u32, uid: u32, gid: u32 },
     /// Something is, and it is not a regular file: a directory, a symlink, a
     /// device. Nothing is ever written over it.
     NotAFile,
@@ -1331,7 +1332,8 @@ fn copy_stream(ctx: &mut CallContext<'_>, p: &CopyInParams) -> Result<Vec<u8>, H
 }
 
 /// Whether something is already at `path` in the container `id`, and whether
-/// it is a regular file.
+/// it is a regular file; a regular file comes back with the mode and owner its
+/// header carries.
 ///
 /// Only the first tar header is read: the file behind it is not wanted, and
 /// reading it would buffer whatever the container chose to put there. The
@@ -1347,9 +1349,11 @@ fn probe_target(
     path: &ContainerPath,
 ) -> Result<Existing, HelperError> {
     // One read of the child's output is at most a chunk, so this keeps the
-    // head within reach of the stop that follows it.
+    // head within reach of the stop that follows it: the limit has to be the
+    // head plus a whole chunk, or a short first read followed by a full one
+    // crosses it before the head has arrived.
     let limits = CaptureLimits {
-        stdout_max: limits::STREAM_CHUNK,
+        stdout_max: limits::STREAM_CHUNK + tar::BLOCK,
         ..CaptureLimits::default()
     };
     let out = cp_read_cmd(program, id, path)?
@@ -1360,7 +1364,7 @@ fn probe_target(
         // docker's own not-found refusal is the only answer that means
         // "nothing is here". Any other failure is its own error, and a
         // failure it did not explain is not read as an absence.
-        if docker::says_not_found(&out) {
+        if docker::says_path_absent(&out) {
             return Ok(Existing::Absent);
         }
         if let Some(e) = out.failure() {
@@ -1372,7 +1376,11 @@ fn probe_target(
         .with("reason", "probe_failed"));
     }
     let verdict = match tar::read_header(head) {
-        Ok(header) if tar::is_regular(header.typeflag) => Ok(Existing::RegularFile),
+        Ok(header) if tar::is_regular(header.typeflag) => Ok(Existing::RegularFile {
+            mode: header.mode,
+            uid: header.uid,
+            gid: header.gid,
+        }),
         // A directory, a link, a device — or an entry whose name only an
         // extension header carries. None of them is a file this op may
         // replace, and none is written over.
@@ -1485,10 +1493,11 @@ fn copy_in(
     // command in: a file the container may read is the same reach.
     require_not_privileged_target(rt, caller, &found)?;
     let program = docker::docker(&rt.programs)?;
-    let replaced = match probe_target(program, &found.id, &p.path)? {
+    let found_file = probe_target(program, &found.id, &p.path)?;
+    let replaced = match found_file {
         Existing::Absent => false,
-        Existing::RegularFile if p.overwrite => true,
-        Existing::RegularFile => {
+        Existing::RegularFile { .. } if p.overwrite => true,
+        Existing::RegularFile { .. } => {
             return Err(HelperError::new(
                 ErrorKind::Conflict,
                 format!(
@@ -1511,15 +1520,23 @@ fn copy_in(
             .with("target", p.path.as_str()));
         }
     };
-    let archive = tar::write_one(
-        base,
-        &data,
-        p.mode.map_or(COPY_MODE_DEFAULT, |m| m.get()),
-        p.uid.unwrap_or(0),
-        p.gid.unwrap_or(0),
-        now_secs(),
-    )
-    .map_err(|e| HelperError::internal(format!("the file could not be put in a tar: {e}")))?;
+    // What the tar header says the file's mode and owner are. A request that
+    // names them wins; a new file gets the defaults; a file that is already
+    // there keeps its own, because replacing an app's 0600 file with a
+    // root:root 0644 one is a change nobody asked for and the container would
+    // only have to undo.
+    let held = match found_file {
+        Existing::RegularFile { mode, uid, gid } => Some((mode, uid, gid)),
+        _ => None,
+    };
+    let mode = p.mode.map_or_else(
+        || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m),
+        |m| m.get(),
+    );
+    let uid = p.uid.or_else(|| held.map(|(_, u, _)| u)).unwrap_or(0);
+    let gid = p.gid.or_else(|| held.map(|(_, _, g)| g)).unwrap_or(0);
+    let archive = tar::write_one(base, &data, mode, uid, gid, now_secs())
+        .map_err(|e| HelperError::internal(format!("the file could not be put in a tar: {e}")))?;
     cp_write_cmd(program, &found.id, &p.path)?
         .capture_stdin(&CaptureLimits::default(), &archive)
         .map_err(HelperError::from)?

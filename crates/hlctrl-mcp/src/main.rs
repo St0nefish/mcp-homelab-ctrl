@@ -2412,12 +2412,14 @@ struct DockerCopyInParams {
     /// before anything is sent; a mismatch is `invalid_input` (optional).
     #[serde(default)]
     sha256: Option<String>,
-    /// The mode to give the file: three or four octal digits, at most 2777
-    /// (default 0644) (optional).
+    /// The mode to give the file: three or four octal digits, at most 2777.
+    /// Unnamed, a file that replaces another keeps that one's mode; a new file
+    /// is 0644 (optional).
     #[serde(default)]
     mode: Option<String>,
-    /// The owner to give the file, `uid:gid`, both decimal numbers (default
-    /// 0:0) (optional).
+    /// The owner to give the file, `uid:gid`, both decimal numbers. Unnamed, a
+    /// file that replaces another keeps that one's owner; a new file is 0:0
+    /// (optional).
     #[serde(default)]
     owner: Option<String>,
     /// Replace a file that is already at `path`. Without it, one is `conflict`
@@ -5827,10 +5829,12 @@ impl HomelabServer {
                        file already there needs `overwrite`, a directory or a link is never \
                        replaced, and nothing is written in either case. It then reads the file \
                        back and hashes it, and a write it cannot read back is an error \
-                       (`verify_failed`), not a success. Returns node, container, path, size, \
+                       (`verify_failed`), not a success, recorded in the changelog marked \
+                       UNVERIFIED. Returns node, container, path, size, \
                        sha256, verified, replaced and changelog; the content is in no answer, \
-                       log or changelog entry. `mode` (default 0644) and `owner` (`uid:gid`, \
-                       default 0:0) are the file's, set inside the container. A reason is \
+                       log or changelog entry. `mode` and `owner` (`uid:gid`) are the file's, \
+                       set inside the container; unnamed, a replaced file keeps the mode and \
+                       owner it had and a new one is 0644 and 0:0. A reason is \
                        auto-logged as a changelog entry naming the container, the path, the \
                        size and the digest. NOT undoable: the file replaces whatever was there."
     )]
