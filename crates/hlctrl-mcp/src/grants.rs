@@ -101,9 +101,11 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "project.rename",
     "project.rename_preflight",
     // Docker volumes are the operator's: the helper lists them to the admin
-    // alone, and a removal destroys data no snapshot covers.
+    // alone, and a removal destroys data no snapshot covers. Its preflight
+    // names the same node-wide state.
     "docker.volume_ls",
     "docker.volume_remove",
+    "docker.volume_remove_preflight",
     // A dataset's properties are read as the admin, across the node.
     "describe.dataset",
     // The baseline is the ceiling a grant works up to; only the admin moves it.

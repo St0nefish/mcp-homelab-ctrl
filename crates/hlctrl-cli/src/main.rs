@@ -2442,6 +2442,80 @@ fn format_docker_volume_removal(
     }
 }
 
+/// The `docker-volume-remove --preflight` report: the volume as the node
+/// lists it, what the removal would do, and the refusal the real call would
+/// answer with. Nothing was removed, so there is no post-state line.
+fn format_volume_remove_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let name = str_field(v, "name");
+    let project = v
+        .get("project")
+        .and_then(|p| p.as_str())
+        .map(|p| format!(" (project {p})"))
+        .unwrap_or_default();
+    let node = str_field(v, "node");
+    let _ = write!(out, "volume {name}{project} on {node}");
+    if let Some(driver) = v.get("driver").and_then(|d| d.as_str()) {
+        let _ = write!(out, ", driver {driver}");
+    }
+    if let Some(size) = v.get("size").and_then(|s| s.as_str()) {
+        let _ = write!(out, ", {size}");
+    }
+    if let Some(cv) = v.get("compose_volume").and_then(|c| c.as_str()) {
+        let _ = write!(out, ", compose volume {cv}");
+    }
+    out.push('\n');
+    if let Some(users) = v.get("containers").and_then(|c| c.as_array()) {
+        match users.len() {
+            0 => out.push_str("  no container mounts it\n"),
+            n => {
+                let named: Vec<String> = users
+                    .iter()
+                    .map(|u| {
+                        let state = if u.get("running").and_then(|r| r.as_bool()) == Some(true) {
+                            "running"
+                        } else {
+                            "stopped"
+                        };
+                        format!("{} ({})", str_field(u, "container"), state)
+                    })
+                    .collect();
+                let _ = writeln!(out, "  mounted by {}: {}", n, named.join(", "));
+                if v.get("containers_truncated").and_then(|t| t.as_bool()) == Some(true) {
+                    out.push_str("  (more containers reference it than were listed)\n");
+                }
+            }
+        }
+    }
+    if v.get("would").and_then(|w| w.as_str()) == Some("remove") {
+        out.push_str("would remove it\n");
+        return;
+    }
+    let Some(r) = v.get("would_refuse") else {
+        return;
+    };
+    let detail = r
+        .get("data")
+        .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
+        .and_then(|r| r.as_str());
+    let why = match (str_field(r, "kind"), detail) {
+        ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
+        (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
+        ("", None) => str_field(r, "error").to_string(),
+        (k, None) => format!("{} {k}", str_field(r, "error")),
+    };
+    let message = str_field(r, "message");
+    let _ = writeln!(
+        out,
+        "would refuse: {why}{}",
+        if message.is_empty() {
+            String::new()
+        } else {
+            format!(": {message}")
+        }
+    );
+}
+
 /// A project's job listing (`hlctrl job-status`): one line per job, with the
 /// state, exit code and times the node reported. An empty listing says so.
 fn format_jobs(out: &mut String, v: &serde_json::Value, jobs: &[serde_json::Value]) {
@@ -2616,6 +2690,14 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
             || (rows.is_empty() && v.get("truncated").and_then(|t| t.as_bool()).is_some()))
     {
         format_docker_volumes(&mut out, v, rows);
+        return out;
+    }
+
+    // A docker volume removal preflight (`hlctrl docker-volume-remove
+    // --preflight`): `would` beside the volume's `driver`, which no other
+    // result carries.
+    if v.get("would").and_then(|w| w.as_str()).is_some() && v.get("driver").is_some() {
+        format_volume_remove_preflight(&mut out, v);
         return out;
     }
 
@@ -5614,6 +5696,51 @@ mod tests {
         // An empty docker listing (it carries `truncated`) says so per node.
         let none = serde_json::json!({"node": "box4", "truncated": false, "volumes": []});
         assert_eq!(format_table_value(&none), "box4: (no volumes)\n");
+    }
+
+    /// A volume-removal preflight (`hlctrl docker-volume-remove --preflight`)
+    /// renders the row as the node lists it, what the call would do, and the
+    /// refusal the real call would answer with. It has no post-state line.
+    #[test]
+    fn a_volume_removal_preflight_renders_what_it_would_do() {
+        let ok = format_table_value(&serde_json::json!({
+            "node": "box4", "name": "web_old", "project": "web", "driver": "local",
+            "compose_volume": "data", "containers": [], "containers_truncated": false,
+            "orphan": true, "would": "remove"
+        }));
+        assert!(
+            ok.contains("volume web_old (project web) on box4, driver local, compose volume data"),
+            "{ok}"
+        );
+        assert!(ok.contains("no container mounts it"), "{ok}");
+        assert!(ok.contains("would remove it"), "{ok}");
+        assert!(!ok.contains("gone:"), "{ok}");
+
+        let refused = format_table_value(&serde_json::json!({
+            "node": "box4", "name": "web_data", "project": "web", "driver": "local",
+            "size": "1.2GB",
+            "containers": [{"container": "web\u{1b}[31m-1", "running": true}],
+            "containers_truncated": true, "orphan": false, "would": "refuse",
+            "would_refuse": {
+                "error": "helper", "kind": "conflict",
+                "message": "volume web_data is referenced by containers (web-1)",
+                "data": {"reason": "in_use", "target": "web_data"}
+            }
+        }));
+        assert!(refused.contains("1.2GB"), "{refused}");
+        assert!(refused.contains("mounted by 1:"), "{refused}");
+        assert!(
+            refused.contains("more containers reference it than were listed"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("would refuse: helper conflict in_use: volume web_data is"),
+            "{refused}"
+        );
+        assert!(
+            !refused.chars().any(|c| c.is_control() && c != '\n'),
+            "{refused:?}"
+        );
     }
 
     #[test]

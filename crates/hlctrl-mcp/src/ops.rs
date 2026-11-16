@@ -684,11 +684,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     ),
     // Docker volumes: the node-wide listing and a removal. Operator only
     // (ungrantable ops): the helper serves the listing to the admin alone, and
-    // a volume is removed on the operator's say-so.
+    // a volume is removed on the operator's say-so. So is the removal's
+    // preflight: it names the same node-wide state.
     entry("homelab_docker_volumes", &["docker.volume_ls"], Node, false),
     entry(
         "homelab_docker_volume_remove",
-        &["docker.volume_remove"],
+        &["docker.volume_remove", "docker.volume_remove_preflight"],
         Node,
         false,
     ),

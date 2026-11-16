@@ -265,6 +265,14 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/residual/*/project",
             "/residual/*/compose_volume",
             "/residual/*/containers/*/container",
+            // A preflight names the volume and its containers as the node
+            // reports them, and its refusal quotes them.
+            "/driver",
+            "/size",
+            "/compose_volume",
+            "/containers/*/container",
+            "/would_refuse/message",
+            "/would_refuse/data",
         ],
     ),
     ("homelab_helper_update", &[]),

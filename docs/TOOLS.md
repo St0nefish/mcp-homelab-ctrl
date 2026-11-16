@@ -638,12 +638,14 @@ and disagree resolve to `required`.
   a read-back.
 - **Preflight.** A destructive call can be asked what it would do, without
   doing it: either a `preflight` argument on the tool itself
-  (`homelab_file_remove`, `homelab_compose_remove`, the lifecycle tools) or its own `…_preflight` tool
+  (`homelab_file_remove`, `homelab_compose_remove`,
+  `homelab_docker_volume_remove`, the lifecycle tools) or its own `…_preflight` tool
   (`homelab_dataset_destroy_preflight`). A preflight changes nothing — no lock,
   no snapshot, no changelog entry — and asks the admin nothing, so it is a read
   of the node's state and nothing else. It judges the target exactly as the call
   would, and a refusal the call would answer with is in the result (a
-  `would_refuse` envelope for `homelab_file_remove` and `homelab_compose_remove`, `blockers` for the destroy
+  `would_refuse` envelope for `homelab_file_remove`, `homelab_compose_remove`
+  and `homelab_docker_volume_remove`, `blockers` for the destroy
   preflight, the journal for a lifecycle tool), with the call `ok`: a preflight
   reports, it does not fail for the thing it is checking. What is refused of the
   *call* — a malformed request, an op outside a grant, a node that is down — is
@@ -5972,15 +5974,19 @@ listed.
 - **Args:** `node` (required), `name` (required; a wildcard or a name docker
   would not accept is `invalid_input`), `expect_project?` (the volume's
   compose project label must be this, else `conflict`, reason
-  `project_mismatch`), `reason?` (required where the policy table says so).
+  `project_mismatch`), `reason?` (required where the policy table says so),
+  `preflight?` (default `false`, §*Preflight* below).
 - **In use.** A volume that any container mounts, running or stopped, is
   refused: `conflict`, reason `in_use`, `data.containers` naming them and
   `data.running` the ones running. There is no force: docker itself keeps a
   volume while any container references it, and this op never removes a
   container. Remove the containers first (`homelab_compose_remove` `rm`),
   then the volume.
-- An `always` tool (§Conventions, *Approval*). Tier: write. Policy key
-  `docker.volume_remove`.
+- An `always` tool (§Conventions, *Approval*), handler-gated: the tool settles
+  its `always` ask itself, once, after it has resolved the node and checked
+  the name, so a `preflight` call — which returns before that point — asks
+  nothing. Tier: write. Policy key `docker.volume_remove`; grant op key
+  `docker.volume_remove` (target kind node), which is not grantable.
 - **Returns:** `{ "node", "name", "project"?, "exists", "residual": [volume
   rows as in `homelab_docker_volumes`], "changelog" }`. The post-state is read
   back after the removal: `exists` is false once the node no longer lists the
@@ -5995,8 +6001,47 @@ listed.
   projects, `denied` `tenant_scope`; an unlabelled volume is the admin's) is
   not reachable through this tool, which is not grantable.
 - **CLI.** `hlctrl docker-volume-remove NODE NAME [--expect-project P]
-  [--reason R] [--yes]`; nothing is asked (the CLI has no approval gate);
-  `--yes` is accepted and ignored.
+  [--reason R] [--preflight] [--yes]`; nothing is asked (the CLI has no
+  approval gate); `--yes` is accepted and ignored.
+
+**Preflight** (`preflight: true`, op `docker.volume_remove_preflight`): what
+the removal would do, without removing anything. The name and project are
+validated exactly as the removal validates them, then the node's own
+`docker.volume_ls` is read — the same listing the helper resolves the name
+from, and the same read that finds the containers that mount it. No
+`docker.volume_remove` is sent, nothing is locked, no approval is asked and no
+changelog entry is written.
+
+- `would` is `remove` when the node would take the volume and `refuse` when it
+  would not. A refusal the real call would answer with is in `would_refuse`, in
+  that refusal's own envelope, and the call is `ok`: a preflight reports, it
+  does not fail for the thing it is checking. The two it reports are the
+  helper's own `conflict` / `in_use` (naming `data.containers` and
+  `data.running`) and `conflict` / `project_mismatch`, judged in the helper's
+  order: the label first, then the containers. What the helper can only learn
+  under its lock — that the label changed between its two inspects — is not a
+  preflight's to guess at, so it is never reported.
+- **Returns:** `{ "node", "name", "driver", "size"?, "project"?,
+  "compose_volume"?, "containers": [{"container", "running"}],
+  "containers_truncated", "orphan", "would": "remove" | "refuse",
+  "would_refuse"? }` — the volume's row as `homelab_docker_volumes` lists it.
+  It has no mountpoint and no arbitrary labels: docker's own listing is what
+  the removal resolves from, and a preflight adds no read of its own. `size`
+  is present only when the node reported one without being asked: a preflight
+  does not run docker's size scan, which is slow and is not part of the
+  removal.
+- What the real call refuses of the *call* stays an error, answered exactly as
+  the removal answers it and before the node is asked: `invalid_input` for a
+  wildcard or a name docker would not accept, and `not_found` for a name the
+  node does not list. `unknown_node`, `unreachable` and `forbidden_by_grant`
+  are errors too.
+- The preflight is the operator's, like the removal: `docker.volume_remove_preflight`
+  is not grantable, and a grant's call is `forbidden_by_grant`.
+- **CLI.** `hlctrl docker-volume-remove NODE NAME --preflight` is the same
+  function and the same result. It prints the row (`volume <name> (project
+  <p>) on <node>, driver <driver>, …`, then who mounts it), then `would remove
+  it` or `would refuse: <kind> <reason>: <message>`. There is no post-state
+  line, since nothing was removed.
 
 ### `homelab_helper_update`
 
@@ -8911,7 +8956,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
 | `homelab_docker_volumes` | `docker.volume_ls` | node | no (operator only) |
-| `homelab_docker_volume_remove` | `docker.volume_remove` | node | no (operator only) |
+| `homelab_docker_volume_remove` | `docker.volume_remove` and its preflight (`docker.volume_remove_preflight`) | node | no (operator only) |
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |

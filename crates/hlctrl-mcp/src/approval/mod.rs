@@ -121,6 +121,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_secret_copy",
     "homelab_secret_delete",
     "homelab_secret_wire",
+    "homelab_docker_volume_remove",
     "homelab_dataset_create",
     "homelab_project_route",
     "homelab_project_create",
@@ -1453,6 +1454,40 @@ impl crate::HomelabServer {
                 target_label: "Target",
                 target: target.as_object().cloned().unwrap_or_default(),
                 reasons,
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `docker.volume_remove` of `name` on `node`:
+    /// the tool's `always` reason (its mode is `always`, as every removal in
+    /// this server is) and nothing else — there is no content to preview, and
+    /// the node's own judgement (a container that mounts the volume, a label
+    /// that is not `expect_project`) is made by the removal itself. The tool
+    /// is handler-gated so this is the call's one ask, and so that a
+    /// `preflight: true` call, which returns before it is reached, asks
+    /// nothing. A grant never reaches it: the op is not grantable.
+    pub(crate) async fn approve_volume_remove(
+        &self,
+        principal: &Principal,
+        node: &str,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<(), HlError> {
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("name".to_string(), json!(name));
+        if let Some(project) = expect_project {
+            target.insert("expect_project".to_string(), json!(project));
+        }
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_docker_volume_remove".to_string(),
+                op: "docker.volume_remove".to_string(),
+                target_label: "Target",
+                target,
+                reasons: Vec::new(),
             },
         )
         .await

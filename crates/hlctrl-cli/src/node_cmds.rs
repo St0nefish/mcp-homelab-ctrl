@@ -1432,7 +1432,8 @@ pub enum RuntimeCmd {
     /// container mounts, running or stopped, is refused (`in_use`); remove
     /// those containers first. `--expect-project` refuses the removal when
     /// the volume's compose project label differs. `--reason` is recorded in
-    /// the changelog.
+    /// the changelog. `--preflight` reports what the removal would do and
+    /// changes nothing.
     #[command(name = "docker-volume-remove")]
     DockerVolumeRemove {
         /// The inventory node the volume is on.
@@ -1442,6 +1443,12 @@ pub enum RuntimeCmd {
         /// Refuse unless the volume is labelled with this compose project.
         #[arg(long)]
         expect_project: Option<String>,
+        /// Report what the removal would do and change nothing: no removal,
+        /// no changelog entry. The volume's row as the node lists it, `would`,
+        /// and any refusal the real call would make come back as
+        /// `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -3374,8 +3381,22 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             name,
             expect_project,
             reason,
+            preflight,
             yes: _,
         } => {
+            if preflight {
+                let pre = node_ops::docker_volume_remove_preflight(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &node,
+                    CallerRole::Admin,
+                    &name,
+                    expect_project.as_deref(),
+                )
+                .await?;
+                return Ok(with_node(&node, &pre));
+            }
             let out = node_ops::docker_volume_remove(
                 env.runner.as_ref(),
                 env.inv,
@@ -6122,6 +6143,98 @@ mod tests {
             h.calls_of(Method::DockerVolumeRemove)[1].params["role"],
             "admin"
         );
+    }
+
+    /// `--preflight` parses on `docker-volume-remove`.
+    #[test]
+    fn volume_remove_preflight_parses() {
+        assert!(matches!(
+            parse(&[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--preflight",
+                "--expect-project",
+                "web",
+            ]),
+            NodeCmd::Runtime(RuntimeCmd::DockerVolumeRemove {
+                preflight: true,
+                expect_project: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["docker-volume-remove", "box4", "web_old"]),
+            NodeCmd::Runtime(RuntimeCmd::DockerVolumeRemove {
+                preflight: false,
+                ..
+            })
+        ));
+    }
+
+    /// `--preflight` is the tool's preflight: the same row, the same refusals,
+    /// and no `docker.volume_remove` reaches the node.
+    #[tokio::test]
+    async fn docker_volume_remove_preflight_reads_and_never_removes() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+        ]);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--preflight",
+                "--expect-project",
+                "web",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["name"], "web_old");
+        assert_eq!(out["project"], "web");
+        assert_eq!(out["would"], "remove");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        // Not a removal's result: no post-state, no changelog.
+        assert!(out.get("exists").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+
+        let out = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_data", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "refuse", "{out}");
+        assert_eq!(out["would_refuse"]["data"]["reason"], "in_use");
+        assert_eq!(out["containers"][0]["container"], "web-1");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+
+        // The call refusals are the removal's own.
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "gone", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_*", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
     }
 
     // ---- files, against a canned helper ---------------------------------------------

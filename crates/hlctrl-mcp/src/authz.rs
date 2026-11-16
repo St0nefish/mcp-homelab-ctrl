@@ -3769,6 +3769,29 @@ impl HomelabServer {
         .await
     }
 
+    /// What `docker.volume_remove` on the authorized node would do: the
+    /// node's own volume listing, and no removal. The operator's, like the
+    /// removal — and like it, the helper is asked as the admin.
+    pub(crate) async fn docker_volume_remove_preflight_on(
+        &self,
+        auth: &Authorized<Node>,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<node_ops::VolumeRemovePreflight, HlError> {
+        auth.require("docker.volume_remove_preflight")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_remove_preflight(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            name,
+            expect_project,
+        )
+        .await
+    }
+
     /// `helper.update` on the authorized node, waiting (up to `opts`) for a
     /// started update to finish. Holds no lock while it waits.
     pub(crate) async fn helper_update_on(

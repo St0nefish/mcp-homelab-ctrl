@@ -2297,6 +2297,15 @@ struct DockerVolumeRemoveParams {
     /// Why — recorded in the changelog; the server may require it.
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// approval prompt, no `docker.volume_remove`, no changelog entry. It
+    /// reads the node's own volume listing — the read the removal resolves
+    /// the name from — and answers with the volume's row (`driver`, `size`
+    /// when the node gave one, `project`, `compose_volume`, `containers`,
+    /// `orphan`), `would`, and any refusal the real call would make in
+    /// `would_refuse`. `reason` has no effect: a preflight never logs.
+    #[serde(default)]
+    preflight: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -5551,16 +5560,33 @@ impl HomelabServer {
                        expect_project guards against a name that moved to another project. \
                        Returns the post-state: `exists` (false after a removal) and `residual`, \
                        the volumes still labelled with the same project. Needs approval and a \
-                       reason."
+                       reason. `preflight: true` reports what the call would do and changes \
+                       nothing: no approval prompt, no removal, no changelog entry. It reads \
+                       the node's own volume listing and answers with the volume's row \
+                       (`driver`, `project`, `compose_volume`, `containers`, `orphan`, `size` \
+                       when the node gave one) beside `would`; a volume any container mounts or \
+                       a label that is not `expect_project` is `would_refuse`, and the \
+                       preflight is still ok. A name the node does not list is `not_found`, as \
+                       the removal answers for it."
     )]
     async fn homelab_docker_volume_remove(
         &self,
         Parameters(p): Parameters<DockerVolumeRemoveParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.volume_remove_preflight(p).await;
+        }
         const OP: &str = "docker.volume_remove";
         let result = async {
-            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            let principal = Self::caller()?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            // The caller's values first: a name that cannot run costs no ask.
+            node_ops::volume_remove_names(&p.name, p.expect_project.as_deref())?;
+            // The tool's `always` ask, settled here rather than before the
+            // tool ran, so a preflight of the same call is never asked.
+            self.approve_volume_remove(&principal, &p.node, &p.name, p.expect_project.as_deref())
+                .await?;
             let out = self
                 .docker_volume_remove_on(&auth, &p.name, p.expect_project.as_deref())
                 .await?;
@@ -5572,6 +5598,29 @@ impl HomelabServer {
                 .log_change("docker", "volume.remove", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    /// `homelab_docker_volume_remove` with `preflight: true`: what the removal
+    /// would do, from the read the helper resolves the name from. The target
+    /// is authorized under the preflight's own op key, the admin is asked
+    /// nothing — a preflight is a read — and no `docker.volume_remove` is
+    /// sent. A refusal the removal would answer with is `would_refuse`, not
+    /// this call's error.
+    async fn volume_remove_preflight(&self, p: DockerVolumeRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_remove_preflight";
+        let result = async {
+            let principal = Self::caller()?;
+            // The same refusals the removal makes before it asks anything.
+            node_ops::volume_remove_names(&p.name, p.expect_project.as_deref())?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let pre = self
+                .docker_volume_remove_preflight_on(&auth, &p.name, p.expect_project.as_deref())
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
         }
         .await;
         reply(result)
@@ -17167,6 +17216,9 @@ mod tests {
     /// find a reason of its own (`compose_remove`, `file_remove`,
     /// `secret_set`: `self_target`, `write_unlisted_path`) are not flagged:
     /// the server asks for them, once, so the client never asks beside it.
+    /// Neither is `docker_volume_remove`, whose handler asks only on the path
+    /// that removes: a client flag would ask beside the server, and would ask
+    /// a call that only preflights the removal.
     #[tokio::test]
     async fn only_the_destructive_tools_require_user_interaction() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -17198,7 +17250,6 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
-            "homelab_docker_volume_remove",
             "homelab_helper_update",
             "homelab_dataset_set",
             "homelab_dataset_share",
@@ -20407,6 +20458,15 @@ nodes:
                 name: name.into(),
                 expect_project: expect.map(str::to_string),
                 reason: Some("orphaned".into()),
+                preflight: false,
+            }
+        }
+
+        /// The same call with `preflight: true`.
+        fn volume_pre(name: &str, expect: Option<&str>) -> DockerVolumeRemoveParams {
+            DockerVolumeRemoveParams {
+                preflight: true,
+                ..volume_remove_params(name, expect)
             }
         }
 
@@ -20451,14 +20511,22 @@ nodes:
 
         #[tokio::test]
         async fn docker_volume_remove_reports_the_post_state() {
+            use approval::elicit::Answer;
             let h = volume_helper();
             let (_dir, server) = zfs_server(&h);
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
                     "web_old",
                     Some("web"),
-                )))
-                .await;
+                ))),
+            )
+            .await;
+            // The tool is handler-gated: the one ask is the handler's, and it
+            // names the volume and the node it resolved.
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("web_old"), "{asked:?}");
             assert_eq!(out.0["name"], "web_old", "{:?}", out.0);
             assert_eq!(out.0["exists"], false);
             assert_eq!(out.0["project"], "web");
@@ -20478,35 +20546,72 @@ nodes:
             assert!(calls[0].params.get("force").is_none());
         }
 
+        /// A declined ask removes nothing.
+        #[tokio::test]
+        async fn a_declined_volume_removal_removes_nothing() {
+            use approval::elicit::Answer;
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
         #[tokio::test]
         async fn docker_volume_remove_refuses_in_use_and_bad_input_without_removing() {
+            use approval::elicit::Answer;
             let h = volume_helper();
             let (_dir, server) = zfs_server(&h);
             for name in ["web_data", "web_stopped"] {
-                let Json(out) = server
-                    .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None)))
-                    .await;
+                let (Json(out), _) = in_asking_session(
+                    "homelab_docker_volume_remove",
+                    &[Answer::Approved],
+                    server
+                        .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None))),
+                )
+                .await;
                 assert_eq!(out.0["error"], "helper", "{name}: {:?}", out.0);
                 assert_eq!(out.0["kind"], "conflict");
                 assert_eq!(out.0["data"]["reason"], "in_use");
             }
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+            let (Json(out), _) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
                     "api_old",
                     Some("web"),
-                )))
-                .await;
+                ))),
+            )
+            .await;
             assert_eq!(out.0["data"]["reason"], "project_mismatch", "{:?}", out.0);
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None)))
-                .await;
+            let (Json(out), _) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None))),
+            )
+            .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
             let sent = h.calls_of(Method::DockerVolumeRemove).len();
             for bad in ["web_*", "-x", "", "a/b"] {
-                let Json(out) = server
-                    .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None)))
-                    .await;
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_docker_volume_remove",
+                    &[Answer::Approved],
+                    server
+                        .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None))),
+                )
+                .await;
                 assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+                // A name that cannot run is refused before anything is asked.
+                assert!(asked.is_empty(), "{bad} asked: {asked:?}");
             }
             assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), sent);
             // The volumes are all still listed.
@@ -20553,8 +20658,141 @@ nodes:
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
             assert_eq!(out.0["op"], "docker.volume_remove");
+            // The preflight is the operator's too, and a grant is refused it
+            // exactly as it is refused the removal.
+            let Json(out) = principal::scope(
+                grant_with(json!({"allow": [{"ops": ["docker.image_prune"],
+                    "target": {"type": "node", "node": "box4"}}]})),
+                server.homelab_docker_volume_remove(Parameters(volume_pre("web_old", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_remove_preflight");
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["docker.volume_remove_preflight"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .is_err(),
+                "docker.volume_remove_preflight is ungrantable"
+            );
             assert!(h.calls_of(Method::DockerVolumeLs).is_empty());
             assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        // ---- the volume-removal preflight ----------------------------------
+        //
+        // `preflight: true` is the removal's lookup without the removal: no
+        // `docker.volume_remove`, no changelog entry, and the admin asked
+        // nothing.
+
+        /// An orphan is reported as removable, with the row the node lists, and
+        /// nothing is removed, logged or asked.
+        #[tokio::test]
+        async fn volume_remove_preflight_reports_the_row_and_removes_nothing() {
+            use approval::elicit::Answer;
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_pre("web_old", Some("web")))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            assert_eq!(out.0["node"], "box4");
+            assert_eq!(out.0["name"], "web_old");
+            assert_eq!(out.0["driver"], "local");
+            assert_eq!(out.0["project"], "web");
+            assert_eq!(out.0["orphan"], true);
+            assert_eq!(out.0["would"], "remove");
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // Not a removal's result: no post-state, no changelog.
+            assert!(out.0.get("exists").is_none(), "{:?}", out.0);
+            assert!(out.0.get("residual").is_none(), "{:?}", out.0);
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            // Only the listing was read; the removal op was never sent.
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 1);
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+            // The same call without `preflight` still asks, once.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+        }
+
+        /// A volume a container mounts is the removal's own `in_use`, in the
+        /// removal's own envelope, and the call is ok.
+        #[tokio::test]
+        async fn volume_remove_preflight_of_an_in_use_volume_reports_the_refusal() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            for name in ["web_data", "web_stopped"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_pre(name, None)))
+                    .await;
+                assert!(out.0.get("error").is_none(), "{name}: {:?}", out.0);
+                assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+                let r = &out.0["would_refuse"];
+                assert_eq!(r["error"], "helper", "{:?}", out.0);
+                assert_eq!(r["kind"], "conflict");
+                assert_eq!(r["data"]["reason"], "in_use");
+                assert_eq!(r["data"]["target"], name);
+                assert!(
+                    out.0["containers"]
+                        .as_array()
+                        .is_some_and(|c| !c.is_empty()),
+                    "{:?}",
+                    out.0
+                );
+            }
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        /// A label that is not `expect_project` is the removal's own
+        /// `project_mismatch`, reported rather than raised.
+        #[tokio::test]
+        async fn volume_remove_preflight_of_a_project_mismatch_reports_the_refusal() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_pre("api_old", Some("web"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["reason"], "project_mismatch");
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        /// A name the node does not list is the removal's own `not_found`: the
+        /// preflight answers it the same way, and a bad name is still
+        /// `invalid_input` before the node is asked.
+        #[tokio::test]
+        async fn volume_remove_preflight_keeps_the_removals_call_refusals() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_pre("gone", None)))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(out.0["data"]["target"], "gone", "{:?}", out.0);
+            for bad in ["web_*", "-x", "", "a/b"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_pre(bad, None)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+            // The bad names cost no read of the node; the missing one cost
+            // exactly the listing the removal resolves from.
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 1);
         }
 
         fn update_result(

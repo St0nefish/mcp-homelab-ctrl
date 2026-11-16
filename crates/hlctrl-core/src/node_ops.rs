@@ -7,6 +7,11 @@
 //! The caller names a node of the inventory; it is a lookup key, never a
 //! host. Every value a caller adds becomes the helper's own newtype in this
 //! module's `parse_*` functions before anything is sent.
+//!
+//! A destructive op of this module has a `*_preflight` beside it: the reads the
+//! op resolves its target from, and none of the op. It locks nothing,
+//! snapshots nothing, asks nothing and logs nothing, and a refusal the real
+//! call would make comes back inside the result rather than as its error.
 
 use crate::caller::CallerRole;
 use hlctrl_priv::proto::role::Role;
@@ -19,7 +24,7 @@ use hlctrl_priv::proto::docker_ops::{
     DockerContainerDetail, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
     ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
     ImagePruneResult, ImageRow, JobStartResult, OneshotParams, PruneHours, PruneMode, PsFilter,
-    VolumeDetail, VolumeLsResult,
+    VolumeDetail, VolumeLsResult, VolumeUser,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
@@ -29,9 +34,11 @@ use hlctrl_priv::proto::role::VolumeName;
 use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Dataset;
+use hlctrl_priv::proto::{ErrorKind, HelperError};
 use serde::Serialize;
+use serde_json::Value;
 
-use crate::error::{HlError, Result, holder_age};
+use crate::error::{HlError, Result, envelope, holder_age};
 use crate::fs::resolve::reject_wildcard;
 use crate::helper_update::{NodeUpdate, Plan, UpdateOpts, plan, update_node};
 use crate::inventory::Inventory;
@@ -344,19 +351,7 @@ pub async fn docker_volume_remove(
     name: &str,
     expect_project: Option<&str>,
 ) -> Result<VolumeRemoval> {
-    reject_wildcard("volume", name)?;
-    let wanted = VolumeName::parse(name).map_err(|e| HlError::InvalidInput {
-        message: e.to_string(),
-    })?;
-    let expect = match expect_project {
-        Some(p) => {
-            reject_wildcard("project", p)?;
-            Some(ProjectName::parse(p).map_err(|e| HlError::InvalidInput {
-                message: e.to_string(),
-            })?)
-        }
-        None => None,
-    };
+    let (wanted, expect) = volume_remove_names(name, expect_project)?;
     let client = node_client(runner, inv, user, node)?;
     // The project a tenant's role is confined to is the one it expects.
     let role = caller.role_for(expect.as_ref());
@@ -384,6 +379,228 @@ pub async fn docker_volume_remove(
         exists,
         residual,
     })
+}
+
+/// Whether a [`docker_volume_remove`] preflight would remove the volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeWould {
+    /// The node would take the volume.
+    Remove,
+    /// The node would refuse: [`VolumeRemovePreflight::would_refuse` says
+    /// why](VolumeRemovePreflight::would_refuse).
+    Refuse,
+}
+
+/// What removing one docker volume would do, from the read the removal is
+/// resolved from: the node's own volume listing, which is where the helper
+/// resolves the name, reads its project label and sees which containers
+/// mount it.
+///
+/// A preflight is a read. It never sends `docker.volume_remove`, opens no
+/// lock, takes no snapshot, asks the admin nothing and writes no changelog
+/// entry, so there is nothing to undo and no state left behind.
+///
+/// A refusal the real call would answer with is in
+/// [`would_refuse`](Self::would_refuse), in that refusal's own envelope, and
+/// the preflight itself is `Ok`: a preflight reports, it does not fail for
+/// the thing it is checking. What the real call refuses of the *call* stays
+/// an error: a name or project that is not valid (`invalid_input`, checked
+/// before the node is asked, exactly as the removal checks it) and a name the
+/// node does not list (`not_found`, which is what the removal answers for it).
+///
+/// The row is what `docker.volume_ls` reports. It has no mountpoint and no
+/// arbitrary labels: docker's own listing is what the removal resolves from,
+/// and a preflight adds no read of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VolumeRemovePreflight {
+    /// The node the volume was looked up on.
+    pub node: String,
+    /// The volume's name, as the node lists it.
+    pub name: String,
+    /// The volume's driver.
+    pub driver: String,
+    /// docker's own size, when the listing carried one. A preflight does not
+    /// ask docker to size the volume — that scan is slow, and the removal
+    /// does not run it — so this is present only when the node reported a
+    /// size without being asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// The `com.docker.compose.project` label, when the volume has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The `com.docker.compose.volume` label: the volume's key in the
+    /// compose file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_volume: Option<String>,
+    /// Every container that mounts the volume, running or stopped.
+    pub containers: Vec<VolumeUser>,
+    /// More containers reference the volume than were listed.
+    pub containers_truncated: bool,
+    /// No container references the volume.
+    pub orphan: bool,
+    /// `remove` when the node would take the volume, `refuse` when it would
+    /// not.
+    pub would: VolumeWould,
+    /// The refusal the real call would answer with, in its own envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_refuse: Option<Value>,
+}
+
+/// The caller's volume name and expected project as the helper's own
+/// newtypes, refused the way [`docker_volume_remove`] refuses them: a
+/// wildcard or a name docker would not accept is `invalid_input`, before any
+/// node is asked. Both edges call this before they ask the admin anything, so
+/// a call that cannot run never spends an approval.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`].
+pub fn volume_remove_names(
+    name: &str,
+    expect_project: Option<&str>,
+) -> Result<(VolumeName, Option<ProjectName>)> {
+    reject_wildcard("volume", name)?;
+    let wanted = VolumeName::parse(name).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let expect = match expect_project {
+        Some(p) => {
+            reject_wildcard("project", p)?;
+            Some(ProjectName::parse(p).map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            })?)
+        }
+        None => None,
+    };
+    Ok((wanted, expect))
+}
+
+/// The `not_found` the helper answers for a name its own `docker volume ls`
+/// does not list, so a preflight of a missing volume fails exactly as the
+/// removal does.
+fn volume_not_found(name: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("target".into(), name.into());
+    HlError::NotFound {
+        message: format!("volume {name:?} does not exist"),
+        data,
+    }
+}
+
+/// The helper's `conflict` / `project_mismatch`, judged from the label the
+/// listing reports instead of from `volume inspect`.
+fn volume_project_mismatch(node: &str, name: &str, found: Option<&str>, expect: &str) -> HlError {
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(
+            HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "volume {name} belongs to compose project {}, not {expect}",
+                    found.unwrap_or("(none)")
+                ),
+            )
+            .with("reason", "project_mismatch")
+            .with("target", name),
+        ),
+    }
+}
+
+/// The helper's `conflict` / `in_use`, naming the containers that mount the
+/// volume and, apart, the ones running.
+fn volume_in_use(node: &str, name: &str, users: &[VolumeUser]) -> HlError {
+    let containers: Vec<&str> = users.iter().map(|u| u.container.as_str()).collect();
+    let running: Vec<&str> = users
+        .iter()
+        .filter(|u| u.running)
+        .map(|u| u.container.as_str())
+        .collect();
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(
+            HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "volume {name} is referenced by containers ({}); remove those containers \
+                     first (docker keeps a volume as long as any container, stopped or running, \
+                     mounts it)",
+                    containers.join(", ")
+                ),
+            )
+            .with("reason", "in_use")
+            .with("target", name)
+            .with("containers", containers)
+            .with("running", running),
+        ),
+    }
+}
+
+/// What [`docker_volume_remove`] would do to `name` on a node: the same
+/// lookup the helper resolves the name from, and none of the removal. No
+/// `docker.volume_remove` is sent, nothing is locked, and nothing is logged.
+///
+/// The two refusals the helper makes from that same read are reported as
+/// [`would_refuse`](VolumeRemovePreflight::would_refuse), in the helper's own
+/// envelopes and in the helper's own order: the project label first, then the
+/// containers that mount the volume. What it can only learn under the lock —
+/// that the label changed between its two inspects — is not a preflight's to
+/// guess at.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name or project; [`HlError::NotFound`]
+/// for a name the node does not list; what the listing fails with otherwise.
+pub async fn docker_volume_remove_preflight(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    name: &str,
+    expect_project: Option<&str>,
+) -> Result<VolumeRemovePreflight> {
+    let (wanted, expect) = volume_remove_names(name, expect_project)?;
+    let listed = docker_volume_ls(
+        runner,
+        inv,
+        user,
+        node,
+        caller,
+        false,
+        &VolumeFilter::default(),
+    )
+    .await?;
+    let row = listed
+        .volumes
+        .iter()
+        .find(|v| v.name == wanted.as_str())
+        .ok_or_else(|| volume_not_found(name))?;
+    let mut pre = VolumeRemovePreflight {
+        node: node.to_string(),
+        name: row.name.clone(),
+        driver: row.driver.clone(),
+        size: row.size.clone(),
+        project: row.project.clone(),
+        compose_volume: row.compose_volume.clone(),
+        containers: row.containers.clone(),
+        containers_truncated: row.containers_truncated,
+        orphan: row.orphan,
+        would: VolumeWould::Remove,
+        would_refuse: None,
+    };
+    let refuse = if let Some(expect) = &expect
+        && row.project.as_deref() != Some(expect.as_str())
+    {
+        volume_project_mismatch(node, name, row.project.as_deref(), expect.as_str())
+    } else if !row.containers.is_empty() {
+        volume_in_use(node, name, &row.containers)
+    } else {
+        return Ok(pre);
+    };
+    pre.would = VolumeWould::Refuse;
+    pre.would_refuse = Some(envelope(&refuse));
+    Ok(pre)
 }
 
 /// What [`docker_exec`] runs in the container: every value already the
@@ -2180,6 +2397,192 @@ mod tests {
         assert_eq!(done.exists, None);
         assert!(done.residual.is_empty());
         assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 0);
+    }
+
+    // ---- the volume-removal preflight --------------------------------------
+    //
+    // The preflight is the removal's lookup without the removal. Every test
+    // here asserts the same about the recorded requests: no
+    // `docker.volume_remove` was sent.
+
+    /// An orphan of its project: the preflight says it would be removed and
+    /// carries the row the node lists.
+    #[tokio::test]
+    async fn volume_preflight_of_an_orphan_would_remove_it_and_never_removes() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+        ]);
+        let pre = docker_volume_remove_preflight(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            CallerRole::Admin,
+            "web_old",
+            Some("web"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pre.node, "box4");
+        assert_eq!(pre.name, "web_old");
+        assert_eq!(pre.project.as_deref(), Some("web"));
+        assert!(pre.orphan);
+        assert_eq!(pre.would, VolumeWould::Remove);
+        assert_eq!(pre.would_refuse, None);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would"], "remove");
+        assert_eq!(body["driver"], "local");
+        assert!(body.get("would_refuse").is_none(), "{body}");
+        // The listing is the only read: no size scan, and no removal.
+        let calls = h.calls_of(Method::DockerVolumeLs);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["include_size"], false);
+        assert_eq!(calls[0].params["role"], "admin");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+    }
+
+    /// A volume a container mounts — running or stopped — is the removal's own
+    /// `conflict` / `in_use`, named in the result with the containers beside
+    /// it, and the call is ok.
+    #[tokio::test]
+    async fn volume_preflight_of_an_in_use_volume_reports_the_refusal() {
+        for name in ["web_data", "web_stopped"] {
+            let h = FakeHelper::new();
+            h.with_volume_store(vec![
+                volume("web_data", Some("web"), &[("web-1", true)]),
+                volume("web_stopped", Some("web"), &[("web-old-1", false)]),
+            ]);
+            let pre = docker_volume_remove_preflight(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                CallerRole::Admin,
+                name,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pre.would, VolumeWould::Refuse);
+            let body = serde_json::to_value(&pre).unwrap();
+            assert_eq!(body["would"], "refuse");
+            assert_eq!(body["would_refuse"]["error"], "helper", "{body}");
+            assert_eq!(body["would_refuse"]["kind"], "conflict");
+            assert_eq!(body["would_refuse"]["data"]["reason"], "in_use");
+            assert_eq!(body["would_refuse"]["data"]["target"], name);
+            assert_eq!(
+                body["containers"][0]["container"],
+                if name == "web_data" {
+                    "web-1"
+                } else {
+                    "web-old-1"
+                }
+            );
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+    }
+
+    /// A label that is not the one the call expected is the removal's own
+    /// `project_mismatch`, and it is judged before the in-use check, as the
+    /// helper judges it.
+    #[tokio::test]
+    async fn volume_preflight_of_a_project_mismatch_reports_the_refusal() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![volume("api_old", Some("api"), &[])]);
+        let pre = docker_volume_remove_preflight(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            CallerRole::Admin,
+            "api_old",
+            Some("web"),
+        )
+        .await
+        .unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would"], "refuse");
+        assert_eq!(body["would_refuse"]["kind"], "conflict");
+        assert_eq!(body["would_refuse"]["data"]["reason"], "project_mismatch");
+        assert!(
+            body["would_refuse"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not web")),
+            "{body}"
+        );
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+    }
+
+    /// A name the node does not list is the removal's own `not_found`: the
+    /// preflight fails the same way, it does not report a removal.
+    #[tokio::test]
+    async fn volume_preflight_of_a_missing_volume_is_the_removals_not_found() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![volume("web_old", Some("web"), &[])]);
+        let e = docker_volume_remove_preflight(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            CallerRole::Admin,
+            "gone",
+            None,
+        )
+        .await
+        .unwrap_err();
+        match e {
+            HlError::NotFound { message, data } => {
+                assert_eq!(message, "volume \"gone\" does not exist");
+                assert_eq!(data["target"], "gone");
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+    }
+
+    /// A bad name or project is refused before the node is asked, exactly as
+    /// the removal refuses it, so a call that cannot run costs no round trip.
+    #[tokio::test]
+    async fn volume_preflight_refuses_bad_input_before_it_asks_the_node() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![volume("web_old", Some("web"), &[])]);
+        for bad in ["web_*", "-x", "", "a/b"] {
+            assert!(
+                matches!(
+                    docker_volume_remove_preflight(
+                        &h,
+                        &inv(),
+                        "hlctrl",
+                        "box4",
+                        CallerRole::Admin,
+                        bad,
+                        None,
+                    )
+                    .await,
+                    Err(HlError::InvalidInput { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(
+            matches!(
+                docker_volume_remove_preflight(
+                    &h,
+                    &inv(),
+                    "hlctrl",
+                    "box4",
+                    CallerRole::Admin,
+                    "web_old",
+                    Some("w*"),
+                )
+                .await,
+                Err(HlError::InvalidInput { .. })
+            ),
+            "a wildcard project"
+        );
+        assert!(h.calls().is_empty(), "nothing was sent to the node");
     }
 
     #[tokio::test]
