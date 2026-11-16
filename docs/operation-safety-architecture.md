@@ -814,7 +814,11 @@ that nothing established yet, read from the helper's dry run (§8.8):
 else `approval.gate.default`, else `auto`: form elicitation when the client
 declared it, else `approve_tool` when its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. Elicitation asks inside the call; a decline, a
-cancel, a missing answer or a timeout refuse the call, finally.
+cancel or an accept that does not approve refuses the call, finally. A missing
+answer or a failed ask refuses it too, except in an operator's session that
+lists `homelab_approve` (the per-call sessions): there the call is held for
+that tool instead and answers `approval_required`, exactly as the gate below
+holds it. A grant is never asked.
 `approve_tool` holds the call (in memory, bound to the caller and the MCP
 session, `pending_ttl`, used once) and answers `approval_required`; the
 flagged `homelab_approve {approval_id, summary}` replays it when the summary

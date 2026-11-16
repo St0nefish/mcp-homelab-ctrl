@@ -387,7 +387,14 @@ and disagree resolve to `required`.
   - **`elicitation`:** the call sends one form elicitation, the server's
     summary as its message and one required boolean `approve`, and waits up
     to `pending_ttl` for the answer. Only `accept` with `approve: true` runs
-    the call; anything else is `approval_declined`, final. Claude Code
+    the call. `decline`, `cancel` and an `accept` that does not approve are
+    `approval_declined`, final. A `timeout` (nobody answered in time) or a
+    `failed` ask (the prompt never reached the client) is final too, with one
+    exception in an operator's session: where the session also lists
+    `homelab_approve` (the per-call sessions), an unanswered ask is not the
+    admin's refusal, so the call is held exactly as the `approve_tool` gate
+    holds it and answers `approval_required`, audited `<answer> by
+    elicitation; held for homelab_approve` (`timeout` or `failed`). Claude Code
     interactive shows the dialog and waits; headless Claude Code declares
     elicitation but cancels it at once, and denies a flagged call before it
     reaches the server, so neither `elicitation` nor `approve_tool` can ask
@@ -555,8 +562,8 @@ and disagree resolve to `required`.
   but no snapshot), that a `reason` passed to a tool is recorded in the
   changelog so `homelab_changelog_add` is for changes no tool made, that a call
   needing approval asks the user or answers `approval_required` for
-  `homelab_approve` (listed only in `approve_tool` sessions; an
-  `approval_declined` answer, `timeout` included, means nothing ran), that one
+  `homelab_approve` (`approval_declined` means nothing ran; a timeout is held
+  for `homelab_approve` where that tool is listed), that one
   service is added, changed or removed with `homelab_service_create`,
   `homelab_service_update` and `homelab_service_remove` rather than hand-built
   file and dataset calls, and
@@ -733,14 +740,17 @@ and disagree resolve to `required`.
     release, or the `hlctrl` CLI from a workstation).
   - `approval_required` (+`data`: `approval_id`, `summary`, `gate`) — an
     operator's call needs the user's approval and the session's gate is
-    `approve_tool` (§Conventions, *Approval*). Nothing ran; the call is held.
-    Call `homelab_approve` with `data.approval_id` and `data.summary` exactly
-    as given.
+    `approve_tool`, or an elicitation in a session that also lists
+    `homelab_approve` went unanswered (§Conventions, *Approval*). Nothing
+    ran; the call is held. Call `homelab_approve` with `data.approval_id`
+    and `data.summary` exactly as given.
   - `approval_declined` (+`gate`, `answer`) — the user did not approve:
     `answer` is `declined`, `cancelled`, `no_content` (accepted without the
-    field), `not_approved` (the field false), `timeout` (no answer within
-    `pending_ttl`) or `failed` (the request could not be sent). Final: no
-    other gate is tried. Nothing ran.
+    field) or `not_approved` (the field false). Those are final in every
+    session: no other gate is tried. `timeout` (no answer within
+    `pending_ttl`) and `failed` (the request could not be sent) are final
+    too, except in a session that lists `homelab_approve`, where the call is
+    held instead and the answer is `approval_required`. Nothing ran.
   - `approval_mismatch` (+`data` for a differing summary) —
     `homelab_approve` named a held call it may not run: the summary differs
     from the server's by any byte, or the call was held for another caller
@@ -4031,7 +4041,8 @@ once the user approves it.
   `approve_tool`: its gate is `approve_tool`, or `auto` chose elicitation for
   a client in `honours_flag` and asks a summary the dialog cannot show
   whole through `approve_tool`. Anywhere else it does not exist for
-  the caller (`tool not found`).
+  the caller (`tool not found`). A call held there by an elicitation that
+  went unanswered is run here like any other held call.
 - The held call must have been made by the same caller (audit name and OAuth
   client) in the same MCP session, and `summary` must equal the server's byte
   for byte; otherwise `approval_mismatch`, and the call stays held. For a

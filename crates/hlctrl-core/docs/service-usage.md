@@ -650,7 +650,9 @@ name, judged here.
     image tag, a port or a bind inside the project asks nothing, on a service with an
     elevated item or a `build:` section too: an item the baseline holds stays
     established for you whatever else the service's definition changes. A decline is final and
-    nothing runs or is written (`approval_declined`). A write to the root `.env`, an
+    nothing runs or is written (`approval_declined`); a prompt that went unanswered is held for
+    `homelab_approve` when your session lists it (`approval_required`), and final when it does
+    not. A write to the root `.env`, an
     `env_file`, an `include` or `extends` source is not checked when written: the next
     `up` asks about what it changed.
   - **tenant:** never asked. The same items are refused (`bind_denied`, with each item),
@@ -1295,8 +1297,8 @@ document that explains it.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
-| `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
-| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
+| `approval_required` | The call needs the user's approval and is held; nothing ran. `data` has `approval_id` and `summary`. It is also the answer when an approval prompt in your session went unanswered and your session lists `homelab_approve`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
+| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. A `timeout` or `failed` is final unless your session lists `homelab_approve`: there the call is held instead and the answer is `approval_required`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
 | `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |

@@ -756,9 +756,9 @@ wrote, and unlisted fields are not thereby trusted.
 A `reason` you pass to a tool is recorded in the changelog; call homelab_changelog_add only \
 for a change no tool made.
 
-A call needing approval asks the user, or answers approval_required: then call homelab_approve \
-(listed only in `approve_tool` sessions) to run it once approved. approval_declined, timeout \
-included, means nothing ran. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
+A call needing approval asks the user, or answers approval_required: call homelab_approve \
+to run it once approved. approval_declined means nothing ran; a timeout is held for \
+homelab_approve where listed. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -31877,6 +31877,191 @@ nodes:
                         "approved by elicitation",
                     ]
                 );
+            }
+
+            /// One ask of a real call in a session that can use both gates
+            /// (D20: `auto` chose elicitation for a client in
+            /// `honours_flag`, so it also lists `homelab_approve`), held in
+            /// [`SESSION`] under whoever `fut` runs as (scope it to
+            /// [`oauth`] to match the session that later runs
+            /// `homelab_approve`); with the summaries the human was shown.
+            async fn asked_in_per_call_session<F: std::future::Future>(
+                tool: &str,
+                args: Value,
+                answers: &[Answer],
+                fut: F,
+            ) -> (F::Output, Vec<String>) {
+                let asker = Arc::new(FakeAsker::answering(answers));
+                let ctx = Arc::new(approval::CallCtx::new(
+                    asker.clone(),
+                    Some(SESSION.into()),
+                    approval::gate::SessionView {
+                        client_name: Some("claude-code".into()),
+                        form_elicitation: true,
+                    },
+                    CallToolRequestParams::new(tool.to_string())
+                        .with_arguments(args.as_object().unwrap().clone()),
+                    None,
+                ));
+                let out = approval::scope(ctx, fut).await;
+                let asked = asker.asked.lock().unwrap().clone();
+                (out, asked)
+            }
+
+            /// The fixture of a `homelab_compose_remove` call in a session
+            /// that lists `homelab_approve` and elicits: a compose server
+            /// with a store for the audit rows, and a dialog wide enough to
+            /// show that call's summary whole (so D20 keeps the ask on
+            /// elicitation).
+            async fn per_call_remove_server() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+                let (d, mut server, h) = compose_server_fixture();
+                server.store = Some(Arc::new(
+                    store::Store::open(&d.path().join("state"))
+                        .await
+                        .expect("store"),
+                ));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {gate: {elicitation_max_lines: 40}}",
+                    )
+                    .unwrap(),
+                );
+                (d, server, h)
+            }
+
+            /// A session that lists `homelab_approve` and elicits: an ask
+            /// that went unanswered (no answer in time, or no prompt at all)
+            /// is not the admin's refusal. The call is held, answers
+            /// `approval_required` as the `approve_tool` gate answers, is
+            /// audited as held for `homelab_approve`, and `homelab_approve`
+            /// then runs it once, in that session only.
+            #[tokio::test]
+            async fn an_unanswered_elicitation_is_held_for_homelab_approve() {
+                for answer in [Answer::Timeout, Answer::Failed] {
+                    let (_d, server, h) = per_call_remove_server().await;
+                    let args = json!({"service": "web", "operation": "rm"});
+                    let params: Parameters<ComposeRemoveParams> =
+                        Parameters(serde_json::from_value(args.clone()).unwrap());
+                    let (Json(out), asked) = asked_in_per_call_session(
+                        "homelab_compose_remove",
+                        args.clone(),
+                        &[answer],
+                        principal::scope(oauth("me"), server.homelab_compose_remove(params)),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}: the call was elicited");
+                    assert_eq!(out.0["error"], "approval_required", "{}", out.0);
+                    assert_eq!(out.0["data"]["gate"], "approve_tool", "{}", out.0);
+                    assert!(
+                        out.0["data"]["summary"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("every call of this tool")),
+                        "{}",
+                        out.0
+                    );
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 0, "nothing ran");
+                    let client =
+                        connect(&server, oauth("me"), Client::new("claude-code", true)).await;
+                    let ran = call(
+                        &client,
+                        approval::APPROVE_TOOL,
+                        json!({"approval_id": out.0["data"]["approval_id"],
+                               "summary": out.0["data"]["summary"]}),
+                    )
+                    .await;
+                    assert!(ran.get("error").is_none(), "{ran}");
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+                    let again = call(
+                        &client,
+                        approval::APPROVE_TOOL,
+                        json!({"approval_id": out.0["data"]["approval_id"],
+                               "summary": out.0["data"]["summary"]}),
+                    )
+                    .await;
+                    assert_eq!(again["error"], "approval_expired", "{again}");
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1, "used once");
+                    let reasons: Vec<String> = approval_rows(&server)
+                        .await
+                        .into_iter()
+                        .map(|r| r.2)
+                        .collect();
+                    assert_eq!(
+                        reasons,
+                        [
+                            format!(
+                                "{} by elicitation; held for homelab_approve",
+                                answer.as_str()
+                            ),
+                            "approved by homelab_approve".to_string(),
+                        ]
+                    );
+                    client.cancel().await.unwrap();
+                }
+            }
+
+            /// An explicit answer of the human is final in every session:
+            /// in one that lists `homelab_approve` a decline, a cancel or an
+            /// accept that does not approve ends the call, holds nothing and
+            /// runs nothing.
+            #[tokio::test]
+            async fn an_explicit_decline_is_final_where_homelab_approve_is_listed() {
+                let (_d, server, h) = per_call_remove_server().await;
+                let args = json!({"service": "web", "operation": "rm"});
+                for answer in [Answer::Declined, Answer::Cancelled, Answer::NotApproved] {
+                    let params: Parameters<ComposeRemoveParams> =
+                        serde_json::from_value(args.clone()).unwrap();
+                    let (Json(out), asked) = asked_in_per_call_session(
+                        "homelab_compose_remove",
+                        args.clone(),
+                        &[answer],
+                        server.homelab_compose_remove(params),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}");
+                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
+                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
+                }
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
+                assert_eq!(server.pending.len(), 0, "nothing held");
+                let reasons: Vec<String> = approval_rows(&server)
+                    .await
+                    .into_iter()
+                    .map(|r| r.2)
+                    .collect();
+                assert_eq!(
+                    reasons,
+                    [
+                        "declined by elicitation",
+                        "cancelled by elicitation",
+                        "not_approved by elicitation",
+                    ]
+                );
+            }
+
+            /// A session that lists no `homelab_approve` (a client outside
+            /// `honours_flag`, so elicitation is its only gate): an ask that
+            /// went unanswered is still final, and says so.
+            #[tokio::test]
+            async fn an_unanswered_elicitation_is_final_without_homelab_approve() {
+                let (_d, server, h) = compose_server_fixture();
+                let args = json!({"service": "web", "operation": "rm"});
+                for answer in [Answer::Timeout, Answer::Failed] {
+                    let params: Parameters<ComposeRemoveParams> =
+                        serde_json::from_value(args.clone()).unwrap();
+                    let (Json(out), asked) = in_asking_session(
+                        "homelab_compose_remove",
+                        &[answer],
+                        server.homelab_compose_remove(params),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}");
+                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
+                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
+                }
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
+                assert_eq!(server.pending.len(), 0, "nothing held");
             }
 
             /// A container that is not privileged asks nothing under the

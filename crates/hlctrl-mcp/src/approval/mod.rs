@@ -44,7 +44,12 @@
 //!   gate. Where `auto` chose elicitation for a client in `honours_flag`,
 //!   each ask chooses between the two (D20, [`gate::Selected::for_summary`]):
 //!   elicitation when the whole summary fits the client's dialog, else
-//!   `approve_tool`. A forced gate stays forced.
+//!   `approve_tool`. A forced gate stays forced. An elicitation that times
+//!   out or fails is not the human's refusal: in a session that lists
+//!   `homelab_approve` the call is held for it, as `approve_tool` holds it,
+//!   and answers `approval_required`. An explicit decline, cancel or
+//!   `not_approved` stays final, and so is a timeout or a failure in a
+//!   session that lists no `homelab_approve`.
 //! - **Summary mismatch:** a `homelab_approve` whose summary differs
 //!   answers `approval_mismatch` with the stored summary in its data, and
 //!   the call stays held for [`pending::MAX_MISMATCHES`] such answers; the
@@ -79,6 +84,7 @@ pub mod triggers;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hlctrl_core::HlError;
 use rmcp::model::CallToolRequestParams;
@@ -701,6 +707,16 @@ fn audit_target(
     v
 }
 
+/// What a gate hands the hold of a call waiting for `homelab_approve`: the
+/// ask it is holding, and what the audit row says made it be held.
+struct HeldFor<'a> {
+    summary: String,
+    digest: &'a str,
+    kinds: &'a [&'static str],
+    ttl: Duration,
+    reason: &'a str,
+}
+
 impl crate::HomelabServer {
     /// Write one approval audit row (nothing without a state directory;
     /// tracing logs it either way).
@@ -835,6 +851,78 @@ impl crate::HomelabServer {
         let out = deferring(fut).await?;
         self.settle_approval(principal).await?;
         Ok(out)
+    }
+
+    /// Hold the call for `homelab_approve` and build the `approval_required`
+    /// to answer with: the `approve_tool` gate's own hold, which an
+    /// elicitation that went unanswered falls back to in a session that
+    /// lists the tool. The held record is the same either way: bound to this
+    /// caller and MCP session, used once, expiring after `ttl`.
+    async fn hold_for_approve_tool(
+        &self,
+        principal: &Principal,
+        ctx: &CallCtx,
+        req: &ApprovalRequest,
+        ask: HeldFor<'_>,
+    ) -> HlError {
+        let (held, expired) = self.pending.hold(pending::Hold {
+            request: ctx.request.clone(),
+            caller: caller_key(principal),
+            session: ctx.session.clone(),
+            digest: ask.digest.to_string(),
+            summary: ask.summary.clone(),
+            tool: req.tool.clone(),
+            reasons: ask.kinds.to_vec(),
+            ttl: ask.ttl,
+        });
+        self.audit_expired(principal, expired).await;
+        let target = |id: Option<&str>| {
+            audit_target(
+                id,
+                Some(GateKind::ApproveTool),
+                &req.tool,
+                &req.op,
+                ask.digest,
+                ask.kinds,
+            )
+        };
+        match held {
+            Ok(p) => {
+                self.audit_approval(
+                    principal,
+                    &req.tool,
+                    target(Some(&p.id)),
+                    false,
+                    ask.reason.to_string(),
+                )
+                .await;
+                HlError::ApprovalRequired {
+                    approval_id: p.id,
+                    summary: ask.summary,
+                    gate: GateKind::ApproveTool.as_str(),
+                    url: None,
+                }
+            }
+            Err(pending::TooMany) => {
+                self.audit_approval(
+                    principal,
+                    &req.tool,
+                    target(None),
+                    false,
+                    "unavailable (too_many_pending)".to_string(),
+                )
+                .await;
+                HlError::ApprovalUnavailable {
+                    reason: "too_many_pending",
+                    message: format!(
+                        "this caller already holds {} calls waiting for approval; \
+                         approve them or let them expire",
+                        pending::MAX_PER_CALLER
+                    ),
+                    config: None,
+                }
+            }
+        }
     }
 
     /// Ask, once, for every reason the call gathered (its tool's `always`
@@ -996,6 +1084,35 @@ impl crate::HomelabServer {
         match gate_kind {
             GateKind::Elicitation => {
                 let answer = ctx.asker.ask(&summary, ttl).await;
+                // An ask that went unanswered, or could not be sent, is not
+                // the human's refusal. Where the session lists
+                // `homelab_approve` the call is held for it, exactly as the
+                // `approve_tool` gate holds it, and the admin answers through
+                // that tool. An explicit decline, cancel or `not_approved`
+                // stays final in every session, and so is a timeout or a
+                // failure where the session lists no `homelab_approve`.
+                if matches!(answer, elicit::Answer::Timeout | elicit::Answer::Failed)
+                    && selected.offers_approve_tool()
+                {
+                    let reason = format!(
+                        "{} by elicitation; held for homelab_approve",
+                        answer.as_str()
+                    );
+                    return Err(self
+                        .hold_for_approve_tool(
+                            principal,
+                            ctx,
+                            &req,
+                            HeldFor {
+                                summary,
+                                digest: &digest,
+                                kinds: &kinds,
+                                ttl,
+                                reason: &reason,
+                            },
+                        )
+                        .await);
+                }
                 let approved = answer == elicit::Answer::Approved;
                 let reason = if approved {
                     "approved by elicitation".to_string()
@@ -1020,59 +1137,20 @@ impl crate::HomelabServer {
                     })
                 }
             }
-            GateKind::ApproveTool => {
-                let (held, expired) = self.pending.hold(pending::Hold {
-                    request: ctx.request.clone(),
-                    caller: caller_key(principal),
-                    session: ctx.session.clone(),
-                    digest: digest.clone(),
-                    summary: summary.clone(),
-                    tool: req.tool.clone(),
-                    reasons: kinds.clone(),
-                    ttl,
-                });
-                self.audit_expired(principal, expired).await;
-                let target = |id: Option<&str>| {
-                    audit_target(id, Some(gate_kind), &req.tool, &req.op, &digest, &kinds)
-                };
-                match held {
-                    Ok(p) => {
-                        self.audit_approval(
-                            principal,
-                            &req.tool,
-                            target(Some(&p.id)),
-                            false,
-                            "approval asked (approval_required)".to_string(),
-                        )
-                        .await;
-                        Err(HlError::ApprovalRequired {
-                            approval_id: p.id,
-                            summary,
-                            gate: GateKind::ApproveTool.as_str(),
-                            url: None,
-                        })
-                    }
-                    Err(pending::TooMany) => {
-                        self.audit_approval(
-                            principal,
-                            &req.tool,
-                            target(None),
-                            false,
-                            "unavailable (too_many_pending)".to_string(),
-                        )
-                        .await;
-                        Err(HlError::ApprovalUnavailable {
-                            reason: "too_many_pending",
-                            message: format!(
-                                "this caller already holds {} calls waiting for approval; \
-                                 approve them or let them expire",
-                                pending::MAX_PER_CALLER
-                            ),
-                            config: None,
-                        })
-                    }
-                }
-            }
+            GateKind::ApproveTool => Err(self
+                .hold_for_approve_tool(
+                    principal,
+                    ctx,
+                    &req,
+                    HeldFor {
+                        summary,
+                        digest: &digest,
+                        kinds: &kinds,
+                        ttl,
+                        reason: "approval asked (approval_required)",
+                    },
+                )
+                .await),
             // Answered above, before anything is asked.
             GateKind::None => Ok(()),
             // `usable` never returns `link`.
