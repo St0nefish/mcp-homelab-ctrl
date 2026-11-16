@@ -29,10 +29,18 @@ pub const fn default_file_mode(parent_mode: u32) -> u32 {
     parent_mode & 0o666
 }
 
+/// The highest mode the helper puts on an object on a caller's behalf: the
+/// permission bits plus setgid. Setuid and sticky are an escalation or a
+/// behaviour change, not an access setting, so no caller asks for one and none
+/// arrives by inheritance either. The controller refuses them in a requested
+/// mode (`hlctrl_core::files::attrs::Mode::parse`); this is the same line, and
+/// an op that takes a mode it did not get from the request caps it here.
+pub const MAX_REQUESTED_MODE: u32 = 0o2777;
+
 /// A new directory's default mode: the parent's permission bits plus
 /// setgid; not sticky, never setuid.
 pub const fn default_dir_mode(parent_mode: u32) -> u32 {
-    parent_mode & 0o2777
+    parent_mode & MAX_REQUESTED_MODE
 }
 
 /// The ids and mode a new object gets.

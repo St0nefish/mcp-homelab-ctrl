@@ -18,6 +18,7 @@ use crate::docker::tar::{self, TarError};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
 use crate::exec::{CaptureLimits, ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
+use crate::fsops::attrs::MAX_REQUESTED_MODE;
 use crate::lock::KeySet;
 use crate::proto::docker_ops::DockerCopyIn;
 use crate::proto::docker_ops::{
@@ -1530,7 +1531,12 @@ fn copy_in(
         _ => None,
     };
     let mode = p.mode.map_or_else(
-        || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m),
+        // The mode the container holds, capped to the same line the controller
+        // holds a requested mode to (`MAX_REQUESTED_MODE`): overwriting a
+        // setuid or sticky file with bytes this call chose must not leave a
+        // setuid or sticky file behind, for a tenant or for the admin. Setgid
+        // stays, because a request may ask for it.
+        || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m & MAX_REQUESTED_MODE),
         |m| m.get(),
     );
     let uid = p.uid.or_else(|| held.map(|(_, u, _)| u)).unwrap_or(0);
@@ -1542,15 +1548,25 @@ fn copy_in(
         .map_err(HelperError::from)?
         .success()
         .map_err(HelperError::from)?;
-    let (sha256, verified) = match read_back(program, &found.id, &p.path, data.len()) {
-        Some((digest, size)) => (digest.clone(), digest == p.sha256 && size == p.size.get()),
+    // What the container gave back, or the request's own values when nothing
+    // came back to compare against. The result therefore names the file by
+    // what the read-back found, and the controller can tell "there was no
+    // read-back" from "the file that came back is another one" by whether
+    // these are the values the request declared.
+    let (sha256, size, verified) = match read_back(program, &found.id, &p.path, data.len()) {
+        Some((digest, size)) => (
+            digest.clone(),
+            size,
+            digest == p.sha256 && size == p.size.get(),
+        ),
         // Nothing came back to compare against, so nothing is confirmed. The
-        // request's own digest is all the result has to name the file by.
-        None => (p.sha256.clone(), false),
+        // request's own digest and size are all the result has to name the
+        // file by.
+        None => (p.sha256.clone(), p.size.get(), false),
     };
     Ok(CopyInResult {
         path: p.path.clone(),
-        size: p.size.get(),
+        size,
         sha256,
         verified,
         replaced,

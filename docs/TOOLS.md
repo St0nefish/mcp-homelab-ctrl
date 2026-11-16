@@ -6447,7 +6447,7 @@ is the CLI counterpart (see *CLI* below).
   before anything is sent; a mismatch is `invalid_input` and no node is
   contacted), `mode?` (three or four octal digits, at most `2777`, the same
   spelling `homelab_file_attrs` takes; default: the mode of the file that is
-  already there, or `0644` for a new file), `owner?` (`uid:gid`, both decimal
+  already there with its setuid and sticky bits dropped, or `0644` for a new file), `owner?` (`uid:gid`, both decimal
   numbers — a name is refused, because there is no `chown` inside a container to
   resolve one; default: the owner of the file that is already there, or `0:0`
   for a new file), `overwrite?` (default `false`),
@@ -6461,8 +6461,11 @@ is the CLI counterpart (see *CLI* below).
   that arrives gets the mode and the owner the file it replaces had: the helper
   reads them off the same probe that shows a file is there, so copying an app's
   `0600` config over itself neither makes it world-readable nor hands it to
-  root. A call that names either decides it. A file that is not there yet gets
-  `0644` and `0:0`.
+  root. An inherited mode is capped the way a requested one is: setuid and
+  sticky are dropped, so an overwrite never leaves a setuid or sticky file made of
+  the bytes this call chose; setgid stays, because a call may ask for it. A call
+  that names either decides it. A file that is not there yet gets `0644` and
+  `0:0`.
 - **Size limit.** At most **16777216 bytes (16 MiB) decoded** — the helper's
   own stream limit for the op. More is `invalid_input` naming both the size it
   was given and the limit. A `content_base64` text longer than what 16 MiB can
@@ -6478,9 +6481,11 @@ is the CLI counterpart (see *CLI* below).
   `docker ps -a`; only the full id it found reaches `docker cp`. For a grant,
   only the container it resolves to must be in scope.
 - **Returns:** `{ "node", "container", "path", "size", "sha256", "verified",
-  "replaced", "changelog" }`. `size` and `sha256` are of what the container
-  gave back, not of what was sent; `verified` is true only when the container
-  returned exactly those bytes when the helper read the file back, and
+  "replaced", "changelog" }`. `size` and `sha256` are the bytes the call sent,
+  which the helper confirmed by reading the file back and hashing it (a write a
+  read-back did not confirm is `verify_failed`, below, not a result); `verified`
+  is true only when the container returned exactly those bytes when the helper
+  read the file back, and
   `replaced` that a file already there was overwritten. **The content is in no
   answer, audit row or changelog entry.**
 - **Nothing is written on a refusal.** The helper reads and checks its stream
@@ -6495,17 +6500,22 @@ is the CLI counterpart (see *CLI* below).
   that answers nothing at all is an internal error — neither is ever read as an
   absent path and written over. What does mean "absent" is docker's own words
   for it (`Could not find the file … in container …`, the older `No such
-  container:path: …`, the daemon's `lstat …: no such file or directory`), never
-  a guess from a silence.
+  container:path: …`), never a guess from a silence and never a stat failure that
+  does not name the path: a daemon error about some other path must not let the
+  write replace an existing file without `overwrite`.
 - **A write that cannot be read back is not a success.** The helper reads the
   file back and hashes it; if it does not get exactly the declared bytes, the
   call is `verify_failed` with `data` `{what: "upload", reason, exists: false,
-  verified: false, node, container, path, size, sha256, replaced}` — the bytes
-  may or may not be there, and the answer says which is unknown rather than
-  claiming either. `reason` is `read_back_failed` when the container took the
-  write and then would not give the file back, and `mismatch` when it gave back
-  a different file (its `sha256` is that file's). The write is recorded: the
-  changelog entry names it with `, UNVERIFIED` and its row is in
+  verified: false, node, container, path, size, sha256, replaced, read_back_sha256?,
+  read_back_size?}` — the bytes may or may not be there, and the answer says
+  which is unknown rather than claiming either. `size` and `sha256` are what was
+  sent; `read_back_sha256` and `read_back_size` are what the container gave back,
+  when anything did. `reason` is `read_back_failed` only when the read-back
+  echoed both declared values, which is what the helper answers when nothing
+  came back at all, and `mismatch` when the file that came back is another one
+  in its digest, its size, or both. The write is recorded: the changelog entry
+  names it with `, UNVERIFIED: read-back failed` or `, UNVERIFIED: read-back
+  differs (<digest> / <size>)` and its row is in
   `data.changelog`, because a write nobody can confirm is exactly what someone
   reading the log later needs to find.
 - Mode `dynamic` by default (§Conventions, *Approval*): it carries no
@@ -6549,12 +6559,13 @@ is the CLI counterpart (see *CLI* below).
   summary, tags `docker` and `copy_in`, the node, and a body naming the
   container, the path, the size and the digest: `<container>:<path> (<n>
   bytes, sha256 <x>)` (`node_ops::copy_in_changelog_subject`), with
-  `, UNVERIFIED` on a write the container would not confirm. Every other
+  `, UNVERIFIED: read-back failed` or `, UNVERIFIED: read-back differs
+  (<digest> / <size>)` on a write the container would not confirm. Every other
   refusal is made before anything is written, and records nothing.
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
   `unreachable`, `verify_failed` (+`what`, `reason`, `exists`, `verified`,
-  `node`, `container`, `path`, `size`, `sha256`, `replaced`, `changelog`), `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
+  `node`, `container`, `path`, `size`, `sha256`, `replaced`, `read_back_sha256`, `read_back_size`, `changelog`), `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
   `target`), `helper` (kind `conflict` with `data.reason` `exists`,
   `not_a_file`, `not_running`, `changed` or `checksum_mismatch`; or
   `helper_unavailable`), and for an operator the approval codes

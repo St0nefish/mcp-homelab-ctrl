@@ -8984,7 +8984,6 @@ fn copy_in_reads_dockers_own_words_for_a_missing_file() {
     for wording in [
         "Error response from daemon: Could not find the file /etc/app.conf in container web-1",
         "Error: No such container:path: web-1:/etc/app.conf",
-        "Error response from daemon: lstat /etc/app.conf: no such file or directory",
     ] {
         fx.clear_log();
         read_fails_with(&fx, wording);
@@ -9001,6 +9000,45 @@ fn copy_in_reads_dockers_own_words_for_a_missing_file() {
             "{wording}: the probe, the write and the read-back"
         );
     }
+}
+
+/// A `lstat …: no such file or directory` is the daemon's own stat failure, and
+/// it does not say which path it failed on: it can name a layer, a temporary
+/// file, or any other path the daemon was opening. Reading it as "nothing is at
+/// the path" would let the write replace whatever is really there without
+/// `overwrite`, so the failure stands and nothing is written.
+#[test]
+fn copy_in_never_reads_an_lstat_failure_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_fails_with(
+        &fx,
+        "Error response from daemon: lstat /var/lib/docker/overlay2/abc/merged/etc/app.conf: no such file or directory",
+    );
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "the probe was all docker saw: nothing was written over a path it would not read"
+    );
 }
 
 /// Overwriting a file keeps the mode and the owner the container already had,
@@ -9050,6 +9088,52 @@ fn copy_in_keeps_the_replaced_files_mode_and_owner() {
     assert_eq!(ok(&r)["replaced"], true, "{r}");
     let entry = tar::read_one(&uploaded(&fx)).unwrap();
     assert_eq!((entry.mode, entry.uid, entry.gid), (0o640, 7, 8));
+}
+
+/// What is inherited is capped the way a requested mode is: the permission bits
+/// plus setgid, never setuid or sticky. Overwriting a setuid program with bytes
+/// this call chose would otherwise leave a setuid program made of those bytes,
+/// which is an escalation for a tenant and not what an overwrite means. A
+/// request that names its own mode still decides (the test above), and the
+/// request's own cap is the controller's (`files::attrs::Mode::parse`).
+#[test]
+fn copy_in_drops_setuid_and_sticky_from_an_inherited_mode() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    for (held, kept) in [
+        (0o4755, 0o755),  // setuid goes
+        (0o1777, 0o777),  // sticky goes
+        (0o2750, 0o2750), // setgid stays: a request may ask for it
+        (0o600, 0o600),   // an ordinary mode is untouched
+    ] {
+        fx.clear_log();
+        existing(
+            &fx,
+            &tar::write_one("app.conf", b"what was there", held, 1000, 1000, 0).unwrap(),
+        );
+        let r = copy_in(
+            &fx,
+            copy_params_with(
+                "web-1",
+                "/etc/app.conf",
+                COPY_BODY,
+                json!({"overwrite": true}),
+            ),
+            COPY_BODY,
+        );
+        assert_eq!(ok(&r)["replaced"], true, "{held:o}: {r}");
+        let entry = tar::read_one(&uploaded(&fx)).unwrap();
+        assert_eq!(entry.mode, kept, "the header inherits {held:o} as {kept:o}");
+        assert_eq!(
+            (entry.uid, entry.gid),
+            (1000, 1000),
+            "the owner is inherited whole"
+        );
+        assert_eq!(entry.data, COPY_BODY, "the bytes are the ones sent");
+    }
 }
 
 /// The probe stops at the header however the bytes arrive. A first read of

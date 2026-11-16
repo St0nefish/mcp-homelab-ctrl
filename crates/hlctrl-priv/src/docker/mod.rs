@@ -88,11 +88,13 @@ pub fn says_not_found(c: &Captured) -> bool {
 ///
 /// - `Error response from daemon: Could not find the file <path> in container
 ///   <id>`, what a current client prints for `docker cp <id>:<missing> -`;
-/// - `Error: No such container:path: <id>:<path>`, what older ones print;
-/// - the daemon's own stat failure, `lstat <path>: no such file or directory`,
-///   which some versions print on its own. That one is an assumption: it is not
-///   re-checked against a live daemon here, and it is matched only alongside
-///   the two wordings this suite does print.
+/// - `Error: No such container:path: <id>:<path>`, what older ones print.
+///
+/// Both wordings are docker's own refusal of a read of a path that is not
+/// there. Anything else stays a failure: a daemon or storage error that
+/// happens to mention some other path must not be read as "nothing is here",
+/// because a probe that says absent lets the write replace whatever is really
+/// at the path without `overwrite`.
 ///
 /// [`says_not_found`] is deliberately not widened: its other callers ask about
 /// a container, an object or an image, and a path-level wording must not
@@ -104,7 +106,6 @@ pub fn says_path_absent(c: &Captured) -> bool {
     says_not_found(c)
         || (t.contains("Could not find the file") && t.contains(" in container"))
         || t.contains("No such container:path")
-        || (t.contains("lstat ") && t.contains("no such file or directory"))
 }
 
 fn not_found(target: &str, what: &str) -> HelperError {

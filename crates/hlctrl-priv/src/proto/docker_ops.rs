@@ -1704,7 +1704,9 @@ pub struct CopyInParams {
     pub size: CopyInSize,
     /// The sha256 of those bytes: the stream must hash to this.
     pub sha256: Sha256Hex,
-    /// The mode to give the file; absent asks the helper's default.
+    /// The mode to give the file; absent asks the helper's default. Over a
+    /// file that is already there, the default is that file's own permission
+    /// bits with setuid and sticky dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<CopyInMode>,
     /// The owner uid to give the file; absent asks the helper's default.
@@ -1725,7 +1727,8 @@ pub struct CopyInParams {
 pub struct CopyInResult {
     /// The path the file was written to, as the request named it.
     pub path: ContainerPath,
-    /// The bytes written.
+    /// The bytes the container gave back — the request's own size when
+    /// nothing came back to read.
     pub size: u64,
     /// The sha256 of what the container holds at `path`.
     pub sha256: Sha256Hex,

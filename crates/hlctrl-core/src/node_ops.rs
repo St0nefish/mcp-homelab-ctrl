@@ -1730,6 +1730,15 @@ pub fn copy_in_owner(owner: &str) -> Result<(Option<u32>, Option<u32>)> {
     Ok((Some(number(uid)?), Some(number(gid)?)))
 }
 
+/// What a copy-in's read-back came back with: the digest and the size of the
+/// file the container gave back, which on a confirmed write are the ones the
+/// request declared.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CopyInReadBack {
+    pub sha256: String,
+    pub size: u64,
+}
+
 /// What a [`docker_copy_in`] wrote, as the container gave it back.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CopyInOutcome {
@@ -1739,15 +1748,21 @@ pub struct CopyInOutcome {
     pub container: String,
     /// The path the file was written to, as the request named it.
     pub path: String,
-    /// The bytes written.
+    /// The bytes written: what the request declared and sent.
     pub size: u64,
-    /// The sha256 of what the container holds at `path`.
+    /// The sha256 the request declared and sent.
     pub sha256: String,
     /// Always true here: a write the container would not read back is an
     /// error, not a result ([`HlError::VerifyFailed`]).
     pub verified: bool,
     /// Whether a file that was already there was replaced.
     pub replaced: bool,
+    /// What the container gave back, or `None` when it gave nothing back. The
+    /// helper echoes the declared digest and size when no read-back came
+    /// back, so these matching [`Self::sha256`] and [`Self::size`] is the
+    /// difference between "nothing confirmed it" and "the file there is
+    /// another one".
+    pub read_back: Option<CopyInReadBack>,
 }
 
 /// Why a copy-in's write was not confirmed. The helper answers `verified:
@@ -1771,12 +1786,31 @@ impl CopyInUnverified {
 }
 
 impl CopyInOutcome {
+    /// Which kind of unverified this write is, or `None` when the container
+    /// confirmed it. The helper echoes the declared digest and the declared
+    /// size when no read-back came back at all, so a write is
+    /// [`CopyInUnverified::ReadBackFailed`] only when both of them match what
+    /// was sent: anything that came back different — in its digest, in its
+    /// size, or in both — is a [`CopyInUnverified::Mismatch`].
+    fn kind(&self) -> Option<CopyInUnverified> {
+        if self.verified {
+            return None;
+        }
+        match &self.read_back {
+            Some(got) if got.sha256 != self.sha256 || got.size != self.size => {
+                Some(CopyInUnverified::Mismatch)
+            }
+            _ => Some(CopyInUnverified::ReadBackFailed),
+        }
+    }
+
     /// The refusal of a write the container would not confirm. `data` carries
     /// `reason` (which of the two failures it was), `exists: false`,
-    /// `verified: false` and every name the call used, so the caller can say
-    /// what it cannot confirm without re-reading its own request — and so
-    /// [`unverified_copy_in`] can find the write again on the other side of
-    /// the error.
+    /// `verified: false`, what the read-back gave back when there was one
+    /// (`read_back_sha256`, `read_back_size`) and every name the call used, so
+    /// the caller can say what it cannot confirm without re-reading its own
+    /// request — and so [`unverified_copy_in`] can find the write again on the
+    /// other side of the error.
     fn verify_failed(&self, why: CopyInUnverified) -> HlError {
         let mut data = crate::error::ErrorData::new();
         data.insert("what".into(), "upload".into());
@@ -1789,6 +1823,10 @@ impl CopyInOutcome {
         data.insert("size".into(), self.size.into());
         data.insert("sha256".into(), self.sha256.clone().into());
         data.insert("replaced".into(), self.replaced.into());
+        if let Some(got) = &self.read_back {
+            data.insert("read_back_sha256".into(), got.sha256.clone().into());
+            data.insert("read_back_size".into(), got.size.into());
+        }
         HlError::VerifyFailed {
             message: match why {
                 CopyInUnverified::ReadBackFailed => format!(
@@ -1796,11 +1834,18 @@ impl CopyInOutcome {
                      nothing confirms the bytes arrived",
                     self.container, self.path
                 ),
-                CopyInUnverified::Mismatch => format!(
-                    "container {} gave back a different file than the {} bytes it was sent for {}; \
-                     what it holds now is sha256 {}",
-                    self.container, self.size, self.path, self.sha256
-                ),
+                CopyInUnverified::Mismatch => match &self.read_back {
+                    Some(got) => format!(
+                        "container {} gave back a different file than the {} bytes it was sent \
+                         for {}; what it gave back is {} bytes at sha256 {}",
+                        self.container, self.size, self.path, got.size, got.sha256
+                    ),
+                    None => format!(
+                        "container {} gave back a different file than the {} bytes it was sent \
+                         for {}",
+                        self.container, self.size, self.path
+                    ),
+                },
             },
             data,
         }
@@ -1816,6 +1861,16 @@ pub fn unverified_copy_in(e: &HlError) -> Option<CopyInOutcome> {
         return None;
     };
     let text = |key: &str| data.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let read_back = match (
+        data.get("read_back_sha256").and_then(|v| v.as_str()),
+        data.get("read_back_size").and_then(|v| v.as_u64()),
+    ) {
+        (Some(sha256), Some(size)) => Some(CopyInReadBack {
+            sha256: sha256.to_string(),
+            size,
+        }),
+        _ => None,
+    };
     Some(CopyInOutcome {
         node: text("node")?,
         container: text("container")?,
@@ -1824,6 +1879,7 @@ pub fn unverified_copy_in(e: &HlError) -> Option<CopyInOutcome> {
         sha256: text("sha256")?,
         verified: false,
         replaced: data.get("replaced").and_then(serde_json::Value::as_bool)?,
+        read_back,
     })
 }
 
@@ -1862,6 +1918,7 @@ pub async fn docker_copy_in(
 ) -> Result<CopyInOutcome> {
     let client = node_client(runner, inv, user, node)?;
     let declared = req.sha256.as_str().to_string();
+    let declared_size = req.size.get();
     let params = CopyInParams {
         container: container.clone(),
         path: req.path,
@@ -1878,20 +1935,20 @@ pub async fn docker_copy_in(
         node: node.to_string(),
         container: container.as_str().to_string(),
         path: r.path.as_str().to_string(),
-        size: r.size,
-        sha256: r.sha256.as_str().to_string(),
+        size: declared_size,
+        sha256: declared,
         verified: r.verified,
         replaced: r.replaced,
+        // What the container gave back. The helper answers with the declared
+        // digest and size when nothing came back, so an unverified write whose
+        // read-back is the pair that was sent is "nothing confirmed it", and
+        // any other pair is a file that came back different.
+        read_back: Some(CopyInReadBack {
+            sha256: r.sha256.as_str().to_string(),
+            size: r.size,
+        }),
     };
-    if !out.verified {
-        // The helper reports the digest it read back, so the declared one
-        // comes back only when there was no read-back to speak of: a file that
-        // came back different carries that file's digest.
-        let why = if out.sha256 == declared {
-            CopyInUnverified::ReadBackFailed
-        } else {
-            CopyInUnverified::Mismatch
-        };
+    if let Some(why) = out.kind() {
         return Err(out.verify_failed(why));
     }
     Ok(out)
@@ -1916,17 +1973,28 @@ pub fn copy_in_response_body(
 }
 
 /// The body of a copy-in's changelog entry: `<container>:<path> (<n> bytes,
-/// sha256 <x>)`, with `, UNVERIFIED` on a write the container would not
-/// confirm. Never the content: the changelog is a git repository, and a
-/// file put into a container is often one that holds a secret.
+/// sha256 <x>)`, where the size and the digest are what the request sent. A
+/// write the container would not confirm says which kind of unverified it was
+/// in the same row: `, UNVERIFIED: read-back failed` when nothing came back to
+/// compare, `, UNVERIFIED: read-back differs (<digest> / <size>)` when the
+/// file that came back is another one. Never the content: the changelog is a
+/// git repository, and a file put into a container is often one that holds a
+/// secret.
 pub fn copy_in_changelog_subject(out: &CopyInOutcome) -> String {
+    let mark = match out.kind() {
+        None => String::new(),
+        Some(CopyInUnverified::ReadBackFailed) => ", UNVERIFIED: read-back failed".to_string(),
+        Some(CopyInUnverified::Mismatch) => match &out.read_back {
+            Some(got) => format!(
+                ", UNVERIFIED: read-back differs ({} / {})",
+                got.sha256, got.size
+            ),
+            None => ", UNVERIFIED: read-back differs".to_string(),
+        },
+    };
     format!(
-        "{}:{} ({} bytes, sha256 {}){}",
-        out.container,
-        out.path,
-        out.size,
-        out.sha256,
-        if out.verified { "" } else { ", UNVERIFIED" }
+        "{}:{} ({} bytes, sha256 {}{})",
+        out.container, out.path, out.size, out.sha256, mark
     )
 }
 
@@ -4455,7 +4523,8 @@ mod tests {
     }
 
     /// The changelog entry names the container, the path, the size and the
-    /// digest — never a byte of the content.
+    /// digest — never a byte of the content — and says which kind of unverified
+    /// a write it could not confirm was.
     #[test]
     fn copy_in_changelog_subject_never_names_the_content() {
         let out = CopyInOutcome {
@@ -4466,6 +4535,10 @@ mod tests {
             sha256: Sha256Hex::of(b"hunter2 secret").to_string(),
             verified: true,
             replaced: true,
+            read_back: Some(CopyInReadBack {
+                sha256: Sha256Hex::of(b"hunter2 secret").to_string(),
+                size: 12,
+            }),
         };
         let subject = copy_in_changelog_subject(&out);
         assert_eq!(
@@ -4477,13 +4550,60 @@ mod tests {
         );
         assert!(!subject.contains("hunter2"), "{subject}");
 
-        // A write the container would not confirm says so in the entry.
+        // Nothing came back to compare against: the row says the read-back
+        // failed, and names no other digest.
         let out = CopyInOutcome {
             verified: false,
-            ..out
+            read_back: Some(CopyInReadBack {
+                sha256: Sha256Hex::of(b"hunter2 secret").to_string(),
+                size: 12,
+            }),
+            ..out.clone()
         };
         let subject = copy_in_changelog_subject(&out);
-        assert!(subject.ends_with(", UNVERIFIED"), "{subject}");
+        assert!(
+            subject.ends_with(", UNVERIFIED: read-back failed)"),
+            "{subject}"
+        );
+        assert!(!subject.contains("hunter2"), "{subject}");
+        // The same, with no read-back at all behind it.
+        let no_read_back = CopyInOutcome {
+            read_back: None,
+            ..out.clone()
+        };
+        assert_eq!(
+            copy_in_changelog_subject(&no_read_back),
+            copy_in_changelog_subject(&out)
+        );
+
+        // The file that came back is another one: the row names its digest and
+        // its size, which is what the audit trail needs to say what the
+        // container holds now.
+        let out = CopyInOutcome {
+            verified: false,
+            read_back: Some(CopyInReadBack {
+                sha256: Sha256Hex::of(b"what came back").to_string(),
+                size: 7,
+            }),
+            ..out.clone()
+        };
+        let subject = copy_in_changelog_subject(&out);
+        assert!(
+            subject.ends_with(&format!(
+                ", UNVERIFIED: read-back differs ({} / 7))",
+                Sha256Hex::of(b"what came back").as_str()
+            )),
+            "{subject}"
+        );
+        assert!(
+            subject.starts_with(&format!(
+                "app-web-1:/etc/app.conf (12 bytes, sha256 {}",
+                Sha256Hex::of(b"hunter2 secret").as_str()
+            )),
+            "{subject}"
+        );
+        assert!(!subject.contains("hunter2 secret"), "{subject}");
+        assert!(!subject.contains("what came back"), "{subject}");
     }
 
     /// The stream the helper is sent is the file, and it is declared by the
@@ -4632,7 +4752,14 @@ mod tests {
                 .unwrap()
                 .contains("would not give the file back")
         );
-        assert!(unverified_copy_in(&e).is_some(), "{body}");
+        let out = unverified_copy_in(&e).expect("the write behind the error");
+        assert_eq!(
+            copy_in_changelog_subject(&out),
+            format!(
+                "app-web-1:/etc/app.conf (3 bytes, sha256 {}, UNVERIFIED: read-back failed)",
+                Sha256Hex::of(b"abc").as_str()
+            )
+        );
 
         // The read-back came back a different file, and its digest is that
         // file's, not the one that was sent.
@@ -4657,12 +4784,28 @@ mod tests {
         let body = crate::error::envelope(&e);
         assert_eq!(body["data"]["reason"], "mismatch", "{body}");
         assert_eq!(body["data"]["replaced"], true, "{body}");
+        // The row names what was sent, and the differs clause what came back.
         assert_eq!(
             body["data"]["sha256"],
+            Sha256Hex::of(b"abc").as_str(),
+            "{body}"
+        );
+        assert_eq!(
+            body["data"]["read_back_sha256"],
             Sha256Hex::of(b"something else").as_str(),
             "{body}"
         );
+        assert_eq!(body["data"]["read_back_size"], 3, "{body}");
         assert!(body["message"].as_str().unwrap().contains("different file"));
+        let out = unverified_copy_in(&e).expect("the write behind the error");
+        assert_eq!(
+            copy_in_changelog_subject(&out),
+            format!(
+                "app-web-1:/etc/app.conf (3 bytes, sha256 {}, UNVERIFIED: read-back differs ({} / 3))",
+                Sha256Hex::of(b"abc").as_str(),
+                Sha256Hex::of(b"something else").as_str()
+            )
+        );
 
         // Anything else is not a write that cannot be confirmed.
         assert!(
@@ -4670,6 +4813,48 @@ mod tests {
                 message: "no".into()
             })
             .is_none()
+        );
+    }
+
+    /// The helper echoes the declared digest *and* the declared size when no
+    /// read-back came back, so a read-back that matches on the digest and not
+    /// on the size is a file that came back different — not the absence of a
+    /// read-back, which is the other thing `verified: false` means.
+    #[tokio::test]
+    async fn a_read_back_of_the_right_digest_and_the_wrong_size_is_a_mismatch() {
+        let h = FakeHelper::new();
+        h.on::<DockerCopyIn, _>(|_| {
+            let mut r = copy_in_result(false);
+            r.size = 9;
+            Ok(r)
+        });
+        let e = docker_copy_in(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            ContainerRef::parse("app-web-1").unwrap(),
+            copy_req(b"abc"),
+            b"abc",
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["data"]["reason"], "mismatch", "{body}");
+        assert_eq!(body["data"]["size"], 3, "{body}");
+        assert_eq!(body["data"]["read_back_size"], 9, "{body}");
+        assert_eq!(
+            body["data"]["sha256"],
+            body["data"]["read_back_sha256"].as_str().unwrap(),
+            "the digest is the one that was sent: {body}"
+        );
+        let out = unverified_copy_in(&e).expect("the write behind the error");
+        assert_eq!((out.size, out.read_back.as_ref().unwrap().size), (3, 9));
+        let subject = copy_in_changelog_subject(&out);
+        assert!(
+            subject.contains("UNVERIFIED: read-back differs") && subject.ends_with("/ 9))"),
+            "{subject}"
         );
     }
 
