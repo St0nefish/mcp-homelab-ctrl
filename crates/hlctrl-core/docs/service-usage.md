@@ -286,7 +286,10 @@ name, judged here.
 - `homelab_secret_delete` removes a whole secret file (`name`), or with `key` one key's
   line of an env file, after a `pre-` snapshot under the project lock; that snapshot is
   the only way back. Delete the delivery in the compose file first (or with it), then
-  recreate the service. A missing secret or key is `not_found`.
+  recreate the service. A missing secret or key is `not_found`. It reads the node
+  back and answers `exists` (`key_present` for a key): `false` once the node no
+  longer has the file, or the key, `null` when the listing failed, and the call
+  is `verify_failed` when the secret is somehow still there.
   - **Admin session:** every delete asks the user first by default (the owner's
     `approval.triggers.secret_delete`); nothing else needs setting up.
   - **Tenant (grant token):** a delete runs unasked inside the projects the grant
@@ -620,6 +623,10 @@ name, judged here.
     the link; what it points at is untouched.
   - **tenant:** not available (`forbidden_by_grant`): remove files one at a time and
     directories once they are empty.
+- A removal reads the node back and answers `exists`: `false` once the node no
+  longer has the path, `null` when the re-stat itself failed (the removal still
+  succeeded). A path that is somehow still there is `verify_failed`, not a
+  result. Both callers get the same field, and `hlctrl file-remove` prints it.
 - Pass `reason` where the tool accepts it; it is recorded in the changelog.
   - **admin:** a reason is optional unless the server's policy asks for one.
   - **tenant:** every change needs a non-empty `reason` (`reason_required`).
@@ -1273,6 +1280,7 @@ document that explains it.
 | `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. | Same. |
 | `ambiguous` | The project exists on several nodes or directories. | Pass `node`, or fix the duplicate name. | Same. |
 | `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. | Same. |
+| `verify_failed` | A removal reported success and the state read back from the node afterwards found the target still there. `data` names the target (`path`, `name`, `key` or `snapshot`) and carries `exists: true`. Nothing was retried. | Re-read the target (`homelab_file_list`, `homelab_secret_list`, the snapshot listing) and report what you found; do not assume the removal happened. The pre-removal snapshot it would have named still stands. | Same. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. | Same. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |

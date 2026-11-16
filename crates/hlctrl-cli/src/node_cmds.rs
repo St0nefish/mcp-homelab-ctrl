@@ -2942,7 +2942,7 @@ async fn execute_datasets(
             let (mgr, node) =
                 btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
-            let subvolume_id = mgr.destroy_snapshot(&snapshot).await?;
+            let (subvolume_id, exists) = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -2960,6 +2960,7 @@ async fn execute_datasets(
                 "snapshot": snapshot.to_string(),
                 "subvolume_id": subvolume_id,
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -3018,7 +3019,7 @@ async fn execute_datasets(
             )
             .await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
-            mgr.destroy_snapshot(&snapshot).await?;
+            let exists = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -3034,6 +3035,7 @@ async fn execute_datasets(
                 "node": node,
                 "snapshot": snapshot.to_string(),
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -3685,6 +3687,11 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
         body["after"] = json!(change.after);
     }
     body["snapshot"] = json!(change.snapshot);
+    // The read-back after a removal (`false`, or `null` when the node could
+    // not be asked); a rename and a create read nothing back and carry none.
+    if let Some(exists) = change.exists_field() {
+        body["exists"] = exists;
+    }
     body
 }
 
@@ -4956,6 +4963,12 @@ mod tests {
     async fn the_confirmation_is_asked_for_the_target() {
         let h = zfs_helper();
         h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![],
+                hidden: 0,
+            })
+        });
         let asked = AtomicUsize::new(0);
         let confirm = |target: &str| {
             assert_eq!(target, "pool/app@pre-a");
@@ -4966,6 +4979,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["destroyed"], true);
+        // The read-back: the dataset's snapshot list no longer shows it.
+        assert_eq!(out["exists"], false, "{out}");
         assert_eq!(asked.load(SeqCst), 1);
         run_cmd(
             &h,
@@ -4974,6 +4989,55 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The destroy reported success and the dataset's list still shows the
+    /// snapshot: `verify_failed`, naming it.
+    #[tokio::test]
+    async fn snapshot_destroy_reports_verify_failed_when_the_list_still_shows_it() {
+        let h = zfs_helper();
+        h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![row("pool/app@pre-a", 1)],
+                hidden: 0,
+            })
+        });
+        let e = run_cmd(
+            &h,
+            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::VerifyFailed { .. }), "{e:?}");
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["snapshot"], "pool/app@pre-a");
+        assert_eq!(body["data"]["exists"], true);
+    }
+
+    /// A list the node could not answer is not the destroy's failure: the
+    /// snapshot is destroyed as far as the node said, and `exists` is null.
+    #[tokio::test]
+    async fn snapshot_destroy_reports_exists_null_when_the_list_fails() {
+        let h = zfs_helper();
+        h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Err(hlctrl_core::priv_client::proto::HelperError::new(
+                hlctrl_core::priv_client::proto::ErrorKind::Internal,
+                "zfs died",
+            ))
+        });
+        let out = run_cmd(
+            &h,
+            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["destroyed"], true);
+        assert!(out["exists"].is_null(), "{out}");
     }
 
     #[tokio::test]
@@ -5629,6 +5693,9 @@ mod tests {
                 after: None,
             })
         });
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::PathStat, _>(|_| {
+            Err(HelperError::new(ErrorKind::NotFound, "no such file"))
+        });
         let out = run_file_cmd(
             &h,
             &inv,
@@ -5642,6 +5709,8 @@ mod tests {
         .unwrap();
         assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
         assert_eq!(out["before"]["mode"], "0644");
+        // The read-back: the node no longer has the path.
+        assert_eq!(out["exists"], false, "{out}");
         assert_eq!(h.sessions().len(), 1);
         assert_eq!(h.sessions()[0].params.holder.op, "file.remove");
         assert!(matches!(
@@ -5697,6 +5766,68 @@ mod tests {
         assert!(matches!(hl(&e), HlError::Locked { .. }), "{e:?}");
     }
 
+    // ---- the read-back after a removal -------------------------------------
+    //
+    // The removal says what the node did; the read-back says whether the
+    // thing is gone. The MCP tool and this command render the same `exists`,
+    // from the same shared code, so neither caller can lose it.
+
+    #[tokio::test]
+    async fn file_remove_reports_verify_failed_when_the_path_is_still_there() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat()));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-remove", "myapp", "--path", "conf/a.yml", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        match hl(&e) {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains("conf/a.yml"), "{message}");
+                assert_eq!(data["what"], "path");
+                assert_eq!(data["exists"], true);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The CLI's own error body keeps the code and the read-back.
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["exists"], true);
+    }
+
+    /// A read-back the node could not answer is not the removal's failure: the
+    /// file is gone as far as the node said, and `exists` is null.
+    #[tokio::test]
+    async fn file_remove_reports_exists_null_when_the_read_back_fails() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["file-remove", "myapp", "--path", "conf/a.yml", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out["exists"].is_null(), "{out}");
+    }
     #[tokio::test]
     async fn dir_create_sends_the_attrs_and_reports_created() {
         use hlctrl_core::priv_client::proto::fs_ops::{DirCreate, DirCreateResult};
@@ -6623,7 +6754,8 @@ mod tests {
             &["dataset-inherit", "pool/app", "atime", "-y"],
             &["dataset-share", "pool/app"],
             &["dataset-rollback", "pool/app@pre-a", "-y"],
-            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            // A snapshot the listing no longer shows once destroyed.
+            &["snapshot-destroy", "pool/app@pre-b", "-y"],
             &["docker-image-prune", "box4", "-y"],
         ];
         for args in cases {
@@ -7829,13 +7961,36 @@ mod tests {
     #[tokio::test]
     async fn secret_delete_removes_one_key_under_the_lock_and_asks_nothing() {
         use hlctrl_core::priv_client::proto::fs_ops::{
-            SecretDelete, SecretEnvKeys, SecretEnvKeysResult,
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretInfo, SecretKeyLen, SecretKind,
+            SecretList, SecretListResult,
         };
         use hlctrl_core::priv_client::proto::types::Mutated;
         let (h, inv) = file_helper();
         h.on::<SecretEnvKeys, _>(|_| {
             Ok(SecretEnvKeysResult {
                 keys: vec!["A".into(), "B".into()],
+            })
+        });
+        // What the listing answers after the delete: the file, without the key.
+        h.on::<SecretList, _>(|_| {
+            Ok(SecretListResult {
+                entries: vec![SecretInfo {
+                    name: "app.env".into(),
+                    kind: SecretKind::Env,
+                    size: 6,
+                    mtime_ns: 0,
+                    uid: 1,
+                    gid: 1,
+                    owner: None,
+                    group: None,
+                    mode: 0o100600,
+                    value_len: None,
+                    keys: Some(vec![SecretKeyLen {
+                        key: "A".into(),
+                        value_len: Some(1),
+                    }]),
+                    keys_error: None,
+                }],
             })
         });
         h.on::<SecretDelete, _>(|p| {
@@ -7867,6 +8022,8 @@ mod tests {
         assert_eq!(out["key"], "B");
         assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
         assert!(out["size"].is_u64(), "{out}");
+        // The read-back: the project's secret listing no longer shows the key.
+        assert_eq!(out["key_present"], false, "{out}");
         assert_eq!(h.sessions().len(), 1);
         assert_eq!(h.sessions()[0].params.holder.op, "secret.delete");
         let delete = &h.calls_of(hlctrl_core::priv_client::proto::Method::SecretDelete)[0];
@@ -7918,6 +8075,127 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(h.calls().len(), before);
+    }
+
+    /// The delete reported success and the listing still shows the key:
+    /// `verify_failed`, naming the file and the key. The listing is the one
+    /// `hlctrl secrets` shows, and it is read for either caller.
+    #[tokio::test]
+    async fn secret_delete_reports_verify_failed_when_the_listing_still_shows_the_key() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretInfo, SecretKeyLen, SecretKind,
+            SecretList, SecretListResult,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let (h, inv) = file_helper();
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        h.on::<SecretDelete, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        h.on::<SecretList, _>(|_| {
+            Ok(SecretListResult {
+                entries: vec![SecretInfo {
+                    name: "app.env".into(),
+                    kind: SecretKind::Env,
+                    size: 12,
+                    mtime_ns: 0,
+                    uid: 1,
+                    gid: 1,
+                    owner: None,
+                    group: None,
+                    mode: 0o100600,
+                    value_len: None,
+                    keys: Some(vec![
+                        SecretKeyLen {
+                            key: "A".into(),
+                            value_len: Some(1),
+                        },
+                        SecretKeyLen {
+                            key: "B".into(),
+                            value_len: Some(1),
+                        },
+                    ]),
+                    keys_error: None,
+                }],
+            })
+        });
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::VerifyFailed { .. }), "{e:?}");
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["what"], "secret key");
+        assert_eq!(body["data"]["key"], "B");
+        assert_eq!(body["data"]["key_present"], true);
+    }
+
+    /// A listing the node could not answer is not the delete's failure: the
+    /// key is gone as far as the node said, and `key_present` is null.
+    #[tokio::test]
+    async fn secret_delete_reports_null_when_the_listing_cannot_be_read() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretList,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let (h, inv) = file_helper();
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        h.on::<SecretDelete, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        h.on::<SecretList, _>(|_| {
+            Err(hlctrl_core::priv_client::proto::HelperError::new(
+                hlctrl_core::priv_client::proto::ErrorKind::Internal,
+                "helper died",
+            ))
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out["key_present"].is_null(), "{out}");
+        assert!(out.get("exists").is_none(), "{out}");
     }
 
     #[tokio::test]

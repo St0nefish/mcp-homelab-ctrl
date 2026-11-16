@@ -2839,7 +2839,40 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
     if let Ok(s) = serde_json::to_string_pretty(v) {
         let _ = writeln!(out, "{s}");
     }
+    // A removal that read the node's state back afterwards (`file-remove`,
+    // `dir-remove`, `secret-delete`, `snapshot-destroy`) says so in a line of
+    // its own, so the operator does not have to pick it out of the body above.
+    if let Some(line) = post_state_line(v) {
+        out.push_str(&line);
+    }
     out
+}
+
+/// The read-back line of a removal report: what the node said when the tool
+/// looked again after the removal. `None` when the report carries no
+/// read-back (a rename, a create, or any other command).
+///
+/// A body whose read-back could not be answered is not a failure — the
+/// removal happened, the node just did not confirm it — so it is said plainly
+/// rather than as a warning.
+fn post_state_line(v: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let mut out = String::new();
+    // A secret key removal answers about the key; the rest about the file,
+    // the path or the snapshot.
+    match v.get("key_present") {
+        Some(Value::Bool(false)) => out.push_str("  gone: the secret file no longer sets it\n"),
+        Some(Value::Bool(true)) => out.push_str("  WARNING: the secret file still sets it\n"),
+        Some(_) => out.push_str("  (whether the key survived could not be read back)\n"),
+        None => {}
+    }
+    match v.get("exists") {
+        Some(Value::Bool(false)) => out.push_str("  gone: the node no longer has it\n"),
+        Some(Value::Bool(true)) => out.push_str("  WARNING: the node still has it\n"),
+        Some(_) => out.push_str("  (its state could not be read back)\n"),
+        None => {}
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
@@ -2914,6 +2947,37 @@ mod tests {
         let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
             "origin": "seed", "project_items": [], "services": {}});
         assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
+
+    /// A removal report says in one line what the node answered when the tool
+    /// looked again after it. A report with no read-back (a rename, a create,
+    /// any other command) says nothing, and a baseline report — which has an
+    /// `exists` of its own, meaning something else — renders its own line.
+    #[test]
+    fn a_removal_report_states_its_read_back() {
+        assert!(post_state_line(&serde_json::json!({"path": "/a"})).is_none());
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": false})).unwrap(),
+            "  gone: the node no longer has it\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": true})).unwrap(),
+            "  WARNING: the node still has it\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": null})).unwrap(),
+            "  (its state could not be read back)\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"key_present": false})).unwrap(),
+            "  gone: the secret file no longer sets it\n"
+        );
+        // The whole body carries it, beside the body itself.
+        let shown = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "snapshot": "pool/app@pre-a", "destroyed": true, "exists": false
+        }));
+        assert!(shown.contains("\"exists\": false"), "{shown}");
+        assert!(shown.contains("gone: the node no longer has it"), "{shown}");
     }
 
     #[test]

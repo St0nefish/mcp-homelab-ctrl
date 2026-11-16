@@ -600,6 +600,24 @@ and disagree resolve to `required`.
   operator's calls are not subject to this rule, and neither is the CLI, which is operator-only.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
+- **Post-state:** a removal reads the target back on the node and reports it as
+  a top-level `exists` in the result, so the caller learns what the node holds
+  after the change rather than only that the change reported success. This
+  holds for both callers, an operator's session and a grant alike, and for the
+  CLI, which renders the same field.
+  - `exists: false` is a confirmed removal: the node no longer has the item.
+  - `exists: null` means the read-back itself failed. The removal succeeded and
+    the call is still `ok`; the state is simply unread.
+  - A read-back that finds the target still there is an error for
+    `homelab_file_remove`, `homelab_secret_delete` and `homelab_snapshot_destroy`:
+    the call is `verify_failed`, with `data` naming the target and carrying
+    `exists: true`, so a caller never has to remember to check the field.
+    `homelab_docker_volume_remove` reports `exists: true` in its result instead,
+    because docker's own listing can lag the removal and the caller wants to see
+    what is left rather than lose it to an error.
+  A removal that reported it changed nothing (a `noop`, or an unheld snapshot
+  release) leaves the field out entirely. Tools that read state back say so in
+  their **Returns**; `exists` is not a general field on every result.
 - **Target resolution:** `service` is resolved across nodes via the same logic
   as `homelab_which`, which returns one match per **container** — every
   container of a multi-service compose project, not just a representative one.
@@ -669,6 +687,13 @@ and disagree resolve to `required`.
     answer: the operation may or may not have taken effect, so re-read the
     target before retrying a mutation.
   - `reason_required` — the operation requires `reason` and none was given.
+  - `verify_failed` (+`data`: `what`, `exists: true`, and the target the call
+    named — `path`, `name`, `key` or `snapshot`) — a removal reported success
+    and the state read-back found the target still there (§Conventions,
+    *Post-state*). The node is in an unexpected state and the caller must not
+    assume the removal happened; re-read the target. The removal itself is not
+    retried, and the pre-removal snapshot the result would have named still
+    stands. Both callers can get it: it is not a refusal.
   - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
     inventory `filesystem` cannot serve the storage `capability` the call
     needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
@@ -2153,11 +2178,16 @@ names (restoring from it is manual).
   as the helper answers.
 - **Returns:** `{ "node", "path" (absolute), "before": { "kind", "size",
   "owner", "group", "mode" } , "snapshot": ["pool/ds@pre-…"] | null,
-  "warnings"?, "changelog" }` — `before` is the file as it was; `snapshot` is `null` when
-  the node has nothing to snapshot.
+  "warnings"?, "changelog", "exists" }` — `before` is the file as it was; `snapshot` is `null` when
+  the node has nothing to snapshot. `exists` is the post-state read-back
+  (§Conventions, *Post-state*): the path is re-statted on the node after the
+  removal, on the same session, so it sees the state the removal left. `false`
+  is a confirmed removal; `null` means the re-stat itself failed, which leaves
+  the call `ok` and the state unread. A path that is still there is
+  `verify_failed` (`data.path`, `data.exists: true`), not a result.
 - **Errors:** `reason_required`, target resolution (`not_found`, `ambiguous`,
   `unknown_node`, `unreachable`), `invalid_input`, `denied`, `stale_read`,
-  `locked`, `helper`.
+  `locked`, `helper`, `verify_failed`.
 
 **Removing an empty directory** (kind `dir`, op `dir.remove`):
 
@@ -2215,7 +2245,9 @@ the helper refuses a tenant role too, `denied` rule `admin_only`):
   `dir.remove_tree`, with the same refusals; the CLI is the admin and does no
   dry run first, as nothing asks). Neither asks for a confirmation (the `pre-`
   snapshot makes the removal recoverable), and `--yes` is accepted and
-  ignored.
+  ignored. Each prints the post-state under the result (`gone`, or a warning
+  that the node still has it, or that its state could not be read back);
+  `-o json` carries the same `exists` field.
 
 ### `homelab_file_rename`
 
@@ -2562,19 +2594,31 @@ secret change without seeing a value.
   the helper confines a tenant role to its projects too.
 - **Returns:** `{ "node", "service", "name", "key"?, "path", "size_before",
   "size"? (the env file's size after one key was removed), "snapshot":
-  [...] | null, "warnings"?, "changelog" }`. No value, no hash. The changelog
-  subject is the secret's path, with `(key K)` for a key.
+  [...] | null, "warnings"?, "changelog", "exists", "key_present"? }`. No
+  value, no hash. The changelog subject is the secret's path, with `(key K)`
+  for a key.
+  `exists` and `key_present` are the post-state read-back (§Conventions,
+  *Post-state*): the service's `secrets/` is listed again after the delete.
+  For a whole file, `exists` is whether the file is still there. For one key,
+  `key_present` is whether the env file still assigns it, and `exists` is
+  false when the listing came back at all (the file was not deleted, so its
+  absence would itself be unexpected). Each is `null` when the listing failed:
+  the delete succeeded and the state is simply unread. Still there is
+  `verify_failed` (`data.name`, `data.key?`, `data.exists: true`, and
+  `data.key_present` for a key), not a result.
 - **Errors:** `invalid_input` (a bad `name` or `key`, a `key` on a name not
   ending `.env`, all before any node is contacted; an env file the helper
   will not edit), `reason_required`, `forbidden_by_grant`, `self_target` (a
   grant's call on the server's own project), `approval_*` (§Conventions,
   *Error model*), `ambiguous`, `not_found` (the secret or the key), `locked`,
-  `denied`, `helper` (`conflict`).
+  `denied`, `helper` (`conflict`), `verify_failed`.
 - **CLI.** `hlctrl secret-delete <service> [--node N] --name NAME [--key K]
   [--reason R] [--no-changelog] [--yes]`: the same function
   (`secret_delete_matched`) and rules; it asks for no confirmation (the
   `pre-` snapshot makes the delete recoverable; `--yes` is accepted and
-  ignored).
+  ignored). It prints the post-state under the result (`gone`, or a warning
+  that the node still has it, or that its state could not be read back);
+  `-o json` carries the same `exists` and `key_present` fields.
 
 ### `homelab_secret_wire`
 
@@ -5689,18 +5733,27 @@ be destroyed, and reaped by `fs-dredge`.
     snapshot does not carry is `not_found`.
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere), for a release
   too. Tier: write. Policy keys `snapshot.destroy` and `snapshot.release`.
-- **Returns:** destroy: `{ "node", "snapshot", "destroyed": true,
+- **Returns:** destroy: `{ "node", "snapshot", "destroyed": true, "exists",
   "changelog" }`; release: `{ "node", "snapshot", "hold", "released": true,
-  "changelog" }`, with changelog subject `<snapshot> hold=<tag>`.
+  "changelog" }`, with changelog subject `<snapshot> hold=<tag>`. A release
+  destroys nothing, so it carries no `exists`.
+  `exists` is the post-state read-back (§Conventions, *Post-state*): the
+  dataset's (on btrfs, the subvolume's) snapshot listing is taken again after
+  the destroy. `false` confirms it is gone; `null` means the listing itself
+  failed, which leaves the call `ok` and the state unread. A snapshot still in
+  the listing is `verify_failed` (`data.snapshot`, `data.exists: true`), not a
+  result.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
-  `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
-  `forbidden_by_grant` for a grant that does not cover the dataset for the
-  call's op.
+  `denied`, `locked`, `unreachable`, `verify_failed`, and `helper` for a failed
+  node-helper op; `forbidden_by_grant` for a grant that does not cover the
+  dataset for the call's op.
 - Grantable, on a `dataset` or `node` rule; `snapshot.destroy` and
   `snapshot.release` are granted separately.
 - **CLI.** `hlctrl snapshot-destroy SNAPSHOT [--release-hold TAG]`, with the
   snapshot name retyped to confirm (or `--yes`) for a release as for a
-  destroy.
+  destroy. It prints the post-state under the result (`gone`, or a warning
+  that the node still has it, or that its state could not be read back);
+  `-o json` carries the same `exists` field.
 
 ### `homelab_docker_usage`
 

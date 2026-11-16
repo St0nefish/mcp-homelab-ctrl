@@ -9,20 +9,24 @@
 //! The helper refuses what it must: a directory that is not empty, a root, a
 //! project directory holding a compose file, a mountpoint, a file with more
 //! than one link, a rename onto an existing name. Those refusals reach the
-//! caller as the helper's own typed errors. This layer adds one check: a
+//! caller as the helper's own typed errors. This layer adds two checks: a
 //! rename onto a name a write would validate faces the validation that
-//! write would ([`validate_destination`]).
+//! write would ([`validate_destination`]), and every removal reads its path
+//! back ([`confirm_gone`]), so a removal the node did not carry out is an
+//! error rather than a silent success.
 //!
 //! [`write_file`]: crate::files::apply::write_file
 
 use hlctrl_priv::proto::fs_ops::{
     DirCreate, DirCreateParams, DirRemove, DirRemoveParams, DirRemoveTree, DirRemoveTreeParams,
-    DirRemoveTreeResult, FileRemove, FileRemoveParams, FileRename, FileRenameParams,
+    DirRemoveTreeResult, FileRemove, FileRemoveParams, FileRename, FileRenameParams, PathStat,
+    PathStatParams,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::types::{Mutated, RemoveExpect, Stat};
 use serde::Serialize;
+use serde_json::json;
 
 use crate::error::{HlError, Result};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
@@ -35,8 +39,9 @@ use crate::files::validate::{
     ContentKind, kind_for, validate_compose, validate_compose_in, validate_local,
 };
 use crate::inventory::NodeEntry;
-use crate::priv_client::HelperCall;
+use crate::priv_client::{HelperCall, WriteConn};
 use crate::ssh::SshRunner;
+use crate::verify::PostState;
 
 /// What a remove or rename found, or left, at a path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +79,12 @@ pub struct Change {
     /// What the change left that the caller must know about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ChangeWarning>,
+    /// What the node said when a removal read the path back. Absent from the
+    /// result for a rename or a create, which read nothing back. A target
+    /// the node still has never reaches here: it is
+    /// [`HlError::VerifyFailed`] instead.
+    #[serde(skip_serializing_if = "PostState::is_not_read")]
+    pub exists: PostState,
 }
 
 impl Change {
@@ -85,7 +96,15 @@ impl Change {
             before: m.before.as_ref().map(Observed::from),
             after: m.after.as_ref().map(Observed::from),
             warnings: no_snapshot_warning(entry).into_iter().collect(),
+            exists: PostState::default(),
         }
+    }
+
+    /// The `exists` field of the result: the read-back's answer, `null` when
+    /// the node could not be asked, and nothing when this change read no
+    /// state back. Both ingress edges render it the same way.
+    pub fn exists_field(&self) -> Option<serde_json::Value> {
+        self.exists.field()
     }
 }
 
@@ -133,8 +152,50 @@ fn require_exists(resolved: &ResolvedFile) -> Result<()> {
     }
 }
 
+/// The read-back after a removal: stat the path again, on the same connection
+/// that still holds the project lock, and record what the node said in
+/// `change` as `exists`.
+///
+/// A path the node still has after a removal that reported success is
+/// [`HlError::VerifyFailed`]: the caller must not act as though it were gone.
+/// A stat that failed for any other reason is not the removal's failure — the
+/// path may well be gone — so it leaves `exists` null and the call succeeds.
+/// The read-back changes nothing: it is a `path.stat`.
+async fn confirm_gone(
+    session: &mut WriteConn,
+    resolved: &ResolvedFile,
+    change: &mut Change,
+) -> Result<()> {
+    let there = match session
+        .call::<PathStat>(&PathStatParams {
+            role: resolved.role(),
+            path: resolved.path_ref.clone(),
+        })
+        .await
+    {
+        Ok(_) => true,
+        Err(HlError::NotFound { .. }) => false,
+        Err(_) => {
+            change.exists = PostState::Unknown;
+            return Ok(());
+        }
+    };
+    change.exists = PostState::There(there);
+    if there {
+        return Err(HlError::verify_failed(
+            "path",
+            format!(
+                "{} is still there after the removal reported success",
+                resolved.path
+            ),
+            &[("path", json!(resolved.path))],
+        ));
+    }
+    Ok(())
+}
+
 /// Remove the regular file `resolved` names, if it still has the content
-/// `expect` requires.
+/// `expect` requires, and read the path back: the change carries `exists`.
 ///
 /// # Errors
 ///
@@ -142,7 +203,9 @@ fn require_exists(resolved: &ResolvedFile) -> Result<()> {
 /// when the project lock is not acquired within [`WRITE_LOCK_WAIT_MS`]; a
 /// failed snapshot; [`HlError::StaleRead`] for content that is not what
 /// `expect` names; as the helper's `file.remove`. Nothing is removed after
-/// any of them.
+/// any of them. A path the node still has after the removal is
+/// [`HlError::VerifyFailed`]; a read-back that could not be answered is not
+/// an error.
 pub async fn remove_file(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -162,10 +225,13 @@ pub async fn remove_file(
             expect,
         })
         .await?;
-    Ok(Change::new(entry, snapshot, &removed))
+    let mut change = Change::new(entry, snapshot, &removed);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok(change)
 }
 
-/// Remove the empty directory `resolved` names.
+/// Remove the empty directory `resolved` names, and read the path back: the
+/// change carries `exists`.
 ///
 /// # Errors
 ///
@@ -188,7 +254,9 @@ pub async fn remove_dir(
             path: resolved.path_ref.clone(),
         })
         .await?;
-    Ok(Change::new(entry, snapshot, &removed))
+    let mut change = Change::new(entry, snapshot, &removed);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok(change)
 }
 
 /// What a recursive removal takes: the entries beneath the directory (the
@@ -235,7 +303,8 @@ pub async fn preview_dir_tree(runner: &dyn SshRunner, resolved: &ResolvedFile) -
 /// admin's `rm -r`), in the one lock session that takes the pre-write
 /// snapshot first, as [`remove_dir`] does. The helper judges every entry
 /// before it removes any: one it refuses refuses the whole removal and
-/// nothing is removed.
+/// nothing is removed. The path is read back afterwards, as every removal
+/// is: the change carries `exists`.
 ///
 /// # Errors
 ///
@@ -263,10 +332,9 @@ pub async fn remove_dir_tree(
         before: removed.before.clone(),
         after: None,
     };
-    Ok((
-        Change::new(entry, snapshot, &mutated),
-        TreeSize::from(&removed),
-    ))
+    let mut change = Change::new(entry, snapshot, &mutated);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok((change, TreeSize::from(&removed)))
 }
 
 /// Create the directory `resolved` names, whose parent exists (that is what
@@ -908,5 +976,131 @@ mod tests {
             serde_json::to_value(&c.warnings).unwrap()[1],
             serde_json::json!({"warning": "compose_file_removed", "file": "compose.yaml"})
         );
+        // A rename leaves its path in place: it reads no state back, so the
+        // result carries no `exists` field at all.
+        assert_eq!(c.exists_field(), None);
+    }
+
+    // ---- the read-back after a removal -------------------------------------
+    //
+    // A removal reports what the node did; the read-back reports whether the
+    // thing is gone. Both callers see it, from here: the MCP tool and the
+    // `hlctrl` command render the same `exists`.
+
+    /// The node no longer has the path: `exists` is false.
+    #[tokio::test]
+    async fn remove_file_reads_the_path_back_and_reports_it_gone() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|p| {
+            assert_eq!(p.path.rel().as_str(), "myapp/conf/a.yml");
+            Err(HelperError::new(ErrorKind::NotFound, "no such file"))
+        });
+        let r = at(&h, "conf/a.yml").await;
+        let c = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap();
+        assert_eq!(c.exists, PostState::There(false));
+        assert_eq!(c.exists_field(), Some(json!(false)));
+        assert!(h.methods().contains(&Method::PathStat));
+    }
+
+    /// The node still has the path after the removal said it succeeded: that is
+    /// `verify_failed`, naming what was being removed, and it is raised for
+    /// either caller by this shared code.
+    #[tokio::test]
+    async fn a_path_still_there_after_the_removal_is_verify_failed() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::File, 7)));
+        let r = at(&h, "conf/a.yml").await;
+        let e = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap_err();
+        match &e {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains("conf/a.yml"), "{message}");
+                assert_eq!(data.get("what"), Some(&json!("path")));
+                assert_eq!(data.get("exists"), Some(&json!(true)));
+                assert!(
+                    data.get("path")
+                        .is_some_and(|p| p.as_str().is_some_and(|p| p.ends_with("conf/a.yml"))),
+                    "{data:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The code an agent branches on, with the read-back beside it.
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["exists"], true);
+        assert_eq!(body["data"]["what"], "path");
+    }
+
+    /// A read-back the node could not answer is not the removal's failure: the
+    /// call succeeds and `exists` is null.
+    #[tokio::test]
+    async fn a_read_back_that_cannot_be_answered_leaves_exists_null() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let r = at(&h, "conf/a.yml").await;
+        let c = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap();
+        assert_eq!(c.exists, PostState::Unknown);
+        assert_eq!(c.exists_field(), Some(json!(null)));
+    }
+
+    /// A directory removal is read back the same way, and so is a recursive
+    /// one: the tree is gone as one path.
+    #[tokio::test]
+    async fn a_dir_removal_reports_the_path_gone_and_a_still_there_one_fails() {
+        for tree in [false, true] {
+            let h = canned_helper();
+            let gone = |_: PathStatParams| Err(HelperError::new(ErrorKind::NotFound, "gone"));
+            h.on::<DirRemove, _>(|_| {
+                Ok(Mutated {
+                    before: Some(stat(Kind::Dir, 4096)),
+                    after: None,
+                })
+            });
+            h.on::<DirRemoveTree, _>(|_| Ok(tree_result(false)));
+            h.on::<PathStat, _>(gone);
+            let r = at(&h, "conf").await;
+            let c = if tree {
+                remove_dir_tree(&h, &entry(), &r, holder()).await.unwrap().0
+            } else {
+                remove_dir(&h, &entry(), &r, holder()).await.unwrap()
+            };
+            assert_eq!(c.exists, PostState::There(false), "tree={tree}");
+        }
+
+        let h = canned_helper();
+        h.on::<DirRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::Dir, 4096)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        let r = at(&h, "conf").await;
+        let e = remove_dir(&h, &entry(), &r, holder()).await.unwrap_err();
+        assert!(matches!(e, HlError::VerifyFailed { .. }), "{e:?}");
     }
 }

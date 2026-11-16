@@ -42,6 +42,7 @@ pub mod resolver;
 pub mod self_network;
 pub mod standards;
 pub mod usage;
+pub mod verify;
 
 pub use error::{HlError, Result, SshError};
 pub use remote_cmd::{RemoteCmd, validate_identifier};

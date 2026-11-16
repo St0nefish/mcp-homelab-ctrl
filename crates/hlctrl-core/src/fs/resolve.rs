@@ -431,6 +431,10 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
             data,
             message: at(message),
         },
+        HlError::VerifyFailed { message, data } => HlError::VerifyFailed {
+            data,
+            message: at(message),
+        },
         HlError::StaleRead {
             message,
             expected,

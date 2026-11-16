@@ -100,6 +100,7 @@ use hlctrl_core::resolver::op_cli::OpResolver;
 use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
+use hlctrl_core::verify::PostState;
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -3382,9 +3383,9 @@ impl HomelabServer {
     pub(crate) async fn snapshot_destroy_of(
         &self,
         auth: &Authorized<ZfsSnapshot>,
-    ) -> Result<(), HlError> {
+    ) -> Result<PostState, HlError> {
         auth.require("snapshot.destroy")?;
-        auth.mgr.destroy_snapshot(&auth.snapshot).await.map(|_| ())
+        auth.mgr.destroy_snapshot_and_verify(&auth.snapshot).await
     }
 
     // ---- btrfs subvolumes ---------------------------------------------------
@@ -3433,9 +3434,9 @@ impl HomelabServer {
     pub(crate) async fn btrfs_snapshot_destroy_of(
         &self,
         auth: &Authorized<BtrfsSnapshot>,
-    ) -> Result<u64, HlError> {
+    ) -> Result<(u64, PostState), HlError> {
         auth.require("snapshot.destroy")?;
-        auth.mgr.destroy_snapshot(&auth.snapshot).await
+        auth.mgr.destroy_snapshot_and_verify(&auth.snapshot).await
     }
 
     // ---- node operations ---------------------------------------------------

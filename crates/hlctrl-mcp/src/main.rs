@@ -592,6 +592,12 @@ fn change_json(
     if !change.warnings.is_empty() {
         body["warnings"] = json!(change.warnings);
     }
+    // The read-back after a removal (`false`, or `null` when the node could
+    // not be asked). A rename and a create read nothing back and carry no
+    // such field.
+    if let Some(exists) = change.exists_field() {
+        body["exists"] = exists;
+    }
     body["changelog"] = changelog;
     body
 }
@@ -4159,7 +4165,11 @@ impl HomelabServer {
                        or key is `not_found`; a symlink, a directory and a hardlinked file are \
                        refused, as is an env file assigning a key twice. An admin is asked to \
                        approve every delete (trigger `secret_delete`); a grant deletes within \
-                       the projects its project or root rules name."
+                       the projects its project or root rules name. Returns the post-state, \
+                       read from the project's secret listing after the delete: `exists` for a \
+                       whole-file delete and `key_present` for a key delete, each false once \
+                       the node no longer shows it (null when the listing could not be read); a \
+                       secret still listed after the delete reported success is `verify_failed`."
     )]
     async fn homelab_secret_delete(
         &self,
@@ -4255,7 +4265,9 @@ impl HomelabServer {
                        policy root, past the entry or depth bound) removes nothing, the \
                        refusals listed in the error's `refusals`; a symlink is removed as the \
                        link, never followed. The response's `entries` and `bytes` say what \
-                       went."
+                       went. Returns the post-state: `exists` is false once the node no longer \
+                       has the path (null when it could not be re-read); a path still there \
+                       after the removal reported success is `verify_failed`."
     )]
     async fn homelab_file_remove(
         &self,
@@ -5093,7 +5105,11 @@ impl HomelabServer {
                        btrfs node name the snapshot by its path, \
                        `<subvolume>/.snapshots/pre-...`: it must be a read-only snapshot of \
                        that subvolume, and nothing may mount or use it (`conflict`, reason \
-                       `blocked`); `release_hold` is `invalid_input`."
+                       `blocked`); `release_hold` is `invalid_input`. Returns the post-state: \
+                       `exists` is false once the dataset's snapshot list no longer shows it \
+                       (null when the list could not be read); a snapshot still listed after the \
+                       destroy reported success is `verify_failed`. `release_hold` destroys \
+                       nothing and returns no post-state."
     )]
     async fn homelab_snapshot_destroy(
         &self,
@@ -5138,7 +5154,7 @@ impl HomelabServer {
                     "changelog": changelog,
                 }));
             }
-            self.snapshot_destroy_of(&auth).await?;
+            let exists = self.snapshot_destroy_of(&auth).await?;
             let changelog = self
                 .log_change("zfs", op, &auth.node, &auth.snapshot.to_string(), &p.reason)
                 .await;
@@ -5146,6 +5162,7 @@ impl HomelabServer {
                 "node": auth.node,
                 "snapshot": auth.snapshot.to_string(),
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -7575,7 +7592,7 @@ impl HomelabServer {
         let auth = self
             .btrfs_snapshot_target(&principal, OP, &p.snapshot, p.node.as_deref())
             .await?;
-        let subvolume_id = self.btrfs_snapshot_destroy_of(&auth).await?;
+        let (subvolume_id, exists) = self.btrfs_snapshot_destroy_of(&auth).await?;
         let changelog = self
             .log_change(
                 "btrfs",
@@ -7591,6 +7608,7 @@ impl HomelabServer {
             "snapshot": auth.snapshot.to_string(),
             "subvolume_id": subvolume_id,
             "destroyed": true,
+            "exists": exists.to_value(),
             "changelog": changelog,
         }))
     }
@@ -16572,13 +16590,15 @@ nodes:
         use hlctrl_priv::proto::docker_ops::{
             DfResult, DfRow, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult, ImageRow,
         };
+        use hlctrl_priv::proto::fs_ops::PathStat;
         use hlctrl_priv::proto::ops::{
             HolderTool as WireHolderTool, LockHolder, LockKind, LockMode, LockRef, LockStatus,
         };
+        use hlctrl_priv::proto::types::Stat;
         use hlctrl_priv::proto::zfs_ops::{
             PropChangeResult, PropValue, SetProp, SnapshotRow, ZfsCreate, ZfsCreateResult,
             ZfsDestroySnapshot, ZfsInherit, ZfsRollback, ZfsRollbackResult, ZfsSet, ZfsShare,
-            ZfsShareResult, ZfsSnapshots,
+            ZfsShareResult, ZfsSnapshots, ZfsSnapshotsResult,
         };
 
         // ---- files ---------------------------------------------------------
@@ -16876,6 +16896,8 @@ nodes:
             assert_eq!(out.0["before"]["kind"], "file");
             assert_eq!(out.0["before"]["size"], 5);
             assert_eq!(out.0["snapshot"], Value::Null);
+            // The read-back: the node no longer has the path.
+            assert_eq!(out.0["exists"], false);
             assert!(!n.app("conf/a.yml").exists());
             let sessions = n.helper.sessions();
             assert_eq!(sessions.len(), 1);
@@ -16884,6 +16906,64 @@ nodes:
                 sessions[0].params.holder.tool,
                 WireHolderTool::Mcp
             ));
+        }
+
+        /// The removal reported success and the node still has the path: the
+        /// tool answers `verify_failed`, with what was being removed in its
+        /// data. The read-back is the same `path.stat` for an operator and for
+        /// a grant, so neither caller can lose it.
+        #[tokio::test]
+        async fn file_remove_reports_verify_failed_when_the_path_is_still_there() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.helper.on::<PathStat, _>(|_| {
+                Ok(Stat {
+                    kind: hlctrl_priv::proto::types::Kind::File,
+                    size: 5,
+                    mtime_ns: 0,
+                    uid: 1000,
+                    gid: 1000,
+                    owner: None,
+                    group: None,
+                    mode: 0o100640,
+                    nlink: 1,
+                    dev: 1,
+                    ino: 2,
+                })
+            });
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "path");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert!(
+                out.0["data"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("conf/a.yml")),
+                "{:?}",
+                out.0
+            );
+        }
+
+        /// A read-back the node could not answer is not the removal's failure:
+        /// the file is gone and `exists` is null.
+        #[tokio::test]
+        async fn file_remove_reports_exists_null_when_the_read_back_fails() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.helper
+                .on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], Value::Null);
+            assert!(!n.app("conf/a.yml").exists());
         }
 
         #[tokio::test]
@@ -18848,6 +18928,8 @@ nodes:
                 .await;
             assert_eq!(out.0["destroyed"], true, "{:?}", out.0);
             assert_eq!(out.0["snapshot"], "pool/app@pre-a");
+            // The read-back: the list no longer shows it.
+            assert_eq!(out.0["exists"], false, "{:?}", out.0);
             for bad in ["pool/app@pre-a%pre-b", "pool/app@", "pool/*@pre-a"] {
                 let Json(out) = server
                     .homelab_snapshot_destroy(Parameters(params(bad)))
@@ -18870,6 +18952,52 @@ nodes:
                 .await;
             assert_eq!(out.0["error"], "helper", "{:?}", out.0);
             assert_eq!(out.0["data"]["reason"], "held");
+        }
+
+        /// The destroy reported success and the dataset's snapshot list still
+        /// shows it: `verify_failed`, naming the snapshot. The list is the one
+        /// `homelab_snapshot_list` serves, so the answer is what the caller
+        /// would see by going and looking.
+        #[tokio::test]
+        async fn snapshot_destroy_reports_verify_failed_when_the_list_still_shows_it() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            h.on::<ZfsSnapshots, _>(|_| {
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![snap_row("pool/app@pre-a", 1)],
+                    hidden: 0,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@pre-a",
+                    None,
+                )))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "snapshot");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert_eq!(out.0["data"]["snapshot"], "pool/app@pre-a");
+        }
+
+        /// A list the node could not answer is not the destroy's failure: the
+        /// snapshot is destroyed as far as the node said, and `exists` is null.
+        #[tokio::test]
+        async fn snapshot_destroy_reports_exists_null_when_the_list_fails() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            h.on::<ZfsSnapshots, _>(|_| Err(HelperError::new(ErrorKind::Internal, "zfs died")));
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@pre-a",
+                    None,
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["destroyed"], true);
+            assert_eq!(out.0["exists"], Value::Null);
         }
 
         #[tokio::test]
@@ -20191,12 +20319,75 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["name"], "api_key");
             assert_eq!(out.0["size_before"], 12);
+            // The read-back: the project's secret listing no longer shows it.
+            assert_eq!(out.0["exists"], false);
             assert!(out.0.get("key").is_none(), "{:?}", out.0);
             assert!(out.0.get("snapshot").is_some(), "{:?}", out.0);
             assert_no_value(&out, "CANARY");
             assert!(!n.app("secrets/api_key").exists());
             assert_eq!(n.helper.sessions().len(), 1);
             assert_eq!(n.helper.sessions()[0].params.holder.op, "secret.delete");
+        }
+
+        /// The delete reported success and the listing still shows the secret:
+        /// `verify_failed`, naming it. The listing is the one
+        /// `homelab_secret_list` serves, and it is read for either caller, so
+        /// neither can lose the read-back.
+        #[tokio::test]
+        async fn a_secret_still_listed_after_the_delete_is_verify_failed() {
+            use hlctrl_priv::proto::fs_ops::{
+                SecretInfo, SecretKind, SecretList, SecretListResult as Wire,
+            };
+            let Some(n) = node() else { return };
+            n.helper.on::<SecretList, _>(|_| {
+                Ok(Wire {
+                    entries: vec![SecretInfo {
+                        name: "api_key".into(),
+                        kind: SecretKind::File,
+                        size: 12,
+                        mtime_ns: 0,
+                        uid: 1000,
+                        gid: 1000,
+                        owner: None,
+                        group: None,
+                        mode: 0o100600,
+                        value_len: None,
+                        keys: None,
+                        keys_error: None,
+                    }],
+                })
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Approved],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("api_key", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "secret");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert_eq!(out.0["data"]["name"], "api_key");
+        }
+
+        /// A listing the node could not answer is not the delete's failure:
+        /// the secret is gone as far as the node said, and `exists` is null.
+        #[tokio::test]
+        async fn a_secret_delete_reports_exists_null_when_the_listing_fails() {
+            use hlctrl_priv::proto::fs_ops::SecretList;
+            let Some(n) = node() else { return };
+            n.helper
+                .on::<SecretList, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+            let (Json(out), _) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Approved],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("api_key", None))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], Value::Null);
+            assert!(!n.app("secrets/api_key").exists());
         }
 
         /// A delete in this server's own project asks once, its summary
@@ -20243,6 +20434,8 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["key"], "API_KEY");
             assert_eq!(out.0["size"], 0);
+            // The read-back of a key delete: the listing no longer shows it.
+            assert_eq!(out.0["key_present"], false, "{:?}", out.0);
             assert_no_value(&out, "CANARY");
             assert_eq!(
                 std::fs::read_to_string(n.app("secrets/myapp.env")).unwrap(),
