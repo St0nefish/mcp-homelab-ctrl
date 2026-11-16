@@ -49,9 +49,6 @@ schemars = { workspace = true }
 regex    = { workspace = true }
 # helper.update's tests sign fixtures (signing needs no extra feature).
 ed25519-dalek = { workspace = true }
-# The YAML layer's differential test against the library it replaced, until
-# the port onto `yaml` is complete.
-serde_yaml_ng = { workspace = true }
 
 [lib]
 name = "hlctrl_priv"

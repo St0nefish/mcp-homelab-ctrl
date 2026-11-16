@@ -79,7 +79,7 @@
 //! # Characterized differences vs serde_yaml_ng
 //!
 //! The reader and writer this layer replaces is `serde_yaml_ng`. Where the
-//! two differ (each pinned by a test here or in the differential test):
+//! two differ (each pinned by a test here or in `tests/yaml_corpus.rs`):
 //!
 //! - **Tags are not kept.** `serde_yaml_ng`'s value held a tagged node, so a
 //!   tag survived a read and a write (`reset: !reset []`); here it is
