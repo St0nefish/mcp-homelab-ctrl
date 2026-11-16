@@ -1510,12 +1510,19 @@ fn joined_nets(block: &Block) -> Vec<String> {
 /// `source` is the main file's text, where `def` was read from as the
 /// top-level `networks.<key>`. The value holds no tag, so a declaration
 /// with a custom tag in it (`!reset`, `!override`, on the key or any node
-/// beneath) is refused rather than copied without it.
+/// beneath), or on the `networks` section itself (`networks: !override`, or
+/// a tag on the `networks` key), is refused rather than copied without it.
 fn copied_block(file: &str, key: &str, def: &Yaml, source: &str) -> Result<Block> {
-    let prefix = [format!("s{:?}", "networks"), format!("s{key:?}")];
+    let section = format!("s{:?}", "networks");
+    let prefix = [section.clone(), format!("s{key:?}")];
+    let on_section = |path: &[String]| match path {
+        [s] => *s == section,
+        [s, q] => *s == section && q == "?",
+        _ => false,
+    };
     if let Some(site) = hlctrl_priv::yaml::scan::tag_sites(source)
         .into_iter()
-        .find(|s| s.path.starts_with(&prefix))
+        .find(|s| s.path.starts_with(&prefix) || on_section(&s.path))
     {
         return Err(edit_by_hand(
             file,
@@ -4958,6 +4965,15 @@ mod tests {
             ),
             ("networks:\n  n: !override\n    name: n\n", "!override"),
             ("networks:\n  !reset n:\n    name: n\n", "!reset"),
+            // a tag on the section itself, value or key, covers every
+            // declaration in it
+            ("networks: !override\n  n:\n    name: n\n", "!override"),
+            ("!reset networks:\n  n:\n    name: n\n", "!reset"),
+            // and one deeper under the copied key
+            (
+                "networks:\n  n:\n    ipam:\n      config: !reset\n        - subnet: 10.0.0.0/24\n",
+                "!reset",
+            ),
         ] {
             let def = yaml(source)["networks"]["n"].clone();
             let e = copied_block("f", "n", &def, source).unwrap_err();

@@ -434,10 +434,14 @@ fn scalar_key(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> (char, Stri
         Some(b'+') => (false, &value[1..]),
         _ => (false, value),
     };
-    let int = if let Some(h) = rest.strip_prefix("0x") {
+    // The radix prefixes the reader takes, in either case.
+    let radix_digits = |prefixes: [&str; 2]| prefixes.iter().find_map(|p| rest.strip_prefix(p));
+    let int = if let Some(h) = radix_digits(["0x", "0X"]) {
         Some((16, h))
-    } else if let Some(o) = rest.strip_prefix("0o") {
+    } else if let Some(o) = radix_digits(["0o", "0O"]) {
         Some((8, o))
+    } else if let Some(b) = radix_digits(["0b", "0B"]) {
+        Some((2, b))
     } else if rest == "0" || (!rest.starts_with('0') && !rest.is_empty()) {
         Some((10, rest))
     } else {
@@ -760,6 +764,13 @@ mod tests {
         let dup = |t: &str| duplicate_key(t);
         assert_eq!(dup("{true: a, \"true\": b}").as_deref(), Some("true"));
         assert_eq!(dup("{0x1F: a, \"31\": b}").as_deref(), Some("31"));
+        // every integer spelling the reader takes is its value: binary, and
+        // a prefix in either case
+        assert_eq!(dup("{0b11: a, 3: b}").as_deref(), Some("3"));
+        assert_eq!(dup("{0B11: a, \"3\": b}").as_deref(), Some("3"));
+        assert_eq!(dup("{-0b11: a, -3: b}").as_deref(), Some("-3"));
+        assert_eq!(dup("{0X1F: a, 31: b}").as_deref(), Some("31"));
+        assert_eq!(dup("{0O7: a, 7: b}").as_deref(), Some("7"));
         assert_eq!(dup("{1e3: a, \"1000.0\": b}").as_deref(), Some("1000.0"));
         assert_eq!(dup("{~: a, \"null\": b}").as_deref(), Some("null"));
         assert_eq!(dup("{!!str 1: a, \"1\": b}").as_deref(), Some("1"));
@@ -778,6 +789,9 @@ mod tests {
             "{\"\": a, ~: b}",
             "{1: a, 01: b}",
             "{1_000: a, \"1000\": b}",
+            // not an integer: no digits, or a digit outside the radix
+            "{0b: a, \"0\": b}",
+            "{0b2: a, 2: b}",
             "a: 1\nb:\n  a: 2\n",
             "",
         ] {

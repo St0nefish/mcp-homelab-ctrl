@@ -350,7 +350,12 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
 /// the error that names it. Asked only once the typed parse has failed, so
 /// it explains a refusal and never decides one.
 fn retired_key_in(text: &str) -> Option<LoadError> {
-    let doc = crate::yaml::value(text).ok()?;
+    let doc = crate::yaml::parse_value(
+        text,
+        crate::yaml::Profile::Generic,
+        &crate::yaml::Rules::default(),
+    )
+    .ok()?;
     super::schema::RETIRED_KEYS
         .iter()
         .find(|(key, _)| {

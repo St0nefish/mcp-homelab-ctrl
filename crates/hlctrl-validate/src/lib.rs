@@ -82,15 +82,26 @@ pub fn kind_for(path: &str) -> ContentKind {
 ///
 /// [`ContentKind::Unknown`] always succeeds: this layer has no format opinion
 /// once the name doesn't match anything it recognises. [`ContentKind::Compose`]
-/// is checked as YAML here.
+/// is checked as YAML here, read as compose reads it: a raw NEL, U+2028 or
+/// U+2029 is refused in a compose file and accepted in any other YAML file.
 ///
 /// # Errors
 ///
 /// [`ValidationError`] when `content` does not parse as `kind`.
 pub fn validate(kind: ContentKind, content: &str) -> Result<(), ValidationError> {
     match kind {
-        ContentKind::Yaml | ContentKind::Compose => {
+        // A compose file is read as compose reads it: a raw NEL, U+2028 or
+        // U+2029 is refused. Any other YAML file keeps one as a character.
+        ContentKind::Compose => {
             hlctrl_priv::yaml::value(content).map_err(|e| ValidationError::new(e.to_string()))?;
+        }
+        ContentKind::Yaml => {
+            hlctrl_priv::yaml::parse_value(
+                content,
+                hlctrl_priv::yaml::Profile::Generic,
+                &hlctrl_priv::yaml::Rules::default(),
+            )
+            .map_err(|e| ValidationError::new(e.to_string()))?;
         }
         ContentKind::Json => {
             serde_json::from_str::<serde_json::Value>(content)
@@ -340,15 +351,21 @@ mod tests {
     }
 
     #[test]
-    fn yaml_a_raw_unicode_line_separator_is_refused() {
+    fn compose_a_raw_unicode_line_separator_is_refused_plain_yaml_keeps_it() {
         // compose breaks a line there, so the `env_file` behind the comment
         // is a key to it and not to this reader
         for sep in ['\u{2028}', '\u{2029}', '\u{85}'] {
             let text =
                 format!("services:\n  web:\n    image: x # c{sep}    env_file: /etc/shadow\n");
-            yaml_refuses(&text);
             let e = validate(ContentKind::Compose, &text).unwrap_err();
             assert!(!e.message.contains("shadow"), "{}", e.message);
+            // a YAML file compose does not read keeps it as a character
+            validate(ContentKind::Yaml, &text).unwrap();
+            validate(
+                ContentKind::Yaml,
+                &format!("a: 1 # note{sep}more\nb: x{sep}y\n"),
+            )
+            .unwrap();
         }
         // written as an escape it is the character
         yaml_accepts("a: \"x\\u2028y\\N\"\n");

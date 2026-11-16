@@ -23,8 +23,12 @@
 //!   in `<<: [a, b]` the earlier map wins, a merge inside a merged anchor is
 //!   applied too, and only a plain `<<` is a merge key. A merge of a scalar,
 //!   a null, or a list holding anything but mappings is refused.
+//! - [`Profile::Generic`]: a YAML file compose does not read (any `.yaml`
+//!   a file tool validates that is not a compose file): as
+//!   [`Profile::Document`], except that a raw NEL, U+2028 or U+2029 is a
+//!   character (see Numbers and scalars below).
 //!
-//! All three read YAML 1.2 core-schema scalars into an untyped value:
+//! All four read YAML 1.2 core-schema scalars into an untyped value:
 //! booleans are `true`/`True`/`TRUE`/`false`/`False`/`FALSE` only (`yes`,
 //! `on` are strings); integers are decimal, `0x`, `0o` and `0b` (`+1`
 //! included); a decimal with a leading zero (`0644`) or any spelling with an
@@ -172,15 +176,17 @@
 //! float. A float literal past `f64` (`1e400`) is `.inf`.
 //!
 //! A raw NEL (U+0085), U+2028 or U+2029 anywhere in the text, a comment
-//! included, is refused by a [`Profile::Document`] or
-//! [`Profile::DocumentMerged`] read ([`Error::LineSeparator`],
-//! [`Rules::line_separators`]): this reader takes them for characters (YAML
-//! 1.2), compose's YAML 1.1 parser for line breaks, so the two would read
-//! different keys from one text (`image: x # c<U+2028>env_file: ...` hides a
-//! key from this reader). Written as an escape in a double-quoted scalar
-//! (`"\u2028"`, `"\N"`) each reads as the character, and the writer escapes
-//! them, so its output reads back. A [`Profile::Config`] read keeps a raw one
-//! as a character. A raw C0 control character or DEL is refused. A `|` block that
+//! included, is refused when the text is read as a compose file: a
+//! [`Profile::Document`] or [`Profile::DocumentMerged`] read
+//! ([`Error::LineSeparator`], [`Rules::line_separators`]), for every caller.
+//! This reader takes them for characters (YAML 1.2), compose's YAML 1.1
+//! parser for line breaks, so the two would read different keys from one
+//! text (`image: x # c<U+2028>env_file: ...` hides a key from this reader).
+//! Written as an escape in a double-quoted scalar (`"\u2028"`, `"\N"`) each
+//! reads as the character, and the writer escapes them, so its output reads
+//! back. A [`Profile::Config`] or [`Profile::Generic`] read (node policy,
+//! `server.yaml`, a YAML file that is not a compose file) keeps a raw one as
+//! a character. A raw C0 control character or DEL is refused. A `|` block that
 //! ends the text without a line break ends with one in the value (`"x\n"`).
 //! `!!binary` is read as its text.
 //!
@@ -228,6 +234,9 @@ pub enum Profile {
     /// A document with merge keys applied: a local key beats a merged one,
     /// and in `<<: [a, b]` the earlier map wins.
     DocumentMerged,
+    /// A YAML file compose does not read: as [`Profile::Document`], with a
+    /// raw NEL, U+2028 or U+2029 read as a character rather than refused.
+    Generic,
 }
 
 /// The size budget of a [`Profile::Config`] read. Configuration files are
@@ -277,7 +286,7 @@ impl Profile {
                     enforce_alias_anchor_ratio: false,
                 };
             }
-            Profile::Document => {}
+            Profile::Document | Profile::Generic => {}
             Profile::DocumentMerged => options.merge_keys = MergeKeyPolicy::Merge,
         }
         options
@@ -289,7 +298,8 @@ impl Profile {
             // The library merges a null as nothing; a null merge is refused.
             strict_merge: self == Profile::DocumentMerged,
             // Compose's own parser breaks a line at these; this one would not.
-            line_separators: self != Profile::Config,
+            // Only a compose read refuses them.
+            line_separators: matches!(self, Profile::Document | Profile::DocumentMerged),
             ..Rules::default()
         }
     }
@@ -357,7 +367,9 @@ pub fn parse_value(text: &str, profile: Profile, rules: &Rules<'_>) -> Result<Va
     parse(text, profile)
 }
 
-/// A document as written ([`Profile::Document`]) into a [`Value`].
+/// A document as written ([`Profile::Document`]) into a [`Value`]: the read
+/// of a compose file. A text compose does not read goes through
+/// [`parse_value`] with [`Profile::Generic`] or [`Profile::Config`].
 pub fn value(text: &str) -> Result<Value, Error> {
     parse_value(text, Profile::Document, &Rules::default())
 }

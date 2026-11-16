@@ -490,6 +490,13 @@ fn unicode_line_breaks_and_control_characters() {
         let c: BTreeMap<String, String> =
             from_str(&format!("a: \" {ch}b\"\n"), Profile::Config).unwrap();
         assert_eq!(c["a"], format!(" {ch}b"));
+        // so does a read of a YAML file compose does not read, a comment
+        // included
+        for profile in [Profile::Generic, Profile::Config] {
+            let g =
+                parse_value(&format!("a: x{ch}y # c{ch}d\n"), profile, &Rules::default()).unwrap();
+            assert_eq!(g["a"], Value::String(format!("x{ch}y")), "{profile:?}");
+        }
     }
     // an escape is not raw: it reads as the character
     assert_eq!(
