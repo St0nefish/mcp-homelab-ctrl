@@ -524,28 +524,22 @@ pub async fn preflight(
     pre.before = Some(Observed::from(&st));
     // The removal's own refusal for the wrong kind of thing, said before the
     // reads that would only fail the same way. `file.remove` takes a regular
-    // file and `dir.remove` takes a directory; the wording is the helper's,
-    // from the error it raises, so the preflight cannot drift from the call it
-    // is describing. A preflight that reported `remove` here would promise a
-    // removal the real call refuses to make.
+    // file and `dir.remove` takes a directory; the wording is the helper's
+    // (`FsOpError::WrongKind`, which lives behind the helper-only `server`
+    // feature and so cannot be named here). A preflight that reported
+    // `remove` here would promise a removal the real call refuses to make.
     let expected = match (kind, st.kind) {
         (EntryKind::File, Kind::Dir) => Some("regular file"),
         (EntryKind::Dir, Kind::File) => Some("directory"),
         _ => None,
     };
     if let Some(expected) = expected {
-        let why = hlctrl_priv::fsops::FsOpError::WrongKind {
-            what: "the target",
-            expected,
-            found: st.kind,
-        };
+        let why = format!("the target is a {:?}, not a {expected}", st.kind);
         return refused(
             pre,
             HlError::Helper {
                 node: resolved.node.clone(),
-                error: Box::new(
-                    HelperError::new(ErrorKind::Conflict, why.to_string()).with("reason", "kind"),
-                ),
+                error: Box::new(HelperError::new(ErrorKind::Conflict, why).with("reason", "kind")),
             },
         );
     }
