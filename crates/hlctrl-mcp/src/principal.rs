@@ -38,7 +38,7 @@ use rmcp::service::RequestContext;
 use tracing::{error, warn};
 
 use crate::HOMELAB_TOKEN_HEADER;
-use crate::grants::{Grant, GrantError, GrantStore, TOKEN_PREFIX};
+use crate::grants::{Grant, GrantError, GrantSpec, GrantStore, TOKEN_PREFIX};
 
 /// Path of the grant-token MCP endpoint.
 pub const GRANT_PATH: &str = "/mcp/grant";
@@ -168,6 +168,42 @@ pub async fn scope<F: std::future::Future>(principal: Principal, fut: F) -> F::O
 /// The principal of the tool call being served; `None` outside [`scope`].
 pub fn current() -> Option<Principal> {
     CURRENT.try_with(Principal::clone).ok()
+}
+
+/// What an OAuth operator's call is limited to by the `principals` section
+/// (`crate::principals`), fixed when the call starts.
+#[derive(Debug, Clone)]
+pub enum ClientLimit {
+    /// The rules of a restricted client.
+    Rules(Arc<GrantSpec>),
+    /// The client was not listed when the call started (or was removed by a
+    /// reload since the check that admitted it): nothing is permitted.
+    Nothing,
+}
+
+tokio::task_local! {
+    /// The limit of the tool call being served, set by
+    /// `HomelabServer::call_tool` around the tool's own future. Unset for
+    /// every call that has none.
+    static CLIENT_LIMIT: ClientLimit;
+}
+
+/// Run `fut` limited to `limit` when there is one ([`client_limit`] returns
+/// it inside); with `None` it runs unlimited.
+pub async fn scope_client_limit<F: std::future::Future>(
+    limit: Option<ClientLimit>,
+    fut: F,
+) -> F::Output {
+    match limit {
+        Some(limit) => CLIENT_LIMIT.scope(limit, fut).await,
+        None => fut.await,
+    }
+}
+
+/// The limit of the tool call being served; `None` outside
+/// [`scope_client_limit`] and for a call that has none.
+pub fn client_limit() -> Option<ClientLimit> {
+    CLIENT_LIMIT.try_with(ClientLimit::clone).ok()
 }
 
 /// The role of the tool call being served ([`Principal::caller_role`]).

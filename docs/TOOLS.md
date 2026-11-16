@@ -7938,11 +7938,67 @@ grant's changes are always recorded*).
     nodes:
       nas: {networks: [net-traefik, net-internet]}
 
+  principals:
+    clients:
+      mcp-hl-ctrl: owner
+
   approval:
     gate:
       clients: {agent-sandbox-dbm: none}
   ```
 
+- **`principals`: which OAuth clients may use `/mcp`, and what each may
+  do.** Optional. Applies to an operator signed in with an OAuth access
+  token (keyed by the token's `client_id`, else `azp`); it never applies to
+  a grant, to the static token, to the unauthenticated mode or to the CLI.
+  Absent or with no `clients`, every OAuth client the token check admits is
+  the owner, and the server logs a notice at startup. Once one client is
+  listed, a client that is not listed, or a token naming no client, is
+  refused: its `tools/list` and prompts are empty and a `tools/call` answers
+  "tool not found" (audited, reason `this OAuth client is not listed in the
+  server's principals`). At least one entry must be `owner`, or the whole
+  file is refused (an edit that left the owner out would lock their session
+  out). An entry is `owner` (everything an operator may do, the
+  administration tools included) or a map:
+
+  ```yaml
+  principals:
+    clients:
+      mcp-hl-ctrl: owner
+      agent-sandbox-dbm:
+        admin_tools: true     # may list and call the administration tools; default false
+        allow:                # a grant's `allow` rules: same shape, same matching
+          - ops: [compose.up, compose.restart]
+            target: {type: project, node: charlie, project: dbm}
+  ```
+
+  A restricted client is listed the tools whose ops its `allow` names (and
+  `homelab_usage`), and a call is limited to the targets its rules cover,
+  refused with `forbidden_by_grant` outside them. Because `allow` is a
+  grant's rule list, it can never name an op only the owner may perform
+  (`secret.set` and the like), and a rule may not name a `root` (a `root`
+  target, or a project target with a `root`); either refuses the whole
+  file. **A restricted client is an operator with a narrower scope, not a
+  tenant**: the helper judges its changes as the owner's (compose binds,
+  capabilities and the like are not contained by its rules), approvals
+  follow its gate, and a grant's other guards (a required `reason`, the
+  changelog opt-out, self-target refusals, concealed existence, fuzzy name
+  matching) do not apply. `admin_tools: true` lists the administration
+  tools, which `allow` does not bound: the client can mint grants and read
+  the audit log of every principal. The administration tools are not ops, so
+  nothing in `allow` lists them. A restricted client's calls are limited
+  where each handler authorizes the targets it resolves; a tool that lists or
+  discovers (`homelab_which`, `homelab_status`) still names every match to
+  it, as it does to any operator. The limit is held for the call in a
+  task-local (`principal::client_limit`), so work a handler spawns outside
+  the call's task is not limited by it. Interactive and headless sessions of one
+  client share its entry. The section is read from the live policy, so a
+  reload adds, narrows or removes a client with no restart, and connected
+  operator sessions get `notifications/tools/list_changed`; a call in flight
+  keeps the limit it was admitted under, and an invalid edit keeps the
+  previous policy. A listed client that `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`
+  (when set) does not admit is logged at startup: its tokens never reach this
+  section.
 - **`shared`: what every grant may use outside its projects.** Optional:
   `shared.all` for every node and `shared.nodes.<node>` for one, each an
   object of the allowance fields of a grant rule's `compose`
@@ -8601,7 +8657,12 @@ unauthenticated operator names no one and never sees them.
 
 **Grant enforcement.** An operator principal sees and calls every tool except
 the administration tools, which need an OAuth sign-in, and
-`homelab_report_status`, which only a grant can call. A grant's spec is a
+`homelab_report_status`, which only a grant can call. The exception is an
+OAuth operator whose client the `server.yaml` `principals` section limits
+(§Configuration): an unlisted client sees and calls nothing, and a restricted
+client sees the tools its `allow` rules name (and `homelab_usage`) and is
+limited to the targets they cover, by the same tool-list and `authorize`
+checks a grant passes; it is not a tenant in any other respect. A grant's spec is a
 whitelist: what no rule names is neither allowed nor discoverable. It is
 enforced at the tool list (`tools/list`, `tools/call` in `ServerHandler` for
 `HomelabServer`, `crates/hlctrl-mcp/src/main.rs`) and in every tool's own
@@ -9093,7 +9154,7 @@ repo's Gitea access token; DESIGN.md §11).
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
 | `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
 | `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |
-| `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` | no | Whitespace-separated OAuth client IDs whose tokens are admitted (the token's `client_id`, else `azp`); any other client, or none, is refused with 401. Unset: no client check. See below. |
+| `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` | no | Whitespace-separated OAuth client IDs whose tokens are admitted (the token's `client_id`, else `azp`); any other client, or none, is refused with 401. Unset: no token-level client check (the `server.yaml` `principals` section is the per-client policy). See below. |
 
 Further settings of the `oauth-resource-server` crate are read under the same
 prefix with the crate's defaults: `AUDIENCES` (whitespace-separated
@@ -9121,10 +9182,14 @@ never reach them.
 **`HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`.** Whitespace-separated OAuth client
 IDs whose tokens are admitted. A token's client is its `client_id` claim, else
 its `azp`; a token naming no client, or one not listed, is refused with 401
-before any tool runs. Unset (the default) means no client check: every client
-the identity provider issues a token with the right audience to is admitted.
-Set it where the audience is shared by several clients so an unknown client
-is denied.
+before any tool runs. Unset (the default) means no token-level client check:
+every client the identity provider issues a token with the right audience to
+is admitted to the server. It is read once at startup. The `principals`
+section of `server.yaml` (§Configuration) is the per-client policy: with a
+client listed there, an unlisted client is refused per call and each client's
+reach is its own entry, reloadable without a restart. The two are
+independent; use the variable as the outer, restart-bound filter where the
+audience is shared by several clients.
 
 `ISSUER`, `RESOURCE` and `JWKS_URI` must be `https` unless the host is loopback
 or `HOMELAB_MCP_OAUTH_ALLOW_INSECURE_HTTP=true`.

@@ -127,7 +127,9 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   authenticates as its own OAuth client with the client-credentials grant (a
   provider-side setting, unverified for Authelia here), mints, updates, revokes,
   shows and validates devbox grants, and has no human to ask. Its
-  `client_id` is a key of `approval.gate.clients` with the value `none`, and, when
+  `client_id` is a key of `approval.gate.clients` with the value `none`, a key
+  of `principals.clients` (restricted, with `admin_tools: true`) once that
+  section is configured, and, when
   `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` is set, one of its entries. An
   interactive Claude Code session (the `mcp-hl-ctrl` client) is not named
   there, so it keeps the gate its declaration selects (elicitation, or
@@ -177,13 +179,21 @@ client; a pre-registered client avoids this.
 ## 6. Per-tool restriction
 
 Per-tool restriction is by principal; no tool needs a scope of its own. An
-operator token (any valid OAuth access token, or the static token; the admin
-role) is full access to every tool on `/mcp` except `homelab_report_status`,
+operator token (an OAuth access token whose client is `owner` in the
+`principals` section of `server.yaml`, or any valid OAuth access token while
+that section is not configured, or the static token; the admin role) is full
+access to every tool on `/mcp` except `homelab_report_status`,
 which only a grant can call, and the administration tools
 (`homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`,
 `_schema`, `_validate`, `homelab_audit_list`), which need an OAuth sign-in. What
 an operator may do is limited by the floor and, for risky calls, by the
-approval of `DESIGN.md` §6.2, not by a scope. A grant token on `/mcp/grant`
+approval of `DESIGN.md` §6.2, not by a scope. An OAuth client the owner
+registers as restricted in `principals` is limited, by its `client_id`, to a
+grant-shaped `allow` rule list (and, with `admin_tools: true`, the
+administration tools); a client that section does not list is refused once it
+lists any. This is the per-principal policy: the client is the key (groups in
+an access token are unverified for Authelia and not used), and it binds OAuth
+operators only (TOOLS.md, Configuration, `principals`). A grant token on `/mcp/grant`
 (the tenant role) is restricted to the tools whose operations its spec lists
 and, per call, to the resolved targets its rules cover (`DESIGN.md` §6.1,
 TOOLS.md *Routes and principals*).

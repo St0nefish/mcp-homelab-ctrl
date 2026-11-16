@@ -1085,7 +1085,7 @@ once at startup). **Untested** as a sequence in this runbook; each setting is fr
       HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT: "true"                    # Authelia: accept only at+jwt tokens
       # HOMELAB_MCP_OAUTH_JWKS_URI:            unset: discovered from the issuer
       # HOMELAB_MCP_OAUTH_REQUIRED_SCOPE:      unset (and _SCOPES unset): mcp:read
-      # HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS:  whitespace-separated; unset: no client check
+      # HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS:  whitespace-separated; unset: no token-level client check
       # HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER: "false" ignores HOMELAB_MCP_TOKEN; default true
 ```
 
@@ -1096,7 +1096,11 @@ server, naming what is missing. `HOMELAB_MCP_OAUTH_ENABLED` forces it on or off.
 must be `https` except on loopback. The full table and the crate settings read under the same
 prefix (`REQUIRE_AT_JWT` among them) are in [`TOOLS.md`](TOOLS.md), OAuth. Set
 `ALLOWED_CLIENT_IDS` to the admin client and any automation client (Stage 5.3) where the
-audience is shared with other clients.
+audience is shared with other clients. To restrict what a client may do, or to refuse any
+client the file does not list, add a `principals` section to `server.yaml`
+([`TOOLS.md`](TOOLS.md), Configuration): list the owner's own client as `owner` first, because
+once any client is listed an unlisted one is refused. Without the section every OAuth client
+the token check admits is the owner, and the server logs a notice at startup.
 
 **AGENT**, on the owner's workstation (Claude Code; `--client-id` and `--callback-port` as
 registered):
@@ -1228,7 +1232,11 @@ can ask, and every `always` grant tool answers `approval_unavailable`.
          dbm-manager: none        # dbm's OAuth client_id
    ```
 
-3. When `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` is set, add the client id to it.
+3. When `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` is set, add the client id to it. When
+   `server.yaml` has a `principals` section, add the client there too, with `admin_tools: true`
+   (dbm mints grants, and the administration tools are not bounded by `allow`: this client can
+   mint a grant of any scope) and the `allow` rules for the projects it manages (an unlisted
+   client is refused).
 
 The static token is not an alternative: it reaches no administration tool, so the grant tools
 need the OAuth client.

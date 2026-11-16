@@ -106,7 +106,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::HomelabServer;
-use crate::principal::Principal;
+use crate::principal::{self, Principal};
 
 /// Why a lifecycle verb on this server's own service is refused for every
 /// caller (design record F1).
@@ -581,14 +581,27 @@ impl Drop for ListGate {
     }
 }
 
-/// Whether `principal` may perform `op` on `target`: an operator always, a
-/// grant when one of its rules covers it. The one exception to the
-/// whitelist: an op of an `every_grant` tool (`crate::ops::every_grant_op`, the
-/// service-usage rules) on the global scope, which every grant may perform
-/// because it reads compiled-in text and reaches nothing a rule could scope.
+/// Whether `principal` may perform `op` on `target`: an operator always
+/// (but for a restricted OAuth client, which only what its `principals` rules
+/// cover: [`principal::client_limit`]), a grant when one of its rules covers
+/// it. The one exception to the whitelist: an op of an `every_grant` tool
+/// (`crate::ops::every_grant_op`, the service-usage rules) on the global
+/// scope, which every grant may perform because it reads compiled-in text and
+/// reaches nothing a rule could scope.
 pub(crate) fn permits(principal: &Principal, op: &str, target: &OpTarget) -> bool {
     match principal {
-        Principal::Operator { .. } => true,
+        Principal::Operator { .. } => {
+            match principal::client_limit().filter(|_| principal.is_oauth_operator()) {
+                Some(limit) => match limit {
+                    principal::ClientLimit::Rules(rules) => {
+                        matches!(target, OpTarget::Global) && crate::ops::every_grant_op(op)
+                            || rules.allows(op, target)
+                    }
+                    principal::ClientLimit::Nothing => false,
+                },
+                _ => true,
+            }
+        }
         Principal::Grant(_)
             if matches!(target, OpTarget::Global) && crate::ops::every_grant_op(op) =>
         {

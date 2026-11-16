@@ -1001,13 +1001,23 @@ issuer byte-exactness, Authelia's client requirements) live in [`mcp-oauth-desig
 clients to the listed client IDs (the token's `client_id`, else `azp`): a
 token from any other client, or naming none, is refused with 401 at the auth
 layer, before a principal exists. Unset, every client the identity provider
-issues a token with the right audience to is admitted.
+issues a token with the right audience to is admitted at that layer. The
+per-client policy is the `principals` section of `server.yaml`
+(`crates/hlctrl-mcp/src/principals.rs`): once a client is listed, an OAuth
+operator whose client is not listed (or that names none) sees no tools, and a
+listed client is either `owner` (full operator access) or restricted to a
+grant-shaped `allow` rule list, enforced at the tool-visibility check
+(`tool_visibility_in`) and at `authz::permits`, which every handler passes.
+It binds OAuth operators only, never a grant, the static token, the
+unauthenticated mode or the CLI, and it is read from the live policy on every
+call, so a reload changes it without a restart.
 
 **Principals and the grant route.** Every MCP request carries a principal
 (`crates/hlctrl-mcp/src/principal.rs`). On `/mcp` it is the **operator**: an
 OAuth caller with the token's `sub`, `client_id` and scopes, or a static-token (or, with no
 auth configured, unauthenticated) caller with no subject and no scope. All
-of these are admins (§6.3); the approval gate of an OAuth operator is chosen by
+of these are admins (§6.3), though an OAuth operator's reach is its `principals`
+entry when the section is configured; the approval gate of an OAuth operator is chosen by
 its `client_id` and the static token's by `approval.gate.static_token` (§6.2). A grant
 token (`hlg_…`, minted and stored by `grants.rs` in the state database) is
 refused on `/mcp` and admitted only on `/mcp/grant`, which is mounted when

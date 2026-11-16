@@ -92,6 +92,7 @@ mod mcp_trace;
 mod ops;
 mod policy;
 mod principal;
+mod principals;
 mod progress;
 mod prompts;
 mod propagate;
@@ -6607,7 +6608,7 @@ impl HomelabServer {
                 p.reason.clone(),
             );
             // A grant: a root rule, or a project rule naming the new project.
-            if matches!(principal, Principal::Grant(_)) {
+            if matches!(principal, Principal::Grant(_)) || principal::client_limit().is_some() {
                 // A node that cannot say is no root a rule can name: refused
                 // as any call outside the grant's scope.
                 let root = lc_create::projects_root(&ctx, &p.node).await.ok();
@@ -8374,6 +8375,33 @@ impl HomelabServer {
         if entry.is_some_and(|e| e.admin) && !principal.is_oauth_operator() {
             return Err(principal::ADMIN_REFUSAL);
         }
+        if principal.is_oauth_operator() {
+            match self
+                .policy
+                .current()
+                .principals()
+                .verdict(principal.client_id())
+            {
+                principals::Verdict::Unrestricted => {}
+                principals::Verdict::Unlisted => {
+                    return Err("this OAuth client is not listed in the server's principals");
+                }
+                // The approval tool is the session's own, not an op.
+                principals::Verdict::Restricted { .. } if tool == approval::APPROVE_TOOL => {}
+                principals::Verdict::Restricted { admin_tools, .. }
+                    if entry.is_some_and(|e| e.admin) =>
+                {
+                    if !admin_tools {
+                        return Err("this OAuth client may not use the administration tools");
+                    }
+                }
+                principals::Verdict::Restricted { allow, .. } => {
+                    if !ops::grant_sees(tool, &allow) {
+                        return Err("no allow rule of this OAuth client lists an op of this tool");
+                    }
+                }
+            }
+        }
         match principal {
             Principal::Operator { .. } if entry.is_some_and(|e| e.grant_only) => {
                 Err("only a grant principal can call this tool")
@@ -8381,6 +8409,27 @@ impl HomelabServer {
             Principal::Operator { .. } => Ok(()),
             Principal::Grant(g) if ops::grant_sees(tool, &g.spec) => Ok(()),
             Principal::Grant(_) => Err("no allow rule of the grant lists an op of this tool"),
+        }
+    }
+
+    /// The rules `principal`'s calls are limited to: those of a restricted
+    /// OAuth client in the `principals` section of the live policy; `None`
+    /// for everyone else.
+    fn client_limit_for(&self, principal: &Principal) -> Option<principal::ClientLimit> {
+        if !principal.is_oauth_operator() {
+            return None;
+        }
+        match self
+            .policy
+            .current()
+            .principals()
+            .verdict(principal.client_id())
+        {
+            principals::Verdict::Restricted { allow, .. } => {
+                Some(principal::ClientLimit::Rules(allow))
+            }
+            principals::Verdict::Unlisted => Some(principal::ClientLimit::Nothing),
+            principals::Verdict::Unrestricted => None,
         }
     }
 
@@ -8550,6 +8599,10 @@ impl rmcp::ServerHandler for HomelabServer {
             }
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
         }
+        // The limit is fixed here, with the check that admitted the call: a
+        // reload that removes the client while the call waits to be approved
+        // does not lift it.
+        let limit = self.client_limit_for(&principal);
         // A grant cannot hide its own changes: `changelog: false` is an
         // operator's alone, and a grant's change names its `reason`, which the
         // changelog entry records. Both are refused for a grant before
@@ -8636,9 +8689,12 @@ impl rmcp::ServerHandler for HomelabServer {
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let (result, notes) = audit::collect(approval::scope(
             Arc::clone(&call_ctx),
-            principal::scope(
-                principal.clone(),
-                progress::scope(progress, router.call(call)),
+            principal::scope_client_limit(
+                limit,
+                principal::scope(
+                    principal.clone(),
+                    progress::scope(progress, router.call(call)),
+                ),
             ),
         ))
         .await;
@@ -10049,6 +10105,9 @@ async fn main() -> anyhow::Result<()> {
     server.fleet.refresh(&server.cfg.inventory_path());
     if let Ok(inv) = Inventory::load(&server.cfg.inventory_path()) {
         policy::warn_unknown_shared_nodes(&server.policy.current(), &inv);
+    }
+    if let Some(resolved) = &oauth_config {
+        policy::warn_principals(&server.policy.current(), &resolved.allowed_client_ids);
     }
 
     // Pulls and applies pushes (the webhook) and reconciles node policy,
@@ -17259,6 +17318,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `principals` in the policy: only an OAuth operator is judged by it.
+    /// The static token, the unauthenticated mode and a grant are not, and
+    /// without the section every OAuth client is the owner.
+    #[tokio::test]
+    async fn principals_judge_oauth_operators_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dir.path(), Arc::new(MockSshRunner::new(vec![])));
+        server.store = Some(Arc::new(
+            store::Store::open(&dir.path().join("state"))
+                .await
+                .expect("store"),
+        ));
+        let oauth = |client: Option<&str>| Principal::Operator {
+            credential: principal::OperatorCredential::OAuth,
+            sub: Some("me".into()),
+            client_id: client.map(str::to_string),
+        };
+        // No section: every OAuth client is the owner.
+        assert!(
+            server
+                .tool_visibility(&oauth(Some("any")), "homelab_status")
+                .is_ok()
+        );
+        assert!(
+            server
+                .tool_visibility(&oauth(None), "homelab_grant_list")
+                .is_ok()
+        );
+
+        server.policy = policy::SharedPolicy::new(
+            policy::PolicyConfig::from_yaml(
+                "principals:
+  clients:
+    boss: owner
+    dbm:
+      allow:
+        - ops: [compose.up]
+          target: {type: project, node: n, project: p}
+    dbm-admin:
+      admin_tools: true
+      allow:
+        - ops: [compose.up]
+          target: {type: project, node: n, project: p}
+",
+            )
+            .unwrap(),
+        );
+        let see = |p: &Principal, tool| server.tool_visibility(p, tool);
+        assert!(see(&oauth(Some("boss")), "homelab_status").is_ok());
+        assert!(see(&oauth(Some("boss")), "homelab_grant_list").is_ok());
+        for tool in ["homelab_status", "homelab_compose"] {
+            assert!(
+                see(&oauth(Some("stranger")), tool).is_err(),
+                "unlisted: {tool}"
+            );
+            assert!(see(&oauth(None), tool).is_err(), "no client: {tool}");
+        }
+        // Restricted: the tools its ops belong to, the usage text every
+        // grant reads, no administration tools unless granted.
+        assert!(see(&oauth(Some("dbm")), "homelab_compose").is_ok());
+        assert!(see(&oauth(Some("dbm")), "homelab_usage").is_ok());
+        assert!(see(&oauth(Some("dbm")), "homelab_status").is_err());
+        assert!(see(&oauth(Some("dbm")), "homelab_grant_list").is_err());
+        assert!(see(&oauth(Some("dbm-admin")), "homelab_grant_list").is_ok());
+        assert!(see(&oauth(Some("dbm-admin")), "homelab_status").is_err());
+        // The static token and the unauthenticated mode name no client and
+        // are not judged by the section.
+        for credential in [
+            principal::OperatorCredential::StaticToken,
+            principal::OperatorCredential::Unauthenticated,
+        ] {
+            let p = Principal::Operator {
+                credential,
+                sub: None,
+                client_id: None,
+            };
+            assert!(see(&p, "homelab_status").is_ok(), "{credential:?}");
+        }
+    }
+
+    /// A restricted client's calls are limited to its rules at the one
+    /// check every handler passes (`authz::permits`); an unrestricted call
+    /// is not.
+    #[tokio::test]
+    async fn a_restricted_client_is_limited_by_permits() {
+        let spec: grants::GrantSpec = serde_json::from_value(json!({
+            "allow": [{"ops": ["compose.up"],
+                       "target": {"type": "project", "node": "n", "project": "p"}}]
+        }))
+        .unwrap();
+        let project = |name: &str| hlctrl_core::op_target::OpTarget::Project {
+            node: "n".into(),
+            project: name.into(),
+            root: None,
+        };
+        let oauth = Principal::Operator {
+            credential: principal::OperatorCredential::OAuth,
+            sub: Some("me".into()),
+            client_id: Some("dbm".into()),
+        };
+        // Outside the limit's scope: unrestricted.
+        assert!(authz::permits(&oauth, "compose.down", &project("p")));
+        principal::scope_client_limit(Some(principal::ClientLimit::Rules(Arc::new(spec))), async {
+            assert!(authz::permits(&oauth, "compose.up", &project("p")));
+            assert!(!authz::permits(&oauth, "compose.up", &project("other")));
+            assert!(!authz::permits(&oauth, "compose.down", &project("p")));
+            assert!(!authz::permits(&oauth, "secret.set", &project("p")));
+            // The static token is never limited, even inside the scope.
+            let static_token = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+            };
+            assert!(authz::permits(
+                &static_token,
+                "compose.down",
+                &project("other")
+            ));
+        })
+        .await;
+        principal::scope_client_limit(None, async {
+            assert!(authz::permits(&oauth, "compose.down", &project("p")));
+        })
+        .await;
+        // A client removed by a reload after it was admitted is limited to
+        // nothing, not released.
+        principal::scope_client_limit(Some(principal::ClientLimit::Nothing), async {
+            assert!(!authz::permits(&oauth, "compose.up", &project("p")));
+        })
+        .await;
     }
 
     // ---- approval flags ---------------------------------------------------------
@@ -30003,6 +30194,93 @@ nodes:
                 .await
                 .expect("POST");
             assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+
+        /// A token for `client`, as the test issuer mints it.
+        fn token_for_client(client: &str) -> String {
+            oauth_testing::mint(
+                oauth_testing::KEY_A_PEM,
+                oauth_testing::KID_A,
+                &json!({
+                    "iss": oauth_testing::ISSUER,
+                    "aud": oauth_testing::AUDIENCE,
+                    "azp": client,
+                    "sub": "user-1",
+                    "exp": oauth_testing::now() + 3600,
+                    "scope": "mcp:read hlctrl:grants",
+                }),
+            )
+        }
+
+        /// With a `principals` section in the live policy, over HTTP: the
+        /// `owner` client sees the whole list, a restricted client only the
+        /// tools its rules reach, an unlisted client nothing (and its call
+        /// is "tool not found"); a reload adds a client with no restart.
+        #[tokio::test]
+        async fn principals_decide_what_each_oauth_client_sees_and_calls() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            let yaml = |extra: &str| {
+                format!(
+                    "principals:\n  clients:\n    {owner}: owner\n    dbm:\n      allow:\n        \
+                     - ops: [compose.up]\n          target: {{type: project, node: nodeA, \
+                     project: dbm}}\n{extra}",
+                    owner = oauth_testing::AUDIENCE,
+                )
+            };
+            server.policy =
+                policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(&yaml("")).unwrap());
+            let policy = server.policy.clone();
+            let f = GrantFixture::new().await;
+            let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
+            let config = oauth_testing::resolved_config(&jwks.url);
+            let (_probe, srv) = mcp_app(server, &f, test_auth(None, Some(config))).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+
+            let owner = tool_names(
+                &rpc(
+                    &srv.base,
+                    "/mcp",
+                    &token_for_client(oauth_testing::AUDIENCE),
+                    list.clone(),
+                )
+                .await,
+            );
+            assert!(owner.len() > 5, "{owner:?}");
+            assert!(owner.contains(&"homelab_status".to_string()));
+
+            let dbm =
+                tool_names(&rpc(&srv.base, "/mcp", &token_for_client("dbm"), list.clone()).await);
+            assert!(dbm.contains(&"homelab_compose".to_string()), "{dbm:?}");
+            assert!(!dbm.contains(&"homelab_status".to_string()), "{dbm:?}");
+            assert!(!dbm.contains(&"homelab_grant_list".to_string()), "{dbm:?}");
+
+            let ghost = token_for_client("ghost");
+            assert!(tool_names(&rpc(&srv.base, "/mcp", &ghost, list.clone()).await).is_empty());
+            let denied = rpc(&srv.base, "/mcp", &ghost, call("homelab_status", json!({}))).await;
+            assert!(denied["error"].is_object(), "{denied}");
+            assert!(
+                denied["error"]["message"]
+                    .to_string()
+                    .contains("tool not found")
+            );
+
+            // A reload that lists the client lets it in on its next request.
+            let f2 = tempfile::tempdir().expect("tempdir");
+            let path = f2.path().join("server.yaml");
+            std::fs::write(
+                &path,
+                yaml(
+                    "    ghost:\n      allow:\n        - ops: [compose.up]\n          target: \
+                      {type: project, node: nodeA, project: g}\n",
+                ),
+            )
+            .unwrap();
+            policy.reload_if_changed(&path).expect("reload");
+            let ghost_now = tool_names(&rpc(&srv.base, "/mcp", &ghost, list).await);
+            assert!(
+                ghost_now.contains(&"homelab_compose".to_string()),
+                "{ghost_now:?}"
+            );
         }
 
         fn admin() -> Principal {
