@@ -59,7 +59,7 @@ server's `shared` set (`server.yaml`); the owner changes both.
   runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
   `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
   destroy, sanoid changes, image prune, volume remove, helper update, compose baseline changes, project
-  rename and teardown, grant create, update, extend and
+  rename and teardown, job removal, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
   something new outside the project (**compose-operations**), an exec, copy-in or one-shot
   into a privileged container, a call on the server's own project, a change of a policy root's
@@ -734,10 +734,15 @@ name, judged here.
   timeout and no shell needs to be backgrounded inside another container. The
   container is **not** removed automatically: read what it wrote with
   `homelab_logs` naming the `container` the start returns, its status with
-  `homelab_job_status`, and remove it with `homelab_job_remove`. A project holds
+  `homelab_job_status` (`hlctrl job-status <service>`, which lists every job of
+  the project with its exit code), and remove it with `homelab_job_remove`
+  (`hlctrl job-remove <service> <job_id>`). A project holds
   at most 16 job containers, running or not; past that a start runs nothing
   (`conflict`, reason `too_many_jobs`), so remove a finished job before starting
-  another. Everything else is the one-shot's: the service definition is the
+  another. Removing one is **not undoable**: its logs and exit status go with
+  the container, so read them first. Its volumes stay — a removal never takes a
+  volume — and a job that is still running is refused unless the call says
+  `stop`. Everything else is the one-shot's: the service definition is the
   container, the image is never pulled, dependencies are not started, and the
   project lock is held while the container is created. A node needs a helper
   that serves `compose.job_start` (`homelab_helper_update`).

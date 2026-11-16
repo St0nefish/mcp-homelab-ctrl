@@ -53,7 +53,8 @@
 //! is granted only on a container, a project or a root rule, never on
 //! every container of a node; `homelab_compose_run` and `homelab_job_start`,
 //! whose ops run an arbitrary command in a new container of a compose
-//! service, only on a project or a root rule.
+//! service, only on a project or a root rule, and so `homelab_job_status` and
+//! `homelab_job_remove`, which read and remove what those left behind.
 //!
 //! A tool whose [`ToolOps::node_rule`] is false is also
 //! `homelab_secret_copy`, which moves a secret from one project into another:
@@ -710,6 +711,11 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // The same command detached: the container is left behind, so the same
     // targets apply — a project or a root rule only.
     no_node_rule(entry("homelab_job_start", &["compose.job"], Project, true)),
+    // Reading and removing what that left behind: the jobs of one project, so
+    // the same targets again — a container rule names a job's container by no
+    // name the grant could have listed before it existed.
+    no_node_rule(entry("homelab_job_status", &["job.read"], Project, true)),
+    no_node_rule(entry("homelab_job_remove", &["job.remove"], Project, true)),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
     entry(
@@ -1226,8 +1232,44 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
+    /// `job.read` and `job.remove` — reading and removing what
+    /// `compose.job` left behind — are grantable on the same targets: a job
+    /// belongs to its project, so a container rule has nothing to name and a
+    /// node rule is refused.
+    #[test]
+    fn job_read_and_job_remove_are_grantable_on_projects_and_roots_only() {
+        for (tool, op) in [
+            ("homelab_job_status", "job.read"),
+            ("homelab_job_remove", "job.remove"),
+        ] {
+            let spec = |target: serde_json::Value| {
+                serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                    "allow": [{"ops": [op], "target": target}]
+                }))
+            };
+            for target in [
+                serde_json::json!({"type": "project", "node": "box1", "project": "authelia"}),
+                serde_json::json!({"type": "root", "node": "box1", "root": "docker"}),
+            ] {
+                let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
+                assert!(grant_sees(tool, &s), "{tool} {target}");
+            }
+            for target in [
+                serde_json::json!({"type": "node", "node": "box1"}),
+                serde_json::json!({"type": "container", "node": "box1", "container": "authelia"}),
+                serde_json::json!({"type": "global"}),
+            ] {
+                assert!(spec(target.clone()).is_err(), "{tool} {target}");
+            }
+            let e = for_tool(tool).expect("entry");
+            assert_eq!(e.target, TargetKind::Project);
+            assert_eq!(e.also, None);
+            assert!(e.grantable && !e.is_admin() && !e.node_rule);
+        }
+    }
+
     /// `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`,
-    /// `homelab_job_start`,
+    /// `homelab_job_start`, `homelab_job_status`, `homelab_job_remove`,
     /// `homelab_secret_copy`, `homelab_secret_wire`, `homelab_secret_delete`,
     /// `homelab_project_create`, `homelab_service_create`,
     /// `homelab_service_update` and `homelab_service_remove` are the tools a
@@ -1252,7 +1294,9 @@ mod tests {
                 "homelab_docker_exec",
                 "homelab_docker_copy_in",
                 "homelab_compose_run",
-                "homelab_job_start"
+                "homelab_job_start",
+                "homelab_job_status",
+                "homelab_job_remove"
             ]
         );
     }

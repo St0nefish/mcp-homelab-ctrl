@@ -108,6 +108,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_docker_copy_in",
     "homelab_compose_run",
     "homelab_job_start",
+    "homelab_job_remove",
     "homelab_compose",
     "homelab_compose_remove",
     "homelab_file_edit",
@@ -191,6 +192,8 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_docker_copy_in", Dynamic),
         ("homelab_compose_run", Dynamic),
         ("homelab_job_start", Dynamic),
+        ("homelab_job_status", Never),
+        ("homelab_job_remove", Always),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
         ("homelab_changelog_add", Never),
@@ -1410,6 +1413,51 @@ impl crate::HomelabServer {
         .await
     }
 
+    /// The approval of an admin's `job.remove` of `job_id` in `project`: the
+    /// tool's `always` reason (its mode is `always`, as every removal in this
+    /// server is), and `self_target` when the project is this server's own —
+    /// a job of it is a container that ran with this server's credentials and
+    /// secrets, and removing it takes its logs and exit status with it. There
+    /// is no content to preview: the call removes a container the node already
+    /// has, and touches no compose definition. A grant asks nothing: its own
+    /// project's jobs are its to remove, and a job of this server's own
+    /// project is refused before this.
+    pub(crate) async fn approve_job_remove(
+        &self,
+        principal: &Principal,
+        project: &hlctrl_core::types::ServiceMatch,
+        job_id: &str,
+    ) -> Result<(), HlError> {
+        let mut reasons = Vec::new();
+        if self.policy.current().approval().triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(project))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "job {job_id} of '{}' on {} is a container that ran with this server's \
+                     credentials and secrets; removing it takes its logs and exit status",
+                    id.project, id.node
+                ),
+            });
+        }
+        let target = json!({
+            "node": project.node,
+            "project": project.project,
+            "job_id": job_id,
+        });
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_job_remove".to_string(),
+                op: "job.remove".to_string(),
+                target_label: "Target",
+                target: target.as_object().cloned().unwrap_or_default(),
+                reasons,
+            },
+        )
+        .await
+    }
+
     /// The approval of an admin's call that acts on this server's own
     /// compose project (trigger `self_target`), for the tool being served:
     /// `what` says how, `target` what it resolved to. `self_target: never`
@@ -2028,6 +2076,7 @@ mod tests {
                 "homelab_docker_image_prune",
                 "homelab_docker_volume_remove",
                 "homelab_helper_update",
+                "homelab_job_remove",
                 "homelab_grant_create",
                 "homelab_grant_revoke",
                 "homelab_grant_extend",

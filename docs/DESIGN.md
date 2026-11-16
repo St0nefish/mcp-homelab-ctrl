@@ -694,6 +694,12 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_docker_volumes` — a node's docker volumes with their compose labels, referencing containers and `orphan` (operator only).
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
+- `homelab_job_status` — a project's jobs (`job.read`): each detached one-off
+  container's state, exit code and start and finish times, as the node reports
+  them, narrowed to one job by the `job_id` `homelab_job_start` answered. A job
+  is recognised from the node's own listing (the project label, the job name of
+  its service, docker's one-off label), so a service's ordinary containers are
+  never in the answer. Read-only, and it asks nobody.
 - `homelab_changelog_list` — list the changelog, or show one entry.
 - `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
   compose, refusals), compiled into the server; served to every grant without
@@ -827,6 +833,15 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   containers per project (`conflict`, `too_many_jobs`). Nothing streams and
   nothing scrubs: the job's output is read afterwards with `homelab_logs`, and
   the container is removed only by a later call.
+- `homelab_job_remove` — removes one job's container (`job.remove`,
+  `docker.container_remove` kind `job`) and reads it back. The container comes
+  from the project's own `docker.ps` listing, never from the caller, and the
+  helper judges it again under the project's lock: the job name of its own
+  labels and docker's one-off label, and for a tenant the project it holds. A
+  running job is refused unless `stop`; the removal is never `-v` and never
+  forced, so the job's volumes stay. Irreversible for what the container holds —
+  its logs and exit status — so it is an `always` tool, like the other removals.
+  Grantable on a project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -876,6 +891,10 @@ is the checklist, not a server guarantee.
   privileged container only when the rule sets `exec_privileged`.
   `homelab_job_start`: the same argv detached (`compose.job_start`), its
   container left behind; grantable on the same project or root rules.
+  `homelab_job_status` and `homelab_job_remove` read and clear what those left
+  (`job.read`, `job.remove`), on the same project or root rules and never by a
+  container name the caller supplies; the removal is irreversible for the job's
+  logs and leaves its volumes alone.
 - [ ] `homelab_docker_copy_in`: one file the call carries written into a running
   container (`docker.copy_in`). Grantable on the same three rule kinds as
   `docker.exec`, never a node rule; into a privileged container only when the

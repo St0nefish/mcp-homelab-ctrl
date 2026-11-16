@@ -2846,6 +2846,77 @@ impl HomelabServer {
         Ok(out)
     }
 
+    /// List the jobs of the authorized project (`job.read`). The project sent
+    /// is the one discovery resolved, never the caller's string; `job_id`
+    /// narrows the answer to one job and is already validated.
+    ///
+    /// The audit row records the project target, and the job id when the call
+    /// named one. Nothing is changed, so nothing more is noted.
+    pub(crate) async fn job_status_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        job_id: Option<&str>,
+    ) -> Result<Vec<hlctrl_core::node_ops::JobStatus>, HlError> {
+        auth.require("job.read")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        if let Some(id) = job_id {
+            noted["job_id"] = json!(id);
+        }
+        audit::note_allowed(auth.op, noted);
+        let project = node_ops::oneshot_project(m)?;
+        node_ops::job_status(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            &project,
+            job_id,
+        )
+        .await
+    }
+
+    /// Remove the job `job_id` of the authorized project (`job.remove`),
+    /// stopping it first when `stop`. The project sent is the one discovery
+    /// resolved; the container is the one `node_ops::job_remove` enumerates
+    /// from the project's own listing, never a caller's string.
+    ///
+    /// The audit row records the project target with the job id, and after the
+    /// removal the container and the read-back.
+    pub(crate) async fn job_remove_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        job_id: &str,
+        stop: bool,
+    ) -> Result<hlctrl_core::node_ops::JobRemoval, HlError> {
+        auth.require("job.remove")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        noted["job_id"] = json!(job_id);
+        noted["stop"] = json!(stop);
+        audit::note_allowed(auth.op, noted.clone());
+        let project = node_ops::oneshot_project(m)?;
+        let out = node_ops::job_remove(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            &project,
+            job_id,
+            stop,
+        )
+        .await?;
+        noted["container"] = json!(out.container);
+        noted["service"] = json!(out.service);
+        noted["exists"] = out.exists.to_value();
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
     // ---- files -------------------------------------------------------------
 
     pub(crate) async fn list_dir_of(

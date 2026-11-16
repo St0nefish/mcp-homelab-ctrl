@@ -14,11 +14,12 @@ use std::time::Instant;
 
 use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeJobStartParams, ComposeOneshot, ContainerPath, ContainerRef, CopyInMode, CopyInParams,
-    CopyInSize, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
+    ComposeJobStartParams, ComposeOneshot, ContainerParams, ContainerPath, ContainerRef,
+    ContainerRemoveKind, ContainerRow, CopyInMode, CopyInParams, CopyInSize, DfResult,
+    DockerContainerDetail, DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX,
     ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams,
-    ImagePruneResult, ImageRow, JobStartResult, OneshotParams, PruneHours, PruneMode, VolumeDetail,
-    VolumeLsResult,
+    ImagePruneResult, ImageRow, JobStartResult, OneshotParams, PruneHours, PruneMode, PsFilter,
+    VolumeDetail, VolumeLsResult,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
@@ -37,6 +38,7 @@ use crate::inventory::Inventory;
 use crate::priv_client::{PrivClient, StreamBuffers};
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
+use crate::verify::PostState;
 
 /// The helper client of the enabled inventory node `node`. A node marked
 /// `helper: false` (a firewall) is refused before it is contacted.
@@ -886,6 +888,456 @@ pub async fn run_recorded_job(
     )
     .await;
     Ok(job_response_body(site, &out, changelog))
+}
+
+// ---- a job's status and removal ------------------------------------------
+
+/// The hex characters a job container's name ends with. The node's helper
+/// requires the same of `docker.container_remove` with kind `job`
+/// (`hlctrl_priv::ops::docker::JOB_HEX_LEN`), so a name this parses is a name
+/// that op accepts.
+pub const JOB_HEX_LEN: usize = 16;
+
+/// Whether `hex` is a job id: exactly [`JOB_HEX_LEN`] lowercase hex.
+fn is_job_hex(hex: &str) -> bool {
+    hex.len() == JOB_HEX_LEN
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What a job container's name names: the compose service the job ran as, and
+/// the job id the helper chose for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobName<'a> {
+    pub service: &'a str,
+    pub job_id: &'a str,
+}
+
+/// Parse `name` as a job container of `project`: `<project>-<service>-job-`
+/// and then exactly [`JOB_HEX_LEN`] lowercase hex; `None` for any other name.
+///
+/// This is the controller's one parser of that shape: the lifecycle's split of
+/// a service's containers into orphans and jobs, and the job tools, both read
+/// a container's name through it. It agrees with the helper's own
+/// (`hlctrl_priv::ops::docker::is_project_job_name`), including a service name
+/// that holds `-job-`: the last `-job-` is the separator, and the service is
+/// everything before it.
+///
+/// The name is the node's text. Nothing here trusts it further than as a
+/// lookup key: a caller that acts on a job is sent the container this code
+/// enumerated, never the caller's own string.
+pub fn job_name<'a>(name: &'a str, project: &str) -> Option<JobName<'a>> {
+    let rest = name.strip_prefix(&format!("{project}-"))?;
+    let (service, hex) = rest.rsplit_once("-job-")?;
+    (!service.is_empty() && is_job_hex(hex)).then_some(JobName {
+        service,
+        job_id: hex,
+    })
+}
+
+/// `job_id` as a job id, or `invalid_input` saying what a job id is. A bad one
+/// is refused whole; nothing is stripped or rewritten.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for anything but [`JOB_HEX_LEN`] lowercase hex.
+pub fn parse_job_id(job_id: &str) -> Result<&str> {
+    if is_job_hex(job_id) {
+        Ok(job_id)
+    } else {
+        Err(HlError::InvalidInput {
+            message: format!("job_id must be {JOB_HEX_LEN} lowercase hex characters"),
+        })
+    }
+}
+
+/// The label docker gives a `docker compose run` one-off, and the value it
+/// carries on a job's container. The node's helper requires both of
+/// `docker.container_remove` with kind `job` (`hlctrl_priv::ops::docker`:
+/// `ONEOFF_LABEL`, and `True` for a detached run), so a container without them
+/// is not a job here either, whatever its name says.
+const ONEOFF_LABEL: &str = "com.docker.compose.oneoff";
+const ONEOFF_TRUE: &str = "True";
+
+/// Whether a `docker.ps` row is a job container of `project`: it carries the
+/// project's label, its name parses as a job of the project, and its compose
+/// service label is the service its name names.
+///
+/// The service label is required to agree because that is what the helper
+/// matches the name against when it removes a job: a container that carries
+/// the name but a different service is a look-alike, and status and removal
+/// must not disagree about what is a job.
+fn job_of_project<'a>(row: &'a ContainerRow, project: &str) -> Option<JobName<'a>> {
+    if row.project.as_deref() != Some(project) {
+        return None;
+    }
+    let name = job_name(&row.name, project)?;
+    (row.service.as_deref() == Some(name.service)).then_some(name)
+}
+
+/// The project's containers, stopped ones included (`docker.ps` filtered to
+/// the project), as the node lists them.
+///
+/// A node whose helper reports docker as absent has none, as in
+/// [`crate::discovery::ps_on_node`], which this calls.
+async fn project_rows(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    project: &ProjectName,
+) -> Result<Vec<ContainerRow>> {
+    // The same node checks [`node_client`] makes, so an unknown node or a
+    // firewall is refused before a session is opened for the listing.
+    let entry = inv
+        .get(node)
+        .filter(|e| e.enabled)
+        .ok_or_else(|| HlError::UnknownNode {
+            node: node.to_string(),
+        })?;
+    if !entry.has_helper() {
+        return Err(no_helper(node));
+    }
+    crate::discovery::ps_on_node(
+        runner,
+        &entry.ssh_host,
+        user,
+        PsFilter::Project(project.clone()),
+        true,
+    )
+    .await
+}
+
+/// One job of a project, and what the node reports of its container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobStatus {
+    /// The 16 hex the helper chose for the job.
+    pub job_id: String,
+    /// The container's name, as the node lists it.
+    pub container: String,
+    /// Its compose service label, which its name also names.
+    pub service: String,
+    /// `created`, `running`, `paused`, `restarting`, `removing`, `exited`,
+    /// `dead` — the node's word for it.
+    pub state: String,
+    /// Its exit code: what it exited with, or 0 while it still runs.
+    pub exit_code: i64,
+    /// RFC 3339, as docker reports it (`0001-01-01T00:00:00Z` for never).
+    pub started_at: String,
+    /// As [`Self::started_at`]; docker's never-stopped value while it runs.
+    pub finished_at: String,
+    /// Whether docker says it was killed for memory.
+    pub oom_killed: bool,
+}
+
+/// The jobs of `project` on `node`, in the order the node lists them.
+///
+/// `job_id` narrows the answer to the one job with that id; `None` lists every
+/// job of the project. A job's state, exit code and timestamps come from
+/// `docker.container_detail` for its container, so a container that vanishes
+/// between the listing and the detail is left out rather than guessed at.
+///
+/// # Errors
+///
+/// [`HlError::NotFound`] when `job_id` names no job of the project;
+/// [`HlError::UnknownNode`]; the helper's errors (`unreachable`,
+/// `helper_unavailable`, `denied` (`tenant_scope`) for a tenant that names a
+/// project it does not hold, ...) as they are.
+pub async fn job_status(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    project: &ProjectName,
+    job_id: Option<&str>,
+) -> Result<Vec<JobStatus>> {
+    let want = job_id.map(parse_job_id).transpose()?;
+    let rows = project_rows(runner, inv, user, node, project).await?;
+    let wanted: Vec<(ContainerRow, JobName<'_>)> = rows
+        .iter()
+        .filter_map(|r| job_of_project(r, project.as_str()).map(|j| (r.clone(), j)))
+        .filter(|(_, j)| want.is_none_or(|id| j.job_id == id))
+        .collect();
+    if let Some(id) = want
+        && wanted.is_empty()
+    {
+        return Err(HlError::NotFound {
+            data: crate::error::ErrorData::new(),
+            message: format!("no job {id} in project {}", project.as_str()),
+        });
+    }
+
+    let client = node_client(runner, inv, user, node)?;
+    let role = caller.role_for([project]);
+    let mut jobs = Vec::with_capacity(wanted.len());
+    for (row, name) in wanted {
+        let detail = match client
+            .call::<DockerContainerDetail>(&ContainerParams {
+                container: ContainerRef::parse(&row.name).map_err(|e| HlError::InvalidInput {
+                    message: format!("{}: {e}", row.name),
+                })?,
+                role: role.clone(),
+            })
+            .await
+        {
+            Ok(d) => d,
+            // The container went away between the listing and the detail, or
+            // docker cannot read it: it is not in the answer.
+            Err(_) => continue,
+        };
+        // The one-off label is what makes a job a job; a container that
+        // carries the name without it is a look-alike, and is not listed.
+        if detail.labels.get(ONEOFF_LABEL).map(String::as_str) != Some(ONEOFF_TRUE) {
+            continue;
+        }
+        jobs.push(JobStatus {
+            job_id: name.job_id.to_string(),
+            container: row.name,
+            service: name.service.to_string(),
+            state: detail.state.status,
+            exit_code: detail.state.exit_code,
+            started_at: detail.state.started_at,
+            finished_at: detail.state.finished_at,
+            oom_killed: detail.state.oom_killed,
+        });
+    }
+    if let Some(id) = want
+        && jobs.is_empty()
+    {
+        // It was listed and then was not: the detail could not be read.
+        return Err(HlError::NotFound {
+            data: crate::error::ErrorData::new(),
+            message: format!("no job {id} in project {}", project.as_str()),
+        });
+    }
+    Ok(jobs)
+}
+
+/// What [`job_remove`] did to one job container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobRemoval {
+    pub job_id: String,
+    pub container: String,
+    pub service: String,
+    /// Always true: a removal that did not happen is an error.
+    pub removed: bool,
+    /// The read-back (§`crate::verify`): `false` when the node no longer lists
+    /// the container, `null` when the read-back could not be made.
+    #[serde(skip_serializing_if = "PostState::is_not_read")]
+    pub exists: PostState,
+}
+
+/// Remove the job `job_id` of `project` on `node` (`docker.container_remove`
+/// with kind `job`), stopping it first when `stop` and removing it as it is
+/// when not, then read the container back.
+///
+/// The container is the one this code enumerated from the project's own
+/// `docker.ps` rows, never a caller's string: `job_id` is a lookup key into
+/// that listing. The helper makes its own judgement again (the name, the
+/// one-off label, the project, and for a tenant the project's own) and a
+/// running container without `stop` is its `conflict` (`reason: running`),
+/// which passes through as it is. The container's volumes are never removed,
+/// whatever the caller asked.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a `job_id` that is not [`JOB_HEX_LEN`]
+/// lowercase hex; [`HlError::NotFound`] when the project has no such job;
+/// [`HlError::VerifyFailed`] when the node still lists the container after the
+/// removal reported success; [`HlError::UnknownNode`]; the helper's errors
+/// (`conflict` (`running`, `not_a_job`, `changed`), `denied` (`tenant_scope`),
+/// `locked`, `unreachable`, ...) as they are.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
+pub async fn job_remove(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    project: &ProjectName,
+    job_id: &str,
+    stop: bool,
+) -> Result<JobRemoval> {
+    let id = parse_job_id(job_id)?;
+    let rows = project_rows(runner, inv, user, node, project).await?;
+    let found = rows
+        .iter()
+        .filter_map(|r| job_of_project(r, project.as_str()).map(|j| (r.clone(), j)))
+        .find(|(_, j)| j.job_id == id);
+    let (row, name) = match found {
+        Some(f) => f,
+        None => {
+            return Err(HlError::NotFound {
+                data: crate::error::ErrorData::new(),
+                message: format!("no job {id} in project {}", project.as_str()),
+            });
+        }
+    };
+    let client = node_client(runner, inv, user, node)?;
+    let container = ContainerRef::parse(&row.name).map_err(|e| HlError::InvalidInput {
+        message: format!("{}: {e}", row.name),
+    })?;
+    client
+        .docker_container_remove(
+            &container,
+            ContainerRemoveKind::Job,
+            stop,
+            &caller.role_for([project]),
+        )
+        .await?;
+    let exists = job_read_back(runner, inv, user, node, project, &row.name).await;
+    match exists {
+        PostState::There(true) => Err(HlError::verify_failed(
+            "container",
+            format!(
+                "{} is still listed by {} after the removal reported success",
+                row.name, node
+            ),
+            &[
+                ("container", serde_json::json!(row.name)),
+                ("job_id", serde_json::json!(id)),
+            ],
+        )),
+        _ => Ok(JobRemoval {
+            job_id: name.job_id.to_string(),
+            container: row.name,
+            service: name.service.to_string(),
+            removed: true,
+            exists,
+        }),
+    }
+}
+
+/// The read-back after a job removal: is the container still listed by the
+/// project? A listing that could not be made is [`PostState::Unknown`], not a
+/// failed removal — the container may well be gone, and nothing here can undo
+/// what the node already did.
+async fn job_read_back(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    project: &ProjectName,
+    container: &str,
+) -> PostState {
+    match project_rows(runner, inv, user, node, project).await {
+        Ok(rows) => PostState::there(
+            rows.iter()
+                .any(|r| r.name == container && r.project.as_deref() == Some(project.as_str())),
+        ),
+        Err(_) => PostState::Unknown,
+    }
+}
+
+/// The calls that follow a job listing: for each job in it, its logs by its
+/// own container and its removal by its own id. A listing of several jobs
+/// names both for each, because both take one container.
+pub fn job_status_next(
+    node: &str,
+    project: &str,
+    jobs: &[JobStatus],
+) -> Vec<crate::explore::NextCall> {
+    use crate::explore::NextCall;
+    jobs.iter()
+        .flat_map(|j| {
+            [
+                NextCall {
+                    tool: "homelab_logs".to_string(),
+                    args: serde_json::json!({
+                        "service": j.container,
+                        "node": node,
+                    }),
+                    why: "what this job has written".to_string(),
+                },
+                NextCall {
+                    tool: "homelab_job_remove".to_string(),
+                    args: serde_json::json!({
+                        "service": project,
+                        "node": node,
+                        "job_id": j.job_id,
+                    }),
+                    why: "remove this job's container once its output has been read".to_string(),
+                },
+            ]
+        })
+        .collect()
+}
+
+/// The response body of a job listing at `node`/`project`: the jobs and the
+/// calls that follow each of them.
+pub fn job_status_response_body(
+    node: &str,
+    project: &str,
+    jobs: &[JobStatus],
+) -> serde_json::Value {
+    serde_json::json!({
+        "node": node,
+        "project": project,
+        "jobs": jobs,
+        "next": job_status_next(node, project, jobs),
+    })
+}
+
+/// The subject of a job removal's changelog entry:
+/// `<project>/<service> job <job_id> removed`.
+pub fn job_remove_changelog_subject(project: &str, service: &str, job_id: &str) -> String {
+    format!("{project}/{service} job {job_id} removed")
+}
+
+/// Remove a job at `site` through `run` and record it in the changelog (area
+/// `docker`, op `job_remove`), the one path both the CLI and the MCP server
+/// take. A removal that failed is not recorded: nothing was removed, and the
+/// caller can see the refusal.
+///
+/// # Errors
+///
+/// Whatever `run` returns, as it is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the changelog's own inputs (reason, entry mode) travel beside the call's"
+)]
+pub async fn run_recorded_job_removal(
+    cfg: &crate::config::Config,
+    git: &crate::git::GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    node: &str,
+    project: &str,
+    job_id: &str,
+    reason: Option<&str>,
+    mode: crate::changelog::EntryMode,
+    run: impl std::future::Future<Output = Result<JobRemoval>>,
+) -> Result<serde_json::Value> {
+    let out = run.await?;
+    let subject = job_remove_changelog_subject(project, &out.service, job_id);
+    let changelog = crate::changelog::log_change(
+        cfg,
+        git,
+        guard,
+        crate::changelog::ChangeRecord {
+            area: "docker",
+            op: "job_remove",
+            node,
+            subject: &subject,
+        },
+        reason,
+        mode,
+    )
+    .await;
+    Ok(serde_json::json!({
+        "node": node,
+        "project": project,
+        "job_id": out.job_id,
+        "container": out.container,
+        "service": out.service,
+        "removed": out.removed,
+        "exists": out.exists,
+        "changelog": changelog,
+    }))
 }
 
 // ---- docker.copy_in ------------------------------------------------------
@@ -2599,6 +3051,629 @@ mod tests {
             message: "lost".into(),
             outcome_unknown: true,
         }));
+    }
+
+    // ---- a job's status and removal --------------------------------------
+
+    use hlctrl_priv::proto::docker_ops::{
+        ContainerDetail, ContainerRemoveResult, DetailState, DockerContainerRemove, DockerPs,
+    };
+
+    /// A `docker.ps` row of `project`, with its compose labels set.
+    fn row(project: &str, service: &str, name: &str, state: &str) -> ContainerRow {
+        ContainerRow {
+            id: format!("id-of-{name}"),
+            name: name.into(),
+            state: state.into(),
+            status: state.into(),
+            image: "nginx".into(),
+            project: Some(project.into()),
+            service: Some(service.into()),
+            working_dir: None,
+            config_files: None,
+            ports: Vec::new(),
+        }
+    }
+
+    /// A job container of `project`: the name, the service label and the
+    /// one-off label that make a job a job.
+    fn job_row(project: &str, service: &str, id: &str) -> ContainerRow {
+        row(
+            project,
+            service,
+            &format!("{project}-{service}-job-{id}"),
+            "exited",
+        )
+    }
+
+    /// What `docker.container_detail` answers for `name`: `oneoff` is the
+    /// label docker gives a one-off (`None` leaves it out).
+    fn detail(name: &str, state: &str, exit_code: i64, oneoff: Option<&str>) -> ContainerDetail {
+        let mut labels = std::collections::BTreeMap::new();
+        if let Some(v) = oneoff {
+            labels.insert(ONEOFF_LABEL.to_string(), v.to_string());
+        }
+        ContainerDetail {
+            id: format!("id-of-{name}"),
+            name: name.into(),
+            image_ref: "nginx".into(),
+            state: DetailState {
+                status: state.into(),
+                exit_code,
+                restart_count: 0,
+                started_at: "2026-11-16T10:00:00Z".into(),
+                finished_at: if state == "running" {
+                    "0001-01-01T00:00:00Z".into()
+                } else {
+                    "2026-11-16T10:05:00Z".into()
+                },
+                oom_killed: false,
+            },
+            health: None,
+            env: Vec::new(),
+            env_withheld: 0,
+            mounts: Vec::new(),
+            networks: Vec::new(),
+            labels,
+            restart_policy: "no".into(),
+            truncated: false,
+            redactions: 0,
+            scrub_incomplete: false,
+        }
+    }
+
+    /// The canned helper for the job tools: `rows` is what `docker.ps` lists
+    /// for the project, each with whether docker gives it the one-off label;
+    /// every name in it answers `docker.container_detail` with its state and
+    /// that label, and `docker.container_remove` takes the container out of
+    /// the listing, which is what the read-back then reports.
+    fn jobs_helper(rows: Vec<(ContainerRow, bool)>) -> FakeHelper {
+        let h = FakeHelper::new();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(rows));
+        {
+            let store = std::sync::Arc::clone(&store);
+            h.on::<DockerPs, _>(move |p| {
+                let want = match &p.filter {
+                    PsFilter::Project(p) => p.as_str(),
+                    _ => "",
+                };
+                Ok(store
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(r, _)| r.project.as_deref() == Some(want))
+                    .map(|(r, _)| r.clone())
+                    .collect())
+            });
+        }
+        {
+            let store = std::sync::Arc::clone(&store);
+            h.on::<DockerContainerDetail, _>(move |p| {
+                let name = p.container.as_str();
+                let found = store
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(r, _)| r.name == name)
+                    .cloned();
+                match found {
+                    Some((r, oneoff)) => Ok(detail(
+                        name,
+                        &r.state,
+                        0,
+                        Some(if oneoff { ONEOFF_TRUE } else { "False" }),
+                    )),
+                    None => Err(HelperError::new(
+                        ErrorKind::NotFound,
+                        format!("no container {name}"),
+                    )),
+                }
+            });
+        }
+        {
+            let store = std::sync::Arc::clone(&store);
+            h.on::<DockerContainerRemove, _>(move |p| {
+                let name = p.container.as_str().to_string();
+                let mut rows = store.lock().unwrap();
+                let before = rows.len();
+                rows.retain(|(r, _)| r.name != name);
+                if rows.len() == before {
+                    return Err(HelperError::new(
+                        ErrorKind::NotFound,
+                        format!("no container {name}"),
+                    ));
+                }
+                let service = name
+                    .rsplit_once("-job-")
+                    .and_then(|(head, _)| head.rsplit_once('-'))
+                    .map(|(_, s)| s.to_string())
+                    .unwrap_or_default();
+                Ok(ContainerRemoveResult {
+                    container: name,
+                    id: "an-id".into(),
+                    project: "app".into(),
+                    service,
+                    removed: true,
+                })
+            });
+        }
+        h
+    }
+
+    /// The same rows, every one of them a real one-off.
+    fn job_rows(rows: Vec<ContainerRow>) -> Vec<(ContainerRow, bool)> {
+        rows.into_iter().map(|r| (r, true)).collect()
+    }
+
+    /// The name parser: the helper's shape, and nothing beside it.
+    #[test]
+    fn job_name_is_the_helpers_shape_and_nothing_else() {
+        let hex = "0123456789abcdef";
+        assert_eq!(
+            job_name(&format!("app-migrate-job-{hex}"), "app"),
+            Some(JobName {
+                service: "migrate",
+                job_id: hex
+            })
+        );
+        // A service name that holds `-job-`: the last one is the separator.
+        assert_eq!(
+            job_name(&format!("app-a-job-b-job-{hex}"), "app"),
+            Some(JobName {
+                service: "a-job-b",
+                job_id: hex
+            })
+        );
+        for name in [
+            "app-migrate-job-0123456789abcde",   // one hex short
+            "app-migrate-job-0123456789abcdef0", // one hex over
+            "app-migrate-job-0123456789abcdeg",  // not hex
+            "app-migrate-job-0123456789ABCDEF",  // not lowercase
+            "app-migrate-job-",
+            "app-migrate-1",
+            "app-job-0123456789abcdef",           // no service
+            "other-migrate-job-0123456789abcdef", // another project
+            "app-migrate-job-0123456789abcdef-extra",
+        ] {
+            assert_eq!(job_name(name, "app"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_job_id_is_16_lowercase_hex_or_invalid_input() {
+        assert_eq!(
+            parse_job_id("0123456789abcdef").unwrap(),
+            "0123456789abcdef"
+        );
+        for bad in [
+            "",
+            "0",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "deadbeefdeadbeef;",
+        ] {
+            assert!(
+                matches!(parse_job_id(bad), Err(HlError::InvalidInput { .. })),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The listing is the project's job containers only: a service container,
+    /// a look-alike name, a container whose service label contradicts its
+    /// name, and a container that carries the name without the one-off label
+    /// are none of them jobs.
+    #[tokio::test]
+    async fn job_status_lists_the_projects_jobs_only() {
+        let h = jobs_helper(vec![
+            (job_row("app", "migrate", "0123456789abcdef"), true),
+            (job_row("app", "import", "fedcba9876543210"), true),
+            (row("app", "web", "app-web-1", "running"), true),
+            // A name one hex short, a service label that contradicts the name,
+            // and a real one-off of another project.
+            (
+                row("app", "web", "app-web-job-0123456789abcde", "exited"),
+                true,
+            ),
+            (
+                row("app", "other", "app-web-job-1111111111111111", "exited"),
+                true,
+            ),
+            (
+                row("app", "web", "app-web-job-2222222222222222", "exited"),
+                false,
+            ),
+            (
+                row(
+                    "other",
+                    "migrate",
+                    "other-migrate-job-0123456789abcdef",
+                    "exited",
+                ),
+                true,
+            ),
+        ]);
+        let jobs = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            jobs.iter()
+                .map(|j| (j.job_id.as_str(), j.service.as_str(), j.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("0123456789abcdef", "migrate", "exited"),
+                ("fedcba9876543210", "import", "exited"),
+            ]
+        );
+        assert_eq!(jobs[0].container, "app-migrate-job-0123456789abcdef");
+        assert_eq!(jobs[0].started_at, "2026-11-16T10:00:00Z");
+        assert_eq!(jobs[0].finished_at, "2026-11-16T10:05:00Z");
+        assert!(!jobs[0].oom_killed);
+        // One detail call per job whose name parses, and none for a container
+        // whose name is not a job name at all.
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 3);
+        assert_eq!(h.calls_of(Method::DockerPs).len(), 1);
+    }
+
+    /// A running job reports docker's own state, exit code and timestamps; the
+    /// detail's values are what the answer carries, not the row's.
+    #[tokio::test]
+    async fn job_status_reports_the_detail_of_each_job() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![job_row("app", "migrate", "0123456789abcdef")]));
+        h.on::<DockerContainerDetail, _>(|p| {
+            Ok(ContainerDetail {
+                state: DetailState {
+                    status: "running".into(),
+                    exit_code: 0,
+                    restart_count: 0,
+                    started_at: "2026-11-16T10:00:00Z".into(),
+                    finished_at: "0001-01-01T00:00:00Z".into(),
+                    oom_killed: true,
+                },
+                ..detail(p.container.as_str(), "running", 0, Some(ONEOFF_TRUE))
+            })
+        });
+        let jobs = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            Some("0123456789abcdef"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, "running");
+        assert_eq!(jobs[0].exit_code, 0);
+        assert_eq!(jobs[0].finished_at, "0001-01-01T00:00:00Z");
+        assert!(jobs[0].oom_killed);
+    }
+
+    /// One job by id; an id the project has no job for — including a
+    /// look-alike's — is `not_found`, and a malformed id is refused before
+    /// anything is asked of the node.
+    #[tokio::test]
+    async fn job_status_one_by_id_and_an_unknown_id_is_not_found() {
+        let h = jobs_helper(job_rows(vec![
+            job_row("app", "migrate", "0123456789abcdef"),
+            // The name says `web`; the service label says otherwise, so it is
+            // not a job and its id is not one either.
+            row("app", "other", "app-web-job-fedcba9876543210", "exited"),
+        ]));
+        let jobs = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            Some("0123456789abcdef"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0].service, "migrate");
+
+        for id in ["ffffffffffffffff", "fedcba9876543210"] {
+            let e = job_status(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                crate::caller::CallerRole::Admin,
+                &project(),
+                Some(id),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(e, HlError::NotFound { .. }), "{id}: {e:?}");
+        }
+        let asked = h.calls().len();
+        let e = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            Some("nope"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+        assert_eq!(
+            h.calls().len(),
+            asked,
+            "a bad id is refused before the node"
+        );
+    }
+
+    /// A tenant that names a project outside its grant is refused by the
+    /// helper, and the refusal passes through as it is.
+    #[tokio::test]
+    async fn job_status_keeps_the_helpers_tenant_refusal_typed() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| {
+            Err(HelperError::new(ErrorKind::Denied, "not your project")
+                .with("rule", "tenant_scope"))
+        });
+        let e = job_status(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+            &project(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, HlError::Denied { data, .. }
+                if data.get("rule") == Some(&serde_json::json!("tenant_scope"))),
+            "{e:?}"
+        );
+    }
+
+    /// A removal sends the container this code enumerated, kind `job`, and
+    /// reads the project back: gone is `exists: false`.
+    #[tokio::test]
+    async fn job_remove_sends_the_enumerated_container_and_reads_it_back() {
+        let h = jobs_helper(job_rows(vec![
+            job_row("app", "migrate", "0123456789abcdef"),
+            row("app", "web", "app-web-1", "running"),
+        ]));
+        let out = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.job_id, "0123456789abcdef");
+        assert_eq!(out.container, "app-migrate-job-0123456789abcdef");
+        assert_eq!(out.service, "migrate");
+        assert!(out.removed);
+        assert_eq!(out.exists, PostState::There(false));
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].params["container"],
+            serde_json::json!("app-migrate-job-0123456789abcdef")
+        );
+        assert_eq!(calls[0].params["kind"], serde_json::json!("job"));
+        assert_eq!(calls[0].params["stop"], serde_json::json!(false));
+        // The listing before, and the read-back after.
+        assert_eq!(h.calls_of(Method::DockerPs).len(), 2);
+        assert_eq!(
+            job_remove_changelog_subject("app", "migrate", "0123456789abcdef"),
+            "app/migrate job 0123456789abcdef removed"
+        );
+    }
+
+    /// `--stop` is the op's `stop: true`, and nothing else changes.
+    #[tokio::test]
+    async fn job_remove_with_stop_sends_stop_true() {
+        let h = jobs_helper(job_rows(vec![job_row(
+            "app",
+            "migrate",
+            "0123456789abcdef",
+        )]));
+        let out = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exists, PostState::There(false));
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["stop"], serde_json::json!(true));
+        assert_eq!(calls[0].params["kind"], serde_json::json!("job"));
+    }
+
+    /// A container the node still lists after a reported removal is
+    /// `verify_failed`, with `exists: true` in its data.
+    #[tokio::test]
+    async fn job_remove_still_listed_is_verify_failed() {
+        let h = jobs_helper(job_rows(vec![job_row(
+            "app",
+            "migrate",
+            "0123456789abcdef",
+        )]));
+        h.on::<DockerContainerRemove, _>(|p| {
+            Ok(ContainerRemoveResult {
+                container: p.container.as_str().into(),
+                id: "x".into(),
+                project: "app".into(),
+                service: "migrate".into(),
+                removed: true,
+            })
+        });
+        let e = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::VerifyFailed { .. }), "{e:?}");
+        let data = match &e {
+            HlError::VerifyFailed { data, .. } => data,
+            _ => unreachable!(),
+        };
+        assert_eq!(data.get("exists"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            data.get("container"),
+            Some(&serde_json::json!("app-migrate-job-0123456789abcdef"))
+        );
+    }
+
+    /// A running container without `stop`: the helper's `conflict`
+    /// (`reason: running`) passes through structured, and nothing is read back.
+    #[tokio::test]
+    async fn job_remove_keeps_a_running_conflict_structured() {
+        let h = jobs_helper(job_rows(vec![job_row(
+            "app",
+            "migrate",
+            "0123456789abcdef",
+        )]));
+        h.on::<DockerContainerRemove, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "the container is running")
+                    .with("reason", "running"),
+            )
+        });
+        let e = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict
+                    && error.data_str("reason") == Some("running")),
+            "{e:?}"
+        );
+        assert_eq!(h.calls_of(Method::DockerPs).len(), 1, "no read-back");
+    }
+
+    /// A read-back that could not be made is `exists: null`, not a failure:
+    /// the removal stands.
+    #[tokio::test]
+    async fn job_remove_an_unreadable_read_back_is_exists_null() {
+        let h = jobs_helper(job_rows(vec![job_row(
+            "app",
+            "migrate",
+            "0123456789abcdef",
+        )]));
+        h.on::<DockerContainerRemove, _>(|p| {
+            Ok(ContainerRemoveResult {
+                container: p.container.as_str().into(),
+                id: "x".into(),
+                project: "app".into(),
+                service: "migrate".into(),
+                removed: true,
+            })
+        });
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let calls = std::sync::Arc::clone(&calls);
+            h.on::<DockerPs, _>(move |_| {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    Ok(vec![job_row("app", "migrate", "0123456789abcdef")])
+                } else {
+                    Err(HelperError::new(
+                        ErrorKind::CommandFailed,
+                        "docker is unhappy",
+                    ))
+                }
+            });
+        }
+        let out = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exists, PostState::Unknown);
+        assert!(out.removed);
+    }
+
+    /// A job id the project has no container for is `not_found` and removes
+    /// nothing; a malformed id is refused before the node is asked.
+    #[tokio::test]
+    async fn job_remove_an_unknown_job_removes_nothing() {
+        let h = jobs_helper(job_rows(vec![row("app", "web", "app-web-1", "running")]));
+        h.on::<DockerContainerRemove, _>(|_| panic!("nothing to remove"));
+        let e = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdef",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+        let e = job_remove(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            &project(),
+            "0123456789abcdeg",
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
     }
 
     #[test]

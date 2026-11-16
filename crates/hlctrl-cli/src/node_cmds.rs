@@ -289,6 +289,45 @@ pub struct JobStartArgs {
     argv: Vec<String>,
 }
 
+/// `job-status`'s arguments: the project, and optionally one job by id.
+#[derive(Debug, clap::Args)]
+pub struct JobStatusArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// One job by its id: 16 lowercase hex, as `job-start` printed. Without
+    /// it, every job of the project.
+    #[arg(long)]
+    job: Option<String>,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+}
+
+/// `job-remove`'s arguments: the project, the job, and whether to stop it.
+#[derive(Debug, clap::Args)]
+pub struct JobRemoveArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The job to remove: 16 lowercase hex, as `job-start` printed.
+    job_id: String,
+    /// Stop the job first if it is still running; without this a running job
+    /// is refused and nothing is removed.
+    #[arg(long)]
+    stop: bool,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// Why; recorded in the changelog when given.
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this removal; `--reason` still names the
+    /// lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+}
+
 /// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
 #[derive(Debug, clap::Args)]
 pub struct SecretCopyArgs {
@@ -1532,6 +1571,35 @@ pub enum RuntimeCmd {
     /// (`too_many_jobs`). `--reason` is recorded in the changelog when given.
     #[command(name = "job-start")]
     JobStart(JobStartArgs),
+
+    /// List a project's jobs and what each one did (`homelab_job_status`:
+    /// read-only).
+    ///
+    /// A job is a detached one-shot container `job-start` left behind, named
+    /// `<project>-<service>-job-<16 hex>`. The listing is each job's state,
+    /// exit code and the times it started and finished, as the node reports
+    /// them. `service` names the compose project, matched exactly (a project,
+    /// service or container name, never a substring; a project with no
+    /// container is found too). Without `--job` every job of the project is
+    /// listed; with it, the one with that id, and an id the project has no job
+    /// for is an error. Read a job's output with `hlctrl logs <container>`
+    /// naming its container; remove it with `hlctrl job-remove`.
+    #[command(name = "job-status")]
+    JobStatus(JobStatusArgs),
+
+    /// Remove one job's container (`homelab_job_remove`:
+    /// `docker.container_remove` kind `job`). NOT undoable: the container's
+    /// logs and exit status go with it, so read them first with
+    /// `hlctrl logs <container>`. The container's volumes are never removed.
+    ///
+    /// `service` names the compose project, matched exactly; `job_id` is the
+    /// 16 hex `job-start` printed and is a lookup key into the project's own
+    /// job containers, so an unknown id removes nothing. A job that is still
+    /// running is refused unless `--stop` is given, which stops it with the
+    /// node's own grace and removes it. `--reason` is recorded in the
+    /// changelog when given.
+    #[command(name = "job-remove")]
+    JobRemove(JobRemoveArgs),
 
     /// File an infrastructure issue in the configured Gitea repository.
     ///
@@ -3503,6 +3571,85 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                     project,
                     compose_service.clone(),
                     req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        RuntimeCmd::JobStatus(JobStatusArgs { service, job, node }) => {
+            // The id is the caller's value: a malformed one costs no session.
+            let job_id = job.as_deref().map(node_ops::parse_job_id).transpose()?;
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            let jobs = node_ops::job_status(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &m.node,
+                crate::CLI_CALLER,
+                &project,
+                job_id,
+            )
+            .await?;
+            Ok(node_ops::job_status_response_body(
+                &m.node, &m.project, &jobs,
+            ))
+        }
+
+        RuntimeCmd::JobRemove(JobRemoveArgs {
+            service,
+            job_id,
+            stop,
+            node,
+            reason,
+            no_changelog,
+        }) => {
+            let job_id = node_ops::parse_job_id(&job_id)?;
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            node_ops::run_recorded_job_removal(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                &m.node,
+                &m.project,
+                job_id,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::job_remove(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER,
+                    &project,
+                    job_id,
+                    stop,
                 ),
             )
             .await
@@ -8557,7 +8704,300 @@ mod tests {
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
+    // ---- job-status and job-remove, against a canned helper ---------------
+
+    use hlctrl_core::priv_client::proto::docker_ops::{
+        ContainerDetail, ContainerRemoveResult, DetailState, DockerContainerDetail,
+        DockerContainerRemove,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// `myapp`'s containers plus two jobs (one running, one exited) and a
+    /// look-alike name one hex short.
+    fn cli_job_rows() -> Vec<ContainerRow> {
+        let row = |name: &str, service: &str, state: &str| ContainerRow {
+            id: "0".repeat(64),
+            name: name.into(),
+            state: state.into(),
+            status: state.into(),
+            image: "img".into(),
+            project: Some("myapp".into()),
+            service: Some(service.into()),
+            working_dir: Some("/srv/apps/myapp".into()),
+            config_files: Some(vec!["/srv/apps/myapp/compose.yaml".into()]),
+            ports: vec![],
+        };
+        vec![
+            row("myapp", "myapp", "running"),
+            row("myapp-migrate-job-0123456789abcdef", "migrate", "running"),
+            row("myapp-import-job-fedcba9876543210", "import", "exited"),
+            row("myapp-migrate-job-0123456789abcde", "migrate", "exited"),
+        ]
+    }
+
+    /// The canned helper for the two commands: the listing, a detail per name
+    /// (exit 3 once exited, the one-off label always), and a removal that takes
+    /// the container out of the listing.
+    fn job_store_helper() -> (FakeHelper, Inventory) {
+        let (h, inv) = file_helper();
+        let store = Arc::new(Mutex::new(cli_job_rows()));
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerPs, _>(move |_| Ok(store.lock().unwrap().clone()));
+        }
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerContainerDetail, _>(move |p| {
+                let found = store
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.name == p.container.as_str())
+                    .cloned();
+                match found {
+                    Some(r) => {
+                        let mut labels = std::collections::BTreeMap::new();
+                        labels.insert("com.docker.compose.oneoff".to_string(), "True".to_string());
+                        Ok(ContainerDetail {
+                            id: "0".repeat(64),
+                            name: r.name,
+                            image_ref: "img".into(),
+                            state: DetailState {
+                                status: r.state,
+                                exit_code: 3,
+                                restart_count: 0,
+                                started_at: "2026-11-16T10:00:00Z".into(),
+                                finished_at: "2026-11-16T10:05:00Z".into(),
+                                oom_killed: false,
+                            },
+                            health: None,
+                            env: Vec::new(),
+                            env_withheld: 0,
+                            mounts: Vec::new(),
+                            networks: Vec::new(),
+                            labels,
+                            restart_policy: "no".into(),
+                            truncated: false,
+                            redactions: 0,
+                            scrub_incomplete: false,
+                        })
+                    }
+                    None => Err(HelperError::new(ErrorKind::NotFound, "no container")),
+                }
+            });
+        }
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerContainerRemove, _>(move |p| {
+                let name = p.container.as_str().to_string();
+                let mut rows = store.lock().unwrap();
+                let before = rows.len();
+                rows.retain(|r| r.name != name);
+                if rows.len() == before {
+                    return Err(HelperError::new(ErrorKind::NotFound, "no container"));
+                }
+                Ok(ContainerRemoveResult {
+                    container: name,
+                    id: "0".repeat(64),
+                    project: "myapp".into(),
+                    service: "migrate".into(),
+                    removed: true,
+                })
+            });
+        }
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn job_status_lists_the_jobs_and_narrows_to_one() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(&h, &inv, &["job-status", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(
+            out["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j["job_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["0123456789abcdef", "fedcba9876543210"]
+        );
+        assert_eq!(out["jobs"][0]["state"], "running");
+        assert_eq!(out["jobs"][1]["exit_code"], 3);
+        assert_eq!(
+            out["next"][0],
+            serde_json::json!({"tool": "homelab_logs",
+                               "args": {"service": "myapp-migrate-job-0123456789abcdef",
+                                        "node": "box4"},
+                               "why": "what this job has written"})
+        );
+        assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "fedcba9876543210"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["jobs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["jobs"][0]["service"], "import");
+
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "9999999999999999"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "nope"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn job_remove_removes_the_job_and_reads_it_back() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-remove",
+                "myapp",
+                "0123456789abcdef",
+                "--reason",
+                "clean",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["job_id"], "0123456789abcdef");
+        assert_eq!(out["container"], "myapp-migrate-job-0123456789abcdef");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["removed"], true);
+        assert_eq!(out["exists"], false);
+        assert_eq!(out["changelog"]["logged"], false);
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].params["container"],
+            serde_json::json!("myapp-migrate-job-0123456789abcdef")
+        );
+        assert_eq!(calls[0].params["kind"], serde_json::json!("job"));
+        assert_eq!(calls[0].params["stop"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn job_remove_stop_and_refusals() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "0123456789abcdef", "--stop"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exists"], false);
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls[0].params["stop"], serde_json::json!(true));
+
+        h.on::<DockerContainerRemove, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "running").with("reason", "running"))
+        });
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "fedcba9876543210"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict
+                    && error.data_str("reason") == Some("running")),
+            "{e:?}"
+        );
+
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "9999999999999999"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_file_cmd(&h, &inv, &["job-remove", "myapp", "nope"], &never_asked)
+            .await
+            .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+    }
+
+    /// The two commands' own argument rules, from the parser.
+    #[test]
+    fn job_status_and_remove_parse_their_arguments() {
+        match parse(&[
+            "job-status",
+            "myapp",
+            "--job",
+            "0123456789abcdef",
+            "--node",
+            "box4",
+        ]) {
+            NodeCmd::Runtime(RuntimeCmd::JobStatus(a)) => assert_eq!(
+                (a.service.as_str(), a.job.as_deref(), a.node.as_deref()),
+                ("myapp", Some("0123456789abcdef"), Some("box4"))
+            ),
+            other => panic!("not job-status: {other:?}"),
+        }
+        assert!(
+            Harness::try_parse_from(["hlctrl", "job-status"]).is_err(),
+            "job-status needs its service"
+        );
+
+        match parse(&[
+            "job-remove",
+            "myapp",
+            "0123456789abcdef",
+            "--stop",
+            "--node",
+            "box4",
+            "--reason",
+            "r",
+            "--no-changelog",
+        ]) {
+            NodeCmd::Runtime(RuntimeCmd::JobRemove(a)) => {
+                assert_eq!(a.service, "myapp");
+                assert_eq!(a.job_id, "0123456789abcdef");
+                assert!(a.stop && a.no_changelog && a.reason.as_deref() == Some("r"));
+            }
+            other => panic!("not job-remove: {other:?}"),
+        }
+        // The job id is required, and the two commands do not take each
+        // other's flags.
+        assert!(Harness::try_parse_from(["hlctrl", "job-remove", "myapp"]).is_err());
+        assert!(Harness::try_parse_from(["hlctrl", "job-status", "myapp", "--stop"]).is_err());
+    }
+
     /// A resolver whose `op` prints `value`, written into `dir`.
+
     fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
         Arc::new(hlctrl_core::resolver::test_stub::value_resolver(
             dir,

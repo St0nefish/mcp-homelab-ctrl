@@ -2366,6 +2366,75 @@ fn format_docker_volume_removal(
     }
 }
 
+/// A project's job listing (`hlctrl job-status`): one line per job, with the
+/// state, exit code and times the node reported. An empty listing says so.
+fn format_jobs(out: &mut String, v: &serde_json::Value, jobs: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let (project, node) = (str_field(v, "project"), str_field(v, "node"));
+    if jobs.is_empty() {
+        let _ = writeln!(out, "no jobs of {project} on {node}");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{} job{} of {project} on {node}",
+        jobs.len(),
+        if jobs.len() == 1 { "" } else { "s" }
+    );
+    // The job id is 16 characters, so the JOB column is wider than the word.
+    let _ = writeln!(
+        out,
+        "{:<34}{:<18}{:<10}{:>5}  {:<21}{:<21}",
+        "CONTAINER", "JOB", "STATE", "EXIT", "STARTED", "FINISHED"
+    );
+    for j in jobs {
+        // docker's "never" timestamp is all zeroes; a running job has no
+        // finish time, and saying so is clearer than the zeroes.
+        let finished = match j.get("finished_at").and_then(|f| f.as_str()) {
+            Some(f) if f.starts_with("0001") => "-".to_string(),
+            Some(f) => f.to_string(),
+            None => String::new(),
+        };
+        let exit = match j.get("exit_code").and_then(|e| e.as_i64()) {
+            Some(e) => e.to_string(),
+            None => "-".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "{:<34}{:<18}{:<10}{:>5}  {:<21}{:<21}",
+            str_field(j, "container"),
+            str_field(j, "job_id"),
+            str_field(j, "state"),
+            exit,
+            str_field(j, "started_at"),
+            finished,
+        );
+    }
+}
+
+/// A job removal (`hlctrl job-remove`): what went, and what the read-back
+/// said. A container the node still lists is called out, as for every removal.
+fn format_job_removal(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let _ = writeln!(
+        out,
+        "removed job {} ({}) of {} on {}",
+        str_field(v, "job_id"),
+        str_field(v, "container"),
+        str_field(v, "project"),
+        str_field(v, "node")
+    );
+    match v.get("exists") {
+        Some(serde_json::Value::Bool(false)) => {
+            out.push_str("  gone: the node no longer lists it\n")
+        }
+        Some(serde_json::Value::Bool(true)) => {
+            out.push_str("  WARNING: the node still lists it\n");
+        }
+        _ => out.push_str("  (the node's container list could not be read back)\n"),
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2413,6 +2482,21 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("residual").and_then(|r| r.as_array()),
     ) {
         format_docker_volume_removal(&mut out, v, name, residual);
+        return out;
+    }
+
+    // A job listing (`hlctrl job-status`): `jobs` rows beside `project` and
+    // `node`, which no other result carries.
+    if let Some(jobs) = v.get("jobs").and_then(|j| j.as_array()) {
+        format_jobs(&mut out, v, jobs);
+        return out;
+    }
+
+    // A job removal (`hlctrl job-remove`): `removed` beside the `job_id`.
+    if v.get("removed").and_then(|r| r.as_bool()) == Some(true)
+        && v.get("job_id").and_then(|j| j.as_str()).is_some()
+    {
+        format_job_removal(&mut out, v);
         return out;
     }
 
@@ -3294,6 +3378,76 @@ mod tests {
         assert!(!shown.contains('\u{1b}'), "{shown}");
         let empty = serde_json::json!({"checks": [], "errors": []});
         assert!(format_table_value_raw(&empty).contains("no running containers"));
+    }
+
+    /// `hlctrl job-status`: one row per job, and docker's never-finished
+    /// timestamp shown as `-` rather than a wall of zeroes. An empty listing is
+    /// said in words, because a project with no jobs is not an error.
+    #[test]
+    fn the_job_table_lists_each_job_and_its_exit_code() {
+        let v = serde_json::json!({
+            "node": "box4", "project": "myapp",
+            "jobs": [
+                {"job_id": "0123456789abcdef",
+                 "container": "myapp-app-job-0123456789abcdef",
+                 "service": "app", "state": "exited", "exit_code": 3,
+                 "started_at": "2026-11-16T10:00:00Z",
+                 "finished_at": "2026-11-16T10:05:00Z", "oom_killed": false},
+                {"job_id": "aabbccddeeff0011",
+                 "container": "myapp-app-job-aabbccddeeff0011",
+                 "service": "app", "state": "running", "exit_code": 0,
+                 "started_at": "2026-11-16T11:00:00Z",
+                 "finished_at": "0001-01-01T00:00:00Z", "oom_killed": false},
+            ],
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(raw.contains("2 jobs of myapp on box4"), "{raw}");
+        assert!(raw.contains("myapp-app-job-0123456789abcdef"), "{raw}");
+        assert!(raw.contains("exited"), "{raw}");
+        assert!(raw.contains(" 3 "), "{raw}");
+        assert!(raw.contains("2026-11-16T10:05:00Z"), "{raw}");
+        // The running job has no finish time, and its zeroes are not shown.
+        assert!(!raw.contains("0001-01-01"), "{raw}");
+        assert!(raw.contains("running"), "{raw}");
+
+        let none = serde_json::json!({"node": "box4", "project": "myapp", "jobs": []});
+        let raw = format_table_value_raw(&none);
+        assert!(raw.contains("no jobs of myapp on box4"), "{raw}");
+    }
+
+    /// `hlctrl job-remove`: what went, and what the read-back said. A container
+    /// the node still lists is called out, and an unread list is not the same
+    /// as a confirmed removal.
+    #[test]
+    fn the_job_removal_line_says_what_the_read_back_found() {
+        let removal = |exists: serde_json::Value| {
+            serde_json::json!({
+                "node": "box4", "project": "myapp", "service": "app",
+                "job_id": "0123456789abcdef",
+                "container": "myapp-app-job-0123456789abcdef",
+                "removed": true, "exists": exists,
+            })
+        };
+        let gone = format_table_value_raw(&removal(serde_json::json!(false)));
+        assert!(
+            gone.contains(
+                "removed job 0123456789abcdef (myapp-app-job-0123456789abcdef) of myapp on box4"
+            ),
+            "{gone}"
+        );
+        assert!(gone.contains("gone: the node no longer lists it"), "{gone}");
+
+        let still = format_table_value_raw(&removal(serde_json::json!(true)));
+        assert!(
+            still.contains("WARNING: the node still lists it"),
+            "{still}"
+        );
+
+        let unread = format_table_value_raw(&removal(serde_json::Value::Null));
+        assert!(
+            unread.contains("the node's container list could not be read back"),
+            "{unread}"
+        );
     }
     // ── CT-1 regression: TUI failure contributes to exit code ─────────────────
 

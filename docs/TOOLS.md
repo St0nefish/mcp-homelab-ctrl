@@ -49,8 +49,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -149,7 +149,7 @@ and disagree resolve to `required`.
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-    `homelab_docker_volume_remove`,
+    `homelab_docker_volume_remove`, `homelab_job_remove`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
     `homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove`
     are `always` tools by default (the `*` rows of the write table), and so are the admin tools
@@ -621,7 +621,8 @@ and disagree resolve to `required`.
   - `exists: null` means the read-back itself failed. The removal succeeded and
     the call is still `ok`; the state is simply unread.
   - A read-back that finds the target still there is an error for
-    `homelab_file_remove`, `homelab_secret_delete` and `homelab_snapshot_destroy`:
+    `homelab_file_remove`, `homelab_secret_delete`, `homelab_snapshot_destroy`
+    and `homelab_job_remove`:
     the call is `verify_failed`, with `data` naming the target and carrying
     `exists: true`, so a caller never has to remember to check the field.
     `homelab_docker_volume_remove` reports `exists: true` in its result instead,
@@ -6577,7 +6578,7 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ---
 
-## Job tools — tier: write
+## Job tools — tier: base (reads) / write (changes)
 
 A *job* is a one-shot command started as a new, detached container of one
 compose service (`docker compose run -d`). Unlike `homelab_compose_run`, whose
@@ -6714,6 +6715,124 @@ does not serve it is `unsupported_operation` until it is updated
   optional; `--no-changelog` suppresses the entry). Nothing is asked (`--yes` is
   accepted and ignored). The self-target guard and the policy engine are the
   server's; the CLI has neither, and keeps no audit log.
+
+### `homelab_job_status`
+
+Report a project's jobs — what each is doing now, and what it exited with —
+through the helper's `docker.ps` and `docker.container_detail`. Read-only: it
+changes nothing, takes no lock and writes no changelog entry. Op `job.read`,
+mode `never`: neither caller is ever asked. `hlctrl job-status` is the CLI
+counterpart (see *CLI* below).
+
+A container counts as one of the project's jobs only when the node says so: it
+carries the project's compose label, its name is `<project>-<service>-job-<16
+hex>` (the helper's own naming), its compose service label is the service its
+name names, and docker reports it as a one-off. Anything else is not a job and
+is never listed, so a service's ordinary containers cannot be read or removed
+through these tools, whatever they are named.
+
+- **Args:** `service` (required: the compose project, resolved exactly as
+  `homelab_job_start` resolves it, and for a grant it must be a project the
+  grant covers), `job_id?` (one job: the 16 hex the start returned; anything
+  else is `invalid_input`, refused before the node is asked), `node?`. There is
+  no `reason`: the call reads.
+- **Returns:** `{ "node", "project", "jobs": [ … ], "next" }` — `jobs` is the
+  one job when `job_id` is given, otherwise every job of the project, in the
+  order the node lists them. Each entry is `{ "job_id", "container", "service",
+  "state", "exit_code", "started_at", "finished_at", "oom_killed" }`, every
+  value the node's own: `state` is docker's word (`created`, `running`,
+  `paused`, `restarting`, `exited`, `dead`), `exit_code` is what it exited with
+  (0 while it still runs), and the two timestamps are docker's RFC 3339 strings
+  — `finished_at` is docker's never value (`0001-01-01T00:00:00Z`) while the job
+  runs. `next` names, for every job listed, `homelab_logs` with its container
+  and `homelab_job_remove` with its id. A project with no jobs answers
+  `jobs: []` — that is not `not_found`.
+- **Errors:** `invalid_input`, `not_found` (no such project, or no job with that
+  id), `ambiguous` (+`candidates`), `unknown_node`, `forbidden_by_grant`,
+  `denied` (rule `tenant_scope`, a grant naming a project it does not hold),
+  `unreachable`, `unsupported_operation` (a helper that does not serve
+  `docker.container_detail`), `helper`.
+- **Grants.** Grantable on a project or root target only, as `homelab_job_start`
+  is: a rule with a `container` or `node` target that lists `job.read` is refused
+  when a spec is created or replaced (a stored one authorizes nothing), because a
+  job is addressed through its project, and a project rule reaches every job of
+  its project. A grant's call on the server's own compose project is
+  `self_target`, as every call through that resolution is; an admin's is not.
+- **CLI.** `hlctrl job-status <service> [--job ID] [--node N]`. It resolves the
+  project by exact name as the tool does (`discovery::which_with`, `Exact`, then
+  `resolve_target`) and runs the same core function (`node_ops::job_status`).
+  The table lists `CONTAINER`, `JOB`, `STATE`, `EXIT`, `STARTED` and `FINISHED`,
+  with `-` for a job that has not finished; `--job` narrows it to one row.
+  `-o json` is the tool's body.
+
+### `homelab_job_remove`
+
+Remove one job's container through the helper's `docker.container_remove`, and
+read back that it is gone. **Not undoable**: the container goes with its logs
+and its exit status, and nothing restores them — read the output with
+`homelab_logs` first. The job's own volumes are untouched: a named volume it
+made is still there, and `homelab_docker_volumes` lists it. Op `job.remove`,
+mode `always` — the same policy as the other removals
+(`homelab_compose_remove`'s `rm`, `homelab_service_remove`,
+`homelab_snapshot_destroy`): every operator call is asked, a grant is never
+asked and is bounded by its rule instead. `hlctrl job-remove` is the CLI
+counterpart (see *CLI* below).
+
+- **Args:** `service` and `job_id` as for `homelab_job_status` (both required
+  here), `stop?` (default `false`: a job that is still running is refused unless
+  this is `true`, and then it is stopped, with the node's own grace, and
+  removed), `node?`, `reason?` (required only where `server.yaml` sets
+  `require_reason` for `job.remove`, and for a grant), `changelog?` (default
+  `true`; `false` writes no entry for this call — operators only, a grant's
+  `false` is refused).
+- **What runs.** The container is the *controller's* answer, never the caller's
+  string: the project's jobs are enumerated first (`docker.ps`) and the name
+  sent to the helper is the one that enumeration produced, so a name that is
+  not one of the project's jobs cannot reach docker at all. Under the project's
+  EX lock the helper resolves the container again and makes its own judgement
+  again — the job name of its own labels, docker's one-off label, and for a
+  tenant the project it holds — and then removes it, never with `-v` and never
+  forced. After it, the project's containers are listed again: `exists: false`
+  is the clean answer; a container still listed is `verify_failed` and the call
+  records nothing, and a list that could not be read is `exists: null`.
+- **Returns:** `{ "node", "project", "job_id", "container", "service",
+  "removed", "exists", "changelog" }`. `removed` is always `true` — a removal
+  that did not happen is an error, not a field. `exists` is the read-back:
+  `false` when the node no longer lists the container, `null` when the read-back
+  could not be made.
+- **Errors:** `invalid_input`, `not_found` (no such project, or no job with that
+  id), `ambiguous` (+`candidates`), `unknown_node`, `reason_required`,
+  `forbidden_by_grant`, `locked`, `unreachable`, `unsupported_operation`,
+  `verify_failed` (the node still lists the container), `denied` (rule
+  `tenant_scope`), `helper` (kind `conflict` with `reason: running` for a
+  running job without `stop`, `not_a_job` for a container the node does not call
+  a job, or `changed`; kind `command_failed`, `validation_failed` or
+  `helper_unavailable`).
+- **Grants.** Grantable on a project or root target only, as `homelab_job_start`
+  is: a rule with a `container` or `node` target that lists `job.remove` is
+  refused when a spec is created or replaced (a stored one authorizes nothing),
+  because a job is addressed through its project. A grant is never asked: what
+  its rules do not cover is refused.
+- **Self-target.** When the project is the server's own compose project on its
+  node (*Self identity*), a grant's call is `self_target` before the helper is
+  asked: that job's container ran with this server's credentials and secrets,
+  and its logs are the server's own. An admin's removal there asks for approval
+  (trigger `self_target`), beside the tool's own `always` reason, in one request.
+- **Audit and changelog.** The audit row has the project as its target
+  (`{type: project, node, project, root?}`) with the `job_id` and `stop`, and
+  once the removal returns the `container`, `service` and the read-back. The
+  changelog entry has `reason` as its summary, tags `docker` and `job_remove`,
+  the node, and a body naming only `<project>/<service> job <job_id> removed`; a
+  removal that failed or could not be verified records nothing.
+- **CLI.** `hlctrl job-remove <service> <job_id> [--stop] [--node N] [--reason R]
+  [--no-changelog]`. It resolves the project by exact name as the tool does
+  (`discovery::which_with`, `Exact`, then `resolve_target`) and runs the same
+  core function (`node_ops::run_recorded_job_removal` over
+  `node_ops::job_remove`), printing the tool's fields and writing its changelog
+  entry when `--reason` is given (it is optional; `--no-changelog` suppresses
+  the entry). Nothing is asked: the CLI is the admin's own tool, and the
+  approval prompt is the server's. The self-target guard and the policy engine
+  are the server's; the CLI has neither, and keeps no audit log.
 
 ## Project lifecycle tools — tier: write (operators)
 
@@ -7517,7 +7636,7 @@ grant's changes are always recorded*).
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
+  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status`, `lock.status` and `job.read`: `server.yaml` in the state clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -8345,7 +8464,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `secret.copy`, `secret.delete` or `secret.wire` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `job.read`, `job.remove`, `secret.copy`, `secret.delete` or `secret.wire` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
@@ -8367,6 +8486,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_secret_wire` | the project's compose file | never |
   | `homelab_secret_copy` | the project, on each side: a call needs the source's and the destination's project covered | never |
   | `homelab_compose_run` | any service of the project | never (refused when the grant is created) |
+  | `homelab_job_start`, `homelab_job_status`, `homelab_job_remove` | any service of the project, and every job of it | never (refused when the grant is created) |
   | file tools | paths inside the project's directory | never |
   | `path` | paths at or beneath it on that node (and in its `project`, when set: never a path in no project), compared whole component by whole component: `/srv/jellyfin` covers `/srv/jellyfin/config.xml`, never `/srv/jellyfin2` |  |
   | `dataset` | the dataset `prefix` names on that node and its descendants, compared whole component by whole component: `pool3/test/devbox-a` covers `pool3/test/devbox-a` and `pool3/test/devbox-a/data`, never `pool3/test/devbox-a2` or `pool3/test` |  |
@@ -8686,6 +8806,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_docker_copy_in` | `docker.copy_in` | container (also project) | yes |
 | `homelab_compose_run` | `compose.oneshot` | project | yes |
 | `homelab_job_start` | `compose.job` | project | yes |
+| `homelab_job_status` | `job.read` | project | yes |
+| `homelab_job_remove` | `job.remove` | project | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |

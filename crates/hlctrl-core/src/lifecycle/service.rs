@@ -3960,21 +3960,16 @@ fn plan_changed(service: &str, project: &str, want: &str, digest: &str) -> HlErr
     }
 }
 
-/// The hex characters a compose one-off's name ends with. The node's helper
-/// requires the same of `docker.container_remove` with kind `job`.
-const JOB_HEX_LEN: usize = 16;
-
 /// Whether `name` is the job container of `project`'s `service`: a compose
 /// one-off named `<project>-<service>-job-<hex>`, the same name the node's
 /// helper requires of `docker.container_remove` with kind `job`.
+///
+/// The name is parsed by the controller's one parser of that shape
+/// ([`crate::node_ops::job_name`]), so the lifecycle's split and the job tools
+/// cannot disagree about what a job is. The service label must agree with the
+/// name's own, as the helper requires when it removes a job.
 fn is_job_container(name: &str, project: &str, service: &str) -> bool {
-    let head = format!("{project}-{service}-job-");
-    name.strip_prefix(head.as_str()).is_some_and(|hex| {
-        hex.len() == JOB_HEX_LEN
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    crate::node_ops::job_name(name, project).is_some_and(|j| j.service == service)
 }
 
 /// The project's containers that carry `service` as their compose service

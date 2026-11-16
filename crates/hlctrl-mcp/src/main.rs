@@ -2493,6 +2493,53 @@ struct JobStartParams {
     changelog: bool,
 }
 
+/// `homelab_job_status`: a read of the project's job containers, so it takes
+/// no reason and changes nothing. Unknown fields are refused, not ignored.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobStatusParams {
+    /// The compose project whose jobs to read: a project, service or container
+    /// name, matched exactly (never a substring). A project with no container
+    /// is found too.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// One job by its id: 16 lowercase hex, as `homelab_job_start` returned it.
+    /// Omit it to list every job of the project (optional).
+    #[serde(default)]
+    job_id: Option<String>,
+}
+
+/// `homelab_job_remove`: one job by id, and whether to stop it first. Unknown
+/// fields are refused, not ignored: a caller passing `force` or `volumes` must
+/// learn that the call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobRemoveParams {
+    /// The compose project the job belongs to: a project, service or container
+    /// name, matched exactly (never a substring).
+    service: String,
+    /// The job to remove: 16 lowercase hex, as `homelab_job_start` returned it.
+    job_id: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Stop the job if it is still running and remove it then; without this a
+    /// running job is refused and nothing is removed.
+    #[serde(default)]
+    stop: bool,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this removal (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. Operators only: a grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 use hlctrl_core::node_ops::exec_cut_argv;
 #[cfg(test)]
 use hlctrl_core::node_ops::{EXEC_ARGV_RECORD_MAX, EXEC_KILLED_NOTE, exec_may_have_run};
@@ -5776,6 +5823,99 @@ impl HomelabServer {
             if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
                 r.attach(&mut body);
             }
+            Ok(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_status",
+        description = "Read a project's jobs (op job.read, read-only): each job container's \
+                       state, exit code, and when it started and finished, as the node reports \
+                       them. `service` names the compose project (matched exactly, never a \
+                       substring); `job_id` (the 16 hex `homelab_job_start` returned) narrows \
+                       the answer to one job, and omitting it lists every job of the project. \
+                       A job is a detached one-off container the node named \
+                       `<project>-<service>-job-<16 hex>` and marked one-off; nothing else is \
+                       listed. A job that has finished keeps its exit code and logs until it is \
+                       removed. An unknown `job_id` is `not_found`. Read a job's output with \
+                       homelab_logs naming its `container`; remove it with homelab_job_remove. \
+                       Unknown arguments are refused. Read-only."
+    )]
+    async fn homelab_job_status(
+        &self,
+        Parameters(p): Parameters<JobStatusParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "job.read";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's value first: a malformed id costs no round trip.
+            let job_id = p
+                .job_id
+                .as_deref()
+                .map(node_ops::parse_job_id)
+                .transpose()?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), None)?;
+            let jobs = self.job_status_on(&inv, &project, job_id).await?;
+            Ok(node_ops::job_status_response_body(
+                &project.0.node,
+                &project.0.project,
+                &jobs,
+            ))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_remove",
+        description = "Remove one job's container from a project (op job.remove, \
+                       `docker.container_remove` kind `job`) and read it back. NOT undoable: \
+                       the container's logs and exit status go with it, so read them first \
+                       (homelab_logs naming its `container`). The container's volumes are \
+                       never removed. `service` names the compose project (matched exactly, \
+                       never a substring); `job_id` is the 16 hex `homelab_job_start` returned \
+                       and is a lookup key into the project's own job containers — a name is \
+                       never taken from the caller, so an unknown id is `not_found` and \
+                       nothing is removed. A job that is still running is refused unless \
+                       `stop` is set (`conflict`, reason `running`); with `stop` it is stopped, \
+                       with the node's own grace, and removed. The answer carries `removed` and \
+                       `exists` (false when the node no longer lists the container, null when \
+                       that could not be read back). A grant removes only a job of a project \
+                       its rules cover. Unknown arguments are refused. A reason is auto-logged \
+                       as a changelog entry naming `<project>/<service> job <job_id> removed`. \
+                       Needs approval."
+    )]
+    async fn homelab_job_remove(
+        &self,
+        Parameters(p): Parameters<JobRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "job.remove";
+        let result = async {
+            let principal = Self::caller()?;
+            let job_id = node_ops::parse_job_id(&p.job_id)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            self.approve_job_remove(&principal, &project.0, job_id)
+                .await?;
+            let body = node_ops::run_recorded_job_removal(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                &project.0.node,
+                &project.0.project,
+                job_id,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.job_remove_on(&inv, &project, job_id, p.stop),
+            )
+            .await?;
             Ok(body)
         }
         .await;
@@ -27228,6 +27368,548 @@ nodes:
             }
         }
 
+        // ---- homelab_job_status and homelab_job_remove --------------------
+
+        use std::sync::{Arc, Mutex};
+
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            ContainerDetail, ContainerRemoveResult, DetailState, DockerContainerDetail,
+            DockerContainerRemove,
+        };
+
+        /// The fixture's rows plus four containers of `authelia` that look like
+        /// jobs: two that are (one running, one exited), one whose name is one
+        /// hex short, and one whose name says `whoami` while its service label
+        /// says `other`.
+        fn job_fixture_rows() -> Vec<ContainerRow> {
+            let mut rows = authelia_rows("/srv/docker");
+            let job = |name: &str, service: &str, state: &str| ContainerRow {
+                id: "1".repeat(64),
+                name: name.into(),
+                state: state.into(),
+                status: state.into(),
+                image: "img:latest".into(),
+                project: Some("authelia".into()),
+                service: Some(service.into()),
+                working_dir: Some("/srv/docker/authelia".into()),
+                config_files: Some(vec!["/srv/docker/authelia/compose.yaml".into()]),
+                ports: vec![],
+            };
+            rows.push(job(
+                "authelia-migrate-job-0123456789abcdef",
+                "migrate",
+                "running",
+            ));
+            rows.push(job(
+                "authelia-import-job-fedcba9876543210",
+                "import",
+                "exited",
+            ));
+            rows.push(job(
+                "authelia-migrate-job-0123456789abcde",
+                "migrate",
+                "exited",
+            ));
+            rows.push(job(
+                "authelia-whoami-job-1111111111111111",
+                "other",
+                "exited",
+            ));
+            rows
+        }
+
+        /// What `docker.container_detail` answers for a job container: its
+        /// state, exit code 3 once exited, and the one-off label.
+        fn job_detail(name: &str, state: &str, exit_code: i64) -> ContainerDetail {
+            let mut labels = std::collections::BTreeMap::new();
+            labels.insert("com.docker.compose.oneoff".to_string(), "True".to_string());
+            ContainerDetail {
+                id: "1".repeat(64),
+                name: name.into(),
+                image_ref: "img:latest".into(),
+                state: DetailState {
+                    status: state.into(),
+                    exit_code,
+                    restart_count: 0,
+                    started_at: "2026-11-16T10:00:00Z".into(),
+                    finished_at: if state == "running" {
+                        "0001-01-01T00:00:00Z".into()
+                    } else {
+                        "2026-11-16T10:05:00Z".into()
+                    },
+                    oom_killed: false,
+                },
+                health: None,
+                env: Vec::new(),
+                env_withheld: 0,
+                mounts: Vec::new(),
+                networks: Vec::new(),
+                labels,
+                restart_policy: "no".into(),
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            }
+        }
+
+        /// The canned helper for the job tools: the listing of
+        /// [`job_fixture_rows`], a detail for every name in it, and a removal
+        /// that takes the container out of the listing — which is what the
+        /// read-back then reports.
+        fn on_job_rows(h: &FakeHelper) {
+            let store = Arc::new(Mutex::new(job_fixture_rows()));
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerPs, _>(move |p| {
+                    Ok(store
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| match &p.filter {
+                            PsFilter::All => true,
+                            PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                            PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                            PsFilter::Name(n) => r.name == n.as_str(),
+                        })
+                        .cloned()
+                        .collect())
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerDetail, _>(move |p| {
+                    let found = store
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r.name == p.container.as_str())
+                        .cloned();
+                    match found {
+                        Some(r) => Ok(job_detail(
+                            &r.name,
+                            &r.state,
+                            if r.state == "running" { 0 } else { 3 },
+                        )),
+                        None => Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::NotFound,
+                            "no container",
+                        )),
+                    }
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerRemove, _>(move |p| {
+                    let name = p.container.as_str().to_string();
+                    let mut rows = store.lock().unwrap();
+                    let before = rows.len();
+                    rows.retain(|r| r.name != name);
+                    if rows.len() == before {
+                        return Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::NotFound,
+                            "no container",
+                        ));
+                    }
+                    Ok(ContainerRemoveResult {
+                        container: name,
+                        id: "1".repeat(64),
+                        project: "authelia".into(),
+                        service: "migrate".into(),
+                        removed: true,
+                    })
+                });
+            }
+        }
+
+        fn job_status_call(service: &str, job_id: Option<&str>) -> Parameters<JobStatusParams> {
+            Parameters(JobStatusParams {
+                service: service.into(),
+                node: None,
+                job_id: job_id.map(str::to_string),
+            })
+        }
+
+        fn job_remove_call(service: &str, job_id: &str, stop: bool) -> Parameters<JobRemoveParams> {
+            Parameters(JobRemoveParams {
+                service: service.into(),
+                job_id: job_id.into(),
+                node: None,
+                stop,
+                reason: Some("clean up".into()),
+                changelog: true,
+            })
+        }
+
+        /// The listing is the project's jobs, with the state and exit code the
+        /// node reports; a service container, a look-alike name and a container
+        /// whose service label contradicts its name are not in it. `next` names
+        /// the logs and the removal of each job.
+        #[tokio::test]
+        async fn job_status_lists_the_projects_jobs() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", None))
+                .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(
+                out["jobs"],
+                json!([
+                    {"job_id": "0123456789abcdef",
+                     "container": "authelia-migrate-job-0123456789abcdef",
+                     "service": "migrate", "state": "running", "exit_code": 0,
+                     "started_at": "2026-11-16T10:00:00Z",
+                     "finished_at": "0001-01-01T00:00:00Z", "oom_killed": false},
+                    {"job_id": "fedcba9876543210",
+                     "container": "authelia-import-job-fedcba9876543210",
+                     "service": "import", "state": "exited", "exit_code": 3,
+                     "started_at": "2026-11-16T10:00:00Z",
+                     "finished_at": "2026-11-16T10:05:00Z", "oom_killed": false},
+                ])
+            );
+            assert_eq!(
+                out["next"],
+                json!([
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-migrate-job-0123456789abcdef", "node": "box1"},
+                     "why": "what this job has written"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "remove this job's container once its output has been read"},
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-import-job-fedcba9876543210", "node": "box1"},
+                     "why": "what this job has written"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "fedcba9876543210"},
+                     "why": "remove this job's container once its output has been read"},
+                ])
+            );
+        }
+
+        /// One job by id; an id the project has no job for is `not_found`, and
+        /// a malformed id is refused before the node is asked.
+        #[tokio::test]
+        async fn job_status_one_by_id_and_an_unknown_id_is_not_found() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("0123456789abcdef")))
+                .await;
+            assert_eq!(out.0["jobs"].as_array().map(Vec::len), Some(1));
+            assert_eq!(out.0["jobs"][0]["service"], "migrate");
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("1111111111111111")))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            let asked = h.calls().len();
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("nope")))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+            let Json(out) = server
+                .homelab_job_status(job_status_call("nothing-here", None))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        }
+
+        /// A project rule reads its own project's jobs and no other's; a
+        /// container rule never covers the op. The read asks nothing.
+        #[tokio::test]
+        async fn job_status_grants_cover_their_own_projects_only() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let own = grant(project_rule(&["job.read"], "authelia"));
+            let Json(out) = principal::scope(
+                own.clone(),
+                server.homelab_job_status(job_status_call("authelia", None)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["jobs"].as_array().map(Vec::len), Some(2));
+            let Json(out) = principal::scope(
+                own,
+                server.homelab_job_status(job_status_call("auth", None)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            // A container rule cannot even be written: a job belongs to its
+            // project, not to a container a grant could have named.
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(container_rule(
+                    &["job.read"],
+                    &["authelia"]
+                ))
+                .is_err(),
+                "a container rule listing job.read"
+            );
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored; `job_id` and `service` are required.
+        #[test]
+        fn job_tool_params_refuse_unknown_fields() {
+            let status = json!({"service": "authelia"});
+            assert!(serde_json::from_value::<JobStatusParams>(status.clone()).is_ok());
+            let mut with_reason = status.clone();
+            with_reason["reason"] = json!("r");
+            let e = serde_json::from_value::<JobStatusParams>(with_reason).unwrap_err();
+            assert!(e.to_string().contains("unknown field"), "{e}");
+
+            let remove = json!({"service": "authelia", "job_id": "0123456789abcdef"});
+            assert!(serde_json::from_value::<JobRemoveParams>(remove.clone()).is_ok());
+            for (k, v) in [
+                ("force", json!(true)),
+                ("volumes", json!(true)),
+                ("container", json!("authelia-migrate-job-0123456789abcdef")),
+                ("compose_service", json!("migrate")),
+            ] {
+                let mut p = remove.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<JobRemoveParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            for missing in [
+                json!({"service": "authelia"}),
+                json!({"job_id": "0".repeat(16)}),
+            ] {
+                assert!(serde_json::from_value::<JobRemoveParams>(missing).is_err());
+            }
+        }
+
+        /// An admin's removal asks (the tool's mode is `always`, as every
+        /// removal here): declined nothing is removed, approved it is, and the
+        /// answer carries the read-back and the changelog.
+        #[tokio::test]
+        async fn job_remove_asks_then_removes_and_reads_it_back() {
+            use approval::elicit::Answer;
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_remove",
+                &[Answer::Declined],
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("0123456789abcdef"), "{asked:?}");
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_remove",
+                &[Answer::Approved],
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["job_id"], "0123456789abcdef");
+            assert_eq!(out["container"], "authelia-migrate-job-0123456789abcdef");
+            assert_eq!(out["service"], "migrate");
+            assert_eq!(out["removed"], true);
+            assert_eq!(out["exists"], false);
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            let calls = h.calls_of(Method::DockerContainerRemove);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].params["container"],
+                json!("authelia-migrate-job-0123456789abcdef")
+            );
+            assert_eq!(calls[0].params["kind"], json!("job"));
+            assert_eq!(calls[0].params["stop"], json!(false));
+        }
+
+        /// `stop` is the op's `stop: true`, and a grant is asked nothing.
+        #[tokio::test]
+        async fn job_remove_with_stop_sends_stop_true() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", true)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let calls = h.calls_of(Method::DockerContainerRemove);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["stop"], json!(true));
+            assert_eq!(calls[0].params["kind"], json!("job"));
+        }
+
+        /// A container the node still lists after the removal said it succeeded
+        /// is `verify_failed`, with `exists: true`.
+        #[tokio::test]
+        async fn job_remove_a_container_still_listed_is_verify_failed() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            h.on::<DockerContainerRemove, _>(|p| {
+                Ok(ContainerRemoveResult {
+                    container: p.container.as_str().into(),
+                    id: "1".repeat(64),
+                    project: "authelia".into(),
+                    service: "migrate".into(),
+                    removed: true,
+                })
+            });
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "verify_failed", "{}", out.0);
+            assert_eq!(out.0["data"]["exists"], true, "{}", out.0);
+            assert_eq!(
+                out.0["data"]["container"], "authelia-migrate-job-0123456789abcdef",
+                "{}",
+                out.0
+            );
+        }
+
+        /// A running job without `stop`: the helper's `conflict` (`running`)
+        /// passes through with its kind and data, and nothing is read back.
+        #[tokio::test]
+        async fn job_remove_a_running_job_without_stop_keeps_the_conflict() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            h.on::<DockerContainerRemove, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "the container is running",
+                )
+                .with("reason", "running"))
+            });
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "running", "{}", out.0);
+        }
+
+        /// A read-back that could not be made is `exists: null`, and the
+        /// removal still succeeded.
+        #[tokio::test]
+        async fn job_remove_an_unreadable_read_back_is_exists_null() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let store = Arc::new(Mutex::new(job_fixture_rows()));
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerPs, _>(move |p| {
+                    let rows = store.lock().unwrap();
+                    if rows.len() < job_fixture_rows().len() {
+                        return Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::CommandFailed,
+                            "docker is unhappy",
+                        ));
+                    }
+                    Ok(rows
+                        .iter()
+                        .filter(|r| match &p.filter {
+                            PsFilter::All => true,
+                            PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                            PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                            PsFilter::Name(n) => r.name == n.as_str(),
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>())
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerRemove, _>(move |p| {
+                    store
+                        .lock()
+                        .unwrap()
+                        .retain(|r| r.name != p.container.as_str());
+                    Ok(ContainerRemoveResult {
+                        container: p.container.as_str().into(),
+                        id: "1".repeat(64),
+                        project: "authelia".into(),
+                        service: "migrate".into(),
+                        removed: true,
+                    })
+                });
+            }
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["removed"], true);
+            assert!(out.0["exists"].is_null(), "{}", out.0);
+        }
+
+        /// A job id the project has no container for is `not_found` and removes
+        /// nothing; a grant whose rules do not cover the project is refused
+        /// before the node is asked.
+        #[tokio::test]
+        async fn job_remove_an_unknown_job_and_an_out_of_scope_grant() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "9999999999999999", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+            let other = grant(project_rule(&["job.remove"], "auth"));
+            let Json(out) = principal::scope(
+                other,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "job.remove");
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+        }
+
+        /// The `next` that `homelab_job_start` promises is real: a grant on the
+        /// project reads a job's logs by its exact container name, and the
+        /// container it resolves to is the job's, not the service's.
+        #[tokio::test]
+        async fn logs_reads_a_job_container_by_its_exact_name_for_a_project_grant() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["logs.read"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_logs(logs("authelia-migrate-job-0123456789abcdef")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(
+                out.0["lines"].as_array().is_some_and(
+                    |l| l.contains(&json!("log of authelia-migrate-job-0123456789abcdef"))
+                ),
+                "{}",
+                out.0
+            );
+            let call = &h.calls_of(Method::DockerLogs)[0];
+            assert_eq!(
+                call.params["container"],
+                json!("authelia-migrate-job-0123456789abcdef")
+            );
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -27683,6 +28365,7 @@ nodes:
                 "homelab_check",
                 "homelab_logs",
                 "homelab_inspect",
+                "homelab_job_status",
                 "homelab_file_read",
                 "homelab_secret_list",
                 "homelab_compose_baseline",
@@ -28804,6 +29487,10 @@ nodes:
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
                 }
                 "homelab_job_start" => with(json!({"compose_service": "jellyfin", "argv": ["id"]})),
+                "homelab_job_status" => json!({"service": "jellyfin"}),
+                "homelab_job_remove" => {
+                    json!({"service": "jellyfin", "job_id": "0".repeat(16), "reason": "r"})
+                }
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
@@ -28874,6 +29561,8 @@ nodes:
                 "homelab_docker_copy_in" => server.homelab_docker_copy_in(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_job_start" => server.homelab_job_start(p(args)).await,
+                "homelab_job_status" => server.homelab_job_status(p(args)).await,
+                "homelab_job_remove" => server.homelab_job_remove(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,

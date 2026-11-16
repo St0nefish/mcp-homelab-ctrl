@@ -280,6 +280,20 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     // The answer names only what the call itself named and what the helper
     // named back (the job's container): no text from inside the container.
     ("homelab_job_start", &[]),
+    // The jobs are what the node's docker lists: the container names, the
+    // service labels and the states are the node's text, and `next` repeats
+    // the container names.
+    (
+        "homelab_job_status",
+        &[
+            "/jobs/*/container",
+            "/jobs/*/service",
+            "/jobs/*/state",
+            "/next/*/args",
+        ],
+    ),
+    // The container and service removed are the node's names for them.
+    ("homelab_job_remove", &["/container", "/service"]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
