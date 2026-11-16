@@ -8,7 +8,8 @@ publish     = ["gitea"]
 
 [dependencies]
 serde_json    = { workspace = true }
-serde_yaml_ng = { workspace = true }
+# The workspace's YAML layer (`hlctrl_priv::yaml`): the protocol library only.
+hlctrl-priv   = { workspace = true, default-features = false }
 thiserror     = { workspace = true }
 # Syntax check of `.toml` files written through the file tools. Declared here and
 # nowhere else: no other crate in the workspace may parse TOML.

@@ -29,6 +29,10 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+// A null value (a bare `key:`, or `~`) for a table or list is its default,
+// as an absent key is: `roots:` with every entry commented out is no roots.
+use crate::yaml::null_default;
+
 /// `/etc/hlctrl/policy.yaml`, parsed but not yet validated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -38,9 +42,9 @@ pub struct PolicyFile {
     pub version: u32,
     /// The `hlctrl` account's uid; not 0.
     pub peer_uid: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub roots: BTreeMap<RootName, RootEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub fs: FsSection,
     /// `helper.update` (§11.2): where signed releases of the helper are
     /// fetched from, and the key they must be signed with. Absent, the op is
@@ -73,7 +77,7 @@ pub struct BtrfsSection {
     /// Path subtrees (allow grammar, each at or beneath a root) in which a
     /// subvolume may be created or deleted and a `pre-` snapshot deleted.
     /// The `fs` path rules apply as well; this list only narrows them.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub subvolumes: Vec<String>,
 }
 
@@ -148,20 +152,24 @@ pub struct RootEntry {
 pub struct FsSection {
     /// Path subtrees reads and writes are allowed in (allow grammar). Each
     /// must lie at or beneath a root.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub allow_paths: Vec<String>,
     /// Path subtrees refused regardless (block grammar).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub block_paths: Vec<String>,
     /// Dataset subtrees mutations are allowed on (allow grammar).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub allow_datasets: Vec<String>,
     /// Dataset subtrees refused regardless (block grammar).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub block_datasets: Vec<String>,
     /// Files the controller serves masked. The helper validates the path
     /// pattern; the glob fields are the controller's (`RedactSpec`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub redact: Vec<RedactRule>,
 }
 
@@ -183,13 +191,13 @@ pub enum InlineSecrets {
 pub struct RedactRule {
     /// Path pattern, allow grammar, matched against the file exactly.
     pub path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub mask_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub mask_paths: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unmask_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub unmask_paths: Vec<String>,
     #[serde(default)]
     pub inline_secrets: InlineSecrets,

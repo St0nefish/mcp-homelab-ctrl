@@ -90,8 +90,7 @@ pub fn kind_for(path: &str) -> ContentKind {
 pub fn validate(kind: ContentKind, content: &str) -> Result<(), ValidationError> {
     match kind {
         ContentKind::Yaml | ContentKind::Compose => {
-            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content)
-                .map_err(|e| ValidationError::new(e.to_string()))?;
+            hlctrl_priv::yaml::value(content).map_err(|e| ValidationError::new(e.to_string()))?;
         }
         ContentKind::Json => {
             serde_json::from_str::<serde_json::Value>(content)
@@ -278,9 +277,12 @@ mod tests {
     fn yaml_duplicate_keys_are_refused() {
         yaml_refuses("a: 1\na: 2\n");
         yaml_refuses("x:\n  a: 1\n  a: 2\n");
-        // characterized: keys of different scalar types are different keys
-        // here (the duplicate guard for `true` and "true" is in the callers).
-        yaml_accepts("{true: 1, \"true\": 2}");
+        // characterized (serde-saphyr): a non-integer scalar key is compared
+        // by its text, so `true` and "true" are refused here too (they were
+        // different keys, left to the callers' duplicate guard); an integer
+        // key and its quoted spelling are still different keys.
+        yaml_refuses("{true: 1, \"true\": 2}");
+        yaml_accepts("{1: 1, \"1\": 2}");
     }
 
     #[test]

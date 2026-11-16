@@ -163,6 +163,8 @@ impl<'de> Deserialize<'de> for ClientEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrincipalsSection {
+    // A null `clients:` is no clients (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     clients: BTreeMap<String, ClientEntry>,
 }
 
@@ -226,10 +228,14 @@ impl PrincipalsSection {
 mod tests {
     use super::*;
 
+    /// The section read alone: an empty document is the default section.
     fn parse(yaml: &str) -> Result<PrincipalsSection, String> {
-        serde_yaml_ng::from_str::<PrincipalsSection>(yaml)
-            .map_err(|e| e.to_string())
-            .and_then(PrincipalsSection::checked)
+        match hlctrl_priv::yaml::from_str(yaml, hlctrl_priv::yaml::Profile::Config) {
+            Err(hlctrl_priv::yaml::Error::Empty) => Ok(PrincipalsSection::default()),
+            other => other,
+        }
+        .map_err(|e| e.to_string())
+        .and_then(PrincipalsSection::checked)
     }
 
     const DBM: &str = "
@@ -416,9 +422,14 @@ clients:
         ] {
             assert!(!parse(y).unwrap().is_configured(), "{y:?}");
         }
-        // characterized: an empty document is the default, an explicit null is not.
-        for y in ["~\n", "clients: ~\n", "[]\n", "3\n"] {
-            assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
+        // characterized (serde-saphyr): an explicit null `clients` is no
+        // clients too (it was refused as a unit value)
+        assert!(!parse("clients: ~\n").unwrap().is_configured());
+        // an explicit null document is refused, as a document that is not a
+        // mapping is
+        // characterized (serde-saphyr): worded `expected mapping`
+        for y in ["~\n", "[]\n", "3\n"] {
+            assert!(parse(y).unwrap_err().contains("expected mapping"), "{y:?}");
         }
     }
 
@@ -446,23 +457,28 @@ clients:
             .unwrap_err();
         assert!(e.contains("unknown variant `nope`"), "{e}");
         let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
+        // characterized (serde-saphyr): worded `invalid boolean`
         for v in ["yes", "~"] {
             let e =
                 parse(&format!("clients: {{boss: {{{allow}, admin_tools: {v}}}}}")).unwrap_err();
-            assert!(e.contains("expected a boolean"), "{v}: {e}");
+            assert!(e.contains("invalid boolean"), "{v}: {e}");
         }
         for y in [
-            "clients: [a]",
             "clients: {boss: 3}",
             "clients: {boss: ~}",
             "clients: {boss: [owner]}",
             "clients: {boss: true}",
-            "clients: {? [a]: owner}",
         ] {
             assert!(parse(y).unwrap_err().contains("invalid type"), "{y:?}");
         }
+        // characterized (serde-saphyr): worded `expected mapping`, `expected
+        // string scalar` and `expected sequence`
+        let e = parse("clients: [a]").unwrap_err();
+        assert!(e.contains("expected mapping"), "{e}");
+        let e = parse("clients: {? [a]: owner}").unwrap_err();
+        assert!(e.contains("expected string scalar"), "{e}");
         let e = parse("clients: {boss: {allow: ~}}").unwrap_err();
-        assert!(e.contains("invalid type"), "{e}");
+        assert!(e.contains("expected sequence"), "{e}");
     }
 
     #[test]
@@ -481,9 +497,10 @@ clients:
         assert!(e.contains("is not an entry"), "{e}");
         let e = parse("clients: {boss: Owner}").unwrap_err();
         assert!(e.contains("is not an entry"), "{e}");
-        // characterized: a tagged scalar is not a string to the entry visitor.
-        let e = parse("clients: {boss: !foo owner}").unwrap_err();
-        assert!(e.contains("invalid type"), "{e}");
+        // characterized (serde-saphyr): a tag is ignored, so a tagged
+        // `owner` is the entry (it was not a string to the entry visitor)
+        let s = parse("clients: {boss: !foo owner}").unwrap();
+        assert_eq!(s.entry("boss"), Some(&ClientEntry::Owner));
     }
 
     #[test]
@@ -494,11 +511,12 @@ clients:
 
     #[test]
     fn characterize_repeats_and_anchors_in_a_direct_parse() {
-        // characterized: a repeated client id is not an error for the section's
-        // own parse (the policy file's duplicate-key pre-pass refuses it);
-        // an anchor is accepted too (the policy file's anchor guard refuses it).
-        let s = parse("clients: {a: owner, a: owner}").unwrap();
-        assert_eq!(s.client_ids().collect::<Vec<_>>(), ["a"]);
+        // characterized (serde-saphyr): a repeated client id is refused by the
+        // section's own parse too (it was accepted, and left to the policy
+        // file's duplicate-key pre-pass); an anchor is accepted (the policy
+        // file's anchor guard refuses it).
+        let e = parse("clients: {a: owner, a: owner}").unwrap_err();
+        assert!(e.contains("duplicate"), "{e}");
         let s = parse("clients: &a {boss: owner}").unwrap();
         assert!(s.is_configured());
         // A repeated field of an entry is refused.
@@ -506,7 +524,8 @@ clients:
             "clients: {boss: {allow: [{ops: [compose.up], target: {type: global}}], allow: []}}",
         )
         .unwrap_err();
-        assert!(e.contains("duplicate field `allow`"), "{e}");
+        // characterized (serde-saphyr): worded `duplicate mapping key`
+        assert!(e.contains("duplicate mapping key `allow`"), "{e}");
     }
 
     #[test]

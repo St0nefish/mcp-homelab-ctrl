@@ -26,12 +26,10 @@ libc       = { workspace = true, optional = true }
 # helper.update (§11.2): a downloaded release's signature is verified
 # in-process before the file is ever executed.
 ed25519-dalek = { workspace = true, optional = true }
-# The compose bind check (§10.2) reads `include` and `extends` from the raw
-# compose YAML, which the rendered config no longer shows; the policy file (§5)
-# is YAML. Not optional: `yaml_guard::check_duplicate_keys` is shared with the
-# controller-side policy parser.
-serde_yaml_ng = { workspace = true }
 # The YAML layer (`yaml`): the only module of the workspace that names it.
+# Not optional: the compose bind check (§10.2) reads the raw compose YAML, the
+# policy file (§5) is YAML, and `yaml_guard` and `yaml` are shared with the
+# controller-side parsers.
 serde-saphyr = { workspace = true }
 indexmap     = { workspace = true }
 
@@ -51,6 +49,9 @@ schemars = { workspace = true }
 regex    = { workspace = true }
 # helper.update's tests sign fixtures (signing needs no extra feature).
 ed25519-dalek = { workspace = true }
+# The YAML layer's differential test against the library it replaced, until
+# the port onto `yaml` is complete.
+serde_yaml_ng = { workspace = true }
 
 [lib]
 name = "hlctrl_priv"

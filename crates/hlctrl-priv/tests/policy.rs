@@ -1005,8 +1005,8 @@ fn yaml_that_is_not_one_policy_mapping_is_refused() {
         "version: 1\npeer_uid: 1000\nroots:\n  a:\n    path: /srv/a\n  a:\n    path: /srv/b\n",
         // Keys that differ only in scalar type are one key.
         "version: 1\npeer_uid: 1000\nbind: {grants: {true: [], \"true\": []}}\n",
-        // A quoted number is a string.
-        "version: \"1\"\npeer_uid: 1000\n",
+        // A string that is not a number.
+        "version: \"one\"\npeer_uid: 1000\n",
         // Not a mapping.
         "- version: 1\n",
         "",

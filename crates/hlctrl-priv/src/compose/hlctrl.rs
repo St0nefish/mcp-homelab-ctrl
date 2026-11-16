@@ -146,8 +146,11 @@ pub fn parse(text: &str) -> Marker {
     if has_anchor_or_alias(text) {
         return Marker::Bad("contains a YAML anchor or alias".into());
     }
-    let raw: RawFile = match serde_yaml_ng::from_str(text) {
+    // An empty file (nothing, comments, a bare `---`) is a file without a
+    // `discover` key; a null document is not a mapping, and is refused.
+    let raw: RawFile = match crate::yaml::from_str(text, crate::yaml::Profile::Config) {
         Ok(r) => r,
+        Err(crate::yaml::Error::Empty) => RawFile::default(),
         Err(e) => return Marker::Bad(format!("not valid YAML: {e}")),
     };
     let Some(d) = raw.discover else {

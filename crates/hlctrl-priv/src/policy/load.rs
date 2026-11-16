@@ -317,7 +317,8 @@ fn check_dir(path: &str, expected_owner: u32, exact_0700: bool) -> Result<(), Di
 }
 
 /// Parse a YAML node policy into a validated [`Policy`]. An anchor or alias
-/// anywhere in the text is refused before it is parsed.
+/// anywhere in the text is refused before it is parsed, and so is a byte
+/// order mark; an empty document is a parse error.
 ///
 /// # Errors
 ///
@@ -328,13 +329,19 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
         return Err(LoadError::Anchor { at });
     }
     let parse_error = |message: String| LoadError::Parse { message };
-    // A typed parse lets a duplicate key in a map (`roots`, `bind.grants`)
-    // replace the earlier entry; the untyped pre-pass refuses any duplicate
-    // key (scalar types compared as text). The controller's
-    // `PolicyConfig::from_yaml` runs the same check. The typed parse then
-    // reports positions.
+    // A node policy is plain UTF-8 text: a byte order mark is refused, as it
+    // always has been, although the YAML library would skip a leading one.
+    if text.starts_with('\u{feff}') {
+        return Err(parse_error(
+            "the file starts with a byte order mark; save it as UTF-8 without one".into(),
+        ));
+    }
+    // The duplicate-key pre-pass refuses any duplicate key, scalar types
+    // compared as text (`true` and `"true"` are one key), whatever the YAML
+    // library's own rule. The controller's `PolicyConfig::from_yaml` runs the
+    // same check. The typed parse then reports positions.
     crate::yaml_guard::check_duplicate_keys(text).map_err(|e| parse_error(e.to_string()))?;
-    let file: super::schema::PolicyFile = serde_yaml_ng::from_str(text)
+    let file: super::schema::PolicyFile = crate::yaml::from_str(text, crate::yaml::Profile::Config)
         .map_err(|e| retired_key_in(text).unwrap_or_else(|| parse_error(e.to_string())))?;
     Policy::from_file(file).map_err(|source| LoadError::Policy { source })
 }
@@ -343,7 +350,7 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
 /// the error that names it. Asked only once the typed parse has failed, so
 /// it explains a refusal and never decides one.
 fn retired_key_in(text: &str) -> Option<LoadError> {
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    let doc = crate::yaml::value(text).ok()?;
     super::schema::RETIRED_KEYS
         .iter()
         .find(|(key, _)| {

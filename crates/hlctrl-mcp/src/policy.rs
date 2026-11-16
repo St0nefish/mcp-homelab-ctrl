@@ -257,7 +257,11 @@ impl OpOverride {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProjectPolicy {
+    // A null section (`default:` with no value) is its default, as an absent
+    // one is (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     default: OpOverride,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     ops: HashMap<String, OpOverride>,
 }
 
@@ -267,12 +271,20 @@ struct ProjectPolicy {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawPolicyConfig {
+    // A null section (`ops:` with no value, or `ops: ~`) is its default, as
+    // an absent one is (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     default: OpOverride,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     ops: HashMap<String, OpOverride>,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     projects: HashMap<String, ProjectPolicy>,
     loki: Option<LokiSection>,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     shared: SharedSection,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     approval: ApprovalSection,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     principals: PrincipalsSection,
     standards: Option<StandardsConfig>,
 }
@@ -324,7 +336,7 @@ pub struct PolicyConfig {
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
 #[derive(Debug)]
 pub enum ParseCause {
-    Yaml(serde_yaml_ng::Error),
+    Yaml(hlctrl_priv::yaml::Error),
     /// An anchor or alias, refused before the YAML parser sees it.
     Anchor(hlctrl_priv::yaml_guard::AnchorAt),
     /// A repeated map key, refused before the typed parse.
@@ -834,7 +846,8 @@ impl PolicyConfig {
             })
         })?;
         let raw: Option<RawPolicyConfig> =
-            serde_yaml_ng::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
+            hlctrl_priv::yaml::from_str_opt(text, hlctrl_priv::yaml::Profile::Config)
+                .map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
         let mut raw = raw.unwrap_or_default();
         if let Some(at) = raw.shared.elevated() {
             return Err(PolicyError::Parse(ParseCause::Shared(at)));
@@ -1920,16 +1933,20 @@ mod yaml_characterization {
             assert!(!c.for_op("compose.up", None).require_reason, "{y:?}");
             assert!(!c.principals().is_configured(), "{y:?}");
         }
-        // characterized: a bare document end marker with no document is a syntax error.
-        err("...\n");
+        // characterized (serde-saphyr): a bare document end marker with no
+        // document is an empty document, the defaults (it was a syntax error).
+        let c = ok("...\n");
+        assert!(c.ops.is_empty() && c.projects.is_empty());
         // A trailing `...` after a document is fine.
         ok("default: {}\n...\n");
     }
 
     #[test]
     fn a_document_that_is_not_a_map_is_refused() {
+        // characterized (serde-saphyr): worded `expected mapping`, not
+        // `invalid type`
         for y in ["[]\n", "foo\n", "3\n"] {
-            assert!(err(y).contains("invalid type"), "{y:?}");
+            assert!(err(y).contains("expected mapping"), "{y:?}");
         }
     }
 
@@ -1971,15 +1988,23 @@ mod yaml_characterization {
         ] {
             ok(y);
         }
-        // characterized: the YAML 1.1 words (`yes`, `Yes`, `on`) and quoted
-        // booleans are strings, so a bool field refuses them.
-        for v in ["yes", "Yes", "on", "\"yes\"", "\"true\"", "1"] {
+        // characterized: the YAML 1.1 words (`yes`, `Yes`, `on`) are
+        // strings, so a bool field refuses them.
+        // characterized (serde-saphyr): worded `invalid boolean`, not
+        // `invalid type ... expected a boolean`
+        for v in ["yes", "Yes", "on", "\"yes\"", "1"] {
             let e = err(&format!("default:\n  require_reason: {v}\n"));
-            assert!(e.contains("invalid type"), "{v}: {e}");
-            assert!(e.contains("expected a boolean"), "{v}: {e}");
+            assert!(e.contains("invalid boolean"), "{v}: {e}");
         }
         let e = err("ops:\n  g: {require_reason: yes}\n");
-        assert!(e.contains("expected a boolean"), "{e}");
+        assert!(e.contains("invalid boolean"), "{e}");
+        // characterized (serde-saphyr): a quoted boolean is read into the
+        // typed field (it was a type error)
+        assert!(
+            ok("default:\n  require_reason: \"true\"\n")
+                .for_op("compose.up", None)
+                .require_reason
+        );
     }
 
     #[test]
@@ -1990,31 +2015,35 @@ mod yaml_characterization {
             "default: foo\n",
             "ops:\n  compose.up: 3\n",
         ] {
-            assert!(err(y).contains("invalid type"), "{y:?}");
+            // characterized (serde-saphyr): worded `expected mapping`
+            assert!(err(y).contains("expected mapping"), "{y:?}");
         }
     }
 
     #[test]
-    fn an_empty_section_is_not_the_same_as_a_null_one() {
+    fn a_null_section_is_its_default() {
         // characterized: a key with no value (`ops:`) leaves the section at
-        // its default, but an explicit `~` is refused as a unit value.
+        // its default.
+        // characterized (serde-saphyr): so does an explicit `~` (it was
+        // refused as a unit value): the library reads both as null, and a
+        // section field reads null as its default
+        // (`hlctrl_priv::yaml::null_default`).
         for y in [
             "default:\n",
             "ops:\n",
-            "projects:\n  p:\n",
             "approval:\n",
             "principals:\n",
-        ] {
-            ok(y);
-        }
-        for y in [
             "default: ~\n",
             "ops: ~\n",
-            "projects:\n  p: ~\n",
             "approval: ~\n",
             "principals: ~\n",
         ] {
-            assert!(err(y).contains("invalid type"), "{y:?}");
+            ok(y);
+        }
+        // characterized (serde-saphyr): a null entry of the `projects` map is
+        // refused, bare or `~` (a bare one was the default project policy)
+        for y in ["projects:\n  p:\n", "projects:\n  p: ~\n"] {
+            assert!(err(y).contains("expected mapping"), "{y:?}");
         }
     }
 
@@ -2039,15 +2068,18 @@ mod yaml_characterization {
 
     #[test]
     fn non_string_scalar_keys_are_read_as_text() {
-        // characterized: an int, bool or null key is accepted in a string-keyed map.
+        // characterized: an int or bool key is accepted in a string-keyed map.
         for (y, key) in [
             ("ops:\n  1: {}\n", "1"),
             ("ops:\n  true: {require_reason: true}\n", "true"),
-            ("ops:\n  ~: {}\n", "~"),
         ] {
             assert!(ok(y).ops.contains_key(key), "{y:?}");
         }
-        assert!(err("ops:\n  ? [a]\n  : {}\n").contains("expected a string"));
+        // characterized (serde-saphyr): a null key is refused (it was the
+        // text `~`)
+        assert!(err("ops:\n  ~: {}\n").contains("null is not allowed"));
+        // characterized (serde-saphyr): worded `expected string scalar`
+        assert!(err("ops:\n  ? [a]\n  : {}\n").contains("expected string scalar"));
     }
 
     #[test]
@@ -2114,9 +2146,15 @@ mod yaml_characterization {
     fn principals_section_errors_are_reported_through_the_file() {
         let e = err("principals:\n  clients: {boss: nope}\n");
         assert!(e.contains("is not an entry"), "{e}");
+        // characterized (serde-saphyr): a `clients` that is not a mapping is
+        // worded `expected mapping`
         for y in [
             "principals:\n  clients: [a]\n",
             "principals:\n  clients: 3\n",
+        ] {
+            assert!(err(y).contains("expected mapping"), "{y:?}");
+        }
+        for y in [
             "principals:\n  clients: {boss: 3}\n",
             "principals:\n  clients: {boss: ~}\n",
             "principals:\n  clients: {boss: [owner]}\n",
@@ -2127,12 +2165,12 @@ mod yaml_characterization {
         let e = err("principals:\n  clients:\n    boss: owner\n    boss: owner\n");
         assert!(e.contains("duplicate"), "{e}");
         let allow = "allow: [{ops: [compose.up], target: {type: global}}]";
-        for v in ["yes", "\"true\""] {
-            let e = err(&format!(
-                "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: {v}}}}}\n"
-            ));
-            assert!(e.contains("expected a boolean"), "{v}: {e}");
-        }
+        // characterized (serde-saphyr): worded `invalid boolean`; a quoted
+        // `"true"` is now read as the boolean (it was refused here)
+        let e = err(&format!(
+            "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: yes}}}}\n"
+        ));
+        assert!(e.contains("invalid boolean"), "{e}");
         let e = err(&format!(
             "principals:\n  clients: {{boss: owner, c: {{{allow}, admin_tools: true, admin_tools: false}}}}\n"
         ));

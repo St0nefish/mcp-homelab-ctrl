@@ -406,10 +406,14 @@ impl Default for Triggers {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalSection {
+    // A null section is its default (`hlctrl_priv::yaml::null_default`).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub gate: GateSection,
     /// Per tool, over [`super::DEFAULT_MODES`]; keys are current tool names
     /// ([`Self::checked`] refuses any other).
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub tools: BTreeMap<String, ToolMode>,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub triggers: Triggers,
 }
 
@@ -455,10 +459,14 @@ impl ApprovalSection {
 mod tests {
     use super::*;
 
+    /// The section read alone: an empty document is the default section.
     fn parse(yaml: &str) -> Result<ApprovalSection, String> {
-        serde_yaml_ng::from_str::<ApprovalSection>(yaml)
-            .map_err(|e| e.to_string())
-            .and_then(ApprovalSection::checked)
+        match hlctrl_priv::yaml::from_str(yaml, hlctrl_priv::yaml::Profile::Config) {
+            Err(hlctrl_priv::yaml::Error::Empty) => Ok(ApprovalSection::default()),
+            other => other,
+        }
+        .map_err(|e| e.to_string())
+        .and_then(ApprovalSection::checked)
     }
 
     #[test]
@@ -634,17 +642,16 @@ mod tests {
         ] {
             assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
         }
-        // characterized: an empty document or key is the default, an explicit null is not.
-        for y in [
-            "~\n",
-            "gate: ~\n",
-            "tools: ~\n",
-            "triggers: ~\n",
-            "[]\n",
-            "3\n",
-        ] {
+        // characterized (serde-saphyr): an explicit null for a section is its
+        // default too (it was refused as a unit value)
+        for y in ["gate: ~\n", "tools: ~\n", "triggers: ~\n"] {
+            assert_eq!(parse(y).unwrap(), ApprovalSection::default(), "{y:?}");
+        }
+        // a null document is not; neither is a document that is not a mapping
+        // characterized (serde-saphyr): worded `expected mapping`
+        for y in ["~\n", "[]\n", "3\n"] {
             let e = parse(y).unwrap_err();
-            assert!(e.contains("invalid type"), "{y:?}: {e}");
+            assert!(e.contains("expected mapping"), "{y:?}: {e}");
         }
         let e = parse("gate: {unavailable: ~}").unwrap_err();
         assert!(e.contains("invalid type"), "{e}");
@@ -708,10 +715,19 @@ mod tests {
                 .elicitation_max_lines,
             3
         );
-        for v in ["3.0", "\"3\"", "-1"] {
+        // characterized (serde-saphyr): worded `invalid u64`, and a quoted
+        // number is read into the integer (it was a type error)
+        for v in ["3.0", "-1"] {
             let e = parse(&format!("gate: {{elicitation_max_lines: {v}}}")).unwrap_err();
-            assert!(e.contains("invalid type"), "{v}: {e}");
+            assert!(e.contains("invalid u64"), "{v}: {e}");
         }
+        assert_eq!(
+            parse("gate: {elicitation_max_lines: \"3\"}")
+                .unwrap()
+                .gate
+                .elicitation_max_lines,
+            3
+        );
         // A duration is text: a bare number is refused, a quoted one is the same as unquoted.
         let e = parse("gate: {pending_ttl: 300}").unwrap_err();
         assert!(e.contains("not <n>s"), "{e}");
@@ -729,8 +745,9 @@ mod tests {
                 .honours_flag,
             ["1"]
         );
+        // characterized (serde-saphyr): worded `expected sequence`
         let e = parse("gate: {honours_flag: claude-code}").unwrap_err();
-        assert!(e.contains("invalid type"), "{e}");
+        assert!(e.contains("expected sequence"), "{e}");
     }
 
     #[test]
@@ -744,13 +761,15 @@ mod tests {
 
     #[test]
     fn characterize_repeats_anchors_tags_and_documents() {
-        // characterized: a repeated key of a free map is accepted by the
-        // section's own parse (the policy file's duplicate-key pre-pass
-        // refuses it); a repeated field of a struct is refused.
-        let a = parse("gate: {clients: {cc: link, cc: link}}").unwrap();
-        assert_eq!(a.gate.clients.len(), 1);
+        // characterized (serde-saphyr): a repeated key of a free map is
+        // refused by the section's own parse too (it was accepted, last wins,
+        // and left to the policy file's duplicate-key pre-pass); a repeated
+        // field of a struct is refused.
+        let e = parse("gate: {clients: {cc: link, cc: link}}").unwrap_err();
+        assert!(e.contains("duplicate"), "{e}");
         let e = parse("gate: {pending_ttl: 5m, pending_ttl: 6m}").unwrap_err();
-        assert!(e.contains("duplicate field `pending_ttl`"), "{e}");
+        // characterized (serde-saphyr): worded `duplicate mapping key`
+        assert!(e.contains("duplicate mapping key `pending_ttl`"), "{e}");
         // Anchors and tags are accepted here too (the policy file's guard refuses anchors).
         parse("gate: &a {}").unwrap();
         parse("gate: !foo {}").unwrap();

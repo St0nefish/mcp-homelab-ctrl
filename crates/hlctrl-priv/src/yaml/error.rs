@@ -32,8 +32,8 @@ pub enum Error {
     /// cannot hold (it is not silently read as a float).
     #[error("integer out of range at line {line}, column {column}")]
     IntOutOfRange { line: u64, column: u64 },
-    /// A merge key `<<` whose value is null, or a list holding a null or a
-    /// nested list, in a profile that applies merges (see
+    /// A merge key `<<` whose value is a scalar (null included), or a list
+    /// holding a scalar or a nested list, in a profile that applies merges (see
     /// [`super::scan::Rules::strict_merge`]).
     #[error(
         "bad merge at line {line}, column {column}: merging needs a mapping or a list of mappings"

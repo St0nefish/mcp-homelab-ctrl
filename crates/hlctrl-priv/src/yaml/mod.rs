@@ -298,5 +298,26 @@ pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
     T::deserialize(value)
 }
 
+/// A serde `deserialize_with` for a field whose null is its default, as an
+/// absent key is: a bare `key:` (or `key: ~`) for a list, a map or a table
+/// of optional fields reads as empty. A typed read of null into a collection
+/// is otherwise refused.
+///
+/// ```ignore
+/// #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
+/// roots: BTreeMap<String, Root>,
+/// ```
+///
+/// # Errors
+///
+/// What `T`'s own deserialization refuses.
+pub fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    <Option<T> as serde::Deserialize>::deserialize(d).map(Option::unwrap_or_default)
+}
+
 #[cfg(test)]
 mod tests;

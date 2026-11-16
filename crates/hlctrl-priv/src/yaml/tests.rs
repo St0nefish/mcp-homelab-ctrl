@@ -247,6 +247,12 @@ fn empty_and_null_documents() {
         );
         assert!(conf(t).is_err());
     }
+    // a syntax error before the first node is not an empty document
+    for t in ["[", "{", "[a", "]"] {
+        assert!(matches!(value(t), Err(Error::Parse(_))), "{t:?}");
+        assert!(matches!(conf(t), Err(Error::Parse(_))), "{t:?}");
+        assert!(from_str_opt::<Conf>(t, Profile::Config).is_err(), "{t:?}");
+    }
     assert_eq!(
         from_str_opt::<Conf>("n: 3\n", Profile::Config).unwrap(),
         Some(Conf {

@@ -259,7 +259,10 @@ fn declared_name(dir: &OwnedFd, files: &[RelPath], max: u64) -> Option<ProjectNa
         let Ok(Some(bytes)) = hlctrl::read_regular(dir, rel.as_str(), "compose file", max) else {
             continue;
         };
-        let Ok(doc) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
+        let Some(doc) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| crate::yaml::value(text).ok())
+        else {
             continue;
         };
         if let Some(declared) = doc.get("name").and_then(|v| v.as_str())

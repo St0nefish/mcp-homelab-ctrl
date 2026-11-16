@@ -55,8 +55,9 @@ pub fn find_anchor_or_alias(text: &str) -> Option<AnchorAt> {
 /// Why [`check_duplicate_keys`] refused a text.
 #[derive(Debug)]
 pub enum KeyCheckError {
-    /// The text is not YAML (the parser also refuses a repeated key of one type).
-    Parse(serde_yaml_ng::Error),
+    /// The text is not YAML (the parser also refuses a repeated key of one
+    /// type, and a key repeated with another tag or quoting).
+    Parse(crate::yaml::Error),
     /// A map holds two keys that are the same once scalars are read as text.
     Duplicate {
         /// The repeated key, as text.
@@ -82,49 +83,24 @@ impl std::error::Error for KeyCheckError {
     }
 }
 
-/// Refuse a YAML text with a duplicate key in any map. A typed parse lets the
-/// later entry replace the earlier one; this untyped pre-pass refuses it
-/// instead. Keys that differ only in scalar type (`true` and
-/// `"true"`, `123` and `"123"`, `null` and `"null"`) are the same key.
+/// Refuse a YAML text with a duplicate key in any map. Keys that differ only
+/// in scalar type (`true` and `"true"`, `123` and `"123"`, `null` and
+/// `"null"`) are the same key: a walk over the parser's events
+/// ([`crate::yaml::scan::duplicate_key`]) finds them, whatever the YAML
+/// library's own duplicate rule says. The text is then parsed
+/// ([`crate::yaml::value`]), which refuses what is not YAML and more than one
+/// document.
 ///
 /// # Errors
 ///
 /// [`KeyCheckError`].
 pub fn check_duplicate_keys(text: &str) -> Result<(), KeyCheckError> {
-    let value: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(text).map_err(KeyCheckError::Parse)?;
-    walk(&value)
-}
-
-fn key_text(k: &serde_yaml_ng::Value) -> String {
-    use serde_yaml_ng::Value;
-    match k {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => serde_yaml_ng::to_string(other).unwrap_or_default(),
+    if let Some(key) = crate::yaml::scan::duplicate_key(text) {
+        return Err(KeyCheckError::Duplicate { key });
     }
-}
-
-fn walk(v: &serde_yaml_ng::Value) -> Result<(), KeyCheckError> {
-    use serde_yaml_ng::Value;
-    match v {
-        Value::Mapping(m) => {
-            let mut seen = std::collections::HashSet::new();
-            for (k, child) in m {
-                let key = key_text(k);
-                if !seen.insert(key.clone()) {
-                    return Err(KeyCheckError::Duplicate { key });
-                }
-                walk(child)?;
-            }
-            Ok(())
-        }
-        Value::Sequence(s) => s.iter().try_for_each(walk),
-        Value::Tagged(t) => walk(&t.value),
-        _ => Ok(()),
-    }
+    crate::yaml::value(text)
+        .map(drop)
+        .map_err(KeyCheckError::Parse)
 }
 
 /// Whether a word can begin after `prev`.

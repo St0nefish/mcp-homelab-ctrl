@@ -53,7 +53,7 @@ pub enum DescriptionsError {
     },
     /// The file is not valid YAML of the expected shape.
     #[error("failed to parse descriptions file")]
-    Parse(#[source] serde_yaml_ng::Error),
+    Parse(#[source] hlctrl_priv::yaml::Error),
     /// An entry has no text, or an `append`/`replace` that is empty.
     #[error("{entry}: text must not be empty")]
     Empty { entry: String },
@@ -143,9 +143,10 @@ impl Text {
 struct RawDescriptions {
     #[serde(default)]
     instructions: Option<Text>,
-    #[serde(default)]
+    // A null map is no overrides (`hlctrl_priv::yaml::null_default`).
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     tools: BTreeMap<String, Text>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     params: BTreeMap<String, BTreeMap<String, Text>>,
 }
 
@@ -206,12 +207,14 @@ impl Descriptions {
 
     /// Parse a descriptions file from a YAML string.
     pub fn from_yaml(text: &str) -> Result<Self, DescriptionsError> {
-        // An empty document is "no overrides", not a parse error.
-        if text.trim().is_empty() {
-            return Ok(Self::default());
-        }
+        // An empty document (nothing, comments, a bare `---`) is "no
+        // overrides", not a parse error; a null one is not a mapping.
         let parsed: RawDescriptions =
-            serde_yaml_ng::from_str(text).map_err(DescriptionsError::Parse)?;
+            match hlctrl_priv::yaml::from_str(text, hlctrl_priv::yaml::Profile::Config) {
+                Ok(parsed) => parsed,
+                Err(hlctrl_priv::yaml::Error::Empty) => return Ok(Self::default()),
+                Err(e) => return Err(DescriptionsError::Parse(e)),
+            };
         parsed.check()?;
         Ok(Self {
             instructions: parsed.instructions,
@@ -520,9 +523,15 @@ mod tests {
         ] {
             assert!(Descriptions::from_yaml(y).unwrap().is_empty(), "{y:?}");
         }
-        // characterized: an explicit null for a map is refused, for `instructions` it is not.
-        for y in ["~\n", "[]\n", "3\n", "tools: ~\n", "params: ~\n"] {
-            assert!(parse_err(y).contains("invalid type"), "{y:?}");
+        // characterized (serde-saphyr): an explicit null for a map is no
+        // overrides, as for `instructions` (it was refused as a unit value)
+        for y in ["tools: ~\n", "params: ~\n"] {
+            assert!(Descriptions::from_yaml(y).unwrap().is_empty(), "{y:?}");
+        }
+        // a null document is refused, as a document that is not a mapping is
+        // characterized (serde-saphyr): worded `expected mapping`
+        for y in ["~\n", "[]\n", "3\n"] {
+            assert!(parse_err(y).contains("expected mapping"), "{y:?}");
         }
     }
 
@@ -547,19 +556,23 @@ mod tests {
             "params: {t: {p: ~}}\n",
             "instructions: 3\n",
             "instructions: {replace: 3}\n",
-            "instructions: {replace: x, replace: y}\n",
         ] {
             let e = parse_err(y);
             assert!(e.contains("did not match any variant"), "{y:?}: {e}");
         }
+        // characterized (serde-saphyr): a repeated field is a duplicate key
+        // with its position (it was the untagged enum's no-detail message)
+        let e = parse_err("instructions: {replace: x, replace: y}\n");
+        assert!(e.contains("duplicate mapping key `replace`"), "{e}");
         let e = parse_err("instructions: !foo x\n");
         assert!(e.contains("untagged"), "{e}");
     }
 
     #[test]
     fn characterize_a_param_map_must_be_a_map() {
+        // characterized (serde-saphyr): worded `expected mapping`
         for y in ["params: {t: ~}\n", "params: {t: [a]}\n"] {
-            assert!(parse_err(y).contains("expected a map"), "{y:?}");
+            assert!(parse_err(y).contains("expected mapping"), "{y:?}");
         }
     }
 
@@ -596,14 +609,9 @@ mod tests {
 
     #[test]
     fn characterize_keys_repeats_and_documents() {
-        // characterized: a repeated tool key is accepted (last wins), and an
-        // int key is read as text.
-        assert_eq!(
-            Descriptions::from_yaml("tools: {t: x, t: y}\n")
-                .unwrap()
-                .len(),
-            1
-        );
+        // characterized (serde-saphyr): a repeated tool key is refused (it was
+        // accepted, last wins); an int key is read as text.
+        assert!(parse_err("tools: {t: x, t: y}\n").contains("duplicate"));
         assert_eq!(Descriptions::from_yaml("tools: {1: x}\n").unwrap().len(), 1);
         assert_eq!(
             Descriptions::from_yaml("tools: {t: {replace: x}, u: {append: y}}\n")

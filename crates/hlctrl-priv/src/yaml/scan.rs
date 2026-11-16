@@ -9,8 +9,9 @@
 //! the same nodes.
 //!
 //! A syntax error ends the walk without an error of its own: the parse that
-//! always follows the pre-pass reports it, with its position. What the walk
-//! found before the error still counts.
+//! always follows the pre-pass reports it, with its position (a text with a
+//! syntax error is never an empty document). What the walk found before the
+//! error still counts.
 
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span, Tag};
 
@@ -34,11 +35,12 @@ pub struct Rules<'a> {
     /// `i64`/`u64` range, which the deserializer would otherwise read as a
     /// float.
     pub int_range: bool,
-    /// Refuse a merge key `<<` (plain, untagged) whose value is null
-    /// (`<<: ~`, `<<:`), or a list holding a null (`<<: [~]`) or a list
-    /// (`<<: [[*a]]`), which the deserializer would read as merging nothing,
-    /// or flatten. Its other refusals (a scalar, a list holding another
-    /// non-mapping) are the deserializer's own.
+    /// Refuse a merge key `<<` (plain, untagged) whose value is a scalar
+    /// (`<<: 5`, `<<: ~`, `<<:`) or an alias of one, or a list holding a
+    /// scalar (`<<: [~]`, `<<: [1]`) or a list (`<<: [[*a]]`): the
+    /// deserializer would read a null as merging nothing and flatten a
+    /// nested list, and its own refusal of the rest is worded apart. All are
+    /// [`Error::BadMerge`].
     pub strict_merge: bool,
 }
 
@@ -75,18 +77,12 @@ fn is_empty_node(value: &str, style: ScalarStyle, span: &Span) -> bool {
     style == ScalarStyle::Plain && value == "~" && span.start.index() == span.end.index()
 }
 
-/// A plain, untagged scalar the core schema reads as null.
-fn is_null_scalar(value: &str, style: ScalarStyle, span: &Span) -> bool {
-    style == ScalarStyle::Plain
-        && (matches!(value, "~" | "null" | "Null" | "NULL" | "")
-            || is_empty_node(value, style, span))
-}
-
 /// What the pre-pass found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// The document has a node: anything but an empty, whitespace or
-    /// comment-only text or a bare `---`. `~` and `null` are content.
+    /// comment-only text or a bare `---`. `~` and `null` are content, and
+    /// so is a syntax error.
     pub has_content: bool,
 }
 
@@ -94,9 +90,15 @@ pub struct Summary {
 pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
     let mut summary = Summary { has_content: false };
     let mut stack: Vec<Frame> = Vec::new();
+    // The anchors defined on scalars, for a merge of an alias.
+    let mut scalar_anchors = std::collections::HashSet::new();
     for item in Parser::new_from_str(text) {
-        // A syntax error is the deserializer's to report.
-        let Ok((event, span)) = item else { break };
+        // A syntax error is the deserializer's to report: it counts as
+        // content, so that the parse runs (`[` is not an empty document).
+        let Ok((event, span)) = item else {
+            summary.has_content = true;
+            break;
+        };
         // A node event: the position it fills in its parent decides what
         // the merge rule makes of it. `merged`: the node is merged into a
         // mapping (a merge key's value, or an item of a merge list).
@@ -131,6 +133,14 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                 if !empty_root {
                     summary.has_content = true;
                 }
+                if anchor != 0 {
+                    scalar_anchors.insert(anchor);
+                }
+                // A scalar is never a mapping: merging one is refused.
+                if merged && rules.strict_merge {
+                    let (line, column) = position(&span, false);
+                    return Err(Error::BadMerge { line, column });
+                }
                 if let Some(tag) = &tag {
                     check_tag(tag, &span, rules)?;
                     continue;
@@ -146,10 +156,6 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                     }) = stack.last_mut()
                 {
                     *after_merge_key = true;
-                }
-                if merged && rules.strict_merge && is_null_scalar(&value, style, &span) {
-                    let (line, column) = position(&span, false);
-                    return Err(Error::BadMerge { line, column });
                 }
             }
             Event::SequenceStart(_, _, tag) => {
@@ -183,7 +189,14 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
             Event::SequenceEnd | Event::MappingEnd => {
                 stack.pop();
             }
-            Event::Alias(_) => summary.has_content = true,
+            Event::Alias(id) => {
+                summary.has_content = true;
+                // An alias of a scalar is a scalar.
+                if merged && rules.strict_merge && scalar_anchors.contains(&id) {
+                    let (line, column) = position(&span, false);
+                    return Err(Error::BadMerge { line, column });
+                }
+            }
             _ => {}
         }
     }
@@ -214,6 +227,225 @@ pub fn leading_zero_ints(text: &str) -> Result<(), Error> {
         },
     )
     .map(drop)
+}
+
+/// The first key repeated in a mapping of `text` once every scalar key is
+/// read as its text: a key that differs from an earlier one only in scalar
+/// type (`true` and `"true"`, `123` and `"123"`, `~` and `"null"`, `0x1F` and
+/// `"31"`) is the same key. A number is compared by its canonical text
+/// (`1e3` is `1000.0`), a null is `null`, a boolean `true` or `false`; a tag
+/// on a key is ignored, as every read ignores it. A collection key is
+/// compared by its structure, never equal to a scalar one.
+///
+/// This walk is the parser's events only, independent of the deserializer's
+/// own duplicate-key rule: it is what [`crate::yaml_guard`] refuses on. A
+/// syntax error ends the walk (the parse that follows reports it).
+pub fn duplicate_key(text: &str) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
+
+    enum Frame {
+        Mapping { at_key: bool, seen: HashSet<String> },
+        Sequence,
+    }
+    // A collection key being read: its nesting depth and its text so far.
+    struct Capture {
+        depth: usize,
+        text: String,
+    }
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut capture: Option<Capture> = None;
+    // The text of each anchored scalar, for an alias used as a key.
+    let mut anchors: HashMap<usize, String> = HashMap::new();
+    let alias_text = |anchors: &HashMap<usize, String>, id: usize| {
+        anchors
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("\u{0}*{id}"))
+    };
+    for item in Parser::new_from_str(text) {
+        let Ok((event, _)) = item else { break };
+        if let Some(c) = capture.as_mut() {
+            match &event {
+                Event::SequenceStart(..) => {
+                    c.depth += 1;
+                    c.text.push('[');
+                }
+                Event::MappingStart(..) => {
+                    c.depth += 1;
+                    c.text.push('{');
+                }
+                Event::SequenceEnd => {
+                    c.depth -= 1;
+                    c.text.push(']');
+                }
+                Event::MappingEnd => {
+                    c.depth -= 1;
+                    c.text.push('}');
+                }
+                Event::Scalar(value, style, anchor, tag) => {
+                    let (kind, t) = scalar_key(value, *style, tag.as_deref());
+                    if *anchor != 0 {
+                        anchors.insert(*anchor, t.clone());
+                    }
+                    c.text.push_str(&format!("{kind}{t:?},"));
+                }
+                Event::Alias(id) => {
+                    c.text
+                        .push_str(&format!("*{:?},", alias_text(&anchors, *id)));
+                }
+                _ => {}
+            }
+            if c.depth == 0 {
+                let key = capture.take().map(|c| c.text).unwrap_or_default();
+                if let Some(Frame::Mapping { seen, .. }) = stack.last_mut()
+                    && !seen.insert(key.clone())
+                {
+                    return Some(key);
+                }
+            }
+            continue;
+        }
+        let is_node = matches!(
+            event,
+            Event::Scalar(..)
+                | Event::SequenceStart(..)
+                | Event::MappingStart(..)
+                | Event::Alias(_)
+        );
+        let key = match stack.last_mut() {
+            Some(Frame::Mapping { at_key, .. }) if is_node => {
+                let was_key = *at_key;
+                *at_key = !was_key;
+                was_key
+            }
+            _ => false,
+        };
+        let check = |stack: &mut Vec<Frame>, k: String| match stack.last_mut() {
+            Some(Frame::Mapping { seen, .. }) => (!seen.insert(k.clone())).then_some(k),
+            _ => None,
+        };
+        match event {
+            Event::Scalar(value, style, anchor, tag) => {
+                let (_, t) = scalar_key(&value, style, tag.as_deref());
+                if anchor != 0 {
+                    anchors.insert(anchor, t.clone());
+                }
+                if key && let Some(k) = check(&mut stack, t) {
+                    return Some(k);
+                }
+            }
+            Event::Alias(id) if key => {
+                if let Some(k) = check(&mut stack, alias_text(&anchors, id)) {
+                    return Some(k);
+                }
+            }
+            Event::SequenceStart(..) if key => {
+                capture = Some(Capture {
+                    depth: 1,
+                    text: "\u{0}[".into(),
+                });
+            }
+            Event::MappingStart(..) if key => {
+                capture = Some(Capture {
+                    depth: 1,
+                    text: "\u{0}{".into(),
+                });
+            }
+            Event::SequenceStart(..) => stack.push(Frame::Sequence),
+            Event::MappingStart(..) => stack.push(Frame::Mapping {
+                at_key: true,
+                seen: HashSet::new(),
+            }),
+            Event::SequenceEnd | Event::MappingEnd => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A scalar key's kind (`n` null, `b` boolean, `i` integer, `f` float, `s`
+/// string) and its text, as the core schema reads it ([`duplicate_key`]).
+fn scalar_key(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> (char, String) {
+    let string = || ('s', value.to_owned());
+    match tag {
+        Some(t) if t.is_yaml_core_schema_tag("str") => return string(),
+        Some(t) if t.is_yaml_core_schema_tag("null") => return ('n', "null".into()),
+        _ => {}
+    }
+    if style != ScalarStyle::Plain {
+        return string();
+    }
+    match value {
+        "~" | "null" | "Null" | "NULL" | "" => return ('n', "null".into()),
+        "true" | "True" | "TRUE" => return ('b', "true".into()),
+        "false" | "False" | "FALSE" => return ('b', "false".into()),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => {
+            return ('f', super::Number::from(f64::INFINITY).to_string());
+        }
+        "-.inf" | "-.Inf" | "-.INF" => {
+            return ('f', super::Number::from(f64::NEG_INFINITY).to_string());
+        }
+        ".nan" | ".NaN" | ".NAN" => return ('f', super::Number::from(f64::NAN).to_string()),
+        _ => {}
+    }
+    let (negative, rest) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let int = if let Some(h) = rest.strip_prefix("0x") {
+        Some((16, h))
+    } else if let Some(o) = rest.strip_prefix("0o") {
+        Some((8, o))
+    } else if rest == "0" || (!rest.starts_with('0') && !rest.is_empty()) {
+        Some((10, rest))
+    } else {
+        None
+    };
+    if let Some((radix, digits)) = int
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_digit(radix))
+    {
+        return match i128::from_str_radix(digits, radix) {
+            Ok(m) => ('i', (if negative { -m } else { m }).to_string()),
+            Err(_) => string(),
+        };
+    }
+    if is_float_spelling(rest)
+        && let Ok(f) = value.parse::<f64>()
+    {
+        return ('f', super::Number::from(f).to_string());
+    }
+    string()
+}
+
+/// `(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?` without its sign, with a
+/// `.` or an exponent (an integer spelling is not a float).
+fn is_float_spelling(s: &str) -> bool {
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let (int, frac) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let digits = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = match frac {
+        Some(f) => digits(int) && digits(f) && !(int.is_empty() && f.is_empty()),
+        None => !int.is_empty() && digits(int),
+    };
+    let exp_ok = match exp {
+        None => frac.is_some(),
+        Some(e) => {
+            let e = e.strip_prefix(['-', '+']).unwrap_or(e);
+            !e.is_empty() && digits(e)
+        }
+    };
+    mantissa_ok && exp_ok
 }
 
 /// 1-indexed (line, column) of a parser marker; its column is 0-indexed.
@@ -296,6 +528,65 @@ fn is_int_out_of_range(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_keys_by_text() {
+        let dup = |t: &str| duplicate_key(t);
+        assert_eq!(dup("{true: a, \"true\": b}").as_deref(), Some("true"));
+        assert_eq!(dup("{0x1F: a, \"31\": b}").as_deref(), Some("31"));
+        assert_eq!(dup("{1e3: a, \"1000.0\": b}").as_deref(), Some("1000.0"));
+        assert_eq!(dup("{~: a, \"null\": b}").as_deref(), Some("null"));
+        assert_eq!(dup("{!!str 1: a, \"1\": b}").as_deref(), Some("1"));
+        assert_eq!(dup("{!foo a: 1, a: 2}").as_deref(), Some("a"));
+        assert_eq!(dup("l:\n- {x: 1, x: 2}\n").as_deref(), Some("x"));
+        // an alias key is its anchor's text
+        assert_eq!(dup("a: &k x\nm: {*k : 1, x: 2}\n").as_deref(), Some("x"));
+        // a collection key is its structure, never a scalar's text
+        assert!(dup("{[1]: a, [1]: b}").is_some());
+        assert_eq!(dup("{[1]: a, \"[1]\": b}"), None);
+        assert_eq!(dup("{[1]: a, [\"1\"]: b}"), None);
+        for t in [
+            "{0x1F: a, \"0x1F\": b}",
+            "{1: a, 1.0: b}",
+            "{yes: a, true: b}",
+            "{\"\": a, ~: b}",
+            "{1: a, 01: b}",
+            "{1_000: a, \"1000\": b}",
+            "a: 1\nb:\n  a: 2\n",
+            "",
+        ] {
+            assert_eq!(dup(t), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_merge_of_a_scalar_is_a_bad_merge() {
+        let strict = Rules {
+            strict_merge: true,
+            ..Rules::default()
+        };
+        for t in [
+            "m:\n  <<: 5\n",
+            "m:\n  <<: x\n",
+            "m:\n  <<: !!str x\n",
+            "m:\n  <<: [{a: 1}, 1]\n",
+            "s: &s x\nm:\n  <<: *s\n",
+        ] {
+            assert!(
+                matches!(check(t, &strict), Err(Error::BadMerge { .. })),
+                "{t:?}"
+            );
+        }
+        // a mapping, a list of mappings or an alias of one is a merge
+        for t in [
+            "m:\n  <<: {a: 1}\n",
+            "m:\n  <<: [{a: 1}, {b: 2}]\n",
+            "b: &b {a: 1}\nm:\n  <<: *b\n",
+            "m:\n  a: <<\n",
+        ] {
+            assert!(check(t, &strict).is_ok(), "{t:?}");
+        }
+    }
 
     fn content(text: &str) -> bool {
         check(text, &Rules::default()).unwrap().has_content

@@ -484,6 +484,10 @@ pub enum SectionError {
     DuplicateKey(String),
     #[error(transparent)]
     Yaml(#[from] serde_yaml_ng::Error),
+    /// Not YAML, as the shared duplicate-key pre-pass
+    /// (`hlctrl_priv::yaml_guard`) reads it.
+    #[error(transparent)]
+    Guard(hlctrl_priv::yaml::Error),
 }
 
 #[derive(Deserialize, Default)]
@@ -507,7 +511,7 @@ impl StandardsConfig {
             return Err(SectionError::Anchor(at));
         }
         hlctrl_priv::yaml_guard::check_duplicate_keys(text).map_err(|e| match e {
-            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Yaml(e),
+            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Guard(e),
             hlctrl_priv::yaml_guard::KeyCheckError::Duplicate { key } => {
                 SectionError::DuplicateKey(key)
             }
@@ -748,9 +752,13 @@ standards:
 
     #[test]
     fn a_document_that_is_not_a_mapping_is_refused() {
+        // A syntax error is the duplicate-key pre-pass's refusal (`Guard`).
         for text in ["- a\n- b\n", "just text\n", "42\n", "standards: [\n"] {
             let e = StandardsConfig::from_server_yaml(text).expect_err(text);
-            assert!(matches!(e, SectionError::Yaml(_)), "{text:?}: {e:?}");
+            assert!(
+                matches!(e, SectionError::Yaml(_) | SectionError::Guard(_)),
+                "{text:?}: {e:?}"
+            );
         }
     }
 
