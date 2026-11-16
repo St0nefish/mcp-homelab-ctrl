@@ -639,13 +639,13 @@ and disagree resolve to `required`.
 - **Preflight.** A destructive call can be asked what it would do, without
   doing it: either a `preflight` argument on the tool itself
   (`homelab_file_remove`, `homelab_compose_remove`,
-  `homelab_docker_volume_remove`, the lifecycle tools) or its own `…_preflight` tool
+  `homelab_docker_volume_remove`, `homelab_secret_delete`, the lifecycle tools) or its own `…_preflight` tool
   (`homelab_dataset_destroy_preflight`). A preflight changes nothing — no lock,
   no snapshot, no changelog entry — and asks the admin nothing, so it is a read
   of the node's state and nothing else. It judges the target exactly as the call
   would, and a refusal the call would answer with is in the result (a
-  `would_refuse` envelope for `homelab_file_remove`, `homelab_compose_remove`
-  and `homelab_docker_volume_remove`, `blockers` for the destroy
+  `would_refuse` envelope for `homelab_file_remove`, `homelab_compose_remove`,
+  `homelab_docker_volume_remove` and `homelab_secret_delete`, `blockers` for the destroy
   preflight, the journal for a lifecycle tool), with the call `ok`: a preflight
   reports, it does not fail for the thing it is checking. What is refused of the
   *call* — a malformed request, an op outside a grant, a node that is down — is
@@ -2655,8 +2655,8 @@ secret change without seeing a value.
 - **Args:** `service`, `node?`, `name` (one file name in the service's
   `secrets/`, as for `homelab_secret_set`), `key?` (delete only this key's
   line of the env file `name`, which must then end `.env`; without `key` the
-  whole file is deleted, an env file included), `reason?`, `changelog?` (as
-  for `homelab_file_edit`). An unknown argument is refused.
+  whole file is deleted, an env file included), `preflight?`, `reason?`,
+  `changelog?` (as for `homelab_file_edit`). An unknown argument is refused.
 - **Whole file:** the helper opens the name without following a link and
   unlinks it, under the project lock, only when it is a regular file with one
   link: a symlink is `denied` (rule `symlink`), a directory and a hardlinked
@@ -2674,14 +2674,35 @@ secret change without seeing a value.
   deletes. That snapshot is the only way back (restoring from it is manual);
   `snapshot` is `null`, with a `no_snapshot_backend` warning, on a node that
   takes none.
+- **Preflight** (`preflight: true`, op `secret.delete_preflight`, §Conventions,
+  *Preflight*). Answers `{ "node", "service", "name", "key"?, "path", "would",
+  "exists", "kind"?, "size"?, "keys"?, "key_present"?, "keys_removed"?,
+  "would_refuse"? }` and changes nothing: no approval, no lock session, no
+  snapshot, no changelog, and no `secret.delete`. It reads the same two things
+  the delete reads before it locks — `path.stat` on the secret, and
+  `secret.env_keys` when `key` is given — and never the content, so a value is
+  nowhere in the answer: `kind` is what the stat found (`file`, `dir`,
+  `symlink`, `other`), `size` its bytes, `keys` the env file's key names and
+  `keys_removed` the one this call would take out. `exists` is whether the file
+  is on the node; `key_present` is whether the env file sets the key named, and
+  is absent when no key was named or the file's keys could not be read.
+  `would` is `nothing` when the file is not there, or when a `key` is not one of
+  the file's keys — not the `not_found` the delete raises, since the whole point
+  of asking is whether there is anything to remove; `remove` when the delete
+  would go ahead; `refuse`, with the real call's error in the body, when the
+  path is a symlink (`denied`, rule `symlink`), not a regular file (`conflict`,
+  reason `kind`) or hardlinked (`conflict`, reason `hardlinked`), judged in the
+  helper's order. What the helper can only learn under its lock — that the file
+  changed between its two stats — is never reported.
 - **Approval.** Mode `dynamic`: an operator is asked before every delete
   (trigger `secret_delete`; `secret_delete: never` in `server.yaml` lets it
   run unasked), and on the server's own project the `self_target` trigger
-  asks too (*Self identity*).
+  asks too (*Self identity*). A preflight is never asked: it changes nothing.
 - **Grantable** (`secret.delete`), on a `project` or `root` rule, never a
   `node` rule. A grant deletes within the projects its rules cover without
   being asked; outside them the call is the uniform `forbidden_by_grant`, and
-  the helper confines a tenant role to its projects too.
+  the helper confines a tenant role to its projects too. The preflight is
+  grantable as `secret.delete_preflight`, under the same rules.
 - **Returns:** `{ "node", "service", "name", "key"?, "path", "size_before",
   "size"? (the env file's size after one key was removed), "snapshot":
   [...] | null, "warnings"?, "changelog", "exists", "key_present"? }`. No
@@ -2701,7 +2722,11 @@ secret change without seeing a value.
   will not edit), `reason_required`, `forbidden_by_grant`, `self_target` (a
   grant's call on the server's own project), `approval_*` (§Conventions,
   *Error model*), `ambiguous`, `not_found` (the secret or the key), `locked`,
-  `denied`, `helper` (`conflict`), `verify_failed`.
+  `denied`, `helper` (`conflict`), `verify_failed`. A preflight raises none of
+  `approval_*`, `locked`, `denied`, `helper` or `verify_failed`: an absent
+  secret or key is `would: "nothing"`, a blocked path is `would: "refuse"`
+  carrying that error, and only a node that is unreachable, a helper that did
+  not judge the target, or a request the rules refuse is still an error.
 - **CLI.** `hlctrl secret-delete <service> [--node N] --name NAME [--key K]
   [--reason R] [--no-changelog] [--yes]`: the same function
   (`secret_delete_matched`) and rules; it asks for no confirmation (the
@@ -2709,6 +2734,10 @@ secret change without seeing a value.
   ignored). It prints the post-state under the result (`gone`, or a warning
   that the node still has it, or that its state could not be read back);
   `-o json` carries the same `exists` and `key_present` fields.
+  `--preflight` runs the preflight instead of the delete (the same
+  `secret_delete_preflight` the tool calls: no lock, no snapshot, no
+  changelog) and prints the file, its kind and size, the env file's keys and
+  which one would go.
 
 ### `homelab_secret_wire`
 
@@ -8939,7 +8968,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_secret_check` | `secret.check` | global | **no** (operators) |
 | `homelab_secret_generate` | `secret.generate` | project | yes |
 | `homelab_secret_copy` | `secret.copy` | project (both the source's and the destination's) | yes (never on a `node` rule) |
-| `homelab_secret_delete` | `secret.delete` | project | yes (never on a `node` rule) |
+| `homelab_secret_delete` | `secret.delete` and its preflight (`secret.delete_preflight`) | project | yes (never on a `node` rule) |
 | `homelab_secret_wire` | `secret.wire` | project | yes (never on a `node` rule) |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |

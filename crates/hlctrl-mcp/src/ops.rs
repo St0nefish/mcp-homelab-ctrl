@@ -557,7 +557,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // grant names the project it may delete in, never a whole node.
     no_node_rule(entry(
         "homelab_secret_delete",
-        &["secret.delete"],
+        &["secret.delete", "secret.delete_preflight"],
         Project,
         true,
     )),

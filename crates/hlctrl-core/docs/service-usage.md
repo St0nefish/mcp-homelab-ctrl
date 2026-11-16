@@ -299,6 +299,15 @@ name, judged here.
     `approval.triggers.secret_delete`); nothing else needs setting up.
   - **Tenant (grant token):** a delete runs unasked inside the projects the grant
     covers, and is `forbidden_by_grant` anywhere else.
+- `preflight: true` on `homelab_secret_delete` (`hlctrl secret-delete --preflight`) says
+  what the delete would do and changes nothing: the file it resolves to, whether it is
+  there, its kind and size, and for a `key` the env file's key names and which one the
+  call would take. It asks nothing — no approval, no lock, no snapshot — and carries no
+  value, only path, kind, size and key names. A secret or key that is not there is
+  `would: "nothing"`, not an error; what the delete would refuse (a symlink, a directory,
+  a hardlinked file) is `would: "refuse"` with that error. Run it before a delete to
+  check a `key` names the line you mean, since the delete's `pre-` snapshot is the only
+  way back. A grant needs `secret.delete_preflight` on its rule to reach it.
 - **Admin session: check, then set, then wire.** Before `homelab_secret_set`, call
   `homelab_secret_check` with the same `op_ref`, and the `key` and `transform` you will
   set with. It resolves the reference with the server's 1Password account and answers

@@ -67,8 +67,8 @@ use hlctrl_core::files::secret_check::secret_check;
 use hlctrl_core::files::secrets::{
     CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
     check_copy_shape, check_delete_target, check_secret_name, secret_bytes, secret_copy_matched,
-    secret_delete_matched, secret_generate_matched, secret_list, secret_set_matched,
-    validate_secret_set_target,
+    secret_delete_matched, secret_delete_preflight, secret_generate_matched, secret_list,
+    secret_set_matched, validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
 use hlctrl_core::files::wire::{WireRequest, Wiring, secret_wire_matched};
@@ -419,6 +419,13 @@ pub struct SecretDeleteArgs {
     /// Delete only this key's line of the env file `--name` (ending `.env`).
     #[arg(long)]
     key: Option<String>,
+    /// Report what the delete would do and change nothing: no lock, no
+    /// snapshot, no changelog entry. The secret's path, kind and size, the env
+    /// file's key names, and `would` come back instead — never a value. A
+    /// secret or key that is not there is `would: nothing`; what the delete
+    /// would refuse is `would: refuse`.
+    #[arg(long)]
+    preflight: bool,
     /// Why; recorded in the changelog (the value never is).
     #[arg(long)]
     reason: Option<String>,
@@ -1045,7 +1052,8 @@ pub enum SecretsCmd {
     /// of the env file `--name` (ending `.env`), rewritten in place. Takes
     /// the project lock and a `pre-` snapshot first; that snapshot is the
     /// only way back. Nothing of the value is read out or printed. A missing
-    /// secret or key is `not_found`.
+    /// secret or key is `not_found`. `--preflight` reports what the delete
+    /// would do and changes nothing.
     #[command(name = "secret-delete")]
     Delete(SecretDeleteArgs),
 
@@ -2607,6 +2615,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             node,
             name,
             key,
+            preflight,
             reason,
             no_changelog,
             yes: _,
@@ -2625,6 +2634,19 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                 .matches,
                 node.as_deref(),
             )?;
+            if preflight {
+                let pre = secret_delete_preflight(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    crate::CLI_CALLER,
+                    matched,
+                    &name,
+                    key.as_ref(),
+                )
+                .await?;
+                return Ok(serde_json::to_value(pre).expect("a preflight is plain data"));
+            }
             let req = DeleteRequest {
                 name: &name,
                 key: key.as_ref(),
@@ -9594,6 +9616,140 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(h.calls().len(), before);
+    }
+
+    /// `secret-delete --preflight` is the tool's preflight: the same answer the
+    /// MCP tool gives, and no `secret.delete` reaches the node.
+    #[tokio::test]
+    async fn secret_delete_preflight_reads_and_deletes_nothing() {
+        use hlctrl_core::priv_client::proto::ErrorKind;
+        use hlctrl_core::priv_client::proto::HelperError;
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            PathStat, SecretEnvKeys, SecretEnvKeysResult,
+        };
+        let (h, inv) = file_helper();
+        h.on::<PathStat, _>(|p| {
+            if p.path.to_string().ends_with("gone") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "the secret does not exist",
+                ));
+            }
+            Ok(stat())
+        });
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "remove", "{out}");
+        assert_eq!(out["key"], "B");
+        assert_eq!(out["key_present"], true);
+        assert_eq!(out["keys_removed"][0], "B");
+        assert_eq!(out["keys"].as_array().unwrap().len(), 2);
+        assert_eq!(out["kind"], "file");
+        assert_eq!(out["size"], 4);
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
+        // Not a delete's result: no snapshot, no changelog, no read-back.
+        assert!(out.get("snapshot").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(
+            h.calls_of(hlctrl_core::priv_client::proto::Method::SecretDelete)
+                .is_empty()
+        );
+
+        // A whole file: `would remove`, and no key fields.
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-delete", "myapp", "--name", "tok", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "remove", "{out}");
+        assert!(out.get("keys").is_none(), "{out}");
+        assert!(out.get("key").is_none(), "{out}");
+
+        // A secret that is not there is `nothing`, not the delete's `not_found`.
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-delete", "myapp", "--name", "gone", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "nothing", "{out}");
+        assert_eq!(out["exists"], false);
+        assert!(out.get("kind").is_none(), "{out}");
+
+        // The call refusals are the delete's own, before any node is asked.
+        let before = h.calls().len();
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "tok",
+                "--key",
+                "K",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.calls().len(), before);
+    }
+
+    /// `--preflight` parses on `secret-delete`.
+    #[test]
+    fn secret_delete_preflight_parses() {
+        assert!(matches!(
+            parse(&["secret-delete", "myapp", "--name", "tok", "--preflight"]),
+            NodeCmd::Secrets(SecretsCmd::Delete(SecretDeleteArgs {
+                preflight: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&["secret-delete", "myapp", "--name", "tok"]),
+            NodeCmd::Secrets(SecretsCmd::Delete(SecretDeleteArgs {
+                preflight: false,
+                ..
+            }))
+        ));
     }
 
     /// The delete reported success and the listing still shows the key:

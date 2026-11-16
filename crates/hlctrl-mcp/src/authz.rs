@@ -69,8 +69,9 @@ use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
 use hlctrl_core::files::secrets::{
-    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeleted, SecretWrite, list_secrets,
-    secret_copy_matched, secret_delete_matched, secret_generate_matched, secret_set_matched,
+    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeletePreflight, SecretDeleted,
+    SecretWrite, list_secrets, secret_copy_matched, secret_delete_matched, secret_delete_preflight,
+    secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
     FileAddress, FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
@@ -3349,6 +3350,30 @@ impl HomelabServer {
             auth.caller(),
             auth.subject.0,
             req,
+        )
+        .await
+    }
+
+    /// What `secret.delete` would do to `name`, or to one `key` of it: the
+    /// same two reads the delete makes before it takes the lock, and no
+    /// delete. Grantable under the same rules as the delete, since it names
+    /// the same file; it reveals no value, only path, kind, size and key names.
+    pub(crate) async fn secret_delete_preflight_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        name: &str,
+        key: Option<&EnvKey>,
+    ) -> Result<SecretDeletePreflight, HlError> {
+        auth.require("secret.delete_preflight")?;
+        secret_delete_preflight(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            name,
+            key,
         )
         .await
     }

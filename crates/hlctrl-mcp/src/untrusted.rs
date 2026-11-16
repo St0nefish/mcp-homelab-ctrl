@@ -215,7 +215,16 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_secret_check", &[]),
     ("homelab_secret_generate", &[]),
     ("homelab_secret_copy", &[]),
-    ("homelab_secret_delete", &[]),
+    (
+        "homelab_secret_delete",
+        &[
+            // A preflight names the env file's keys as the node read them, and
+            // its refusal quotes what the helper named.
+            "/keys/*",
+            "/would_refuse/message",
+            "/would_refuse/data",
+        ],
+    ),
     ("homelab_secret_wire", WRITE_WITH_STANDARDS),
     ("homelab_file_remove", &[]),
     ("homelab_file_rename", &[]),

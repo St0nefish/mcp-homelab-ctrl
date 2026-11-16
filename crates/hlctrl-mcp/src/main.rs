@@ -1732,6 +1732,16 @@ struct SecretDeleteParams {
     /// file included.
     #[serde(default)]
     key: Option<String>,
+    /// `true` reports what the delete would do and changes nothing: no
+    /// approval prompt, no lock, no snapshot, no changelog entry, no
+    /// `secret.delete`. It reads the secret's metadata and, when `key` is
+    /// given, the env file's key names, and answers `would` beside them —
+    /// `remove`, `nothing` when there is nothing to take, `refuse` with the
+    /// real call's error in `would_refuse`. It never carries a value: path,
+    /// kind, size and key names only. `reason` has no effect: a preflight
+    /// never logs.
+    #[serde(default)]
+    preflight: bool,
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
@@ -4343,12 +4353,22 @@ impl HomelabServer {
                        read from the project's secret listing after the delete: `exists` for a \
                        whole-file delete and `key_present` for a key delete, each false once \
                        the node no longer shows it (null when the listing could not be read); a \
-                       secret still listed after the delete reported success is `verify_failed`."
+                       secret still listed after the delete reported success is `verify_failed`. \
+                       `preflight: true` reports what the call would do and changes nothing: no \
+                       approval, no lock, no snapshot, no changelog entry. It answers the file's \
+                       path, kind and size and, for a `key`, the env file's key names — never a \
+                       value — beside `would`: `remove`, `nothing` when the secret or the key is \
+                       not there, or `refuse` with the delete's own error in `would_refuse` \
+                       (a symlink, a directory, a hardlinked file). The preflight is its own op, \
+                       `secret.delete_preflight`."
     )]
     async fn homelab_secret_delete(
         &self,
         Parameters(p): Parameters<SecretDeleteParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.secret_delete_preflight(p).await;
+        }
         const OP: &str = "secret.delete";
         let result = async {
             let principal = Self::caller()?;
@@ -4383,6 +4403,37 @@ impl HomelabServer {
                 )
                 .await;
             Ok(deleted.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
+    /// `homelab_secret_delete` with `preflight: true`: what the delete would do,
+    /// from the two reads it makes before it takes the lock. The target is
+    /// authorized under the preflight's own op key, the admin is asked nothing —
+    /// a preflight is a read — and no `secret.delete` is sent. A refusal the
+    /// delete would answer with is `would_refuse`, not this call's error.
+    async fn secret_delete_preflight(&self, p: SecretDeleteParams) -> Json<ToolOutput> {
+        const OP: &str = "secret.delete_preflight";
+        let result = async {
+            let principal = Self::caller()?;
+            let key = env_key_param(p.key.as_deref())?;
+            // The same refusals the delete makes before it asks anything.
+            check_delete_target(&p.name, key.as_ref())?;
+            // The same resolution, gathering its `self_target` ask instead of
+            // asking it: a preflight is never where an approval comes from.
+            let (inv, project) = approval::deferring(async {
+                let (inv, project) = self
+                    .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                    .await?;
+                self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+                Ok::<_, HlError>((inv, project))
+            })
+            .await?;
+            let pre = self
+                .secret_delete_preflight_of(&inv, project, &p.name, key.as_ref())
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
         }
         .await;
         reply(result)
@@ -21747,7 +21798,16 @@ nodes:
                 name: name.into(),
                 key: key.map(str::to_string),
                 reason: Some("retire it".into()),
+                preflight: false,
                 changelog: true,
+            }
+        }
+
+        /// The same call with `preflight: true`.
+        fn delete_pre(name: &str, key: Option<&str>) -> SecretDeleteParams {
+            SecretDeleteParams {
+                preflight: true,
+                ..delete_params(name, key)
             }
         }
 
@@ -21934,6 +21994,174 @@ nodes:
                 json!({"service": "a", "name": "b", "expect": {"any": true}}),
             );
             assert!(r.is_err());
+        }
+
+        // ---- the delete's preflight -----------------------------------------
+        //
+        // `preflight: true` is the delete's two reads without the delete: the
+        // admin asked nothing, no lock session, no snapshot, no changelog, and
+        // no `secret.delete`.
+
+        /// An admin's preflight asks nothing — not even in a session whose only
+        /// answer would be a decline — reports the secret, and leaves it there.
+        #[tokio::test]
+        async fn a_secret_delete_preflight_asks_nothing_and_deletes_nothing() {
+            let Some(n) = node() else { return };
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Declined],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_pre("api_key", None))),
+            )
+            .await;
+            assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_eq!(out.0["name"], "api_key");
+            assert_eq!(out.0["kind"], "file");
+            assert_eq!(out.0["size"], 12);
+            assert_eq!(out.0["exists"], true);
+            assert!(
+                out.0["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/apps/myapp/secrets/api_key")),
+                "{:?}",
+                out.0
+            );
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // Not a delete's result: no snapshot, no changelog, no read-back.
+            assert!(out.0.get("snapshot").is_none(), "{:?}", out.0);
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert!(!n.ran("secret.delete"));
+            assert!(n.helper.sessions().is_empty(), "a preflight takes no lock");
+            assert!(n.app("secrets/api_key").exists());
+        }
+
+        /// A key of an env file: the answer names the file's keys and which one
+        /// the call would take, and a key the file does not set is `nothing`.
+        #[tokio::test]
+        async fn a_key_preflight_names_the_keys_and_which_one_goes() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("myapp.env", Some("API_KEY"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_eq!(out.0["key"], "API_KEY");
+            assert_eq!(out.0["key_present"], true);
+            assert_eq!(out.0["keys_removed"][0], "API_KEY");
+            assert!(
+                out.0["keys"].as_array().is_some_and(|k| !k.is_empty()),
+                "{:?}",
+                out.0
+            );
+            assert_no_value(&out, "CANARY");
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("myapp.env", Some("NOPE"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "nothing", "{:?}", out.0);
+            assert_eq!(out.0["key_present"], false);
+            assert_eq!(out.0["exists"], true);
+            assert!(out.0.get("keys_removed").is_none(), "{:?}", out.0);
+            assert!(!n.ran("secret.delete"));
+            assert_eq!(
+                std::fs::read_to_string(n.app("secrets/myapp.env")).unwrap(),
+                "API_KEY='CANARY-key'\n"
+            );
+        }
+
+        /// A secret that is not there is `nothing`, where the delete answers
+        /// `not_found`: the preflight is asked to find out whether there is
+        /// anything to remove.
+        #[tokio::test]
+        async fn a_preflight_of_a_secret_that_is_not_there_would_do_nothing() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("gone", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "nothing", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert!(out.0.get("kind").is_none(), "{:?}", out.0);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            assert!(!n.ran("secret.delete"));
+        }
+
+        /// A symlink, where the delete refuses without touching it, is the
+        /// delete's own `denied` / `symlink` inside an ok result.
+        #[tokio::test]
+        async fn a_preflight_of_a_symlink_reports_the_refusal() {
+            let Some(n) = node() else { return };
+            std::os::unix::fs::symlink("api_key", n.app("secrets/link")).unwrap();
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("link", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "symlink", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["rule"], "symlink");
+            assert!(!n.ran("secret.delete"));
+            assert!(
+                std::fs::symlink_metadata(n.app("secrets/link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        /// The preflight is its own op: a grant reaches it only where its rule
+        /// names it, and the admin's preflight of a call that cannot run is
+        /// refused the delete's own way, before any node is asked.
+        #[tokio::test]
+        async fn a_grants_preflight_is_its_own_op() {
+            let Some(n) = node() else { return };
+            let rule = |ops: [&str; 1], p: &str| {
+                json!({"allow": [{"ops": ops.to_vec(),
+                    "target": {"type": "project", "node": "box4", "project": p}}]})
+            };
+            let call = || {
+                n.server
+                    .homelab_secret_delete(Parameters(delete_pre("api_key", None)))
+            };
+            // The delete alone does not reach the preflight.
+            let Json(out) = principal::scope(grant(rule(["secret.delete"], "myapp")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "secret.delete_preflight");
+            // Another project does not either, and nothing is read.
+            let Json(out) =
+                principal::scope(grant(rule(["secret.delete_preflight"], "seerr")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            // Its own rule, on its own project: the answer, unasked.
+            let Json(out) =
+                principal::scope(grant(rule(["secret.delete_preflight"], "myapp")), call()).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert!(!n.ran("secret.delete"));
+            assert!(n.app("secrets/api_key").exists());
+            // A node rule cannot carry it, like the delete.
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["secret.delete_preflight"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .is_err(),
+                "a secret preflight is not grantable on a node rule"
+            );
+            // The call refusals are the delete's own, and cost no node.
+            for (name, key) in [("api_key", Some("K")), ("../compose.yaml", None)] {
+                let Json(out) = n
+                    .server
+                    .homelab_secret_delete(Parameters(delete_pre(name, key)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{name}: {:?}", out.0);
+            }
         }
 
         /// The listing reports kinds, attributes and lengths, never a value.

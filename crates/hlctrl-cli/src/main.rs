@@ -2442,6 +2442,78 @@ fn format_docker_volume_removal(
     }
 }
 
+/// The one line a preflight's `would_refuse` renders to: the envelope's error,
+/// kind and its `reason` or `rule`, then the message the node gave. Every
+/// preflight reports a refusal this way, in the real call's own envelope.
+fn would_refuse_line(r: &serde_json::Value) -> String {
+    let detail = r
+        .get("data")
+        .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
+        .and_then(|r| r.as_str());
+    let why = match (str_field(r, "kind"), detail) {
+        ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
+        (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
+        ("", None) => str_field(r, "error").to_string(),
+        (k, None) => format!("{} {k}", str_field(r, "error")),
+    };
+    let message = str_field(r, "message");
+    if message.is_empty() {
+        format!("would refuse: {why}\n")
+    } else {
+        format!("would refuse: {why}: {message}\n")
+    }
+}
+
+/// The `secret-delete --preflight` report: the secret as the node's stat
+/// reports it, the env file's key names, and what the delete would do. No
+/// value is anywhere in it, and nothing was deleted.
+fn format_secret_delete_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let _ = writeln!(
+        out,
+        "secret {} on {}",
+        str_field(v, "path"),
+        str_field(v, "node")
+    );
+    if let Some(kind) = v.get("kind").and_then(|k| k.as_str()) {
+        let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        let _ = writeln!(out, "  {kind}, {size} bytes");
+    }
+    if let Some(keys) = v.get("keys").and_then(|k| k.as_array()) {
+        let named: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
+        match named.len() {
+            0 => out.push_str("  the env file sets no keys\n"),
+            _ => {
+                let _ = writeln!(out, "  keys: {}", named.join(", "));
+            }
+        }
+    }
+    match v.get("would").and_then(|w| w.as_str()) {
+        Some("remove") => match v.get("key").and_then(|k| k.as_str()) {
+            Some(key) => {
+                let _ = writeln!(out, "would remove key {key}");
+            }
+            None => out.push_str("would remove the secret file\n"),
+        },
+        Some("refuse") => {
+            if let Some(r) = v.get("would_refuse") {
+                out.push_str(&would_refuse_line(r));
+            }
+        }
+        _ => {
+            // `nothing`: there is nothing to take. Which half is missing is
+            // what the caller came to find out.
+            out.push_str(
+                if v.get("exists").and_then(|e| e.as_bool()) == Some(false) {
+                    "would do nothing: the secret is not there\n"
+                } else {
+                    "would do nothing: the env file does not set that key\n"
+                },
+            );
+        }
+    }
+}
+
 /// The `docker-volume-remove --preflight` report: the volume as the node
 /// lists it, what the removal would do, and the refusal the real call would
 /// answer with. Nothing was removed, so there is no post-state line.
@@ -2491,29 +2563,9 @@ fn format_volume_remove_preflight(out: &mut String, v: &serde_json::Value) {
         out.push_str("would remove it\n");
         return;
     }
-    let Some(r) = v.get("would_refuse") else {
-        return;
-    };
-    let detail = r
-        .get("data")
-        .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
-        .and_then(|r| r.as_str());
-    let why = match (str_field(r, "kind"), detail) {
-        ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
-        (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
-        ("", None) => str_field(r, "error").to_string(),
-        (k, None) => format!("{} {k}", str_field(r, "error")),
-    };
-    let message = str_field(r, "message");
-    let _ = writeln!(
-        out,
-        "would refuse: {why}{}",
-        if message.is_empty() {
-            String::new()
-        } else {
-            format!(": {message}")
-        }
-    );
+    if let Some(r) = v.get("would_refuse") {
+        out.push_str(&would_refuse_line(r));
+    }
 }
 
 /// A project's job listing (`hlctrl job-status`): one line per job, with the
@@ -2630,26 +2682,7 @@ fn format_remove_preflight(out: &mut String, v: &serde_json::Value) {
         }
     }
     if let Some(r) = v.get("would_refuse") {
-        let detail = r
-            .get("data")
-            .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
-            .and_then(|r| r.as_str());
-        let why = match (str_field(r, "kind"), detail) {
-            ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
-            (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
-            ("", None) => str_field(r, "error").to_string(),
-            (k, None) => format!("{} {k}", str_field(r, "error")),
-        };
-        let message = str_field(r, "message");
-        let _ = writeln!(
-            out,
-            "would refuse: {why}{}",
-            if message.is_empty() {
-                String::new()
-            } else {
-                format!(": {message}")
-            }
-        );
+        out.push_str(&would_refuse_line(r));
     }
 }
 
@@ -2723,6 +2756,17 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         && v.get("job_id").and_then(|j| j.as_str()).is_some()
     {
         format_job_removal(&mut out, v);
+        return out;
+    }
+
+    // A secret-delete preflight (`hlctrl secret-delete --preflight`): `would`
+    // beside the secret's `name` and `path`, which no other result carries
+    // (a file preflight has a `path` and no `name`).
+    if v.get("would").and_then(|w| w.as_str()).is_some()
+        && v.get("name").and_then(|n| n.as_str()).is_some()
+        && v.get("path").and_then(|p| p.as_str()).is_some()
+    {
+        format_secret_delete_preflight(&mut out, v);
         return out;
     }
 
@@ -5735,6 +5779,56 @@ mod tests {
         );
         assert!(
             refused.contains("would refuse: helper conflict in_use: volume web_data is"),
+            "{refused}"
+        );
+        assert!(
+            !refused.chars().any(|c| c.is_control() && c != '\n'),
+            "{refused:?}"
+        );
+    }
+
+    /// A secret-delete preflight (`hlctrl secret-delete --preflight`) renders
+    /// the file as the node's stat reported it, the env file's key names, and
+    /// what the delete would do. Nothing of a value is anywhere in it.
+    #[test]
+    fn a_secret_delete_preflight_renders_what_it_would_do() {
+        let remove = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "app.env", "key": "B",
+            "path": "/srv/apps/myapp/secrets/app.env", "exists": true,
+            "kind": "file", "size": 24, "keys": ["A", "B"], "key_present": true,
+            "keys_removed": ["B"], "would": "remove"
+        }));
+        assert!(
+            remove.contains("secret /srv/apps/myapp/secrets/app.env on box4"),
+            "{remove}"
+        );
+        assert!(remove.contains("file, 24 bytes"), "{remove}");
+        assert!(remove.contains("keys: A, B"), "{remove}");
+        assert!(remove.contains("would remove key B"), "{remove}");
+        assert!(!remove.contains("gone:"), "{remove}");
+
+        let absent = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "gone",
+            "path": "/srv/apps/myapp/secrets/gone", "exists": false,
+            "would": "nothing"
+        }));
+        assert!(
+            absent.contains("would do nothing: the secret is not there"),
+            "{absent}"
+        );
+
+        let refused = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "link",
+            "path": "/srv/apps/myapp/secrets/link", "exists": true, "kind": "symlink",
+            "size": 7, "would": "refuse",
+            "would_refuse": {
+                "error": "denied",
+                "message": "a path component is a symlink",
+                "data": {"rule": "symlink", "target": "/srv/apps/myapp/secrets/link"}
+            }
+        }));
+        assert!(
+            refused.contains("would refuse: denied symlink: a path component is a symlink"),
             "{refused}"
         );
         assert!(
