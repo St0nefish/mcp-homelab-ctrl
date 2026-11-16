@@ -103,6 +103,9 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/secrets",
             "/mounts",
             "/depends_on",
+            "/references",
+            "/data",
+            "/baseline",
             "/labels",
             "/containers",
             "/declared",
@@ -212,9 +215,27 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_secret_check", &[]),
     ("homelab_secret_generate", &[]),
     ("homelab_secret_copy", &[]),
-    ("homelab_secret_delete", &[]),
+    (
+        "homelab_secret_delete",
+        &[
+            // A preflight names the env file's keys as the node read them, and
+            // its refusal quotes what the helper named.
+            "/keys/*",
+            "/would_refuse/message",
+            "/would_refuse/data",
+        ],
+    ),
     ("homelab_secret_wire", WRITE_WITH_STANDARDS),
-    ("homelab_file_remove", &[]),
+    (
+        "homelab_file_remove",
+        &[
+            // A preflight names a directory's entries as its listing shows
+            // them, and its refusal quotes what the helper named.
+            "/entries/*",
+            "/would_refuse/message",
+            "/would_refuse/data",
+        ],
+    ),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),
     ("homelab_dataset_set", &[]),
@@ -262,15 +283,43 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/residual/*/project",
             "/residual/*/compose_volume",
             "/residual/*/containers/*/container",
+            // A preflight names the volume and its containers as the node
+            // reports them, and its refusal quotes them.
+            "/driver",
+            "/size",
+            "/compose_volume",
+            "/containers/*/container",
+            "/would_refuse/message",
+            "/would_refuse/data",
         ],
     ),
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
+    // The answer names only what the call itself named and what the helper
+    // hashed back: no text from inside the container is in it.
+    ("homelab_docker_copy_in", &[]),
     (
         "homelab_compose_run",
         &["/stdout", "/stderr", "/baseline/error", "/baseline/changes"],
     ),
+    // The answer names only what the call itself named and what the helper
+    // named back (the job's container): no text from inside the container.
+    ("homelab_job_start", &[]),
+    // The jobs are what the node's docker lists: the container names, the
+    // service labels and the states are the node's text, and `next` repeats
+    // the container names.
+    (
+        "homelab_job_status",
+        &[
+            "/jobs/*/container",
+            "/jobs/*/service",
+            "/jobs/*/state",
+            "/next/*/args",
+        ],
+    ),
+    // The container and service removed are the node's names for them.
+    ("homelab_job_remove", &["/container", "/service"]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
@@ -323,7 +372,24 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     (
         "homelab_compose_remove",
-        &["/stdout", "/containers/*/reported"],
+        &[
+            "/stdout",
+            "/containers/*/reported",
+            // The project and service names of `target` are the labels the
+            // node's containers carry, not names this server made.
+            "/target/project",
+            "/target/narrowed_to/*",
+            // A preflight names the containers, images and networks the node
+            // reports, and what it would do to each.
+            "/containers/*/name",
+            "/containers/*/service",
+            "/containers/*/state",
+            "/images/*",
+            "/networks/*",
+            // A preflight's refusal quotes what the node named.
+            "/would_refuse/message",
+            "/would_refuse/data",
+        ],
     ),
     // A lifecycle journal: step details and errors carry compose output,
     // file diffs and helper messages; dependents quote host files.
@@ -346,6 +412,18 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/warnings/*",
+            "/post_state",
+        ],
+    ),
+    // A service update's journal, as a service create's: the step details
+    // carry the file diff and the node's compose output, and `post_state`
+    // is what the node reports back.
+    (
+        "homelab_service_update",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
             "/warnings/*",
             "/post_state",
         ],
@@ -630,6 +708,98 @@ mod tests {
         }
     }
 
+    /// #356: `homelab_compose_remove` echoes the project and the services a node
+    /// named in its labels, so both are marked wherever the answer carries them.
+    /// A preflight names the same labels, and the containers, images and
+    /// networks the node reports beside them.
+    #[test]
+    fn compose_remove_target_paths_match_the_result() {
+        use hlctrl_core::discovery::{MatchedAs, TargetMatch};
+        let mut shapes: Vec<Value> = [
+            TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Container,
+                narrowed_to: Some(vec![s("web")]),
+            },
+            TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Project,
+                narrowed_to: None,
+            },
+        ]
+        .map(|t| {
+            json!({
+                "stdout": "o",
+                "containers": [{"reported": "myapp-web-1"}],
+                "target": t,
+            })
+        })
+        .to_vec();
+        shapes.push(json!({
+            "project": "myapp",
+            "operation": "down",
+            "target": TargetMatch {
+                project: s("myapp"),
+                matched_as: MatchedAs::Project,
+                narrowed_to: None,
+            },
+            "containers": [{
+                "name": "myapp-web-1",
+                "service": "web",
+                "state": "running",
+                "would": "stop_and_remove",
+            }],
+            "images": ["img:latest"],
+            "networks": ["myapp_default"],
+            "volumes": "kept",
+        }));
+        // A refusal: the envelope the real call would answer with, quoting
+        // what the node named.
+        let refuse = hlctrl_core::error::HlError::Denied {
+            message: s("this is this server's own project"),
+            data: serde_json::Map::from_iter([(s("rule"), json!("self_target"))]),
+        };
+        let refused = serde_json::to_value(hlctrl_core::discovery::RemovePreflight::refused(
+            Some("box4"),
+            "myapp",
+            hlctrl_core::discovery::RemoveOp::Down,
+            &refuse,
+        ))
+        .unwrap();
+        shapes.push(refused.clone());
+        assert_paths_resolve_in("homelab_compose_remove", &shapes);
+        // The refusal's own text is the node's, and is marked.
+        let marked = paths("homelab_compose_remove");
+        for p in ["/would_refuse/message", "/would_refuse/data"] {
+            assert!(!resolve(p, &refused).is_empty(), "{p} reaches nothing");
+            assert!(marked.contains(&p), "{p} is not marked");
+        }
+    }
+
+    /// #356: `homelab_file_remove`'s preflight names a directory's entries as
+    /// the node's listing shows them, and its refusal quotes what the helper
+    /// named. Both are the node's text.
+    #[test]
+    fn file_remove_preflight_paths_match_the_result() {
+        use hlctrl_core::files::model::EntryKind;
+        use hlctrl_core::files::remove::Preflight;
+        let refuse = hlctrl_core::error::HlError::Denied {
+            message: s("that path is a project's secret"),
+            data: serde_json::Map::from_iter([(s("rule"), json!("secret_path"))]),
+        };
+        let mut pre = Preflight::refused(Some("box4"), "/srv/app/secrets", EntryKind::Dir, &refuse);
+        pre.entries = Some(vec![s("id_rsa")]);
+        pre.entry_count = Some(1);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_paths_resolve("homelab_file_remove", &body);
+        // The listing and the refusal are the node's text, and are marked.
+        let marked = paths("homelab_file_remove");
+        for p in ["/entries/*", "/would_refuse/message", "/would_refuse/data"] {
+            assert!(!resolve(p, &body).is_empty(), "{p} reaches nothing");
+            assert!(marked.contains(&p), "{p} is not marked");
+        }
+    }
+
     #[test]
     fn mark_result_keeps_text_and_structured_identical() {
         let mut r = rmcp::model::CallToolResult::structured(json!({"stdout": "x"}));
@@ -781,11 +951,26 @@ mod tests {
                     "env_keys": ["A"], "env_keys_error": "e", "dataset": {"name": "tank/web"},
                     "render_error": "r", "services": [{"name": "app"}],
                     "networks": [{"name": "n"}], "volumes": [{"name": "v"}],
+                    "baseline": {"exists": true, "project_items": 1,
+                                 "services": {"app": {"items": 1, "elevated": 0}}},
                     "baseline_error": "b", "next": next}),
                 json!({"kind": "service", "service": "app", "summary": {"name": "app"},
                     "definition": {"image": "x"}, "definition_withheld": "w",
                     "env_files": [{"path": "/p"}], "secrets": [{"name": "db"}],
-                    "mounts": [{"source": "/d"}], "depends_on": ["db"]}),
+                    "mounts": [{"source": "/d"}], "depends_on": ["db"],
+                    "references": {"service": "app",
+                                   "networks": [{"name": "n", "shared_with": ["other"]}],
+                                   "volumes": [{"name": "v"}],
+                                   "binds": [{"source": "/d", "shared_with": ["other"]}],
+                                   "secrets": [{"name": "db", "detail": "/p/db"}],
+                                   "configs": [], "env_files": [{"name": "/p"}],
+                                   "env_vars": [{"name": "A"}], "dependents": ["other"]},
+                    "data": [{"source": "/d", "relative_path": "data", "target": "/t",
+                              "read_only": false, "storage": "dataset"}],
+                    "temporary": false,
+                    "baseline": {"exists": true,
+                                 "entry": {"built": false,
+                                           "items": [{"item": "privileged", "elevated": true}]}}}),
                 json!({"kind": "network", "name": "net", "labels": {"a": "b"},
                     "containers": [{"container": "c"}], "declared": {"name": "net"},
                     "driver": "bridge", "subnets": ["10.0.0.0/24"]}),

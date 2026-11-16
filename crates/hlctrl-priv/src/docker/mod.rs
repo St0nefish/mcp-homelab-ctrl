@@ -3,6 +3,7 @@
 //! - [`args`] — the typed argv values (`ContainerId`, the label filter, …).
 //! - [`parse`] — pure parsers over docker's output, each fed by a fixed
 //!   Go template that renders one JSON object per row.
+//! - [`tar`] — the one-entry ustar archive `docker.copy_in` writes and reads.
 //! - The runners below: every one builds its argv from static fragments and
 //!   typed values, runs it through `exec` with the cleared environment
 //!   (`DOCKER_CONFIG=/root/.docker`, so registry credentials are root's own
@@ -17,6 +18,7 @@
 
 pub mod args;
 pub mod parse;
+pub mod tar;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -78,6 +80,34 @@ pub fn says_not_found(c: &Captured) -> bool {
     t.contains("No such container") || t.contains("No such object") || t.contains("No such image")
 }
 
+/// Whether a failed `docker cp` *read* says nothing is at the path inside the
+/// container.
+///
+/// The wording is the client's and the daemon's, not this code's, and it has
+/// changed between versions, so every one this is known to answer with counts:
+///
+/// - `Error response from daemon: Could not find the file <path> in container
+///   <id>`, what a current client prints for `docker cp <id>:<missing> -`;
+/// - `Error: No such container:path: <id>:<path>`, what older ones print.
+///
+/// Both wordings are docker's own refusal of a read of a path that is not
+/// there. Anything else stays a failure: a daemon or storage error that
+/// happens to mention some other path must not be read as "nothing is here",
+/// because a probe that says absent lets the write replace whatever is really
+/// at the path without `overwrite`.
+///
+/// [`says_not_found`] is deliberately not widened: its other callers ask about
+/// a container, an object or an image, and a path-level wording must not
+/// answer those. And an unexplained failure is never read as an absence:
+/// `docker.copy_in` writes over what a probe could not read only when docker
+/// itself said the path is missing.
+pub fn says_path_absent(c: &Captured) -> bool {
+    let t = &c.stderr().text;
+    says_not_found(c)
+        || (t.contains("Could not find the file") && t.contains(" in container"))
+        || t.contains("No such container:path")
+}
+
 fn not_found(target: &str, what: &str) -> HelperError {
     HelperError::new(
         ErrorKind::NotFound,
@@ -104,6 +134,26 @@ pub fn ps(
         c = c.opt("--filter", f).map_err(argv_err)?;
     }
     let c = c.lits(&["--no-trunc", "--format", parse::PS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker ps -a --filter name=<name> --no-trunc --format PS_FORMAT`: every
+/// container docker lists for that name. Docker matches the filter as a
+/// substring, so the caller picks the exact name out of the rows.
+///
+/// # Errors
+///
+/// As [`ps`].
+pub fn ps_named(
+    programs: &Programs,
+    name: &args::NameFilter<'_>,
+) -> Result<Vec<PsEntry>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["ps", "-a"])
+        .opt("--filter", name)
+        .map_err(argv_err)?
+        .lits(&["--no-trunc", "--format", parse::PS_FORMAT]);
     let out = capture_ok(&c)?;
     parse::ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }

@@ -221,13 +221,13 @@ pub(crate) fn one_line(what: &str, s: &str, max: usize) -> Result<()> {
 /// compose interpolates nothing in it (`pa$$word` stays `pa$$word`, `${X}`
 /// stays `${X}`). Generated values that are meant to interpolate (the
 /// `${PROJECT_BASE_PATH}` of a data bind) are written without it.
-fn literal(s: &str) -> String {
+pub(crate) fn literal(s: &str) -> String {
     s.replace('$', "$$")
 }
 
 /// A caller's value written quoted and literal ([`literal`]): one line (it
 /// may be blank), no control character, at most `max` bytes.
-fn quoted_value(what: &str, s: &str, max: usize) -> Result<String> {
+pub(crate) fn quoted_value(what: &str, s: &str, max: usize) -> Result<String> {
     if s.len() > max || s.chars().any(char::is_control) {
         return Err(invalid(format!(
             "{what} must be one line, at most {max} bytes"
@@ -275,7 +275,7 @@ fn image_ok(s: &str) -> Result<()> {
     }
 }
 
-fn env_key_ok(k: &str) -> Result<()> {
+pub(crate) fn env_key_ok(k: &str) -> Result<()> {
     let ok = k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && k.len() <= 128
         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -288,7 +288,7 @@ fn env_key_ok(k: &str) -> Result<()> {
     }
 }
 
-fn label_key_ok(k: &str) -> Result<()> {
+pub(crate) fn label_key_ok(k: &str) -> Result<()> {
     let ok = k.starts_with(|c: char| c.is_ascii_alphanumeric())
         && k.len() <= 128
         && k.chars()

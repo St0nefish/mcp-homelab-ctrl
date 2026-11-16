@@ -21,7 +21,11 @@
 //!      through [`CallContext::write_output`] (`docker.logs`,
 //!      `compose.run`);
 //!    - [`Cmd::interactive`] — as `stream`, with stream 0 from the client
-//!      piped to the child's stdin as it arrives (`docker.exec`).
+//!      piped to the child's stdin as it arrives (`docker.exec`);
+//!    - [`Cmd::capture_stdin`] — as `capture`, with the child's stdin fed
+//!      from bytes the op holds (`docker.copy_in`'s upload);
+//!    - [`Cmd::capture_head`] — as `capture`, stopping the child once a fixed
+//!      number of stdout bytes has arrived (`docker.copy_in`'s probe).
 //!
 //! # The child
 //!
@@ -29,7 +33,7 @@
 //!
 //! - runs the resolved path with a cleared environment
 //!   ([`cmd::base_env`] plus op-chosen [`EnvExtra`]s);
-//! - has stdin `/dev/null` unless it is interactive;
+//! - has stdin `/dev/null` unless a run mode feeds it a pipe;
 //! - has cwd `/`, or a resolved directory via `fchdir` ([`Cmd::cwd`]);
 //! - leads a new process group, which is what a timeout, an output cap or
 //!   a vanished peer kills (`SIGTERM`, then `SIGKILL` after

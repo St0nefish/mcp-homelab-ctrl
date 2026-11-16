@@ -694,6 +694,12 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_docker_volumes` — a node's docker volumes with their compose labels, referencing containers and `orphan` (operator only).
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
+- `homelab_job_status` — a project's jobs (`job.read`): each detached one-off
+  container's state, exit code and start and finish times, as the node reports
+  them, narrowed to one job by the `job_id` `homelab_job_start` answered. A job
+  is recognised from the node's own listing (the project label, the job name of
+  its service, docker's one-off label), so a service's ordinary containers are
+  never in the answer. Read-only, and it asks nobody.
 - `homelab_changelog_list` — list the changelog, or show one entry.
 - `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
   compose, refusals), compiled into the server; served to every grant without
@@ -797,6 +803,19 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   (`self_target`) and asks an admin's approval (§6.5). Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
+- `homelab_docker_copy_in` — one file the call carries (`content` or
+  `content_base64`, at most 16 MiB) written into one running container resolved
+  through discovery by exact name, over the helper's `docker.copy_in` (`docker
+  cp` of a one-entry tar the helper builds). The helper probes the target first:
+  an existing file needs `overwrite`, a directory or a link is never replaced;
+  it reads the file back and hashes it, and a write it cannot confirm is
+  `verify_failed`, not a success, recorded in the changelog as `UNVERIFIED`.
+  Not undoable. Nothing comes back out of the
+  container but the path, size and digest, so there is no output to scrub. When
+  the self identity is configured, the server's own container is refused for a
+  tenant (`self_target`) and asks an admin's approval (§6.5). Its changelog
+  entry names the container, the path, the size and the digest. Grantable on a
+  container, project or root rule, never a node rule.
 - `homelab_compose_run` — an argv array run in a new container of one compose
   service (`compose.oneshot`: `docker compose run --rm --no-deps -T --pull
   never`, every flag static), the project resolved through discovery by exact
@@ -806,6 +825,24 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   removing a killed run's container. The server's own project is refused for
   a tenant (`self_target`) and asks an admin's approval (§6.5). Grantable on a
   project or root rule only.
+- `homelab_job_start` — the one-shot's detached form (`compose.job_start`:
+  `docker compose run -d --no-deps -T --pull never`, every flag static), which
+  leaves its container behind so long-running work outlives the call. Same
+  resolution, same lock, same render and bind and capability checks, same
+  approval and grant rules; the call ends once the container has started and
+  answers the job's identity (`job_id`, `container`), and at most 16 job
+  containers per project (`conflict`, `too_many_jobs`). Nothing streams and
+  nothing scrubs: the job's output is read afterwards with `homelab_logs`, and
+  the container is removed only by a later call.
+- `homelab_job_remove` — removes one job's container (`job.remove`,
+  `docker.container_remove` kind `job`) and reads it back. The container comes
+  from the project's own `docker.ps` listing, never from the caller, and the
+  helper judges it again under the project's lock: the job name of its own
+  labels and docker's one-off label, and for a tenant the project it holds. A
+  running job is refused unless `stop`; the removal is never `-v` and never
+  forced, so the job's volumes stay. Irreversible for what the container holds —
+  its logs and exit status — so it is an `always` tool, like the other removals.
+  Grantable on a project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -853,6 +890,16 @@ is the checklist, not a server guarantee.
   (a container rule, a project or a root rule, never a node rule) or in a new
   container of a compose service (project or root rule). Grantable; into a
   privileged container only when the rule sets `exec_privileged`.
+  `homelab_job_start`: the same argv detached (`compose.job_start`), its
+  container left behind; grantable on the same project or root rules.
+  `homelab_job_status` and `homelab_job_remove` read and clear what those left
+  (`job.read`, `job.remove`), on the same project or root rules and never by a
+  container name the caller supplies; the removal is irreversible for the job's
+  logs and leaves its volumes alone.
+- [ ] `homelab_docker_copy_in`: one file the call carries written into a running
+  container (`docker.copy_in`). Grantable on the same three rule kinds as
+  `docker.exec`, never a node rule; into a privileged container only when the
+  rule sets `exec_privileged`.
 - [ ] `homelab_secret_generate`, `homelab_secret_copy`: write a secret the
   helper draws, or copy one between two projects on a node (a grant needs
   both projects; never a `node` rule). The value never reaches the agent, but
@@ -1079,9 +1126,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   to those the grant covers, so a project's name, which matches all of the
   project's containers, does not reach one of them through a `container`
   rule. With every match in scope the name resolves as for an operator,
-  an ambiguity included. `homelab_docker_exec` resolves first, over every
-  match, and requires only the resolved container, or every candidate of
-  an ambiguity, to be in scope (`HomelabServer::exec_target`). A `project` rule covers the project, every
+  an ambiguity included. `homelab_docker_exec` and `homelab_docker_copy_in`
+  resolve first, over every match, and require only the resolved container, or
+  every candidate of an ambiguity, to be in scope (`HomelabServer::exec_target`).
+  A `project` rule covers the project, every
   container and service of it, and the paths in its directory; a `root`
   rule covers the same for every project whose policy root, as the node's
   helper reports it (`compose.discover`, `compose.locate`, or the root a
@@ -1111,7 +1159,8 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   service uses outside its projects is admitted by its allowance. A rule on
   a `project`, `root`, `container` or `node` target may carry a `compose`
   allowance (the helper's `AllowanceFields`, optionally narrowed to some
-  `services`) and, when it lists `docker.exec` or `compose.oneshot`,
+  `services`) and, when it lists `docker.exec`, `docker.copy_in`,
+  `compose.oneshot` or `compose.job`,
   `exec_privileged`. `authorize` builds the witness's role from the
   decision alone (`role::caller_for`): one allowance entry per rule covering
   the subject's project, whatever ops those rules list, for the rule's own
@@ -1212,9 +1261,10 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend` and
   `homelab_grant_update` (`approval::DEFAULT_MODES` is the authoritative table);
 - `dynamic` asks when a trigger (`approval.triggers`) fires:
-  `exec_privileged` (`homelab_docker_exec` into a container the helper judges
-  privileged, `docker.container_inspect`; `homelab_compose_run` of a service
-  whose rendered items hold `privileged`), `self_target`,
+  `exec_privileged` (`homelab_docker_exec` or `homelab_docker_copy_in` into a
+  container the helper judges privileged, `docker.container_inspect`;
+  `homelab_compose_run` of a service
+  whose rendered items hold `privileged`, and likewise `homelab_job_start`), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root
   the entries leave out), `write_unlisted_dataset` (a `homelab_dataset_create`
@@ -1223,7 +1273,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   property a tenant could not set), and the compose-content triggers
   (`new_network`, `new_bind`, `elevated`, `other`).
   Those read the helper's `compose.config` dry run before a compose-file
-  write and before `up`/`rebuild`/`homelab_compose_run` (`start`/`restart`
+  write and before `up`/`rebuild`/`homelab_compose_run`/`homelab_job_start` (`start`/`restart`
   deploy nothing new and ask nothing):
   the items nothing established yet (not in the project's baseline, not in
   `shared`) that a trigger fires for are asked about once, and once approved
@@ -1408,7 +1458,7 @@ controller decides:
   and the floor still bind it. A tenant never gets the absolute form (`denied`,
   rule `abs_path`). A refusal is a typed `denied` naming the rule.
 - **Compose content, per caller.** `compose.run`, `compose.build`,
-  `compose.oneshot` and `compose.config` check the rendered project: every host
+  `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
   container (`privileged`, `cap_add`, host namespaces, devices, `security_opt`,
   logging, networks and volumes outside the project, keys the check does not
@@ -1439,8 +1489,8 @@ controller decides:
     replace the record's items for the services the run deploys (the named
     services and what they depend on; every service when it names none) with
     the render's out-of-scope items, per service and per project, after the
-    check admits the run and before the verb. `start`, `restart` and
-    `compose.oneshot` record nothing: `start` and `restart` run the containers that
+    check admits the run and before the verb. `start`, `restart`,
+    `compose.oneshot` and `compose.job_start` record nothing: `start` and `restart` run the containers that
     exist and deploy no new content, and a one-shot's items are the owner's
     approval alone (the server adds only the items the owner approved, with
     `compose.baseline_add`). A **tenant**'s run never changes it: it reads the
@@ -1485,7 +1535,8 @@ controller decides:
     tenant the socket is admitted only by the baseline, under the service's
     recorded definition (no allowance field admits it). A stale
     container is refused on `start`/`restart`.
-  - **Exec into a privileged container** (`docker.exec`, `compose.oneshot`):
+  - **Exec into a privileged container** (`docker.exec`, `docker.copy_in`,
+    `compose.oneshot`, `compose.job_start`):
     an admin's runs, behind the server's `exec_privileged` approval (§6.2);
     a tenant's needs `exec_privileged` in its allowance (`denied`, rule
     `exec_into_privileged`; default false).
@@ -1538,8 +1589,11 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   controller's source ranges. The node account opens no shell, command, TTY or
   forward; the command-running ops are `docker.exec`, an argv inside a
   container the controller resolved (`homelab_docker_exec`), and
-  `compose.oneshot`, an argv inside a new container of a compose service of a
-  project it resolved (`homelab_compose_run`), never on the host. The
+  `compose.oneshot` and `compose.job_start`, an argv inside a new container of
+  a compose service of a
+  project it resolved (`homelab_compose_run`, `homelab_job_start`), never on the host.
+  `docker.copy_in` (`homelab_docker_copy_in`) carries bytes, not a command, to
+  one path in a container the controller resolved. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
   policy allows, with the `admin` role the controller may assert: the helper
@@ -1591,8 +1645,10 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
   one: it runs an argv in a resolved container only, with no flag that widens it;
-  nor is `compose.oneshot`, whose container is the service as its definition
-  renders it, with no flag that adds a mount, port, env, entrypoint or privilege.
+  nor is `compose.oneshot` or `compose.job_start`, whose container is the service as its definition
+  renders it, with no flag that adds a mount, port, env, entrypoint or privilege;
+  nor `docker.copy_in`, which writes the bytes one call carries to one absolute
+  path in a resolved container and has no flag that writes anywhere else.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
   against resolved targets, and its calls reach the helper as a `tenant`
   carrying its projects and resolved allowance, which the helper enforces as a
@@ -1603,7 +1659,7 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   admits `privileged` (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
   `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only the ops
   `grants.rs` `UNGRANTABLE_OPS` names (`secret.set`, its dry run `secret.check`, the
-  recursive `dir.remove_tree`, the project lifecycles that reach beyond a project, the
+  recursive `dir.remove_tree` and its preflight, the project lifecycles that reach beyond a project, the
   baseline changes) and the grant, sandbox, audit and approval categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
@@ -1782,7 +1838,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` or `homelab_docker_copy_in` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval (unless the client's gate is `none`). Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

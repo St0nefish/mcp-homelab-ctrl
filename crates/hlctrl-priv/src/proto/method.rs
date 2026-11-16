@@ -126,6 +126,8 @@ methods! {
     DockerNetworkRemove => "docker.network_remove",
     DockerVolumeLs => "docker.volume_ls",
     DockerVolumeRemove => "docker.volume_remove",
+    DockerContainerRemove => "docker.container_remove",
+    DockerCopyIn => "docker.copy_in",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -133,6 +135,7 @@ methods! {
     ComposeRun => "compose.run",
     ComposeBuild => "compose.build",
     ComposeOneshot => "compose.oneshot",
+    ComposeJobStart => "compose.job_start",
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
@@ -248,11 +251,14 @@ impl Method {
             | Method::DockerImagePrune
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
+            | Method::DockerContainerRemove
+            | Method::DockerCopyIn
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
             | Method::ComposeBuild
             | Method::ComposeOneshot
+            | Method::ComposeJobStart
             | Method::ComposeBaselineAdd
             | Method::ComposeBaselineSet
             | Method::ComposeBaselineRemove => true,
@@ -328,10 +334,13 @@ impl Method {
             | Method::DockerContainerLabels
             | Method::DockerNetworkRemove
             | Method::DockerVolumeRemove
+            | Method::DockerContainerRemove
+            | Method::DockerCopyIn
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
             | Method::ComposeOneshot
+            | Method::ComposeJobStart
             | Method::ComposePs
             | Method::ComposeBaseline
             | Method::ComposeBaselineAdd
@@ -448,9 +457,12 @@ mod tests {
             Method::NfsdUnlockFilesystem,
             Method::DockerExec,
             Method::DockerImagePrune,
+            Method::DockerContainerRemove,
+            Method::DockerCopyIn,
             Method::ComposeRun,
             Method::ComposeBuild,
             Method::ComposeOneshot,
+            Method::ComposeJobStart,
         ] {
             assert!(m.is_mutating(), "{m} mutates");
         }

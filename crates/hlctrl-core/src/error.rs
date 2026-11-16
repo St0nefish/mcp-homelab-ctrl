@@ -166,6 +166,15 @@ pub enum HlError {
     /// operation, so the server refuses instead of attempting it.
     #[error("self_target: {message}")]
     SelfTarget { message: String },
+    /// A removal reported success and the read-back after it found the thing
+    /// still there. Nothing more was changed by the read-back, and nothing
+    /// was undone: the caller must re-check the target rather than assume the
+    /// removal happened. `data` always carries `what` (what the call was
+    /// removing) and `exists: true`, plus what the call named (`path`, `name`
+    /// and `key`, or `snapshot`). It is raised for both callers, from the
+    /// shared core function, so the MCP tool and the CLI answer alike.
+    #[error("verify_failed: {message}")]
+    VerifyFailed { message: String, data: ErrorData },
     /// The compose operation would remove or recreate a docker network the
     /// MCP server's own container is attached to (`self_network`), or the
     /// server could not rule that out. The server would lose its connection
@@ -454,6 +463,28 @@ impl HlError {
         let mut data = ErrorData::new();
         data.insert("rule".into(), rule.into());
         HlError::Denied {
+            message: message.into(),
+            data,
+        }
+    }
+
+    /// `verify_failed`: a removal reported success and the read-back after it
+    /// found `what` still there. `data` carries `what`, `exists: true`, and
+    /// every name in `named` — what the call was removing (`path`, `name` and
+    /// `key`, or `snapshot`), so the caller does not have to re-read its own
+    /// request to know which target is still there.
+    pub fn verify_failed(
+        what: impl Into<String>,
+        message: impl Into<String>,
+        named: &[(&str, Value)],
+    ) -> Self {
+        let mut data = ErrorData::new();
+        data.insert("what".into(), Value::String(what.into()));
+        data.insert("exists".into(), Value::Bool(true));
+        for (key, value) in named {
+            data.insert((*key).to_string(), value.clone());
+        }
+        HlError::VerifyFailed {
             message: message.into(),
             data,
         }
@@ -1035,6 +1066,15 @@ fn body(e: &HlError) -> Value {
         HlError::SelfNetwork { message, data } => with_data(
             json!({
                 "error": "self_network",
+                "message": message,
+            }),
+            data,
+        ),
+        // The read-back's own findings travel as `data`, so a caller can tell
+        // "still there" from "still there, and here is the size it has".
+        HlError::VerifyFailed { message, data } => with_data(
+            json!({
+                "error": "verify_failed",
                 "message": message,
             }),
             data,

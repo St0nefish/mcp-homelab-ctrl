@@ -8,4 +8,5 @@ Arguments (as given):
   name: web_old_data
   expect_project: web
 Agent's reason: orphaned by the web rename
-Tool: homelab_docker_volume_remove (docker.volume_remove)
+Tool: homelab_docker_volume_remove (docker.volume_remove,
+      docker.volume_remove_preflight)

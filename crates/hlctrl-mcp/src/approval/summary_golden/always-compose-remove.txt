@@ -9,4 +9,5 @@ Arguments (as given):
   operation: down
   services: (none)
 Agent's reason: retire the old stack
-Tool: homelab_compose_remove (compose.down,compose.rm,compose.rmi)
+Tool: homelab_compose_remove (compose.down,compose.rm,compose.rmi,
+      compose.remove_preflight)

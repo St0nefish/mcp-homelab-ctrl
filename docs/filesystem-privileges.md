@@ -438,7 +438,9 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   commands are two argvs the helper runs inside containers, never on the host:
   `docker.exec` (`homelab_docker_exec`) in a container it resolved, and
   `compose.oneshot` (`homelab_compose_run`) in a new container of a compose service it
-  resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
+  resolved (`docker compose run --rm`); `compose.job_start` starts the same container
+  detached (`docker compose run -d`), for a job that outlives the call. Neither needs a
+  privilege beyond the `docker`
   calls the helper already makes as root. What the command can reach is the container's: in a privileged
   container that is root on the node. The caller's role decides whether the helper execs
   into one: for an admin it does (the server asks the owner first, trigger
@@ -475,6 +477,23 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
   removes the one-off container by the name it gave it (`docker rm -f`).
+- `compose.job_start` is that one-shot detached (`docker compose run -d`): the same reads,
+  the same judgements and the same lock, plus a count of the project's job containers
+  (`docker ps -a` of its one-offs, at most 16) taken under that lock before the run. It
+  streams nothing — the call ends once the container is created and started — and leaves the
+  container behind, so its logs and exit code are read afterwards and `docker.container_remove`
+  removes it. A refusal of the render runs nothing, as for the one-shot.
+- `docker.copy_in` writes one caller-supplied file into a running container. It needs no
+  privilege beyond the `docker` calls the helper already makes as root: the bytes travel as
+  the op's input stream (capped at `STREAM_IN_COPY`), are held in memory only for the call,
+  and reach the container through `docker cp` of a one-entry tar the helper builds itself.
+  Nothing is written on the host, and no path the caller names is ever opened here: the
+  container is a lookup key the helper resolved, and the path is used only as docker's own
+  operand. The container must be running, and the same judgement `docker.exec` makes of the
+  container it execs into is made of it (`exec_into_privileged`), because a file the
+  container may read is the same reach as a command run in it. The helper reads the file
+  back after writing it, so `verified` says the container really holds those bytes; the
+  bytes themselves are never written to a log, an error or the audit record.
 - `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
   ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
   like every other docker call; they need no privilege beyond it. `docker.networks` is the
@@ -515,6 +534,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   is `docker volume rm -- <name>` of a volume the helper resolved from `docker volume ls`,
   under the labelled project's lock. Both are root's docker, nothing beyond that privilege.
   A volume any container mounts is refused, and the listing is the admin's.
+- `docker.container_remove` is `docker rm -- <id>` of a container the helper resolved from
+  `docker ps -a`, under the labelled project's lock, and with `stop` also `docker stop -t 10
+  -- <id>` of that same id first; the orphan check runs `docker compose config --profiles`
+  and `config --hash *` as the other compose reads do, and the job check one `docker inspect`.
+  All are root's docker, nothing beyond that privilege. It removes a container docker itself
+  lists, never forces one, and never removes a volume.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from

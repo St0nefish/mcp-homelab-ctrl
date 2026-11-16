@@ -263,9 +263,111 @@ pub enum LifecycleCmd {
         /// `compose up` the service once written.
         #[arg(long)]
         start: bool,
+        /// Write the service into its own include fragment
+        /// `<project dir>/<service>.compose.yaml` and add the `include:`
+        /// entry to the project's compose file, instead of writing the
+        /// service into the compose file itself.
+        #[arg(long)]
+        fragment: bool,
         /// Print the plan and its digest; change nothing.
         #[arg(long)]
         preflight: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
+    /// Change one service of a compose project in place, in one journaled
+    /// call: the keys given are edited in the compose file that defines the
+    /// service (its comments, key order and indentation kept, nothing else in
+    /// the file moves), and by default the service is brought up to the file
+    /// and read back; `--no-apply` changes the file and leaves the node's
+    /// containers alone. Give the change with the flags
+    /// below, or whole with `--file` (YAML or JSON, as `homelab_service_update`
+    /// takes it). `--preflight` prints the plan and its digest;
+    /// `--plan-digest` applies only that plan.
+    #[command(name = "service-update")]
+    ServiceUpdate {
+        /// The compose project.
+        project: String,
+        /// The service, as the compose file names it.
+        service: String,
+        /// Needed only when the project exists on more than one node.
+        #[arg(long)]
+        node: Option<String>,
+        /// The new image: `:latest`, or another tag with `--pin`.
+        #[arg(long)]
+        image: Option<String>,
+        /// Why the image tag is not `latest`.
+        #[arg(long, requires = "image")]
+        pin: Option<String>,
+        /// An environment variable to set, `NAME=VALUE` (repeatable).
+        #[arg(long = "env", value_name = "NAME=VALUE")]
+        env: Vec<String>,
+        /// An environment variable to remove (repeatable).
+        #[arg(long = "unset-env", value_name = "NAME")]
+        unset_env: Vec<String>,
+        /// A label to set, `key=value` (repeatable).
+        #[arg(long = "label", value_name = "key=value")]
+        label: Vec<String>,
+        /// A label to remove (repeatable).
+        #[arg(long = "unset-label", value_name = "key")]
+        unset_label: Vec<String>,
+        /// The command, run by the container's shell.
+        #[arg(long, conflicts_with_all = ["command_exec", "clear_command"])]
+        command: Option<String>,
+        /// The command as a JSON argv array.
+        #[arg(
+            long = "command-exec",
+            value_name = "ARGV",
+            conflicts_with = "clear_command"
+        )]
+        command_exec: Option<String>,
+        /// Take the command out, leaving the image's own.
+        #[arg(long)]
+        clear_command: bool,
+        /// The healthcheck command, run by the container's shell
+        /// (`CMD-SHELL`).
+        #[arg(long, conflicts_with_all = ["health_exec", "no_health"])]
+        health: Option<String>,
+        /// The healthcheck exec'd without a shell (`CMD`), a JSON array.
+        #[arg(
+            long = "health-exec",
+            value_name = "ARGV",
+            conflicts_with = "no_health"
+        )]
+        health_exec: Option<String>,
+        /// Why the service has no healthcheck.
+        #[arg(long = "no-health", value_name = "REASON")]
+        no_health: Option<String>,
+        /// The restart policy: `no`, `always`, `on-failure`, `unless-stopped`.
+        #[arg(long)]
+        restart: Option<String>,
+        /// Label the service `hlctrl.temporary: "true"`.
+        #[arg(long, conflicts_with = "no_temporary")]
+        temporary: bool,
+        /// Take the `hlctrl.temporary` label off.
+        #[arg(long = "no-temporary")]
+        no_temporary: bool,
+        /// The CPU limit, as a decimal (`1.5`).
+        #[arg(long)]
+        cpus: Option<String>,
+        /// The memory limit with its unit (`512m`).
+        #[arg(long = "mem-limit")]
+        mem_limit: Option<String>,
+        /// The whole change, YAML or JSON.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Change the file only: no `compose up` afterwards.
+        #[arg(long)]
+        no_apply: bool,
+        /// Print the plan and its digest; change nothing.
+        #[arg(long)]
+        preflight: bool,
+        /// The digest of the preflight to apply: refused when the plan
+        /// changed since.
+        #[arg(long)]
+        plan_digest: Option<String>,
         #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
@@ -681,6 +783,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             data,
             temporary,
             start,
+            fragment,
             preflight,
             reason,
             no_changelog,
@@ -727,10 +830,91 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 }
             };
             req.start |= start;
+            req.fragment |= fragment;
             let r = if preflight {
                 lc::preflight(&c, req).await
             } else {
                 lc::create(&c, req).await
+            };
+            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+        }
+        LifecycleCmd::ServiceUpdate {
+            project,
+            service,
+            node,
+            image,
+            pin,
+            env: vars,
+            unset_env,
+            label,
+            unset_label,
+            command,
+            command_exec,
+            clear_command,
+            health,
+            health_exec,
+            no_health,
+            restart,
+            temporary,
+            no_temporary,
+            cpus,
+            mem_limit,
+            file,
+            no_apply,
+            preflight,
+            plan_digest,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::service as lc;
+            use hlctrl_core::lifecycle::service_update as lc_update;
+            let c = ctx(&reason);
+            let node = lc::locate_node(&c, &project, node.as_deref()).await?;
+            let flags = UpdateFlags {
+                image,
+                pin,
+                env: vars,
+                unset_env,
+                label,
+                unset_label,
+                command,
+                command_exec,
+                clear_command,
+                health,
+                health_exec,
+                no_health,
+                restart,
+                temporary,
+                no_temporary,
+                cpus,
+                mem_limit,
+            };
+            let changes = match (file, flags.is_empty()) {
+                (Some(_), false) => {
+                    return Err(invalid(
+                        "--file holds the whole change: give the keys in it, not beside it",
+                    )
+                    .into());
+                }
+                (Some(path), true) => {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| invalid(format!("--file {}: {e}", path.display())))?;
+                    lc_update::ServiceChanges::parse(&text)?
+                }
+                (None, _) => flags.into_changes()?,
+            };
+            let req = lc_update::ServiceUpdateReq {
+                node,
+                project,
+                service,
+                changes,
+                apply: !no_apply,
+                plan_digest,
+            };
+            let r = if preflight {
+                lc_update::update_preflight(&c, req).await
+            } else {
+                lc_update::update(&c, req).await
             };
             finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
         }
@@ -968,6 +1152,143 @@ impl ServiceFlags {
             data.push(spec);
         }
         Ok((svc, data))
+    }
+}
+
+/// `service-update`'s flags for the one change to make.
+struct UpdateFlags {
+    image: Option<String>,
+    pin: Option<String>,
+    env: Vec<String>,
+    unset_env: Vec<String>,
+    label: Vec<String>,
+    unset_label: Vec<String>,
+    command: Option<String>,
+    command_exec: Option<String>,
+    clear_command: bool,
+    health: Option<String>,
+    health_exec: Option<String>,
+    no_health: Option<String>,
+    restart: Option<String>,
+    temporary: bool,
+    no_temporary: bool,
+    cpus: Option<String>,
+    mem_limit: Option<String>,
+}
+
+/// One `NAME=VALUE` or `key=value` flag.
+fn pair<'a>(flag: &str, spec: &'a str) -> std::result::Result<(&'a str, &'a str), HlError> {
+    spec.split_once('=')
+        .ok_or_else(|| invalid(format!("{flag} {spec:?} is not NAME=VALUE")))
+}
+
+/// A `--*-exec` flag: a JSON array of strings.
+fn argv(flag: &str, text: &str) -> std::result::Result<Vec<String>, HlError> {
+    serde_json::from_str(text).map_err(|e| {
+        invalid(format!(
+            "{flag} {text:?}: not a JSON array of strings ({e})"
+        ))
+    })
+}
+
+impl UpdateFlags {
+    fn is_empty(&self) -> bool {
+        self.image.is_none()
+            && self.pin.is_none()
+            && self.env.is_empty()
+            && self.unset_env.is_empty()
+            && self.label.is_empty()
+            && self.unset_label.is_empty()
+            && self.command.is_none()
+            && self.command_exec.is_none()
+            && !self.clear_command
+            && self.health.is_none()
+            && self.health_exec.is_none()
+            && self.no_health.is_none()
+            && self.restart.is_none()
+            && !self.temporary
+            && !self.no_temporary
+            && self.cpus.is_none()
+            && self.mem_limit.is_none()
+    }
+
+    /// The flags as the core's changes.
+    fn into_changes(
+        self,
+    ) -> std::result::Result<hlctrl_core::lifecycle::service_update::ServiceChanges, HlError> {
+        use hlctrl_core::lifecycle::scaffold::{CommandSpec, HealthcheckTest, Restart};
+        use hlctrl_core::lifecycle::service_update::ServiceChanges;
+        use std::collections::BTreeMap;
+        let mut environment: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for e in &self.env {
+            let (k, v) = pair("--env", e)?;
+            environment.insert(k.to_string(), Some(v.to_string()));
+        }
+        for k in &self.unset_env {
+            environment.insert(k.clone(), None);
+        }
+        let mut labels: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for l in &self.label {
+            let (k, v) = pair("--label", l)?;
+            labels.insert(k.to_string(), Some(v.to_string()));
+        }
+        for k in &self.unset_label {
+            labels.insert(k.clone(), None);
+        }
+        let command = match (self.command, self.command_exec) {
+            (Some(s), None) => Some(CommandSpec::Shell(s)),
+            (None, Some(text)) => Some(CommandSpec::Exec(argv("--command-exec", &text)?)),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(invalid("give one of --command and --command-exec"));
+            }
+        };
+        let healthcheck = match (self.health, self.health_exec) {
+            (Some(s), None) => Some(HealthcheckTest::Shell(s)),
+            (None, Some(text)) => Some(HealthcheckTest::Exec(argv("--health-exec", &text)?)),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(invalid("give one of --health and --health-exec"));
+            }
+        };
+        let restart = self
+            .restart
+            .as_deref()
+            .map(|r| {
+                Ok(match r {
+                    "no" => Restart::No,
+                    "always" => Restart::Always,
+                    "on-failure" => Restart::OnFailure,
+                    "unless-stopped" => Restart::UnlessStopped,
+                    other => {
+                        return Err(invalid(format!(
+                            "--restart {other:?}: no, always, on-failure or unless-stopped"
+                        )));
+                    }
+                })
+            })
+            .transpose()?;
+        let temporary = if self.temporary {
+            Some(true)
+        } else if self.no_temporary {
+            Some(false)
+        } else {
+            None
+        };
+        Ok(ServiceChanges {
+            image: self.image,
+            pin_reason: self.pin,
+            command,
+            clear_command: self.clear_command,
+            restart,
+            healthcheck,
+            no_healthcheck: self.no_health,
+            temporary,
+            cpus: self.cpus,
+            mem_limit: self.mem_limit,
+            environment: Some(environment),
+            labels: Some(labels),
+        })
     }
 }
 
@@ -1666,6 +1987,40 @@ mod tests {
             );
         }
 
+        /// `--fragment` writes the service into `<service>.compose.yaml` and
+        /// adds the `include:` entry; the compose file holds no service of
+        /// its own for it. The removal takes both away again.
+        #[tokio::test]
+        async fn service_create_into_a_fragment_and_its_removal() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "service-create",
+                    "media",
+                    "--service",
+                    "api=nginx:latest",
+                    "--health",
+                    "true",
+                    "--fragment",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let dir = t.lab.apps().join("media");
+            let fragment = std::fs::read_to_string(dir.join("api.compose.yaml")).unwrap();
+            assert!(fragment.contains("api:"), "{fragment}");
+            let main = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+            let abs = dir.join("api.compose.yaml");
+            assert!(
+                main.contains(&format!("include:\n  - {}", abs.display())),
+                "{main}"
+            );
+            let (r, out) = t.run(&["service-remove", "media", "api"]).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!dir.join("api.compose.yaml").exists());
+            let main = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+            assert!(!main.contains("api.compose.yaml"), "{main}");
+        }
+
         /// `service-remove`: the preflight prints the plan and its digest
         /// and changes nothing; `--plan-digest` with a stale digest is
         /// refused; the apply removes the service and its data and is
@@ -1752,6 +2107,302 @@ mod tests {
             assert_eq!(
                 hlctrl_core::error::envelope(e)["rule"],
                 "lifecycle:last_service"
+            );
+        }
+
+        /// `service-remove` of a service the compose file no longer defines
+        /// (an orphan): the plan names the containers that still carry its
+        /// labels, and the apply removes them and leaves the file alone.
+        #[tokio::test]
+        async fn service_remove_takes_an_orphan_containers() {
+            let Some(t) = Run::new() else { return };
+            t.lab
+                .st()
+                .containers
+                .push(hlctrl_core::lifecycle::lab::Ctr {
+                    name: "media-old".into(),
+                    project: "media".into(),
+                    service: "old".into(),
+                    running: true,
+                    labels: Default::default(),
+                });
+            let compose =
+                || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            let before = compose();
+            let landed = Lab::landed(t.tmp.path()).len();
+            let (r, out) = t
+                .run(&["service-remove", "media", "old", "--preflight"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let pre = out.last().unwrap();
+            assert_eq!(pre["outcome"], "planned", "{pre}");
+            assert_eq!(
+                pre["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["id"].as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>(),
+                ["orphan_rm:media-old", "verify"]
+            );
+            assert!(
+                pre["steps"][0]["action"]
+                    .as_str()
+                    .is_some_and(|a| a.starts_with("stop and remove orphan container")),
+                "{pre}"
+            );
+            assert!(
+                pre["removed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i["kind"] == "orphan_container" && i["name"] == "media-old"),
+                "{pre}"
+            );
+            assert_eq!(compose(), before);
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed);
+            let (r, out) = t
+                .run(&[
+                    "service-remove",
+                    "media",
+                    "old",
+                    "--reason",
+                    "the old service is gone",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "complete", "{j}");
+            assert_eq!(j["post_state"]["ok"], true, "{j}");
+            assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
+            assert!(t.lab.st().containers.iter().any(|c| c.name == "media-web"));
+            assert_eq!(compose(), before, "the file never named it");
+            assert_eq!(Lab::landed(t.tmp.path()).len(), landed + 1);
+            // Nothing carries the label now: the same call is a not-found.
+            let (r, _) = t.run(&["service-remove", "media", "old"]).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+        }
+
+        /// `service-update`: the preflight prints the plan and its digest and
+        /// changes nothing and logs nothing; a stale `--plan-digest` is
+        /// refused; the apply edits the one service in place, brings it up
+        /// and is logged.
+        #[tokio::test]
+        async fn service_update_preflights_applies_and_is_logged() {
+            let Some(t) = Run::new() else { return };
+            let compose =
+                || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            let before = compose();
+            let (r, out) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--restart",
+                    "always",
+                    "--env",
+                    "TZ=UTC",
+                    "--preflight",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let pre = out.last().unwrap();
+            assert_eq!(pre["outcome"], "planned", "{pre}");
+            assert_eq!(pre["lifecycle"], "service_update", "{pre}");
+            let digest = pre["plan_digest"].as_str().unwrap().to_string();
+            assert_eq!(compose(), before);
+            assert!(Lab::landed(t.tmp.path()).is_empty());
+            let stale = format!("sha256:{}", "0".repeat(64));
+            let (r, _) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--restart",
+                    "always",
+                    "--plan-digest",
+                    &stale,
+                ])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:plan_changed"
+            );
+            assert_eq!(compose(), before);
+            let (r, out) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--restart",
+                    "always",
+                    "--env",
+                    "TZ=UTC",
+                    "--plan-digest",
+                    &digest,
+                    "--reason",
+                    "retune the web",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert!(statuses(j).iter().all(|(_, s)| s == "done"), "{j}");
+            let text = compose();
+            assert!(text.contains("    restart: always\n"), "{text}");
+            assert!(text.contains("TZ: \"UTC\""), "{text}");
+            assert!(text.contains("  web:\n    image: nginx:latest\n"), "{text}");
+            assert_eq!(Lab::landed(t.tmp.path()).len(), 1);
+            assert!(
+                t.lab
+                    .st()
+                    .compose
+                    .iter()
+                    .any(|(p, v, _)| p == "media" && *v == ComposeVerb::Up)
+            );
+        }
+
+        /// `--file` holds the whole change and a flag beside it is refused;
+        /// `--no-apply` writes the file and runs no compose verb; the unset
+        /// flags take keys out.
+        #[tokio::test]
+        async fn service_update_from_a_file_and_no_apply() {
+            let Some(t) = Run::new() else { return };
+            let def = t.tmp.path().join("change.yaml");
+            std::fs::write(
+                &def,
+                "image: nginx:alpine\npin_reason: the alpine build\nenvironment:\n  \
+                 TZ: UTC\nlabels:\n  tier: front\n",
+            )
+            .unwrap();
+            let file = def.to_str().unwrap();
+            let (r, _) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--file",
+                    file,
+                    "--restart",
+                    "always",
+                ])
+                .await;
+            assert!(r.is_err(), "a flag beside --file is refused");
+            assert!(
+                std::fs::read_to_string(t.lab.apps().join("media/compose.yaml"))
+                    .unwrap()
+                    .contains("    image: nginx:latest\n"),
+                "the refusal wrote nothing"
+            );
+            let (r, out) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--file",
+                    file,
+                    "--no-apply",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let text = std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            assert!(
+                text.contains("    image: nginx:alpine  # the alpine build\n"),
+                "{text}"
+            );
+            assert!(text.contains("TZ: \"UTC\""), "{text}");
+            assert!(text.contains("tier: \"front\""), "{text}");
+            assert!(t.lab.st().compose.is_empty(), "--no-apply runs no verb");
+            // The keys come back out again.
+            let (r, out) = t
+                .run(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--unset-env",
+                    "TZ",
+                    "--unset-label",
+                    "tier",
+                    "--no-temporary",
+                    "--no-apply",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let text = std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            assert!(!text.contains("TZ:"), "{text}");
+            assert!(!text.contains("tier:"), "{text}");
+        }
+
+        /// The update's flags that cannot stand together, and one that can.
+        #[test]
+        fn service_update_refuses_flags_that_conflict() {
+            let parse = |argv: &[&str]| {
+                Cli::try_parse_from(std::iter::once("hlctrl").chain(argv.iter().copied()))
+            };
+            for argv in [
+                &["service-update", "media", "web", "--pin", "reason"][..],
+                &[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--command",
+                    "x",
+                    "--command-exec",
+                    "[\"x\"]",
+                ][..],
+                &[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--command",
+                    "x",
+                    "--clear-command",
+                ][..],
+                &[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--health",
+                    "x",
+                    "--no-health",
+                    "r",
+                ][..],
+                &[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--health-exec",
+                    "[\"x\"]",
+                    "--no-health",
+                    "r",
+                ][..],
+                &[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--temporary",
+                    "--no-temporary",
+                ][..],
+            ] {
+                assert!(parse(argv).is_err(), "refused: {argv:?}");
+            }
+            assert!(
+                parse(&[
+                    "service-update",
+                    "media",
+                    "web",
+                    "--image",
+                    "nginx:alpine",
+                    "--pin",
+                    "the alpine build",
+                    "--label",
+                    "tier=front",
+                    "--no-apply",
+                ])
+                .is_ok()
             );
         }
     }

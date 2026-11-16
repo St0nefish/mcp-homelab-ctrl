@@ -10,7 +10,9 @@
 //! from another config, `stale_container`), which
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label names them). So does `compose.oneshot`
-//! (§10.5.1), a `docker compose run --rm` of one service with static flags.
+//! (§10.5.1), a `docker compose run --rm` of one service with static flags,
+//! and `compose.job_start`, its detached form (`docker compose run -d`),
+//! which leaves its container behind and is capped per project.
 //! No op pulls an image of its own accord or pins one: a run uses the image
 //! its tag names on the node (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
@@ -46,7 +48,7 @@ use std::sync::Arc;
 use super::Runtime;
 use super::scrub::{Secrets, scrub_error};
 use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
-use crate::docker::args::OneshotName;
+use crate::docker::args::{JobName, NameFilter, OneshotName};
 use crate::docker::parse::{
     MountFact, MountJudgement, PrivilegeFacts, SocketReach, is_privileged_cap, judge_mounts,
 };
@@ -54,10 +56,11 @@ use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
 use crate::exec::scrub::SecretSet;
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
-    BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposeOneshot,
-    ComposePs, ComposePsRow, ComposeRun, ComposeVerb, ConfigParams, ConfigReport, DiscoverParams,
-    DiscoverResult, EXEC_ARGV_MAX, ExitResult, LocateResult, OneshotParams, OneshotResult,
-    ProjectParams, PsParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
+    BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeJobStart,
+    ComposeJobStartParams, ComposeLocate, ComposeOneshot, ComposePs, ComposePsRow, ComposeRun,
+    ComposeVerb, ConfigParams, ConfigReport, DiscoverParams, DiscoverResult, EXEC_ARGV_MAX,
+    ExitResult, JOB_MAX, JobStartResult, LocateResult, OneshotParams, OneshotResult, ProjectParams,
+    PsParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
 use crate::proto::docker_ops::{
     ComposeDrift, DriftContainer, DriftParams, DriftResult, DriftStatus,
@@ -104,6 +107,22 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
         // The set is built for an error that can carry output only: a
         // request refused on its params reads nothing.
         oneshot(&r, ctx, &caller, &p).map_err(|e| {
+            if e.kind == ErrorKind::Schema {
+                return e;
+            }
+            match project_set(&r, &caller, &p.project) {
+                Ok(set) => scrub_error(&set, e),
+                Err(unscrubbable) => unscrubbable,
+            }
+        })
+    });
+    let r = rt.clone();
+    d.register::<ComposeJobStart, _>(move |ctx, p| {
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        // As `compose.oneshot`: the set is built for an error that can carry
+        // output only, and a request refused on its params reads nothing.
+        job_start(&r, ctx, &caller, &p).map_err(|e| {
             if e.kind == ErrorKind::Schema {
                 return e;
             }
@@ -1129,7 +1148,173 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
     }
 }
 
-/// What `compose.run`, `compose.build` and `compose.oneshot` do under the
+/// `docker compose … [--profile <p>…] run -d --no-deps -T --pull never
+/// --name <ours> [-u <user>] [-w <workdir>] -- <service> <argv…>` (§10.5.1).
+/// [`oneshot_cmd`]'s argv with `-d` where the one-shot has `--rm`: every
+/// other flag stays the op's own, so `-v`, `-p`/`-P`/`--service-ports`,
+/// `--cap-add`, `--entrypoint`, `--build`, `-l`, `-e`, `--env-file`,
+/// `-t`/`--tty` and `--privileged` have no code path, and `--name` is the
+/// helper's own [`JobName`], never a request's. Without `--rm` the container
+/// stays when it exits, so its logs and exit code can be read; it is removed
+/// by `docker.container_remove` (kind `job`).
+pub fn job_cmd<'a>(
+    c: crate::exec::Cmd<'a>,
+    p: &'a ComposeJobStartParams,
+    name: &'a JobName,
+) -> Result<crate::exec::Cmd<'a>, HelperError> {
+    if p.argv.is_empty() || p.argv.len() > EXEC_ARGV_MAX {
+        return Err(HelperError::schema(
+            "argv",
+            format!("argv must have 1 to {EXEC_ARGV_MAX} elements"),
+        ));
+    }
+    let mut c = c
+        .lits(&["run", "-d", "--no-deps", "-T", "--pull", "never"])
+        .opt("--name", name)
+        .map_err(argv_err)?;
+    if let Some(u) = &p.user {
+        c = c.opt("-u", u).map_err(argv_err)?;
+    }
+    if let Some(w) = &p.workdir {
+        c = c.opt("-w", w).map_err(argv_err)?;
+    }
+    c.end_of_options()
+        .arg(&p.service)
+        .and_then(|c| c.args(p.argv.iter()))
+        .map_err(argv_err)
+}
+
+/// How many job containers `project` has, running or not: its containers
+/// docker calls one-offs (`com.docker.compose.oneoff`) whose name is the job
+/// name of one of its services. [`JOB_MAX`] of them is the cap
+/// `compose.job_start` refuses past.
+fn job_count(rt: &Runtime, project: &ProjectName) -> Result<usize, HelperError> {
+    let rows = docker::container_hashes(
+        &rt.programs,
+        &docker::args::LabelFilter::Project(project.clone()),
+    )?;
+    Ok(rows
+        .iter()
+        .filter(|c| {
+            c.oneoff.eq_ignore_ascii_case("true")
+                && c.names
+                    .split(',')
+                    .any(|n| super::docker::is_project_job_name(n, project.as_str()))
+        })
+        .count())
+}
+
+/// `compose.job_start`: one argv in a new, detached container of one
+/// service, under the project's EX lock. Everything `compose.oneshot` does
+/// before its child runs is done here — the service resolved against the
+/// project's own services (a profiled one included, its profiles enabled)
+/// and the config this run renders passing the bind and capability checks
+/// `up` makes (`bind_denied` otherwise); for a tenant whose allowance lacks
+/// `exec_privileged` the rendered service is judged as `docker.exec` judges
+/// a container ([`refuse_privileged_service`]); an admin is not judged — and
+/// on top of it the project's job cap, counted under the same lock, so two
+/// starts cannot both pass it. The run is `docker compose run -d`, which
+/// returns once the container is created and started: its output is not the
+/// job's, so nothing is streamed, and compose's own failure is a
+/// `command_failed` carrying its stderr. The container is then confirmed by
+/// the exact name the helper gave it; a run that reported success without
+/// leaving it is `internal` (reason `job_not_found`).
+fn job_start(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    caller: &Caller,
+    p: &ComposeJobStartParams,
+) -> Result<JobStartResult, HelperError> {
+    if p.argv.is_empty() || p.argv.len() > EXEC_ARGV_MAX {
+        return Err(HelperError::schema(
+            "argv",
+            format!("argv must have 1 to {EXEC_ARGV_MAX} elements"),
+        ));
+    }
+    let o = compose::open(rt, &p.project)?;
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
+    let scope = rt.locker.scope(ctx, &keys)?;
+
+    // `run --pull never` runs the image the node has for the service's tag:
+    // the job fetches nothing (pull first).
+    let lock = exclusive(&scope, &o)?;
+    let jobs = job_count(rt, &p.project)?;
+    if jobs >= JOB_MAX {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "project {} has {jobs} job containers already, the most is {JOB_MAX}",
+                o.project.name
+            ),
+        )
+        .with("reason", "too_many_jobs")
+        .with("target", p.project.as_str())
+        .with("jobs", jobs as u32));
+    }
+    let prepared = prepare(
+        rt,
+        caller,
+        &o,
+        Some(std::slice::from_ref(&p.service)),
+        Judge::Start(Starts::Named),
+        Records::JOB,
+        &lock,
+    )?;
+    let profiles = prepared.profiles;
+    let rendered = prepared
+        .rendered
+        .ok_or_else(|| HelperError::internal("a creating run judged no rendered config"))?;
+    let files = Files::Real;
+    let r = compose::extract::rendered(&rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let facts = r.facts.get(p.service.as_str()).ok_or_else(|| {
+        HelperError::new(
+            ErrorKind::NotFound,
+            format!(
+                "project {} has no service {:?}",
+                o.project.name,
+                p.service.as_str()
+            ),
+        )
+        .with("target", p.service.as_str())
+    })?;
+    if caller.refuses_privileged_exec() {
+        refuse_privileged_service(&p.service, facts, &r.host_paths)?;
+    }
+
+    let name = JobName::generate(&p.project, &p.service)?;
+    let program = docker::docker(&rt.programs)?;
+    let c = compose::compose_cmd_quiet(program, &o, &files)?;
+    let c = job_cmd(compose::with_profiles(c, &profiles)?, p, &name)?;
+    // The client returns once the container is created and started; the job
+    // itself outlives this call, so nothing is streamed and nothing killed.
+    docker::capture(&c)?.success().map_err(HelperError::from)?;
+
+    // The container the run named is there, and it is the one this op
+    // promises: docker's `name` filter is a substring match, so the exact
+    // name is picked out of the rows it answers.
+    let rows = docker::ps_named(&rt.programs, &NameFilter(name.as_str()))?;
+    let container = rows
+        .iter()
+        .find_map(|e| e.names.iter().find(|n| *n == name.as_str()).cloned())
+        .ok_or_else(|| {
+            HelperError::internal(format!(
+                "the job run left no container named {}",
+                name.as_str()
+            ))
+            .with("reason", "job_not_found")
+            .with("target", name.as_str())
+        })?;
+    Ok(JobStartResult {
+        job_id: name.id().to_string(),
+        container,
+        project: p.project.as_str().to_string(),
+        service: p.service.as_str().to_string(),
+    })
+}
+
+/// What `compose.run`, `compose.build`, `compose.oneshot` and
+/// `compose.job_start` do under the
 /// project lock before their child runs: the pre-check, the services
 /// resolved against the project (the profiles they enable), and, unless
 /// `judge` is [`Judge::None`], the bind and content check over the config
@@ -1452,6 +1637,12 @@ impl Records {
     /// approved for the one-shot (`compose.baseline_add`), and nothing else.
     const ONESHOT: Self = Records::Nothing;
 
+    /// `compose.job_start` records nothing, for the same reason: its
+    /// container is a one-off, which is not the service's container and is
+    /// what a seed skips, and the owner is asked about the job service's
+    /// items only.
+    const JOB: Self = Records::Nothing;
+
     /// `compose.run`'s: `start` and `restart` run the containers that exist
     /// and deploy no new content, so they record nothing; every other verb
     /// that judges a render records what it deploys.
@@ -1480,8 +1671,8 @@ enum Judge {
 /// run naming none starts every service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Starts {
-    /// The named services only (`restart` and `compose.oneshot`, which run
-    /// with `--no-deps`).
+    /// The named services only (`restart`, `compose.oneshot` and
+    /// `compose.job_start`, which run with `--no-deps`).
     Named,
     /// The named services and every service they depend on
     /// ([`compose::dependency_closure`]): `up`, `rebuild` and `start`.

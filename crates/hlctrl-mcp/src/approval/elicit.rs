@@ -3,7 +3,10 @@
 //! field. Only `accept` with `approve: true` approves; `decline`, `cancel`,
 //! an `accept` without `content` (or without a boolean `approve`, or with
 //! `false`), no answer within `pending_ttl` and a transport failure all
-//! refuse, and the refusal is final: no other gate is tried. The in-flight
+//! refuse. A decline, a cancel and an accept that does not approve are
+//! final: no other gate is tried. A timeout or a failure is not the human's
+//! refusal: where the session lists `homelab_approve` the call is held for
+//! it instead, and where it does not the refusal is final. The in-flight
 //! keep-alive (`keepalive::InFlight`) pings the session while the call waits.
 
 use std::future::Future;

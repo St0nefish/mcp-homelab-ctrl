@@ -63,8 +63,8 @@ use hlctrl_core::types::{LogsResult, LogsSource};
 use hlctrl_tui::{TuiConfig, run_tui};
 
 use compose_ops::{
-    ComposeOp, TargetSelection, build_targets, fetch_yaml_for_targets, op_name, op_to_cmd,
-    render_event,
+    ComposeOp, Resolved, TargetSelection, build_targets, fetch_yaml_for_targets, op_name,
+    op_to_cmd, remove_op, render_event, target_line,
 };
 
 // ---------------------------------------------------------------------------
@@ -570,6 +570,16 @@ enum Cmd {
         /// which changes nothing.
         #[arg(long)]
         reason: Option<String>,
+
+        /// `down`, `rm` and `rmi` only: report what the removal would do and
+        /// change nothing. No project lock is taken, no compose command runs,
+        /// nothing is snapshotted and no changelog entry is written; the TUI
+        /// never starts. The answer is the tool's own fields: the project's
+        /// containers with what each would meet, the images `rmi` would
+        /// remove, the networks `down` and `rmi` would remove, and a refusal
+        /// the real call would have raised.
+        #[arg(long)]
+        preflight: bool,
 
         /// Write no changelog entry for this run. Without `--reason` no entry
         /// is written either; the CLI requires no reason.
@@ -1304,12 +1314,20 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             pull,
             force_recreate,
             reason,
+            preflight,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
             let force_recreate =
                 hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate)?;
+            if preflight && remove_op(op).is_none() {
+                return Err(anyhow!(
+                    "--preflight is for down, rm and rmi: {} removes nothing",
+                    op_name(op)
+                )
+                .into());
+            }
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1335,6 +1353,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 out,
                 registry,
                 reason.as_deref(),
+                preflight,
                 EntryMode::from_flag(!no_changelog),
             )
             .await?;
@@ -1521,18 +1540,75 @@ async fn run_compose_cmd(
     out: OutputFormat,
     check_registry: bool,
     reason: Option<&str>,
+    preflight: bool,
     mode: EntryMode,
 ) -> Result<()> {
     // ------------------------------------------------------------------
     // Step 1: Build targets
     // ------------------------------------------------------------------
-    let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
+    let Resolved { targets, matched } = build_targets(runner.as_ref(), inv, cfg, &selection, op)
         .await
         .context("failed to build compose targets")?;
     let targets: Vec<_> = targets
         .into_iter()
         .map(|t| t.with_force_recreate(force_recreate))
         .collect();
+
+    // ------------------------------------------------------------------
+    // Step 1b: the removal preflight — the reads of the removal, none of the
+    // removal. No scheduler, no TUI, no changelog, no prompt.
+    // ------------------------------------------------------------------
+    if preflight {
+        let verb = remove_op(op).expect("--preflight is refused for a non-removal op");
+        let mut reports = Vec::new();
+        let mut failed = false;
+        for t in &targets {
+            let report = discovery::remove_preflight(
+                runner.as_ref(),
+                inv,
+                cfg,
+                &t.node,
+                &t.project,
+                &t.caller,
+                verb,
+                &t.services,
+                matched.clone(),
+            )
+            .await;
+            match report {
+                Ok(pre) => reports.push((t.key.clone(), Ok(pre))),
+                Err(e) => {
+                    failed = true;
+                    reports.push((t.key.clone(), Err(e)));
+                }
+            }
+        }
+        let use_json = json_mode || matches!(out, OutputFormat::Json);
+        let report_error = |key: &str, e: &hlctrl_core::HlError| {
+            eprintln!("{key}: {}", escape_line(&format!("preflight failed: {e}")))
+        };
+        for (key, report) in &reports {
+            match report {
+                Ok(pre) => {
+                    if use_json {
+                        match serde_json::to_string(pre) {
+                            Ok(line) => println!("{line}"),
+                            Err(e) => eprintln!("json serialize error: {e}"),
+                        }
+                    } else {
+                        for line in compose_ops::preflight_lines(key, pre) {
+                            println!("{line}");
+                        }
+                    }
+                }
+                Err(e) => report_error(key, e),
+            }
+        }
+        if failed {
+            process::exit(1);
+        }
+        return Ok(());
+    }
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
@@ -1674,6 +1750,22 @@ async fn run_compose_cmd(
     // Headless:  --no-tui or not a tty.
     let use_tui = !json_mode && !no_tui && std::io::stdout().is_terminal();
     let use_json = json_mode || matches!(out, OutputFormat::Json);
+
+    // A removal says how its name matched and what it therefore acts on,
+    // before anything runs: `rm web` of a multi-service project is not the
+    // whole project, and the operator sees that here (#356).
+    if let Some(m) = &matched {
+        if use_json {
+            match serde_json::to_string(&serde_json::json!({ "target": m })) {
+                Ok(line) => println!("{line}"),
+                Err(e) => eprintln!("json serialize error: {e}"),
+            }
+        } else if use_tui {
+            eprintln!("{}", target_line(op_name(op), m));
+        } else {
+            println!("{}", target_line(op_name(op), m));
+        }
+    }
 
     let runner_dyn: Arc<dyn hlctrl_core::ssh::SshRunner> = runner;
     let targets_clone = targets.clone();
@@ -2350,6 +2442,250 @@ fn format_docker_volume_removal(
     }
 }
 
+/// The one line a preflight's `would_refuse` renders to: the envelope's error,
+/// kind and its `reason` or `rule`, then the message the node gave. Every
+/// preflight reports a refusal this way, in the real call's own envelope.
+fn would_refuse_line(r: &serde_json::Value) -> String {
+    let detail = r
+        .get("data")
+        .and_then(|d| d.get("reason").or_else(|| d.get("rule")))
+        .and_then(|r| r.as_str());
+    let why = match (str_field(r, "kind"), detail) {
+        ("", Some(d)) => format!("{} {d}", str_field(r, "error")),
+        (k, Some(d)) => format!("{} {k} {d}", str_field(r, "error")),
+        ("", None) => str_field(r, "error").to_string(),
+        (k, None) => format!("{} {k}", str_field(r, "error")),
+    };
+    let message = str_field(r, "message");
+    if message.is_empty() {
+        format!("would refuse: {why}\n")
+    } else {
+        format!("would refuse: {why}: {message}\n")
+    }
+}
+
+/// The `secret-delete --preflight` report: the secret as the node's stat
+/// reports it, the env file's key names, and what the delete would do. No
+/// value is anywhere in it, and nothing was deleted.
+fn format_secret_delete_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let _ = writeln!(
+        out,
+        "secret {} on {}",
+        str_field(v, "path"),
+        str_field(v, "node")
+    );
+    if let Some(kind) = v.get("kind").and_then(|k| k.as_str()) {
+        let size = v.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+        let _ = writeln!(out, "  {kind}, {size} bytes");
+    }
+    if let Some(keys) = v.get("keys").and_then(|k| k.as_array()) {
+        let named: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
+        match named.len() {
+            0 => out.push_str("  the env file sets no keys\n"),
+            _ => {
+                let _ = writeln!(out, "  keys: {}", named.join(", "));
+            }
+        }
+    }
+    match v.get("would").and_then(|w| w.as_str()) {
+        Some("remove") => match v.get("key").and_then(|k| k.as_str()) {
+            Some(key) => {
+                let _ = writeln!(out, "would remove key {key}");
+            }
+            None => out.push_str("would remove the secret file\n"),
+        },
+        Some("refuse") => {
+            if let Some(r) = v.get("would_refuse") {
+                out.push_str(&would_refuse_line(r));
+            }
+        }
+        _ => {
+            // `nothing`: there is nothing to take. Which half is missing is
+            // what the caller came to find out.
+            out.push_str(
+                if v.get("exists").and_then(|e| e.as_bool()) == Some(false) {
+                    "would do nothing: the secret is not there\n"
+                } else {
+                    "would do nothing: the env file does not set that key\n"
+                },
+            );
+        }
+    }
+}
+
+/// The `docker-volume-remove --preflight` report: the volume as the node
+/// lists it, what the removal would do, and the refusal the real call would
+/// answer with. Nothing was removed, so there is no post-state line.
+fn format_volume_remove_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let name = str_field(v, "name");
+    let project = v
+        .get("project")
+        .and_then(|p| p.as_str())
+        .map(|p| format!(" (project {p})"))
+        .unwrap_or_default();
+    let node = str_field(v, "node");
+    let _ = write!(out, "volume {name}{project} on {node}");
+    if let Some(driver) = v.get("driver").and_then(|d| d.as_str()) {
+        let _ = write!(out, ", driver {driver}");
+    }
+    if let Some(size) = v.get("size").and_then(|s| s.as_str()) {
+        let _ = write!(out, ", {size}");
+    }
+    if let Some(cv) = v.get("compose_volume").and_then(|c| c.as_str()) {
+        let _ = write!(out, ", compose volume {cv}");
+    }
+    out.push('\n');
+    if let Some(users) = v.get("containers").and_then(|c| c.as_array()) {
+        match users.len() {
+            0 => out.push_str("  no container mounts it\n"),
+            n => {
+                let named: Vec<String> = users
+                    .iter()
+                    .map(|u| {
+                        let state = if u.get("running").and_then(|r| r.as_bool()) == Some(true) {
+                            "running"
+                        } else {
+                            "stopped"
+                        };
+                        format!("{} ({})", str_field(u, "container"), state)
+                    })
+                    .collect();
+                let _ = writeln!(out, "  mounted by {}: {}", n, named.join(", "));
+                if v.get("containers_truncated").and_then(|t| t.as_bool()) == Some(true) {
+                    out.push_str("  (more containers reference it than were listed)\n");
+                }
+            }
+        }
+    }
+    if v.get("would").and_then(|w| w.as_str()) == Some("remove") {
+        out.push_str("would remove it\n");
+        return;
+    }
+    if let Some(r) = v.get("would_refuse") {
+        out.push_str(&would_refuse_line(r));
+    }
+}
+
+/// A project's job listing (`hlctrl job-status`): one line per job, with the
+/// state, exit code and times the node reported. An empty listing says so.
+fn format_jobs(out: &mut String, v: &serde_json::Value, jobs: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let (project, node) = (str_field(v, "project"), str_field(v, "node"));
+    if jobs.is_empty() {
+        let _ = writeln!(out, "no jobs of {project} on {node}");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{} job{} of {project} on {node}",
+        jobs.len(),
+        if jobs.len() == 1 { "" } else { "s" }
+    );
+    // The job id is 16 characters, so the JOB column is wider than the word.
+    let _ = writeln!(
+        out,
+        "{:<34}{:<18}{:<10}{:>5}  {:<21}{:<21}",
+        "CONTAINER", "JOB", "STATE", "EXIT", "STARTED", "FINISHED"
+    );
+    for j in jobs {
+        // docker's "never" timestamp is all zeroes; a running job has no
+        // finish time, and saying so is clearer than the zeroes.
+        let finished = match j.get("finished_at").and_then(|f| f.as_str()) {
+            Some(f) if f.starts_with("0001") => "-".to_string(),
+            Some(f) => f.to_string(),
+            None => String::new(),
+        };
+        let exit = match j.get("exit_code").and_then(|e| e.as_i64()) {
+            Some(e) => e.to_string(),
+            None => "-".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "{:<34}{:<18}{:<10}{:>5}  {:<21}{:<21}",
+            str_field(j, "container"),
+            str_field(j, "job_id"),
+            str_field(j, "state"),
+            exit,
+            str_field(j, "started_at"),
+            finished,
+        );
+    }
+}
+
+/// A job removal (`hlctrl job-remove`): what went, and what the read-back
+/// said. A container the node still lists is called out, as for every removal.
+fn format_job_removal(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let _ = writeln!(
+        out,
+        "removed job {} ({}) of {} on {}",
+        str_field(v, "job_id"),
+        str_field(v, "container"),
+        str_field(v, "project"),
+        str_field(v, "node")
+    );
+    match v.get("exists") {
+        Some(serde_json::Value::Bool(false)) => {
+            out.push_str("  gone: the node no longer lists it\n")
+        }
+        Some(serde_json::Value::Bool(true)) => {
+            out.push_str("  WARNING: the node still lists it\n");
+        }
+        _ => out.push_str("  (the node's container list could not be read back)\n"),
+    }
+}
+
+/// A removal preflight (`hlctrl file-remove --preflight`, `hlctrl dir-remove
+/// --preflight`): `would` beside `kind`, which no other result carries. What
+/// would happen, in a line, then the directory's entries, then the refusal if
+/// the real call would be refused.
+fn format_remove_preflight(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    let what = format!("{} {}", str_field(v, "kind"), str_field(v, "path"));
+    if v.get("would").and_then(|w| w.as_str()) == Some("nothing") {
+        let _ = match node {
+            "" => writeln!(out, "would do nothing: nothing is at {what}"),
+            node => writeln!(out, "would do nothing: nothing is at {what} on {node}"),
+        };
+    } else {
+        let _ = match node {
+            "" => write!(out, "would remove {what}"),
+            node => write!(out, "would remove {what} on {node}"),
+        };
+        if let Some(before) = v.get("before") {
+            let _ = write!(
+                out,
+                " ({} bytes, mode {}, {}:{})",
+                before.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                str_field(before, "mode"),
+                str_field(before, "owner"),
+                str_field(before, "group"),
+            );
+        }
+        if let Some(n) = v.get("entry_count").and_then(|n| n.as_u64()) {
+            let _ = write!(out, ", {n} entries beneath it");
+            if let Some(b) = v.get("bytes").and_then(|b| b.as_u64()) {
+                let _ = write!(out, ", {b} bytes");
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
+        for e in entries {
+            let _ = writeln!(out, "  {}", e.as_str().unwrap_or_default());
+        }
+        if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+            out.push_str("  (the listing stops at the node's entry bound)\n");
+        }
+    }
+    if let Some(r) = v.get("would_refuse") {
+        out.push_str(&would_refuse_line(r));
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2390,6 +2726,14 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         return out;
     }
 
+    // A docker volume removal preflight (`hlctrl docker-volume-remove
+    // --preflight`): `would` beside the volume's `driver`, which no other
+    // result carries.
+    if v.get("would").and_then(|w| w.as_str()).is_some() && v.get("driver").is_some() {
+        format_volume_remove_preflight(&mut out, v);
+        return out;
+    }
+
     // A docker volume removal (`hlctrl docker-volume-remove`): `residual`
     // beside the removed `name`.
     if let (Some(name), Some(residual)) = (
@@ -2397,6 +2741,40 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("residual").and_then(|r| r.as_array()),
     ) {
         format_docker_volume_removal(&mut out, v, name, residual);
+        return out;
+    }
+
+    // A job listing (`hlctrl job-status`): `jobs` rows beside `project` and
+    // `node`, which no other result carries.
+    if let Some(jobs) = v.get("jobs").and_then(|j| j.as_array()) {
+        format_jobs(&mut out, v, jobs);
+        return out;
+    }
+
+    // A job removal (`hlctrl job-remove`): `removed` beside the `job_id`.
+    if v.get("removed").and_then(|r| r.as_bool()) == Some(true)
+        && v.get("job_id").and_then(|j| j.as_str()).is_some()
+    {
+        format_job_removal(&mut out, v);
+        return out;
+    }
+
+    // A secret-delete preflight (`hlctrl secret-delete --preflight`): `would`
+    // beside the secret's `name` and `path`, which no other result carries
+    // (a file preflight has a `path` and no `name`).
+    if v.get("would").and_then(|w| w.as_str()).is_some()
+        && v.get("name").and_then(|n| n.as_str()).is_some()
+        && v.get("path").and_then(|p| p.as_str()).is_some()
+    {
+        format_secret_delete_preflight(&mut out, v);
+        return out;
+    }
+
+    // A removal preflight (`hlctrl file-remove --preflight`, `hlctrl
+    // dir-remove --preflight`): `would` beside `kind`, which no other result
+    // carries.
+    if v.get("would").and_then(|w| w.as_str()).is_some() && v.get("kind").is_some() {
+        format_remove_preflight(&mut out, v);
         return out;
     }
 
@@ -2823,7 +3201,40 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
     if let Ok(s) = serde_json::to_string_pretty(v) {
         let _ = writeln!(out, "{s}");
     }
+    // A removal that read the node's state back afterwards (`file-remove`,
+    // `dir-remove`, `secret-delete`, `snapshot-destroy`) says so in a line of
+    // its own, so the operator does not have to pick it out of the body above.
+    if let Some(line) = post_state_line(v) {
+        out.push_str(&line);
+    }
     out
+}
+
+/// The read-back line of a removal report: what the node said when the tool
+/// looked again after the removal. `None` when the report carries no
+/// read-back (a rename, a create, or any other command).
+///
+/// A body whose read-back could not be answered is not a failure — the
+/// removal happened, the node just did not confirm it — so it is said plainly
+/// rather than as a warning.
+fn post_state_line(v: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let mut out = String::new();
+    // A secret key removal answers about the key; the rest about the file,
+    // the path or the snapshot.
+    match v.get("key_present") {
+        Some(Value::Bool(false)) => out.push_str("  gone: the secret file no longer sets it\n"),
+        Some(Value::Bool(true)) => out.push_str("  WARNING: the secret file still sets it\n"),
+        Some(_) => out.push_str("  (whether the key survived could not be read back)\n"),
+        None => {}
+    }
+    match v.get("exists") {
+        Some(Value::Bool(false)) => out.push_str("  gone: the node no longer has it\n"),
+        Some(Value::Bool(true)) => out.push_str("  WARNING: the node still has it\n"),
+        Some(_) => out.push_str("  (its state could not be read back)\n"),
+        None => {}
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
@@ -2898,6 +3309,97 @@ mod tests {
         let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
             "origin": "seed", "project_items": [], "services": {}});
         assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
+
+    /// A removal report says in one line what the node answered when the tool
+    /// looked again after it. A report with no read-back (a rename, a create,
+    /// any other command) says nothing, and a baseline report — which has an
+    /// `exists` of its own, meaning something else — renders its own line.
+    #[test]
+    fn a_removal_report_states_its_read_back() {
+        assert!(post_state_line(&serde_json::json!({"path": "/a"})).is_none());
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": false})).unwrap(),
+            "  gone: the node no longer has it\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": true})).unwrap(),
+            "  WARNING: the node still has it\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"exists": null})).unwrap(),
+            "  (its state could not be read back)\n"
+        );
+        assert_eq!(
+            post_state_line(&serde_json::json!({"key_present": false})).unwrap(),
+            "  gone: the secret file no longer sets it\n"
+        );
+        // The whole body carries it, beside the body itself.
+        let shown = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "snapshot": "pool/app@pre-a", "destroyed": true, "exists": false
+        }));
+        assert!(shown.contains("\"exists\": false"), "{shown}");
+        assert!(shown.contains("gone: the node no longer has it"), "{shown}");
+    }
+
+    /// A removal preflight renders what would happen, the directory's entries,
+    /// and the refusal the real call would answer with. Its `exists` is the
+    /// target's, not a read-back, so the removal's "gone:" line must not
+    /// appear beside it.
+    #[test]
+    fn a_removal_preflight_renders_what_it_would_do() {
+        let shown = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "path": "/srv/apps/myapp/conf", "kind": "dir", "exists": true,
+            "before": {"kind": "dir", "size": 4096, "owner": "app", "group": "app", "mode": "0755"},
+            "entries": ["/srv/apps/myapp/conf/a.yml"], "truncated": true, "would": "remove",
+            "would_refuse": {
+                "error": "helper", "kind": "conflict", "message": "/srv/apps/myapp/conf is not empty",
+                "data": {"reason": "not_empty"}
+            }
+        }));
+        assert!(
+            shown.contains(
+                "would remove dir /srv/apps/myapp/conf on box4 (4096 bytes, mode 0755, app:app)"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("  /srv/apps/myapp/conf/a.yml"), "{shown}");
+        assert!(
+            shown.contains("(the listing stops at the node's entry bound)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "would refuse: helper conflict not_empty: /srv/apps/myapp/conf is not empty"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("gone:"), "{shown}");
+        assert!(!shown.contains("WARNING"), "{shown}");
+
+        // Nothing at the path: one line, and nothing else.
+        let nothing = format_table_value_raw(&serde_json::json!({
+            "node": "box4", "path": "/srv/apps/myapp/conf/x.yml", "kind": "file",
+            "exists": false, "would": "nothing"
+        }));
+        assert_eq!(
+            nothing,
+            "would do nothing: nothing is at file /srv/apps/myapp/conf/x.yml on box4\n"
+        );
+
+        // A tree preflight carries the dry run's counts instead of a listing,
+        // and a target that never resolved carries no node.
+        let tree = format_table_value_raw(&serde_json::json!({
+            "path": "conf", "kind": "dir", "exists": true,
+            "before": {"kind": "dir", "size": 4096, "owner": "app", "group": "app", "mode": "0755"},
+            "bytes": 3456, "entry_count": 12, "would": "remove"
+        }));
+        assert!(
+            tree.starts_with(
+                "would remove dir conf (4096 bytes, mode 0755, app:app), 12 entries beneath it, 3456 bytes"
+            ),
+            "{tree}"
+        );
     }
 
     #[test]
@@ -3214,6 +3716,76 @@ mod tests {
         assert!(!shown.contains('\u{1b}'), "{shown}");
         let empty = serde_json::json!({"checks": [], "errors": []});
         assert!(format_table_value_raw(&empty).contains("no running containers"));
+    }
+
+    /// `hlctrl job-status`: one row per job, and docker's never-finished
+    /// timestamp shown as `-` rather than a wall of zeroes. An empty listing is
+    /// said in words, because a project with no jobs is not an error.
+    #[test]
+    fn the_job_table_lists_each_job_and_its_exit_code() {
+        let v = serde_json::json!({
+            "node": "box4", "project": "myapp",
+            "jobs": [
+                {"job_id": "0123456789abcdef",
+                 "container": "myapp-app-job-0123456789abcdef",
+                 "service": "app", "state": "exited", "exit_code": 3,
+                 "started_at": "2026-11-16T10:00:00Z",
+                 "finished_at": "2026-11-16T10:05:00Z", "oom_killed": false},
+                {"job_id": "aabbccddeeff0011",
+                 "container": "myapp-app-job-aabbccddeeff0011",
+                 "service": "app", "state": "running", "exit_code": 0,
+                 "started_at": "2026-11-16T11:00:00Z",
+                 "finished_at": "0001-01-01T00:00:00Z", "oom_killed": false},
+            ],
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(raw.contains("2 jobs of myapp on box4"), "{raw}");
+        assert!(raw.contains("myapp-app-job-0123456789abcdef"), "{raw}");
+        assert!(raw.contains("exited"), "{raw}");
+        assert!(raw.contains(" 3 "), "{raw}");
+        assert!(raw.contains("2026-11-16T10:05:00Z"), "{raw}");
+        // The running job has no finish time, and its zeroes are not shown.
+        assert!(!raw.contains("0001-01-01"), "{raw}");
+        assert!(raw.contains("running"), "{raw}");
+
+        let none = serde_json::json!({"node": "box4", "project": "myapp", "jobs": []});
+        let raw = format_table_value_raw(&none);
+        assert!(raw.contains("no jobs of myapp on box4"), "{raw}");
+    }
+
+    /// `hlctrl job-remove`: what went, and what the read-back said. A container
+    /// the node still lists is called out, and an unread list is not the same
+    /// as a confirmed removal.
+    #[test]
+    fn the_job_removal_line_says_what_the_read_back_found() {
+        let removal = |exists: serde_json::Value| {
+            serde_json::json!({
+                "node": "box4", "project": "myapp", "service": "app",
+                "job_id": "0123456789abcdef",
+                "container": "myapp-app-job-0123456789abcdef",
+                "removed": true, "exists": exists,
+            })
+        };
+        let gone = format_table_value_raw(&removal(serde_json::json!(false)));
+        assert!(
+            gone.contains(
+                "removed job 0123456789abcdef (myapp-app-job-0123456789abcdef) of myapp on box4"
+            ),
+            "{gone}"
+        );
+        assert!(gone.contains("gone: the node no longer lists it"), "{gone}");
+
+        let still = format_table_value_raw(&removal(serde_json::json!(true)));
+        assert!(
+            still.contains("WARNING: the node still lists it"),
+            "{still}"
+        );
+
+        let unread = format_table_value_raw(&removal(serde_json::Value::Null));
+        assert!(
+            unread.contains("the node's container list could not be read back"),
+            "{unread}"
+        );
     }
     // ── CT-1 regression: TUI failure contributes to exit code ─────────────────
 
@@ -5168,6 +5740,101 @@ mod tests {
         // An empty docker listing (it carries `truncated`) says so per node.
         let none = serde_json::json!({"node": "box4", "truncated": false, "volumes": []});
         assert_eq!(format_table_value(&none), "box4: (no volumes)\n");
+    }
+
+    /// A volume-removal preflight (`hlctrl docker-volume-remove --preflight`)
+    /// renders the row as the node lists it, what the call would do, and the
+    /// refusal the real call would answer with. It has no post-state line.
+    #[test]
+    fn a_volume_removal_preflight_renders_what_it_would_do() {
+        let ok = format_table_value(&serde_json::json!({
+            "node": "box4", "name": "web_old", "project": "web", "driver": "local",
+            "compose_volume": "data", "containers": [], "containers_truncated": false,
+            "orphan": true, "would": "remove"
+        }));
+        assert!(
+            ok.contains("volume web_old (project web) on box4, driver local, compose volume data"),
+            "{ok}"
+        );
+        assert!(ok.contains("no container mounts it"), "{ok}");
+        assert!(ok.contains("would remove it"), "{ok}");
+        assert!(!ok.contains("gone:"), "{ok}");
+
+        let refused = format_table_value(&serde_json::json!({
+            "node": "box4", "name": "web_data", "project": "web", "driver": "local",
+            "size": "1.2GB",
+            "containers": [{"container": "web\u{1b}[31m-1", "running": true}],
+            "containers_truncated": true, "orphan": false, "would": "refuse",
+            "would_refuse": {
+                "error": "helper", "kind": "conflict",
+                "message": "volume web_data is referenced by containers (web-1)",
+                "data": {"reason": "in_use", "target": "web_data"}
+            }
+        }));
+        assert!(refused.contains("1.2GB"), "{refused}");
+        assert!(refused.contains("mounted by 1:"), "{refused}");
+        assert!(
+            refused.contains("more containers reference it than were listed"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("would refuse: helper conflict in_use: volume web_data is"),
+            "{refused}"
+        );
+        assert!(
+            !refused.chars().any(|c| c.is_control() && c != '\n'),
+            "{refused:?}"
+        );
+    }
+
+    /// A secret-delete preflight (`hlctrl secret-delete --preflight`) renders
+    /// the file as the node's stat reported it, the env file's key names, and
+    /// what the delete would do. Nothing of a value is anywhere in it.
+    #[test]
+    fn a_secret_delete_preflight_renders_what_it_would_do() {
+        let remove = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "app.env", "key": "B",
+            "path": "/srv/apps/myapp/secrets/app.env", "exists": true,
+            "kind": "file", "size": 24, "keys": ["A", "B"], "key_present": true,
+            "keys_removed": ["B"], "would": "remove"
+        }));
+        assert!(
+            remove.contains("secret /srv/apps/myapp/secrets/app.env on box4"),
+            "{remove}"
+        );
+        assert!(remove.contains("file, 24 bytes"), "{remove}");
+        assert!(remove.contains("keys: A, B"), "{remove}");
+        assert!(remove.contains("would remove key B"), "{remove}");
+        assert!(!remove.contains("gone:"), "{remove}");
+
+        let absent = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "gone",
+            "path": "/srv/apps/myapp/secrets/gone", "exists": false,
+            "would": "nothing"
+        }));
+        assert!(
+            absent.contains("would do nothing: the secret is not there"),
+            "{absent}"
+        );
+
+        let refused = format_table_value(&serde_json::json!({
+            "node": "box4", "service": "myapp", "name": "link",
+            "path": "/srv/apps/myapp/secrets/link", "exists": true, "kind": "symlink",
+            "size": 7, "would": "refuse",
+            "would_refuse": {
+                "error": "denied",
+                "message": "a path component is a symlink",
+                "data": {"rule": "symlink", "target": "/srv/apps/myapp/secrets/link"}
+            }
+        }));
+        assert!(
+            refused.contains("would refuse: denied symlink: a path component is a symlink"),
+            "{refused}"
+        );
+        assert!(
+            !refused.chars().any(|c| c.is_control() && c != '\n'),
+            "{refused:?}"
+        );
     }
 
     #[test]

@@ -319,6 +319,8 @@ mod tests {
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::{ErrorKind, HelperError};
 
+    use crate::verify::PostState;
+
     /// A helper whose node policy has one root, `data` at `/srv/data`.
     fn helper() -> FakeHelper {
         let h = FakeHelper::new();
@@ -559,5 +561,98 @@ mod tests {
             h.calls_of(Method::BtrfsSnapshotDelete)[0].params,
             serde_json::json!({"role": "admin", "snapshot": pref("web/.snapshots/pre-web-20240101T000000")})
         );
+    }
+
+    // ---- the read-back after a snapshot destroy ----------------------------
+    //
+    // The destroy says the node ran it; the subvolume's snapshot list after it
+    // says whether it is gone. Both callers get the same answer, from here.
+
+    const SNAPSHOT: &str = "/srv/data/web/.snapshots/pre-web-20240101T000000";
+
+    /// A helper that destroys the snapshot and then answers the listing with
+    /// `rows`, or fails it when `rows` is `None`.
+    fn serve_destroy(h: &FakeHelper, rows: Option<Vec<BtrfsSnapshotRow>>) {
+        h.on::<BtrfsSnapshotDelete, _>(|p: BtrfsSnapshotDeleteParams| {
+            Ok(BtrfsDeleteResult {
+                deleted: p.snapshot,
+                subvolume_id: 301,
+                before: None,
+            })
+        });
+        match rows {
+            None => {
+                h.on::<BtrfsSnapshots, _>(|_| Err(HelperError::new(ErrorKind::Internal, "died")));
+            }
+            Some(rows) => {
+                h.on::<BtrfsSnapshots, _>(move |_| {
+                    Ok(BtrfsSnapshotsResult {
+                        snapshot_dir: true,
+                        snapshots: rows.clone(),
+                        other: 0,
+                        hidden: 0,
+                        unreadable: 0,
+                        truncated: false,
+                    })
+                });
+            }
+        }
+    }
+
+    fn row(name: &str) -> BtrfsSnapshotRow {
+        BtrfsSnapshotRow {
+            name: name.into(),
+            subvolume_id: 301,
+            uuid: "u-301".into(),
+            creation_time: None,
+        }
+    }
+
+    /// The list no longer shows the snapshot: `exists` is false, beside the
+    /// subvolume id the destroy returned.
+    #[tokio::test]
+    async fn a_destroyed_btrfs_snapshot_the_list_no_longer_shows_is_reported_gone() {
+        let h = helper();
+        serve_destroy(&h, Some(vec![]));
+        let (id, exists) = mgr(&h)
+            .destroy_snapshot_and_verify(&BtrfsSnapshotPath::parse(SNAPSHOT).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((id, exists), (301, PostState::There(false)));
+    }
+
+    /// The list still shows it after the destroy reported success:
+    /// `verify_failed`, naming the snapshot by the path the caller used.
+    #[tokio::test]
+    async fn a_btrfs_snapshot_still_listed_after_the_destroy_is_verify_failed() {
+        let h = helper();
+        serve_destroy(&h, Some(vec![row("pre-web-20240101T000000")]));
+        let e = mgr(&h)
+            .destroy_snapshot_and_verify(&BtrfsSnapshotPath::parse(SNAPSHOT).unwrap())
+            .await
+            .unwrap_err();
+        match &e {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains(SNAPSHOT), "{message}");
+                assert_eq!(data.get("what"), Some(&serde_json::json!("snapshot")));
+                assert_eq!(data.get("exists"), Some(&serde_json::json!(true)));
+                assert_eq!(data.get("snapshot"), Some(&serde_json::json!(SNAPSHOT)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(crate::error::envelope(&e)["error"], "verify_failed");
+    }
+
+    /// A listing the node could not answer is not the destroy's failure: the
+    /// destroy stands, its id is reported, and the read-back is null.
+    #[tokio::test]
+    async fn a_btrfs_listing_that_cannot_be_read_leaves_the_read_back_null() {
+        let h = helper();
+        serve_destroy(&h, None);
+        let (id, exists) = mgr(&h)
+            .destroy_snapshot_and_verify(&BtrfsSnapshotPath::parse(SNAPSHOT).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((id, exists), (301, PostState::Unknown));
     }
 }

@@ -17,7 +17,7 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::logs_result;
+use super::{ONEOFF_LABEL, logs_result};
 use crate::compose::project::ComposeProjectResolver;
 use crate::docker::parse;
 use crate::exec::{ChildStatus, ExecError};
@@ -67,7 +67,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
 case "$1" in
-ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *\"mounts\"*) cat "$T/fx/volume_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
+ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *\"mounts\"*) cat "$T/fx/volume_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *name=*) if [ -e "$T/fx/ps_none" ]; then exit 0; fi; n=; for a in "$@"; do case "$a" in name=*) n=${a#name=} ;; esac; done; printf '{"id":"@JOBID@","names":"%s","state":"exited","status":"Exited (0)","image":"nginx","ports":"","project":"web","service":"web","working_dir":"","config_files":"","created":"2024-05-01 10:20:30 +0200 CEST"}\n' "$n" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -88,6 +88,30 @@ exec)
   *' leak_split') printf 'pw=hunt'; sleep 0.3; printf 'er22 ok\n'; printf 'err hunter22\n' >&2; exit 0 ;;
   *) cat; exit 3 ;;
   esac ;;
+cp)
+  # A write (`cp -- - <id>:<dir>`) keeps the tar it was fed and puts it where
+  # a read will find it; a read (`cp -- <id>:<path> -`) serves that, or says
+  # what docker says when nothing is there. The fixtures that describe what was
+  # there before anything was written stop describing it after the write.
+  if [ "$3" = "-" ]; then
+    if [ -e "$T/fx/cp.fail" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
+    cat > "$T/fx/cp_in.bin"
+    if [ -e "$T/fx/cp_corrupt" ]; then cat "$T/fx/cp_corrupt" > "$T/fx/cp_out"; else cat "$T/fx/cp_in.bin" > "$T/fx/cp_out"; fi
+    rm -f "$T/fx/cp_tail" "$T/fx/cp_absent"
+    exit 0
+  fi
+  if [ -e "$T/fx/cp_in.bin" ] && [ -e "$T/fx/cp_readfail" ]; then echo 'Error: failure' >&2; exit 1; fi
+  if [ -e "$T/fx/cp_readall" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
+  if [ -e "$T/fx/cp_silent" ]; then exit 0; fi
+  if [ -e "$T/fx/cp_absent" ]; then cat "$T/fx/cp_absent" >&2; exit 1; fi
+  # The probe's read, dribbled: the first tar block's worth of bytes, a pause,
+  # then the rest in one full pipe read.
+  if [ -e "$T/fx/cp_tail" ]; then cat "$T/fx/cp_out"; sleep 0.3; dd if="$T/fx/cp_tail" bs=65536 2>/dev/null; exit 0; fi
+  if [ -e "$T/fx/cp_out" ]; then cat "$T/fx/cp_out"; exit 0; fi
+  # The container is resolved to an id before the probe runs, so a path that is
+  # not there is the daemon's own refusal, not the CLI's "No such container:path".
+  echo "Error response from daemon: Could not find the file ${3#*:} in container ${3%%:*}" >&2
+  exit 1 ;;
 image)
   case "$2" in
   inspect) case "$*" in *missing*) echo 'Error: No such image: missing' >&2; exit 1 ;; esac; cat "$T/fx/image.out" ;;
@@ -96,6 +120,7 @@ image)
   esac ;;
 system) case "$*" in *" -v "*) cat "$T/fx/df_v.out" ;; *) cat "$T/fx/df.out" ;; esac ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
+stop) if [ -e "$T/fx/stop.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; rm) if [ -e "$T/fx/volume_rm.fail" ]; then echo "Error response from daemon: remove x: volume is in use - [abc]" >&2; exit 1; fi ;; esac ;;
 network) case "$2" in
   ls) cat "$T/fx/network_ls.out" ;;
@@ -126,6 +151,12 @@ compose)
     *' leak') cat "$T/fx/leak.out"; printf 'e %s\n' "$(cat "$T/fx/leak.out")" >&2; exit 0 ;;
     *) printf 'out\n'; printf 'err\n' >&2; exit 4 ;;
     esac ;;
+  # A detached run answers with the container it started, the way
+  # `docker compose run -d` does, and says nothing of the job itself.
+  *" run -d "*)
+    if [ -e "$T/fx/run_d.fail" ]; then echo 'Error: no such image: nginx' >&2; exit 125; fi
+    n=; prev=; for a in "$@"; do if [ "$prev" = "--name" ]; then n=$a; fi; prev=$a; done
+    printf '%s\n' "$n" ;;
   *) printf '{"status":"ok"}\n'; if [ -e "$T/fx/run.out" ]; then cat "$T/fx/run.out"; cat "$T/fx/run.out" >&2; fi; secret; printf 'progress\n' >&2 ;;
   esac ;;
 esac
@@ -202,7 +233,8 @@ impl Fx {
         let r = root.display().to_string();
         let script = root.join("bin/docker");
         // Not `std::fs::write`: see `write_script` (ETXTBSY under parallel tests).
-        crate::exec::testing::write_script(&script, &SCRIPT.replace("@T@", &r));
+        let script_body = SCRIPT.replace("@T@", &r).replace("@JOBID@", &id('a'));
+        crate::exec::testing::write_script(&script, &script_body);
 
         let fx =
             |name: &str, body: String| std::fs::write(root.join("fx").join(name), body).unwrap();
@@ -3010,6 +3042,403 @@ fn oneshot_holds_the_project_lock_while_it_runs() {
     assert_eq!(held["key"]["kind"], "project");
     assert_eq!(held["mode"], "ex");
     assert_eq!(ok(&h.join().unwrap())["timed_out"], true);
+}
+
+// ---------------------------------------------------------------------------
+// compose.job_start
+// ---------------------------------------------------------------------------
+
+/// The detached `run` invocations among the fake docker's runs.
+fn job_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| {
+            r.argv[0] == "compose"
+                && r.argv.contains(&"run".to_string())
+                && r.argv.contains(&"-d".to_string())
+        })
+        .collect()
+}
+
+/// The `--name` a `compose.job_start` run was given.
+fn job_name(run: &Run) -> String {
+    let i = run.argv.iter().position(|a| a == "--name").expect("--name");
+    run.argv[i + 1].clone()
+}
+
+/// The `docker ps -a --filter label=…` rows the job cap counts: `jobs` job
+/// containers of project `web`, `others` of its containers that are not
+/// one-offs, and always one one-off whose name is not a job name.
+fn job_ps(fx: &Fx, jobs: usize, others: usize) {
+    let row = |names: &str, oneoff: &str| {
+        format!(
+            r#"{{"names":"{names}","image":"nginx","service":"web","oneoff":"{oneoff}","config_hash":"h"}}"#
+        )
+    };
+    let mut body = String::new();
+    for i in 0..jobs {
+        body.push_str(&row(&format!("web-web-job-{i:016x}"), "True"));
+        body.push('\n');
+    }
+    for i in 0..others {
+        body.push_str(&row(&format!("web-web-{}", i + 1), "False"));
+        body.push('\n');
+    }
+    body.push_str(&row("web-web-run-1", "True"));
+    body.push('\n');
+    std::fs::write(fx.path("fx/hash_ps.out"), body).unwrap();
+}
+
+/// The argv is `compose.oneshot`'s with `-d` where the one-shot has `--rm`,
+/// the container is named by the helper, the call carries none of the job's
+/// output, and nothing is removed.
+#[test]
+fn job_start_runs_the_service_detached_and_names_the_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let (out, err, r) = fx.call_in(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id", "--", "-u"],
+               "user": "www-data", "workdir": "/app"}),
+        None,
+    );
+    assert!(out.is_empty() && err.is_empty(), "{out:?} {err:?}");
+    let runs = job_runs(&fx);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let name = job_name(&runs[0]);
+    // The name is the one `docker.container_remove` (kind `job`) removes.
+    assert!(super::is_job_name(&name, "web", "web"), "{name}");
+    let id = name.strip_prefix("web-web-job-").expect(&name).to_string();
+    assert_eq!(id.len(), 16, "{name}");
+    assert_eq!(
+        ok(&r),
+        &json!({"job_id": id, "container": name, "project": "web", "service": "web"}),
+        "{r}"
+    );
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "-d",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &name,
+        "-u",
+        "www-data",
+        "-w",
+        "/app",
+        "--",
+        "web",
+        "id",
+        "--",
+        "-u",
+    ]));
+    assert_eq!(runs[0].argv, want);
+    assert_eq!(runs[0].cwd, fx.path("apps/web").display().to_string());
+    // The config was rendered and judged first; nothing else ran, and the
+    // container is left where it is.
+    assert!(
+        fx.runs()
+            .iter()
+            .any(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "rm"));
+
+    fx.clear_log();
+    let (_, _, r) = fx.call_in(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["true"]}),
+        None,
+    );
+    let runs = job_runs(&fx);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    // A second job is a second container, with a name of its own.
+    let name2 = job_name(run);
+    assert_ne!(name2, name);
+    let id2 = name2
+        .strip_prefix("web-web-job-")
+        .expect(&name2)
+        .to_string();
+    assert_eq!(ok(&r)["job_id"], id2.as_str(), "{r}");
+    assert_ne!(ok(&r)["job_id"], id.as_str(), "{r}");
+    let mut want = oneshot_prefix();
+    want.extend(strs(&[
+        "run",
+        "-d",
+        "--no-deps",
+        "-T",
+        "--pull",
+        "never",
+        "--name",
+        &name2,
+        "--",
+        "web",
+        "true",
+    ]));
+    assert_eq!(run.argv, want);
+    // No `--rm` anywhere: the container stays so its logs can be read.
+    assert!(!run.argv.iter().any(|a| a == "--rm"), "{run:?}");
+    let at = |w: &str| run.argv.iter().position(|a| a == w).unwrap();
+    let before_service = &run.argv[at("run")..at("--")];
+    for flag in [
+        "-v",
+        "--volume",
+        "-p",
+        "--publish",
+        "-P",
+        "--service-ports",
+        "--cap-add",
+        "--entrypoint",
+        "--build",
+        "-l",
+        "--label",
+        "-e",
+        "--env",
+        "--env-file",
+        "-t",
+        "--tty",
+        "--privileged",
+        "-i",
+        "--rm",
+    ] {
+        assert!(
+            !before_service.iter().any(|a| a == flag),
+            "{flag} in {run:?}"
+        );
+    }
+}
+
+#[test]
+fn job_start_refuses_bad_input_before_anything_runs() {
+    let Some(fx) = Fx::new() else { return };
+    let many: Vec<String> = (0..65).map(|i| format!("a{i}")).collect();
+    for params in [
+        json!({"project": "web", "service": "web", "argv": []}),
+        json!({"project": "web", "service": "web", "argv": many}),
+        json!({"project": "web", "service": "web", "argv": ["a".repeat(4097)]}),
+        json!({"project": "web", "service": "web", "argv": [""]}),
+        json!({"project": "web", "service": "-web", "argv": ["x"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "user": "-u"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "workdir": "app"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "tty": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "stdin": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "env": ["A=1"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "volumes": ["/:/h"]}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "entrypoint": "sh"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "name": "n"}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "detach": true}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "rm": false}),
+        json!({"project": "web", "service": "web", "argv": ["x"], "timeout_secs": 5}),
+    ] {
+        fx.clear_log();
+        let r = fx.call("compose.job_start", params.clone());
+        assert_eq!(err_kind(&r), "schema", "{params}: {r}");
+        assert!(fx.runs().is_empty(), "{params}: docker ran");
+    }
+}
+
+#[test]
+fn job_start_of_an_unknown_project_or_service_is_not_found() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    for (project, service) in [("nope", "web"), ("web", "nope")] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.job_start",
+            json!({"project": project, "service": service, "argv": ["id"]}),
+        );
+        assert_eq!(err_kind(&r), "not_found", "{project}/{service}: {r}");
+        assert!(job_runs(&fx).is_empty(), "{project}/{service}");
+    }
+}
+
+/// At most [`JOB_MAX`] job containers per project, counted under the lock the
+/// start takes: the 17th is `conflict` (`too_many_jobs`) and runs nothing.
+/// Ordinary containers, and one-offs that are not job names, do not count.
+#[test]
+fn job_start_caps_a_project_at_its_job_containers() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let params = json!({"project": "web", "service": "web", "argv": ["true"]});
+    job_ps(&fx, 15, 20);
+    fx.clear_log();
+    let r = fx.call("compose.job_start", params.clone());
+    assert_eq!(ok(&r)["service"], "web", "{r}");
+    assert_eq!(job_runs(&fx).len(), 1, "{:?}", fx.runs());
+
+    job_ps(&fx, 16, 0);
+    fx.clear_log();
+    let r = fx.call("compose.job_start", params);
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "too_many_jobs");
+    assert_eq!(r["error"]["data"]["target"], "web");
+    assert!(job_runs(&fx).is_empty(), "{:?}", fx.runs());
+}
+
+/// A tenant starts a job only in its own projects.
+#[test]
+fn job_start_confines_a_tenant_to_its_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    for role in [tenant(&["other"], true), tenant(&[], true)] {
+        fx.clear_log();
+        let (_, _, r) = fx.call_in("compose.job_start", as_role(params.clone(), &role), None);
+        assert_eq!(err_kind(&r), "denied", "{role}: {r}");
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+        assert_eq!(r["error"]["data"]["target"], "web");
+        assert!(fx.runs().is_empty(), "{role}: {:?}", fx.runs());
+    }
+    for role in [tenant(&["web"], false), admin()] {
+        let (_, _, r) = fx.call_in("compose.job_start", as_role(params.clone(), &role), None);
+        assert!(r.get("result").is_some(), "{role}: {r}");
+    }
+}
+
+/// The same bind and capability checks `compose.oneshot` makes: a tenant is
+/// refused the render, an admin is not, and a tenant whose allowance admits
+/// a privileged service but not `exec_privileged` is refused the job.
+#[test]
+fn job_start_with_a_bad_bind_or_capability_runs_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    fx.set_config(config_json(&root, "/etc"));
+    let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(r["error"]["data"]["violations"][0]["rule"], "not_allowed");
+    assert!(job_runs(&fx).is_empty());
+    // The admin runs it.
+    let r = fx.call_as("compose.job_start", params.clone(), &admin());
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(job_runs(&fx).len(), 1);
+
+    fx.clear_log();
+    let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+    cfg["services"]["web"]["privileged"] = json!(true);
+    fx.set_config(cfg.to_string());
+    let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(
+        r["error"]["data"]["violations"][0]["rule"],
+        "capability:privileged"
+    );
+    assert!(job_runs(&fx).is_empty());
+    // A tenant whose allowance names `privileged` is past the check (and
+    // then refused the job in a privileged service, which it was not
+    // granted).
+    let holder = tenant_holding(&["web"], json!({"privileged": true}));
+    let r = fx.call_as("compose.job_start", params, &holder);
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+    assert!(job_runs(&fx).is_empty());
+}
+
+/// A privileged service, or one on the host's network, is still a privileged
+/// container for a job: the same roles that `compose.oneshot` admits are
+/// admitted here, and a job records no baseline either way.
+#[test]
+fn job_start_of_a_privileged_service_follows_the_role() {
+    let cases: [(Value, &str, Value); 3] = [
+        (json!({"privileged": true}), "privileged", json!(true)),
+        (json!({"host_network": true}), "network_mode", json!("host")),
+        (
+            json!({"privileged": true}),
+            "post_start",
+            json!([{"command": ["true"], "privileged": true}]),
+        ),
+    ];
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    for (field, key, value) in cases {
+        let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
+        cfg["services"]["web"][key] = value;
+        fx.set_config(cfg.to_string());
+        let holds = |exec_privileged: bool| {
+            tenant_allowance(
+                &["web"],
+                json!({"all": field.clone(), "exec_privileged": exec_privileged}),
+            )
+        };
+        fx.clear_log();
+        let r = fx.call_as("compose.job_start", params.clone(), &web_tenant());
+        assert_eq!(err_kind(&r), "bind_denied", "{key}: {r}");
+        assert!(job_runs(&fx).is_empty());
+        let r = fx.call_as("compose.job_start", params.clone(), &holds(false));
+        assert_eq!(err_kind(&r), "denied", "{key}: {r}");
+        assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+        assert!(job_runs(&fx).is_empty());
+        for role in [holds(true), admin()] {
+            let r = fx.call_as("compose.job_start", params.clone(), &role);
+            assert!(r.get("result").is_some(), "{key} {role}: {r}");
+            assert!(fx.record().is_none(), "{key} {role}: a job left a record");
+        }
+    }
+}
+
+/// The run is checked: a `docker compose run -d` that answers with success
+/// and leaves no container of the name the helper gave is an internal error,
+/// not a job that was started.
+#[test]
+fn job_start_reports_a_run_that_left_no_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/ps_none"), "").unwrap();
+    let r = fx.call(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "job_not_found");
+    let name = job_name(&job_runs(&fx)[0]);
+    assert_eq!(r["error"]["data"]["target"], name.as_str(), "{r}");
+}
+
+/// Compose's own refusal is `command_failed` with its stderr; the container
+/// is not looked for, because there is none.
+#[test]
+fn job_start_reports_what_compose_refuses() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/run_d.fail"), "").unwrap();
+    let r = fx.call(
+        "compose.job_start",
+        json!({"project": "web", "service": "web", "argv": ["id"]}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        r["error"]["data"]["stderr"], "Error: no such image: nginx\n",
+        "{r}"
+    );
+    assert!(
+        fx.runs()
+            .iter()
+            .all(|r| !r.argv.iter().any(|a| a.starts_with("name="))),
+        "{:?}",
+        fx.runs()
+    );
 }
 
 #[test]
@@ -7544,4 +7973,1196 @@ fn compose_drift_is_scoped_to_a_tenants_projects() {
         &tenant(&["web"], false),
     );
     assert!(r.get("error").is_none(), "{r}");
+}
+
+// ---------------------------------------------------------------------------
+// docker.container_remove
+// ---------------------------------------------------------------------------
+
+/// A job container's name: project `web`, service `web`, 16 lowercase hex.
+const JOB: &str = "web-web-job-0123456789abcdef";
+
+/// A running job container of the same service.
+const JOB_RUN: &str = "web-web-job-0000000000000000";
+
+/// Containers for `docker.container_remove`, and the project's rendered
+/// services (`web 1111`): `web` is still in the config, `old` is not.
+///
+/// - `web-web-1` (running): service `web`, still rendered;
+/// - `web-old-1` (stopped): service `old`, gone from the config;
+/// - [`JOB`] (stopped) and [`JOB_RUN`] (running): one-offs of service `web`;
+/// - `web-web-job-0123456789ABCDEF`: a name that only looks like a job;
+/// - `web-old-job-0123456789abcdef`: the job name of another service;
+/// - `loose-1`: no compose labels at all.
+fn container_remove_fixture(fx: &Fx) {
+    let row = |i: char, name: &str, state: &str, project: &str, service: &str| {
+        format!(
+            r#"{{"id":"{i64}","names":"{name}","state":"{state}","status":"Up","image":"nginx","ports":"","project":"{project}","service":"{service}","working_dir":"","config_files":""}}"#,
+            i64 = id(i)
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        row('a', "web-web-1", "running", "web", "web")
+            + &row('c', "web-old-1", "exited", "web", "old")
+            + &row('d', JOB, "exited", "web", "web")
+            + &row('e', JOB_RUN, "running", "web", "web")
+            + &row('f', "web-web-job-0123456789ABCDEF", "exited", "web", "web")
+            + &row('9', "web-old-job-0123456789abcdef", "exited", "web", "web")
+            + &row('7', "loose-1", "exited", "", ""),
+    )
+    .unwrap();
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\n").unwrap();
+}
+
+/// The inspect of a container whose `com.docker.compose.oneoff` label is
+/// `oneoff` (absent when empty).
+fn oneoff_inspect(fx: &Fx, oneoff: &str) {
+    let mut line = json!({
+        "id": id('d'),
+        "name": format!("/{JOB}"),
+        "image": "sha256:1",
+        "config_image": "nginx",
+        "state": "exited",
+        "pid": 0,
+        "privileged": false,
+        "pid_mode": "",
+        "network_mode": "bridge",
+        "cap_add": Value::Null,
+        "devices": Value::Null,
+        "mounts": [],
+        "labels": {
+            "com.docker.compose.project": "web",
+            "com.docker.compose.service": "web",
+        }
+    });
+    if !oneoff.is_empty() {
+        line["labels"]
+            .as_object_mut()
+            .unwrap()
+            .insert(ONEOFF_LABEL.to_string(), json!(oneoff));
+    }
+    std::fs::write(fx.path("fx/inspect.out"), format!("{line}\n")).unwrap();
+}
+
+/// The `docker rm` and `docker stop` runs, in the order docker ran them.
+fn container_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.argv.first().map(String::as_str),
+                Some("rm") | Some("stop")
+            )
+        })
+        .collect()
+}
+
+/// The argv of every `docker rm` and `docker stop`, as one list for asserting.
+fn container_argv(fx: &Fx) -> Vec<Vec<String>> {
+    container_runs(fx).into_iter().map(|r| r.argv).collect()
+}
+
+#[test]
+fn container_remove_removes_an_orphan_by_its_resolved_id() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "container": "web-old-1",
+            "id": id('c'),
+            "project": "web",
+            "service": "old",
+            "removed": true,
+        }),
+        "{r}"
+    );
+    // The id the helper resolved, and nothing else: no force, no volumes.
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('c')])]);
+}
+
+#[test]
+fn container_remove_refuses_a_service_the_config_still_renders() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    // `web` is in the render, so its container is the project's own.
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-web-1", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_orphan");
+    assert_eq!(r["error"]["data"]["target"], "web-web-1");
+    // A container with no compose labels belongs to no project's config.
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "loose-1", "kind": "orphan"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_orphan");
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_removes_a_finished_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "container": JOB,
+            "id": id('d'),
+            "project": "web",
+            "service": "web",
+            "removed": true,
+        }),
+        "{r}"
+    );
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('d')])]);
+}
+
+#[test]
+fn container_remove_refuses_what_is_not_a_job() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    // A plain container of the project: docker does not call it a one-off.
+    oneoff_inspect(&fx, "False");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-web-1", "kind": "job"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    // A one-off whose name is not the job name of its own service.
+    oneoff_inspect(&fx, "True");
+    for name in [
+        "web-web-job-0123456789ABCDEF",
+        "web-old-job-0123456789abcdef",
+        "web-web-1",
+        "loose-1",
+    ] {
+        let r = fx.call(
+            "docker.container_remove",
+            json!({"container": name, "kind": "job"}),
+        );
+        assert_eq!(r["error"]["data"]["reason"], "not_a_job", "{name}");
+    }
+    // The name is the job name, but docker does not call it a one-off.
+    oneoff_inspect(&fx, "False");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    // No label at all.
+    oneoff_inspect(&fx, "");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB, "kind": "job"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "not_a_job");
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_refuses_a_running_container_without_stop() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job"}),
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "running");
+    assert_eq!(r["error"]["data"]["target"], JOB_RUN);
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_stops_a_running_container_before_removing_it() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job", "stop": true}),
+    );
+    assert_eq!(ok(&r)["removed"], true, "{r}");
+    assert_eq!(
+        container_argv(&fx),
+        vec![
+            strs(&["stop", "-t", "10", "--", &id('e')]),
+            strs(&["rm", "--", &id('e')]),
+        ]
+    );
+}
+
+#[test]
+fn container_remove_reports_a_failed_stop_and_removes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    oneoff_inspect(&fx, "True");
+    std::fs::write(fx.path("fx/stop.fail"), "").unwrap();
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": JOB_RUN, "kind": "job", "stop": true}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        container_argv(&fx),
+        vec![strs(&["stop", "-t", "10", "--", &id('e')])]
+    );
+}
+
+#[test]
+fn container_remove_reports_a_failed_removal() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    std::fs::write(fx.path("fx/rm.fail"), "").unwrap();
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(container_argv(&fx), vec![strs(&["rm", "--", &id('c')])]);
+}
+
+#[test]
+fn container_remove_checks_the_container_and_its_params() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    let r = fx.call(
+        "docker.container_remove",
+        json!({"container": "gone", "kind": "orphan"}),
+    );
+    assert_eq!(err_kind(&r), "not_found", "{r}");
+    // The newtype refuses what docker would not name, before docker runs.
+    for bad in ["web_*", "web/../x", "-x", "", "web web", "web?1"] {
+        let r = fx.call(
+            "docker.container_remove",
+            json!({"container": bad, "kind": "orphan"}),
+        );
+        assert_eq!(err_kind(&r), "schema", "{bad}");
+    }
+    // A kind outside the closed set, and an unknown member, are schema.
+    for params in [
+        json!({"container": "web-old-1", "kind": "whatever"}),
+        json!({"container": "web-old-1", "kind": "orphan", "force": true}),
+        json!({"container": "web-old-1"}),
+    ] {
+        let r = fx.call("docker.container_remove", params.clone());
+        assert_eq!(err_kind(&r), "schema", "{params}");
+    }
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn container_remove_scopes_a_tenant_to_its_projects_containers() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    container_remove_fixture(&fx);
+    for name in ["web-old-1", "loose-1"] {
+        let r = fx.call_as(
+            "docker.container_remove",
+            json!({"container": name, "kind": "orphan"}),
+            &tenant(&["other"], false),
+        );
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{name}");
+    }
+    assert!(container_runs(&fx).is_empty(), "nothing was removed");
+    let r = fx.call_as(
+        "docker.container_remove",
+        json!({"container": "web-old-1", "kind": "orphan"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(ok(&r)["removed"], true, "{r}");
+}
+
+// ---------------------------------------------------------------------------
+// docker.copy_in
+// ---------------------------------------------------------------------------
+
+use crate::docker::tar;
+use crate::proto::stream::Sha256Hex;
+
+/// The file every copy-in test uploads: distinctive bytes that must never
+/// reach an error, the argv log, or a result.
+const COPY_BODY: &[u8] = b"PAYLOAD-9d4f2c-copy-in\n";
+
+/// The digest of `bytes`, as the params and the result spell it.
+fn digest(bytes: &[u8]) -> String {
+    Sha256Hex::of(bytes).to_string()
+}
+
+/// Containers for `docker.copy_in`: `web-1` and `halted-1` in project `web`,
+/// `priv-1` in `web` and answered as privileged by `docker inspect`, `db-1`
+/// in project `db`.
+fn copy_fixture(fx: &Fx) {
+    let row = |i: char, name: &str, state: &str, project: &str| {
+        format!(
+            r#"{{"id":"{i64}","names":"{name}","state":"{state}","status":"Up","image":"nginx","ports":"","project":"{project}","service":"web","working_dir":"","config_files":""}}"#,
+            i64 = id(i)
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        row('a', "web-1", "running", "web")
+            + &row('b', "priv-1", "running", "web")
+            + &row('c', "db-1", "running", "db")
+            + &row('d', "halted-1", "exited", "web"),
+    )
+    .unwrap();
+}
+
+/// The params of a copy-in of `body`: they declare the stream exactly, which
+/// is what the op holds the bytes to.
+fn copy_params(container: &str, path: &str, body: &[u8]) -> Value {
+    json!({
+        "container": container,
+        "path": path,
+        "size": body.len(),
+        "sha256": digest(body),
+    })
+}
+
+/// [`copy_params`] with further members (`overwrite`, `mode`, `uid`, `gid`).
+fn copy_params_with(container: &str, path: &str, body: &[u8], extra: Value) -> Value {
+    let mut p = copy_params(container, path, body);
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// One copy-in call: the params, then `body` as stream 0.
+fn copy_in(fx: &Fx, params: Value, body: &[u8]) -> Value {
+    fx.call_in("docker.copy_in", params, Some(body)).2
+}
+
+/// As [`copy_in`], as `role`.
+fn copy_in_as(fx: &Fx, params: Value, role: &Value, body: &[u8]) -> Value {
+    copy_in(fx, as_role(params, role), body)
+}
+
+/// The `docker cp` invocations, in the order docker ran them.
+fn copy_argv(fx: &Fx) -> Vec<Vec<String>> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| r.argv.first().map(String::as_str) == Some("cp"))
+        .map(|r| r.argv)
+        .collect()
+}
+
+/// The probe, the write and the read-back of `path`, as the argv they are.
+fn copy_cps(path: &str, id: &str) -> Vec<Vec<String>> {
+    // The write goes to the directory that holds the path; a file at the root
+    // of the container has `/` for one.
+    let dir = path.rsplit_once('/').unwrap().0;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    vec![
+        strs(&["cp", "--", &format!("{id}:{path}"), "-"]),
+        strs(&["cp", "--", "-", &format!("{id}:{dir}")]),
+        strs(&["cp", "--", &format!("{id}:{path}"), "-"]),
+    ]
+}
+
+/// The tar the fake docker serves for a path that already exists.
+fn existing(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_out"), archive).unwrap();
+}
+
+/// The tar the fake docker serves once something has been written, whatever
+/// was written: a container that did not keep the file.
+fn read_back_differs(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_corrupt"), archive).unwrap();
+}
+
+/// The fake docker fails every read-back, having taken the write.
+fn read_back_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_readfail"), "").unwrap();
+}
+
+/// The fake docker fails every write.
+fn write_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp.fail"), "").unwrap();
+}
+
+/// The fake docker fails every read, the probe's included, and does not say
+/// the path is missing while it does.
+fn every_read_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_readall"), "").unwrap();
+}
+
+/// The fake docker answers every read with success and no bytes at all.
+fn read_returns_nothing(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_silent"), "").unwrap();
+}
+
+/// The fake docker fails every read with `line`, so a test can put one of
+/// docker's own wordings on the wire.
+fn read_fails_with(fx: &Fx, line: &str) {
+    std::fs::write(fx.path("fx/cp_absent"), format!("{line}\n")).unwrap();
+}
+
+/// The fake docker dribbles the probe's read: the first 256 bytes of
+/// `archive` — less than a tar block, so no header yet — a pause, then the
+/// rest in one read of a full pipe.
+fn read_dribbles(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_out"), &archive[..256]).unwrap();
+    std::fs::write(fx.path("fx/cp_tail"), &archive[256..]).unwrap();
+}
+
+/// The bytes the fake docker was fed on the write's stdin.
+fn uploaded(fx: &Fx) -> Vec<u8> {
+    std::fs::read(fx.path("fx/cp_in.bin")).expect("the write ran")
+}
+
+/// A one-block ustar header for `name` and `typeflag`, checksummed, and the
+/// zero blocks that end the archive: what a tar of a directory or a link
+/// starts with, whose payload is nothing.
+fn header(name: &str, typeflag: u8) -> Vec<u8> {
+    let mut b = [0u8; 512];
+    b[..name.len()].copy_from_slice(name.as_bytes());
+    b[100..108].copy_from_slice(b"0000644\0");
+    b[108..116].copy_from_slice(b"0000000\0");
+    b[116..124].copy_from_slice(b"0000000\0");
+    b[124..136].copy_from_slice(b"00000000000\0");
+    b[136..148].copy_from_slice(b"00000000000\0");
+    b[156] = typeflag;
+    b[257..262].copy_from_slice(b"ustar");
+    b[263..265].copy_from_slice(b"00");
+    b[148..156].copy_from_slice(b"        ");
+    let sum: u32 = b.iter().map(|x| u32::from(*x)).sum();
+    b[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+    b[154] = 0;
+    b[155] = b' ';
+    let mut out = b.to_vec();
+    out.resize(3 * 512, 0);
+    out
+}
+
+/// The archive of a regular file already in the container.
+fn existing_file(name: &str, data: &[u8]) -> Vec<u8> {
+    tar::write_one(name, data, 0o600, 0, 0, 0).unwrap()
+}
+
+#[test]
+fn copy_in_writes_a_new_file_and_reads_it_back() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "path": "/etc/app.conf",
+            "size": COPY_BODY.len(),
+            "sha256": digest(COPY_BODY),
+            "verified": true,
+            "replaced": false,
+        }),
+        "{r}"
+    );
+    // Probe, write, read back. Each names the id the helper resolved, never
+    // the caller's name, and the write goes to the parent directory so the
+    // member name the tar carries is the file's own.
+    assert_eq!(copy_argv(&fx), copy_cps("/etc/app.conf", &id('a')));
+}
+
+#[test]
+fn copy_in_replaces_a_regular_file_only_when_told_to() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    existing(&fx, &existing_file("app.conf", b"what was there"));
+    // Without `overwrite` the file stands, and nothing is written.
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "exists");
+    assert_eq!(r["error"]["data"]["target"], "/etc/app.conf");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "the probe was all docker saw"
+    );
+    // With it, the file is replaced and the result says so.
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx).len(), 4, "the second call wrote");
+}
+
+#[test]
+fn copy_in_never_replaces_what_is_not_a_regular_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // A directory and a symlink are both "there, but not a file": the probe
+    // reads one header and stops, and nothing is written over either.
+    const DIR: u8 = b'5';
+    const SYMLINK: u8 = b'2';
+    for typeflag in [DIR, SYMLINK] {
+        fx.clear_log();
+        existing(&fx, &header("app.conf", typeflag));
+        let r = copy_in(
+            &fx,
+            copy_params_with(
+                "web-1",
+                "/etc/app.conf",
+                COPY_BODY,
+                json!({"overwrite": true}),
+            ),
+            COPY_BODY,
+        );
+        assert_eq!(err_kind(&r), "conflict", "{r}");
+        assert_eq!(r["error"]["data"]["reason"], "not_a_file");
+        assert_eq!(
+            copy_argv(&fx),
+            vec![strs(&[
+                "cp",
+                "--",
+                &format!("{}:/etc/app.conf", id('a')),
+                "-"
+            ])],
+            "nothing was written over the entry"
+        );
+    }
+}
+
+#[test]
+fn copy_in_probes_a_large_file_by_its_header_only() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // The probe needs one header, and the file behind it may be megabytes.
+    // The fake docker prints the lot; the helper stops it at the header, so
+    // the read neither runs to its cap nor holds the file in memory, and the
+    // write goes ahead over the file the header described.
+    let big = vec![b'x'; 256 * 1024];
+    existing(&fx, &existing_file("app.conf", &big));
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(
+        copy_argv(&fx).len(),
+        3,
+        "the probe, the write and the read-back"
+    );
+}
+
+#[test]
+fn copy_in_passes_on_what_docker_says_about_a_failing_probe() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // docker refused the read and said why, in its own words. They are the
+    // error, not a guess that the path is missing, and nothing is written.
+    every_read_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "nothing was written over a path docker would not read"
+    );
+}
+
+#[test]
+fn copy_in_never_reads_a_silent_probe_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // docker came back empty and happy. That is not "nothing is here": only
+    // its own not-found refusal says that, so the helper stops rather than
+    // write over whatever may be there.
+    read_returns_nothing(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "probe_failed", "{r}");
+    assert_eq!(copy_argv(&fx).len(), 1, "the probe was all docker saw");
+}
+
+#[test]
+fn copy_in_never_reads_an_unparsable_probe_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // Something came back, and it is not a tar header: the same rule says the
+    // helper does not decide from it that nothing is there.
+    existing(&fx, &vec![b'#'; 512]);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "unparsable_output", "{r}");
+    assert_eq!(copy_argv(&fx).len(), 1, "the probe was all docker saw");
+}
+
+#[test]
+fn copy_in_refuses_bytes_that_are_not_what_they_declared() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // Longer than the declared size, shorter than it, and the right length
+    // with the wrong content: one refusal, and docker never runs.
+    let short = &COPY_BODY[..4];
+    let mut other = COPY_BODY.to_vec();
+    other[0] = b'X';
+    for (what, declared, sent) in [
+        ("longer", copy_params("web-1", "/etc/a", short), COPY_BODY),
+        ("shorter", copy_params("web-1", "/etc/a", COPY_BODY), short),
+        (
+            "different",
+            copy_params("web-1", "/etc/a", COPY_BODY),
+            &other[..],
+        ),
+    ] {
+        fx.clear_log();
+        let r = copy_in(&fx, declared, sent);
+        assert_eq!(err_kind(&r), "conflict", "{what}: {r}");
+        assert_eq!(r["error"]["data"]["reason"], "checksum_mismatch", "{what}");
+        assert!(fx.runs().is_empty(), "{what}: docker ran anyway");
+    }
+}
+
+#[test]
+fn copy_in_needs_a_running_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("halted-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_running");
+    assert_eq!(r["error"]["data"]["target"], "halted-1");
+    assert!(
+        copy_argv(&fx).is_empty(),
+        "nothing was copied: {:?}",
+        copy_argv(&fx)
+    );
+    let r = copy_in(
+        &fx,
+        copy_params("nope", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "not_found", "{r}");
+    assert!(copy_argv(&fx).is_empty());
+}
+
+#[test]
+fn copy_in_scopes_a_tenant_to_its_own_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in_as(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx).len(), 3);
+    fx.clear_log();
+    let r = copy_in_as(
+        &fx,
+        copy_params("db-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    // The listing that named the container's project was all docker did: the
+    // refusal came before any copy.
+    assert!(copy_argv(&fx).is_empty(), "nothing was copied");
+}
+
+#[test]
+fn copy_in_into_a_privileged_container_follows_the_role() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in_as(
+        &fx,
+        copy_params("priv-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+    assert!(copy_argv(&fx).is_empty(), "nothing was written");
+    let r = copy_in_as(
+        &fx,
+        copy_params("priv-1", "/etc/app.conf", COPY_BODY),
+        &tenant(&["web"], true),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+}
+
+#[test]
+fn copy_in_refuses_a_basename_no_tar_header_holds() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let long = "/".to_string() + &"a".repeat(100);
+    let r = copy_in(&fx, copy_params("web-1", &long, COPY_BODY), COPY_BODY);
+    assert_eq!(err_kind(&r), "invalid_input", "{r}");
+    assert!(copy_argv(&fx).is_empty(), "nothing ran");
+    // One byte less fits the name field whole, and the file sits at the root.
+    let at_root = "/".to_string() + &"a".repeat(99);
+    let r = copy_in(&fx, copy_params("web-1", &at_root, COPY_BODY), COPY_BODY);
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx), copy_cps(at_root.as_str(), &id('a')));
+}
+
+#[test]
+fn copy_in_reports_a_write_it_cannot_confirm() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // The read-back fails: the op still answers, and `verified` is the whole
+    // of what it can say. The request's own digest names the file.
+    read_back_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "path": "/etc/app.conf",
+            "size": COPY_BODY.len(),
+            "sha256": digest(COPY_BODY),
+            "verified": false,
+            "replaced": false,
+        }),
+        "{r}"
+    );
+    // A read-back that is a different file is the same answer, with the
+    // digest the container actually holds.
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let other = b"something else entirely";
+    read_back_differs(&fx, &existing_file("app.conf", other));
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], false, "{r}");
+    assert_eq!(ok(&r)["sha256"], digest(other), "{r}");
+    assert_eq!(ok(&r)["size"], COPY_BODY.len() as u64, "{r}");
+}
+
+#[test]
+fn copy_in_carries_the_file_nowhere_but_the_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    write_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    let text = r.to_string();
+    assert!(
+        !text.contains("PAYLOAD-9d4f2c"),
+        "the response carried the file: {text}"
+    );
+    assert!(
+        !std::fs::read_to_string(fx.path("argv.log"))
+            .unwrap_or_default()
+            .contains("PAYLOAD-9d4f2c"),
+        "the argv log carried the file"
+    );
+    // And a read-back that differs reports a digest, never the bytes.
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_back_differs(&fx, &existing_file("app.conf", b"READBACK-7e1b-differs"));
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], false, "{r}");
+    let text = r.to_string();
+    assert!(
+        !text.contains("PAYLOAD-9d4f2c") && !text.contains("READBACK-7e1b"),
+        "the response carried a file: {text}"
+    );
+}
+
+#[test]
+fn copy_in_puts_the_mode_and_the_owner_in_the_header() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let params = copy_params_with(
+        "web-1",
+        "/etc/app.conf",
+        COPY_BODY,
+        json!({"mode": 0o640, "uid": 1001, "gid": 1002}),
+    );
+    let r = copy_in(&fx, params, COPY_BODY);
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!(entry.name, "app.conf", "the member is the basename");
+    assert_eq!(entry.mode, 0o640);
+    assert_eq!(entry.uid, 1001);
+    assert_eq!(entry.gid, 1002);
+    assert_eq!(entry.data, COPY_BODY);
+    // With none of them, the file is the helper's default: readable, root's.
+    let fx2 = Fx::new().unwrap();
+    if !fx2.locks_ok {
+        return;
+    }
+    copy_fixture(&fx2);
+    let r = copy_in(
+        &fx2,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx2)).unwrap();
+    assert_eq!(entry.mode, 0o644, "the helper's default mode");
+    assert_eq!((entry.uid, entry.gid), (0, 0));
+}
+
+/// "Nothing is at this path" is docker's to say, and it has said it more than
+/// one way across versions. The helper reads the absence only from those
+/// wordings: every other failure of the read stays an error, because writing
+/// over a path docker would not read is writing blind.
+#[test]
+fn copy_in_reads_dockers_own_words_for_a_missing_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    for wording in [
+        "Error response from daemon: Could not find the file /etc/app.conf in container web-1",
+        "Error: No such container:path: web-1:/etc/app.conf",
+    ] {
+        fx.clear_log();
+        read_fails_with(&fx, wording);
+        let r = copy_in(
+            &fx,
+            copy_params("web-1", "/etc/app.conf", COPY_BODY),
+            COPY_BODY,
+        );
+        assert_eq!(ok(&r)["replaced"], false, "{wording}: {r}");
+        assert_eq!(ok(&r)["verified"], true, "{wording}: {r}");
+        assert_eq!(
+            copy_argv(&fx).len(),
+            3,
+            "{wording}: the probe, the write and the read-back"
+        );
+    }
+}
+
+/// A `lstat …: no such file or directory` is the daemon's own stat failure, and
+/// it does not say which path it failed on: it can name a layer, a temporary
+/// file, or any other path the daemon was opening. Reading it as "nothing is at
+/// the path" would let the write replace whatever is really there without
+/// `overwrite`, so the failure stands and nothing is written.
+#[test]
+fn copy_in_never_reads_an_lstat_failure_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_fails_with(
+        &fx,
+        "Error response from daemon: lstat /var/lib/docker/overlay2/abc/merged/etc/app.conf: no such file or directory",
+    );
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "the probe was all docker saw: nothing was written over a path it would not read"
+    );
+}
+
+/// Overwriting a file keeps the mode and the owner the container already had,
+/// unless the request names its own. Replacing an app's 0600 file with a
+/// root-owned 0644 one is a change nobody asked for, and one the container
+/// would only have to undo.
+#[test]
+fn copy_in_keeps_the_replaced_files_mode_and_owner() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    existing(
+        &fx,
+        &tar::write_one("app.conf", b"what was there", 0o600, 1000, 1000, 0).unwrap(),
+    );
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!(entry.mode, 0o600, "the mode the container holds, not 0644");
+    assert_eq!(
+        (entry.uid, entry.gid),
+        (1000, 1000),
+        "and the owner it holds"
+    );
+    // A request that names them still decides.
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true, "mode": 0o640, "uid": 7, "gid": 8}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!((entry.mode, entry.uid, entry.gid), (0o640, 7, 8));
+}
+
+/// What is inherited is capped the way a requested mode is: the permission bits
+/// plus setgid, never setuid or sticky. Overwriting a setuid program with bytes
+/// this call chose would otherwise leave a setuid program made of those bytes,
+/// which is an escalation for a tenant and not what an overwrite means. A
+/// request that names its own mode still decides (the test above), and the
+/// request's own cap is the controller's (`files::attrs::Mode::parse`).
+#[test]
+fn copy_in_drops_setuid_and_sticky_from_an_inherited_mode() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    for (held, kept) in [
+        (0o4755, 0o755),  // setuid goes
+        (0o1777, 0o777),  // sticky goes
+        (0o2750, 0o2750), // setgid stays: a request may ask for it
+        (0o600, 0o600),   // an ordinary mode is untouched
+    ] {
+        fx.clear_log();
+        existing(
+            &fx,
+            &tar::write_one("app.conf", b"what was there", held, 1000, 1000, 0).unwrap(),
+        );
+        let r = copy_in(
+            &fx,
+            copy_params_with(
+                "web-1",
+                "/etc/app.conf",
+                COPY_BODY,
+                json!({"overwrite": true}),
+            ),
+            COPY_BODY,
+        );
+        assert_eq!(ok(&r)["replaced"], true, "{held:o}: {r}");
+        let entry = tar::read_one(&uploaded(&fx)).unwrap();
+        assert_eq!(entry.mode, kept, "the header inherits {held:o} as {kept:o}");
+        assert_eq!(
+            (entry.uid, entry.gid),
+            (1000, 1000),
+            "the owner is inherited whole"
+        );
+        assert_eq!(entry.data, COPY_BODY, "the bytes are the ones sent");
+    }
+}
+
+/// The probe stops at the header however the bytes arrive. A first read of
+/// less than a block, then a full pipe of the rest, is the case the capture
+/// limit has to leave room for: a limit of exactly one read refuses the second
+/// one, and the copy fails over a file docker had read without complaint.
+#[test]
+fn copy_in_stops_a_probe_that_dribbles_at_the_header() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_dribbles(&fx, &existing_file("app.conf", &vec![b'x'; 256 * 1024]));
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(
+        copy_argv(&fx).len(),
+        3,
+        "the probe, the write and the read-back"
+    );
 }

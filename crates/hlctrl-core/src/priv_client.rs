@@ -1651,6 +1651,95 @@ impl PrivClient {
         })
         .await
     }
+
+    /// `docker.container_remove`: remove one container the helper resolves
+    /// itself, and only when it turns out to be what `kind` says: an orphan
+    /// (its service is gone from the project's rendered config) or a finished
+    /// job (a compose one-off). `container` is a lookup key: the helper
+    /// resolves it against `docker ps -a` and only the full id it found
+    /// reaches docker. `stop` removes a running container, stopping it first;
+    /// without it a running container is a `conflict`. The container's volumes
+    /// are never removed.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found` (no such container); `denied`
+    /// (`tenant_scope`); `conflict` (reason `not_orphan`, `not_a_job`,
+    /// `running`, `changed`); `locked`.
+    pub async fn docker_container_remove(
+        &self,
+        container: &proto::docker_ops::ContainerRef,
+        kind: proto::docker_ops::ContainerRemoveKind,
+        stop: bool,
+        role: &Role,
+    ) -> Result<proto::docker_ops::ContainerRemoveResult, HlError> {
+        self.call::<proto::docker_ops::DockerContainerRemove>(
+            &proto::docker_ops::ContainerRemoveParams {
+                container: container.clone(),
+                kind,
+                stop,
+                role: role.clone(),
+            },
+        )
+        .await
+    }
+
+    /// `docker.copy_in`: one file into a running container, carried as the
+    /// call's input stream rather than in its params.
+    ///
+    /// `params` must declare `bytes` exactly — the same `size` and `sha256`
+    /// the helper checks the stream against — because the op declares its
+    /// stream in its params and the helper refuses a stream that is not what
+    /// it declares (`conflict`, reason `checksum_mismatch`) before docker
+    /// runs. `bytes` are never in the params, an error or a log line.
+    ///
+    /// # Errors
+    ///
+    /// As [`call_streaming`](Self::call_streaming): `not_found` (no such
+    /// container); `denied` (`tenant_scope`, `exec_into_privileged`);
+    /// `conflict` (reason `not_running`, `exists`, `not_a_file`, `changed`,
+    /// `checksum_mismatch`); `invalid_input` (a path or basename the
+    /// helper's grammar refuses); `schema` (a `size` past the op's stream
+    /// limit); `locked`.
+    pub async fn docker_copy_in(
+        &self,
+        params: &proto::docker_ops::CopyInParams,
+        bytes: &[u8],
+    ) -> Result<proto::docker_ops::CopyInResult, HlError> {
+        let mut input = bytes;
+        self.call_streaming::<proto::docker_ops::DockerCopyIn>(
+            params,
+            Some(&mut input),
+            &mut StreamBuffers::default(),
+        )
+        .await
+    }
+
+    /// `compose.job_start`: start one argv in a new, detached container of
+    /// one compose service and leave it (`docker compose run -d`), so a
+    /// long-running job outlives the call that started it. The reply names the
+    /// job; its output is not this call's.
+    ///
+    /// The project and the service are lookup keys this codebase resolved
+    /// itself, never a caller's string, and the container's name is the
+    /// helper's own (`<project>-<service>-job-<16 hex>`).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found` (no such project, or no such
+    /// service in the project's render); `denied` (`tenant_scope`,
+    /// `exec_into_privileged`); `conflict` (reason `too_many_jobs`, the
+    /// project's job containers at the cap); `invalid_input` (an argv element
+    /// the helper's grammar refuses); `locked`; `validation_failed` (compose
+    /// refused to render the project); `command_failed` (compose could not
+    /// start the container).
+    pub async fn compose_job_start(
+        &self,
+        params: &proto::docker_ops::ComposeJobStartParams,
+    ) -> Result<proto::docker_ops::JobStartResult, HlError> {
+        self.call::<proto::docker_ops::ComposeJobStart>(params)
+            .await
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -39,6 +39,11 @@ server's `shared` set (`server.yaml`); the owner changes both.
   `service`, and read its `kind`, `bindings` and `notes`: they say whether the path is a
   project directory, a directory a service binds, a dataset's mountpoint or something
   else, and what removing it would take with it.
+- A removal can be asked what it would do before it is made: `homelab_file_remove` with
+  `preflight: true` (`hlctrl file-remove --preflight`, `hlctrl dir-remove --preflight`)
+  answers with the target's state, what would go, and any refusal the real call would
+  give, and changes nothing. A dataset destroy has its own
+  `homelab_dataset_destroy_preflight`.
 - Everything on a node is done by the node helper as typed operations. There is no
   shell, no `docker` CLI and no way to run an arbitrary command on a host. Files are
   read and written with the file tools, compose is run with the compose tools, and
@@ -59,10 +64,10 @@ server's `shared` set (`server.yaml`); the owner changes both.
   runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
   `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
   destroy, sanoid changes, image prune, volume remove, helper update, compose baseline changes, project
-  rename and teardown, grant create, update, extend and
+  rename and teardown, job removal, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
-  something new outside the project (**compose-operations**), an exec or one-shot into a
-  privileged container, a call on the server's own project, a change of a policy root's
+  something new outside the project (**compose-operations**), an exec, copy-in or one-shot
+  into a privileged container, a call on the server's own project, a change of a policy root's
   own attributes, a change of a path no `allow_paths` entry covers (a host file outside
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
   create with a property a tenant could not set or of a dataset no `allow_datasets` entry
@@ -286,11 +291,23 @@ name, judged here.
 - `homelab_secret_delete` removes a whole secret file (`name`), or with `key` one key's
   line of an env file, after a `pre-` snapshot under the project lock; that snapshot is
   the only way back. Delete the delivery in the compose file first (or with it), then
-  recreate the service. A missing secret or key is `not_found`.
+  recreate the service. A missing secret or key is `not_found`. It reads the node
+  back and answers `exists` (`key_present` for a key): `false` once the node no
+  longer has the file, or the key, `null` when the listing failed, and the call
+  is `verify_failed` when the secret is somehow still there.
   - **Admin session:** every delete asks the user first by default (the owner's
     `approval.triggers.secret_delete`); nothing else needs setting up.
   - **Tenant (grant token):** a delete runs unasked inside the projects the grant
     covers, and is `forbidden_by_grant` anywhere else.
+- `preflight: true` on `homelab_secret_delete` (`hlctrl secret-delete --preflight`) says
+  what the delete would do and changes nothing: the file it resolves to, whether it is
+  there, its kind and size, and for a `key` the env file's key names and which one the
+  call would take. It asks nothing — no approval, no lock, no snapshot — and carries no
+  value, only path, kind, size and key names. A secret or key that is not there is
+  `would: "nothing"`, not an error; what the delete would refuse (a symlink, a directory,
+  a hardlinked file) is `would: "refuse"` with that error. Run it before a delete to
+  check a `key` names the line you mean, since the delete's `pre-` snapshot is the only
+  way back. A grant needs `secret.delete_preflight` on its rule to reach it.
 - **Admin session: check, then set, then wire.** Before `homelab_secret_set`, call
   `homelab_secret_check` with the same `op_ref`, and the `key` and `transform` you will
   set with. It resolves the reference with the server's 1Password account and answers
@@ -620,6 +637,22 @@ name, judged here.
     the link; what it points at is untouched.
   - **tenant:** not available (`forbidden_by_grant`): remove files one at a time and
     directories once they are empty.
+- **Preflight first, if you want to know before you act.** `preflight: true`
+  (`hlctrl file-remove --preflight`, `hlctrl dir-remove --preflight`, the tree as
+  `hlctrl dir-remove --recursive --preflight`) answers `{exists, before, entries?,
+  entry_count?, bytes?, would, would_refuse?}` from the same reads the removal makes,
+  and changes nothing: no lock, no snapshot, no changelog entry, and nothing is asked
+  of the admin. A refusal the removal would make comes back as `would_refuse` in an
+  `ok` result, so this is how you learn why a path would be refused without trying it;
+  `would` is `nothing` only when nothing is at the path. `read_sha256` is not compared:
+  a preflight never reads the content.
+  - **admin:** any path, the tree included.
+  - **tenant:** its own ops (`file.remove_preflight`, `dir.remove_preflight`) on its
+    projects; the tree preflight is not grantable, like the tree itself.
+- A removal reads the node back and answers `exists`: `false` once the node no
+  longer has the path, `null` when the re-stat itself failed (the removal still
+  succeeded). A path that is somehow still there is `verify_failed`, not a
+  result. Both callers get the same field, and `hlctrl file-remove` prints it.
 - Pass `reason` where the tool accepts it; it is recorded in the changelog.
   - **admin:** a reason is optional unless the server's policy asks for one.
   - **tenant:** every change needs a non-empty `reason` (`reason_required`).
@@ -627,8 +660,8 @@ name, judged here.
 ## compose-operations
 
 - What asks and what is refused depends on the caller. Before a compose-file write
-  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `rebuild` and
-  `homelab_compose_run`, the server renders the project (every profile enabled) and looks
+  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `rebuild`,
+  `homelab_compose_run` and `homelab_job_start`, the server renders the project (every profile enabled) and looks
   at what nothing set up yet: items outside the project that are not in its baseline and
   not in the server's `shared` set. `start` and `restart` run the containers that exist
   and deploy nothing new, so they ask nothing.
@@ -643,7 +676,9 @@ name, judged here.
     image tag, a port or a bind inside the project asks nothing, on a service with an
     elevated item or a `build:` section too: an item the baseline holds stays
     established for you whatever else the service's definition changes. A decline is final and
-    nothing runs or is written (`approval_declined`). A write to the root `.env`, an
+    nothing runs or is written (`approval_declined`); a prompt that went unanswered is held for
+    `homelab_approve` when your session lists it (`approval_required`), and final when it does
+    not. A write to the root `.env`, an
     `env_file`, an `include` or `extends` source is not checked when written: the next
     `up` asks about what it changed.
   - **tenant:** never asked. The same items are refused (`bind_denied`, with each item),
@@ -691,6 +726,34 @@ name, judged here.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered
   config, a service gated by `profiles:` included.
+- `homelab_compose_remove` `rm` narrows to what you named, for both callers (the
+  `homelab_compose_remove` tool and `hlctrl compose rm`): naming one service removes
+  that service's stopped containers only, naming a container removes its service's,
+  and naming the project removes the whole project's. An explicit `services` list
+  wins over that. `down` and `rmi` are per project and always were: they stop and
+  remove the project's containers (and, for `rmi`, its images), whatever the name you
+  gave matched. Every answer carries `target` — the project, how your name matched
+  (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
+  never a guess. A service the compose file no longer defines (an orphan container that
+  still carries its labels) is `not_found`: `homelab_service_remove` removes the
+  containers of a service the file no longer defines.
+- **Preflight first, if you want to know before you act.** `preflight: true` on
+  `homelab_compose_remove` (`hlctrl compose down|rm|rmi <service> --preflight`)
+  answers `{node, project, operation, target, containers, images?, networks?,
+  networks_omitted?, volumes, would_refuse?}` from the same reads the removal
+  makes, and changes nothing: no lock, no snapshot, no changelog entry, no compose
+  command, and nothing is asked of the admin. Each container says what the verb
+  would do to it — `remove`, `keep_running` (a running container an `rm` leaves
+  alone) or `stop_and_remove` — `images` is what `rmi` would remove, `networks`
+  what `down` and `rmi` would remove, and `volumes` says `kept`, because none of
+  the three verbs touches volumes. A refusal the removal would make comes back as
+  `would_refuse` in an `ok` result, so this is how you learn that a call would
+  meet `self_network`, or that an `rm` you narrowed has no containers at all,
+  without making it.
+  - **admin:** any project, and the project's networks.
+  - **tenant:** its own op (`compose.remove_preflight`) on its projects, and no
+    networks: its answer says `networks_omitted: "admin only"` instead, because
+    a project's networks are other projects' reach.
 - A failed compose command returns a generic failure; read `homelab_logs`,
   `homelab_status` and `homelab_inspect` for the cause. Render and bind errors come
   back with their reason. Host (journald) logs and older history are read with
@@ -707,7 +770,46 @@ name, judged here.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
-- Exec (`homelab_docker_exec`) and one-shots (`homelab_compose_run`) into a privileged
+- **Long-running work: `homelab_job_start`, never `nohup`/`&` through
+  `homelab_docker_exec`; read its output with `homelab_logs`.** A job is the
+  one-shot's detached form (`docker compose run -d`): the call ends once the
+  container has started and the job outlives it, so nothing is killed by a call
+  timeout and no shell needs to be backgrounded inside another container. The
+  container is **not** removed automatically: read what it wrote with
+  `homelab_logs` naming the `container` the start returns, its status with
+  `homelab_job_status` (`hlctrl job-status <service>`, which lists every job of
+  the project with its exit code), and remove it with `homelab_job_remove`
+  (`hlctrl job-remove <service> <job_id>`). A project holds
+  at most 16 job containers, running or not; past that a start runs nothing
+  (`conflict`, reason `too_many_jobs`), so remove a finished job before starting
+  another. Removing one is **not undoable**: its logs and exit status go with
+  the container, so read them first. Its volumes stay — a removal never takes a
+  volume — and a job that is still running is refused unless the call says
+  `stop`. Everything else is the one-shot's: the service definition is the
+  container, the image is never pulled, dependencies are not started, and the
+  project lock is held while the container is created. A node needs a helper
+  that serves `compose.job_start` (`homelab_helper_update`).
+- A file that belongs **inside** a running container (a config file, a script, a
+  public key) goes in with `homelab_docker_copy_in` (`hlctrl docker-copy-in`): the
+  bytes are the call's own payload (`content` for text, `content_base64` for
+  bytes, exactly one, at most 16 MiB), never a path on the node, and the helper
+  writes them with `docker cp` and reads them back to confirm them. **Never pass
+  file contents through `homelab_docker_exec`'s argv**: each element is at most
+  4096 bytes, the content sits in the container's process list, and nothing
+  checks that it arrived whole. A file already at `path` needs `overwrite`; a
+  directory or a symlink there is never replaced (`conflict`, reason
+  `not_a_file`). With no `mode` or `owner` the file that arrives keeps the mode
+  and owner the one it replaced had, so a secret file stays `0600` and stays the
+  app's; a new file is `0644` `0:0` unless you say otherwise. Nothing is written
+  when the call is refused. The write is not
+  undoable. The content is in no answer, audit record or changelog entry — only
+  the container, path, size and sha256 are. A container that took the write and
+  would not give the file back makes the call `verify_failed`, and the changelog
+  entry for it says `UNVERIFIED`: the file may be there, and re-reading it is on
+  you. A node needs a helper that serves
+  `docker.copy_in` (`homelab_helper_update`).
+- Exec (`homelab_docker_exec`), a copy-in (`homelab_docker_copy_in`) and
+  one-shots (`homelab_compose_run`) and jobs (`homelab_job_start`) into a privileged
   container or service (privileged mode, the host's pid or network namespace, a
   privileged capability, a device, a docker socket, a writable bind of a host system
   directory) depend on the caller. An operator session (admin) runs them; an exec into a
@@ -715,8 +817,8 @@ name, judged here.
   refused (`denied`, rule `exec_into_privileged`) unless its grant's allowance sets
   `exec_privileged`; ask the owner for it rather than working around it.
 - The MCP server's own project (`self_target`):
-  - **admin:** a compose operation, exec, one-shot, secret write or file change on it
-    asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
+  - **admin:** a compose operation, exec, copy-in, one-shot, secret write or file
+    change on it asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
     `rebuild`, `kill`, `rm`, `down`, `rmi`) that touches the server's own service is
     refused (`self_target`): a verb on the whole project (no `services`; `down` and `rmi`
     always are), one that names that service, or `up`, `start` or `rebuild` of a service
@@ -741,12 +843,15 @@ name, judged here.
   with `orphans_only` and `project`. `homelab_docker_volume_remove` (`hlctrl
   docker-volume-remove`) removes one by the name the listing shows, with `expect_project`
   guarding against a name that now belongs elsewhere. It is irreversible (the data is gone;
-  no snapshot covers a docker volume) and always asks the user. A volume that any container
+  no snapshot covers a docker volume) and asks the user before it removes anything; a
+  preflight asks nothing. A volume that any container
   mounts, running or stopped, is refused (`conflict`, reason `in_use`, naming the
   containers): there is no force. Remove those containers first (`homelab_compose_remove`
   `rm`), then the volume. The answer reads the node back: `exists` and the project's
   remaining `residual` volumes. Check that data you still need is not in the volume before
-  asking.
+  asking. `preflight: true` (`hlctrl docker-volume-remove --preflight`) answers that
+  question without removing anything and asks nothing: the volume's driver, labels, size
+  and mounting containers, and whether the removal would go ahead or refuse.
 
 ### The baseline
 
@@ -761,7 +866,8 @@ beyond it.
   definition, after the check passes and before compose runs. A later admin run replaces
   it. A run naming `services` records only the services it deploys (those and what they
   depend on), and asks only about theirs and the project's items; the other services
-  keep what was recorded. `start`, `restart` and a one-shot (`homelab_compose_run`)
+  keep what was recorded. `start`, `restart`, a one-shot (`homelab_compose_run`) and a
+  job (`homelab_job_start`)
   record nothing of their own: a one-shot's approved items are recorded, nothing else. What
   the user approved (a compose-file write or a run that added new items) is added to it
   as well, a profiled service the run did not start included. For you the baseline holds
@@ -1112,7 +1218,10 @@ than by hand: each is one call that plans every step first and then runs them in
   The service takes the scaffold's fields (`image` on `latest`, else `pin_reason`;
   `healthcheck` or `no_healthcheck`) plus `command`, `environment`, `networks`,
   `restart`, `depends_on`, `mounts`, `labels` and `temporary` (the label
-  `hlctrl.temporary: "true"`, for a service meant to be removed later). The values of
+  `hlctrl.temporary: "true"`, for a service meant to be removed later). `fragment: true`
+  (`--fragment`) puts the service in its own `<service>.compose.yaml` that the compose
+  file includes, for a project that keeps one file per service; removing the service takes
+  the file with it. The values of
   `environment`, `labels`, `command` and the healthcheck are literal: the tool writes
   each `$` as `$$`, so a password such as `pa$$word` or an htpasswd hash `$apr1$...`
   reaches the container as given and `${X}` is not interpolated (to interpolate from
@@ -1133,6 +1242,25 @@ than by hand: each is one call that plans every step first and then runs them in
   `homelab_dataset_*` and `homelab_file_*` remain for what this does not cover
   (properties after the fact, a dataset outside the project, editing an existing
   service).
+- **Updating a service** is `homelab_service_update` (`hlctrl service-update`), not
+  `homelab_file_edit`, for these keys: `image` (with `pin_reason` for a tag that is not
+  `latest`), `command` (or `clear_command` to leave the image's own), `restart`,
+  `healthcheck` (or `no_healthcheck` with its reason), `temporary`, `cpus`, `mem_limit`,
+  and the `environment` and `labels` entries to set (a value) or remove (`null`). One
+  call edits the file that defines the service, in place: the key is rewritten on its
+  own line, a key the service lacks is added, and an `environment` or `labels` entry is
+  written in whichever spelling the file already uses. Comments, key order and
+  indentation stay and nothing else in the file moves. Values are a create's: literal
+  to compose (each `$` is written `$$`), `:latest` or a commented pin, a digest refused.
+  `apply` defaults to `true`: the service is brought up to the file and read back;
+  `false` changes the file and leaves the node's containers alone. Run it with
+  `preflight: true` first, then apply with the preflight's `plan_digest`: the call runs
+  only that plan, and is refused (`lifecycle:plan_changed`) if the project changed since.
+  A file that already says this writes nothing; with `apply` the service is still brought
+  up to the file, since a container of it may be stopped or the one an earlier call left.
+  Anything else in the
+  file — a `depends_on`, a port, a mount, a top-level declaration — is edited with the
+  file tools, as before.
 - **Removing a service** is `homelab_service_remove` (`hlctrl service-remove`): one call
   that stops and removes its containers and takes out everything only it used: its bind
   directories and files beneath the project directory, its child dataset or subvolume,
@@ -1155,6 +1283,16 @@ than by hand: each is one call that plans every step first and then runs them in
   project's only service is refused (`lifecycle:last_service`: use
   `homelab_project_teardown`), and so is one other services depend on
   (`lifecycle:service_has_dependents`). The same call again finishes a run that stopped.
+- **An orphan service — one the compose files no longer define, whose containers still
+  carry the project and service labels (what `homelab_drift` lists under
+  `orphan_containers`) — is removed with `homelab_service_remove` too**, for both callers:
+  the admin is asked as for any removal, a grant does it inside a project its grant
+  covers. The plan is one step per container (a running one is stopped first), and
+  `docker rm` runs **without `-v`**, so the containers' anonymous volumes are left: they
+  show as orphans in `homelab_docker_volumes`. Nothing else is traced — no definition
+  remains to say what the service used — so no data, volume, network, env key or file is
+  touched and `remove_data` has no effect. Job containers of that label are left for the
+  job tools and listed in `warnings`.
 - **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's
   traefik, or takes it away. Join the network from the project's own compose file.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
@@ -1171,15 +1309,16 @@ than by hand: each is one call that plans every step first and then runs them in
 - **`homelab_drift`** compares a node's running projects with their compose files and
   with **standards**; it changes nothing. Its `orphan_containers` check (admin only, node-wide)
   lists containers, stopped ones too, whose compose service is no longer in the project's
-  render: `homelab_compose_remove` cannot name them, because they are not in compose, and no
-  tool removes a container by name. Put the service back in the file, or ask the owner to
-  `docker rm` the container on the node. A project that does not render is listed as
+  render: `homelab_compose_remove` cannot name them, because they are not in compose.
+  `homelab_service_remove` removes them (see the orphan bullet above); put the service back
+  in the file instead if it was removed by mistake. A project that does not render is listed as
   `unverifiable`, not as orphans.
 
 | | Admin | Tenant |
 |---|---|---|
 | create | Asked once, every step listed, when the dataset is outside `fs.allow_datasets`, a property beyond the configured ones is given, or a route is added; otherwise runs unasked. | Only in a root or project the grant covers; `route` and unlisted properties are refused: ask the owner. |
 | service create | Runs unasked unless the new service brings compose content no baseline holds that the server's triggers ask about (a privileged flag, a capability, a bind outside the project, ...), or a dataset outside `fs.allow_datasets`: then asked once, every step and item listed, and the items join the baseline. Standards findings the service adds are `warnings`. | In a project the grant covers, never asked. Refused: what the project's baseline and the grant do not allow (`bind_denied`), an error finding of **standards**, and `storage: dataset` (a dataset or subvolume) without a `dataset.create` rule in the grant; use `storage: dir`, or ask the owner. |
+| service update | Runs unasked unless the change adds compose content no baseline holds that the server's triggers ask about, or the project is this server's own (`self_target`): then asked once, every step and item listed, and the items join the baseline. A call that changes no file and runs no `up` (the file already says it, and `apply: false`) is asked nothing, on the own project too. Standards findings the change adds are `warnings`. | In a project the grant covers, never asked. Refused: what the project's baseline and the grant do not allow (`bind_denied`) and an error finding of **standards** in the project as it would be written. |
 | service remove | Asked every call, every step listed, the irreversible ones flagged. | In a project the grant covers, never asked. It removes the containers, files, empty directories, project networks and compose entries; the volumes, the non-empty directories and the datasets and subvolumes are left in `left_for_you`: ask the owner. |
 | route, rename, teardown | Asked once, every step listed. Preflight blockers (`denied`, rule `lifecycle:*`) bind an admin too: on a directory node, a symlink or hard-linked file in the tree, a mount beneath it, or another project binding into it; a rename while anything still works in the directory (`conflict`, reason `held`). | Not grantable. |
 | drift | Every project. | The grant's projects only. |
@@ -1201,10 +1340,12 @@ than by hand: each is one call that plans every step first and then runs them in
   projects; anything else is `none`.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
-  each with the other services that share it), `network`, `volume` or `dataset` (admin
-  only). It never returns an environment or `.env` value, only keys; anything in the
-  definition that is or looks like a secret is `<redacted>`. A tenant names the
-  `project` of a network or volume, and sees what its compose declares.
+  each with the other services that share it, plus its `references`, `data` and
+  `baseline` entry), `network`, `volume` or `dataset` (admin only). It never returns an
+  environment or `.env` value, only keys; anything in the definition that is or looks
+  like a secret is `<redacted>`. A tenant names the `project` of a network or volume,
+  and sees what its compose declares. Inspect one service with `homelab_describe` kind
+  `service` (its references, data and baseline) before editing or removing it.
 - A directory with no compose file is still a project, so the first compose file can be
   written into it; compose operations there return `not_found` (`no_compose_file`).
 - A project that is not found is usually in a hidden directory, in `archive` or
@@ -1225,12 +1366,12 @@ document that explains it.
 | `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` bind an admin too, and so does `allow_paths` for `homelab_secret_wire` and the secret tools: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; an admin's file-tool write needs no `allow_paths` entry, in a root or outside them (it asks `write_unlisted_path` instead), and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
-| `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
+| `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, copy-in, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
-| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`. Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
+| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
-| `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
+| `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
 | `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A host journal always ends here (it needs every project's secrets); read your containers' logs instead. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
@@ -1239,12 +1380,14 @@ document that explains it.
 | `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. | Same. |
 | `ambiguous` | The project exists on several nodes or directories. | Pass `node`, or fix the duplicate name. | Same. |
 | `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. | Same. |
+| `conflict`, reason `exists` / `not_a_file` / `not_running` / `changed` / `checksum_mismatch` | `homelab_docker_copy_in` wrote nothing: a file is already at the path (`exists`: pass `overwrite` when replacing it is what you mean), the path holds a directory or a symlink (`not_a_file`: never replaced, and no force exists), the container stopped (`not_running`, or `changed` when it was replaced between the two listings), or the bytes that arrived were not the ones declared (`checksum_mismatch`, and no docker call was made). | Fix what the reason names and call again; nothing was written and nothing was snapshotted. | Same. |
+| `verify_failed` | A removal reported success and the state read back from the node afterwards found the target still there. `data` names the target (`path`, `name`, `key` or `snapshot`) and carries `exists: true`. Nothing was retried. The same code covers a copy into a container that did not read back (`data.what` is `upload`): `exists` says whether anything is at the path, and no changelog entry was written. | Re-read the target (`homelab_file_list`, `homelab_secret_list`, the snapshot listing) and report what you found; do not assume the removal happened. The pre-removal snapshot it would have named still stands. For `upload`, read the file in the container (`homelab_docker_exec` with `cat`) before deciding what to send again. | Same. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. | Same. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
-| `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
-| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
+| `approval_required` | The call needs the user's approval and is held; nothing ran. `data` has `approval_id` and `summary`. It is also the answer when an approval prompt in your session went unanswered and your session lists `homelab_approve`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
+| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. A `timeout` or `failed` is final unless your session lists `homelab_approve`: there the call is held instead and the answer is `approval_required`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
 | `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
@@ -1257,5 +1400,11 @@ document that explains it.
   `hidden_count`, never named.
 - Paths: 4096 bytes, 64 components.
 - Modes: 3 to 4 octal digits up to `2777`; no setuid or sticky. Owner and group are
-  `[A-Za-z0-9._-]{1,32}` or numeric ids.
+  `[A-Za-z0-9._-]{1,32}` or numeric ids. Inside a container (`homelab_docker_copy_in`)
+  the owner is `uid:gid`, both decimal numbers, default `0:0`, because there is no
+  name to resolve there.
+- A file copied into a container (`homelab_docker_copy_in`): at most 16 MiB, sent as
+  the call's own payload, not as an argument. Its path inside the container is
+  absolute, at most 4096 bytes, with no `..` component, and its last component at
+  most 99 bytes (the longest one tar header holds).
 - `.zfs` and `.snapshots` paths are refused to every write, and to a tenant's read.

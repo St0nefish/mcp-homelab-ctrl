@@ -148,6 +148,7 @@ use hlctrl_core::{
     ssh_pool::SessionPool,
 };
 
+use hlctrl_core::discovery;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::target::ResolvedFile;
 
@@ -591,6 +592,12 @@ fn change_json(
     if !change.warnings.is_empty() {
         body["warnings"] = json!(change.warnings);
     }
+    // The read-back after a removal (`false`, or `null` when the node could
+    // not be asked). A rename and a create read nothing back and carry no
+    // such field.
+    if let Some(exists) = change.exists_field() {
+        body["exists"] = exists;
+    }
     body["changelog"] = changelog;
     body
 }
@@ -749,9 +756,9 @@ wrote, and unlisted fields are not thereby trusted.
 A `reason` you pass to a tool is recorded in the changelog; call homelab_changelog_add only \
 for a change no tool made.
 
-A call needing approval asks the user, or answers approval_required: then call homelab_approve \
-(listed only in `approve_tool` sessions) to run it once approved. approval_declined, timeout \
-included, means nothing ran. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
+A call needing approval asks the user, or answers approval_required: call homelab_approve \
+to run it once approved. approval_declined means nothing ran; a timeout is held for \
+homelab_approve where listed. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -1364,9 +1371,91 @@ struct ServiceCreateParams {
     /// `compose up` the service once written (default false).
     #[serde(default)]
     start: bool,
+    /// Write the service into its own include fragment,
+    /// `<project dir>/<service>.compose.yaml`, and add the block-style
+    /// `include:` entry to the project's compose file, instead of writing it
+    /// into the compose file itself. The fragment carries the declarations it
+    /// needs: this call's networks and volumes, and a copy of each project
+    /// network the service joins. The same checks apply, and
+    /// `homelab_service_remove` takes the fragment and its entry with the
+    /// service.
+    #[serde(default)]
+    fragment: bool,
     /// Plan only: return the steps and their `plan_digest`, change nothing.
     #[serde(default)]
     preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ServiceUpdateParams {
+    /// The compose project the service is in (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service to change, as the compose file names it.
+    service: String,
+    /// The image: `:latest`, or another tag with `pin_reason`. A digest is
+    /// refused.
+    #[serde(default)]
+    image: Option<String>,
+    /// Why the image's tag is not `latest`, as the comment on its line.
+    #[serde(default)]
+    pin_reason: Option<String>,
+    /// `environment` entries to set (a value) or remove (`null`). Every `$`
+    /// is written doubled, so compose hands the container the text as given.
+    #[serde(default)]
+    environment: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// `labels` entries to set (a value) or remove (`null`). The tool's own
+    /// `hlctrl.temporary` label is the `temporary` change's, not this one's.
+    #[serde(default)]
+    labels: Option<std::collections::BTreeMap<String, Option<String>>>,
+    /// The command: one string compose splits as a shell would, or an argv
+    /// array.
+    #[serde(default)]
+    command: Option<hlctrl_core::lifecycle::scaffold::CommandSpec>,
+    /// Take the command out, leaving the image's own.
+    #[serde(default)]
+    clear_command: bool,
+    /// The healthcheck's test: a string runs in the container's shell, an
+    /// array is exec'd without one.
+    #[serde(default)]
+    healthcheck: Option<hlctrl_core::lifecycle::scaffold::HealthcheckTest>,
+    /// Why the service has no healthcheck, as the comment on its
+    /// `healthcheck: {disable: true}` line.
+    #[serde(default)]
+    no_healthcheck: Option<String>,
+    /// The restart policy.
+    #[serde(default)]
+    restart: Option<hlctrl_core::lifecycle::scaffold::Restart>,
+    /// Mark the service temporary (the `hlctrl.temporary` label), or clear
+    /// it.
+    #[serde(default)]
+    temporary: Option<bool>,
+    /// The CPU limit, as a decimal (`"1.5"`).
+    #[serde(default)]
+    cpus: Option<String>,
+    /// The memory limit with its unit (`"512m"`).
+    #[serde(default)]
+    mem_limit: Option<String>,
+    /// `false` changes the file and leaves the node's containers alone
+    /// (default `true`: `compose up` of the service afterwards).
+    #[serde(default = "default_true")]
+    apply: bool,
+    /// Plan only: return the steps and their `plan_digest`, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// The `plan_digest` of the preflight this call applies: refused
+    /// (`lifecycle:plan_changed`) when the plan made now differs.
+    #[serde(default)]
+    plan_digest: Option<String>,
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
@@ -1644,6 +1733,16 @@ struct SecretDeleteParams {
     /// file included.
     #[serde(default)]
     key: Option<String>,
+    /// `true` reports what the delete would do and changes nothing: no
+    /// approval prompt, no lock, no snapshot, no changelog entry, no
+    /// `secret.delete`. It reads the secret's metadata and, when `key` is
+    /// given, the env file's key names, and answers `would` beside them —
+    /// `remove`, `nothing` when there is nothing to take, `refuse` with the
+    /// real call's error in `would_refuse`. It never carries a value: path,
+    /// kind, size and key names only. `reason` has no effect: a preflight
+    /// never logs.
+    #[serde(default)]
+    preflight: bool,
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
@@ -1876,6 +1975,15 @@ struct FileRemoveParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// project lock, no snapshot, no approval prompt, no changelog entry. The
+    /// reads are the ones the removal does first — the path resolution and
+    /// policy judgement, the stat, the directory listing (or, with
+    /// `recursive`, the tree dry run). A refusal the removal would make is in
+    /// `would_refuse` and the call is still `ok`. `changelog` has no effect: a
+    /// preflight never logs.
+    #[serde(default)]
+    preflight: bool,
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
@@ -2200,6 +2308,15 @@ struct DockerVolumeRemoveParams {
     /// Why — recorded in the changelog; the server may require it.
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// approval prompt, no `docker.volume_remove`, no changelog entry. It
+    /// reads the node's own volume listing — the read the removal resolves
+    /// the name from — and answers with the volume's row (`driver`, `size`
+    /// when the node gave one, `project`, `compose_volume`, `containers`,
+    /// `orphan`), `would`, and any refusal the real call would make in
+    /// `would_refuse`. `reason` has no effect: a preflight never logs.
+    #[serde(default)]
+    preflight: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2265,6 +2382,63 @@ struct DockerExecParams {
     reason: Option<String>,
 }
 
+/// The file one `homelab_docker_copy_in` call writes: `content` or
+/// `content_base64`, exactly one of them.
+///
+/// Unknown fields are refused, not ignored: a caller passing `encoding`,
+/// `append`, `mkdir` or `source` must learn that the call does not do what it
+/// asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DockerCopyInParams {
+    /// Service name, matched exactly (a project, service or container name,
+    /// never a substring) and resolved to one running container.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The path inside the container the file lands at: absolute, at most
+    /// 4096 bytes, no `..` or empty component, no trailing `/`.
+    path: String,
+    /// The file as text. Exactly one of `content` and `content_base64`; at
+    /// most 16777216 bytes.
+    #[serde(default)]
+    content: Option<String>,
+    /// The file as base64, for bytes that are not text. Exactly one of
+    /// `content` and `content_base64`; at most 16777216 bytes once decoded.
+    #[serde(default)]
+    content_base64: Option<String>,
+    /// The sha256 the content must hash to, 64 lowercase hex. Checked here,
+    /// before anything is sent; a mismatch is `invalid_input` (optional).
+    #[serde(default)]
+    sha256: Option<String>,
+    /// The mode to give the file: three or four octal digits, at most 2777.
+    /// Unnamed, a file that replaces another keeps that one's mode; a new file
+    /// is 0644 (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// The owner to give the file, `uid:gid`, both decimal numbers. Unnamed, a
+    /// file that replaces another keeps that one's owner; a new file is 0:0
+    /// (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Replace a file that is already at `path`. Without it, one is `conflict`
+    /// (`exists`). A directory or a link is never replaced.
+    #[serde(default)]
+    overwrite: bool,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 /// Unknown fields are refused, not ignored: a caller passing `env`,
 /// `volumes`, `ports`, `entrypoint`, `tty` or `privileged` must learn that
 /// the call does not do what it asked.
@@ -2305,6 +2479,96 @@ struct ComposeRunParams {
     /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
+}
+
+/// `homelab_job_start`: the same shape as [`ComposeRunParams`] without the
+/// run's bounds, which a detached run does not have. Unknown fields are
+/// refused, not ignored: a caller passing `env`, `volumes`, `ports`,
+/// `entrypoint`, `tty`, `privileged`, `name` or `detach` must learn that the
+/// call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobStartParams {
+    /// The compose project to run in: a project, service or container name,
+    /// matched exactly (never a substring). A project with no container is
+    /// found too.
+    service: String,
+    /// The compose service of that project the job runs, a new detached
+    /// container of it (`docker compose run -d`). Resolved by the node
+    /// against the project's own compose config, profiled services
+    /// included; a name it does not have is not_found.
+    compose_service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The command as an argv array: 1 to 64 elements, each 1 to 4096 bytes
+    /// with no NUL; the first is the program. Never a shell string: for a
+    /// pipeline or redirection pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Run as this user (`-u`; a name or uid[:gid]) (optional).
+    #[serde(default)]
+    user: Option<String>,
+    /// Absolute working directory inside the container (optional).
+    #[serde(default)]
+    workdir: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this job (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+/// `homelab_job_status`: a read of the project's job containers, so it takes
+/// no reason and changes nothing. Unknown fields are refused, not ignored.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobStatusParams {
+    /// The compose project whose jobs to read: a project, service or container
+    /// name, matched exactly (never a substring). A project with no container
+    /// is found too.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// One job by its id: 16 lowercase hex, as `homelab_job_start` returned it.
+    /// Omit it to list every job of the project (optional).
+    #[serde(default)]
+    job_id: Option<String>,
+}
+
+/// `homelab_job_remove`: one job by id, and whether to stop it first. Unknown
+/// fields are refused, not ignored: a caller passing `force` or `volumes` must
+/// learn that the call does not do what it asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobRemoveParams {
+    /// The compose project the job belongs to: a project, service or container
+    /// name, matched exactly (never a substring).
+    service: String,
+    /// The job to remove: 16 lowercase hex, as `homelab_job_start` returned it.
+    job_id: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Stop the job if it is still running and remove it then; without this a
+    /// running job is refused and nothing is removed.
+    #[serde(default)]
+    stop: bool,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this removal (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. Operators only: a grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 use hlctrl_core::node_ops::exec_cut_argv;
@@ -2538,7 +2802,10 @@ struct ComposeLifecycleParams {
 /// Parameters for the `homelab_compose_remove` write tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeRemoveParams {
-    /// Service name whose compose project to remove from.
+    /// Service name whose compose project to remove from. `rm` of a service
+    /// (or a container) removes that service's stopped containers only; `rm`
+    /// of the project's own name, and every `down` and `rmi`, act on the whole
+    /// project. The answer's `target` says how this name matched.
     service: String,
     /// Restrict to a single node (required if service runs on multiple nodes).
     #[serde(default)]
@@ -2548,7 +2815,8 @@ struct ComposeRemoveParams {
     /// all images of the project's services.
     operation: ComposeRemoveOperation,
     /// Limit `rm` to these services of the compose project (optional; default
-    /// every service). Refused for `down` and `rmi`, which always act on the
+    /// the one service `service` names, or the whole project when it names the
+    /// project). Refused for `down` and `rmi`, which always act on the
     /// whole project. At most 64; no wildcards.
     #[serde(default)]
     services: Vec<String>,
@@ -2557,6 +2825,17 @@ struct ComposeRemoveParams {
     /// grant, always).
     #[serde(default)]
     reason: Option<String>,
+    /// `true` reports what the removal would do and changes nothing: no
+    /// project lock, no compose command, no approval prompt, no changelog
+    /// entry. It resolves the target exactly as the removal does and reads the
+    /// project's containers (`down` and `rmi` the whole project, `rm` the
+    /// services it would name), the images `rmi` would remove and, for
+    /// `down` and `rmi`, the project's networks — the last admin only. A
+    /// protection the removal would raise against the target is `would_refuse`
+    /// and the call is still `ok`. `changelog` and `reason` have no effect: a
+    /// preflight never logs.
+    #[serde(default)]
+    preflight: bool,
     /// `false` writes no changelog entry for this call (the response's
     /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
     /// `true`. `reason` is still required where the policy requires one, and
@@ -2727,7 +3006,9 @@ impl HomelabServer {
                        baseline summary. `kind` service (`name`, and `project` when the name \
                        is not unique): its rendered definition with every secret redacted, \
                        its environment KEYS, env files, secrets, networks, mounts and \
-                       dependencies, which other services share each, and its dataset. \
+                       dependencies, which other services share each, its references (what \
+                       it uses, and which other services use it too), its data directories, \
+                       whether it is marked temporary, its baseline entry, and its dataset. \
                        `kind` network or volume (`name`, `node`; a project's with \
                        `project`): driver, project, attached or mounting containers, \
                        subnets, orphan. `kind` dataset (`name`, `node`; operator only): its \
@@ -4071,12 +4352,26 @@ impl HomelabServer {
                        or key is `not_found`; a symlink, a directory and a hardlinked file are \
                        refused, as is an env file assigning a key twice. An admin is asked to \
                        approve every delete (trigger `secret_delete`); a grant deletes within \
-                       the projects its project or root rules name."
+                       the projects its project or root rules name. Returns the post-state, \
+                       read from the project's secret listing after the delete: `exists` for a \
+                       whole-file delete and `key_present` for a key delete, each false once \
+                       the node no longer shows it (null when the listing could not be read); a \
+                       secret still listed after the delete reported success is `verify_failed`. \
+                       `preflight: true` reports what the call would do and changes nothing: no \
+                       approval, no lock, no snapshot, no changelog entry. It answers the file's \
+                       path, kind and size and, for a `key`, the env file's key names — never a \
+                       value — beside `would`: `remove`, `nothing` when the secret or the key is \
+                       not there, or `refuse` with the delete's own error in `would_refuse` \
+                       (a symlink, a directory, a hardlinked file). The preflight is its own op, \
+                       `secret.delete_preflight`."
     )]
     async fn homelab_secret_delete(
         &self,
         Parameters(p): Parameters<SecretDeleteParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.secret_delete_preflight(p).await;
+        }
         const OP: &str = "secret.delete";
         let result = async {
             let principal = Self::caller()?;
@@ -4111,6 +4406,37 @@ impl HomelabServer {
                 )
                 .await;
             Ok(deleted.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
+    /// `homelab_secret_delete` with `preflight: true`: what the delete would do,
+    /// from the two reads it makes before it takes the lock. The target is
+    /// authorized under the preflight's own op key, the admin is asked nothing —
+    /// a preflight is a read — and no `secret.delete` is sent. A refusal the
+    /// delete would answer with is `would_refuse`, not this call's error.
+    async fn secret_delete_preflight(&self, p: SecretDeleteParams) -> Json<ToolOutput> {
+        const OP: &str = "secret.delete_preflight";
+        let result = async {
+            let principal = Self::caller()?;
+            let key = env_key_param(p.key.as_deref())?;
+            // The same refusals the delete makes before it asks anything.
+            check_delete_target(&p.name, key.as_ref())?;
+            // The same resolution, gathering its `self_target` ask instead of
+            // asking it: a preflight is never where an approval comes from.
+            let (inv, project) = approval::deferring(async {
+                let (inv, project) = self
+                    .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                    .await?;
+                self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+                Ok::<_, HlError>((inv, project))
+            })
+            .await?;
+            let pre = self
+                .secret_delete_preflight_of(&inv, project, &p.name, key.as_ref())
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
         }
         .await;
         reply(result)
@@ -4167,7 +4493,19 @@ impl HomelabServer {
                        policy root, past the entry or depth bound) removes nothing, the \
                        refusals listed in the error's `refusals`; a symlink is removed as the \
                        link, never followed. The response's `entries` and `bytes` say what \
-                       went."
+                       went. Returns the post-state: `exists` is false once the node no longer \
+                       has the path (null when it could not be re-read); a path still there \
+                       after the removal reported success is `verify_failed`. `preflight: \
+                       true` reports what the call would do and changes nothing: no lock, no \
+                       snapshot, no approval prompt, no changelog entry. It reads the path \
+                       (`before`), lists a directory (`entries`, `truncated`), and for a tree \
+                       dry-runs it (`entry_count`, `bytes`); `would` is `nothing` when the \
+                       path does not exist. It does not read the file's content, so \
+                       `read_sha256` is not compared. A refusal the removal would make (a \
+                       blocked path, \
+                       a non-empty directory without `recursive`, a nested mount, a hard \
+                       link, a bound) is `would_refuse`, and the preflight is still ok. The \
+                       tree preflight is operators only, like the tree removal."
     )]
     async fn homelab_file_remove(
         &self,
@@ -4191,12 +4529,72 @@ impl HomelabServer {
         }
     }
 
+    /// `homelab_file_remove` with `preflight: true`: what the removal would
+    /// do, from the reads it would do first. The target resolves gathering
+    /// its approvals and the call returns before it settles them, so a
+    /// preflight asks the admin nothing; nothing is locked, snapshotted or
+    /// logged. A refusal of the path is reported as `would_refuse`, not as
+    /// this call's error.
+    async fn remove_preflight(
+        &self,
+        p: &FileRemoveParams,
+        op: &'static str,
+        kind: EntryKind,
+        recursive: bool,
+    ) -> Json<ToolOutput> {
+        let core_kind = match kind {
+            EntryKind::File => hlctrl_core::files::model::EntryKind::File,
+            EntryKind::Dir => hlctrl_core::files::model::EntryKind::Dir,
+        };
+        let result: Result<Value, HlError> = async {
+            let principal = Self::caller()?;
+            let address = file_address(&p.service, &p.root, &p.node)?;
+            let target = approval::deferring(self.file_target(
+                &principal,
+                op,
+                &address,
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            ))
+            .await;
+            let (_inv, resolved) = match target {
+                Ok(t) => t,
+                // The removal would be refused here: say so, do not fail.
+                Err(e) if file_remove::removal_refusal(&e).is_some() => {
+                    return Ok(serde_json::to_value(file_remove::Preflight::refused(
+                        p.node.as_deref(),
+                        &p.path,
+                        core_kind,
+                        &e,
+                    ))
+                    .expect("a preflight is plain data"));
+                }
+                Err(e) => return Err(e),
+            };
+            let pre = self
+                .preflight_removal_of(&resolved, op, core_kind, recursive)
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
+        }
+        .await;
+        match result {
+            Ok(v) => Json(ToolOutput::ok(v)),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
+    }
+
     /// `homelab_file_remove` of a directory and everything in it
     /// (`dir.remove_tree`). The target is resolved and authorized gathering
     /// its approvals; the helper's dry run then counts what would go, and the
     /// one approval asked shows that count beside the rest. The removal
     /// itself judges every entry again, under the lock.
     async fn remove_tree_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "dir.remove_tree_preflight", EntryKind::Dir, true)
+                .await;
+        }
         const OP: &str = "dir.remove_tree";
         let result: Result<Value, HlError> = async {
             let principal = Self::caller()?;
@@ -4258,6 +4656,11 @@ impl HomelabServer {
             Ok(x) => x,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "file.remove_preflight", EntryKind::File, false)
+                .await;
+        }
         let (inv, resolved) = match self
             .mutation_target(
                 "file.remove",
@@ -4353,6 +4756,11 @@ impl HomelabServer {
 
     /// `homelab_file_remove` of an empty directory (`dir.remove`).
     async fn remove_dir_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        if p.preflight {
+            return self
+                .remove_preflight(&p, "dir.remove_preflight", EntryKind::Dir, false)
+                .await;
+        }
         let (inv, resolved) = match self
             .mutation_target(
                 "dir.remove",
@@ -5005,7 +5413,11 @@ impl HomelabServer {
                        btrfs node name the snapshot by its path, \
                        `<subvolume>/.snapshots/pre-...`: it must be a read-only snapshot of \
                        that subvolume, and nothing may mount or use it (`conflict`, reason \
-                       `blocked`); `release_hold` is `invalid_input`."
+                       `blocked`); `release_hold` is `invalid_input`. Returns the post-state: \
+                       `exists` is false once the dataset's snapshot list no longer shows it \
+                       (null when the list could not be read); a snapshot still listed after the \
+                       destroy reported success is `verify_failed`. `release_hold` destroys \
+                       nothing and returns no post-state."
     )]
     async fn homelab_snapshot_destroy(
         &self,
@@ -5050,7 +5462,7 @@ impl HomelabServer {
                     "changelog": changelog,
                 }));
             }
-            self.snapshot_destroy_of(&auth).await?;
+            let exists = self.snapshot_destroy_of(&auth).await?;
             let changelog = self
                 .log_change("zfs", op, &auth.node, &auth.snapshot.to_string(), &p.reason)
                 .await;
@@ -5058,6 +5470,7 @@ impl HomelabServer {
                 "node": auth.node,
                 "snapshot": auth.snapshot.to_string(),
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -5201,16 +5614,33 @@ impl HomelabServer {
                        expect_project guards against a name that moved to another project. \
                        Returns the post-state: `exists` (false after a removal) and `residual`, \
                        the volumes still labelled with the same project. Needs approval and a \
-                       reason."
+                       reason. `preflight: true` reports what the call would do and changes \
+                       nothing: no approval prompt, no removal, no changelog entry. It reads \
+                       the node's own volume listing and answers with the volume's row \
+                       (`driver`, `project`, `compose_volume`, `containers`, `orphan`, `size` \
+                       when the node gave one) beside `would`; a volume any container mounts or \
+                       a label that is not `expect_project` is `would_refuse`, and the \
+                       preflight is still ok. A name the node does not list is `not_found`, as \
+                       the removal answers for it."
     )]
     async fn homelab_docker_volume_remove(
         &self,
         Parameters(p): Parameters<DockerVolumeRemoveParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.volume_remove_preflight(p).await;
+        }
         const OP: &str = "docker.volume_remove";
         let result = async {
-            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            let principal = Self::caller()?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            // The caller's values first: a name that cannot run costs no ask.
+            node_ops::volume_remove_names(&p.name, p.expect_project.as_deref())?;
+            // The tool's `always` ask, settled here rather than before the
+            // tool ran, so a preflight of the same call is never asked.
+            self.approve_volume_remove(&principal, &p.node, &p.name, p.expect_project.as_deref())
+                .await?;
             let out = self
                 .docker_volume_remove_on(&auth, &p.name, p.expect_project.as_deref())
                 .await?;
@@ -5222,6 +5652,29 @@ impl HomelabServer {
                 .log_change("docker", "volume.remove", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    /// `homelab_docker_volume_remove` with `preflight: true`: what the removal
+    /// would do, from the read the helper resolves the name from. The target
+    /// is authorized under the preflight's own op key, the admin is asked
+    /// nothing — a preflight is a read — and no `docker.volume_remove` is
+    /// sent. A refusal the removal would answer with is `would_refuse`, not
+    /// this call's error.
+    async fn volume_remove_preflight(&self, p: DockerVolumeRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_remove_preflight";
+        let result = async {
+            let principal = Self::caller()?;
+            // The same refusals the removal makes before it asks anything.
+            node_ops::volume_remove_names(&p.name, p.expect_project.as_deref())?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let pre = self
+                .docker_volume_remove_preflight_on(&auth, &p.name, p.expect_project.as_deref())
+                .await?;
+            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
         }
         .await;
         reply(result)
@@ -5364,6 +5817,71 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_docker_copy_in",
+        description = "Write one file into one container (`docker cp` of a file the call carries, \
+                       through the node helper) — a config file, a script, a public key — without \
+                       editing anything on the node's filesystem. The bytes are the call's own \
+                       input stream, never a node path and never a shell argument: give `content` \
+                       (text) or `content_base64` (bytes), exactly one, at most 16777216 bytes. \
+                       `service` is matched exactly (never a substring) to one compose service, \
+                       then to its one running container; a stopped service is not_found. `path` \
+                       is absolute inside the container. The helper probes the target first: a \
+                       file already there needs `overwrite`, a directory or a link is never \
+                       replaced, and nothing is written in either case. It then reads the file \
+                       back and hashes it, and a write it cannot read back is an error \
+                       (`verify_failed`), not a success, recorded in the changelog marked \
+                       UNVERIFIED. Returns node, container, path, size, \
+                       sha256, verified, replaced and changelog; the content is in no answer, \
+                       log or changelog entry. `mode` and `owner` (`uid:gid`) are the file's, \
+                       set inside the container; unnamed, a replaced file keeps the mode and \
+                       owner it had and a new one is 0644 and 0:0. A reason is \
+                       auto-logged as a changelog entry naming the container, the path, the \
+                       size and the digest. NOT undoable: the file replaces whatever was there."
+    )]
+    async fn homelab_docker_copy_in(
+        &self,
+        Parameters(p): Parameters<DockerCopyInParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.copy_in";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad path, size or digest costs no
+            // round trip, and a declared digest that is not the content's is
+            // refused before a node is contacted at all.
+            let bytes =
+                node_ops::copy_in_content(p.content.as_deref(), p.content_base64.as_deref())?;
+            let req = node_ops::copy_in_request(
+                &p.path,
+                p.mode.as_deref(),
+                p.owner.as_deref(),
+                p.overwrite,
+                &bytes,
+                p.sha256.as_deref(),
+            )?;
+            // The same resolution `docker.exec` makes: exact name, running
+            // containers only, and the resolved container is what is sent.
+            let (inv, container) = self
+                .exec_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
+            self.approve_copy_in(&principal, &inv, &container, &req)
+                .await?;
+            // The write and its changelog entry are the CLI's path too.
+            node_ops::run_recorded_copy_in(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.copy_in_on(&inv, &container, req, &bytes),
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_compose_run",
         description = "Run a one-shot command in a NEW container of one compose service \
                        (`docker compose run --rm --no-deps -T --pull never`, no TTY, no stdin) \
@@ -5437,6 +5955,172 @@ impl HomelabServer {
             if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
                 r.attach(&mut body);
             }
+            Ok(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_start",
+        description = "Start a long-running job as a NEW detached container of one compose \
+                       service (`docker compose run -d`, no TTY, no stdin) through the node \
+                       helper, and leave it: the call ends once the container has started, and \
+                       the job outlives it. Use this, not homelab_compose_run, for work that \
+                       outlasts a call: homelab_compose_run is bounded and removes its \
+                       container. `service` names the compose project (matched exactly, never \
+                       a substring); `compose_service` the service of it to run, resolved \
+                       against the project's own compose config, profiled services included. \
+                       `argv` is an array, never a shell string. The container is the service \
+                       exactly as its definition renders it: no volume, port, env, entrypoint, \
+                       label, name, build, TTY, stdin or privilege can be added, and the \
+                       definition must pass the same bind and capability checks as `up` \
+                       (bind_denied otherwise; nothing runs). The image is never pulled: pull \
+                       first with homelab_compose `pull`. Dependencies are not started. Takes \
+                       the project lock while the container is created. A project may hold at \
+                       most 16 job containers, running or not; past that the call is `conflict` \
+                       with reason `too_many_jobs` and nothing runs. The container is NEVER \
+                       removed automatically: read its output with homelab_logs naming the \
+                       `container` this returns, its status with homelab_job_status, and \
+                       remove it with homelab_job_remove. Unknown arguments are refused. A \
+                       reason is auto-logged as a changelog entry naming the project, service, \
+                       job id and the program (argv[0]) only. Returns node, project, service, \
+                       job_id, container and `next` (the calls that follow). NOT undoable."
+    )]
+    async fn homelab_job_start(
+        &self,
+        Parameters(p): Parameters<JobStartParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.job";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad argv or service name costs no
+            // round trip.
+            let req = node_ops::job_request(&p.argv, p.user.as_deref(), p.workdir.as_deref())?;
+            let compose_service = node_ops::oneshot_service(&p.compose_service)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let approved = self
+                .approve_job_start(
+                    &principal,
+                    &inv,
+                    &project.0,
+                    compose_service.as_str(),
+                    &p.argv,
+                )
+                .await?;
+            let mut body = node_ops::run_recorded_job(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                node_ops::JobSite {
+                    project: &project.0,
+                    service: compose_service.as_str(),
+                },
+                &p.argv,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.job_start_on(&inv, &project, compose_service.clone(), req),
+            )
+            .await?;
+            if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
+                r.attach(&mut body);
+            }
+            Ok(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_status",
+        description = "Read a project's jobs (op job.read, read-only): each job container's \
+                       state, exit code, and when it started and finished, as the node reports \
+                       them. `service` names the compose project (matched exactly, never a \
+                       substring); `job_id` (the 16 hex `homelab_job_start` returned) narrows \
+                       the answer to one job, and omitting it lists every job of the project. \
+                       A job is a detached one-off container the node named \
+                       `<project>-<service>-job-<16 hex>` and marked one-off; nothing else is \
+                       listed. A job that has finished keeps its exit code and logs until it is \
+                       removed. An unknown `job_id` is `not_found`. Read a job's output with \
+                       homelab_logs naming its `container`; remove it with homelab_job_remove. \
+                       Unknown arguments are refused. Read-only."
+    )]
+    async fn homelab_job_status(
+        &self,
+        Parameters(p): Parameters<JobStatusParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "job.read";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's value first: a malformed id costs no round trip.
+            let job_id = p
+                .job_id
+                .as_deref()
+                .map(node_ops::parse_job_id)
+                .transpose()?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), None)?;
+            let jobs = self.job_status_on(&inv, &project, job_id).await?;
+            Ok(node_ops::job_status_response_body(
+                &project.0.node,
+                &project.0.project,
+                &jobs,
+            ))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_job_remove",
+        description = "Remove one job's container from a project (op job.remove, \
+                       `docker.container_remove` kind `job`) and read it back. NOT undoable: \
+                       the container's logs and exit status go with it, so read them first \
+                       (homelab_logs naming its `container`). The container's volumes are \
+                       never removed. `service` names the compose project (matched exactly, \
+                       never a substring); `job_id` is the 16 hex `homelab_job_start` returned \
+                       and is a lookup key into the project's own job containers — a name is \
+                       never taken from the caller, so an unknown id is `not_found` and \
+                       nothing is removed. A job that is still running is refused unless \
+                       `stop` is set (`conflict`, reason `running`); with `stop` it is stopped, \
+                       with the node's own grace, and removed. The answer carries `removed` and \
+                       `exists` (false when the node no longer lists the container, null when \
+                       that could not be read back). A grant removes only a job of a project \
+                       its rules cover. Unknown arguments are refused. A reason is auto-logged \
+                       as a changelog entry naming `<project>/<service> job <job_id> removed`. \
+                       Needs approval."
+    )]
+    async fn homelab_job_remove(
+        &self,
+        Parameters(p): Parameters<JobRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "job.remove";
+        let result = async {
+            let principal = Self::caller()?;
+            let job_id = node_ops::parse_job_id(&p.job_id)?;
+            let (inv, project) = self
+                .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            self.approve_job_remove(&principal, &project.0, job_id)
+                .await?;
+            let body = node_ops::run_recorded_job_removal(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                &project.0.node,
+                &project.0.project,
+                job_id,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.job_remove_on(&inv, &project, job_id, p.stop),
+            )
+            .await?;
             Ok(body)
         }
         .await;
@@ -5642,23 +6326,38 @@ impl HomelabServer {
                        `down` (op compose.down) runs `docker compose down`: it stops and removes \
                        the project's containers and networks; images and volumes are kept; it \
                        refuses `services`. operation `rm` (op compose.rm) \
-                       runs `docker compose rm -f`: it removes STOPPED containers (all of the \
-                       project's, or only the named `services`; named services with no \
-                       container at all are `ok: false`, `no_matching_containers`) and keeps \
-                       volumes. operation \
+                       runs `docker compose rm -f`: it removes STOPPED containers. Naming one \
+                       service (or one container) as `service` narrows `rm` to that service \
+                       alone; naming `services` narrows to those; naming the project removes \
+                       the whole project's. A narrowed or named service with no container at \
+                       all is `ok: false`, `no_matching_containers`, and one the project's \
+                       compose file does not define is `not_found`. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
                        the project's containers, networks AND all images of its services (a \
                        superset of `down`); named volumes are kept; `services` is not accepted. \
+                       Every answer carries `target`: the project it resolved to, how the name \
+                       matched (`project`, `service` or `container`) and what `rm` narrowed to. \
                        Images come back only by a later pull or rebuild. A reason is \
                        auto-logged as a changelog entry on success. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: check \
-                       homelab_status before retrying."
+                       homelab_status before retrying. `preflight: true` reports what the call \
+                       would do and changes nothing: no lock, no compose command, no approval \
+                       prompt, no changelog entry. It lists the project's containers with what \
+                       each would meet (`remove`, `keep_running` or `stop_and_remove`), the \
+                       images `rmi` would remove, and for `down` and `rmi` the networks it \
+                       would remove — admin only, a tenant gets `networks_omitted`. Volumes \
+                       are `kept`. A protection the call would raise (this server's own \
+                       project, a network it is attached to, an `rm` of services with no \
+                       container) is `would_refuse`, and the preflight is still ok."
     )]
     async fn homelab_compose_remove(
         &self,
         Parameters(p): Parameters<ComposeRemoveParams>,
     ) -> Json<ToolOutput> {
+        if p.preflight {
+            return self.compose_remove_preflight(p).await;
+        }
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
@@ -5672,6 +6371,116 @@ impl HomelabServer {
             changelog: p.changelog,
         })
         .await
+    }
+
+    /// `homelab_compose_remove` with `preflight: true`: what the removal would
+    /// do, from the reads it does first. The target resolves gathering its
+    /// approvals and the call returns before they settle, so the admin is
+    /// asked nothing; no lock is opened, no compose command runs and nothing
+    /// is logged. The target is resolved under its own op key, so a grant
+    /// reaches it only through a rule that lists that key, and the two
+    /// protections the real call raises against the target — this server's own
+    /// project and a network this server is attached to — are reported as
+    /// `would_refuse` rather than failing the call.
+    async fn compose_remove_preflight(&self, p: ComposeRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = authz::COMPOSE_REMOVE_PREFLIGHT_OP;
+        let remove = match p.operation {
+            ComposeRemoveOperation::Down => discovery::RemoveOp::Down,
+            ComposeRemoveOperation::Rm => discovery::RemoveOp::Rm,
+            ComposeRemoveOperation::Rmi => discovery::RemoveOp::Rmi,
+        };
+        // The refusals the real call makes before it touches a node, made
+        // here too: a preflight of a call that cannot run is refused the same
+        // way, not answered with an empty report.
+        if matches!(
+            p.operation,
+            ComposeRemoveOperation::Down | ComposeRemoveOperation::Rmi
+        ) && !p.services.is_empty()
+        {
+            return Json(ToolOutput::err(&HlError::InvalidInput {
+                message: format!(
+                    "`services` is not valid for operation {}, which acts on the whole \
+                     project; use operation rm to limit a removal to services",
+                    remove.as_str()
+                ),
+            }));
+        }
+        if let Err(e) = hlctrl_compose::model::check_services(&p.services) {
+            return Json(ToolOutput::err(&e));
+        }
+        let principal = match Self::caller() {
+            Ok(p) => p,
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        let resolved = approval::deferring(async {
+            let (inv, auth) = self
+                .compose_target(&principal, OP, &p.service, p.node.as_deref(), &p.services)
+                .await?;
+            self.enforce_policy(OP, Some(&auth.project.project), p.reason.as_deref())?;
+            Ok::<_, HlError>((inv, auth))
+        })
+        .await;
+        let (inv, auth) = match resolved {
+            Ok(r) => r,
+            // The real call would be refused here: say so, do not fail.
+            Err(e) if discovery::remove_refusal(&e).is_some() => {
+                return Json(ToolOutput::ok(
+                    serde_json::to_value(discovery::RemovePreflight::refused(
+                        None, &p.service, remove, &e,
+                    ))
+                    .expect("a preflight is plain data"),
+                ));
+            }
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
+        // The same narrowing the real call runs with, and the same checks on
+        // the name it produces.
+        let narrowed = matches!(p.operation, ComposeRemoveOperation::Rm)
+            .then(|| discovery::narrow_rm_services(&p.service, &auth.project, &p.services))
+            .flatten();
+        if let Some(n) = &narrowed
+            && let Err(e) = hlctrl_compose::model::check_services(n)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+        let target = discovery::TargetMatch::new(&p.service, &auth.project, narrowed.clone());
+        let services = narrowed.unwrap_or_else(|| p.services.clone());
+        // The network protection is judged with the verb the call would run,
+        // not with the preflight's own op key: it is a property of the
+        // removal, and a preflight reports it rather than failing for it.
+        if let Err(e) = self
+            .self_network_gate(
+                compose_op_key(&p.operation.as_operation()),
+                &inv,
+                &auth.project,
+            )
+            .await
+        {
+            return match discovery::remove_refusal(&e) {
+                Some(_) => {
+                    let mut pre = discovery::RemovePreflight::refused(
+                        Some(&auth.project.node),
+                        &auth.project.project,
+                        remove,
+                        &e,
+                    );
+                    pre.target = Some(target);
+                    Json(ToolOutput::ok(
+                        serde_json::to_value(pre).expect("a preflight is plain data"),
+                    ))
+                }
+                None => Json(ToolOutput::err(&e)),
+            };
+        }
+        match self
+            .compose_remove_preflight_of(&auth, &inv, remove, &services, target)
+            .await
+        {
+            Ok(pre) => Json(ToolOutput::ok(
+                serde_json::to_value(pre).expect("a preflight is plain data"),
+            )),
+            Err(e) => Json(ToolOutput::err(&e)),
+        }
     }
 
     #[tool(
@@ -5858,7 +6667,12 @@ impl HomelabServer {
                        service is typed as homelab_project_create's scaffold service \
                        (healthcheck or no_healthcheck required, `:latest` or a commented \
                        pin, published ports on the node's lan_ip); `temporary: true` labels \
-                       it `hlctrl.temporary`. `preflight: true` returns the plan and its \
+                       it `hlctrl.temporary`. `fragment: true` writes the service into its own \
+                       include fragment `<project dir>/<service>.compose.yaml` and adds the \
+                       `include:` entry to the compose file instead of the service itself; the \
+                       fragment carries this call's declarations and a copy of each project \
+                       network the service joins, and the removal takes the fragment and its \
+                       entry with the service. `preflight: true` returns the plan and its \
                        `plan_digest`, changing nothing. Refused before anything runs: a name \
                        the project has (`denied`, rule `lifecycle:service_exists`), a data \
                        directory holding other files (`lifecycle:data_exists`), a network \
@@ -5925,6 +6739,7 @@ impl HomelabServer {
                     volumes: p.volumes.clone(),
                     data: p.data.clone(),
                     start: p.start,
+                    fragment: p.fragment,
                 },
             )
             .await?;
@@ -5943,6 +6758,150 @@ impl HomelabServer {
             }
             let resolved = plan.project.resolved.clone();
             let mut journal = svc::run(&ctx, plan).await?;
+            let items = judge.take_asked();
+            if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
+                let approved = approval::content::Approved {
+                    node: resolved.node.clone(),
+                    tool: TOOL,
+                    host: resolved.host.clone(),
+                    user: resolved.user.clone(),
+                    project,
+                    items,
+                };
+                if let Some(rec) = self
+                    .record_approved(Some(approved), p.reason.as_deref())
+                    .await
+                    && let Value::Object(post) = &mut journal.post_state
+                {
+                    post.insert("baseline".into(), rec.baseline);
+                    post.insert("history".into(), rec.history);
+                }
+            }
+            Ok(journal)
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_service_update",
+        description = "Change one service of an existing compose project in place, in one \
+                       journaled call. The keys it takes are edited in the compose file as \
+                       text, so its comments, key order and indentation stay and nothing else \
+                       in the file moves: `image` (with `pin_reason` for a tag that is not \
+                       `latest`), `command` (a string the container's shell splits, or an argv \
+                       array) or `clear_command`, `restart`, `healthcheck` or `no_healthcheck` \
+                       (its reason), `temporary` (the `hlctrl.temporary` label, set or \
+                       cleared), `cpus`, `mem_limit`, and the `environment` and `labels` \
+                       entries to set (a value) or remove (`null`), each written in whichever \
+                       spelling the file already uses. The file that defines the service is \
+                       found among the project's compose files; the edited text must parse as \
+                       the old text plus exactly these changes, or nothing is written. \
+                       `preflight: true` returns the plan and its `plan_digest`, changing \
+                       nothing; apply with that digest, and a plan that has since changed is \
+                       refused (`denied`, rule `lifecycle:plan_changed`). `apply` (default \
+                       `true`) brings the service up to the file (`compose up`) and reads it \
+                       back (`post_state`: it renders, its containers, `changed`); `false` \
+                       writes the file and leaves the node's containers alone. A file that \
+                       already says this writes nothing; with `apply` the service is still \
+                       brought up to it. Values are a \
+                       create's: `:latest` or a commented pin, a digest refused, and \
+                       environment, label, command and healthcheck values literal (each `$` \
+                       written `$$`). Refused before anything runs: no such service \
+                       (`not_found`), no change asked (`invalid_input`), a compose file or a \
+                       service the textual edit does not handle (flow style, anchors, tabs, a \
+                       healthcheck holding more than a test and an interval, a service two \
+                       files define: `lifecycle:edit_by_hand`), and for a grant an error \
+                       finding of the compose standards (`denied`, rule `standards`) or \
+                       anything its role may not run (`bind_denied`). Asks the owner once, \
+                       listing every step, only when the change adds compose items no baseline \
+                       holds (the content triggers) or the project is this server's own \
+                       (`self_target`); a plain change runs unasked, and so does one that changes \
+                       nothing and applies nothing. A grant changes services \
+                       of its own projects and is never asked. Returns the journal; a failed \
+                       step is `lifecycle_incomplete`, and re-running the call finishes it."
+    )]
+    async fn homelab_service_update(
+        &self,
+        Parameters(p): Parameters<ServiceUpdateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service_update::{
+            self as svc_update, ServiceChanges, ServiceUpdateReq,
+        };
+        const TOOL: &str = hlctrl_core::explore::SERVICE_UPDATE_TOOL;
+        let op: &'static str = if p.preflight {
+            "service.update_preflight"
+        } else {
+            "service.update"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, op, &p.project, p.node.as_deref())
+                .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc_update::plan_update(
+                &ctx,
+                ServiceUpdateReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    changes: ServiceChanges {
+                        image: p.image.clone(),
+                        pin_reason: p.pin_reason.clone(),
+                        command: p.command.clone(),
+                        clear_command: p.clear_command,
+                        restart: p.restart,
+                        healthcheck: p.healthcheck.clone(),
+                        no_healthcheck: p.no_healthcheck.clone(),
+                        temporary: p.temporary,
+                        cpus: p.cpus.clone(),
+                        mem_limit: p.mem_limit.clone(),
+                        environment: p.environment.clone(),
+                        labels: p.labels.clone(),
+                    },
+                    apply: p.apply,
+                    plan_digest: p.plan_digest.clone(),
+                },
+            )
+            .await?;
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            let resolved = plan.project.resolved.clone();
+            let mut journal = svc_update::run_update(&ctx, plan).await?;
             let items = judge.take_asked();
             if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
                 let approved = approval::content::Approved {
@@ -6022,7 +6981,19 @@ impl HomelabServer {
                        render has no such service, no container of it is left, `residual` \
                        lists what the plan named and the node still has). `remove_data` \
                        defaults to true (a clean removal); `false` keeps the data \
-                       directories, datasets and volumes. Refused before anything runs: the \
+                       directories, datasets and volumes. A service the project's compose files \
+                       no longer define, whose containers still carry its labels (what \
+                       `homelab_drift` reports as an orphan), is removed the same way: the plan \
+                       is then one step per container (`orphan_rm:<container>`: docker stops a \
+                       running one, then removes it with `docker rm` without -v, so its \
+                       anonymous volumes stay) and `verify` (no container of the project \
+                       carries that service label). Nothing is traced for an orphan — no \
+                       definition remains to trace from — so no data, volume, network, env key \
+                       or file is touched, `remove_data` has no effect (said in `warnings`), \
+                       `left_for_you` names the anonymous volumes and the untraced data, and \
+                       job containers of that label are left for the job tools and listed in \
+                       `warnings`. A name the render lacks that no container carries is \
+                       `not_found`. Refused before anything runs: the \
                        project's only service (`lifecycle:last_service`: use \
                        homelab_project_teardown), a service others depend on \
                        (`lifecycle:service_has_dependents`, listed), a compose file this tool \
@@ -6269,8 +7240,8 @@ impl HomelabServer {
                        `orphan_networks` (networks a compose project created that nothing \
                        has any more), `orphan_containers` (containers, stopped ones too, \
                        whose compose service is no longer in the project's render: \
-                       `{orphans, unverifiable}`; compose cannot name them, no tool removes \
-                       one), `rp_networks` (a net-rp-* only traefik is on), \
+                       `{orphans, unverifiable}`; compose cannot name them, \
+                       homelab_service_remove removes them), `rp_networks` (a net-rp-* only traefik is on), \
                        `routed_labels` (traefik.enable=true without a valid \
                        traefik.docker.network), `container_config` (containers created from \
                        another config than the files render: `stale`, `orphan_service`, and \
@@ -6583,6 +7554,32 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
+        // ---- Step 3b: how the name matched, and what `rm` narrows to ----
+        //
+        // Only `homelab_compose_remove` reaches these three verbs —
+        // `homelab_compose`'s schema has none of them — so this is that tool's
+        // path. Every answer says how the caller's name matched the project it
+        // resolved to, and `rm` of a service removes that service's stopped
+        // containers rather than the whole project's (#356). The caller's own
+        // `services` wins; `down` and `rmi` echo the match and stay on the
+        // whole project, as they always did.
+        let is_remove = matches!(
+            p.operation,
+            ComposeOperation::Down | ComposeOperation::Rm | ComposeOperation::Rmi
+        );
+        let narrowed = matches!(p.operation, ComposeOperation::Rm)
+            .then(|| discovery::narrow_rm_services(&p.service, &auth.project, &p.services))
+            .flatten();
+        let target_match = is_remove
+            .then(|| discovery::TargetMatch::new(&p.service, &auth.project, narrowed.clone()));
+        // The narrowed name is a container's own label, not a name the caller
+        // typed: the same checks still apply before it reaches the helper.
+        if let Some(n) = &narrowed
+            && let Err(e) = hlctrl_compose::model::check_services(n)
+        {
+            return Json(ToolOutput::err(&e));
+        }
+
         // ---- Step 4: the content approval ----
         //
         // An admin's verb that deploys the project's content (`up`,
@@ -6653,6 +7650,7 @@ impl HomelabServer {
                     pull: p.pull,
                 },
                 p.force_recreate,
+                narrowed.as_deref().unwrap_or(&[]),
             )
             .await
         {
@@ -6711,10 +7709,29 @@ impl HomelabServer {
                         "duration_ms": result.duration_ms,
                     });
                     echo_request(&mut body, &p, result.stage);
+                    attach_target(&mut body, target_match.as_ref());
                     return Json(ToolOutput::ok(body));
                 }
                 let mut body = (**error).clone();
                 echo_request(&mut body, &p, result.stage);
+                // A `rm` narrowed to one service that the project's compose
+                // file does not define — an orphan: its container carries the
+                // labels, the file no longer has the service — is the helper's
+                // `not_found`: compose has no service to name to `docker
+                // compose rm`. Say which tool takes the containers instead.
+                if narrowed.is_some()
+                    && body.get("error").and_then(|e| e.as_str()) == Some("not_found")
+                    && let Some(msg) = body.get("message").and_then(|m| m.as_str())
+                {
+                    let msg = msg.to_string();
+                    body["message"] = json!(format!(
+                        "{msg}. The project's compose file no longer defines that service, so no \
+                         compose verb has a service to name: homelab_service_remove removes the \
+                         containers of a service the file no longer defines (its orphans), and \
+                         leaves its anonymous volumes."
+                    ));
+                }
+                attach_target(&mut body, target_match.as_ref());
                 return Json(ToolOutput(body));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
@@ -6756,6 +7773,7 @@ impl HomelabServer {
             );
             // `stage` says whether the separate build or the `up` failed.
             echo_request(&mut body, &p, result.stage);
+            attach_target(&mut body, target_match.as_ref());
             if let Some(r) = &standards {
                 body["standards"] = r.to_value();
             }
@@ -6783,6 +7801,7 @@ impl HomelabServer {
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
         echo_request(&mut body, &p, result.stage);
+        attach_target(&mut body, target_match.as_ref());
         // The run recorded the render it ran in the baseline already (R11);
         // the approved items are added on top, so an item of a service the
         // run did not enable (a profile) is not asked about again either.
@@ -7287,7 +8306,7 @@ impl HomelabServer {
         let auth = self
             .btrfs_snapshot_target(&principal, OP, &p.snapshot, p.node.as_deref())
             .await?;
-        let subvolume_id = self.btrfs_snapshot_destroy_of(&auth).await?;
+        let (subvolume_id, exists) = self.btrfs_snapshot_destroy_of(&auth).await?;
         let changelog = self
             .log_change(
                 "btrfs",
@@ -7303,6 +8322,7 @@ impl HomelabServer {
             "snapshot": auth.snapshot.to_string(),
             "subvolume_id": subvolume_id,
             "destroyed": true,
+            "exists": exists.to_value(),
             "changelog": changelog,
         }))
     }
@@ -8046,6 +9066,17 @@ fn echo_request(
     if let Some(stage) = stage {
         obj.insert("stage".into(), json!(stage));
     }
+}
+
+/// Put a compose call's `target` on a `homelab_compose_remove` body: how the
+/// caller's name matched the project it resolved to, and what `rm` narrowed to
+/// (#356). Absent for every other tool, and on a body the call could not
+/// resolve a target for.
+fn attach_target(body: &mut Value, m: Option<&discovery::TargetMatch>) {
+    let (Some(m), Some(obj)) = (m, body.as_object_mut()) else {
+        return;
+    };
+    obj.insert("target".into(), json!(m));
 }
 
 /// `body` with `image_status` (which containers `up -d` would put on a new
@@ -11815,6 +12846,7 @@ mod tests {
             operation,
             services: services.iter().map(|s| s.to_string()).collect(),
             reason: reason.map(str::to_string),
+            preflight: false,
         })
     }
 
@@ -12117,6 +13149,555 @@ mod tests {
             .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
             .await;
         assert_eq!(out.0["ok"], true, "{}", out.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // #356: what `homelab_compose_remove` matched, and what `rm` narrows to
+    // -----------------------------------------------------------------------
+
+    /// A `homelab_compose_remove` call naming `service` and no `services`.
+    fn remove_named(
+        operation: ComposeRemoveOperation,
+        service: &str,
+        services: &[&str],
+    ) -> Parameters<ComposeRemoveParams> {
+        Parameters(ComposeRemoveParams {
+            changelog: true,
+            service: service.to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: None,
+            preflight: false,
+        })
+    }
+
+    /// The `compose.run` params a helper recorded.
+    fn compose_runs(h: &hlctrl_core::priv_client::testing::FakeHelper) -> Vec<serde_json::Value> {
+        use hlctrl_priv::proto::method::Method;
+        h.calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect()
+    }
+
+    /// #356: `rm` of a service removes that service's containers, not the
+    /// whole project's. The `compose.run` the helper sees names the one
+    /// service, and the answer says the name matched a service and what the
+    /// run was narrowed to.
+    #[tokio::test]
+    async fn compose_remove_rm_narrows_to_the_service_it_was_asked_for() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "web", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["web"]})],
+            "rm of a service must reach the helper narrowed to that service"
+        );
+    }
+
+    /// #356: `rm` of the project's own name is still the whole project — the
+    /// narrowing is of a service or a container, never of a project — and the
+    /// answer says the name matched the project.
+    #[tokio::test]
+    async fn compose_remove_rm_of_the_project_name_is_the_whole_project() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "myapp", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "project"}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm"})],
+            "rm of the project names no services"
+        );
+    }
+
+    /// #356: `rm` of a container name narrows to that container's service, and
+    /// the answer says the name matched a container.
+    #[tokio::test]
+    async fn compose_remove_rm_of_a_container_narrows_to_its_service() {
+        use hlctrl_priv::proto::docker_ops::{DockerPs, PsFilter};
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![]);
+        let rows = vec![compose_row("myapp", "web")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Name(n) if n.as_str() == "myapp-web" => rows.clone(),
+                // The run's own check that the named service has a container.
+                PsFilter::Project(project) if project.as_str() == "myapp" => rows.clone(),
+                _ => vec![],
+            })
+        });
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "myapp-web", &[]))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "container", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["web"]})]
+        );
+    }
+
+    /// #356: `down` and `rmi` echo how the name matched and stay on the whole
+    /// project: only `rm` narrows.
+    #[tokio::test]
+    async fn compose_remove_down_and_rmi_echo_the_target_and_stay_whole_project() {
+        for (op, verb) in [
+            (ComposeRemoveOperation::Down, "down"),
+            (ComposeRemoveOperation::Rmi, "rmi"),
+        ] {
+            let (_d, server, h) = compose_server_fixture();
+            let Json(out) = server
+                .homelab_compose_remove(remove_named(op, "web", &[]))
+                .await;
+            assert_eq!(out.0["ok"], true, "{op:?}: {}", out.0);
+            assert_eq!(
+                out.0["target"],
+                json!({"project": "myapp", "matched_as": "service"}),
+                "{op:?}: {}",
+                out.0
+            );
+            assert_eq!(
+                compose_runs(&h),
+                [json!({"role": "admin", "project": "myapp", "verb": verb})],
+                "{op:?} acts on the whole project"
+            );
+        }
+    }
+
+    /// #356: the caller's own `services` win over the narrowing: the run names
+    /// those, and the answer reports no narrowing.
+    #[tokio::test]
+    async fn compose_remove_named_services_win_over_the_narrowing() {
+        let (_d, server, h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &["db"], None))
+            .await;
+        assert_eq!(
+            compose_runs(&h),
+            [json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["db"]})],
+            "the caller's list, not the queried service: {}",
+            out.0
+        );
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service"}),
+            "{}",
+            out.0
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #356: `preflight: true` — what a removal would do, none of the removal
+    //
+    // Every test here proves the same about the node: no `compose.run`, no
+    // lock session, no changelog entry, and the admin asked nothing.
+    // -----------------------------------------------------------------------
+
+    /// A `homelab_compose_remove` preflight call naming `service`.
+    fn remove_pre(
+        operation: ComposeRemoveOperation,
+        service: &str,
+        services: &[&str],
+    ) -> Parameters<ComposeRemoveParams> {
+        Parameters(ComposeRemoveParams {
+            changelog: true,
+            service: service.to_string(),
+            node: None,
+            operation,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: None,
+            preflight: true,
+        })
+    }
+
+    /// A `docker.ps` row of `project`/`service` in `state`, on `image`.
+    fn pre_row(
+        project: &str,
+        service: &str,
+        state: &str,
+        image: &str,
+    ) -> hlctrl_priv::proto::docker_ops::ContainerRow {
+        hlctrl_priv::proto::docker_ops::ContainerRow {
+            state: state.to_string(),
+            image: image.to_string(),
+            ..compose_row(project, service)
+        }
+    }
+
+    /// The server for the preflight tests: `myapp` with one running and one
+    /// stopped `web` container and one stopped `db` container, and a project
+    /// render with one network compose owns and one external one.
+    fn pre_server(
+        rows: Vec<hlctrl_priv::proto::docker_ops::ContainerRow>,
+    ) -> (
+        tempfile::TempDir,
+        HomelabServer,
+        hlctrl_core::priv_client::testing::FakeHelper,
+    ) {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeNetworks, NetworksReport, ProjectNetwork, PsFilter,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let rows = std::sync::Arc::new(rows);
+        let h = compose_helper(vec![]);
+        let for_ps = std::sync::Arc::clone(&rows);
+        h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) => for_ps
+                    .iter()
+                    .filter(|r| r.service.as_deref() == Some(s.as_str()))
+                    .cloned()
+                    .collect(),
+                PsFilter::Project(project) => for_ps
+                    .iter()
+                    .filter(|r| r.project.as_deref() == Some(project.as_str()))
+                    .cloned()
+                    .collect(),
+                PsFilter::Name(n) => for_ps
+                    .iter()
+                    .filter(|r| r.name == n.as_str())
+                    .cloned()
+                    .collect(),
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeNetworks, _>(|_| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![
+                    ProjectNetwork {
+                        key: "default".into(),
+                        name: "myapp_default".into(),
+                        external: false,
+                        rendered: Default::default(),
+                        live: None,
+                    },
+                    ProjectNetwork {
+                        key: "ext".into(),
+                        name: "net-shared".into(),
+                        external: true,
+                        rendered: Default::default(),
+                        live: None,
+                    },
+                ],
+                redactions: 0,
+            })
+        });
+        let server = test_server(dir.path(), Arc::new(h.clone()));
+        (dir, server, h)
+    }
+
+    /// The project's containers as `myapp` lists them: a running `web`, a
+    /// stopped `web` and a stopped `db`.
+    fn pre_rows() -> Vec<hlctrl_priv::proto::docker_ops::ContainerRow> {
+        vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "web", "exited", "web:latest"),
+            pre_row("myapp", "db", "exited", "db:latest"),
+        ]
+    }
+
+    /// `rm` of a service previews that service only, narrowed exactly as the
+    /// real call narrows: the running container is kept, the stopped one goes,
+    /// and no `compose.run` reaches the node.
+    #[tokio::test]
+    async fn compose_remove_preflight_rm_reports_the_narrowed_target_and_runs_nothing() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "web", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(out.0["node"], "nodeA", "{}", out.0);
+        assert_eq!(out.0["project"], "myapp", "{}", out.0);
+        assert_eq!(out.0["operation"], "rm", "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["web"]}),
+            "{}",
+            out.0
+        );
+        assert_eq!(
+            out.0["containers"],
+            json!([
+                {"name": "myapp-web", "service": "web", "state": "running", "would": "keep_running"},
+                {"name": "myapp-web", "service": "web", "state": "exited", "would": "remove"},
+            ]),
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["volumes"], "kept", "{}", out.0);
+        assert!(out.0.get("would_refuse").is_none(), "{}", out.0);
+        assert!(out.0.get("networks").is_none(), "{}", out.0);
+        assert!(out.0.get("images").is_none(), "{}", out.0);
+        // Nothing was run, locked or logged.
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(out.0.get("changelog").is_none(), "{}", out.0);
+    }
+
+    /// `down` previews the whole project whatever the name matched: every
+    /// container goes, a running one after being stopped, and the admin is
+    /// shown the networks compose would remove.
+    #[tokio::test]
+    async fn compose_remove_preflight_down_reports_every_container_and_the_networks() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Down, "web", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service"}),
+            "{}",
+            out.0
+        );
+        let would: Vec<&str> = out.0["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["would"].as_str().unwrap())
+            .collect();
+        assert_eq!(would, ["stop_and_remove", "remove", "remove"], "{}", out.0);
+        assert_eq!(out.0["networks"], json!(["myapp_default"]), "{}", out.0);
+        assert!(out.0.get("networks_omitted").is_none(), "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A grant inside its scope previews without being asked anything, and
+    /// never sees the project's network list.
+    #[tokio::test]
+    async fn compose_remove_preflight_down_omits_the_networks_for_a_grant() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let grant = grant_with(json!({"allow": [{
+            "ops": ["compose.remove_preflight"],
+            "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}));
+        let mut p = remove_pre(ComposeRemoveOperation::Down, "web", &[]);
+        p.0.reason = Some("checking".into());
+        let Json(out) = principal::scope(grant, server.homelab_compose_remove(p)).await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(out.0.get("networks").is_none(), "{}", out.0);
+        assert_eq!(out.0["networks_omitted"], "admin only", "{}", out.0);
+        assert_eq!(
+            out.0["containers"].as_array().unwrap().len(),
+            3,
+            "{}",
+            out.0
+        );
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A grant that may remove but not preview is refused, and a grant whose
+    /// rule names another project is refused too: the preflight is its own op.
+    #[tokio::test]
+    async fn compose_remove_preflight_outside_the_grant_is_forbidden() {
+        let (_d, server, h) = pre_server(pre_rows());
+        for spec in [
+            json!({"allow": [{
+                "ops": ["compose.down", "compose.rm", "compose.rmi"],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}),
+            json!({"allow": [{
+                "ops": ["compose.remove_preflight"],
+                "target": {"type": "project", "node": "nodeA", "project": "other"}}]}),
+        ] {
+            let mut p = remove_pre(ComposeRemoveOperation::Down, "web", &[]);
+            p.0.reason = Some("checking".into());
+            let Json(out) =
+                principal::scope(grant_with(spec), server.homelab_compose_remove(p)).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+        // Discovery is what finds the target, and it runs before the scope
+        // check for the real call too; nothing is run and nothing locked.
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+    }
+
+    /// `rmi` previews the images of the containers it would take, once each.
+    #[tokio::test]
+    async fn compose_remove_preflight_rmi_reports_the_images() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rmi, "myapp", &[]))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(
+            out.0["images"],
+            json!(["web:latest", "db:latest"]),
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["networks"], json!(["myapp_default"]), "{}", out.0);
+        assert_eq!(out.0["volumes"], "kept", "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A name that resolves to no project is the real call's error and stays
+    /// this call's error: a preflight reports what a removal would do to a
+    /// target, it does not invent one.
+    #[tokio::test]
+    async fn compose_remove_preflight_of_an_unknown_service_is_an_error() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "ghost", &[]))
+            .await;
+        assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        assert!(out.0.get("would_refuse").is_none(), "{}", out.0);
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// A `down` of the project that owns a network this server is attached to
+    /// is refused by the real call; the preflight reports that refusal in an
+    /// ok result and asks the admin nothing.
+    #[tokio::test]
+    async fn compose_remove_preflight_reports_a_self_network_refusal() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        let mut p = traefik_remove(ComposeRemoveOperation::Down);
+        p.preflight = true;
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(Parameters(p)),
+        )
+        .await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert_eq!(out.0["would_refuse"]["error"], "self_network", "{}", out.0);
+        assert_eq!(
+            out.0["would_refuse"]["data"]["reason"], "removes",
+            "{}",
+            out.0
+        );
+        assert_eq!(out.0["project"], "traefik", "{}", out.0);
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "traefik", "matched_as": "project"}),
+            "{}",
+            out.0
+        );
+        assert!(out.0["volumes"].is_string(), "{}", out.0);
+        assert!(
+            h.calls_of(Method::ComposeRun).is_empty(),
+            "{:?}",
+            h.methods()
+        );
+    }
+
+    /// The real call asks; the preflight of the same call asks nothing, and
+    /// still answers with the target it resolved.
+    #[tokio::test]
+    async fn compose_remove_preflight_asks_the_admin_nothing_the_real_call_asks() {
+        use approval::elicit::Answer;
+        let (_d, server, _h) = pre_server(pre_rows());
+        let (Json(real), asked_real) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "web", &[])),
+        )
+        .await;
+        assert_eq!(real.0["ok"], true, "{}", real.0);
+        assert_eq!(asked_real.len(), 1, "{asked_real:?}");
+
+        let (_d, server, h) = pre_server(pre_rows());
+        let (Json(pre), asked_pre) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(remove_pre(ComposeRemoveOperation::Rm, "web", &[])),
+        )
+        .await;
+        assert!(pre.0.get("error").is_none(), "{}", pre.0);
+        assert!(asked_pre.is_empty(), "{asked_pre:?}");
+        assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
+    }
+
+    /// `services` on a verb that acts on the whole project is refused before
+    /// any node is asked, exactly as the real call refuses it.
+    #[tokio::test]
+    async fn compose_remove_preflight_refuses_services_on_down_like_the_real_call() {
+        let (_d, server, h) = pre_server(pre_rows());
+        let Json(out) = server
+            .homelab_compose_remove(remove_pre(ComposeRemoveOperation::Down, "web", &["db"]))
+            .await;
+        assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// #356: a service the project's compose file does not define (an orphan:
+    /// its container carries the labels) cannot be narrowed to a removal. The
+    /// helper's `not_found` comes back naming the tool that takes a service.
+    #[tokio::test]
+    async fn compose_remove_of_an_unrendered_service_names_service_remove() {
+        use hlctrl_priv::proto::docker_ops::{DockerPs, PsFilter};
+        use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_inventory(
+            dir.path(),
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        let h = compose_helper(vec![]);
+        let rows = vec![compose_row("myapp", "old")];
+        h.on::<DockerPs, _>(move |p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "old" => rows.clone(),
+                _ => vec![],
+            })
+        });
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeRun, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::NotFound, "project myapp has no service \"old\"")
+                    .with("target", "old"),
+            )
+        });
+        let server = test_server(dir.path(), Arc::new(h));
+        let Json(out) = server
+            .homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "old", &[]))
+            .await;
+        assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        let message = out.0["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("homelab_service_remove"),
+            "the orphan's answer names the tool that takes a service: {message}"
+        );
+        assert_eq!(
+            out.0["target"],
+            json!({"project": "myapp", "matched_as": "service", "narrowed_to": ["old"]}),
+            "{}",
+            out.0
+        );
     }
 
     /// A failed build ends the operation before the `up`: the body names the
@@ -12468,6 +14049,7 @@ mod tests {
             operation: op,
             services: vec![],
             reason: None,
+            preflight: false,
             changelog: true,
         }
     }
@@ -12712,6 +14294,7 @@ mod tests {
                     operation: op,
                     services: vec![],
                     reason: Some("test".into()),
+                    preflight: false,
                 })),
             )
             .await;
@@ -15691,6 +17274,9 @@ mod tests {
     /// find a reason of its own (`compose_remove`, `file_remove`,
     /// `secret_set`: `self_target`, `write_unlisted_path`) are not flagged:
     /// the server asks for them, once, so the client never asks beside it.
+    /// Neither is `docker_volume_remove`, whose handler asks only on the path
+    /// that removes: a client flag would ask beside the server, and would ask
+    /// a call that only preflights the removal.
     #[tokio::test]
     async fn only_the_destructive_tools_require_user_interaction() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -15722,7 +17308,6 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
-            "homelab_docker_volume_remove",
             "homelab_helper_update",
             "homelab_dataset_set",
             "homelab_dataset_share",
@@ -16067,13 +17652,15 @@ nodes:
         use hlctrl_priv::proto::docker_ops::{
             DfResult, DfRow, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult, ImageRow,
         };
+        use hlctrl_priv::proto::fs_ops::PathStat;
         use hlctrl_priv::proto::ops::{
             HolderTool as WireHolderTool, LockHolder, LockKind, LockMode, LockRef, LockStatus,
         };
+        use hlctrl_priv::proto::types::Stat;
         use hlctrl_priv::proto::zfs_ops::{
             PropChangeResult, PropValue, SetProp, SnapshotRow, ZfsCreate, ZfsCreateResult,
             ZfsDestroySnapshot, ZfsInherit, ZfsRollback, ZfsRollbackResult, ZfsSet, ZfsShare,
-            ZfsShareResult, ZfsSnapshots,
+            ZfsShareResult, ZfsSnapshots, ZfsSnapshotsResult,
         };
 
         // ---- files ---------------------------------------------------------
@@ -16098,6 +17685,7 @@ nodes:
                 recursive: false,
                 read_sha256: sha.map(str::to_string),
                 reason: None,
+                preflight: false,
             }
         }
 
@@ -16371,6 +17959,8 @@ nodes:
             assert_eq!(out.0["before"]["kind"], "file");
             assert_eq!(out.0["before"]["size"], 5);
             assert_eq!(out.0["snapshot"], Value::Null);
+            // The read-back: the node no longer has the path.
+            assert_eq!(out.0["exists"], false);
             assert!(!n.app("conf/a.yml").exists());
             let sessions = n.helper.sessions();
             assert_eq!(sessions.len(), 1);
@@ -16379,6 +17969,64 @@ nodes:
                 sessions[0].params.holder.tool,
                 WireHolderTool::Mcp
             ));
+        }
+
+        /// The removal reported success and the node still has the path: the
+        /// tool answers `verify_failed`, with what was being removed in its
+        /// data. The read-back is the same `path.stat` for an operator and for
+        /// a grant, so neither caller can lose it.
+        #[tokio::test]
+        async fn file_remove_reports_verify_failed_when_the_path_is_still_there() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.helper.on::<PathStat, _>(|_| {
+                Ok(Stat {
+                    kind: hlctrl_priv::proto::types::Kind::File,
+                    size: 5,
+                    mtime_ns: 0,
+                    uid: 1000,
+                    gid: 1000,
+                    owner: None,
+                    group: None,
+                    mode: 0o100640,
+                    nlink: 1,
+                    dev: 1,
+                    ino: 2,
+                })
+            });
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "path");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert!(
+                out.0["data"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("conf/a.yml")),
+                "{:?}",
+                out.0
+            );
+        }
+
+        /// A read-back the node could not answer is not the removal's failure:
+        /// the file is gone and `exists` is null.
+        #[tokio::test]
+        async fn file_remove_reports_exists_null_when_the_read_back_fails() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.helper
+                .on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rm("conf/a.yml", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], Value::Null);
+            assert!(!n.app("conf/a.yml").exists());
         }
 
         #[tokio::test]
@@ -16777,6 +18425,282 @@ nodes:
                 .is_err(),
                 "dir.remove_tree is ungrantable"
             );
+        }
+
+        // ---- the preflight -------------------------------------------------
+        //
+        // `preflight: true` is the removal's reads without the removal. Every
+        // test here asserts the same about the node: no `lock.session`, no
+        // write op, and the file still on disk.
+
+        fn pre(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                preflight: true,
+                ..rm(path, None)
+            }
+        }
+
+        fn predir(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                kind: EntryKind::Dir,
+                ..pre(path)
+            }
+        }
+
+        fn pretree(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                recursive: true,
+                ..predir(path)
+            }
+        }
+
+        /// A file preflight reports the stat and what the call would do, and
+        /// the node records no write op, no lock session and no changelog
+        /// attempt; the file is still there afterwards.
+        #[tokio::test]
+        async fn file_remove_preflight_reports_the_stat_and_changes_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let mut p = pre("conf/a.yml");
+            p.reason = Some("tidy up".into());
+            let Json(out) = n.server.homelab_file_remove(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["node"], "box4");
+            assert_eq!(out.0["path"], n.app("conf/a.yml").display().to_string());
+            assert_eq!(out.0["kind"], "file");
+            assert_eq!(out.0["exists"], true);
+            assert_eq!(out.0["would"], "remove");
+            assert_eq!(out.0["before"]["kind"], "file");
+            assert_eq!(out.0["before"]["size"], 5);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // A preflight logs nothing: not even the attempt the real call makes.
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
+            assert!(n.helper.sessions().is_empty(), "a preflight takes no lock");
+            for op in ["file.remove", "dir.remove", "dir.remove_tree"] {
+                assert!(!n.ran(op), "{op} ran");
+            }
+            assert!(
+                !n.data.path().join("changes").exists(),
+                "no changelog entry"
+            );
+        }
+
+        /// Nothing at the path: the removal would be `not_found`, and the
+        /// preflight says there is nothing to do, without refusing.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_missing_path_would_do_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pre("conf/gone.yml")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert_eq!(out.0["would"], "nothing");
+            assert!(out.0.get("before").is_none(), "{:?}", out.0);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A directory with entries is the removal's own refusal, in the
+        /// helper's envelope, and the preflight is still ok. The entries are
+        /// listed.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_non_empty_directory_reports_the_refusal() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(predir("conf")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["kind"], "dir");
+            assert_eq!(out.0["exists"], true);
+            let r = &out.0["would_refuse"];
+            assert_eq!(r["error"], "helper", "{:?}", out.0);
+            assert_eq!(r["kind"], "conflict");
+            assert_eq!(r["data"]["reason"], "not_empty");
+            let entries = out.0["entries"].as_array().expect("entries");
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.as_str().is_some_and(|e| e.ends_with("conf/a.yml"))),
+                "{entries:?}"
+            );
+            assert!(n.app("conf/a.yml").exists());
+            assert!(n.helper.sessions().is_empty());
+            assert!(!n.ran("dir.remove"));
+        }
+
+        /// A refused path is reported the same way: the removal would be
+        /// denied, so the preflight says so and is still ok.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_secret_path_reports_the_denial() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pre("secrets/tok")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert!(n.app("secrets/tok").exists());
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A tree preflight is the helper's dry run: the counts come back, the
+        /// real removal never runs, and nothing is locked.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_tree_counts_it_and_never_removes() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("conf/sub")).unwrap();
+            std::fs::write(n.app("conf/sub/b.txt"), "0123456789").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pretree("conf")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove");
+            assert_eq!(out.0["before"]["kind"], "dir");
+            // a.yml (5 bytes), sub, sub/b.txt (10 bytes).
+            assert_eq!(out.0["entry_count"], 3, "{:?}", out.0);
+            assert_eq!(out.0["bytes"], 15, "{:?}", out.0);
+            assert!(n.app("conf/sub/b.txt").exists());
+            assert!(n.helper.sessions().is_empty(), "a dry run needs no lock");
+            // The dry run is the same op as the removal, so what says nothing
+            // was removed is that the tree is still there and the op ran once.
+            let dry = n
+                .helper
+                .logged()
+                .iter()
+                .filter(|c| c.op == "dir.remove_tree")
+                .count();
+            assert_eq!(dry, 1, "one dry run, no removal");
+        }
+
+        /// An entry the dry run refuses is the removal's refusal, listed as
+        /// the helper lists it, and the call is ok.
+        #[tokio::test]
+        async fn file_remove_preflight_of_a_tree_with_a_secret_reports_it() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("data")).unwrap();
+            std::fs::write(n.app("data/x"), "x").unwrap();
+            std::fs::write(n.app("data/id_ed25519"), "k").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(pretree("data")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert!(
+                out.0["would_refuse"].to_string().contains("secret_name"),
+                "{:?}",
+                out.0
+            );
+            assert!(n.app("data/x").exists() && n.app("data/id_ed25519").exists());
+            assert!(n.helper.sessions().is_empty());
+        }
+
+        /// A preflight is a read: the admin is never asked, not even on this
+        /// server's own project, while the removal itself still asks once.
+        #[tokio::test]
+        async fn file_remove_preflight_never_asks_the_admin() {
+            use approval::elicit::Answer;
+            let Some(mut n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "box4".into(),
+                service: None,
+            });
+            for p in [pre("conf/a.yml"), predir("conf"), pretree("conf")] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_file_remove",
+                    &[Answer::Declined],
+                    n.server.homelab_file_remove(Parameters(p)),
+                )
+                .await;
+                assert!(out.0.get("error").is_none(), "{:?}", out.0);
+                assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            }
+            assert!(n.app("conf/a.yml").exists());
+            // The same call without `preflight` still asks, once.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Declined],
+                n.server
+                    .homelab_file_remove(Parameters(rm("conf/a.yml", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        /// A grant may preflight a file or an empty directory it may remove,
+        /// unasked. The tree preflight is not grantable, so a grant is refused
+        /// it exactly as it is refused the tree; a path outside the grant is
+        /// `forbidden_by_grant`, not a report.
+        #[tokio::test]
+        async fn file_remove_preflight_follows_the_grant() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let g = grant_with(json!({"allow": [{
+                "ops": ["file.remove", "dir.remove", "file.remove_preflight", "dir.remove_preflight"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(pre("conf/a.yml"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove");
+            assert!(n.app("conf/a.yml").exists());
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(predir("conf"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["reason"], "not_empty");
+            // The tree preflight is the operator's, like the tree itself.
+            let Json(out) = principal::scope(
+                g.clone(),
+                n.server.homelab_file_remove(Parameters(pretree("conf"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["dir.remove_tree_preflight"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+                .is_err(),
+                "dir.remove_tree_preflight is ungrantable"
+            );
+            // A grant that cannot remove the file cannot preflight it either.
+            let other = grant_with(json!({"allow": [{
+                "ops": ["file.remove"],
+                "target": {"type": "project", "node": "box4", "project": "elsewhere"}}]}));
+            let Json(out) = principal::scope(
+                other,
+                n.server.homelab_file_remove(Parameters(pre("conf/a.yml"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(n.app("conf/a.yml").exists());
         }
 
         /// A rename's audit row names both paths, not only the destination.
@@ -18343,6 +20267,8 @@ nodes:
                 .await;
             assert_eq!(out.0["destroyed"], true, "{:?}", out.0);
             assert_eq!(out.0["snapshot"], "pool/app@pre-a");
+            // The read-back: the list no longer shows it.
+            assert_eq!(out.0["exists"], false, "{:?}", out.0);
             for bad in ["pool/app@pre-a%pre-b", "pool/app@", "pool/*@pre-a"] {
                 let Json(out) = server
                     .homelab_snapshot_destroy(Parameters(params(bad)))
@@ -18365,6 +20291,52 @@ nodes:
                 .await;
             assert_eq!(out.0["error"], "helper", "{:?}", out.0);
             assert_eq!(out.0["data"]["reason"], "held");
+        }
+
+        /// The destroy reported success and the dataset's snapshot list still
+        /// shows it: `verify_failed`, naming the snapshot. The list is the one
+        /// `homelab_snapshot_list` serves, so the answer is what the caller
+        /// would see by going and looking.
+        #[tokio::test]
+        async fn snapshot_destroy_reports_verify_failed_when_the_list_still_shows_it() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            h.on::<ZfsSnapshots, _>(|_| {
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![snap_row("pool/app@pre-a", 1)],
+                    hidden: 0,
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@pre-a",
+                    None,
+                )))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "snapshot");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert_eq!(out.0["data"]["snapshot"], "pool/app@pre-a");
+        }
+
+        /// A list the node could not answer is not the destroy's failure: the
+        /// snapshot is destroyed as far as the node said, and `exists` is null.
+        #[tokio::test]
+        async fn snapshot_destroy_reports_exists_null_when_the_list_fails() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+            h.on::<ZfsSnapshots, _>(|_| Err(HelperError::new(ErrorKind::Internal, "zfs died")));
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(snapshot_destroy_params(
+                    "pool/app@pre-a",
+                    None,
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["destroyed"], true);
+            assert_eq!(out.0["exists"], Value::Null);
         }
 
         #[tokio::test]
@@ -18544,6 +20516,15 @@ nodes:
                 name: name.into(),
                 expect_project: expect.map(str::to_string),
                 reason: Some("orphaned".into()),
+                preflight: false,
+            }
+        }
+
+        /// The same call with `preflight: true`.
+        fn volume_pre(name: &str, expect: Option<&str>) -> DockerVolumeRemoveParams {
+            DockerVolumeRemoveParams {
+                preflight: true,
+                ..volume_remove_params(name, expect)
             }
         }
 
@@ -18588,14 +20569,22 @@ nodes:
 
         #[tokio::test]
         async fn docker_volume_remove_reports_the_post_state() {
+            use approval::elicit::Answer;
             let h = volume_helper();
             let (_dir, server) = zfs_server(&h);
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
                     "web_old",
                     Some("web"),
-                )))
-                .await;
+                ))),
+            )
+            .await;
+            // The tool is handler-gated: the one ask is the handler's, and it
+            // names the volume and the node it resolved.
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("web_old"), "{asked:?}");
             assert_eq!(out.0["name"], "web_old", "{:?}", out.0);
             assert_eq!(out.0["exists"], false);
             assert_eq!(out.0["project"], "web");
@@ -18615,35 +20604,72 @@ nodes:
             assert!(calls[0].params.get("force").is_none());
         }
 
+        /// A declined ask removes nothing.
+        #[tokio::test]
+        async fn a_declined_volume_removal_removes_nothing() {
+            use approval::elicit::Answer;
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
         #[tokio::test]
         async fn docker_volume_remove_refuses_in_use_and_bad_input_without_removing() {
+            use approval::elicit::Answer;
             let h = volume_helper();
             let (_dir, server) = zfs_server(&h);
             for name in ["web_data", "web_stopped"] {
-                let Json(out) = server
-                    .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None)))
-                    .await;
+                let (Json(out), _) = in_asking_session(
+                    "homelab_docker_volume_remove",
+                    &[Answer::Approved],
+                    server
+                        .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None))),
+                )
+                .await;
                 assert_eq!(out.0["error"], "helper", "{name}: {:?}", out.0);
                 assert_eq!(out.0["kind"], "conflict");
                 assert_eq!(out.0["data"]["reason"], "in_use");
             }
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+            let (Json(out), _) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
                     "api_old",
                     Some("web"),
-                )))
-                .await;
+                ))),
+            )
+            .await;
             assert_eq!(out.0["data"]["reason"], "project_mismatch", "{:?}", out.0);
-            let Json(out) = server
-                .homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None)))
-                .await;
+            let (Json(out), _) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Approved],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None))),
+            )
+            .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
             let sent = h.calls_of(Method::DockerVolumeRemove).len();
             for bad in ["web_*", "-x", "", "a/b"] {
-                let Json(out) = server
-                    .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None)))
-                    .await;
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_docker_volume_remove",
+                    &[Answer::Approved],
+                    server
+                        .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None))),
+                )
+                .await;
                 assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+                // A name that cannot run is refused before anything is asked.
+                assert!(asked.is_empty(), "{bad} asked: {asked:?}");
             }
             assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), sent);
             // The volumes are all still listed.
@@ -18690,8 +20716,141 @@ nodes:
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
             assert_eq!(out.0["op"], "docker.volume_remove");
+            // The preflight is the operator's too, and a grant is refused it
+            // exactly as it is refused the removal.
+            let Json(out) = principal::scope(
+                grant_with(json!({"allow": [{"ops": ["docker.image_prune"],
+                    "target": {"type": "node", "node": "box4"}}]})),
+                server.homelab_docker_volume_remove(Parameters(volume_pre("web_old", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_remove_preflight");
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["docker.volume_remove_preflight"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .is_err(),
+                "docker.volume_remove_preflight is ungrantable"
+            );
             assert!(h.calls_of(Method::DockerVolumeLs).is_empty());
             assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        // ---- the volume-removal preflight ----------------------------------
+        //
+        // `preflight: true` is the removal's lookup without the removal: no
+        // `docker.volume_remove`, no changelog entry, and the admin asked
+        // nothing.
+
+        /// An orphan is reported as removable, with the row the node lists, and
+        /// nothing is removed, logged or asked.
+        #[tokio::test]
+        async fn volume_remove_preflight_reports_the_row_and_removes_nothing() {
+            use approval::elicit::Answer;
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_pre("web_old", Some("web")))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            assert_eq!(out.0["node"], "box4");
+            assert_eq!(out.0["name"], "web_old");
+            assert_eq!(out.0["driver"], "local");
+            assert_eq!(out.0["project"], "web");
+            assert_eq!(out.0["orphan"], true);
+            assert_eq!(out.0["would"], "remove");
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // Not a removal's result: no post-state, no changelog.
+            assert!(out.0.get("exists").is_none(), "{:?}", out.0);
+            assert!(out.0.get("residual").is_none(), "{:?}", out.0);
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            // Only the listing was read; the removal op was never sent.
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 1);
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+            // The same call without `preflight` still asks, once.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_volume_remove",
+                &[Answer::Declined],
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+        }
+
+        /// A volume a container mounts is the removal's own `in_use`, in the
+        /// removal's own envelope, and the call is ok.
+        #[tokio::test]
+        async fn volume_remove_preflight_of_an_in_use_volume_reports_the_refusal() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            for name in ["web_data", "web_stopped"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_pre(name, None)))
+                    .await;
+                assert!(out.0.get("error").is_none(), "{name}: {:?}", out.0);
+                assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+                let r = &out.0["would_refuse"];
+                assert_eq!(r["error"], "helper", "{:?}", out.0);
+                assert_eq!(r["kind"], "conflict");
+                assert_eq!(r["data"]["reason"], "in_use");
+                assert_eq!(r["data"]["target"], name);
+                assert!(
+                    out.0["containers"]
+                        .as_array()
+                        .is_some_and(|c| !c.is_empty()),
+                    "{:?}",
+                    out.0
+                );
+            }
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        /// A label that is not `expect_project` is the removal's own
+        /// `project_mismatch`, reported rather than raised.
+        #[tokio::test]
+        async fn volume_remove_preflight_of_a_project_mismatch_reports_the_refusal() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_pre("api_old", Some("web"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["reason"], "project_mismatch");
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
+        /// A name the node does not list is the removal's own `not_found`: the
+        /// preflight answers it the same way, and a bad name is still
+        /// `invalid_input` before the node is asked.
+        #[tokio::test]
+        async fn volume_remove_preflight_keeps_the_removals_call_refusals() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_pre("gone", None)))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(out.0["data"]["target"], "gone", "{:?}", out.0);
+            for bad in ["web_*", "-x", "", "a/b"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_pre(bad, None)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+            // The bad names cost no read of the node; the missing one cost
+            // exactly the listing the removal resolves from.
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 1);
         }
 
         fn update_result(
@@ -19646,7 +21805,16 @@ nodes:
                 name: name.into(),
                 key: key.map(str::to_string),
                 reason: Some("retire it".into()),
+                preflight: false,
                 changelog: true,
+            }
+        }
+
+        /// The same call with `preflight: true`.
+        fn delete_pre(name: &str, key: Option<&str>) -> SecretDeleteParams {
+            SecretDeleteParams {
+                preflight: true,
+                ..delete_params(name, key)
             }
         }
 
@@ -19686,12 +21854,75 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["name"], "api_key");
             assert_eq!(out.0["size_before"], 12);
+            // The read-back: the project's secret listing no longer shows it.
+            assert_eq!(out.0["exists"], false);
             assert!(out.0.get("key").is_none(), "{:?}", out.0);
             assert!(out.0.get("snapshot").is_some(), "{:?}", out.0);
             assert_no_value(&out, "CANARY");
             assert!(!n.app("secrets/api_key").exists());
             assert_eq!(n.helper.sessions().len(), 1);
             assert_eq!(n.helper.sessions()[0].params.holder.op, "secret.delete");
+        }
+
+        /// The delete reported success and the listing still shows the secret:
+        /// `verify_failed`, naming it. The listing is the one
+        /// `homelab_secret_list` serves, and it is read for either caller, so
+        /// neither can lose the read-back.
+        #[tokio::test]
+        async fn a_secret_still_listed_after_the_delete_is_verify_failed() {
+            use hlctrl_priv::proto::fs_ops::{
+                SecretInfo, SecretKind, SecretList, SecretListResult as Wire,
+            };
+            let Some(n) = node() else { return };
+            n.helper.on::<SecretList, _>(|_| {
+                Ok(Wire {
+                    entries: vec![SecretInfo {
+                        name: "api_key".into(),
+                        kind: SecretKind::File,
+                        size: 12,
+                        mtime_ns: 0,
+                        uid: 1000,
+                        gid: 1000,
+                        owner: None,
+                        group: None,
+                        mode: 0o100600,
+                        value_len: None,
+                        keys: None,
+                        keys_error: None,
+                    }],
+                })
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Approved],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("api_key", None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "verify_failed", "{:?}", out.0);
+            assert_eq!(out.0["data"]["what"], "secret");
+            assert_eq!(out.0["data"]["exists"], true);
+            assert_eq!(out.0["data"]["name"], "api_key");
+        }
+
+        /// A listing the node could not answer is not the delete's failure:
+        /// the secret is gone as far as the node said, and `exists` is null.
+        #[tokio::test]
+        async fn a_secret_delete_reports_exists_null_when_the_listing_fails() {
+            use hlctrl_priv::proto::fs_ops::SecretList;
+            let Some(n) = node() else { return };
+            n.helper
+                .on::<SecretList, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+            let (Json(out), _) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Approved],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("api_key", None))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["exists"], Value::Null);
+            assert!(!n.app("secrets/api_key").exists());
         }
 
         /// A delete in this server's own project asks once, its summary
@@ -19738,6 +21969,8 @@ nodes:
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["key"], "API_KEY");
             assert_eq!(out.0["size"], 0);
+            // The read-back of a key delete: the listing no longer shows it.
+            assert_eq!(out.0["key_present"], false, "{:?}", out.0);
             assert_no_value(&out, "CANARY");
             assert_eq!(
                 std::fs::read_to_string(n.app("secrets/myapp.env")).unwrap(),
@@ -19768,6 +22001,174 @@ nodes:
                 json!({"service": "a", "name": "b", "expect": {"any": true}}),
             );
             assert!(r.is_err());
+        }
+
+        // ---- the delete's preflight -----------------------------------------
+        //
+        // `preflight: true` is the delete's two reads without the delete: the
+        // admin asked nothing, no lock session, no snapshot, no changelog, and
+        // no `secret.delete`.
+
+        /// An admin's preflight asks nothing — not even in a session whose only
+        /// answer would be a decline — reports the secret, and leaves it there.
+        #[tokio::test]
+        async fn a_secret_delete_preflight_asks_nothing_and_deletes_nothing() {
+            let Some(n) = node() else { return };
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Declined],
+                n.server
+                    .homelab_secret_delete(Parameters(delete_pre("api_key", None))),
+            )
+            .await;
+            assert!(asked.is_empty(), "a preflight asked: {asked:?}");
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_eq!(out.0["name"], "api_key");
+            assert_eq!(out.0["kind"], "file");
+            assert_eq!(out.0["size"], 12);
+            assert_eq!(out.0["exists"], true);
+            assert!(
+                out.0["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/apps/myapp/secrets/api_key")),
+                "{:?}",
+                out.0
+            );
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            // Not a delete's result: no snapshot, no changelog, no read-back.
+            assert!(out.0.get("snapshot").is_none(), "{:?}", out.0);
+            assert!(out.0.get("changelog").is_none(), "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert!(!n.ran("secret.delete"));
+            assert!(n.helper.sessions().is_empty(), "a preflight takes no lock");
+            assert!(n.app("secrets/api_key").exists());
+        }
+
+        /// A key of an env file: the answer names the file's keys and which one
+        /// the call would take, and a key the file does not set is `nothing`.
+        #[tokio::test]
+        async fn a_key_preflight_names_the_keys_and_which_one_goes() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("myapp.env", Some("API_KEY"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_eq!(out.0["key"], "API_KEY");
+            assert_eq!(out.0["key_present"], true);
+            assert_eq!(out.0["keys_removed"][0], "API_KEY");
+            assert!(
+                out.0["keys"].as_array().is_some_and(|k| !k.is_empty()),
+                "{:?}",
+                out.0
+            );
+            assert_no_value(&out, "CANARY");
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("myapp.env", Some("NOPE"))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "nothing", "{:?}", out.0);
+            assert_eq!(out.0["key_present"], false);
+            assert_eq!(out.0["exists"], true);
+            assert!(out.0.get("keys_removed").is_none(), "{:?}", out.0);
+            assert!(!n.ran("secret.delete"));
+            assert_eq!(
+                std::fs::read_to_string(n.app("secrets/myapp.env")).unwrap(),
+                "API_KEY='CANARY-key'\n"
+            );
+        }
+
+        /// A secret that is not there is `nothing`, where the delete answers
+        /// `not_found`: the preflight is asked to find out whether there is
+        /// anything to remove.
+        #[tokio::test]
+        async fn a_preflight_of_a_secret_that_is_not_there_would_do_nothing() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("gone", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "nothing", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert!(out.0.get("kind").is_none(), "{:?}", out.0);
+            assert!(out.0.get("would_refuse").is_none(), "{:?}", out.0);
+            assert!(!n.ran("secret.delete"));
+        }
+
+        /// A symlink, where the delete refuses without touching it, is the
+        /// delete's own `denied` / `symlink` inside an ok result.
+        #[tokio::test]
+        async fn a_preflight_of_a_symlink_reports_the_refusal() {
+            let Some(n) = node() else { return };
+            std::os::unix::fs::symlink("api_key", n.app("secrets/link")).unwrap();
+            let Json(out) = n
+                .server
+                .homelab_secret_delete(Parameters(delete_pre("link", None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "refuse", "{:?}", out.0);
+            assert_eq!(out.0["kind"], "symlink", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["would_refuse"]["data"]["rule"], "symlink");
+            assert!(!n.ran("secret.delete"));
+            assert!(
+                std::fs::symlink_metadata(n.app("secrets/link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        /// The preflight is its own op: a grant reaches it only where its rule
+        /// names it, and the admin's preflight of a call that cannot run is
+        /// refused the delete's own way, before any node is asked.
+        #[tokio::test]
+        async fn a_grants_preflight_is_its_own_op() {
+            let Some(n) = node() else { return };
+            let rule = |ops: [&str; 1], p: &str| {
+                json!({"allow": [{"ops": ops.to_vec(),
+                    "target": {"type": "project", "node": "box4", "project": p}}]})
+            };
+            let call = || {
+                n.server
+                    .homelab_secret_delete(Parameters(delete_pre("api_key", None)))
+            };
+            // The delete alone does not reach the preflight.
+            let Json(out) = principal::scope(grant(rule(["secret.delete"], "myapp")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "secret.delete_preflight");
+            // Another project does not either, and nothing is read.
+            let Json(out) =
+                principal::scope(grant(rule(["secret.delete_preflight"], "seerr")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            // Its own rule, on its own project: the answer, unasked.
+            let Json(out) =
+                principal::scope(grant(rule(["secret.delete_preflight"], "myapp")), call()).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["would"], "remove", "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert!(!n.ran("secret.delete"));
+            assert!(n.app("secrets/api_key").exists());
+            // A node rule cannot carry it, like the delete.
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["secret.delete_preflight"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .is_err(),
+                "a secret preflight is not grantable on a node rule"
+            );
+            // The call refusals are the delete's own, and cost no node.
+            for (name, key) in [("api_key", Some("K")), ("../compose.yaml", None)] {
+                let Json(out) = n
+                    .server
+                    .homelab_secret_delete(Parameters(delete_pre(name, key)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{name}: {:?}", out.0);
+            }
         }
 
         /// The listing reports kinds, attributes and lengths, never a value.
@@ -22284,6 +24685,7 @@ nodes:
                 operation: ComposeRemoveOperation::Rm,
                 services: vec![],
                 reason: None,
+                preflight: false,
             });
             let Json(out) =
                 progress::scope(Some(sink), server.homelab_compose_remove(remove)).await;
@@ -24917,6 +27319,7 @@ nodes:
                     operation: ComposeRemoveOperation::Down,
                     services: vec![],
                     reason: Some("test".into()),
+                    preflight: false,
                 })),
             )
             .await;
@@ -24939,6 +27342,7 @@ nodes:
                         operation,
                         services,
                         reason: Some("test".into()),
+                        preflight: false,
                     })),
                 )
                 .await;
@@ -25157,6 +27561,367 @@ nodes:
                     json!(["authelia", "up", ["whoami"]]),
                 ]
             );
+        }
+
+        // ---- homelab_docker_copy_in ------------------------------------------
+
+        fn copy_in(service: &str, path: &str, content: &str) -> Parameters<DockerCopyInParams> {
+            Parameters(DockerCopyInParams {
+                service: service.into(),
+                node: None,
+                path: path.into(),
+                content: Some(content.into()),
+                content_base64: None,
+                sha256: None,
+                mode: None,
+                owner: None,
+                overwrite: false,
+                reason: Some("ship it".into()),
+                changelog: true,
+            })
+        }
+
+        /// [`authelia`], whose `docker.copy_in` echoes the request back after
+        /// reading its stream, and answers `verified` as given.
+        fn copy_in_server(verified: bool) -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::docker_ops::{CopyInResult, DockerCopyIn};
+            use hlctrl_priv::proto::stream::StreamIn;
+            let (d, server, h) = authelia();
+            h.with_container_env(&[]).with_container_privileged(false);
+            h.on_ctx::<DockerCopyIn, _>(move |ctx, p| {
+                ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+                Ok(CopyInResult {
+                    path: p.path.clone(),
+                    size: p.size.get(),
+                    sha256: p.sha256.clone(),
+                    verified,
+                    replaced: true,
+                })
+            });
+            (d, server, h)
+        }
+
+        fn copy_ins(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::DockerCopyIn)
+                .iter()
+                .map(|c| json!([c.params["container"], c.params["path"], c.params["size"]]))
+                .collect()
+        }
+
+        /// `content` and `content_base64` both arrive as the op's input
+        /// stream; the answer is the helper's read-back, and the audit row
+        /// names the container, the path, the size and the digest — never the
+        /// content.
+        #[tokio::test]
+        async fn copy_in_writes_both_content_forms_and_records_the_call() {
+            use hlctrl_priv::proto::stream::Sha256Hex;
+            let (_d, server, h) = copy_in_server(true);
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["container"], "authelia");
+            assert_eq!(out["path"], "/etc/app.conf");
+            assert_eq!(out["size"], 5);
+            assert_eq!(out["sha256"], Sha256Hex::of(b"hello").as_str());
+            assert_eq!(out["verified"], true);
+            assert_eq!(out["replaced"], true);
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                copy_ins(&h),
+                [json!(["authelia", "/etc/app.conf", 5])],
+                "{:?}",
+                h.methods()
+            );
+            let sent = &h.calls_of(Method::DockerCopyIn)[0].params;
+            assert_eq!(sent["role"], "admin", "{sent}");
+            assert_eq!(sent["overwrite"], false, "{sent}");
+            assert!(sent.get("mode").is_none(), "{sent}");
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_docker_copy_in", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("docker.copy_in"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "container", "{t}");
+            assert_eq!(t["container"], "authelia", "{t}");
+            assert_eq!(t["path"], "/etc/app.conf", "{t}");
+            assert_eq!(t["size"], 5, "{t}");
+            assert_eq!(t["sha256"], Sha256Hex::of(b"hello").as_str(), "{t}");
+            assert_eq!(t["replaced"], true, "{t}");
+            assert!(!t.to_string().contains("hello"), "{t}");
+
+            // The same call with the bytes as base64, and the attrs sent.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            p.content_base64 = Some("aGVsbG8=".to_string());
+            p.mode = Some("0640".into());
+            p.owner = Some("1000:0".into());
+            p.overwrite = true;
+            p.sha256 = Some(Sha256Hex::of(b"hello").as_str().to_string());
+            let Json(out) = server.homelab_docker_copy_in(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let sent = &h.calls_of(Method::DockerCopyIn)[1].params;
+            assert_eq!(sent["mode"], 0o640, "{sent}");
+            assert_eq!(sent["uid"], 1000, "{sent}");
+            assert_eq!(sent["gid"], 0, "{sent}");
+            assert_eq!(sent["overwrite"], true, "{sent}");
+        }
+
+        /// A write the container would not read back is `verify_failed`, and
+        /// it carries what cannot be confirmed.
+        #[tokio::test]
+        async fn copy_in_the_container_would_not_read_back_is_verify_failed() {
+            use hlctrl_priv::proto::stream::Sha256Hex;
+            let (_d, server, _h) = copy_in_server(false);
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{}", out.0);
+            assert_eq!(out.0["data"]["what"], "upload", "{}", out.0);
+            assert_eq!(out.0["data"]["exists"], false, "{}", out.0);
+            assert_eq!(out.0["data"]["verified"], false, "{}", out.0);
+            assert_eq!(out.0["data"]["path"], "/etc/app.conf", "{}", out.0);
+            assert_eq!(out.0["data"]["size"], 5, "{}", out.0);
+            assert_eq!(
+                out.0["data"]["sha256"],
+                Sha256Hex::of(b"hello").as_str(),
+                "{}",
+                out.0
+            );
+        }
+
+        /// Both content arguments, or neither, an oversized file, a digest
+        /// that is not the content's, and a bad path, mode or owner are all
+        /// refused before a node is contacted; a missing reason, where
+        /// `server.yaml` requires one, is `reason_required`.
+        #[tokio::test]
+        async fn copy_in_refusals_never_reach_the_helper() {
+            let (_d, mut server, h) = copy_in_server(true);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {docker.copy_in: {require_reason: true}}")
+                    .unwrap(),
+            );
+
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content_base64 = Some("aGVsbG8=".into());
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+
+            // A base64 text past what the limit can be: refused on its own
+            // length, and the message names both sizes.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            p.content_base64 = Some("A".repeat(node_ops::COPY_IN_ENCODED_MAX + 1));
+            let out = server.homelab_docker_copy_in(Parameters(p)).await.0.0;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let msg = out["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&(node_ops::COPY_IN_ENCODED_MAX + 1).to_string()),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&node_ops::COPY_IN_ENCODED_MAX.to_string()),
+                "{msg}"
+            );
+
+            // More than the limit is refused with both sizes named, before
+            // anything is sent.
+            let over = "x".repeat(node_ops::COPY_IN_MAX_BYTES as usize + 1);
+            let out = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", &over))
+                .await
+                .0
+                .0;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let msg = out["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&(node_ops::COPY_IN_MAX_BYTES + 1).to_string()),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&node_ops::COPY_IN_MAX_BYTES.to_string()),
+                "{msg}"
+            );
+
+            // A declared digest that is not the content's.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.sha256 = Some("0".repeat(64));
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+            let asked = h.calls().len();
+            for (path, mode, owner) in [
+                ("etc/app.conf", None, None),
+                ("/a/../b", None, None),
+                ("/etc/app.conf", Some("0999"), None),
+                ("/etc/app.conf", Some("4755"), None),
+                ("/etc/app.conf", None, Some("root:wheel")),
+                ("/etc/app.conf", None, Some("1000")),
+            ] {
+                let Parameters(mut p) = copy_in("authelia", path, "hello");
+                p.mode = mode.map(str::to_string);
+                p.owner = owner.map(str::to_string);
+                let out = server.homelab_docker_copy_in(Parameters(p)).await.0.0;
+                assert_eq!(out["error"], "invalid_input", "{path} {mode:?} {owner:?}");
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for reason in [None, Some("  ".to_string())] {
+                let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+                p.reason = reason;
+                assert_eq!(
+                    server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                    "reason_required"
+                );
+            }
+            assert!(copy_ins(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// The helper's refusal of a privileged target, and its `exists`
+        /// conflict, keep their code and rule.
+        #[tokio::test]
+        async fn copy_in_keeps_the_helpers_refusals_structured() {
+            use hlctrl_priv::proto::docker_ops::DockerCopyIn;
+            let (_d, server, h) = authelia();
+            h.with_container_env(&[]).with_container_privileged(false);
+            h.on::<DockerCopyIn, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Denied,
+                    "container authelia is privileged",
+                )
+                .with("rule", "exec_into_privileged")
+                .with("target", "0".repeat(64)))
+            });
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{}", out.0);
+            assert_eq!(out.0["rule"], "exec_into_privileged", "{}", out.0);
+
+            h.on::<DockerCopyIn, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "a file is already there",
+                )
+                .with("reason", "exists"))
+            });
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "exists", "{}", out.0);
+        }
+
+        /// A grant in scope writes and is asked nothing; one out of scope gets
+        /// the uniform refusal and reaches no node.
+        #[tokio::test]
+        async fn copy_in_is_contained_to_the_grants_scope() {
+            let (_d, server, h) = copy_in_server(true);
+            let mine = grant(project_rule(&["docker.copy_in"], "authelia"));
+            let Json(out) = principal::scope(
+                mine.clone(),
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            let tenant = json!({"tenant": {"projects": ["authelia"]}});
+            assert_eq!(
+                h.calls_of(Method::DockerCopyIn)[0].params["role"],
+                tenant,
+                "a grant's own wire role"
+            );
+
+            let other = grant(project_rule(&["docker.copy_in"], "auth"));
+            let Json(out) = principal::scope(
+                other,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "docker.copy_in", "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+
+            // A container rule reaches its own container only.
+            let named = grant(container_rule(&["docker.copy_in"], &["authelia-whoami"]));
+            let Json(out) = principal::scope(
+                named,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// A copy into a privileged container, or into this server's own
+        /// project, asks the admin; a grant is refused the self-target and
+        /// never asked.
+        #[tokio::test]
+        async fn copy_in_asks_an_admin_for_a_privileged_or_self_target() {
+            let (_d, mut server, h) = copy_in_server(true);
+            // Privileged: the node's inspect says so, and the admin is asked.
+            h.with_container_privileged(true);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(copy_ins(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            h.with_container_privileged(false);
+
+            // This server's own project.
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "box1".into(),
+                service: None,
+            });
+            let tenant = grant(project_rule(&["docker.copy_in"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert_eq!(copy_ins(&h).len(), 2, "{:?}", h.methods());
         }
 
         // ---- homelab_compose_run ---------------------------------------------
@@ -25605,6 +28370,866 @@ nodes:
             );
         }
 
+        // ---- homelab_job_start ------------------------------------------------
+
+        fn job_call(
+            service: &str,
+            compose_service: &str,
+            argv: &[&str],
+        ) -> Parameters<JobStartParams> {
+            Parameters(JobStartParams {
+                service: service.into(),
+                compose_service: compose_service.into(),
+                node: None,
+                argv: argv.iter().map(|a| a.to_string()).collect(),
+                user: None,
+                workdir: None,
+                reason: Some("long job".into()),
+                changelog: true,
+            })
+        }
+
+        fn job_start_result() -> hlctrl_priv::proto::docker_ops::JobStartResult {
+            hlctrl_priv::proto::docker_ops::JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "authelia-migrate-job-0123456789abcdef".into(),
+                project: "authelia".into(),
+                service: "migrate".into(),
+            }
+        }
+
+        fn on_job_start(h: &FakeHelper) {
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeJobStart, _>(|_| Ok(job_start_result()));
+        }
+
+        /// What every `compose.job_start` was sent: `[project, service, argv]`.
+        fn jobs_started(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::ComposeJobStart)
+                .iter()
+                .map(|c| json!([c.params["project"], c.params["service"], c.params["argv"]]))
+                .collect()
+        }
+
+        /// The resolved project and the named compose service get the argv as
+        /// given; the reply is the job's identity and the calls that follow it,
+        /// and the audit row records the project, the service, the argv and the
+        /// job. Nothing is streamed and no container is read first.
+        #[tokio::test]
+        async fn job_start_sends_the_argv_to_the_resolved_project() {
+            let (_d, server, h) = authelia();
+            on_job_start(&h);
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_job_start(job_call("authelia-whoami", "migrate", &["manage", "--"])),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["service"], "migrate");
+            assert_eq!(out["job_id"], "0123456789abcdef");
+            assert_eq!(out["container"], "authelia-migrate-job-0123456789abcdef");
+            assert_eq!(
+                out["next"],
+                json!([
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-migrate-job-0123456789abcdef", "node": "box1"},
+                     "why": "what the job has written so far"},
+                    {"tool": "homelab_job_status",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "whether the job is still running and what it exited with"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "remove the job's container once its output has been read"},
+                ])
+            );
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                jobs_started(&h),
+                [json!(["authelia", "migrate", ["manage", "--"]])]
+            );
+            assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_job_start", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("compose.job"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "project", "{t}");
+            assert_eq!(t["project"], "authelia", "{t}");
+            assert_eq!(t["compose_service"], "migrate", "{t}");
+            assert_eq!(t["argv"], json!(["manage", "--"]), "{t}");
+            assert_eq!(t["job_id"], "0123456789abcdef", "{t}");
+            assert_eq!(
+                t["container"], "authelia-migrate-job-0123456789abcdef",
+                "{t}"
+            );
+        }
+
+        /// The helper's job cap passes through with its code and data, and
+        /// records nothing: no container was started.
+        #[tokio::test]
+        async fn job_start_keeps_the_job_cap_structured() {
+            let (_d, server, h) = authelia();
+            h.on::<hlctrl_priv::proto::docker_ops::ComposeJobStart, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "project authelia has 16 job containers already, the most is 16",
+                )
+                .with("reason", "too_many_jobs")
+                .with("jobs", 16u32))
+            });
+            let Json(out) = server
+                .homelab_job_start(job_call("authelia", "migrate", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "too_many_jobs", "{}", out.0);
+            assert_eq!(out.0["data"]["jobs"], 16, "{}", out.0);
+            assert!(jobs_started(&h).len() == 1);
+        }
+
+        /// Bad argv, compose service, user or workdir are `invalid_input`
+        /// before any node is asked; an unknown project is `not_found`, matched
+        /// exactly; a missing reason, where `server.yaml` requires one, is
+        /// `reason_required`. None reaches `compose.job_start`.
+        #[tokio::test]
+        async fn job_start_refusals_never_reach_the_helper() {
+            let (_d, mut server, h) = authelia();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.job: {require_reason: true}}")
+                    .unwrap(),
+            );
+            on_job_start(&h);
+            let asked = h.calls().len();
+            let bad: [fn(&mut JobStartParams); 6] = [
+                |p| p.argv.clear(),
+                |p| p.argv = vec!["a\0b".into()],
+                |p| p.compose_service = "web*".into(),
+                |p| p.compose_service = String::new(),
+                |p| p.user = Some("-u".into()),
+                |p| p.workdir = Some("relative".into()),
+            ];
+            for (i, f) in bad.iter().enumerate() {
+                let Parameters(mut p) = job_call("authelia", "authelia", &["id"]);
+                f(&mut p);
+                let Json(out) = server.homelab_job_start(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "case {i}: {}", out.0);
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for service in ["nothing-here", "authelia-whoa", "uthelia"] {
+                let Json(out) = server
+                    .homelab_job_start(job_call(service, "authelia", &["id"]))
+                    .await;
+                assert_eq!(out.0["error"], "not_found", "{service}: {}", out.0);
+            }
+            let Parameters(mut p) = job_call("authelia", "authelia", &["id"]);
+            p.reason = None;
+            let Json(out) = server.homelab_job_start(Parameters(p)).await;
+            assert_eq!(out.0["error"], "reason_required", "{}", out.0);
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored.
+        #[test]
+        fn job_start_params_refuse_unknown_fields() {
+            let base = json!({"service": "authelia", "compose_service": "authelia",
+                              "argv": ["id"], "reason": "r"});
+            assert!(serde_json::from_value::<JobStartParams>(base.clone()).is_ok());
+            for (k, v) in [
+                ("env", json!({"A": "b"})),
+                ("volumes", json!(["/:/host"])),
+                ("ports", json!(["80:80"])),
+                ("entrypoint", json!("sh")),
+                ("stdin", json!("data")),
+                ("tty", json!(true)),
+                ("detach", json!(true)),
+                ("name", json!("job-1")),
+                ("privileged", json!(true)),
+                ("timeout_secs", json!(5)),
+            ] {
+                let mut p = base.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<JobStartParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            let mut p = base;
+            p.as_object_mut().unwrap().remove("compose_service");
+            assert!(serde_json::from_value::<JobStartParams>(p).is_err());
+        }
+
+        /// An admin's job of a `privileged` service asks (`exec_privileged`,
+        /// from the dry run's items); declined, nothing runs. A service with
+        /// nothing the triggers fire for asks nothing.
+        #[tokio::test]
+        async fn job_start_of_a_privileged_service_asks() {
+            use approval::elicit::Answer;
+            use hlctrl_priv::baseline::item::Item;
+            use hlctrl_priv::proto::docker_ops::{ConfigReport, ItemStatus, RenderItem};
+            let (_d, server, h) = authelia();
+            on_job_start(&h);
+            h.with_config_report(ConfigReport {
+                ok: true,
+                items: vec![RenderItem {
+                    service: Some("migrate".into()),
+                    item: Item::Privileged,
+                    elevated: true,
+                    rule: "r".into(),
+                    status: ItemStatus::InBaseline,
+                }],
+                ..ConfigReport::default()
+            });
+            for (answer, runs) in [(Answer::Declined, 0), (Answer::Approved, 1)] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_job_start",
+                    &[answer],
+                    server.homelab_job_start(job_call("authelia-whoami", "migrate", &["x"])),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("privileged"), "{}", asked[0]);
+                assert_eq!(h.calls_of(Method::ComposeJobStart).len(), runs, "{}", out.0);
+            }
+        }
+
+        /// A service of this server's own project is refused for a grant
+        /// (`self_target`) before the helper is asked; an admin is asked, and
+        /// the job starts only once approved.
+        #[tokio::test]
+        async fn job_start_refuses_this_servers_own_project() {
+            let (_d, mut server, h) = authelia();
+            on_job_start(&h);
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "box1".into(),
+                service: None,
+            });
+            let tenant = grant(project_rule(&["compose.job"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+            let Json(out) = server
+                .homelab_job_start(job_call("authelia-whoami", "whoami", &["id"]))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_start",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("whoami"), "{asked:?}");
+            assert!(jobs_started(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), _) = in_asking_session(
+                "homelab_job_start",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_job_start(job_call("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(jobs_started(&h).len(), 1, "{:?}", h.methods());
+        }
+
+        /// A project rule covers its project and asks nothing; a root rule
+        /// every project of its root. A container rule never does, and neither
+        /// does a rule for another op.
+        #[tokio::test]
+        async fn job_start_grants_cover_projects_and_roots_only() {
+            let (_d, server, h) = authelia_in_roots();
+            on_job_start(&h);
+            let call = |service: &'static str, who: Principal| {
+                let server = server.clone();
+                async move {
+                    let Json(out) = principal::scope(
+                        who,
+                        server.homelab_job_start(job_call(service, "migrate", &["id"])),
+                    )
+                    .await;
+                    out.0
+                }
+            };
+            let project = grant(project_rule(&["compose.job"], "authelia"));
+            let out = call("authelia", project.clone()).await;
+            assert_eq!(out["project"], "authelia", "{out}");
+            assert_eq!(out["job_id"], "0123456789abcdef", "{out}");
+            let out = call("auth", project).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "compose.job");
+
+            let root = grant(json!({"allow": [{"ops": ["compose.job"],
+                "target": {"type": "root", "node": "box1", "root": "docker"}}]}));
+            let out = call("later", root).await;
+            assert_eq!(out["project"], "later", "{out}");
+
+            for other in [
+                grant(json!({"allow": [{"ops": ["docker.exec"],
+                    "target": {"type": "container", "node": "box1", "container": "authelia"}}]})),
+                grant(project_rule(
+                    &["docker.exec", "compose.oneshot"],
+                    "authelia",
+                )),
+            ] {
+                let out = call("authelia", other).await;
+                assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            }
+        }
+
+        // ---- homelab_job_status and homelab_job_remove --------------------
+
+        use std::sync::{Arc, Mutex};
+
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            ContainerDetail, ContainerRemoveResult, DetailState, DockerContainerDetail,
+            DockerContainerRemove,
+        };
+
+        /// The fixture's rows plus four containers of `authelia` that look like
+        /// jobs: two that are (one running, one exited), one whose name is one
+        /// hex short, and one whose name says `whoami` while its service label
+        /// says `other`.
+        fn job_fixture_rows() -> Vec<ContainerRow> {
+            let mut rows = authelia_rows("/srv/docker");
+            let job = |name: &str, service: &str, state: &str| ContainerRow {
+                id: "1".repeat(64),
+                name: name.into(),
+                state: state.into(),
+                status: state.into(),
+                image: "img:latest".into(),
+                project: Some("authelia".into()),
+                service: Some(service.into()),
+                working_dir: Some("/srv/docker/authelia".into()),
+                config_files: Some(vec!["/srv/docker/authelia/compose.yaml".into()]),
+                ports: vec![],
+            };
+            rows.push(job(
+                "authelia-migrate-job-0123456789abcdef",
+                "migrate",
+                "running",
+            ));
+            rows.push(job(
+                "authelia-import-job-fedcba9876543210",
+                "import",
+                "exited",
+            ));
+            rows.push(job(
+                "authelia-migrate-job-0123456789abcde",
+                "migrate",
+                "exited",
+            ));
+            rows.push(job(
+                "authelia-whoami-job-1111111111111111",
+                "other",
+                "exited",
+            ));
+            rows
+        }
+
+        /// What `docker.container_detail` answers for a job container: its
+        /// state, exit code 3 once exited, and the one-off label.
+        fn job_detail(name: &str, state: &str, exit_code: i64) -> ContainerDetail {
+            let mut labels = std::collections::BTreeMap::new();
+            labels.insert("com.docker.compose.oneoff".to_string(), "True".to_string());
+            ContainerDetail {
+                id: "1".repeat(64),
+                name: name.into(),
+                image_ref: "img:latest".into(),
+                state: DetailState {
+                    status: state.into(),
+                    exit_code,
+                    restart_count: 0,
+                    started_at: "2026-11-16T10:00:00Z".into(),
+                    finished_at: if state == "running" {
+                        "0001-01-01T00:00:00Z".into()
+                    } else {
+                        "2026-11-16T10:05:00Z".into()
+                    },
+                    oom_killed: false,
+                },
+                health: None,
+                env: Vec::new(),
+                env_withheld: 0,
+                mounts: Vec::new(),
+                networks: Vec::new(),
+                labels,
+                restart_policy: "no".into(),
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            }
+        }
+
+        /// The canned helper for the job tools: the listing of
+        /// [`job_fixture_rows`], a detail for every name in it, and a removal
+        /// that takes the container out of the listing — which is what the
+        /// read-back then reports.
+        fn on_job_rows(h: &FakeHelper) {
+            let store = Arc::new(Mutex::new(job_fixture_rows()));
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerPs, _>(move |p| {
+                    Ok(store
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| match &p.filter {
+                            PsFilter::All => true,
+                            PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                            PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                            PsFilter::Name(n) => r.name == n.as_str(),
+                        })
+                        .cloned()
+                        .collect())
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerDetail, _>(move |p| {
+                    let found = store
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r.name == p.container.as_str())
+                        .cloned();
+                    match found {
+                        Some(r) => Ok(job_detail(
+                            &r.name,
+                            &r.state,
+                            if r.state == "running" { 0 } else { 3 },
+                        )),
+                        None => Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::NotFound,
+                            "no container",
+                        )),
+                    }
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerRemove, _>(move |p| {
+                    let name = p.container.as_str().to_string();
+                    let mut rows = store.lock().unwrap();
+                    let before = rows.len();
+                    rows.retain(|r| r.name != name);
+                    if rows.len() == before {
+                        return Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::NotFound,
+                            "no container",
+                        ));
+                    }
+                    Ok(ContainerRemoveResult {
+                        container: name,
+                        id: "1".repeat(64),
+                        project: "authelia".into(),
+                        service: "migrate".into(),
+                        removed: true,
+                    })
+                });
+            }
+        }
+
+        fn job_status_call(service: &str, job_id: Option<&str>) -> Parameters<JobStatusParams> {
+            Parameters(JobStatusParams {
+                service: service.into(),
+                node: None,
+                job_id: job_id.map(str::to_string),
+            })
+        }
+
+        fn job_remove_call(service: &str, job_id: &str, stop: bool) -> Parameters<JobRemoveParams> {
+            Parameters(JobRemoveParams {
+                service: service.into(),
+                job_id: job_id.into(),
+                node: None,
+                stop,
+                reason: Some("clean up".into()),
+                changelog: true,
+            })
+        }
+
+        /// The listing is the project's jobs, with the state and exit code the
+        /// node reports; a service container, a look-alike name and a container
+        /// whose service label contradicts its name are not in it. `next` names
+        /// the logs and the removal of each job.
+        #[tokio::test]
+        async fn job_status_lists_the_projects_jobs() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", None))
+                .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(
+                out["jobs"],
+                json!([
+                    {"job_id": "0123456789abcdef",
+                     "container": "authelia-migrate-job-0123456789abcdef",
+                     "service": "migrate", "state": "running", "exit_code": 0,
+                     "started_at": "2026-11-16T10:00:00Z",
+                     "finished_at": "0001-01-01T00:00:00Z", "oom_killed": false},
+                    {"job_id": "fedcba9876543210",
+                     "container": "authelia-import-job-fedcba9876543210",
+                     "service": "import", "state": "exited", "exit_code": 3,
+                     "started_at": "2026-11-16T10:00:00Z",
+                     "finished_at": "2026-11-16T10:05:00Z", "oom_killed": false},
+                ])
+            );
+            assert_eq!(
+                out["next"],
+                json!([
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-migrate-job-0123456789abcdef", "node": "box1"},
+                     "why": "what this job has written"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "0123456789abcdef"},
+                     "why": "remove this job's container once its output has been read"},
+                    {"tool": "homelab_logs",
+                     "args": {"service": "authelia-import-job-fedcba9876543210", "node": "box1"},
+                     "why": "what this job has written"},
+                    {"tool": "homelab_job_remove",
+                     "args": {"service": "authelia", "node": "box1",
+                              "job_id": "fedcba9876543210"},
+                     "why": "remove this job's container once its output has been read"},
+                ])
+            );
+        }
+
+        /// One job by id; an id the project has no job for is `not_found`, and
+        /// a malformed id is refused before the node is asked.
+        #[tokio::test]
+        async fn job_status_one_by_id_and_an_unknown_id_is_not_found() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("0123456789abcdef")))
+                .await;
+            assert_eq!(out.0["jobs"].as_array().map(Vec::len), Some(1));
+            assert_eq!(out.0["jobs"][0]["service"], "migrate");
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("1111111111111111")))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            let asked = h.calls().len();
+            let Json(out) = server
+                .homelab_job_status(job_status_call("authelia", Some("nope")))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+            let Json(out) = server
+                .homelab_job_status(job_status_call("nothing-here", None))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+        }
+
+        /// A project rule reads its own project's jobs and no other's; a
+        /// container rule never covers the op. The read asks nothing.
+        #[tokio::test]
+        async fn job_status_grants_cover_their_own_projects_only() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let own = grant(project_rule(&["job.read"], "authelia"));
+            let Json(out) = principal::scope(
+                own.clone(),
+                server.homelab_job_status(job_status_call("authelia", None)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["jobs"].as_array().map(Vec::len), Some(2));
+            let Json(out) = principal::scope(
+                own,
+                server.homelab_job_status(job_status_call("auth", None)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            // A container rule cannot even be written: a job belongs to its
+            // project, not to a container a grant could have named.
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(container_rule(
+                    &["job.read"],
+                    &["authelia"]
+                ))
+                .is_err(),
+                "a container rule listing job.read"
+            );
+        }
+
+        /// An argument the tool does not take is refused when the call is
+        /// decoded, never silently ignored; `job_id` and `service` are required.
+        #[test]
+        fn job_tool_params_refuse_unknown_fields() {
+            let status = json!({"service": "authelia"});
+            assert!(serde_json::from_value::<JobStatusParams>(status.clone()).is_ok());
+            let mut with_reason = status.clone();
+            with_reason["reason"] = json!("r");
+            let e = serde_json::from_value::<JobStatusParams>(with_reason).unwrap_err();
+            assert!(e.to_string().contains("unknown field"), "{e}");
+
+            let remove = json!({"service": "authelia", "job_id": "0123456789abcdef"});
+            assert!(serde_json::from_value::<JobRemoveParams>(remove.clone()).is_ok());
+            for (k, v) in [
+                ("force", json!(true)),
+                ("volumes", json!(true)),
+                ("container", json!("authelia-migrate-job-0123456789abcdef")),
+                ("compose_service", json!("migrate")),
+            ] {
+                let mut p = remove.clone();
+                p[k] = v;
+                let e = serde_json::from_value::<JobRemoveParams>(p).unwrap_err();
+                assert!(e.to_string().contains("unknown field"), "{k}: {e}");
+            }
+            for missing in [
+                json!({"service": "authelia"}),
+                json!({"job_id": "0".repeat(16)}),
+            ] {
+                assert!(serde_json::from_value::<JobRemoveParams>(missing).is_err());
+            }
+        }
+
+        /// An admin's removal asks (the tool's mode is `always`, as every
+        /// removal here): declined nothing is removed, approved it is, and the
+        /// answer carries the read-back and the changelog.
+        #[tokio::test]
+        async fn job_remove_asks_then_removes_and_reads_it_back() {
+            use approval::elicit::Answer;
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_remove",
+                &[Answer::Declined],
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("0123456789abcdef"), "{asked:?}");
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_job_remove",
+                &[Answer::Approved],
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["project"], "authelia");
+            assert_eq!(out["job_id"], "0123456789abcdef");
+            assert_eq!(out["container"], "authelia-migrate-job-0123456789abcdef");
+            assert_eq!(out["service"], "migrate");
+            assert_eq!(out["removed"], true);
+            assert_eq!(out["exists"], false);
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            let calls = h.calls_of(Method::DockerContainerRemove);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].params["container"],
+                json!("authelia-migrate-job-0123456789abcdef")
+            );
+            assert_eq!(calls[0].params["kind"], json!("job"));
+            assert_eq!(calls[0].params["stop"], json!(false));
+        }
+
+        /// `stop` is the op's `stop: true`, and a grant is asked nothing.
+        #[tokio::test]
+        async fn job_remove_with_stop_sends_stop_true() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", true)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let calls = h.calls_of(Method::DockerContainerRemove);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["stop"], json!(true));
+            assert_eq!(calls[0].params["kind"], json!("job"));
+        }
+
+        /// A container the node still lists after the removal said it succeeded
+        /// is `verify_failed`, with `exists: true`.
+        #[tokio::test]
+        async fn job_remove_a_container_still_listed_is_verify_failed() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            h.on::<DockerContainerRemove, _>(|p| {
+                Ok(ContainerRemoveResult {
+                    container: p.container.as_str().into(),
+                    id: "1".repeat(64),
+                    project: "authelia".into(),
+                    service: "migrate".into(),
+                    removed: true,
+                })
+            });
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "verify_failed", "{}", out.0);
+            assert_eq!(out.0["data"]["exists"], true, "{}", out.0);
+            assert_eq!(
+                out.0["data"]["container"], "authelia-migrate-job-0123456789abcdef",
+                "{}",
+                out.0
+            );
+        }
+
+        /// A running job without `stop`: the helper's `conflict` (`running`)
+        /// passes through with its kind and data, and nothing is read back.
+        #[tokio::test]
+        async fn job_remove_a_running_job_without_stop_keeps_the_conflict() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            h.on::<DockerContainerRemove, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "the container is running",
+                )
+                .with("reason", "running"))
+            });
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "running", "{}", out.0);
+        }
+
+        /// A read-back that could not be made is `exists: null`, and the
+        /// removal still succeeded.
+        #[tokio::test]
+        async fn job_remove_an_unreadable_read_back_is_exists_null() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let store = Arc::new(Mutex::new(job_fixture_rows()));
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerPs, _>(move |p| {
+                    let rows = store.lock().unwrap();
+                    if rows.len() < job_fixture_rows().len() {
+                        return Err(hlctrl_priv::proto::HelperError::new(
+                            hlctrl_priv::proto::ErrorKind::CommandFailed,
+                            "docker is unhappy",
+                        ));
+                    }
+                    Ok(rows
+                        .iter()
+                        .filter(|r| match &p.filter {
+                            PsFilter::All => true,
+                            PsFilter::Project(n) => r.project.as_deref() == Some(n.as_str()),
+                            PsFilter::Service(n) => r.service.as_deref() == Some(n.as_str()),
+                            PsFilter::Name(n) => r.name == n.as_str(),
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>())
+                });
+            }
+            {
+                let store = Arc::clone(&store);
+                h.on::<DockerContainerRemove, _>(move |p| {
+                    store
+                        .lock()
+                        .unwrap()
+                        .retain(|r| r.name != p.container.as_str());
+                    Ok(ContainerRemoveResult {
+                        container: p.container.as_str().into(),
+                        id: "1".repeat(64),
+                        project: "authelia".into(),
+                        service: "migrate".into(),
+                        removed: true,
+                    })
+                });
+            }
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["removed"], true);
+            assert!(out.0["exists"].is_null(), "{}", out.0);
+        }
+
+        /// A job id the project has no container for is `not_found` and removes
+        /// nothing; a grant whose rules do not cover the project is refused
+        /// before the node is asked.
+        #[tokio::test]
+        async fn job_remove_an_unknown_job_and_an_out_of_scope_grant() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["job.remove"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_job_remove(job_remove_call("authelia", "9999999999999999", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+            let other = grant(project_rule(&["job.remove"], "auth"));
+            let Json(out) = principal::scope(
+                other,
+                server.homelab_job_remove(job_remove_call("authelia", "0123456789abcdef", false)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "job.remove");
+            assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+        }
+
+        /// The `next` that `homelab_job_start` promises is real: a grant on the
+        /// project reads a job's logs by its exact container name, and the
+        /// container it resolves to is the job's, not the service's.
+        #[tokio::test]
+        async fn logs_reads_a_job_container_by_its_exact_name_for_a_project_grant() {
+            let (_d, server, h) = authelia();
+            on_job_rows(&h);
+            let tenant = grant(project_rule(&["logs.read"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_logs(logs("authelia-migrate-job-0123456789abcdef")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(
+                out.0["lines"].as_array().is_some_and(
+                    |l| l.contains(&json!("log of authelia-migrate-job-0123456789abcdef"))
+                ),
+                "{}",
+                out.0
+            );
+            let call = &h.calls_of(Method::DockerLogs)[0];
+            assert_eq!(
+                call.params["container"],
+                json!("authelia-migrate-job-0123456789abcdef")
+            );
+        }
+
         // ---- through the MCP service ----------------------------------------
 
         /// POST one JSON-RPC request to `path` with a bearer `token`.
@@ -25828,7 +29453,10 @@ nodes:
             // tool performs.
             assert_eq!(rows[3]["tool"], "homelab_compose_remove");
             assert_eq!(rows[3]["decision"], "deny");
-            assert_eq!(rows[3]["op"], "compose.down,compose.rm,compose.rmi");
+            assert_eq!(
+                rows[3]["op"],
+                "compose.down,compose.rm,compose.rmi,compose.remove_preflight"
+            );
             assert!(rows[3]["target"].is_null());
         }
 
@@ -26060,6 +29688,7 @@ nodes:
                 "homelab_check",
                 "homelab_logs",
                 "homelab_inspect",
+                "homelab_job_status",
                 "homelab_file_read",
                 "homelab_secret_list",
                 "homelab_compose_baseline",
@@ -26145,6 +29774,7 @@ nodes:
                 "homelab_compose",
                 "homelab_compose_remove",
                 "homelab_compose_run",
+                "homelab_job_start",
                 "homelab_docker_exec",
                 "homelab_file_write",
                 "homelab_file_edit",
@@ -27150,6 +30780,10 @@ nodes:
                     "service": {"name": "x", "image": "nginx", "no_healthcheck": "r"}
                 }),
                 "homelab_service_list" => json!({"node": "nodeA", "project": "jellyfin"}),
+                "homelab_service_update" => json!({
+                    "node": "nodeA", "project": "jellyfin", "service": "api",
+                    "reason": "r", "image": "nginx:latest"
+                }),
                 "homelab_service_remove" => {
                     json!({"node": "nodeA", "project": "jellyfin", "service": "x", "reason": "r"})
                 }
@@ -27171,8 +30805,14 @@ nodes:
                 "homelab_helper_status" => json!({"node": "nodeA"}),
                 "homelab_dataset_for_path" => json!({"node": "nodeA", "path": "/pool3/test/x"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
+                "homelab_docker_copy_in" => with(json!({"path": "/etc/app.conf", "content": "x"})),
                 "homelab_compose_run" => {
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
+                }
+                "homelab_job_start" => with(json!({"compose_service": "jellyfin", "argv": ["id"]})),
+                "homelab_job_status" => json!({"service": "jellyfin"}),
+                "homelab_job_remove" => {
+                    json!({"service": "jellyfin", "job_id": "0".repeat(16), "reason": "r"})
                 }
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
@@ -27216,6 +30856,7 @@ nodes:
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
                 "homelab_service_create" => server.homelab_service_create(p(args)).await,
                 "homelab_service_list" => server.homelab_service_list(p(args)).await,
+                "homelab_service_update" => server.homelab_service_update(p(args)).await,
                 "homelab_service_remove" => server.homelab_service_remove(p(args)).await,
                 "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
@@ -27240,7 +30881,11 @@ nodes:
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
                 "homelab_dataset_for_path" => server.homelab_dataset_for_path(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
+                "homelab_docker_copy_in" => server.homelab_docker_copy_in(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
+                "homelab_job_start" => server.homelab_job_start(p(args)).await,
+                "homelab_job_status" => server.homelab_job_status(p(args)).await,
+                "homelab_job_remove" => server.homelab_job_remove(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,
@@ -31162,6 +34807,191 @@ nodes:
                         "approved by elicitation",
                     ]
                 );
+            }
+
+            /// One ask of a real call in a session that can use both gates
+            /// (D20: `auto` chose elicitation for a client in
+            /// `honours_flag`, so it also lists `homelab_approve`), held in
+            /// [`SESSION`] under whoever `fut` runs as (scope it to
+            /// [`oauth`] to match the session that later runs
+            /// `homelab_approve`); with the summaries the human was shown.
+            async fn asked_in_per_call_session<F: std::future::Future>(
+                tool: &str,
+                args: Value,
+                answers: &[Answer],
+                fut: F,
+            ) -> (F::Output, Vec<String>) {
+                let asker = Arc::new(FakeAsker::answering(answers));
+                let ctx = Arc::new(approval::CallCtx::new(
+                    asker.clone(),
+                    Some(SESSION.into()),
+                    approval::gate::SessionView {
+                        client_name: Some("claude-code".into()),
+                        form_elicitation: true,
+                    },
+                    CallToolRequestParams::new(tool.to_string())
+                        .with_arguments(args.as_object().unwrap().clone()),
+                    None,
+                ));
+                let out = approval::scope(ctx, fut).await;
+                let asked = asker.asked.lock().unwrap().clone();
+                (out, asked)
+            }
+
+            /// The fixture of a `homelab_compose_remove` call in a session
+            /// that lists `homelab_approve` and elicits: a compose server
+            /// with a store for the audit rows, and a dialog wide enough to
+            /// show that call's summary whole (so D20 keeps the ask on
+            /// elicitation).
+            async fn per_call_remove_server() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+                let (d, mut server, h) = compose_server_fixture();
+                server.store = Some(Arc::new(
+                    store::Store::open(&d.path().join("state"))
+                        .await
+                        .expect("store"),
+                ));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {gate: {elicitation_max_lines: 40}}",
+                    )
+                    .unwrap(),
+                );
+                (d, server, h)
+            }
+
+            /// A session that lists `homelab_approve` and elicits: an ask
+            /// that went unanswered (no answer in time, or no prompt at all)
+            /// is not the admin's refusal. The call is held, answers
+            /// `approval_required` as the `approve_tool` gate answers, is
+            /// audited as held for `homelab_approve`, and `homelab_approve`
+            /// then runs it once, in that session only.
+            #[tokio::test]
+            async fn an_unanswered_elicitation_is_held_for_homelab_approve() {
+                for answer in [Answer::Timeout, Answer::Failed] {
+                    let (_d, server, h) = per_call_remove_server().await;
+                    let args = json!({"service": "web", "operation": "rm"});
+                    let params: Parameters<ComposeRemoveParams> =
+                        Parameters(serde_json::from_value(args.clone()).unwrap());
+                    let (Json(out), asked) = asked_in_per_call_session(
+                        "homelab_compose_remove",
+                        args.clone(),
+                        &[answer],
+                        principal::scope(oauth("me"), server.homelab_compose_remove(params)),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}: the call was elicited");
+                    assert_eq!(out.0["error"], "approval_required", "{}", out.0);
+                    assert_eq!(out.0["data"]["gate"], "approve_tool", "{}", out.0);
+                    assert!(
+                        out.0["data"]["summary"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("every call of this tool")),
+                        "{}",
+                        out.0
+                    );
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 0, "nothing ran");
+                    let client =
+                        connect(&server, oauth("me"), Client::new("claude-code", true)).await;
+                    let ran = call(
+                        &client,
+                        approval::APPROVE_TOOL,
+                        json!({"approval_id": out.0["data"]["approval_id"],
+                               "summary": out.0["data"]["summary"]}),
+                    )
+                    .await;
+                    assert!(ran.get("error").is_none(), "{ran}");
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+                    let again = call(
+                        &client,
+                        approval::APPROVE_TOOL,
+                        json!({"approval_id": out.0["data"]["approval_id"],
+                               "summary": out.0["data"]["summary"]}),
+                    )
+                    .await;
+                    assert_eq!(again["error"], "approval_expired", "{again}");
+                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1, "used once");
+                    let reasons: Vec<String> = approval_rows(&server)
+                        .await
+                        .into_iter()
+                        .map(|r| r.2)
+                        .collect();
+                    assert_eq!(
+                        reasons,
+                        [
+                            format!(
+                                "{} by elicitation; held for homelab_approve",
+                                answer.as_str()
+                            ),
+                            "approved by homelab_approve".to_string(),
+                        ]
+                    );
+                    client.cancel().await.unwrap();
+                }
+            }
+
+            /// An explicit answer of the human is final in every session:
+            /// in one that lists `homelab_approve` a decline, a cancel or an
+            /// accept that does not approve ends the call, holds nothing and
+            /// runs nothing.
+            #[tokio::test]
+            async fn an_explicit_decline_is_final_where_homelab_approve_is_listed() {
+                let (_d, server, h) = per_call_remove_server().await;
+                let args = json!({"service": "web", "operation": "rm"});
+                for answer in [Answer::Declined, Answer::Cancelled, Answer::NotApproved] {
+                    let params: Parameters<ComposeRemoveParams> =
+                        serde_json::from_value(args.clone()).unwrap();
+                    let (Json(out), asked) = asked_in_per_call_session(
+                        "homelab_compose_remove",
+                        args.clone(),
+                        &[answer],
+                        server.homelab_compose_remove(params),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}");
+                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
+                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
+                }
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
+                assert_eq!(server.pending.len(), 0, "nothing held");
+                let reasons: Vec<String> = approval_rows(&server)
+                    .await
+                    .into_iter()
+                    .map(|r| r.2)
+                    .collect();
+                assert_eq!(
+                    reasons,
+                    [
+                        "declined by elicitation",
+                        "cancelled by elicitation",
+                        "not_approved by elicitation",
+                    ]
+                );
+            }
+
+            /// A session that lists no `homelab_approve` (a client outside
+            /// `honours_flag`, so elicitation is its only gate): an ask that
+            /// went unanswered is still final, and says so.
+            #[tokio::test]
+            async fn an_unanswered_elicitation_is_final_without_homelab_approve() {
+                let (_d, server, h) = compose_server_fixture();
+                let args = json!({"service": "web", "operation": "rm"});
+                for answer in [Answer::Timeout, Answer::Failed] {
+                    let params: Parameters<ComposeRemoveParams> =
+                        serde_json::from_value(args.clone()).unwrap();
+                    let (Json(out), asked) = in_asking_session(
+                        "homelab_compose_remove",
+                        &[answer],
+                        server.homelab_compose_remove(params),
+                    )
+                    .await;
+                    assert_eq!(asked.len(), 1, "{answer:?}");
+                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
+                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
+                }
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
+                assert_eq!(server.pending.len(), 0, "nothing held");
             }
 
             /// A container that is not privileged asks nothing under the

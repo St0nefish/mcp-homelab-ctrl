@@ -96,13 +96,18 @@ pub struct Selected {
 /// columns, the most one takes.
 pub const DIALOG_WIDTH: usize = 76;
 
+/// The columns `line` takes in the elicitation dialog: one for an ASCII
+/// character, two for anything else, the most one character takes.
+pub fn dialog_columns(line: &str) -> usize {
+    line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
 /// Whether `summary` shows whole in the elicitation dialog: at most
 /// `max_lines` lines (every `\n` starts one, a trailing one too), none
 /// wider than [`DIALOG_WIDTH`].
 pub fn fits_dialog(summary: &str, max_lines: usize) -> bool {
-    let width = |l: &str| -> usize { l.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
     let lines: Vec<&str> = summary.split('\n').collect();
-    lines.len() <= max_lines && lines.iter().all(|l| width(l) <= DIALOG_WIDTH)
+    lines.len() <= max_lines && lines.iter().all(|l| dialog_columns(l) <= DIALOG_WIDTH)
 }
 
 /// Select the gate of `principal`'s session, which declared `view`: an

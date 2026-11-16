@@ -210,6 +210,22 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "copy-in-self-target",
+            target(
+                "homelab_docker_copy_in",
+                "docker.copy_in",
+                json!({"node": "box1", "project": "hlctrl", "service": "hlctrl-mcp",
+                       "container": "hlctrl-mcp-1", "path": "/home/hlctrl-mcp/.ssh/id_ed25519",
+                       "size": 1831, "overwrite": true}),
+                vec![Reason::SelfTarget {
+                    what: "the file lands at /home/hlctrl-mcp/.ssh/id_ed25519 in container \
+                           hlctrl-mcp-1 of 'hlctrl' on box1, beside this server's credentials \
+                           and secrets"
+                        .into(),
+                }],
+            ),
+        ),
+        (
             "self-target-pull",
             target(
                 "homelab_compose",

@@ -20,15 +20,18 @@
 use crate::caller::CallerRole;
 use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
-    FileAttrs, FileAttrsParams, PathResolve, PathResolveParams, SecretCopy, SecretCopyParams,
-    SecretDelete, SecretDeleteParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet,
-    SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretList, SecretListParams,
-    SecretPutResult, SecretSet, SecretSetParams, SecretSlot,
+    FileAttrs, FileAttrsParams, PathResolve, PathResolveParams, PathStat, PathStatParams,
+    SecretCopy, SecretCopyParams, SecretDelete, SecretDeleteParams, SecretEnvKeys,
+    SecretEnvKeysParams, SecretEnvSet, SecretEnvSetParams, SecretGenerate, SecretGenerateParams,
+    SecretList, SecretListParams, SecretPutResult, SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::role::{CallerKind, Role};
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
-use hlctrl_priv::proto::types::{Expect, ProjectName, SecretName, Stat};
+use hlctrl_priv::proto::types::{Expect, Kind, ProjectName, SecretName, Stat};
+use hlctrl_priv::proto::{ErrorKind, HelperError};
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
@@ -48,6 +51,7 @@ use crate::resolver::op_cli::OpResolver;
 use crate::resolver::transform::SecretTransform;
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
+use crate::verify::PostState;
 
 /// The directory, relative to a service's directory, holding its secrets:
 /// the helper's own constant.
@@ -1162,6 +1166,16 @@ pub struct SecretDeleted {
     pub snapshot: Option<Vec<String>>,
     /// `no_snapshot_backend` on a node that takes no snapshot.
     pub change_warnings: Vec<crate::files::remove::ChangeWarning>,
+    /// What the node said when the whole-file delete listed the secret back:
+    /// whether the file is still there. [`PostState::NotRead`] for a key
+    /// delete, which reports [`key_present`](Self::key_present) instead. A
+    /// file the node still has is never reported here: it is
+    /// [`HlError::VerifyFailed`] instead.
+    pub exists: PostState,
+    /// What the node said when a key delete listed the secret back: whether
+    /// the env file still sets the key. [`PostState::NotRead`] for a
+    /// whole-file delete.
+    pub key_present: PostState,
 }
 
 impl SecretDeleted {
@@ -1175,13 +1189,21 @@ impl SecretDeleted {
     }
 
     /// The response of `secret.delete`, for the MCP tool and the CLI alike:
-    /// the result, `snapshot`, any `warnings` and the `changelog` outcome.
+    /// the result, `snapshot`, any `warnings`, the read-back (`exists` for a
+    /// whole-file delete, `key_present` for a key delete) and the `changelog`
+    /// outcome.
     pub fn to_value(&self, changelog: serde_json::Value) -> serde_json::Value {
         let mut value =
             serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
         value["snapshot"] = serde_json::json!(self.snapshot);
         if !self.change_warnings.is_empty() {
             value["warnings"] = serde_json::json!(self.change_warnings);
+        }
+        if let Some(field) = self.exists.field() {
+            value["exists"] = field;
+        }
+        if let Some(field) = self.key_present.field() {
+            value["key_present"] = field;
         }
         value["changelog"] = changelog;
         value
@@ -1208,6 +1230,85 @@ pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
     Ok(())
 }
 
+/// The read-back after a secret delete: list the project's secrets again —
+/// the same listing `homelab_secret_list` serves — and ask whether what the
+/// delete was meant to take away is still there: the whole file, or that one
+/// key of the env file.
+///
+/// A secret the node still has after a delete that reported success is
+/// [`HlError::VerifyFailed`]: the caller must not act as though the value
+/// were gone. A listing that failed, or one that could not read the env
+/// file's keys, is not the delete's failure and leaves the read-back `null`.
+/// The listing reads names and key names only; no value is read out.
+async fn confirm_secret_gone(
+    client: &crate::priv_client::PrivClient,
+    resolved: &ResolvedFile,
+    key: Option<&EnvKey>,
+    deleted: &mut SecretDeleted,
+) -> Result<()> {
+    let name = deleted.result.name.clone();
+    let path = deleted.result.path.clone();
+    let listed = match client
+        .call::<SecretList>(&SecretListParams {
+            role: resolved.role(),
+            project: resolved.project()?.clone(),
+        })
+        .await
+    {
+        Ok(list) => list,
+        Err(_) => {
+            match key {
+                Some(_) => deleted.key_present = PostState::Unknown,
+                None => deleted.exists = PostState::Unknown,
+            }
+            return Ok(());
+        }
+    };
+    let entry = listed.entries.iter().find(|s| s.name == name);
+    match key {
+        None => {
+            let there = entry.is_some();
+            deleted.exists = PostState::There(there);
+            if there {
+                return Err(HlError::verify_failed(
+                    "secret",
+                    format!("{path} is still there after the delete reported success"),
+                    &[("path", json!(path)), ("name", json!(name))],
+                ));
+            }
+        }
+        Some(key) => {
+            let present = match entry {
+                // The file is gone, so the key went with it.
+                None => false,
+                Some(entry) => match entry.keys.as_ref() {
+                    // The file is there but its keys could not be read: the
+                    // node did not answer whether the key survived.
+                    None => {
+                        deleted.key_present = PostState::Unknown;
+                        return Ok(());
+                    }
+                    Some(keys) => keys.iter().any(|k| k.key == key.as_str()),
+                },
+            };
+            deleted.key_present = PostState::There(present);
+            if present {
+                return Err(HlError::verify_failed(
+                    "secret key",
+                    format!("{path} still sets {key} after the delete reported success"),
+                    &[
+                        ("path", json!(path)),
+                        ("name", json!(name)),
+                        ("key", json!(key.as_str())),
+                        ("key_present", json!(true)),
+                    ],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delete a secret on the node (`secret.delete`): the whole secret file, or
 /// with `key` that one key's line of the env file, rewritten in place. No
 /// value is read out, returned or logged.
@@ -1215,8 +1316,9 @@ pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
 /// The secret (and the key) must exist: that is checked before the lock, so
 /// a delete of nothing takes no snapshot, and checked again by the helper
 /// under it. Then one session holding the project lock takes the `pre-`
-/// snapshot, anchored on the secret, and deletes. The caller writes the
-/// changelog after.
+/// snapshot, anchored on the secret, and deletes. The project's secrets are
+/// listed back afterwards, so the result says whether the file (or the key)
+/// is really gone. The caller writes the changelog after.
 ///
 /// # Errors
 ///
@@ -1224,7 +1326,9 @@ pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
 /// env file; [`HlError::NotFound`] for a missing secret or key;
 /// [`HlError::Locked`]; a failed snapshot; the helper's refusals (a symlink,
 /// a directory or a hardlinked file; an env file it cannot edit, such as one
-/// assigning a key twice).
+/// assigning a key twice). A secret the listing still shows after the delete
+/// is [`HlError::VerifyFailed`]; a listing that could not be read is not an
+/// error and leaves the read-back `null`.
 pub async fn secret_delete_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -1275,7 +1379,7 @@ pub async fn secret_delete_matched(
         .await
         .map_err(withhold_digests)?;
     drop(session);
-    Ok(SecretDeleted {
+    let mut deleted = SecretDeleted {
         result: model::SecretDeleteResult {
             node: resolved.node.clone(),
             service: resolved.service.clone(),
@@ -1289,7 +1393,239 @@ pub async fn secret_delete_matched(
         change_warnings: crate::files::snapshot::no_snapshot_warning(&entry)
             .into_iter()
             .collect(),
-    })
+        exists: PostState::default(),
+        key_present: PostState::default(),
+    };
+    confirm_secret_gone(&client, &resolved, key, &mut deleted).await?;
+    Ok(deleted)
+}
+
+/// Whether a [`secret_delete_preflight`] would remove anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretWould {
+    /// The delete would take the file, or that one key of the env file.
+    Remove,
+    /// There is nothing to take: the secret is not on the node, or the env
+    /// file does not set the key named.
+    Nothing,
+    /// The delete would refuse the path:
+    /// [`SecretDeletePreflight::would_refuse`] says why.
+    Refuse,
+}
+
+/// What deleting a secret would do, from the two reads the delete makes
+/// before it takes the lock: `path.stat` on the secret file, and
+/// `secret.env_keys` when the call names one key.
+///
+/// A preflight is a read. It opens no lock session, takes no snapshot, asks
+/// the admin nothing and writes no changelog entry, so there is nothing to
+/// undo. It carries no value and no value length: the file's path, kind and
+/// byte size, and the *names* of the env file's keys — less than the delete's
+/// own read-back reports, and nothing of what any of them holds.
+///
+/// A refusal the real call would answer with is in
+/// [`would_refuse`](Self::would_refuse), in that refusal's own envelope, and
+/// the preflight itself is `Ok`: a preflight reports, it does not fail for the
+/// thing it is checking. What the real call refuses of the *call* stays an
+/// error: a bad name or key (`invalid_input`), a service that resolves to no
+/// project or to two, a grant outside its projects, a node that is down.
+/// A secret that is not there is not a refusal either: the delete answers
+/// `not_found`, and the preflight answers [`would: Nothing`](SecretWould::Nothing),
+/// since the whole point of asking is whether there is anything to remove.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretDeletePreflight {
+    /// The node the secret resolved to.
+    pub node: String,
+    /// The service the secret belongs to, as the node names it.
+    pub service: String,
+    /// The secret's file name, as the caller named it.
+    pub name: String,
+    /// The env-file key the call named, when it named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The secret's path on the node.
+    pub path: String,
+    /// Whether the secret file is on the node.
+    pub exists: bool,
+    /// What the stat found there; absent when nothing is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// Its size in bytes; absent when nothing is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The env file's key names, when the call named a key and the file's keys
+    /// could be read. Names only: no value, and no length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Whether the env file sets the key the call named; absent when no key was
+    /// named, or the keys could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_present: Option<bool>,
+    /// The keys this call would remove: the one named, when it is set. Absent
+    /// for a whole-file delete, which takes the file and every key in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys_removed: Option<Vec<String>>,
+    /// `remove`, `nothing` or `refuse`, as above.
+    pub would: SecretWould,
+    /// The refusal the real call would answer with, in its own envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_refuse: Option<Value>,
+}
+
+/// The delete's own `conflict` / `kind` for a secret that is not a regular
+/// file, worded as the helper words it.
+fn secret_wrong_kind(node: &str, found: Kind) -> HlError {
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(
+            HelperError::new(
+                ErrorKind::Conflict,
+                format!("the secret file is a {found:?}, not a regular file"),
+            )
+            .with("reason", "kind"),
+        ),
+    }
+}
+
+/// The delete's own `conflict` / `hardlinked` for a secret with another name.
+fn secret_hardlinked(node: &str, nlink: u64) -> HlError {
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(
+            HelperError::new(
+                ErrorKind::Conflict,
+                format!("the file has {nlink} links; mutations need exactly one"),
+            )
+            .with("reason", "hardlinked"),
+        ),
+    }
+}
+
+/// The delete's own `denied` / `symlink`: it opens the name without following
+/// a link, so a link is never what is unlinked or rewritten.
+fn secret_symlink(path: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("rule".into(), "symlink".into());
+    data.insert("target".into(), path.into());
+    HlError::Denied {
+        message: "a path component is a symlink".into(),
+        data,
+    }
+}
+
+/// `Ok(pre)` with `e` recorded as the refusal the real call would answer with,
+/// when the helper (or the controller's own guard) judged the target; `Err(e)`
+/// when it did not — a node that is down or a helper that died says nothing
+/// about what the delete would have done.
+fn secret_refused(pre: SecretDeletePreflight, e: HlError) -> Result<SecretDeletePreflight> {
+    match crate::files::remove::removal_refusal(&e) {
+        Some(body) => Ok(SecretDeletePreflight {
+            would: SecretWould::Refuse,
+            would_refuse: Some(body),
+            ..pre
+        }),
+        None => Err(e),
+    }
+}
+
+/// What [`secret_delete_matched`] would do to `name` (and, when given, to one
+/// `key` of it): the same resolution and the same two reads the delete makes
+/// before it locks, and none of the delete. No lock session is opened, nothing
+/// is snapshotted, asked or logged, and no `secret.delete` is sent.
+///
+/// The refusals the helper makes from that stat are reported as
+/// [`would_refuse`](SecretDeletePreflight::would_refuse), in the helper's own
+/// envelopes and in its own order: a symlink, then a path that is not a
+/// regular file, then a hardlinked one. What it can only learn under the lock
+/// — that the file changed between its two stats — is not a preflight's to
+/// guess at, so it is never reported.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name, or a key on a name that is not an
+/// env file; what the target resolution fails with; what the reads fail with
+/// when the helper did not judge the target (a node that is down, a helper that
+/// died).
+pub async fn secret_delete_preflight(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    matched: ServiceMatch,
+    name: &str,
+    key: Option<&EnvKey>,
+) -> Result<SecretDeletePreflight> {
+    check_delete_target(name, key)?;
+    let name_wire = secret_name(name)?;
+    let (resolved, path) =
+        resolve_secret(runner, inv, cfg, caller, matched, name, Operation::Mutate).await?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
+    let path_ref = resolved.policy.path_ref_str(&path)?;
+    let mut pre = SecretDeletePreflight {
+        node: resolved.node.clone(),
+        service: resolved.service.clone(),
+        name: name.to_string(),
+        key: key.map(|k| k.as_str().to_string()),
+        path: path.clone(),
+        exists: false,
+        kind: None,
+        size: None,
+        keys: None,
+        key_present: None,
+        keys_removed: None,
+        would: SecretWould::Nothing,
+        would_refuse: None,
+    };
+    let st = match client
+        .call::<PathStat>(&PathStatParams {
+            role: resolved.role(),
+            path: path_ref.into(),
+        })
+        .await
+    {
+        Ok(st) => st,
+        // Nothing at the path. The delete answers `not_found`; the preflight
+        // says there is nothing to do.
+        Err(HlError::NotFound { .. }) => return Ok(pre),
+        Err(e) => return secret_refused(pre, e),
+    };
+    pre.exists = true;
+    pre.kind = Some(st.kind);
+    pre.size = Some(st.size);
+    match st.kind {
+        Kind::Symlink => return secret_refused(pre, secret_symlink(&path)),
+        Kind::File if st.nlink > 1 => {
+            return secret_refused(pre, secret_hardlinked(&resolved.node, st.nlink));
+        }
+        Kind::File => {}
+        found => return secret_refused(pre, secret_wrong_kind(&resolved.node, found)),
+    }
+    let Some(key) = key else {
+        pre.would = SecretWould::Remove;
+        return Ok(pre);
+    };
+    let keys = match client
+        .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+            role: resolved.role(),
+            project: resolved.project()?.clone(),
+            name: name_wire,
+        })
+        .await
+    {
+        Ok(r) => r.keys,
+        Err(e) => return secret_refused(pre, e),
+    };
+    let present = keys.iter().any(|k| k == key.as_str());
+    pre.keys = Some(keys);
+    pre.key_present = Some(present);
+    pre.would = if present {
+        pre.keys_removed = Some(vec![key.as_str().to_string()]);
+        SecretWould::Remove
+    } else {
+        SecretWould::Nothing
+    };
+    Ok(pre)
 }
 
 fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry> {
@@ -2754,6 +3090,172 @@ mod generate_copy_tests {
         assert_eq!(deletes, 2);
     }
 
+    // ---- the read-back after a delete --------------------------------------
+    //
+    // The delete reports what the node did; the listing after it reports
+    // whether the secret is gone. One listing answers both, and it is the one
+    // `homelab_secret_list` serves, so the answer is what a caller would see
+    // by going and looking. Neither caller can lose it: the MCP tool and the
+    // `hlctrl` command render the same `exists` / `key_present`.
+
+    use hlctrl_priv::proto::fs_ops::{SecretInfo, SecretKeyLen, SecretKind};
+    use hlctrl_priv::proto::{ErrorKind, HelperError};
+
+    /// One entry of a project's `secrets/`, as the helper lists it.
+    fn listed(name: &str, keys: Option<Vec<&str>>) -> SecretInfo {
+        SecretInfo {
+            name: name.into(),
+            kind: if keys.is_some() {
+                SecretKind::Env
+            } else {
+                SecretKind::File
+            },
+            size: 10,
+            mtime_ns: 0,
+            uid: 1000,
+            gid: 1000,
+            owner: None,
+            group: None,
+            mode: 0o100600,
+            value_len: None,
+            keys: keys.map(|ks| {
+                ks.into_iter()
+                    .map(|k| SecretKeyLen {
+                        key: k.into(),
+                        value_len: Some(1),
+                    })
+                    .collect()
+            }),
+            keys_error: None,
+        }
+    }
+
+    /// The listing still shows the file after the delete: `verify_failed`,
+    /// naming the secret, and the read-back read no value.
+    #[tokio::test]
+    async fn a_secret_still_listed_after_the_delete_is_verify_failed() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "x").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<SecretList, _>(|_| {
+            Ok(hlctrl_priv::proto::fs_ops::SecretListResult {
+                entries: vec![listed("tok", None)],
+            })
+        });
+        let err = delete(&h, &fx, crate::caller::CallerRole::Admin, "tok", None)
+            .await
+            .unwrap_err();
+        match &err {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains("tok"), "{message}");
+                assert_eq!(data.get("what"), Some(&json!("secret")));
+                assert_eq!(data.get("exists"), Some(&json!(true)));
+                assert_eq!(data.get("name"), Some(&json!("tok")));
+            }
+            other => panic!("{other:?}"),
+        }
+        let body = crate::error::envelope(&err);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"].get("key"), None, "no key was named");
+    }
+
+    /// The env file is still there and still sets the key: `verify_failed`,
+    /// naming the key beside the file.
+    #[tokio::test]
+    async fn a_key_still_set_after_the_delete_is_verify_failed() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("app.env"), "A=1\nB=2\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<SecretList, _>(|_| {
+            Ok(hlctrl_priv::proto::fs_ops::SecretListResult {
+                entries: vec![listed("app.env", Some(vec!["A", "B"]))],
+            })
+        });
+        let key = EnvKey::parse("B").unwrap();
+        let err = delete(
+            &h,
+            &fx,
+            crate::caller::CallerRole::Admin,
+            "app.env",
+            Some(&key),
+        )
+        .await
+        .unwrap_err();
+        match &err {
+            HlError::VerifyFailed { data, .. } => {
+                assert_eq!(data.get("what"), Some(&json!("secret key")));
+                assert_eq!(data.get("key"), Some(&json!("B")));
+                assert_eq!(data.get("key_present"), Some(&json!(true)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The listing came back without the key: the delete is confirmed, and the
+    /// result says so with `key_present: false`. A key delete asks nothing
+    /// about the file, so it carries no `exists`.
+    #[tokio::test]
+    async fn a_key_the_listing_no_longer_shows_is_reported_gone() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("app.env"), "A=1\nB=2\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<SecretList, _>(|_| {
+            Ok(hlctrl_priv::proto::fs_ops::SecretListResult {
+                entries: vec![listed("app.env", Some(vec!["A"]))],
+            })
+        });
+        let key = EnvKey::parse("B").unwrap();
+        let d = delete(
+            &h,
+            &fx,
+            crate::caller::CallerRole::Admin,
+            "app.env",
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.key_present, PostState::There(false));
+        assert_eq!(d.exists, PostState::NotRead);
+        let body = d.to_value(serde_json::json!(null));
+        assert_eq!(body["key_present"], serde_json::json!(false));
+        assert!(body.get("exists").is_none(), "{body}");
+    }
+
+    /// A listing the node could not answer is not the delete's failure: the
+    /// delete stands and the read-back is null.
+    #[tokio::test]
+    async fn a_listing_that_cannot_be_read_leaves_the_read_back_null() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "x").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<SecretList, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let d = delete(&h, &fx, crate::caller::CallerRole::Admin, "tok", None)
+            .await
+            .unwrap();
+        assert_eq!(d.exists, PostState::Unknown);
+        assert_eq!(d.key_present, PostState::NotRead);
+        assert_eq!(
+            d.to_value(serde_json::json!(null))["exists"],
+            serde_json::Value::Null
+        );
+    }
+
     /// A missing secret or key is `not_found` before any lock or snapshot; a
     /// key on a file that is not an env file is refused before any node is
     /// asked.
@@ -2803,5 +3305,234 @@ mod generate_copy_tests {
                 .iter()
                 .any(|c| c.op == "secret.delete" && c.code == 0)
         );
+    }
+
+    // ---- the delete's preflight -------------------------------------------
+    //
+    // `secret_delete_preflight` is the delete's two reads without the delete:
+    // no `secret.delete` is sent, no lock session is opened, nothing is
+    // snapshotted or logged, and no value is anywhere in the answer.
+
+    async fn pre(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        caller: crate::caller::CallerRole,
+        name: &str,
+        key: Option<&EnvKey>,
+    ) -> Result<SecretDeletePreflight> {
+        let inv = testing::inventory(&format!("{}/{APPS}", fx.path().display()), None);
+        secret_delete_preflight(
+            h,
+            &inv,
+            &testing::cfg(),
+            caller,
+            testing::matched(),
+            name,
+            key,
+        )
+        .await
+    }
+
+    /// How many times the helper served `op`. The runtime-backed fixture
+    /// records every call in the log, not in the canned-handler call list.
+    fn served(h: &FakeHelper, op: Method) -> usize {
+        h.logged().iter().filter(|c| c.op == op.as_str()).count()
+    }
+
+    /// The two secrets of the preflight fixture: a file and an env file, each
+    /// with a value no answer may repeat.
+    fn two_secrets(t: &std::path::Path) {
+        std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+        std::fs::write(secrets(t, "myapp").join("tok"), "CANARY-tok").unwrap();
+        std::fs::write(
+            secrets(t, "myapp").join("app.env"),
+            "A=CANARY-a\nB='CANARY-b'\n",
+        )
+        .unwrap();
+    }
+
+    /// A secret that is there is reported as removable, with its metadata and
+    /// no value: the delete is never sent, nothing is locked, and the file is
+    /// still on the node afterwards.
+    #[tokio::test]
+    async fn a_secret_that_is_there_would_be_removed_and_is_not() {
+        let Some(fx) = fixture(two_secrets) else {
+            return;
+        };
+        let h = fx.helper();
+        let pre = pre(&h, &fx, crate::caller::CallerRole::Admin, "tok", None)
+            .await
+            .unwrap();
+        assert_eq!(pre.name, "tok");
+        assert!(pre.exists);
+        assert_eq!(pre.kind, Some(Kind::File));
+        assert_eq!(pre.size, Some(10));
+        assert_eq!(pre.would, SecretWould::Remove);
+        assert_eq!(pre.would_refuse, None);
+        assert_eq!(pre.keys, None);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would"], "remove");
+        assert_eq!(body["kind"], "file");
+        assert!(body.get("would_refuse").is_none(), "{body}");
+        assert!(!body.to_string().contains("CANARY"), "{body}");
+        // One read, and not the delete: no listing, no lock session, no
+        // snapshot, and the secret is where it was.
+        assert_eq!(served(&h, Method::PathStat), 1);
+        assert_eq!(served(&h, Method::SecretDelete), 0);
+        assert_eq!(served(&h, Method::SecretList), 0);
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(secrets(fx.path(), "myapp").join("tok").exists());
+    }
+
+    /// A secret that is not there is `nothing`, not the delete's `not_found`:
+    /// the point of asking is whether there is anything to remove.
+    #[tokio::test]
+    async fn a_secret_that_is_not_there_would_be_left_alone() {
+        let Some(fx) = fixture(two_secrets) else {
+            return;
+        };
+        let h = fx.helper();
+        let pre = pre(&h, &fx, crate::caller::CallerRole::Admin, "gone", None)
+            .await
+            .unwrap();
+        assert!(!pre.exists);
+        assert_eq!(pre.kind, None);
+        assert_eq!(pre.would, SecretWould::Nothing);
+        assert_eq!(pre.would_refuse, None);
+        assert_eq!(served(&h, Method::SecretDelete), 0);
+        assert!(h.sessions().is_empty());
+    }
+
+    /// One key of an env file: the answer names the file's keys and which one
+    /// goes, and a key the file does not set is `nothing`. Neither answer is a
+    /// value.
+    #[tokio::test]
+    async fn one_env_key_is_reported_as_the_key_it_is() {
+        let Some(fx) = fixture(two_secrets) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let set = EnvKey::parse("B").unwrap();
+        let found = pre(&h, &fx, admin.clone(), "app.env", Some(&set))
+            .await
+            .unwrap();
+        assert_eq!(found.key.as_deref(), Some("B"));
+        assert_eq!(found.kind, Some(Kind::File));
+        assert_eq!(
+            found.keys.as_deref(),
+            Some(["A".to_string(), "B".to_string()].as_slice())
+        );
+        assert_eq!(found.key_present, Some(true));
+        assert_eq!(
+            found.keys_removed.as_deref(),
+            Some(["B".to_string()].as_slice())
+        );
+        assert_eq!(found.would, SecretWould::Remove);
+        let body = serde_json::to_value(&found).unwrap();
+        assert_eq!(body["keys_removed"][0], "B");
+        assert!(!body.to_string().contains("CANARY"), "{body}");
+        let missing = EnvKey::parse("C").unwrap();
+        let absent = pre(&h, &fx, admin, "app.env", Some(&missing))
+            .await
+            .unwrap();
+        assert_eq!(absent.key_present, Some(false));
+        assert_eq!(absent.keys_removed, None);
+        assert_eq!(absent.would, SecretWould::Nothing);
+        assert_eq!(served(&h, Method::SecretDelete), 0);
+        assert!(h.sessions().is_empty());
+        // The env file is still there, with both keys.
+        assert_eq!(
+            std::fs::read_to_string(secrets(fx.path(), "myapp").join("app.env")).unwrap(),
+            "A=CANARY-a\nB='CANARY-b'\n"
+        );
+    }
+
+    /// The three paths the delete refuses without touching are reported the
+    /// same way the helper refuses them, and the call is ok.
+    #[tokio::test]
+    async fn a_symlink_a_directory_and_a_hardlink_are_reported_as_refused() {
+        let Some(fx) = fixture(|t| {
+            two_secrets(t);
+            std::os::unix::fs::symlink("tok", secrets(t, "myapp").join("link")).unwrap();
+            std::fs::create_dir_all(secrets(t, "myapp").join("adir")).unwrap();
+            std::fs::hard_link(
+                secrets(t, "myapp").join("tok"),
+                secrets(t, "myapp").join("dup"),
+            )
+            .unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        for (name, error, detail) in [
+            ("link", "denied", "symlink"),
+            ("adir", "helper", "kind"),
+            ("dup", "helper", "hardlinked"),
+        ] {
+            let pre = pre(&h, &fx, admin.clone(), name, None)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(pre.would, SecretWould::Refuse, "{name}: {pre:?}");
+            assert!(pre.exists, "{name}: {pre:?}");
+            let r = pre
+                .would_refuse
+                .unwrap_or_else(|| panic!("{name}: no refusal"));
+            assert_eq!(r["error"], error, "{name}: {r}");
+            let named = r["data"]["reason"].as_str().or(r["data"]["rule"].as_str());
+            assert_eq!(named, Some(detail), "{name}: {r}");
+        }
+        assert_eq!(served(&h, Method::SecretDelete), 0);
+        assert!(h.sessions().is_empty());
+        // The link is still a link: nothing was followed or unlinked.
+        assert!(
+            std::fs::symlink_metadata(secrets(fx.path(), "myapp").join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// A helper that did not judge the target says nothing about what the
+    /// delete would do: that failure is the preflight's own error, not a
+    /// `would_refuse`.
+    #[tokio::test]
+    async fn a_helper_that_did_not_judge_is_the_preflights_error() {
+        let Some(fx) = fixture(two_secrets) else {
+            return;
+        };
+        let h = fx.helper();
+        h.on::<hlctrl_priv::proto::fs_ops::PathStat, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Internal,
+                "helper died",
+            ))
+        });
+        let err = pre(&h, &fx, crate::caller::CallerRole::Admin, "tok", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlError::Helper { .. }), "{err:?}");
+        assert_eq!(served(&h, Method::SecretDelete), 0);
+    }
+
+    /// The call refusals are the delete's own, made before any node is asked:
+    /// a bad name, and a key on a name that is not an env file.
+    #[tokio::test]
+    async fn the_preflights_call_refusals_are_the_deletes() {
+        let Some(fx) = fixture(two_secrets) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let key = EnvKey::parse("A").unwrap();
+        for (name, key) in [("../compose.yaml", None), ("tok", Some(&key))] {
+            let err = pre(&h, &fx, admin.clone(), name, key).await.unwrap_err();
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{name}: {err:?}"
+            );
+        }
+        assert!(h.logged().is_empty(), "refused before any node is asked");
     }
 }

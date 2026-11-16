@@ -12,25 +12,33 @@ use std::sync::Arc;
 
 use super::scrub::Secrets;
 use super::{Runtime, denied};
-use crate::docker::args::{LabelFilter, UntilHours};
+use crate::compose::{self, Files};
+use crate::docker::args::{CpEndpoint, LabelFilter, UntilHours, basename_of};
+use crate::docker::tar::{self, TarError};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
-use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
+use crate::exec::{CaptureLimits, ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
+use crate::fsops::attrs::MAX_REQUESTED_MODE;
 use crate::lock::KeySet;
+use crate::proto::docker_ops::DockerCopyIn;
 use crate::proto::docker_ops::{
     BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult, NetworkRow,
 };
 use crate::proto::docker_ops::{
-    ContainerDetail, ContainerInspect, ContainerParams, ContainerRef, ContainerRow, DfResult,
-    DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
-    DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX,
-    EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
-    ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, LogsResult, PruneMode, PsFilter,
+    ContainerDetail, ContainerInspect, ContainerParams, ContainerPath, ContainerRef, ContainerRow,
+    CopyInParams, CopyInResult, DfResult, DockerContainerDetail, DockerContainerInspect, DockerDf,
+    DockerExec, DockerImageInspect, DockerImageLs, DockerImagePrune, DockerLogs, DockerPs,
+    DockerPsParams, EXEC_ARGV_MAX, EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult,
+    ImageInspect, ImageInspectParams, ImagePruneParams, ImagePruneResult, ImageRow, LogsParams,
+    LogsResult, PruneMode, PsFilter,
 };
 use crate::proto::docker_ops::{
     ContainerLabelsParams, ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels,
     DockerNetworks, DockerVolumes, LABEL_ROWS_MAX, NETWORK_MEMBERS_MAX, NETWORKS_MAX,
     NetworksResult, VOLUMES_MAX, VolumeRow, VolumesParams, VolumesResult, WellKnownLabel,
+};
+use crate::proto::docker_ops::{
+    ContainerRemoveKind, ContainerRemoveParams, ContainerRemoveResult, DockerContainerRemove,
 };
 use crate::proto::docker_ops::{
     DockerVolumeLs, DockerVolumeRemove, VOLUME_USERS_MAX, VolumeDetail, VolumeLsParams,
@@ -40,6 +48,7 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
 use crate::proto::ops::LockMode;
 use crate::proto::ops::NoParams;
+use crate::proto::stream::{STREAM_IN, Sha256Hex, StreamIn};
 use crate::proto::types::LockName;
 use crate::proto::types::ProjectName;
 use crate::server::{CallContext, Dispatcher};
@@ -88,6 +97,12 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<DockerVolumeRemove, _>(move |ctx, p| {
         volume_remove(&r, ctx, &Caller::of(&p.role), &p)
     });
+    let r = rt.clone();
+    d.register::<DockerContainerRemove, _>(move |ctx, p| {
+        container_remove(&r, ctx, &Caller::of(&p.role), &p)
+    });
+    let r = rt.clone();
+    d.register::<DockerCopyIn, _>(move |ctx, p| copy_in(&r, ctx, &Caller::of(&p.role), &p));
 }
 
 fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError> {
@@ -464,32 +479,7 @@ fn exec(
     let c = exec_cmd(program, p, &found.id)?;
     // §10.6: a tenant whose allowance lacks `exec_privileged` is refused a
     // privileged target; an admin is not.
-    if caller.refuses_privileged_exec() {
-        let info = docker::inspect(&rt.programs, &found.id)?;
-        if info.privileged {
-            return Err(denied(
-                "exec_into_privileged",
-                found.id.as_str(),
-                format!(
-                    "container {} is privileged and this caller's allowance lacks exec_privileged",
-                    info.name
-                ),
-            ));
-        }
-        if !info.unjudged_mounts.is_empty() {
-            return Err(denied(
-                "exec_into_privileged",
-                found.id.as_str(),
-                format!(
-                    "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this caller's allowance lacks exec_privileged",
-                    info.name,
-                    info.unjudged_mounts.join(", ")
-                ),
-            )
-            .with("reason", "unjudgeable_mount")
-            .with("mounts", info.unjudged_mounts.clone()));
-        }
-    }
+    require_not_privileged_target(rt, caller, &found)?;
     // Known secret values never leave the helper in the output. Built before
     // the child starts: if the set cannot be established nothing runs.
     let s = exec_secrets(rt, caller, &found, p)?;
@@ -560,6 +550,51 @@ pub(super) fn exec_result(
         redactions,
         scrub_incomplete: false,
     })
+}
+
+/// §10.6, for every op that puts something into a container and lets it run
+/// there: `docker.exec` runs a command in the container, `docker.copy_in`
+/// writes a file it may later read. A tenant whose allowance lacks
+/// `exec_privileged` is refused a container the helper judges privileged, or
+/// one whose mounts it cannot judge; an admin is never refused. The rule id
+/// is the allowance's own name, because it is the same permission.
+///
+/// # Errors
+///
+/// `denied` (`exec_into_privileged`), and `docker inspect`'s own error.
+fn require_not_privileged_target(
+    rt: &Runtime,
+    caller: &Caller,
+    found: &docker::PsEntry,
+) -> Result<(), HelperError> {
+    if !caller.refuses_privileged_exec() {
+        return Ok(());
+    }
+    let info = docker::inspect(&rt.programs, &found.id)?;
+    if info.privileged {
+        return Err(denied(
+            "exec_into_privileged",
+            found.id.as_str(),
+            format!(
+                "container {} is privileged and this caller's allowance lacks exec_privileged",
+                info.name
+            ),
+        ));
+    }
+    if !info.unjudged_mounts.is_empty() {
+        return Err(denied(
+            "exec_into_privileged",
+            found.id.as_str(),
+            format!(
+                "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this caller's allowance lacks exec_privileged",
+                info.name,
+                info.unjudged_mounts.join(", ")
+            ),
+        )
+        .with("reason", "unjudgeable_mount")
+        .with("mounts", info.unjudged_mounts.clone()));
+    }
+    Ok(())
 }
 
 /// `docker image prune -f [-a --filter until=<N>h]`: images only.
@@ -989,5 +1024,551 @@ fn volume_remove(
     Ok(VolumeRemoveResult {
         name: info.name,
         project,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// docker.container_remove
+// ---------------------------------------------------------------------------
+
+/// The label docker gives a `docker compose run` one-off container.
+pub const ONEOFF_LABEL: &str = "com.docker.compose.oneoff";
+
+/// The hex characters a job container's name ends with.
+pub const JOB_HEX_LEN: usize = 16;
+
+/// `docker stop -t 10 -- <id>`: the id the helper resolved, never the
+/// caller's string. The grace is the helper's own; no code path emits `-f`
+/// or another `--time`.
+pub fn stop_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+) -> Result<Cmd<'a>, HelperError> {
+    docker::cmd(program)
+        .lits(&["stop", "-t", "10"])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)
+}
+
+/// `docker rm -- <id>`: the id the helper resolved. Never `-f` (a running
+/// container is stopped first, or the removal is refused) and never `-v`:
+/// the container's volumes stay, whatever the caller asked.
+pub fn rm_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+) -> Result<Cmd<'a>, HelperError> {
+    docker::cmd(program)
+        .lit("rm")
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)
+}
+
+/// Whether `hex` is the suffix a job container's name ends with: exactly
+/// [`JOB_HEX_LEN`] lowercase hex.
+fn is_job_hex(hex: &str) -> bool {
+    hex.len() == JOB_HEX_LEN
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `name` is the job name of `project`'s `service`:
+/// `<project>-<service>-job-` and then exactly [`JOB_HEX_LEN`] lowercase hex.
+fn is_job_name(name: &str, project: &str, service: &str) -> bool {
+    let head = format!("{project}-{service}-job-");
+    name.strip_prefix(head.as_str()).is_some_and(is_job_hex)
+}
+
+/// Whether `name` is the job name of *some* service of `project`:
+/// `<project>-<service>-job-<16 hex>`, the service's own name in the middle.
+/// `compose.job_start` counts a project's jobs with this, before it knows
+/// which service its next job runs.
+pub fn is_project_job_name(name: &str, project: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{project}-")) else {
+        return false;
+    };
+    // The last `-job-` is the one that matters: a service name may hold `-`.
+    let Some((service, hex)) = rest.rsplit_once("-job-") else {
+        return false;
+    };
+    !service.is_empty() && is_job_hex(hex)
+}
+
+/// `conflict` (reason `not_orphan`): the container is not an orphan, so
+/// nothing was removed.
+fn not_orphan(name: &str, why: &str) -> HelperError {
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!("container {name} is not an orphan: {why}"),
+    )
+    .with("reason", "not_orphan")
+    .with("target", name)
+}
+
+/// `conflict` (reason `not_a_job`): the container is not a finished job, so
+/// nothing was removed.
+fn not_a_job(name: &str, why: &str) -> HelperError {
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!("container {name} is not a job container: {why}"),
+    )
+    .with("reason", "not_a_job")
+    .with("target", name)
+}
+
+/// `docker.container_remove`: `p.container` is resolved against `docker ps -a`
+/// and only the full id found there reaches docker. Under the labelled
+/// project's EX lock the container is resolved again and judged for the kind
+/// the request named: an orphan's service must be gone from the project's
+/// rendered config (every profile enabled), a job's name must be the job name
+/// of its own labels and docker must call it a one-off. A running container
+/// is removed only with `stop`, and then stopped first, never forced; the
+/// removal never takes the container's volumes.
+fn container_remove(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    caller: &Caller,
+    p: &ContainerRemoveParams,
+) -> Result<ContainerRemoveResult, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
+    let project = found.row.project.clone();
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: only the admin reaches
+        // here (a tenant was refused above), and there is no project lock.
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    // The container again under the lock: what is removed is what the kind
+    // check below was made against.
+    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    if found.row.project != project {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "container {} changed while it was being removed",
+                found.row.name
+            ),
+        )
+        .with("reason", "changed")
+        .with("target", found.row.name.as_str()));
+    }
+    let name = found.row.name.as_str();
+    let service = found.row.service.as_deref();
+    let (Some(project), Some(service)) = (project.as_deref(), service) else {
+        return Err(match p.kind {
+            ContainerRemoveKind::Orphan => {
+                not_orphan(name, "it carries no compose project and service labels")
+            }
+            ContainerRemoveKind::Job => {
+                not_a_job(name, "it carries no compose project and service labels")
+            }
+        });
+    };
+    match p.kind {
+        ContainerRemoveKind::Orphan => {
+            let wanted = ProjectName::parse(project).map_err(|_| {
+                not_orphan(name, "its project label names no project the helper knows")
+            })?;
+            let o = compose::open(rt, &wanted)?;
+            let refused = |stderr: String| {
+                compose::validation_failed("docker compose config refused the project", &stderr)
+            };
+            // Every profile: a profiled service's container is the project's,
+            // as `compose.drift` counts them.
+            let profiles = compose::profiles(rt, &o, &Files::Real)?.map_err(refused)?;
+            let rendered =
+                compose::config_hashes(rt, &o, &Files::Real, &profiles)?.map_err(refused)?;
+            if rendered.contains_key(service) {
+                return Err(not_orphan(
+                    name,
+                    &format!("service {service} is still in the project's config"),
+                ));
+            }
+        }
+        ContainerRemoveKind::Job => {
+            if !is_job_name(name, project, service) {
+                return Err(not_a_job(
+                    name,
+                    &format!("its name is not {project}-{service}-job-<{JOB_HEX_LEN} hex>"),
+                ));
+            }
+            let info = docker::inspect(&rt.programs, &found.id)?;
+            let oneoff = info
+                .labels
+                .get(ONEOFF_LABEL)
+                .map(String::as_str)
+                .unwrap_or_default();
+            if !oneoff.eq_ignore_ascii_case("true") {
+                return Err(not_a_job(
+                    name,
+                    &format!("{ONEOFF_LABEL} is {oneoff:?}, not True"),
+                ));
+            }
+        }
+    }
+    if found.row.state == "running" {
+        if !p.stop {
+            return Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!("container {name} is running; pass stop to remove it"),
+            )
+            .with("reason", "running")
+            .with("target", name));
+        }
+        let program = docker::docker(&rt.programs)?;
+        capture_ok(&stop_cmd(program, &found.id)?)?;
+    }
+    let program = docker::docker(&rt.programs)?;
+    capture_ok(&rm_cmd(program, &found.id)?)?;
+    Ok(ContainerRemoveResult {
+        container: name.to_string(),
+        id: found.id.as_str().to_string(),
+        project: project.to_string(),
+        service: service.to_string(),
+        removed: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// docker.copy_in
+// ---------------------------------------------------------------------------
+
+/// The longest basename this op accepts: one ustar `name` field. Docker's own
+/// tar output for a longer name carries a long-name extension header, which
+/// the tar reader refuses rather than decodes, so a longer name could be
+/// written and never read back — and the read-back is what `verified` means.
+const COPY_BASENAME_MAX: usize = 99;
+
+/// The mode of a copied file when the request names none.
+const COPY_MODE_DEFAULT: u32 = 0o644;
+
+/// `docker cp -- <id>:<path> -`: the container's file on stdout, as a tar.
+/// The id is the one the helper resolved from `docker ps -a`, never the
+/// caller's string, and the path is the request's validated `ContainerPath`.
+/// No `-a`, `-L`, `--archive` or `--follow-link`: nothing follows a symlink at
+/// the target, because the op refuses one rather than replacing it.
+pub fn cp_read_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+    path: &ContainerPath,
+) -> Result<Cmd<'a>, HelperError> {
+    Ok(docker::cmd(program)
+        .lit("cp")
+        .end_of_options()
+        .arg(&CpEndpoint::of(id, path))
+        .map_err(argv_err)?
+        .lit("-"))
+}
+
+/// `docker cp -- - <id>:<dir>`: the one-entry tar on stdin, unpacked into the
+/// directory that holds `path`, so the member name the tar carries is the
+/// file's own name. The same flags as [`cp_read_cmd`], and the same rule about
+/// a symlink: the destination is the directory, and a link there is never
+/// followed.
+pub fn cp_write_cmd<'a>(
+    program: &'a crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+    path: &ContainerPath,
+) -> Result<Cmd<'a>, HelperError> {
+    docker::cmd(program)
+        .lit("cp")
+        .end_of_options()
+        .lit("-")
+        .arg(&CpEndpoint::parent(id, path))
+        .map_err(argv_err)
+}
+
+/// What a probe found at a container path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// Nothing is there.
+    Absent,
+    /// A regular file is, with the mode and owner its own tar header carries:
+    /// overwriting it keeps them unless the request names its own.
+    RegularFile { mode: u32, uid: u32, gid: u32 },
+    /// Something is, and it is not a regular file: a directory, a symlink, a
+    /// device. Nothing is ever written over it.
+    NotAFile,
+}
+
+/// `conflict` (reason `checksum_mismatch`): the bytes that arrived are not the
+/// bytes the request declared. The content is never named, only refused.
+fn checksum_mismatch() -> HelperError {
+    HelperError::new(
+        ErrorKind::Conflict,
+        "the input stream is not the file its size and sha256 declared",
+    )
+    .with("reason", "checksum_mismatch")
+}
+
+/// The request's input stream, held to exactly what its params declare.
+///
+/// # Errors
+///
+/// As [`CallContext::read_input`], except that a stream that completed with a
+/// different length or digest is `conflict` (reason `checksum_mismatch`).
+fn copy_stream(ctx: &mut CallContext<'_>, p: &CopyInParams) -> Result<Vec<u8>, HelperError> {
+    let declared = StreamIn {
+        stream: STREAM_IN,
+        length: p.size.get(),
+        sha256: p.sha256.clone(),
+    };
+    let data = ctx.read_input(&declared).map_err(|e| {
+        // The accumulator's refusal of a completed stream's length or digest
+        // is the only `invalid_input` this call can raise; a peer that went
+        // away, or a stream of another call, keeps its own kind.
+        if e.kind == ErrorKind::InvalidInput {
+            checksum_mismatch()
+        } else {
+            e
+        }
+    })?;
+    if data.len() as u64 != p.size.get() || Sha256Hex::of(&data) != p.sha256 {
+        return Err(checksum_mismatch());
+    }
+    Ok(data)
+}
+
+/// Whether something is already at `path` in the container `id`, and whether
+/// it is a regular file; a regular file comes back with the mode and owner its
+/// header carries.
+///
+/// Only the first tar header is read: the file behind it is not wanted, and
+/// reading it would buffer whatever the container chose to put there. The
+/// child is stopped the moment the header has arrived.
+///
+/// # Errors
+///
+/// `internal` when docker fails the read without saying the path is absent, or
+/// answers with bytes that are not a header; the child's own failure.
+fn probe_target(
+    program: &crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+    path: &ContainerPath,
+) -> Result<Existing, HelperError> {
+    // One read of the child's output is at most a chunk, so this keeps the
+    // head within reach of the stop that follows it: the limit has to be the
+    // head plus a whole chunk, or a short first read followed by a full one
+    // crosses it before the head has arrived.
+    let limits = CaptureLimits {
+        stdout_max: limits::STREAM_CHUNK + tar::BLOCK,
+        ..CaptureLimits::default()
+    };
+    let out = cp_read_cmd(program, id, path)?
+        .capture_head(&limits, tar::BLOCK)
+        .map_err(HelperError::from)?;
+    let head = out.stdout_bytes();
+    if head.is_empty() {
+        // docker's own not-found refusal is the only answer that means
+        // "nothing is here". Any other failure is its own error, and a
+        // failure it did not explain is not read as an absence.
+        if docker::says_path_absent(&out) {
+            return Ok(Existing::Absent);
+        }
+        if let Some(e) = out.failure() {
+            return Err(HelperError::from(e.clone()));
+        }
+        return Err(HelperError::internal(
+            "docker cp refused to read the container's file without saying the path is missing",
+        )
+        .with("reason", "probe_failed"));
+    }
+    let verdict = match tar::read_header(head) {
+        Ok(header) if tar::is_regular(header.typeflag) => Ok(Existing::RegularFile {
+            mode: header.mode,
+            uid: header.uid,
+            gid: header.gid,
+        }),
+        // A directory, a link, a device — or an entry whose name only an
+        // extension header carries. None of them is a file this op may
+        // replace, and none is written over.
+        Ok(_) | Err(TarError::ExtensionHeader { .. }) => Ok(Existing::NotAFile),
+        Err(e) => Err(HelperError::internal(format!(
+            "docker cp printed something that is not a tar header: {e}"
+        ))
+        .with("reason", "unparsable_output")
+        .with("program", "docker")),
+    };
+    // A header arrived and then the child failed: the header is not an answer
+    // to a read docker did not finish.
+    out.success().map_err(HelperError::from)?;
+    verdict
+}
+
+/// The file as the container holds it now: its digest and its size, or `None`
+/// when it could not be read back whole. The bound is the archive the op just
+/// wrote, so a container that answers with something else is refused rather
+/// than buffered.
+fn read_back(
+    program: &crate::exec::ResolvedProgram,
+    id: &crate::docker::args::ContainerId,
+    path: &ContainerPath,
+    size: usize,
+) -> Option<(Sha256Hex, u64)> {
+    let limits = CaptureLimits {
+        stdout_max: tar::archive_len(size) + tar::BLOCK,
+        ..CaptureLimits::default()
+    };
+    let out = cp_read_cmd(program, id, path)
+        .ok()?
+        .capture(&limits)
+        .ok()?
+        .success()
+        .ok()?;
+    let entry = tar::read_one(out.stdout_bytes()).ok()?;
+    Some((Sha256Hex::of(&entry.data), entry.size))
+}
+
+/// The tar header's `mtime`: the helper's own clock, in whole seconds.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `docker.copy_in`: one file from the request's input stream into a running
+/// container, and the read-back that decides `verified`.
+///
+/// The stream is taken before anything runs at all: `size` and `sha256`
+/// declare it exactly, and bytes that are not what they declared are refused
+/// with nothing sent to docker — and a refusal that answered first would leave
+/// the connection in the middle of a stream this op declares only in its
+/// params, which the server does not drain. The container is resolved against
+/// `docker ps -a` and only the full id found there reaches `docker cp`; under
+/// the labelled project's EX lock it is resolved again, so what is written is
+/// what every check was made against. Something already at the path needs
+/// `overwrite`, and only a regular file is ever replaced.
+///
+/// The file's content never leaves the helper: it is hashed, written to the
+/// child's stdin, and read back to be hashed again. No error, log line or
+/// result field carries a byte of it.
+fn copy_in(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    caller: &Caller,
+    p: &CopyInParams,
+) -> Result<CopyInResult, HelperError> {
+    let data = copy_stream(ctx, p)?;
+    let base = basename_of(&p.path);
+    if base.len() > COPY_BASENAME_MAX {
+        return Err(HelperError::invalid_input(format!(
+            "the last component of {:?} is {} bytes; at most {COPY_BASENAME_MAX} fit one tar header",
+            p.path.as_str(),
+            base.len()
+        )));
+    }
+    let found = resolve_for(rt, caller, &p.container)?;
+    let project = found.row.project.clone();
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: only the admin reaches
+        // here (a tenant was refused above), and there is no project lock.
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    // The container again under the lock: what is written is what the checks
+    // below were made against.
+    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let name = found.row.name.as_str();
+    if found.row.project != project {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("container {name} changed while it was being written to"),
+        )
+        .with("reason", "changed")
+        .with("target", name));
+    }
+    if found.row.state != "running" {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("container {name} is not running; nothing was copied"),
+        )
+        .with("reason", "not_running")
+        .with("target", name));
+    }
+    // The same judgement `docker.exec` makes of the container it runs a
+    // command in: a file the container may read is the same reach.
+    require_not_privileged_target(rt, caller, &found)?;
+    let program = docker::docker(&rt.programs)?;
+    let found_file = probe_target(program, &found.id, &p.path)?;
+    let replaced = match found_file {
+        Existing::Absent => false,
+        Existing::RegularFile { .. } if p.overwrite => true,
+        Existing::RegularFile { .. } => {
+            return Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "a file is already at {} in container {name}; pass overwrite to replace it",
+                    p.path.as_str()
+                ),
+            )
+            .with("reason", "exists")
+            .with("target", p.path.as_str()));
+        }
+        Existing::NotAFile => {
+            return Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "{} in container {name} is not a regular file; it is never replaced",
+                    p.path.as_str()
+                ),
+            )
+            .with("reason", "not_a_file")
+            .with("target", p.path.as_str()));
+        }
+    };
+    // What the tar header says the file's mode and owner are. A request that
+    // names them wins; a new file gets the defaults; a file that is already
+    // there keeps its own, because replacing an app's 0600 file with a
+    // root:root 0644 one is a change nobody asked for and the container would
+    // only have to undo.
+    let held = match found_file {
+        Existing::RegularFile { mode, uid, gid } => Some((mode, uid, gid)),
+        _ => None,
+    };
+    let mode = p.mode.map_or_else(
+        // The mode the container holds, capped to the same line the controller
+        // holds a requested mode to (`MAX_REQUESTED_MODE`): overwriting a
+        // setuid or sticky file with bytes this call chose must not leave a
+        // setuid or sticky file behind, for a tenant or for the admin. Setgid
+        // stays, because a request may ask for it.
+        || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m & MAX_REQUESTED_MODE),
+        |m| m.get(),
+    );
+    let uid = p.uid.or_else(|| held.map(|(_, u, _)| u)).unwrap_or(0);
+    let gid = p.gid.or_else(|| held.map(|(_, _, g)| g)).unwrap_or(0);
+    let archive = tar::write_one(base, &data, mode, uid, gid, now_secs())
+        .map_err(|e| HelperError::internal(format!("the file could not be put in a tar: {e}")))?;
+    cp_write_cmd(program, &found.id, &p.path)?
+        .capture_stdin(&CaptureLimits::default(), &archive)
+        .map_err(HelperError::from)?
+        .success()
+        .map_err(HelperError::from)?;
+    // What the container gave back, or the request's own values when nothing
+    // came back to compare against. The result therefore names the file by
+    // what the read-back found, and the controller can tell "there was no
+    // read-back" from "the file that came back is another one" by whether
+    // these are the values the request declared.
+    let (sha256, size, verified) = match read_back(program, &found.id, &p.path, data.len()) {
+        Some((digest, size)) => (
+            digest.clone(),
+            size,
+            digest == p.sha256 && size == p.size.get(),
+        ),
+        // Nothing came back to compare against, so nothing is confirmed. The
+        // request's own digest and size are all the result has to name the
+        // file by.
+        None => (p.sha256.clone(), p.size.get(), false),
+    };
+    Ok(CopyInResult {
+        path: p.path.clone(),
+        size,
+        sha256,
+        verified,
+        replaced,
     })
 }

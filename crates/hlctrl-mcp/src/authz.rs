@@ -69,8 +69,9 @@ use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
 use hlctrl_core::files::secrets::{
-    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeleted, SecretWrite, list_secrets,
-    secret_copy_matched, secret_delete_matched, secret_generate_matched, secret_set_matched,
+    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeletePreflight, SecretDeleted,
+    SecretWrite, list_secrets, secret_copy_matched, secret_delete_matched, secret_delete_preflight,
+    secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
     FileAddress, FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
@@ -100,6 +101,7 @@ use hlctrl_core::resolver::op_cli::OpResolver;
 use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
+use hlctrl_core::verify::PostState;
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -112,6 +114,11 @@ const SELF_LIFECYCLE_WHY: &str = "stopping or recreating the server's own contai
      process running the operation, and the node helper then kills compose half-way. Run \
      `hlctrl compose` from a workstation, or redeploy through a published release";
 use crate::{audit, grants};
+
+/// The op key of `homelab_compose_remove` with `preflight: true`. Its own key,
+/// so a grant that may remove a project does not thereby learn what a removal
+/// of it would do: the rule has to list this one.
+pub(crate) const COMPOSE_REMOVE_PREFLIGHT_OP: &str = "compose.remove_preflight";
 
 // ---------------------------------------------------------------------------
 // The witness
@@ -2436,11 +2443,46 @@ fn grant_create_check(
 impl HomelabServer {
     // ---- compose -----------------------------------------------------------
 
+    /// What the compose removal `auth` was authorized for would do, from the
+    /// reads the removal does first: the project's containers, the images and
+    /// networks it would take, and nothing else. No lock is opened, no compose
+    /// command runs, nothing is snapshotted and nothing is logged. The witness
+    /// must have been made for the preflight's own op key, so a grant that
+    /// allows the removal does not allow this unless it says so.
+    pub(crate) async fn compose_remove_preflight_of(
+        &self,
+        auth: &Authorized<Compose>,
+        inv: &Inventory,
+        operation: hlctrl_core::discovery::RemoveOp,
+        services: &[String],
+        target: hlctrl_core::discovery::TargetMatch,
+    ) -> Result<hlctrl_core::discovery::RemovePreflight, HlError> {
+        auth.require(COMPOSE_REMOVE_PREFLIGHT_OP)?;
+        let m = &auth.project;
+        hlctrl_core::discovery::remove_preflight(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &m.node,
+            &m.project,
+            &auth.caller(),
+            operation,
+            services,
+            Some(target),
+        )
+        .await
+    }
+
     /// Run the authorized op on the authorized project, on exactly the
     /// services it was authorized for (none: the whole project): the
     /// project's one result, keyed as the scheduler keys it, with the node
     /// it ran on. `signal` is the signal of a `compose.kill` and `None` for
     /// every other op; any other pairing is refused.
+    ///
+    /// `narrow_to` runs a subset of what was authorized: a whole-project
+    /// authorization narrowed to the one service the caller's name denoted
+    /// (`homelab_compose_remove`'s `rm`, #356). It never widens one: a run
+    /// that already names services refuses it.
     pub(crate) async fn compose_run(
         &self,
         inv: &Inventory,
@@ -2448,6 +2490,7 @@ impl HomelabServer {
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
         build: hlctrl_compose::model::BuildOpts,
         force_recreate: bool,
+        narrow_to: &[String],
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
         if force_recreate && !matches!(auth.op(), "compose.up" | "compose.rebuild") {
@@ -2480,7 +2523,16 @@ impl HomelabServer {
             }
         };
         let m = &auth.project;
-        let services = auth.services.clone();
+        if !narrow_to.is_empty() && !auth.services.is_empty() {
+            return Err(HlError::denied(
+                "internal: a run that already names services cannot be narrowed further",
+            ));
+        }
+        let services = if narrow_to.is_empty() {
+            auth.services.clone()
+        } else {
+            narrow_to.to_vec()
+        };
         let entry = node_entry(inv, &m.node)?;
         let target = hlctrl_compose::model::ComposeTarget::new(
             &m.node,
@@ -2673,6 +2725,68 @@ impl HomelabServer {
         Ok(out)
     }
 
+    /// Write `bytes` at `req.path` in the authorized container
+    /// (`docker.copy_in`). The container sent is the name discovery resolved,
+    /// never the caller's string.
+    ///
+    /// A grant's copy into a container of this server's own compose project is
+    /// refused (`self_target`) before anything reaches the helper: a file
+    /// there lands beside the server's credentials and secrets, and the
+    /// container may read it. An admin's was asked for (`approve_copy_in`,
+    /// trigger `self_target`).
+    ///
+    /// The call's audit row records the container target with the path, the
+    /// size and the digest — never a byte of the content — noted before the
+    /// write and again after it with `replaced` and `verified`.
+    pub(crate) async fn copy_in_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Container>,
+        req: node_ops::CopyInRequest,
+        bytes: &[u8],
+    ) -> Result<node_ops::CopyInOutcome, HlError> {
+        auth.require("docker.copy_in")?;
+        let m = &auth.subject.0;
+        if let CallerRole::Tenant(_) = auth.caller()
+            && let Some(id) = self.own_project(m)
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "'{}' is a container of this server's own compose project '{}' on {}: a \
+                     file written there is one the server reads with its own credentials and \
+                     secrets, which a grant cannot reach",
+                    m.container, id.project, id.node
+                ),
+            });
+        }
+        let mut noted = json!(container_of(m));
+        noted["path"] = json!(req.path.as_str());
+        noted["size"] = json!(req.size.get());
+        noted["sha256"] = json!(req.sha256.as_str());
+        noted["overwrite"] = json!(req.overwrite);
+        audit::note_allowed(auth.op, noted.clone());
+        let container =
+            hlctrl_core::priv_client::proto::docker_ops::ContainerRef::parse(&m.container)
+                .map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+        let out = node_ops::docker_copy_in(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller().role_for_label(&m.project),
+            container,
+            req,
+            bytes,
+        )
+        .await?;
+        noted["replaced"] = json!(out.replaced);
+        noted["verified"] = json!(out.verified);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
     /// Run `req` in a new container of compose service `service` of the
     /// authorized project (`compose.oneshot`). The project sent is the one
     /// discovery resolved, never the caller's string; the helper resolves
@@ -2719,6 +2833,122 @@ impl HomelabServer {
         noted["timed_out"] = json!(out.timed_out);
         noted["truncated"] = json!(out.truncated);
         noted["container_left"] = json!(out.container_left);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
+    /// Start `req` in a new, detached container of compose service `service`
+    /// of the authorized project (`compose.job_start`) and leave it. The
+    /// project sent is the one discovery resolved, never the caller's string;
+    /// the helper resolves `service` against the project's own rendered
+    /// services and names the container.
+    ///
+    /// The call's audit row records the project target with the compose
+    /// service and the argv (as [`Self::compose_oneshot_on`]), noted before
+    /// the run and again after it with the job id and the container.
+    pub(crate) async fn job_start_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        service: hlctrl_core::priv_client::proto::types::ServiceName,
+        req: node_ops::JobRequest,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::JobStartResult, HlError> {
+        auth.require("compose.job")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        noted["compose_service"] = json!(service.as_str());
+        let argv: Vec<&str> = req.argv.iter().map(|a| a.as_str()).collect();
+        let (argv, cut) = crate::exec_recorded_argv(&argv);
+        noted["argv"] = argv;
+        if cut {
+            noted["argv_truncated"] = json!(true);
+        }
+        audit::note_allowed(auth.op, noted.clone());
+        let project = node_ops::oneshot_project(m)?;
+        let out = node_ops::job_start(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            project,
+            service,
+            req,
+        )
+        .await?;
+        noted["job_id"] = json!(out.job_id);
+        noted["container"] = json!(out.container);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
+    /// List the jobs of the authorized project (`job.read`). The project sent
+    /// is the one discovery resolved, never the caller's string; `job_id`
+    /// narrows the answer to one job and is already validated.
+    ///
+    /// The audit row records the project target, and the job id when the call
+    /// named one. Nothing is changed, so nothing more is noted.
+    pub(crate) async fn job_status_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        job_id: Option<&str>,
+    ) -> Result<Vec<hlctrl_core::node_ops::JobStatus>, HlError> {
+        auth.require("job.read")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        if let Some(id) = job_id {
+            noted["job_id"] = json!(id);
+        }
+        audit::note_allowed(auth.op, noted);
+        let project = node_ops::oneshot_project(m)?;
+        node_ops::job_status(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            &project,
+            job_id,
+        )
+        .await
+    }
+
+    /// Remove the job `job_id` of the authorized project (`job.remove`),
+    /// stopping it first when `stop`. The project sent is the one discovery
+    /// resolved; the container is the one `node_ops::job_remove` enumerates
+    /// from the project's own listing, never a caller's string.
+    ///
+    /// The audit row records the project target with the job id, and after the
+    /// removal the container and the read-back.
+    pub(crate) async fn job_remove_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+        job_id: &str,
+        stop: bool,
+    ) -> Result<hlctrl_core::node_ops::JobRemoval, HlError> {
+        auth.require("job.remove")?;
+        let m = &auth.subject.0;
+        let mut noted = json!(project_of(m));
+        noted["job_id"] = json!(job_id);
+        noted["stop"] = json!(stop);
+        audit::note_allowed(auth.op, noted.clone());
+        let project = node_ops::oneshot_project(m)?;
+        let out = node_ops::job_remove(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller(),
+            &project,
+            job_id,
+            stop,
+        )
+        .await?;
+        noted["container"] = json!(out.container);
+        noted["service"] = json!(out.service);
+        noted["exists"] = out.exists.to_value();
         audit::note_allowed(auth.op, noted);
         Ok(out)
     }
@@ -2836,6 +3066,22 @@ impl HomelabServer {
     ) -> Result<file_remove::TreeSize, HlError> {
         auth.require("dir.remove_tree")?;
         file_remove::preview_dir_tree(self.runner.as_ref(), auth).await
+    }
+
+    /// What removing `auth` would do, from the reads the removal does first:
+    /// no lock, no snapshot, no changelog. The witness must have been made for
+    /// the preflight's own op key, so a grant that allows the removal does not
+    /// allow this unless it says so, and the tree preflight — which names what
+    /// a tenant may not list — stays the admin's.
+    pub(crate) async fn preflight_removal_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+        op: &str,
+        kind: hlctrl_core::files::model::EntryKind,
+        recursive: bool,
+    ) -> Result<file_remove::Preflight, HlError> {
+        auth.require(op)?;
+        file_remove::preflight(self.runner.as_ref(), auth, kind, recursive).await
     }
 
     pub(crate) async fn remove_dir_tree_of(
@@ -3108,6 +3354,30 @@ impl HomelabServer {
         .await
     }
 
+    /// What `secret.delete` would do to `name`, or to one `key` of it: the
+    /// same two reads the delete makes before it takes the lock, and no
+    /// delete. Grantable under the same rules as the delete, since it names
+    /// the same file; it reveals no value, only path, kind, size and key names.
+    pub(crate) async fn secret_delete_preflight_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        name: &str,
+        key: Option<&EnvKey>,
+    ) -> Result<SecretDeletePreflight, HlError> {
+        auth.require("secret.delete_preflight")?;
+        secret_delete_preflight(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            name,
+            key,
+        )
+        .await
+    }
+
     /// `secret.copy` from `from`'s project to `to`'s: both witnesses must
     /// authorize it, each for its own project.
     pub(crate) async fn secret_copy_of(
@@ -3367,9 +3637,9 @@ impl HomelabServer {
     pub(crate) async fn snapshot_destroy_of(
         &self,
         auth: &Authorized<ZfsSnapshot>,
-    ) -> Result<(), HlError> {
+    ) -> Result<PostState, HlError> {
         auth.require("snapshot.destroy")?;
-        auth.mgr.destroy_snapshot(&auth.snapshot).await.map(|_| ())
+        auth.mgr.destroy_snapshot_and_verify(&auth.snapshot).await
     }
 
     // ---- btrfs subvolumes ---------------------------------------------------
@@ -3418,9 +3688,9 @@ impl HomelabServer {
     pub(crate) async fn btrfs_snapshot_destroy_of(
         &self,
         auth: &Authorized<BtrfsSnapshot>,
-    ) -> Result<u64, HlError> {
+    ) -> Result<(u64, PostState), HlError> {
         auth.require("snapshot.destroy")?;
-        auth.mgr.destroy_snapshot(&auth.snapshot).await
+        auth.mgr.destroy_snapshot_and_verify(&auth.snapshot).await
     }
 
     // ---- node operations ---------------------------------------------------
@@ -3513,6 +3783,29 @@ impl HomelabServer {
         auth.require("docker.volume_remove")?;
         let inv = self.load_inventory().await?;
         node_ops::docker_volume_remove(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            name,
+            expect_project,
+        )
+        .await
+    }
+
+    /// What `docker.volume_remove` on the authorized node would do: the
+    /// node's own volume listing, and no removal. The operator's, like the
+    /// removal — and like it, the helper is asked as the admin.
+    pub(crate) async fn docker_volume_remove_preflight_on(
+        &self,
+        auth: &Authorized<Node>,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<node_ops::VolumeRemovePreflight, HlError> {
+        auth.require("docker.volume_remove_preflight")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_remove_preflight(
             self.runner.as_ref(),
             &inv,
             &self.cfg.deploy_user,

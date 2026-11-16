@@ -1,8 +1,9 @@
-//! The three run modes: capture, stream out, interactive.
+//! The run modes: capture, capture fed from a buffer, capture to a head,
+//! stream out, interactive.
 //!
-//! One poll loop serves all three. It watches the child's stdout and
-//! stderr, its pidfd, and (streaming modes) the client socket, and feeds
-//! the child's stdin (interactive mode). It never returns before the child
+//! One poll loop serves them all. It watches the child's stdout and stderr,
+//! its pidfd, and (streaming modes) the client socket, and feeds the child's
+//! stdin (an interactive child, or one whose input is the op's own buffer). It never returns before the child
 //! is reaped.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -417,6 +418,20 @@ enum Mode<'c, 'a> {
         ended: bool,
         budget: Budget,
     },
+    /// Capture whose stdin is a pipe fed from a buffer the op holds, and
+    /// whose stdout may stop at a head (`docker.copy_in`).
+    Fed {
+        limits: CaptureLimits,
+        out: Vec<u8>,
+        err: Vec<u8>,
+        /// Bytes not yet written to the child's stdin. The stdin closes when
+        /// this is empty: the op's input is exactly this buffer.
+        pending: Vec<u8>,
+        /// Stop the child once this many stdout bytes have been read.
+        head: Option<usize>,
+        /// `head` was reached: the child was stopped on purpose.
+        stopped: bool,
+    },
 }
 
 /// Stop reading the socket while this much input waits for the child.
@@ -470,6 +485,94 @@ impl<'a> Cmd<'a> {
         let excerpt = StderrExcerpt::of(&err, &self.sensitive_values());
         drop(err);
         let failure = (!status.success()).then(|| {
+            Box::new(ExecError::Failed {
+                program: self.program(),
+                argv: self.summary(),
+                status,
+                stderr: excerpt.clone(),
+            })
+        });
+        Ok(Captured {
+            status,
+            stdout: out,
+            stderr: excerpt,
+            failure,
+        })
+    }
+
+    /// As [`capture`](Self::capture), with the child's stdin a pipe fed from
+    /// `stdin` and closed once it has been written. The input is the op's own
+    /// bytes, not the client's (`docker.copy_in`'s upload).
+    ///
+    /// # Errors
+    ///
+    /// As [`capture`](Self::capture).
+    pub fn capture_stdin(
+        &self,
+        limits: &CaptureLimits,
+        stdin: &[u8],
+    ) -> Result<Captured, ExecError> {
+        self.fed(limits, stdin.to_vec(), None)
+    }
+
+    /// As [`capture`](Self::capture), but stdout is read only up to `head`
+    /// bytes: the child is stopped the moment they have arrived, and that stop
+    /// is not a failure ([`Captured::success`] answers `Ok`). Whatever the
+    /// child would have written past the head is dropped, which is the point:
+    /// a probe that needs one header must not buffer the file behind it.
+    ///
+    /// `limits.stdout_max` has to be at least `head` plus one chunk, or a
+    /// single read of the child's output crosses it before the head does.
+    ///
+    /// # Errors
+    ///
+    /// As [`capture`](Self::capture).
+    pub fn capture_head(&self, limits: &CaptureLimits, head: usize) -> Result<Captured, ExecError> {
+        self.fed(limits, Vec::new(), Some(head))
+    }
+
+    /// The two modes that differ from [`capture`](Self::capture) only in
+    /// where stdin comes from and where stdout stops.
+    fn fed(
+        &self,
+        limits: &CaptureLimits,
+        pending: Vec<u8>,
+        head: Option<usize>,
+    ) -> Result<Captured, ExecError> {
+        let mut running = spawn(self, StdinMode::Piped)?;
+        if pending.is_empty() {
+            // Nothing to feed: the child sees EOF at once rather than at the
+            // first turn of the loop, so a child that waits for its input to
+            // end is never held there.
+            running.stdin = None;
+        }
+        let mut mode = Mode::Fed {
+            limits: *limits,
+            out: Vec::new(),
+            err: Vec::new(),
+            pending,
+            head,
+            stopped: false,
+        };
+        let status = drive(
+            self,
+            running,
+            &mut mode,
+            Some(limits.timeout),
+            limits.kill_grace,
+            limits.drain_grace,
+        )?;
+        let Mode::Fed {
+            out, err, stopped, ..
+        } = mode
+        else {
+            unreachable!("the mode is not changed by the loop")
+        };
+        let excerpt = StderrExcerpt::of(&err, &self.sensitive_values());
+        drop(err);
+        // A child stopped at its head ended non-zero because this code
+        // stopped it: the head, not the status, is that run's answer.
+        let failure = (!status.success() && !stopped).then(|| {
             Box::new(ExecError::Failed {
                 program: self.program(),
                 argv: self.summary(),
@@ -777,6 +880,7 @@ fn pump(
         let (watch_socket, want_stdin) = match mode {
             Mode::Capture { .. } | Mode::Lines { .. } => (false, false),
             Mode::Stream { .. } => (exited_at.is_none(), false),
+            Mode::Fed { pending, .. } => (false, !pending.is_empty() && running.stdin.is_some()),
             Mode::Interactive { pending, .. } => (
                 exited_at.is_none() && pending.len() < INPUT_HIGH_WATER,
                 !pending.is_empty() && running.stdin.is_some(),
@@ -917,6 +1021,33 @@ fn pipe_out(
             sink.extend_from_slice(bytes);
             Ok(())
         }
+        Mode::Fed {
+            limits,
+            out,
+            err,
+            head,
+            stopped,
+            ..
+        } => {
+            let (sink, max) = match which {
+                OutStream::Stdout => (out, limits.stdout_max),
+                OutStream::Stderr => (err, limits.stderr_max),
+            };
+            let value = sink.len() + n;
+            if value > max {
+                return Err(Stop::Output {
+                    stream: which,
+                    max,
+                    value,
+                });
+            }
+            sink.extend_from_slice(bytes);
+            if which == OutStream::Stdout && head.is_some_and(|h| sink.len() >= h) {
+                *stopped = true;
+                return Err(Stop::Enough);
+            }
+            Ok(())
+        }
         Mode::Lines {
             limits, err: sink, ..
         } if which == OutStream::Stderr => {
@@ -981,7 +1112,7 @@ fn pipe_out(
 /// The socket reported `events`.
 fn socket_in(mode: &mut Mode<'_, '_>, events: PollFlags) -> Result<(), Stop> {
     match mode {
-        Mode::Capture { .. } | Mode::Lines { .. } => Ok(()),
+        Mode::Capture { .. } | Mode::Lines { .. } | Mode::Fed { .. } => Ok(()),
         Mode::Stream { ctx, early, .. } => {
             // A hang-up ends the run even with early bytes unread: a quiet
             // `docker logs --follow` must not outlive its client.
@@ -1028,8 +1159,12 @@ fn live_drain(mode: &mut Mode<'_, '_>, read: bool) -> Result<(), Stop> {
 
 /// Write pending input to the child's stdin; close it after `stream.end`.
 fn feed_stdin(running: &mut Running, mode: &mut Mode<'_, '_>, writable: bool) -> Result<(), Stop> {
-    let Mode::Interactive { pending, ended, .. } = mode else {
-        return Ok(());
+    let (pending, close_when_done) = match mode {
+        Mode::Interactive { pending, ended, .. } => (pending, *ended),
+        // The op's buffer is the child's whole input: once it is written,
+        // stdin closes and the child sees EOF.
+        Mode::Fed { pending, .. } => (pending, true),
+        _ => return Ok(()),
     };
     if running.stdin.is_none() {
         // The child closed its stdin or exited: input is discarded.
@@ -1057,7 +1192,7 @@ fn feed_stdin(running: &mut Running, mode: &mut Mode<'_, '_>, writable: bool) ->
             }
         }
     }
-    if *ended && pending.is_empty() {
+    if close_when_done && pending.is_empty() {
         running.stdin = None;
     }
     Ok(())

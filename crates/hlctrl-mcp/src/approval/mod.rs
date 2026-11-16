@@ -44,7 +44,12 @@
 //!   gate. Where `auto` chose elicitation for a client in `honours_flag`,
 //!   each ask chooses between the two (D20, [`gate::Selected::for_summary`]):
 //!   elicitation when the whole summary fits the client's dialog, else
-//!   `approve_tool`. A forced gate stays forced.
+//!   `approve_tool`. A forced gate stays forced. An elicitation that times
+//!   out or fails is not the human's refusal: in a session that lists
+//!   `homelab_approve` the call is held for it, as `approve_tool` holds it,
+//!   and answers `approval_required`. An explicit decline, cancel or
+//!   `not_approved` stays final, and so is a timeout or a failure in a
+//!   session that lists no `homelab_approve`.
 //! - **Summary mismatch:** a `homelab_approve` whose summary differs
 //!   answers `approval_mismatch` with the stored summary in its data, and
 //!   the call stays held for [`pending::MAX_MISMATCHES`] such answers; the
@@ -79,6 +84,7 @@ pub mod triggers;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hlctrl_core::HlError;
 use rmcp::model::CallToolRequestParams;
@@ -99,7 +105,10 @@ pub const APPROVE_TOOL: &str = "homelab_approve";
 /// Every path of these handlers settles before it acts.
 pub const HANDLER_GATED: &[&str] = &[
     "homelab_docker_exec",
+    "homelab_docker_copy_in",
     "homelab_compose_run",
+    "homelab_job_start",
+    "homelab_job_remove",
     "homelab_compose",
     "homelab_compose_remove",
     "homelab_file_edit",
@@ -112,10 +121,12 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_secret_copy",
     "homelab_secret_delete",
     "homelab_secret_wire",
+    "homelab_docker_volume_remove",
     "homelab_dataset_create",
     "homelab_project_route",
     "homelab_project_create",
     "homelab_service_create",
+    "homelab_service_update",
     "homelab_service_remove",
     "homelab_project_teardown",
     "homelab_project_rename",
@@ -179,7 +190,11 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_helper_status", Never),
         ("homelab_helper_update", Always),
         ("homelab_docker_exec", Dynamic),
+        ("homelab_docker_copy_in", Dynamic),
         ("homelab_compose_run", Dynamic),
+        ("homelab_job_start", Dynamic),
+        ("homelab_job_status", Never),
+        ("homelab_job_remove", Always),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
         ("homelab_changelog_add", Never),
@@ -199,6 +214,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_project_route", Dynamic),
         ("homelab_project_create", Dynamic),
         ("homelab_service_create", Dynamic),
+        ("homelab_service_update", Dynamic),
         ("homelab_service_list", Never),
         ("homelab_service_remove", Always),
         ("homelab_project_teardown", Always),
@@ -699,6 +715,16 @@ fn audit_target(
     v
 }
 
+/// What a gate hands the hold of a call waiting for `homelab_approve`: the
+/// ask it is holding, and what the audit row says made it be held.
+struct HeldFor<'a> {
+    summary: String,
+    digest: &'a str,
+    kinds: &'a [&'static str],
+    ttl: Duration,
+    reason: &'a str,
+}
+
 impl crate::HomelabServer {
     /// Write one approval audit row (nothing without a state directory;
     /// tracing logs it either way).
@@ -833,6 +859,78 @@ impl crate::HomelabServer {
         let out = deferring(fut).await?;
         self.settle_approval(principal).await?;
         Ok(out)
+    }
+
+    /// Hold the call for `homelab_approve` and build the `approval_required`
+    /// to answer with: the `approve_tool` gate's own hold, which an
+    /// elicitation that went unanswered falls back to in a session that
+    /// lists the tool. The held record is the same either way: bound to this
+    /// caller and MCP session, used once, expiring after `ttl`.
+    async fn hold_for_approve_tool(
+        &self,
+        principal: &Principal,
+        ctx: &CallCtx,
+        req: &ApprovalRequest,
+        ask: HeldFor<'_>,
+    ) -> HlError {
+        let (held, expired) = self.pending.hold(pending::Hold {
+            request: ctx.request.clone(),
+            caller: caller_key(principal),
+            session: ctx.session.clone(),
+            digest: ask.digest.to_string(),
+            summary: ask.summary.clone(),
+            tool: req.tool.clone(),
+            reasons: ask.kinds.to_vec(),
+            ttl: ask.ttl,
+        });
+        self.audit_expired(principal, expired).await;
+        let target = |id: Option<&str>| {
+            audit_target(
+                id,
+                Some(GateKind::ApproveTool),
+                &req.tool,
+                &req.op,
+                ask.digest,
+                ask.kinds,
+            )
+        };
+        match held {
+            Ok(p) => {
+                self.audit_approval(
+                    principal,
+                    &req.tool,
+                    target(Some(&p.id)),
+                    false,
+                    ask.reason.to_string(),
+                )
+                .await;
+                HlError::ApprovalRequired {
+                    approval_id: p.id,
+                    summary: ask.summary,
+                    gate: GateKind::ApproveTool.as_str(),
+                    url: None,
+                }
+            }
+            Err(pending::TooMany) => {
+                self.audit_approval(
+                    principal,
+                    &req.tool,
+                    target(None),
+                    false,
+                    "unavailable (too_many_pending)".to_string(),
+                )
+                .await;
+                HlError::ApprovalUnavailable {
+                    reason: "too_many_pending",
+                    message: format!(
+                        "this caller already holds {} calls waiting for approval; \
+                         approve them or let them expire",
+                        pending::MAX_PER_CALLER
+                    ),
+                    config: None,
+                }
+            }
+        }
     }
 
     /// Ask, once, for every reason the call gathered (its tool's `always`
@@ -994,6 +1092,35 @@ impl crate::HomelabServer {
         match gate_kind {
             GateKind::Elicitation => {
                 let answer = ctx.asker.ask(&summary, ttl).await;
+                // An ask that went unanswered, or could not be sent, is not
+                // the human's refusal. Where the session lists
+                // `homelab_approve` the call is held for it, exactly as the
+                // `approve_tool` gate holds it, and the admin answers through
+                // that tool. An explicit decline, cancel or `not_approved`
+                // stays final in every session, and so is a timeout or a
+                // failure where the session lists no `homelab_approve`.
+                if matches!(answer, elicit::Answer::Timeout | elicit::Answer::Failed)
+                    && selected.offers_approve_tool()
+                {
+                    let reason = format!(
+                        "{} by elicitation; held for homelab_approve",
+                        answer.as_str()
+                    );
+                    return Err(self
+                        .hold_for_approve_tool(
+                            principal,
+                            ctx,
+                            &req,
+                            HeldFor {
+                                summary,
+                                digest: &digest,
+                                kinds: &kinds,
+                                ttl,
+                                reason: &reason,
+                            },
+                        )
+                        .await);
+                }
                 let approved = answer == elicit::Answer::Approved;
                 let reason = if approved {
                     "approved by elicitation".to_string()
@@ -1018,59 +1145,20 @@ impl crate::HomelabServer {
                     })
                 }
             }
-            GateKind::ApproveTool => {
-                let (held, expired) = self.pending.hold(pending::Hold {
-                    request: ctx.request.clone(),
-                    caller: caller_key(principal),
-                    session: ctx.session.clone(),
-                    digest: digest.clone(),
-                    summary: summary.clone(),
-                    tool: req.tool.clone(),
-                    reasons: kinds.clone(),
-                    ttl,
-                });
-                self.audit_expired(principal, expired).await;
-                let target = |id: Option<&str>| {
-                    audit_target(id, Some(gate_kind), &req.tool, &req.op, &digest, &kinds)
-                };
-                match held {
-                    Ok(p) => {
-                        self.audit_approval(
-                            principal,
-                            &req.tool,
-                            target(Some(&p.id)),
-                            false,
-                            "approval asked (approval_required)".to_string(),
-                        )
-                        .await;
-                        Err(HlError::ApprovalRequired {
-                            approval_id: p.id,
-                            summary,
-                            gate: GateKind::ApproveTool.as_str(),
-                            url: None,
-                        })
-                    }
-                    Err(pending::TooMany) => {
-                        self.audit_approval(
-                            principal,
-                            &req.tool,
-                            target(None),
-                            false,
-                            "unavailable (too_many_pending)".to_string(),
-                        )
-                        .await;
-                        Err(HlError::ApprovalUnavailable {
-                            reason: "too_many_pending",
-                            message: format!(
-                                "this caller already holds {} calls waiting for approval; \
-                                 approve them or let them expire",
-                                pending::MAX_PER_CALLER
-                            ),
-                            config: None,
-                        })
-                    }
-                }
-            }
+            GateKind::ApproveTool => Err(self
+                .hold_for_approve_tool(
+                    principal,
+                    ctx,
+                    &req,
+                    HeldFor {
+                        summary,
+                        digest: &digest,
+                        kinds: &kinds,
+                        ttl,
+                        reason: "approval asked (approval_required)",
+                    },
+                )
+                .await),
             // Answered above, before anything is asked.
             GateKind::None => Ok(()),
             // `usable` never returns `link`.
@@ -1153,6 +1241,80 @@ impl crate::HomelabServer {
         .await
     }
 
+    /// The approval of an admin's `docker.copy_in` of `req` into `container`:
+    /// asks when the container is privileged (trigger `exec_privileged`, read
+    /// through `docker.container_inspect`: a file the container may read is
+    /// the same reach as a command run in it), when it is a container of this
+    /// server's own project (trigger `self_target`: the file lands beside
+    /// this server's credentials and secrets), or when the tool's mode is
+    /// `always`; both triggers make one request, so one prompt. A grant and a
+    /// `never` mode ask nothing and inspect nothing (a grant's copy into this
+    /// server's own project is refused by `docker_copy_in_on`).
+    pub(crate) async fn approve_copy_in(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        container: &crate::authz::Authorized<crate::authz::Container>,
+        req: &hlctrl_core::node_ops::CopyInRequest,
+    ) -> Result<(), HlError> {
+        const TOOL: &str = "homelab_docker_copy_in";
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        let m = &container.0;
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        if cfg.tool_mode(TOOL) == ToolMode::Never {
+            return Ok(());
+        }
+        let mut reasons = Vec::new();
+        if cfg.triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(m))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "the file lands at {} in container {} of '{}' on {}, beside this \
+                     server's credentials and secrets",
+                    req.path, m.container, id.project, id.node
+                ),
+            });
+        }
+        if cfg.triggers.exec_privileged == config::Ask::Ask
+            && hlctrl_core::inspect::container_privileged(
+                self.runner.as_ref(),
+                inv,
+                &self.cfg,
+                &container.caller(),
+                m,
+            )
+            .await?
+        {
+            reasons.push(Reason::ExecPrivileged {
+                container: m.container.clone(),
+            });
+        }
+        let target = json!({
+            "node": m.node,
+            "project": m.project,
+            "service": m.service,
+            "container": m.container,
+            "path": req.path,
+            "size": req.size.get(),
+            "overwrite": req.overwrite,
+        });
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: TOOL.to_string(),
+                op: "docker.copy_in".to_string(),
+                target_label: "Target",
+                target: target.as_object().cloned().unwrap_or_default(),
+                reasons,
+            },
+        )
+        .await
+    }
+
     /// The approval of an admin's `compose.oneshot` of `service` in
     /// `project`: the project's dry run, judged for the service
     /// ([`Self::approve_compose_render`]): its new items (and the project's)
@@ -1199,6 +1361,134 @@ impl crate::HomelabServer {
             &[],
             reasons,
             None,
+        )
+        .await
+    }
+
+    /// The approval of an admin's `compose.job_start` of `service` in
+    /// `project`: exactly [`Self::approve_oneshot`]'s judgement — the
+    /// project's dry run read for that service, its `privileged` item, the
+    /// project being this server's own, or the tool's mode being `always`,
+    /// in one request — because the job's container is the one-shot's, only
+    /// left behind instead of removed. What was approved, to record once the
+    /// job started. A grant asks nothing (`oneshot_target` refuses its job in
+    /// this server's own project).
+    pub(crate) async fn approve_job_start(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        project: &hlctrl_core::types::ServiceMatch,
+        service: &str,
+        argv: &[String],
+    ) -> Result<Option<content::Approved>, HlError> {
+        let target = json!({
+            "node": project.node,
+            "project": project.project,
+            "compose_service": service,
+            "argv": argv,
+        });
+        let mut reasons = Vec::new();
+        if self.policy.current().approval().triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(project))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "a new detached container of service {service} of '{}' on {} runs the \
+                     command and is left behind, with this server's credentials and secrets",
+                    id.project, id.node
+                ),
+            });
+        }
+        self.approve_compose_render(
+            principal,
+            inv,
+            project,
+            "homelab_job_start",
+            "compose.job",
+            target,
+            Some(service),
+            &[],
+            reasons,
+            None,
+        )
+        .await
+    }
+
+    /// The approval of an admin's `job.remove` of `job_id` in `project`: the
+    /// tool's `always` reason (its mode is `always`, as every removal in this
+    /// server is), and `self_target` when the project is this server's own —
+    /// a job of it is a container that ran with this server's credentials and
+    /// secrets, and removing it takes its logs and exit status with it. There
+    /// is no content to preview: the call removes a container the node already
+    /// has, and touches no compose definition. A grant asks nothing: its own
+    /// project's jobs are its to remove, and a job of this server's own
+    /// project is refused before this.
+    pub(crate) async fn approve_job_remove(
+        &self,
+        principal: &Principal,
+        project: &hlctrl_core::types::ServiceMatch,
+        job_id: &str,
+    ) -> Result<(), HlError> {
+        let mut reasons = Vec::new();
+        if self.policy.current().approval().triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(project))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "job {job_id} of '{}' on {} is a container that ran with this server's \
+                     credentials and secrets; removing it takes its logs and exit status",
+                    id.project, id.node
+                ),
+            });
+        }
+        let target = json!({
+            "node": project.node,
+            "project": project.project,
+            "job_id": job_id,
+        });
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_job_remove".to_string(),
+                op: "job.remove".to_string(),
+                target_label: "Target",
+                target: target.as_object().cloned().unwrap_or_default(),
+                reasons,
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `docker.volume_remove` of `name` on `node`:
+    /// the tool's `always` reason (its mode is `always`, as every removal in
+    /// this server is) and nothing else — there is no content to preview, and
+    /// the node's own judgement (a container that mounts the volume, a label
+    /// that is not `expect_project`) is made by the removal itself. The tool
+    /// is handler-gated so this is the call's one ask, and so that a
+    /// `preflight: true` call, which returns before it is reached, asks
+    /// nothing. A grant never reaches it: the op is not grantable.
+    pub(crate) async fn approve_volume_remove(
+        &self,
+        principal: &Principal,
+        node: &str,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<(), HlError> {
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("name".to_string(), json!(name));
+        if let Some(project) = expect_project {
+            target.insert("expect_project".to_string(), json!(project));
+        }
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_docker_volume_remove".to_string(),
+                op: "docker.volume_remove".to_string(),
+                target_label: "Target",
+                target,
+                reasons: Vec::new(),
+            },
         )
         .await
     }
@@ -1821,6 +2111,7 @@ mod tests {
                 "homelab_docker_image_prune",
                 "homelab_docker_volume_remove",
                 "homelab_helper_update",
+                "homelab_job_remove",
                 "homelab_grant_create",
                 "homelab_grant_revoke",
                 "homelab_grant_extend",

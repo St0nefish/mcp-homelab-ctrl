@@ -75,8 +75,9 @@ pub struct GrantCreateParams {
     /// target, projects created later included), container, path, dataset
     /// (`{"type": "dataset", "node": "box4", "prefix":
     /// "pool3/test/devbox-a"}`: that dataset and its descendants), node,
-    /// global. `docker.exec` takes a container, project or root target
-    /// only, never a node; `compose.oneshot` a project or root target only.
+    /// global. `docker.exec` and `docker.copy_in` take a container, project
+    /// or root target only, never a node; `compose.oneshot` a project or root
+    /// target only.
     /// Every name is exact and must exist now, except a project target that
     /// names its `root` (`{"type": "project", "node": "box4", "project":
     /// "newapp", "root": "docker"}`): the project need not exist yet, the
@@ -87,8 +88,8 @@ pub struct GrantCreateParams {
     /// [{"source": "/mnt/media", "mode": "ro"}]}`; the fields are
     /// homelab_grant_schema's `compose_fields`, no wildcards); a `binds`
     /// source at or above a projects root needs `secret_mounts: true`. A
-    /// rule listing `docker.exec` or `compose.oneshot` may set
-    /// `exec_privileged: true` to reach a privileged container.
+    /// rule listing `docker.exec`, `docker.copy_in` or `compose.oneshot` may
+    /// set `exec_privileged: true` to reach a privileged container.
     pub spec: serde_json::Map<String, Value>,
     /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
     /// `ttl_minutes` and `no_expiry: true`.

@@ -67,8 +67,8 @@ use hlctrl_core::files::secret_check::secret_check;
 use hlctrl_core::files::secrets::{
     CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
     check_copy_shape, check_delete_target, check_secret_name, secret_bytes, secret_copy_matched,
-    secret_delete_matched, secret_generate_matched, secret_list, secret_set_matched,
-    validate_secret_set_target,
+    secret_delete_matched, secret_delete_preflight, secret_generate_matched, secret_list,
+    secret_set_matched, validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
 use hlctrl_core::files::wire::{WireRequest, Wiring, secret_wire_matched};
@@ -255,6 +255,79 @@ pub struct ComposeRunArgs {
     argv: Vec<String>,
 }
 
+/// `job-start`'s arguments, as [`ComposeRunArgs`] without the run's bounds,
+/// which a detached run does not have.
+#[derive(Debug, clap::Args)]
+pub struct JobStartArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The compose service of that project the job runs in.
+    compose_service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// User to run as inside the container.
+    #[arg(long)]
+    user: Option<String>,
+    /// Absolute working directory inside the container.
+    #[arg(long)]
+    workdir: Option<String>,
+    /// Why; recorded in the changelog when given.
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this job; `--reason` still names the
+    /// lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "ARGV")]
+    argv: Vec<String>,
+}
+
+/// `job-status`'s arguments: the project, and optionally one job by id.
+#[derive(Debug, clap::Args)]
+pub struct JobStatusArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// One job by its id: 16 lowercase hex, as `job-start` printed. Without
+    /// it, every job of the project.
+    #[arg(long)]
+    job: Option<String>,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+}
+
+/// `job-remove`'s arguments: the project, the job, and whether to stop it.
+#[derive(Debug, clap::Args)]
+pub struct JobRemoveArgs {
+    /// The compose project: a project, service or container name, matched
+    /// exactly.
+    service: String,
+    /// The job to remove: 16 lowercase hex, as `job-start` printed.
+    job_id: String,
+    /// Stop the job first if it is still running; without this a running job
+    /// is refused and nothing is removed.
+    #[arg(long)]
+    stop: bool,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// Why; recorded in the changelog when given.
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this removal; `--reason` still names the
+    /// lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+}
+
 /// `secret-copy`'s arguments, as [`SecretGenerateArgs`].
 #[derive(Debug, clap::Args)]
 pub struct SecretCopyArgs {
@@ -346,6 +419,13 @@ pub struct SecretDeleteArgs {
     /// Delete only this key's line of the env file `--name` (ending `.env`).
     #[arg(long)]
     key: Option<String>,
+    /// Report what the delete would do and change nothing: no lock, no
+    /// snapshot, no changelog entry. The secret's path, kind and size, the env
+    /// file's key names, and `would` come back instead — never a value. A
+    /// secret or key that is not there is `would: nothing`; what the delete
+    /// would refuse is `would: refuse`.
+    #[arg(long)]
+    preflight: bool,
     /// Why; recorded in the changelog (the value never is).
     #[arg(long)]
     reason: Option<String>,
@@ -689,7 +769,8 @@ pub enum FileTreeCmd {
     /// through the pre-removal snapshot it prints.
     ///
     /// Takes the project lock and a `pre-` snapshot first, as a write does.
-    /// `--reason` is recorded in the changelog.
+    /// `--reason` is recorded in the changelog. `--preflight` reports what the
+    /// removal would do and changes nothing.
     #[command(name = "file-remove")]
     FileRemove {
         #[command(flatten)]
@@ -704,6 +785,11 @@ pub enum FileTreeCmd {
         /// `file-read`) names.
         #[arg(long)]
         read_sha256: Option<String>,
+        /// Report what the removal would do and change nothing: no lock, no
+        /// snapshot, no changelog entry. A refusal the removal would make is
+        /// reported as `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -755,7 +841,9 @@ pub enum FileTreeCmd {
     /// `--recursive` a directory and everything in it. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
-    /// `--reason` is recorded in the changelog.
+    /// `--reason` is recorded in the changelog. `--preflight` reports what the
+    /// removal would do and changes nothing; with `--recursive` it is the
+    /// tree dry run.
     #[command(name = "dir-remove")]
     DirRemove {
         #[command(flatten)]
@@ -773,6 +861,12 @@ pub enum FileTreeCmd {
         /// nothing. Symlinks are removed as links, never followed.
         #[arg(long, short = 'r')]
         recursive: bool,
+        /// Report what the removal would do and change nothing: no lock, no
+        /// snapshot, no changelog entry. With `--recursive` this is the tree
+        /// dry run, and it reports `entry_count` and `bytes`. A refusal the
+        /// removal would make is reported as `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -958,7 +1052,8 @@ pub enum SecretsCmd {
     /// of the env file `--name` (ending `.env`), rewritten in place. Takes
     /// the project lock and a `pre-` snapshot first; that snapshot is the
     /// only way back. Nothing of the value is read out or printed. A missing
-    /// secret or key is `not_found`.
+    /// secret or key is `not_found`. `--preflight` reports what the delete
+    /// would do and changes nothing.
     #[command(name = "secret-delete")]
     Delete(SecretDeleteArgs),
 
@@ -1345,7 +1440,8 @@ pub enum RuntimeCmd {
     /// container mounts, running or stopped, is refused (`in_use`); remove
     /// those containers first. `--expect-project` refuses the removal when
     /// the volume's compose project label differs. `--reason` is recorded in
-    /// the changelog.
+    /// the changelog. `--preflight` reports what the removal would do and
+    /// changes nothing.
     #[command(name = "docker-volume-remove")]
     DockerVolumeRemove {
         /// The inventory node the volume is on.
@@ -1355,6 +1451,12 @@ pub enum RuntimeCmd {
         /// Refuse unless the volume is labelled with this compose project.
         #[arg(long)]
         expect_project: Option<String>,
+        /// Report what the removal would do and change nothing: no removal,
+        /// no changelog entry. The volume's row as the node lists it, `would`,
+        /// and any refusal the real call would make come back as
+        /// `would_refuse`.
+        #[arg(long)]
+        preflight: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -1408,6 +1510,58 @@ pub enum RuntimeCmd {
         argv: Vec<String>,
     },
 
+    /// Write one file into one running container
+    /// (`homelab_docker_copy_in`: `docker cp` of bytes the command carries,
+    /// through the node helper). NOT undoable: the file replaces whatever was
+    /// at the path.
+    ///
+    /// The bytes come from `--from FILE` or `--stdin`, exactly one of them,
+    /// at most 16 MiB; they are sent to the node as the call's own stream,
+    /// never as a command argument. `service` is resolved to one running
+    /// container, matched exactly (a project, service or container name,
+    /// never a substring). A file already at `--path` needs `--overwrite`; a
+    /// directory or a link is never replaced. The node reads the file back and
+    /// hashes it, and a write it cannot read back is an error
+    /// (`verify_failed`). `--reason` is recorded in the changelog when given.
+    #[command(name = "docker-copy-in")]
+    DockerCopyIn {
+        /// Service name: resolved, exactly, to one running container.
+        service: String,
+        /// The path inside the container the file lands at (absolute).
+        #[arg(long)]
+        path: String,
+        /// Read the file from this file. Not with --stdin.
+        #[arg(long, value_name = "FILE", conflicts_with = "stdin")]
+        from: Option<String>,
+        /// Read the file from stdin. Not with --from.
+        #[arg(long)]
+        stdin: bool,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// The mode to give the file: three or four octal digits. Unnamed, a
+        /// replaced file keeps its mode; a new file is 0644.
+        #[arg(long)]
+        mode: Option<String>,
+        /// The owner to give the file, `uid:gid`, both decimal numbers.
+        /// Unnamed, a replaced file keeps its owner; a new file is 0:0.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Replace a file that is already at the path.
+        #[arg(long)]
+        overwrite: bool,
+        /// The sha256 the file must hash to, 64 lowercase hex; checked here,
+        /// before anything is sent.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Why; recorded in the changelog when given.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Write no changelog entry for this call.
+        #[arg(long)]
+        no_changelog: bool,
+    },
+
     /// Run a one-shot command in a new container of one compose service
     /// (`homelab_compose_run`: `docker compose run --rm --no-deps -T --pull
     /// never`, no TTY, no stdin). NOT undoable; known secret values in the
@@ -1428,6 +1582,55 @@ pub enum RuntimeCmd {
     /// the changelog when given.
     #[command(name = "compose-run")]
     ComposeRun(ComposeRunArgs),
+
+    /// Start a long-running job as a new detached container of one compose
+    /// service and leave it (`homelab_job_start`: `docker compose run -d
+    /// --no-deps -T --pull never`, no TTY, no stdin). NOT undoable.
+    ///
+    /// The job outlives this command: the call ends once the container has
+    /// started, and the container is never removed automatically. Read its
+    /// output with `hlctrl logs <container>` naming the `container` this
+    /// prints. `service` names the compose project, matched exactly (a
+    /// project, service or container name, never a substring; a project with
+    /// no container is found too); `compose_service` the service of it the
+    /// job runs in, resolved by the node against the project's own compose
+    /// config. The command is the argv after `--`, never a shell string. The
+    /// container is the service as its definition renders it, which must pass
+    /// the bind and capability checks `up` makes; the image is never pulled,
+    /// and dependencies are not started. A project may hold at most 16 job
+    /// containers, running or not; past that the call is refused
+    /// (`too_many_jobs`). `--reason` is recorded in the changelog when given.
+    #[command(name = "job-start")]
+    JobStart(JobStartArgs),
+
+    /// List a project's jobs and what each one did (`homelab_job_status`:
+    /// read-only).
+    ///
+    /// A job is a detached one-shot container `job-start` left behind, named
+    /// `<project>-<service>-job-<16 hex>`. The listing is each job's state,
+    /// exit code and the times it started and finished, as the node reports
+    /// them. `service` names the compose project, matched exactly (a project,
+    /// service or container name, never a substring; a project with no
+    /// container is found too). Without `--job` every job of the project is
+    /// listed; with it, the one with that id, and an id the project has no job
+    /// for is an error. Read a job's output with `hlctrl logs <container>`
+    /// naming its container; remove it with `hlctrl job-remove`.
+    #[command(name = "job-status")]
+    JobStatus(JobStatusArgs),
+
+    /// Remove one job's container (`homelab_job_remove`:
+    /// `docker.container_remove` kind `job`). NOT undoable: the container's
+    /// logs and exit status go with it, so read them first with
+    /// `hlctrl logs <container>`. The container's volumes are never removed.
+    ///
+    /// `service` names the compose project, matched exactly; `job_id` is the
+    /// 16 hex `job-start` printed and is a lookup key into the project's own
+    /// job containers, so an unknown id removes nothing. A job that is still
+    /// running is refused unless `--stop` is given, which stops it with the
+    /// node's own grace and removes it. `--reason` is recorded in the
+    /// changelog when given.
+    #[command(name = "job-remove")]
+    JobRemove(JobRemoveArgs),
 
     /// File an infrastructure issue in the configured Gitea repository.
     ///
@@ -1856,6 +2059,32 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
     }
 }
 
+/// `--preflight` for `file-remove` and `dir-remove`: what the removal would
+/// do, from the reads it would do first. Nothing is locked, snapshotted or
+/// logged, and nothing is removed. A refusal the removal itself would answer
+/// with is reported as `would_refuse`; anything else is the command's error.
+async fn remove_preflight(
+    env: &Env<'_>,
+    address: &FileAddress,
+    node: &Option<String>,
+    path: &str,
+    kind: hlctrl_core::files::model::EntryKind,
+    recursive: bool,
+) -> Result<Value> {
+    let pre = match file_target(env, address, path).await {
+        Ok(resolved) => {
+            file_remove::preflight(env.runner.as_ref(), &resolved, kind, recursive).await?
+        }
+        Err(e) => match e.downcast_ref::<HlError>() {
+            Some(hl) if file_remove::removal_refusal(hl).is_some() => {
+                file_remove::Preflight::refused(node.as_deref(), path, kind, hl)
+            }
+            _ => return Err(e),
+        },
+    };
+    Ok(serde_json::to_value(pre)?)
+}
+
 /// [`execute`] for the file removal, rename, directory and compose-baseline commands.
 async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
@@ -1866,10 +2095,23 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             read_sha256,
             reason,
             no_changelog,
+            preflight,
             yes: _,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
-            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
+            let address = file_address(&addr, &node)?;
+            if preflight {
+                return remove_preflight(
+                    env,
+                    &address,
+                    &node,
+                    &path,
+                    hlctrl_core::files::model::EntryKind::File,
+                    false,
+                )
+                .await;
+            }
+            let resolved = file_target(env, &address, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -1940,9 +2182,22 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             recursive,
             reason,
             no_changelog,
+            preflight,
             yes: _,
         } => {
-            let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
+            let address = file_address(&addr, &node)?;
+            if preflight {
+                return remove_preflight(
+                    env,
+                    &address,
+                    &node,
+                    &path,
+                    hlctrl_core::files::model::EntryKind::Dir,
+                    recursive,
+                )
+                .await;
+            }
+            let resolved = file_target(env, &address, &path).await?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -2362,6 +2617,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             node,
             name,
             key,
+            preflight,
             reason,
             no_changelog,
             yes: _,
@@ -2380,6 +2636,19 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                 .matches,
                 node.as_deref(),
             )?;
+            if preflight {
+                let pre = secret_delete_preflight(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    crate::CLI_CALLER,
+                    matched,
+                    &name,
+                    key.as_ref(),
+                )
+                .await?;
+                return Ok(serde_json::to_value(pre).expect("a preflight is plain data"));
+            }
             let req = DeleteRequest {
                 name: &name,
                 key: key.as_ref(),
@@ -2942,7 +3211,7 @@ async fn execute_datasets(
             let (mgr, node) =
                 btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
-            let subvolume_id = mgr.destroy_snapshot(&snapshot).await?;
+            let (subvolume_id, exists) = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -2960,6 +3229,7 @@ async fn execute_datasets(
                 "snapshot": snapshot.to_string(),
                 "subvolume_id": subvolume_id,
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -3018,7 +3288,7 @@ async fn execute_datasets(
             )
             .await?;
             confirmed(yes, &snapshot.to_string(), confirm)?;
-            mgr.destroy_snapshot(&snapshot).await?;
+            let exists = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
                 .log(
                     ChangeRecord {
@@ -3034,6 +3304,7 @@ async fn execute_datasets(
                 "node": node,
                 "snapshot": snapshot.to_string(),
                 "destroyed": true,
+                "exists": exists.to_value(),
                 "changelog": changelog,
             }))
         }
@@ -3134,8 +3405,22 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             name,
             expect_project,
             reason,
+            preflight,
             yes: _,
         } => {
+            if preflight {
+                let pre = node_ops::docker_volume_remove_preflight(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &node,
+                    CallerRole::Admin,
+                    &name,
+                    expect_project.as_deref(),
+                )
+                .await?;
+                return Ok(with_node(&node, &pre));
+            }
             let out = node_ops::docker_volume_remove(
                 env.runner.as_ref(),
                 env.inv,
@@ -3221,6 +3506,70 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             .map_err(Into::into)
         }
 
+        RuntimeCmd::DockerCopyIn {
+            service,
+            path,
+            from,
+            stdin,
+            node,
+            mode,
+            owner,
+            overwrite,
+            sha256,
+            reason,
+            no_changelog,
+        } => {
+            // Exactly one source, and its bytes before any session: the same
+            // order the MCP tool keeps them in.
+            let bytes = match (from.as_deref(), stdin) {
+                (Some(f), false) => read_bounded_file(f)?,
+                (None, true) => read_bounded(std::io::stdin())?,
+                (Some(_), true) => bail!("supply either --from or --stdin, not both"),
+                (None, false) => bail!("supply --from FILE or --stdin"),
+            };
+            let req = node_ops::copy_in_request(
+                &path,
+                mode.as_deref(),
+                owner.as_deref(),
+                overwrite,
+                &bytes,
+                sha256.as_deref(),
+            )?;
+            // Exactly by name, to one service and then its running
+            // container (as the MCP tool).
+            let m = exec_container(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+            )
+            .await?;
+            let container =
+                ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            node_ops::run_recorded_copy_in(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::docker_copy_in(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER.role_for_label(&m.project),
+                    container,
+                    req,
+                    &bytes,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
         RuntimeCmd::ComposeRun(ComposeRunArgs {
             service,
             compose_service,
@@ -3277,6 +3626,141 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                     project,
                     compose_service.clone(),
                     req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        RuntimeCmd::JobStart(JobStartArgs {
+            service,
+            compose_service,
+            node,
+            user,
+            workdir,
+            reason,
+            no_changelog,
+            yes: _,
+            argv,
+        }) => {
+            // The caller's values first, as the MCP tool does: a bad argv or
+            // service name costs no session.
+            let req = node_ops::job_request(&argv, user.as_deref(), workdir.as_deref())?;
+            let compose_service = node_ops::oneshot_service(&compose_service)?;
+            // Exactly by name, to one project (as the MCP tool).
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            node_ops::run_recorded_job(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                node_ops::JobSite {
+                    project: &m,
+                    service: compose_service.as_str(),
+                },
+                &argv,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::job_start(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER,
+                    project,
+                    compose_service.clone(),
+                    req,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
+        RuntimeCmd::JobStatus(JobStatusArgs { service, job, node }) => {
+            // The id is the caller's value: a malformed one costs no session.
+            let job_id = job.as_deref().map(node_ops::parse_job_id).transpose()?;
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            let jobs = node_ops::job_status(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &m.node,
+                crate::CLI_CALLER,
+                &project,
+                job_id,
+            )
+            .await?;
+            Ok(node_ops::job_status_response_body(
+                &m.node, &m.project, &jobs,
+            ))
+        }
+
+        RuntimeCmd::JobRemove(JobRemoveArgs {
+            service,
+            job_id,
+            stop,
+            node,
+            reason,
+            no_changelog,
+        }) => {
+            let job_id = node_ops::parse_job_id(&job_id)?;
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Exact,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            node_ops::run_recorded_job_removal(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                &m.node,
+                &m.project,
+                job_id,
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::job_remove(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER,
+                    &project,
+                    job_id,
+                    stop,
                 ),
             )
             .await
@@ -3444,6 +3928,43 @@ fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<
         (None, Some(f)) => Ok(Some(read_file_or_stdin(&f, name)?)),
         (None, None) => Ok(None),
     }
+}
+
+/// The bytes of `path`, refused when the file is bigger than
+/// [`node_ops::COPY_IN_MAX_BYTES`]: both sizes are named. The limit is
+/// enforced by the read, not by the size check — a special file's metadata
+/// says 0 for whatever it likes (`/proc` does, and a fifo always), and a file
+/// can grow between the stat and the open — so the same bounded reader
+/// `--stdin` uses carries the limit here too.
+fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
+    if let Ok(size) = std::fs::metadata(path).map(|m| m.len())
+        && size > node_ops::COPY_IN_MAX_BYTES
+    {
+        return Err(anyhow!(
+            "{path} is {size} bytes; the limit is {} bytes",
+            node_ops::COPY_IN_MAX_BYTES
+        ));
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
+    read_bounded(file).with_context(|| format!("reading {path}"))
+}
+
+/// At most [`node_ops::COPY_IN_MAX_BYTES`] of `r`, plus one byte to notice
+/// there was more: the limit is enforced by reading no further, so an endless
+/// or enormous source never fills memory.
+fn read_bounded<R: std::io::Read>(r: R) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = node_ops::COPY_IN_MAX_BYTES as usize;
+    let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+    r.take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("reading the file")?;
+    if buf.len() > limit {
+        return Err(anyhow!(
+            "the file is more than {limit} bytes; the limit is {limit} bytes"
+        ));
+    }
+    Ok(buf)
 }
 
 /// The text of `path`, or of stdin for `-`.
@@ -3685,6 +4206,11 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
         body["after"] = json!(change.after);
     }
     body["snapshot"] = json!(change.snapshot);
+    // The read-back after a removal (`false`, or `null` when the node could
+    // not be asked); a rename and a create read nothing back and carry none.
+    if let Some(exists) = change.exists_field() {
+        body["exists"] = exists;
+    }
     body
 }
 
@@ -3835,10 +4361,11 @@ mod tests {
 
     use clap::Parser;
 
-    use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs};
     use hlctrl_core::priv_client::proto::docker_ops::{
-        DfResult, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult, ImageRow,
+        ComposeJobStart, DfResult, DockerDf, DockerImageLs, DockerImagePrune, ImagePruneResult,
+        ImageRow, JobStartResult,
     };
+    use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs};
     use hlctrl_core::priv_client::proto::fs_ops::{DirRemove, FileRemove};
     use hlctrl_core::priv_client::proto::method::Method;
     use hlctrl_core::priv_client::proto::ops::{LockKind, LockRef, LockStatus};
@@ -4197,6 +4724,51 @@ mod tests {
                 "migrate",
             ],
             &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--node",
+                "box4",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+                "--",
+                "manage",
+                "migrate",
+            ],
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                "/tmp/app.conf",
+                "--node",
+                "box4",
+                "--mode",
+                "0640",
+                "--owner",
+                "1000:1000",
+                "--overwrite",
+                "--sha256",
+                "0".repeat(64).as_str(),
+                "--reason",
+                "why",
+                "--no-changelog",
+            ],
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--stdin",
+            ],
+            &[
                 "docker-image-prune",
                 "box4",
                 "--unused-older-than-hours",
@@ -4219,6 +4791,7 @@ mod tests {
         for ok in [
             &["docker-exec", "myapp", "--", "ls"][..],
             &["compose-run", "myapp", "migrate", "--", "ls"],
+            &["job-start", "myapp", "migrate", "--", "ls"],
             &[
                 "sanoid",
                 "set",
@@ -4239,6 +4812,20 @@ mod tests {
             &["docker-exec", "myapp", "--reason", "why", "--"],
             &["compose-run", "myapp", "migrate", "--reason", "why"],
             &["compose-run", "myapp", "--reason", "why", "--", "ls"],
+            &["job-start", "myapp", "migrate", "--reason", "why"],
+            &["job-start", "myapp", "--reason", "why", "--", "ls"],
+            // `docker-copy-in` names its source: both at once is refused by
+            // the parser (`conflicts_with`); neither is refused until the
+            // command runs.
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                "x",
+                "--stdin",
+            ],
         ] {
             let mut args = vec!["hlctrl"];
             args.extend_from_slice(bad);
@@ -4956,6 +5543,12 @@ mod tests {
     async fn the_confirmation_is_asked_for_the_target() {
         let h = zfs_helper();
         h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![],
+                hidden: 0,
+            })
+        });
         let asked = AtomicUsize::new(0);
         let confirm = |target: &str| {
             assert_eq!(target, "pool/app@pre-a");
@@ -4966,6 +5559,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["destroyed"], true);
+        // The read-back: the dataset's snapshot list no longer shows it.
+        assert_eq!(out["exists"], false, "{out}");
         assert_eq!(asked.load(SeqCst), 1);
         run_cmd(
             &h,
@@ -4974,6 +5569,55 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// The destroy reported success and the dataset's list still shows the
+    /// snapshot: `verify_failed`, naming it.
+    #[tokio::test]
+    async fn snapshot_destroy_reports_verify_failed_when_the_list_still_shows_it() {
+        let h = zfs_helper();
+        h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Ok(ZfsSnapshotsResult {
+                snapshots: vec![row("pool/app@pre-a", 1)],
+                hidden: 0,
+            })
+        });
+        let e = run_cmd(
+            &h,
+            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::VerifyFailed { .. }), "{e:?}");
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["snapshot"], "pool/app@pre-a");
+        assert_eq!(body["data"]["exists"], true);
+    }
+
+    /// A list the node could not answer is not the destroy's failure: the
+    /// snapshot is destroyed as far as the node said, and `exists` is null.
+    #[tokio::test]
+    async fn snapshot_destroy_reports_exists_null_when_the_list_fails() {
+        let h = zfs_helper();
+        h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
+        h.on::<ZfsSnapshots, _>(|_| {
+            Err(hlctrl_core::priv_client::proto::HelperError::new(
+                hlctrl_core::priv_client::proto::ErrorKind::Internal,
+                "zfs died",
+            ))
+        });
+        let out = run_cmd(
+            &h,
+            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["destroyed"], true);
+        assert!(out["exists"].is_null(), "{out}");
     }
 
     #[tokio::test]
@@ -5528,6 +6172,98 @@ mod tests {
         );
     }
 
+    /// `--preflight` parses on `docker-volume-remove`.
+    #[test]
+    fn volume_remove_preflight_parses() {
+        assert!(matches!(
+            parse(&[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--preflight",
+                "--expect-project",
+                "web",
+            ]),
+            NodeCmd::Runtime(RuntimeCmd::DockerVolumeRemove {
+                preflight: true,
+                expect_project: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["docker-volume-remove", "box4", "web_old"]),
+            NodeCmd::Runtime(RuntimeCmd::DockerVolumeRemove {
+                preflight: false,
+                ..
+            })
+        ));
+    }
+
+    /// `--preflight` is the tool's preflight: the same row, the same refusals,
+    /// and no `docker.volume_remove` reaches the node.
+    #[tokio::test]
+    async fn docker_volume_remove_preflight_reads_and_never_removes() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+        ]);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--preflight",
+                "--expect-project",
+                "web",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["name"], "web_old");
+        assert_eq!(out["project"], "web");
+        assert_eq!(out["would"], "remove");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        // Not a removal's result: no post-state, no changelog.
+        assert!(out.get("exists").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+
+        let out = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_data", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "refuse", "{out}");
+        assert_eq!(out["would_refuse"]["data"]["reason"], "in_use");
+        assert_eq!(out["containers"][0]["container"], "web-1");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+
+        // The call refusals are the removal's own.
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "gone", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_*", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+    }
+
     // ---- files, against a canned helper ---------------------------------------------
 
     /// A helper with one `projects = true` root at `/srv/apps`, every path
@@ -5629,6 +6365,9 @@ mod tests {
                 after: None,
             })
         });
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::PathStat, _>(|_| {
+            Err(HelperError::new(ErrorKind::NotFound, "no such file"))
+        });
         let out = run_file_cmd(
             &h,
             &inv,
@@ -5642,6 +6381,8 @@ mod tests {
         .unwrap();
         assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
         assert_eq!(out["before"]["mode"], "0644");
+        // The read-back: the node no longer has the path.
+        assert_eq!(out["exists"], false, "{out}");
         assert_eq!(h.sessions().len(), 1);
         assert_eq!(h.sessions()[0].params.holder.op, "file.remove");
         assert!(matches!(
@@ -5697,6 +6438,287 @@ mod tests {
         assert!(matches!(hl(&e), HlError::Locked { .. }), "{e:?}");
     }
 
+    // ---- `--preflight` -----------------------------------------------------
+    //
+    // A preflight reports what the removal would do, from the reads it would
+    // do first. It opens no lock session, so nothing is locked, snapshotted,
+    // asked or logged, and no removal op runs.
+
+    fn dir_stat() -> Stat {
+        Stat {
+            kind: Kind::Dir,
+            size: 4096,
+            ..stat()
+        }
+    }
+
+    fn list_entry(rel: &str) -> hlctrl_core::priv_client::proto::fs_ops::DirEntry {
+        hlctrl_core::priv_client::proto::fs_ops::DirEntry {
+            rel: rel.into(),
+            kind: Kind::File,
+            size: 4,
+            mtime_ns: 1_700_000_000_500_000_000,
+            uid: Some(1),
+            gid: Some(1),
+            owner: Some("app".into()),
+            group: Some("app".into()),
+            mode: Some(0o100644),
+            nlink: Some(1),
+            symlink_target: None,
+        }
+    }
+
+    #[test]
+    fn preflight_parses_on_both_removals() {
+        assert!(matches!(
+            parse(&["file-remove", "myapp", "--path", "a", "--preflight"]),
+            NodeCmd::FileTree(FileTreeCmd::FileRemove {
+                preflight: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "dir-remove",
+                "myapp",
+                "--path",
+                "d",
+                "--preflight",
+                "--recursive"
+            ]),
+            NodeCmd::FileTree(FileTreeCmd::DirRemove {
+                preflight: true,
+                recursive: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_remove_preflight_reports_the_target_and_touches_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(stat()));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "conf/a.yml",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["kind"], "file", "{out}");
+        assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["exists"], true);
+        assert_eq!(out["before"]["mode"], "0644");
+        assert_eq!(out["before"]["size"], 4);
+        assert_eq!(out["would"], "remove");
+        // Not a removal result: no applied change, no changelog, no read-back.
+        assert!(out.get("applied").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(h.calls_of(Method::FileRemove).is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_remove_preflight_of_a_missing_path_would_do_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such file")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "conf/gone.yml",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exists"], false, "{out}");
+        assert_eq!(out["would"], "nothing");
+        assert!(out.get("before").is_none(), "{out}");
+        assert!(out.get("would_refuse").is_none(), "{out}");
+        assert!(h.sessions().is_empty());
+    }
+
+    /// A non-empty directory is the removal's `not_empty`, reported as a
+    /// refusal with the entries beside it, not as a failed command.
+    #[tokio::test]
+    async fn dir_remove_preflight_reports_a_refusal_and_the_entries() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirList, DirListResult, PathStat};
+        let (h, inv) = file_helper();
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::DirRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(dir_stat()));
+        h.on::<DirList, _>(|_| {
+            Ok(DirListResult {
+                entries: vec![list_entry("a.yml")],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-remove", "myapp", "--path", "conf", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["kind"], "dir", "{out}");
+        assert_eq!(out["exists"], true);
+        assert_eq!(out["entries"][0], "/srv/apps/myapp/conf/a.yml");
+        assert_eq!(out["would_refuse"]["error"], "helper");
+        assert_eq!(out["would_refuse"]["kind"], "conflict");
+        assert_eq!(out["would_refuse"]["data"]["reason"], "not_empty");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::DirRemove).is_empty());
+    }
+
+    /// `--recursive --preflight` is the tree removal's dry run: the counts
+    /// come back, the tree stays where it is.
+    #[tokio::test]
+    async fn dir_remove_preflight_of_a_tree_is_the_helpers_dry_run() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirRemoveTree, DirRemoveTreeResult, PathStat,
+        };
+        let (h, inv) = file_helper();
+        h.on::<hlctrl_core::priv_client::proto::fs_ops::DirRemove, _>(|_| panic!("removed"));
+        h.on::<PathStat, _>(|_| Ok(dir_stat()));
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(p.dry_run, "only the dry run");
+            Ok(DirRemoveTreeResult {
+                entries: 12,
+                bytes: 3456,
+                removed: false,
+                before: Some(dir_stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "dir-remove",
+                "myapp",
+                "--path",
+                "conf",
+                "--recursive",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["entry_count"], 12, "{out}");
+        assert_eq!(out["bytes"], 3456);
+        assert_eq!(out["would"], "remove");
+        assert!(h.sessions().is_empty());
+        let calls = h.calls_of(Method::DirRemoveTree);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["dry_run"], true);
+    }
+
+    /// A target the node's floor refuses is a refusal the preflight reports,
+    /// not a command that fails.
+    #[tokio::test]
+    async fn dir_remove_preflight_reports_a_denied_target() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Denied, "secret path")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-remove",
+                "myapp",
+                "--path",
+                "secrets/api.key",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would_refuse"]["error"], "denied", "{out}");
+        assert_eq!(out["exists"], false);
+        assert!(h.sessions().is_empty());
+    }
+
+    // ---- the read-back after a removal -------------------------------------
+    //
+    // The removal says what the node did; the read-back says whether the
+    // thing is gone. The MCP tool and this command render the same `exists`,
+    // from the same shared code, so neither caller can lose it.
+
+    #[tokio::test]
+    async fn file_remove_reports_verify_failed_when_the_path_is_still_there() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat()));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["file-remove", "myapp", "--path", "conf/a.yml", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        match hl(&e) {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains("conf/a.yml"), "{message}");
+                assert_eq!(data["what"], "path");
+                assert_eq!(data["exists"], true);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The CLI's own error body keeps the code and the read-back.
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["exists"], true);
+    }
+
+    /// A read-back the node could not answer is not the removal's failure: the
+    /// file is gone as far as the node said, and `exists` is null.
+    #[tokio::test]
+    async fn file_remove_reports_exists_null_when_the_read_back_fails() {
+        use hlctrl_core::priv_client::proto::fs_ops::PathStat;
+        let (h, inv) = file_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["file-remove", "myapp", "--path", "conf/a.yml", "-y"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out["exists"].is_null(), "{out}");
+    }
     #[tokio::test]
     async fn dir_create_sends_the_attrs_and_reports_created() {
         use hlctrl_core::priv_client::proto::fs_ops::{DirCreate, DirCreateResult};
@@ -6623,7 +7645,8 @@ mod tests {
             &["dataset-inherit", "pool/app", "atime", "-y"],
             &["dataset-share", "pool/app"],
             &["dataset-rollback", "pool/app@pre-a", "-y"],
-            &["snapshot-destroy", "pool/app@pre-a", "-y"],
+            // A snapshot the listing no longer shows once destroyed.
+            &["snapshot-destroy", "pool/app@pre-b", "-y"],
             &["docker-image-prune", "box4", "-y"],
         ];
         for args in cases {
@@ -7484,6 +8507,249 @@ mod tests {
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
+    // ---- docker-copy-in, against a canned helper -----------------------------------
+
+    fn copy_in_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{CopyInResult, DockerCopyIn};
+        use hlctrl_core::priv_client::proto::stream::StreamIn;
+        let (h, inv) = file_helper();
+        h.on_ctx::<DockerCopyIn, _>(|ctx, p| {
+            ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+            Ok(CopyInResult {
+                path: p.path.clone(),
+                size: p.size.get(),
+                sha256: p.sha256.clone(),
+                verified: true,
+                replaced: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn docker_copy_in_sends_the_file_and_reports_the_write() {
+        use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+        let (h, inv) = copy_in_helper();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.conf");
+        std::fs::write(&file, b"hello").unwrap();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                file.to_str().unwrap(),
+                "--mode",
+                "640",
+                "--owner",
+                "1000:0",
+                "--reason",
+                "ship it",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["container"], "myapp");
+        assert_eq!(out["path"], "/etc/app.conf");
+        assert_eq!(out["size"], 5);
+        assert_eq!(out["sha256"], Sha256Hex::of(b"hello").as_str());
+        assert_eq!(out["verified"], true);
+        assert_eq!(out["replaced"], false);
+        assert!(out["changelog"].is_object(), "{out}");
+        let sent = &h.calls_of(Method::DockerCopyIn)[0].params;
+        assert_eq!(sent["container"], "myapp", "{sent}");
+        assert_eq!(sent["path"], "/etc/app.conf", "{sent}");
+        assert_eq!(sent["size"], 5, "{sent}");
+        assert_eq!(sent["mode"], 0o640, "{sent}");
+        assert_eq!(sent["uid"], 1000, "{sent}");
+        assert_eq!(sent["gid"], 0, "{sent}");
+        assert_eq!(sent["overwrite"], false, "{sent}");
+        assert_eq!(sent["role"], "admin", "{sent}");
+    }
+
+    /// `--stdin` reads the bytes, and the reader stops one byte past the
+    /// limit rather than filling memory.
+    #[test]
+    fn docker_copy_in_reads_stdin_up_to_the_limit() {
+        assert_eq!(read_bounded(&b"hello"[..]).unwrap(), b"hello");
+        let over = vec![b'x'; node_ops::COPY_IN_MAX_BYTES as usize + 1];
+        let msg = read_bounded(&over[..]).unwrap_err().to_string();
+        assert!(msg.contains("more than 16777216"), "{msg}");
+        assert!(msg.contains("the limit is 16777216"), "{msg}");
+    }
+
+    /// A file whose own size is a lie — a fifo reports 0 bytes for whatever
+    /// streams through it — is still stopped at the limit, because the limit
+    /// is enforced by reading no further, not by the stat.
+    #[test]
+    fn docker_copy_in_bounds_a_file_that_reports_no_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stream");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            eprintln!("skipping: mkfifo is not available");
+            return;
+        }
+        let limit = node_ops::COPY_IN_MAX_BYTES as usize;
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let Ok(mut f) = std::fs::File::options().write(true).open(&fifo) else {
+                    return;
+                };
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut left = limit + 2;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    // The reader stops at the limit and hangs up; the rest of
+                    // the bytes have nowhere to go, and that is the answer.
+                    if f.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+            })
+        };
+        let msg = format!(
+            "{:#}",
+            read_bounded_file(fifo.to_str().unwrap()).unwrap_err()
+        );
+        writer.join().unwrap();
+        assert!(msg.contains("more than 16777216"), "{msg}");
+        assert!(msg.contains("the limit is 16777216"), "{msg}");
+    }
+
+    /// Neither source is refused before anything is read or sent; both at
+    /// once is refused by the parser (`every_command_parses` covers that).
+    #[tokio::test]
+    async fn docker_copy_in_needs_a_source() {
+        let (h, inv) = copy_in_helper();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-copy-in", "myapp", "--path", "/etc/app.conf"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("--from"), "{e}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A file over the limit is refused on its size before it is read, and a
+    /// `--sha256` that is not the file's is refused before any node is asked.
+    #[tokio::test]
+    async fn docker_copy_in_refuses_an_oversize_file_and_a_bad_digest() {
+        let (h, inv) = copy_in_helper();
+        let dir = tempfile::tempdir().unwrap();
+        // Sparse: the command reads the size, not the bytes on disk.
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(node_ops::COPY_IN_MAX_BYTES + 1)
+            .unwrap();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                big.to_str().unwrap(),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("16777217"), "{msg}");
+        assert!(msg.contains("16777216"), "{msg}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+
+        let file = dir.path().join("app.conf");
+        std::fs::write(&file, b"hello").unwrap();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                file.to_str().unwrap(),
+                "--sha256",
+                &"0".repeat(64),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A conflict the helper raises (`exists`) keeps its kind and its reason,
+    /// and a write the container would not read back is `verify_failed`.
+    /// Neither writes a changelog entry.
+    #[tokio::test]
+    async fn docker_copy_in_keeps_a_conflict_and_a_failed_verify_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::{CopyInResult, DockerCopyIn};
+        let (h, inv) = copy_in_helper();
+        let args = [
+            "docker-copy-in",
+            "myapp",
+            "--path",
+            "/etc/app.conf",
+            "--stdin",
+        ];
+        h.on::<DockerCopyIn, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "a file is already there")
+                    .with("reason", "exists"),
+            )
+        });
+        let e = run_file_cmd(&h, &inv, &args, &never_asked)
+            .await
+            .unwrap_err();
+        let body = hlctrl_core::error::envelope(hl(&e));
+        assert_eq!(body["error"], "helper", "{body}");
+        assert_eq!(body["kind"], "conflict", "{body}");
+        assert_eq!(body["data"]["reason"], "exists", "{body}");
+
+        h.on::<DockerCopyIn, _>(|p| {
+            Ok(CopyInResult {
+                path: p.path.clone(),
+                size: p.size.get(),
+                sha256: p.sha256.clone(),
+                verified: false,
+                replaced: false,
+            })
+        });
+        let e = run_file_cmd(&h, &inv, &args, &never_asked)
+            .await
+            .unwrap_err();
+        let body = hlctrl_core::error::envelope(hl(&e));
+        assert_eq!(body["error"], "verify_failed", "{body}");
+        assert_eq!(body["data"]["what"], "upload", "{body}");
+        assert_eq!(body["data"]["exists"], false, "{body}");
+        assert_eq!(body["data"]["path"], "/etc/app.conf", "{body}");
+        assert_eq!(h.calls_of(Method::DockerCopyIn).len(), 2);
+    }
+
     // ---- compose-run, against a canned helper --------------------------------------
 
     fn oneshot_helper() -> (FakeHelper, Inventory) {
@@ -7742,7 +9008,464 @@ mod tests {
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
     }
 
-    // ---- secrets, against a canned helper ------------------------------------------
+    // ---- job-start, against a canned helper ----------------------------------------
+
+    fn job_helper() -> (FakeHelper, Inventory) {
+        let (h, inv) = file_helper();
+        h.on::<ComposeJobStart, _>(|_| {
+            Ok(JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "myapp-migrate-job-0123456789abcdef".into(),
+                project: "myapp".into(),
+                service: "migrate".into(),
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn job_start_sends_our_project_and_the_argv_verbatim() {
+        let (h, inv) = job_helper();
+        h.on::<ComposeJobStart, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.service.as_str(), "migrate");
+            let argv: Vec<&str> = p.argv.iter().map(|a| a.as_str()).collect();
+            assert_eq!(argv, ["sh", "-c", "--now", " -la "]);
+            assert_eq!(p.user.as_ref().map(|u| u.as_str()), Some("app"));
+            assert_eq!(p.workdir.as_ref().map(|w| w.as_str()), Some("/app"));
+            Ok(JobStartResult {
+                job_id: "0123456789abcdef".into(),
+                container: "myapp-migrate-job-0123456789abcdef".into(),
+                project: "myapp".into(),
+                service: "migrate".into(),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--user",
+                "app",
+                "--workdir",
+                "/app",
+                "--reason",
+                "long job",
+                "--yes",
+                "--",
+                "sh",
+                "-c",
+                "--now",
+                " -la ",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["job_id"], "0123456789abcdef");
+        assert_eq!(out["container"], "myapp-migrate-job-0123456789abcdef");
+        assert_eq!(out["changelog"]["logged"], false);
+        assert_eq!(
+            out["next"][0],
+            serde_json::json!({"tool": "homelab_logs",
+                               "args": {"service": "myapp-migrate-job-0123456789abcdef",
+                                        "node": "box4"},
+                               "why": "what the job has written so far"})
+        );
+        assert_eq!(h.calls_of(Method::ComposeJobStart).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn job_start_refuses_bad_input_before_any_session() {
+        let (h, inv) = job_helper();
+        for args in [
+            &["job-start", "myapp", "migrate", "-y", "--", ""][..],
+            &["job-start", "myapp", "web*", "-y", "--", "ls"],
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--user=-u",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--workdir",
+                "rel",
+                "-y",
+                "--",
+                "ls",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        // No argv at all is refused by the parser, before anything runs.
+        assert!(
+            Harness::try_parse_from(["hlctrl", "job-start", "myapp", "migrate", "--"]).is_err()
+        );
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+        assert!(h.sessions().is_empty());
+    }
+
+    /// The job cap passes through structured, and records nothing: no
+    /// container was started.
+    #[tokio::test]
+    async fn job_start_keeps_a_helper_refusal_typed() {
+        let (h, inv) = job_helper();
+        h.on::<ComposeJobStart, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "16 jobs already")
+                .with("reason", "too_many_jobs"))
+        });
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "migrate",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict
+                    && error.data_str("reason") == Some("too_many_jobs")),
+            "{e:?}"
+        );
+        h.on::<ComposeJobStart, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no service")));
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-start",
+                "myapp",
+                "nope",
+                "--reason",
+                "r",
+                "-y",
+                "--",
+                "ls",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
+    // ---- job-status and job-remove, against a canned helper ---------------
+
+    use hlctrl_core::priv_client::proto::docker_ops::{
+        ContainerDetail, ContainerRemoveResult, DetailState, DockerContainerDetail,
+        DockerContainerRemove,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// `myapp`'s containers plus two jobs (one running, one exited) and a
+    /// look-alike name one hex short.
+    fn cli_job_rows() -> Vec<ContainerRow> {
+        let row = |name: &str, service: &str, state: &str| ContainerRow {
+            id: "0".repeat(64),
+            name: name.into(),
+            state: state.into(),
+            status: state.into(),
+            image: "img".into(),
+            project: Some("myapp".into()),
+            service: Some(service.into()),
+            working_dir: Some("/srv/apps/myapp".into()),
+            config_files: Some(vec!["/srv/apps/myapp/compose.yaml".into()]),
+            ports: vec![],
+        };
+        vec![
+            row("myapp", "myapp", "running"),
+            row("myapp-migrate-job-0123456789abcdef", "migrate", "running"),
+            row("myapp-import-job-fedcba9876543210", "import", "exited"),
+            row("myapp-migrate-job-0123456789abcde", "migrate", "exited"),
+        ]
+    }
+
+    /// The canned helper for the two commands: the listing, a detail per name
+    /// (exit 3 once exited, the one-off label always), and a removal that takes
+    /// the container out of the listing.
+    fn job_store_helper() -> (FakeHelper, Inventory) {
+        let (h, inv) = file_helper();
+        let store = Arc::new(Mutex::new(cli_job_rows()));
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerPs, _>(move |_| Ok(store.lock().unwrap().clone()));
+        }
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerContainerDetail, _>(move |p| {
+                let found = store
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.name == p.container.as_str())
+                    .cloned();
+                match found {
+                    Some(r) => {
+                        let mut labels = std::collections::BTreeMap::new();
+                        labels.insert("com.docker.compose.oneoff".to_string(), "True".to_string());
+                        Ok(ContainerDetail {
+                            id: "0".repeat(64),
+                            name: r.name,
+                            image_ref: "img".into(),
+                            state: DetailState {
+                                status: r.state,
+                                exit_code: 3,
+                                restart_count: 0,
+                                started_at: "2026-11-16T10:00:00Z".into(),
+                                finished_at: "2026-11-16T10:05:00Z".into(),
+                                oom_killed: false,
+                            },
+                            health: None,
+                            env: Vec::new(),
+                            env_withheld: 0,
+                            mounts: Vec::new(),
+                            networks: Vec::new(),
+                            labels,
+                            restart_policy: "no".into(),
+                            truncated: false,
+                            redactions: 0,
+                            scrub_incomplete: false,
+                        })
+                    }
+                    None => Err(HelperError::new(ErrorKind::NotFound, "no container")),
+                }
+            });
+        }
+        {
+            let store = Arc::clone(&store);
+            h.on::<DockerContainerRemove, _>(move |p| {
+                let name = p.container.as_str().to_string();
+                let mut rows = store.lock().unwrap();
+                let before = rows.len();
+                rows.retain(|r| r.name != name);
+                if rows.len() == before {
+                    return Err(HelperError::new(ErrorKind::NotFound, "no container"));
+                }
+                Ok(ContainerRemoveResult {
+                    container: name,
+                    id: "0".repeat(64),
+                    project: "myapp".into(),
+                    service: "migrate".into(),
+                    removed: true,
+                })
+            });
+        }
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn job_status_lists_the_jobs_and_narrows_to_one() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(&h, &inv, &["job-status", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(
+            out["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j["job_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["0123456789abcdef", "fedcba9876543210"]
+        );
+        assert_eq!(out["jobs"][0]["state"], "running");
+        assert_eq!(out["jobs"][1]["exit_code"], 3);
+        assert_eq!(
+            out["next"][0],
+            serde_json::json!({"tool": "homelab_logs",
+                               "args": {"service": "myapp-migrate-job-0123456789abcdef",
+                                        "node": "box4"},
+                               "why": "what this job has written"})
+        );
+        assert!(h.calls_of(Method::DockerContainerRemove).is_empty());
+
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "fedcba9876543210"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["jobs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(out["jobs"][0]["service"], "import");
+
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "9999999999999999"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-status", "myapp", "--job", "nope"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn job_remove_removes_the_job_and_reads_it_back() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "job-remove",
+                "myapp",
+                "0123456789abcdef",
+                "--reason",
+                "clean",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["project"], "myapp");
+        assert_eq!(out["job_id"], "0123456789abcdef");
+        assert_eq!(out["container"], "myapp-migrate-job-0123456789abcdef");
+        assert_eq!(out["service"], "migrate");
+        assert_eq!(out["removed"], true);
+        assert_eq!(out["exists"], false);
+        assert_eq!(out["changelog"]["logged"], false);
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].params["container"],
+            serde_json::json!("myapp-migrate-job-0123456789abcdef")
+        );
+        assert_eq!(calls[0].params["kind"], serde_json::json!("job"));
+        assert_eq!(calls[0].params["stop"], serde_json::json!(false));
+    }
+
+    #[tokio::test]
+    async fn job_remove_stop_and_refusals() {
+        let (h, inv) = job_store_helper();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "0123456789abcdef", "--stop"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["exists"], false);
+        let calls = h.calls_of(Method::DockerContainerRemove);
+        assert_eq!(calls[0].params["stop"], serde_json::json!(true));
+
+        h.on::<DockerContainerRemove, _>(|_| {
+            Err(HelperError::new(ErrorKind::Conflict, "running").with("reason", "running"))
+        });
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "fedcba9876543210"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hl(&e), HlError::Helper { error, .. }
+                if error.kind == ErrorKind::Conflict
+                    && error.data_str("reason") == Some("running")),
+            "{e:?}"
+        );
+
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["job-remove", "myapp", "9999999999999999"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        let e = run_file_cmd(&h, &inv, &["job-remove", "myapp", "nope"], &never_asked)
+            .await
+            .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+    }
+
+    /// The two commands' own argument rules, from the parser.
+    #[test]
+    fn job_status_and_remove_parse_their_arguments() {
+        match parse(&[
+            "job-status",
+            "myapp",
+            "--job",
+            "0123456789abcdef",
+            "--node",
+            "box4",
+        ]) {
+            NodeCmd::Runtime(RuntimeCmd::JobStatus(a)) => assert_eq!(
+                (a.service.as_str(), a.job.as_deref(), a.node.as_deref()),
+                ("myapp", Some("0123456789abcdef"), Some("box4"))
+            ),
+            other => panic!("not job-status: {other:?}"),
+        }
+        assert!(
+            Harness::try_parse_from(["hlctrl", "job-status"]).is_err(),
+            "job-status needs its service"
+        );
+
+        match parse(&[
+            "job-remove",
+            "myapp",
+            "0123456789abcdef",
+            "--stop",
+            "--node",
+            "box4",
+            "--reason",
+            "r",
+            "--no-changelog",
+        ]) {
+            NodeCmd::Runtime(RuntimeCmd::JobRemove(a)) => {
+                assert_eq!(a.service, "myapp");
+                assert_eq!(a.job_id, "0123456789abcdef");
+                assert!(a.stop && a.no_changelog && a.reason.as_deref() == Some("r"));
+            }
+            other => panic!("not job-remove: {other:?}"),
+        }
+        // The job id is required, and the two commands do not take each
+        // other's flags.
+        assert!(Harness::try_parse_from(["hlctrl", "job-remove", "myapp"]).is_err());
+        assert!(Harness::try_parse_from(["hlctrl", "job-status", "myapp", "--stop"]).is_err());
+    }
 
     /// A resolver whose `op` prints `value`, written into `dir`.
     fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
@@ -7829,13 +9552,36 @@ mod tests {
     #[tokio::test]
     async fn secret_delete_removes_one_key_under_the_lock_and_asks_nothing() {
         use hlctrl_core::priv_client::proto::fs_ops::{
-            SecretDelete, SecretEnvKeys, SecretEnvKeysResult,
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretInfo, SecretKeyLen, SecretKind,
+            SecretList, SecretListResult,
         };
         use hlctrl_core::priv_client::proto::types::Mutated;
         let (h, inv) = file_helper();
         h.on::<SecretEnvKeys, _>(|_| {
             Ok(SecretEnvKeysResult {
                 keys: vec!["A".into(), "B".into()],
+            })
+        });
+        // What the listing answers after the delete: the file, without the key.
+        h.on::<SecretList, _>(|_| {
+            Ok(SecretListResult {
+                entries: vec![SecretInfo {
+                    name: "app.env".into(),
+                    kind: SecretKind::Env,
+                    size: 6,
+                    mtime_ns: 0,
+                    uid: 1,
+                    gid: 1,
+                    owner: None,
+                    group: None,
+                    mode: 0o100600,
+                    value_len: None,
+                    keys: Some(vec![SecretKeyLen {
+                        key: "A".into(),
+                        value_len: Some(1),
+                    }]),
+                    keys_error: None,
+                }],
             })
         });
         h.on::<SecretDelete, _>(|p| {
@@ -7867,6 +9613,8 @@ mod tests {
         assert_eq!(out["key"], "B");
         assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
         assert!(out["size"].is_u64(), "{out}");
+        // The read-back: the project's secret listing no longer shows the key.
+        assert_eq!(out["key_present"], false, "{out}");
         assert_eq!(h.sessions().len(), 1);
         assert_eq!(h.sessions()[0].params.holder.op, "secret.delete");
         let delete = &h.calls_of(hlctrl_core::priv_client::proto::Method::SecretDelete)[0];
@@ -7918,6 +9666,261 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(h.calls().len(), before);
+    }
+
+    /// `secret-delete --preflight` is the tool's preflight: the same answer the
+    /// MCP tool gives, and no `secret.delete` reaches the node.
+    #[tokio::test]
+    async fn secret_delete_preflight_reads_and_deletes_nothing() {
+        use hlctrl_core::priv_client::proto::ErrorKind;
+        use hlctrl_core::priv_client::proto::HelperError;
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            PathStat, SecretEnvKeys, SecretEnvKeysResult,
+        };
+        let (h, inv) = file_helper();
+        h.on::<PathStat, _>(|p| {
+            if p.path.to_string().ends_with("gone") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "the secret does not exist",
+                ));
+            }
+            Ok(stat())
+        });
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "remove", "{out}");
+        assert_eq!(out["key"], "B");
+        assert_eq!(out["key_present"], true);
+        assert_eq!(out["keys_removed"][0], "B");
+        assert_eq!(out["keys"].as_array().unwrap().len(), 2);
+        assert_eq!(out["kind"], "file");
+        assert_eq!(out["size"], 4);
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
+        // Not a delete's result: no snapshot, no changelog, no read-back.
+        assert!(out.get("snapshot").is_none(), "{out}");
+        assert!(out.get("changelog").is_none(), "{out}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        assert!(
+            h.calls_of(hlctrl_core::priv_client::proto::Method::SecretDelete)
+                .is_empty()
+        );
+
+        // A whole file: `would remove`, and no key fields.
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-delete", "myapp", "--name", "tok", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "remove", "{out}");
+        assert!(out.get("keys").is_none(), "{out}");
+        assert!(out.get("key").is_none(), "{out}");
+
+        // A secret that is not there is `nothing`, not the delete's `not_found`.
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-delete", "myapp", "--name", "gone", "--preflight"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["would"], "nothing", "{out}");
+        assert_eq!(out["exists"], false);
+        assert!(out.get("kind").is_none(), "{out}");
+
+        // The call refusals are the delete's own, before any node is asked.
+        let before = h.calls().len();
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "tok",
+                "--key",
+                "K",
+                "--preflight",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.calls().len(), before);
+    }
+
+    /// `--preflight` parses on `secret-delete`.
+    #[test]
+    fn secret_delete_preflight_parses() {
+        assert!(matches!(
+            parse(&["secret-delete", "myapp", "--name", "tok", "--preflight"]),
+            NodeCmd::Secrets(SecretsCmd::Delete(SecretDeleteArgs {
+                preflight: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&["secret-delete", "myapp", "--name", "tok"]),
+            NodeCmd::Secrets(SecretsCmd::Delete(SecretDeleteArgs {
+                preflight: false,
+                ..
+            }))
+        ));
+    }
+
+    /// The delete reported success and the listing still shows the key:
+    /// `verify_failed`, naming the file and the key. The listing is the one
+    /// `hlctrl secrets` shows, and it is read for either caller.
+    #[tokio::test]
+    async fn secret_delete_reports_verify_failed_when_the_listing_still_shows_the_key() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretInfo, SecretKeyLen, SecretKind,
+            SecretList, SecretListResult,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let (h, inv) = file_helper();
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        h.on::<SecretDelete, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        h.on::<SecretList, _>(|_| {
+            Ok(SecretListResult {
+                entries: vec![SecretInfo {
+                    name: "app.env".into(),
+                    kind: SecretKind::Env,
+                    size: 12,
+                    mtime_ns: 0,
+                    uid: 1,
+                    gid: 1,
+                    owner: None,
+                    group: None,
+                    mode: 0o100600,
+                    value_len: None,
+                    keys: Some(vec![
+                        SecretKeyLen {
+                            key: "A".into(),
+                            value_len: Some(1),
+                        },
+                        SecretKeyLen {
+                            key: "B".into(),
+                            value_len: Some(1),
+                        },
+                    ]),
+                    keys_error: None,
+                }],
+            })
+        });
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::VerifyFailed { .. }), "{e:?}");
+        let body = error_json(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["what"], "secret key");
+        assert_eq!(body["data"]["key"], "B");
+        assert_eq!(body["data"]["key_present"], true);
+    }
+
+    /// A listing the node could not answer is not the delete's failure: the
+    /// key is gone as far as the node said, and `key_present` is null.
+    #[tokio::test]
+    async fn secret_delete_reports_null_when_the_listing_cannot_be_read() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult, SecretList,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let (h, inv) = file_helper();
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        h.on::<SecretDelete, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        h.on::<SecretList, _>(|_| {
+            Err(hlctrl_core::priv_client::proto::HelperError::new(
+                hlctrl_core::priv_client::proto::ErrorKind::Internal,
+                "helper died",
+            ))
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out["key_present"].is_null(), "{out}");
+        assert!(out.get("exists").is_none(), "{out}");
     }
 
     #[tokio::test]

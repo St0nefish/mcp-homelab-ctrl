@@ -40,7 +40,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hlctrl_priv::proto::docker_ops::{ComposeVerb, PsFilter, RenderItem, StandardsSources};
+use hlctrl_priv::proto::docker_ops::{
+    ComposeVerb, ContainerRef, ContainerRemoveKind, ContainerRow, PsFilter, RenderItem,
+    StandardsSources,
+};
 use hlctrl_priv::proto::fs_ops::{
     DirCreate, DirCreateParams, DirList, DirListParams, PathResolve, PathResolveParams,
 };
@@ -173,11 +176,16 @@ pub struct ServiceCreateReq {
     pub data: Vec<DataSpec>,
     /// `compose up` the service once written.
     pub start: bool,
+    /// Write the service into its own include fragment
+    /// (`<project dir>/<service>.compose.yaml`) and give the project's
+    /// compose file the `include:` entry for it, instead of appending the
+    /// service block to that file.
+    pub fragment: bool,
 }
 
 /// The body of a service create as a file holds it (`hlctrl service-create
-/// --file`): the tool's `service`, `networks`, `volumes`, `data` and
-/// `start`, in YAML or JSON.
+/// --file`): the tool's `service`, `networks`, `volumes`, `data`, `start`
+/// and `fragment`, in YAML or JSON.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDef {
@@ -190,6 +198,8 @@ pub struct ServiceDef {
     pub data: Vec<DataSpec>,
     #[serde(default)]
     pub start: bool,
+    #[serde(default)]
+    pub fragment: bool,
 }
 
 impl ServiceDef {
@@ -214,6 +224,7 @@ impl ServiceDef {
             volumes: self.volumes,
             data: self.data,
             start: self.start,
+            fragment: self.fragment,
         }
     }
 }
@@ -354,7 +365,7 @@ pub async fn locate_node(
 
 /// Parse `text` for an edit: anchors, aliases, several documents and tabs
 /// are refused ("edit by hand").
-fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
+pub(crate) fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
     if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
         return Err(edit_by_hand(path, at));
     }
@@ -870,19 +881,30 @@ impl Block {
 
     /// The lines, re-indented: level `n` (2n spaces) at `base + n * step`.
     fn at(&self, base: usize, step: usize) -> Vec<String> {
-        self.lines
-            .iter()
-            .map(|l| {
-                let lead = l.len() - l.trim_start_matches(' ').len();
-                format!("{}{}", spaces(base + (lead / 2) * step), &l[lead..])
-            })
-            .collect()
+        indent_lines(&self.lines, base, step)
     }
+}
+
+/// `lines` re-indented: a line at level `n` (2n spaces) gets `base + n *
+/// step` spaces. One place decides the step, so a block an update writes is
+/// indented exactly as one a create writes.
+pub(crate) fn indent_lines(lines: &[String], base: usize, step: usize) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| {
+            let lead = l.len() - l.trim_start_matches(' ').len();
+            format!("{}{}", spaces(base + (lead / 2) * step), &l[lead..])
+        })
+        .collect()
 }
 
 /// The child keys of top-level `key`: its line and the indent and lines
 /// of its children, or `None` when the file has no such key.
-fn top_block(doc: &Doc<'_>, file: &str, key: &str) -> Result<Option<(usize, usize, Vec<usize>)>> {
+pub(crate) fn top_block(
+    doc: &Doc<'_>,
+    file: &str,
+    key: &str,
+) -> Result<Option<(usize, usize, Vec<usize>)>> {
     let top = doc.top_level();
     match doc.find_key(&top, 0, key) {
         None => Ok(None),
@@ -1049,6 +1071,23 @@ pub struct DataPlan {
     pub seeds: Vec<SeedPlan>,
 }
 
+/// The planned write of a service's own include fragment
+/// (`<service>.compose.yaml`), for a create with `fragment`.
+#[derive(Debug, Clone)]
+pub struct FragmentWrite {
+    /// Relative to the project directory; what the `include:` entry names.
+    pub rel: String,
+    /// Absolute.
+    pub abs: String,
+    /// The file as the caller resolves it for a write.
+    pub resolved: ResolvedFile,
+    /// What it holds now; `None` when it is not there.
+    pub before: Option<String>,
+    pub after: String,
+    /// It already holds `after`.
+    pub present: bool,
+}
+
 /// A planned create: what the steps act on.
 pub struct ServiceCreatePlan {
     pub req: ServiceCreateReq,
@@ -1056,8 +1095,11 @@ pub struct ServiceCreatePlan {
     pub service: ServiceName,
     pub data: Vec<DataPlan>,
     /// The compose file after the edit; `None` when it already defines the
-    /// service as asked.
+    /// service as asked. With `fragment`, the file only gains the `include:`
+    /// entry, and `None` means the entry is already there.
     pub after: Option<String>,
+    /// The service's own fragment, for a create with `fragment`.
+    pub fragment: Option<FragmentWrite>,
     /// The candidate's render, judged for the caller (the current one when
     /// nothing is written).
     pub candidate: RenderCheck,
@@ -1375,7 +1417,11 @@ async fn plan_data(
 
 /// `rel` (beneath the project directory) resolved for a write as the
 /// caller.
-async fn seed_file(ctx: &LifecycleCtx<'_>, p: &ProjectCompose, rel: &str) -> Result<ResolvedFile> {
+pub(crate) async fn seed_file(
+    ctx: &LifecycleCtx<'_>,
+    p: &ProjectCompose,
+    rel: &str,
+) -> Result<ResolvedFile> {
     resolve_file(
         ctx.runner.as_ref(),
         ctx.inv,
@@ -1434,6 +1480,221 @@ fn volume_block(file: &str, v: &VolumeDef) -> Result<Block> {
         vec![format!("{}: {{}}", v.name)]
     };
     Block::new(&v.name, lines, file)
+}
+
+/// The file a fragment create writes a service into, relative to the
+/// project directory.
+pub const FRAGMENT_SUFFIX: &str = ".compose.yaml";
+
+/// The top-level `networks` keys the rendered service block joins.
+fn joined_nets(block: &Block) -> Vec<String> {
+    block
+        .value
+        .get("networks")
+        .and_then(Yaml::as_mapping)
+        .map(|m| {
+            m.keys()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The block that declares `key` in a fragment exactly as `def` declares it
+/// in the project's main file. The fragment then renders on its own, and
+/// merging it into the main file changes nothing: a copy of a declaration is
+/// the same declaration.
+fn copied_block(file: &str, key: &str, def: &Yaml) -> Result<Block> {
+    let lines = match def {
+        Yaml::Null => vec![format!("{key}: {{}}")],
+        Yaml::Mapping(m) if m.is_empty() => vec![format!("{key}: {{}}")],
+        Yaml::Mapping(_) => {
+            let body = serde_yaml_ng::to_string(def).map_err(|e| {
+                edit_by_hand(
+                    file,
+                    format!("the declaration of {key} does not render ({e})"),
+                )
+            })?;
+            let mut lines = vec![format!("{key}:")];
+            lines.extend(body.lines().map(|l| format!("  {l}")));
+            lines
+        }
+        _ => {
+            return Err(edit_by_hand(
+                file,
+                format!("network {key} is not a mapping"),
+            ));
+        }
+    };
+    let b = Block::new(key, lines, file)?;
+    if &b.value != def {
+        return Err(edit_by_hand(
+            file,
+            format!("the copy of the {key} declaration is not what {file} holds"),
+        ));
+    }
+    Ok(b)
+}
+
+/// The text of a service's own compose fragment: the service under
+/// `services`, then each section's declarations under its own key. The
+/// layout is the tool's own: 2-space steps, block style throughout.
+fn fragment_text(service: &Block, decls: &[(&str, Vec<Block>)]) -> String {
+    let mut text = String::from("services:\n");
+    text.push_str(&service.at(2, 2).join("\n"));
+    text.push('\n');
+    for (key, blocks) in decls {
+        if blocks.is_empty() {
+            continue;
+        }
+        text.push_str(&format!("{key}:\n"));
+        for b in blocks {
+            text.push_str(&b.at(2, 2).join("\n"));
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The text of `before` (parsed: `parsed`) with `item` added to its
+/// top-level `include:` sequence, or with an `include:` key holding it when
+/// the file has none.
+fn add_include(file: &str, before: &str, parsed: &Yaml, item: &str) -> Result<String> {
+    let doc = Doc::new(before);
+    check_layout(&doc).map_err(|why| edit_by_hand(file, why))?;
+    let top = doc.top_level();
+    let change = match doc.find_key(&top, 0, "include") {
+        None => Change::insert(
+            doc.len(),
+            vec!["include:".to_string(), format!("  - {item}")],
+            0,
+        ),
+        Some((line, Form::Block)) => {
+            let end = doc.block_end(line, 0);
+            let (ind, children) = doc.children(line, end).unwrap_or((2, Vec::new()));
+            let ind = if children.is_empty() { 2 } else { ind };
+            doc.append_to_block(line, vec![format!("{}- {item}", spaces(ind))], 0)
+        }
+        Some((_, _)) => {
+            return Err(edit_by_hand(
+                file,
+                "the top-level `include` is not in block style",
+            ));
+        }
+    };
+    let mut expected = parsed.clone();
+    let seq = match expected.get_mut("include") {
+        Some(v @ Yaml::Null) => {
+            *v = Yaml::Sequence(Default::default());
+            v.as_sequence_mut()
+        }
+        Some(v) => v.as_sequence_mut(),
+        None => {
+            if let Yaml::Mapping(m) = &mut expected {
+                m.insert(
+                    Yaml::String("include".to_string()),
+                    Yaml::Sequence(Default::default()),
+                );
+            }
+            expected.get_mut("include").and_then(Yaml::as_sequence_mut)
+        }
+    }
+    .ok_or_else(|| edit_by_hand(file, "the top-level `include` is not a sequence"))?;
+    seq.push(Yaml::String(item.to_string()));
+    let after = render(&doc, vec![change]);
+    match yaml_edit::verify(&after, &expected) {
+        Ok(()) => Ok(after),
+        Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
+            file,
+            format!("the edited file would not parse ({e})"),
+        )),
+        Err(Mismatch::Differs) => Err(edit_by_hand(
+            file,
+            "the edit would change more than the include entry (an unusual layout)",
+        )),
+    }
+}
+
+/// Whether `parsed`'s `include` already names `abs`.
+fn already_included(parsed: &Yaml, file: &str, abs: &str) -> Result<bool> {
+    let Some(items) = parsed.get("include").and_then(Yaml::as_sequence) else {
+        return Ok(false);
+    };
+    for item in items {
+        let path = include_path(file, item).ok_or_else(|| {
+            edit_by_hand(file, "its `include` holds an item this tool cannot read")
+        })?;
+        if path == abs {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The fragment a `fragment` create writes: its text and what it holds now,
+/// and whether the project's main file already includes it. Nothing is
+/// written and nothing else is refused beyond the file that is already there
+/// with other content.
+async fn plan_fragment(
+    ctx: &LifecycleCtx<'_>,
+    p: &ProjectCompose,
+    file: &str,
+    rel: &str,
+    block: &Block,
+    (nets, vols): (&[Block], &[Block]),
+    declared_nets: &BTreeMap<String, Yaml>,
+) -> Result<(FragmentWrite, bool)> {
+    let resolved = seed_file(ctx, p, rel).await?;
+    let before = if resolved.exists {
+        Some(
+            crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved)
+                .await?
+                .content,
+        )
+    } else {
+        None
+    };
+    // A project network the service joins that this call does not declare
+    // itself is copied in, so the fragment renders on its own and merging it
+    // into the main file changes nothing.
+    let copied = joined_nets(block)
+        .into_iter()
+        .filter(|k| !nets.iter().any(|n| n.key == *k))
+        .filter_map(|k| declared_nets.get(&k).cloned().map(|d| (k, d)))
+        .map(|(k, d)| copied_block(&resolved.path, &k, &d))
+        .collect::<Result<Vec<_>>>()?;
+    let mut frag_nets = nets.to_vec();
+    frag_nets.extend(copied);
+    let after = fragment_text(
+        block,
+        &[("networks", frag_nets), ("volumes", vols.to_vec())],
+    );
+    if let Some(held) = &before
+        && held != &after
+    {
+        return Err(refusal(
+            "file_differs",
+            format!(
+                "{} exists with other content; this call would write service {service} into it. \
+                 Remove it, or edit it by hand",
+                resolved.path,
+                service = block.key
+            ),
+        ));
+    }
+    let present = before.as_deref() == Some(after.as_str());
+    let included = already_included(&p.parsed, file, &resolved.path)?;
+    Ok((
+        FragmentWrite {
+            rel: rel.to_string(),
+            abs: resolved.path.clone(),
+            resolved,
+            before,
+            after,
+            present,
+        },
+        included,
+    ))
 }
 
 /// Plan a create: every read and every refusal; nothing changes.
@@ -1635,6 +1896,11 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         .get("services")
         .and_then(|v| v.get(s.name.as_str()))
         .cloned();
+    let mut frag = None;
+    // The main file with the service and this call's declarations added:
+    // what is written without `fragment`, and the model compose reaches from
+    // fragment plus `include:` with `fragment`.
+    let mut merged: Option<String> = None;
     let after = match existing {
         Some(v) if v == block.value && new_nets.is_empty() && new_vols.is_empty() => None,
         Some(_) => {
@@ -1648,16 +1914,6 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
             ));
         }
         None => {
-            if p.rendered.services().contains_key(&s.name) {
-                return Err(refusal(
-                    "service_exists",
-                    format!(
-                        "project {} already has a service {} (from another of its compose \
-                         files); pick another name",
-                        p.project, s.name
-                    ),
-                ));
-            }
             let nets = new_nets
                 .iter()
                 .map(|n| network_block(&file, n))
@@ -1666,19 +1922,77 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
                 .iter()
                 .map(|v| volume_block(&file, v))
                 .collect::<Result<Vec<_>>>()?;
-            Some(edit(
-                &file,
-                &p.text,
-                &p.parsed,
-                &block,
-                &[("networks", nets), ("volumes", vols)],
-            )?)
+            if !req.fragment {
+                if p.rendered.services().contains_key(&s.name) {
+                    return Err(refusal(
+                        "service_exists",
+                        format!(
+                            "project {} already has a service {} (from another of its compose \
+                             files); pick another name",
+                            p.project, s.name
+                        ),
+                    ));
+                }
+                let m = edit(
+                    &file,
+                    &p.text,
+                    &p.parsed,
+                    &block,
+                    &[("networks", nets), ("volumes", vols)],
+                )?;
+                merged = Some(m.clone());
+                Some(m)
+            } else {
+                let rel = format!("{}{FRAGMENT_SUFFIX}", s.name);
+                let (f, included) =
+                    plan_fragment(ctx, &p, &file, &rel, &block, (&nets, &vols), &declared_nets)
+                        .await?;
+                // The service is the project's already, from another of its
+                // files, unless it is this fragment and the file includes it:
+                // that is the same call run again.
+                if !included && p.rendered.services().contains_key(&s.name) {
+                    return Err(refusal(
+                        "service_exists",
+                        format!(
+                            "project {} already has a service {} (from another of its compose \
+                             files); pick another name",
+                            p.project, s.name
+                        ),
+                    ));
+                }
+                let after = if included {
+                    None
+                } else {
+                    let m = edit(
+                        &file,
+                        &p.text,
+                        &p.parsed,
+                        &block,
+                        &[("networks", nets), ("volumes", vols)],
+                    )?;
+                    merged = Some(m);
+                    Some(add_include(&file, &p.text, &p.parsed, &f.abs)?)
+                };
+                frag = Some(f);
+                after
+            }
         }
+    };
+    // What the node renders for the judgment. A fragment create writes the
+    // service into the fragment, but compose merges that fragment into
+    // exactly `merged` when it reads the `include:` entry, so the caller's
+    // rules and the standards are judged on that model; the include layout
+    // itself is checked again by the write gate and by `verify`. Nothing to
+    // write means the project as it stands is the candidate.
+    let rendered_as = match &frag {
+        Some(f) if after.is_some() || !f.present => merged.clone(),
+        Some(_) => None,
+        None => after.clone(),
     };
 
     // The candidate as the node renders it, judged for the caller.
     let report_shared = ctx.judge.report_shared(&p.node);
-    let candidate = match &after {
+    let candidate = match &rendered_as {
         Some(a) => crate::files::validate::validate_compose_shared(
             ctx.runner.as_ref(),
             &p.resolved,
@@ -1788,18 +2102,31 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
                 .join(", ")
         ));
     }
-    steps.push(PlannedStep::new(
-        "compose",
-        if declares.is_empty() {
-            format!("add service {} to {file}", s.name)
-        } else {
-            format!(
-                "add service {} to {file}, declaring {}",
-                s.name,
-                declares.join(" and ")
-            )
-        },
-    ));
+    let declares = if declares.is_empty() {
+        String::new()
+    } else {
+        format!(", declaring {}", declares.join(" and "))
+    };
+    match &frag {
+        // The fragment first: one nothing includes is inert, a dangling
+        // `include:` entry breaks every compose call on the project.
+        Some(f) => {
+            steps.push(PlannedStep::new(
+                "fragment",
+                format!("write {}{declares}", f.abs),
+            ));
+            steps.push(PlannedStep::new(
+                "compose",
+                format!("include {} in {file}", f.rel),
+            ));
+        }
+        None => {
+            steps.push(PlannedStep::new(
+                "compose",
+                format!("add service {} to {file}{declares}", s.name),
+            ));
+        }
+    }
     if req.start {
         steps.push(PlannedStep::new(
             "up",
@@ -1817,7 +2144,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
             format!("check {} renders {}", p.project, s.name)
         },
     ));
-    let new_items: Vec<RenderItem> = if after.is_some() {
+    let new_items: Vec<RenderItem> = if rendered_as.is_some() {
         let had: BTreeSet<_> = p
             .check
             .new_items()
@@ -1849,6 +2176,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         service: None,
     };
     let mut writes: Vec<&str> = after.iter().map(String::as_str).collect();
+    if let Some(f) = &frag {
+        writes.push(&f.after);
+    }
     for d in &data {
         writes.extend(d.seeds.iter().map(|s| s.content.as_str()));
     }
@@ -1860,6 +2190,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         service,
         data,
         after,
+        fragment: frag,
         candidate,
         steps,
         warnings,
@@ -1974,6 +2305,41 @@ async fn seed(ctx: &LifecycleCtx<'_>, plan: &ServiceCreatePlan, d: &DataPlan) ->
     Ok(StepEnd::Done(json!({"written": written})))
 }
 
+/// Write the service's own compose fragment (`fragment: true`). It runs
+/// before the main file takes the `include:` entry: a fragment nothing
+/// includes is inert, a `include:` of a file that is not there is a project
+/// that composes nothing.
+async fn write_fragment(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceCreatePlan,
+    f: &FragmentWrite,
+) -> Result<StepEnd> {
+    if f.present {
+        return Ok(StepEnd::Skipped(format!(
+            "{} already defines {} as asked",
+            f.abs, plan.service
+        )));
+    }
+    let entry = ctx.entry(&plan.project.node)?.clone();
+    let change = crate::files::change::write_validated(
+        ctx.runner.as_ref(),
+        &entry,
+        &f.resolved,
+        f.before.as_deref().unwrap_or(""),
+        &f.after,
+        &AttrRequest::default(),
+        ctx.holder(CREATE_OP),
+        None,
+        ctx.judge.write_gate().with_standards(ctx.standards),
+    )
+    .await?;
+    let v = change.to_value(Value::Null);
+    Ok(StepEnd::Done(json!({
+        "path": f.abs, "created": f.before.is_none(),
+        "diff": v["diff"], "snapshot": v["snapshot"],
+    })))
+}
+
 /// Ask the one approval and run the plan's steps.
 ///
 /// # Errors
@@ -2020,12 +2386,18 @@ pub async fn run(ctx: &LifecycleCtx<'_>, plan: ServiceCreatePlan) -> Result<Jour
                 .await;
         }
     }
+    if let Some(f) = &plan.fragment {
+        run.step("fragment", write_fragment(ctx, &plan, f)).await;
+    }
     run.step("compose", async {
         let Some(after) = &plan.after else {
-            return Ok(StepEnd::Skipped(format!(
-                "{} already defines {} as asked",
-                p.resolved.path, plan.service
-            )));
+            return Ok(StepEnd::Skipped(match &plan.fragment {
+                Some(f) => format!("{} already includes {}", p.resolved.path, f.rel),
+                None => format!(
+                    "{} already defines {} as asked",
+                    p.resolved.path, plan.service
+                ),
+            }));
         };
         let entry = ctx.entry(node)?.clone();
         let change = crate::files::change::write_validated(
@@ -2226,6 +2598,21 @@ pub enum StorageRemoval {
     Subvolume { at: PathRef, abs: String },
 }
 
+/// One container of an orphan-only removal: its service is gone from the
+/// project's render, so the helper's `docker.container_remove` takes it.
+#[derive(Debug, Clone)]
+pub struct OrphanRemoval {
+    /// The container name, as `docker ps` lists it.
+    pub name: String,
+    /// The full id the plan read; the helper resolves the name again.
+    pub id: String,
+    /// Its state when the plan was made.
+    pub state: String,
+    /// It was running: the helper stops it first, which is what removing the
+    /// service asks for.
+    pub stop: bool,
+}
+
 /// One compose file the removal rewrites.
 #[derive(Debug, Clone)]
 pub struct FileWrite {
@@ -2261,6 +2648,11 @@ pub struct ServiceRemovePlan {
     /// includes them stops including them.
     pub deletes: Vec<ResolvedFile>,
     pub env: Option<EnvEdit>,
+    /// The containers of an orphan-only removal: a service the render no
+    /// longer defines, whose containers still carry its labels. Empty for a
+    /// service the render defines; one step per container, and nothing else
+    /// is traced.
+    pub orphans: Vec<OrphanRemoval>,
     pub removed: Vec<RemovalItem>,
     pub kept: Vec<RemovalItem>,
     pub left: Vec<LeftItem>,
@@ -2430,6 +2822,37 @@ fn remove_keys(
     }
 }
 
+/// Whether any service definition of `y` other than `except` references the
+/// top-level declaration `section`.`key`: a `networks` key it joins, or a
+/// named volume it mounts (in the mapping form or the short `source:target`
+/// form).
+fn decl_used(y: &Yaml, except: &str, section: &str, key: &str) -> bool {
+    let Some(services) = y.get("services").and_then(Yaml::as_mapping) else {
+        return false;
+    };
+    services.iter().any(|(name, def)| {
+        name.as_str() != Some(except)
+            && match section {
+                "networks" => match def.get("networks") {
+                    Some(Yaml::Mapping(m)) => m.iter().any(|(k, _)| k.as_str() == Some(key)),
+                    Some(Yaml::Sequence(s)) => s.iter().any(|v| v.as_str() == Some(key)),
+                    _ => false,
+                },
+                "volumes" => def
+                    .get("volumes")
+                    .and_then(Yaml::as_sequence)
+                    .into_iter()
+                    .flatten()
+                    .any(|v| match v {
+                        Yaml::Mapping(m) => m.get("source").and_then(Yaml::as_str) == Some(key),
+                        Yaml::String(s) => s.split(':').next() == Some(key),
+                        _ => false,
+                    }),
+                _ => false,
+            }
+    })
+}
+
 /// Whether a compose file holds nothing once edited: no key, or only
 /// empty ones.
 fn holds_nothing(y: &Yaml) -> bool {
@@ -2463,7 +2886,7 @@ fn include_path(including: &str, item: &Yaml) -> Option<String> {
 }
 
 /// The containers of `service` now: name and state.
-async fn service_containers(
+pub(crate) async fn service_containers(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     project: &ProjectName,
@@ -2512,9 +2935,14 @@ fn joined(v: &[String]) -> String {
 
 /// Plan a removal: every read and every refusal; nothing changes.
 ///
+/// A service the render does not define is not a refusal on its own: when
+/// the project's containers still carry its labels the plan is their removal
+/// (`plan_orphans`), and only when none does is it `not_found`.
+///
 /// # Errors
 ///
-/// `not_found` (the project, the service), `denied` with rule
+/// `not_found` (the project, the service and no container carrying it),
+/// `denied` with rule
 /// `lifecycle:last_service`, `lifecycle:service_has_dependents`,
 /// `lifecycle:edit_by_hand`, `lifecycle:destroy_blocked`,
 /// `lifecycle:plan_changed`; `bind_denied` (a tenant's render); the reads'.
@@ -2534,14 +2962,7 @@ pub async fn plan_remove(
     let node = p.node.clone();
     let services = p.rendered.services();
     if !services.contains_key(&s) {
-        return Err(HlError::NotFound {
-            message: format!(
-                "project {} on {node} renders no service {s} (homelab_service_list lists its \
-                 services)",
-                p.project
-            ),
-            data: Default::default(),
-        });
+        return plan_orphans(ctx, req, p, service).await;
     }
     if services.len() == 1 {
         return Err(refusal(
@@ -3122,6 +3543,38 @@ pub async fn plan_remove(
                 r.decls.push((section.clone(), key.clone()));
             }
         }
+        // An included fragment that defines the service loses a declaration
+        // it only copied from another of the project's compose files, that
+        // nothing else in the fragment uses: the other file still declares
+        // it, so the project renders the same without it, and the fragment
+        // is then empty and goes with its `include` entry.
+        if r.service.is_some() && files.iter().any(|(f, inc)| f == path && *inc) {
+            for section in ["networks", "volumes"] {
+                let keys = y
+                    .get(section)
+                    .and_then(Yaml::as_mapping)
+                    .map(|m| {
+                        m.keys()
+                            .filter_map(Yaml::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                for key in keys {
+                    if r.decls.iter().any(|(sec, k)| sec == section && *k == key)
+                        || decl_used(y, s.as_str(), section, &key)
+                    {
+                        continue;
+                    }
+                    let elsewhere = raw.iter().any(|(other, o)| {
+                        other != path && o.get(section).and_then(|m| m.get(key.as_str())).is_some()
+                    });
+                    if elsewhere {
+                        r.decls.push((section.to_string(), key));
+                    }
+                }
+            }
+        }
         if !r.is_empty() {
             specs.insert(path.clone(), r);
         }
@@ -3452,19 +3905,7 @@ pub async fn plan_remove(
     if let Some(want) = &req.plan_digest
         && *want != digest
     {
-        let mut data = crate::error::ErrorData::new();
-        data.insert("rule".into(), "lifecycle:plan_changed".into());
-        data.insert("reason".into(), "plan_changed".into());
-        data.insert("plan_digest".into(), json!(digest));
-        data.insert("expected".into(), json!(want));
-        return Err(HlError::Denied {
-            message: format!(
-                "the removal of {s} from {project} is not the plan {want} named: the project \
-                 changed since that preflight; nothing was changed. Preflight again and review \
-                 the new plan"
-            ),
-            data,
-        });
+        return Err(plan_changed(&s, project, want, &digest));
     }
     let ask = ApprovalAsk {
         op: REMOVE_OP.to_string(),
@@ -3491,8 +3932,231 @@ pub async fn plan_remove(
         writes,
         deletes,
         env,
+        orphans: Vec::new(),
         removed,
         kept,
+        left,
+        steps,
+        warnings,
+        ask,
+        digest,
+    })
+}
+
+/// The refusal of a plan that is not the one the caller's digest named.
+fn plan_changed(service: &str, project: &str, want: &str, digest: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("rule".into(), "lifecycle:plan_changed".into());
+    data.insert("reason".into(), "plan_changed".into());
+    data.insert("plan_digest".into(), json!(digest));
+    data.insert("expected".into(), json!(want));
+    HlError::Denied {
+        message: format!(
+            "the removal of {service} from {project} is not the plan {want} named: the project \
+             changed since that preflight; nothing was changed. Preflight again and review the \
+             new plan"
+        ),
+        data,
+    }
+}
+
+/// Whether `name` is the job container of `project`'s `service`: a compose
+/// one-off named `<project>-<service>-job-<hex>`, the same name the node's
+/// helper requires of `docker.container_remove` with kind `job`.
+///
+/// The name is parsed by the controller's one parser of that shape
+/// ([`crate::node_ops::job_name`]), so the lifecycle's split and the job tools
+/// cannot disagree about what a job is. The service label must agree with the
+/// name's own, as the helper requires when it removes a job.
+fn is_job_container(name: &str, project: &str, service: &str) -> bool {
+    crate::node_ops::job_name(name, project).is_some_and(|j| j.service == service)
+}
+
+/// The project's containers that carry `service` as their compose service
+/// label, running or not, split into the orphans a removal takes and the job
+/// containers it leaves to the job tools.
+///
+/// The same listing the drift check and the discovery use (`docker.ps`,
+/// filtered to the project): a container of another project that somehow
+/// carries the name is not looked at.
+async fn labelled_containers(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &ProjectName,
+    service: &str,
+) -> Result<(Vec<ContainerRow>, Vec<ContainerRow>)> {
+    let entry = ctx.entry(node)?;
+    let rows = crate::discovery::ps_on_node(
+        ctx.runner.as_ref(),
+        &entry.ssh_host,
+        &ctx.cfg.deploy_user,
+        PsFilter::Project(project.clone()),
+        true,
+    )
+    .await?
+    .into_iter()
+    .filter(|c| {
+        c.project.as_deref() == Some(project.as_str()) && c.service.as_deref() == Some(service)
+    })
+    .collect::<Vec<_>>();
+    Ok(rows
+        .into_iter()
+        .partition(|c| !is_job_container(&c.name, project.as_str(), service)))
+}
+
+/// Plan the removal of a service the project's render no longer defines:
+/// the containers that still carry its labels, and nothing else.
+///
+/// No definition remains to trace from, so no data, volume, network, env key
+/// or file is classified: `remove_data` has no effect, and what the old
+/// service used is left in place and said so. Job containers (compose
+/// one-offs of the same service label) are left out of the plan and listed
+/// in `warnings`: the job tools remove those. The last-service rule and the
+/// dependents check do not apply: an orphan is not one of the project's
+/// services.
+///
+/// # Errors
+///
+/// `not_found` (no container of the project carries the label),
+/// `lifecycle:plan_changed`; the reads'.
+async fn plan_orphans(
+    ctx: &LifecycleCtx<'_>,
+    req: ServiceRemoveReq,
+    p: ProjectCompose,
+    service: ServiceName,
+) -> Result<ServiceRemovePlan> {
+    let s = service.as_str().to_string();
+    let node = p.node.clone();
+    let project = p.project.as_str().to_string();
+    let (mut orphans, jobs) = labelled_containers(ctx, &node, &p.project, &s).await?;
+    if orphans.is_empty() {
+        let why = if jobs.is_empty() {
+            format!(
+                "and no container of the project carries the service label {s} \
+                 (homelab_service_list lists its services, homelab_drift its orphans)"
+            )
+        } else {
+            format!(
+                "and the {} container(s) of the project that do carry it are job containers, \
+                 which the job tools remove",
+                jobs.len()
+            )
+        };
+        return Err(HlError::NotFound {
+            message: format!("project {project} on {node} renders no service {s} {why}"),
+            data: Default::default(),
+        });
+    }
+    // Deterministic: docker lists most-recently-started first.
+    orphans.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut steps = Vec::new();
+    let mut removed = Vec::new();
+    let mut plan_orphans = Vec::new();
+    for c in &orphans {
+        let running = c.state == crate::discovery::STATE_RUNNING;
+        let mut action = format!(
+            "{} orphan container {} of service {s} on {node} (its service is gone from the \
+             project's compose files; docker rm without -v, so its anonymous volumes stay)",
+            if running { "stop and remove" } else { "remove" },
+            c.name,
+        );
+        if running {
+            action.push_str(
+                ": it is running, so it is stopped first — that is what removing the service \
+                 asks for",
+            );
+        }
+        steps.push(PlannedStep::new(&format!("orphan_rm:{}", c.name), action));
+        removed.push(
+            RemovalItem::new("orphan_container", &c.name).detail(if running {
+                "running: stopped first, then removed".to_string()
+            } else {
+                c.state.clone()
+            }),
+        );
+        plan_orphans.push(OrphanRemoval {
+            name: c.name.clone(),
+            id: c.id.clone(),
+            state: c.state.clone(),
+            stop: running,
+        });
+    }
+    steps.push(PlannedStep::new(
+        "verify",
+        format!("check no container of {project} carries the service label {s} any more"),
+    ));
+
+    let left = vec![
+        LeftItem::new(
+            "anonymous_volume",
+            &node,
+            "the anonymous volumes of the removed containers",
+            "anonymous volumes are not removed (docker rm is run without -v): once the \
+             container is gone they show as orphans in homelab_docker_volumes",
+        ),
+        LeftItem::new(
+            "data",
+            &node,
+            "the data the service used",
+            "data is not traced: no service definition remains to say what it used, so no \
+             bind, dataset, volume, network, env key or file is removed",
+        ),
+    ];
+    let mut warnings = vec![format!(
+        "remove_data has no effect on {s}: the project's compose files no longer define it, so \
+         there is nothing to trace its data from and only its containers are removed"
+    )];
+    if !jobs.is_empty() {
+        let names: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
+        warnings.push(format!(
+            "{} job container(s) carry this label: {}; remove them with the job tools",
+            jobs.len(),
+            joined(&names)
+        ));
+    }
+
+    // The digest covers the container set: a container that appeared, went
+    // away or changed state since the preflight is a different plan.
+    let set: Vec<String> = orphans
+        .iter()
+        .map(|c| format!("orphan\t{}\t{}\t{}", c.name, c.id, c.state))
+        .collect();
+    let set_refs: Vec<&str> = set.iter().map(String::as_str).collect();
+    let digest = plan_digest(&steps, &set_refs);
+    if let Some(want) = &req.plan_digest
+        && *want != digest
+    {
+        return Err(plan_changed(&s, &project, want, &digest));
+    }
+    let ask = ApprovalAsk {
+        op: REMOVE_OP.to_string(),
+        node: node.clone(),
+        project,
+        steps: steps.iter().map(|s| s.action.clone()).collect(),
+        destructive: true,
+        rp_change: None,
+        unlisted_datasets: Vec::new(),
+        props: Vec::new(),
+        self_target: None,
+        new_items: Vec::new(),
+        project_dir: Some(p.dir.clone()),
+        service: Some(s),
+    };
+    Ok(ServiceRemovePlan {
+        req,
+        project: p,
+        service,
+        paths: Vec::new(),
+        volumes: Vec::new(),
+        networks: Vec::new(),
+        stores: Vec::new(),
+        writes: Vec::new(),
+        deletes: Vec::new(),
+        env: None,
+        orphans: plan_orphans,
+        removed,
+        kept: Vec::new(),
         left,
         steps,
         warnings,
@@ -3649,14 +4313,46 @@ async fn write_compose(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Resu
 pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Result<Journal> {
     ctx.judge.approve(&plan.ask).await?;
     let mut run = Run::new(plan.journal());
+    if plan.orphans.is_empty() {
+        run_service_steps(&mut run, ctx, &plan).await;
+    } else {
+        run_orphan_steps(&mut run, ctx, &plan).await;
+    }
+    let mut post = Value::Null;
+    run.step("verify", async {
+        let v = removal_post_state(ctx, &plan).await?;
+        post = v.clone();
+        Ok(StepEnd::Done(v))
+    })
+    .await;
+    for r in post["residual"].as_array().into_iter().flatten() {
+        let what = r.as_str().unwrap_or_default().to_string();
+        run.warn(format!("planned for removal and still present: {what}"));
+        run.left(LeftItem::new(
+            "residual",
+            plan.project.node.as_str(),
+            what,
+            "its step ended, and the node still has it: remove it by hand",
+        ));
+    }
+    for w in &plan.warnings {
+        run.warn(w.clone());
+    }
+    run.journal_mut().post_state = post;
+    run.finish()
+}
+
+/// The steps of a service the render defines: its containers, its data and
+/// what docker holds, the compose files, then `.env`.
+async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
     let p = &plan.project;
     let node = p.node.as_str();
-    run.step("stop", remove_verb(ctx, &plan, ComposeVerb::Stop))
+    run.step("stop", remove_verb(ctx, plan, ComposeVerb::Stop))
         .await;
-    run.step("rm", remove_verb(ctx, &plan, ComposeVerb::Rm))
+    run.step("rm", remove_verb(ctx, plan, ComposeVerb::Rm))
         .await;
     for x in &plan.paths {
-        run.step(&format!("path:{}", x.rel), remove_path(ctx, &plan, x))
+        run.step(&format!("path:{}", x.rel), remove_path(ctx, plan, x))
             .await;
     }
     for v in &plan.volumes {
@@ -3740,7 +4436,7 @@ pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Resu
             }
         }
     }
-    run.step("compose", write_compose(ctx, &plan)).await;
+    run.step("compose", write_compose(ctx, plan)).await;
     if let Some(e) = &plan.env {
         run.step("env", async {
             let entry = ctx.entry(node)?.clone();
@@ -3763,28 +4459,48 @@ pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Resu
         })
         .await;
     }
-    let mut post = Value::Null;
-    run.step("verify", async {
-        let v = removal_post_state(ctx, &plan).await?;
-        post = v.clone();
-        Ok(StepEnd::Done(v))
-    })
-    .await;
-    for r in post["residual"].as_array().into_iter().flatten() {
-        let what = r.as_str().unwrap_or_default().to_string();
-        run.warn(format!("planned for removal and still present: {what}"));
-        run.left(LeftItem::new(
-            "residual",
-            node,
-            what,
-            "its step ended, and the node still has it: remove it by hand",
-        ));
+}
+
+/// The steps of an orphan-only removal: one per container, in the plan's
+/// order. A container the node no longer has is skipped, so a re-run of a
+/// partial removal finishes it and a run whose containers all went away is
+/// complete, not an error.
+async fn run_orphan_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
+    for o in &plan.orphans {
+        run.step(
+            &format!("orphan_rm:{}", o.name),
+            remove_orphan(ctx, plan, o),
+        )
+        .await;
     }
-    for w in &plan.warnings {
-        run.warn(w.clone());
+}
+
+/// Remove one orphan container through the node's helper. The helper
+/// resolves the name itself and refuses anything that is not an orphan of
+/// that project; a container that is already gone is skipped.
+async fn remove_orphan(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceRemovePlan,
+    o: &OrphanRemoval,
+) -> Result<StepEnd> {
+    let p = &plan.project;
+    let container = ContainerRef::parse(&o.name).map_err(|e| invalid(e.to_string()))?;
+    match ctx
+        .client(&p.node)?
+        .docker_container_remove(
+            &container,
+            ContainerRemoveKind::Orphan,
+            o.stop,
+            &ctx.role_for(&p.project),
+        )
+        .await
+    {
+        Ok(r) => Ok(StepEnd::Done(json!({
+            "container": r.container, "id": r.id, "service": r.service,
+        }))),
+        Err(HlError::NotFound { .. }) => Ok(StepEnd::Skipped(format!("{} does not exist", o.name))),
+        Err(e) => Err(e),
     }
-    run.journal_mut().post_state = post;
-    run.finish()
 }
 
 /// The project after a removal: no service of that name in the render, no
@@ -3798,6 +4514,9 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
     let p = &plan.project;
     let node = p.node.as_str();
     let s = plan.service.as_str();
+    if !plan.orphans.is_empty() {
+        return orphan_post_state(ctx, plan).await;
+    }
     let entry = ctx.entry(node)?;
     let check = crate::files::validate::dry_run(
         ctx.runner.as_ref(),
@@ -3893,6 +4612,37 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
         "containers": containers,
         "residual": residual,
         "ok": residual.is_empty(),
+    }))
+}
+
+/// The project after an orphan-only removal: no container of it carries the
+/// service label any more, except the job containers the plan left to the
+/// job tools. Nothing else was planned, so nothing else is read back.
+///
+/// # Errors
+///
+/// [`HlError::Compose`] when a container of the project still carries the
+/// label; the reads'.
+async fn orphan_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Result<Value> {
+    let p = &plan.project;
+    let s = plan.service.as_str();
+    let (left, jobs) = labelled_containers(ctx, &p.node, &p.project, s).await?;
+    if !left.is_empty() {
+        let names: Vec<String> = left.iter().map(|c| c.name.clone()).collect();
+        return Err(HlError::Compose(format!(
+            "{} still has containers of {s}: {}",
+            p.project,
+            joined(&names)
+        )));
+    }
+    let jobs: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
+    Ok(json!({
+        "service": s,
+        "service_exists": false,
+        "containers": [],
+        "job_containers": jobs,
+        "residual": [],
+        "ok": true,
     }))
 }
 

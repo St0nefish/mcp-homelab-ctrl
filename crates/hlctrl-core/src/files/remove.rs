@@ -9,24 +9,35 @@
 //! The helper refuses what it must: a directory that is not empty, a root, a
 //! project directory holding a compose file, a mountpoint, a file with more
 //! than one link, a rename onto an existing name. Those refusals reach the
-//! caller as the helper's own typed errors. This layer adds one check: a
+//! caller as the helper's own typed errors. This layer adds two checks: a
 //! rename onto a name a write would validate faces the validation that
-//! write would ([`validate_destination`]).
+//! write would ([`validate_destination`]), and every removal reads its path
+//! back ([`confirm_gone`]), so a removal the node did not carry out is an
+//! error rather than a silent success.
+//!
+//! [`preflight`] is the same call with `preflight: true`: the reads a removal
+//! does first, and none of the removal. It locks nothing, snapshots nothing,
+//! asks nothing and logs nothing.
 //!
 //! [`write_file`]: crate::files::apply::write_file
 
 use hlctrl_priv::proto::fs_ops::{
     DirCreate, DirCreateParams, DirRemove, DirRemoveParams, DirRemoveTree, DirRemoveTreeParams,
-    DirRemoveTreeResult, FileRemove, FileRemoveParams, FileRename, FileRenameParams,
+    DirRemoveTreeResult, FileRemove, FileRemoveParams, FileRename, FileRenameParams, PathStat,
+    PathStatParams,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::Sha256Hex;
-use hlctrl_priv::proto::types::{Mutated, RemoveExpect, Stat};
+use hlctrl_priv::proto::types::{Kind, Mutated, RemoveExpect, Stat};
+use hlctrl_priv::proto::{ErrorKind, HelperError};
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
-use crate::error::{HlError, Result};
+use crate::error::{HlError, Result, envelope};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
 use crate::files::attrs::AttrRequest;
+use crate::files::list::list_dir;
 use crate::files::model::{self, EntryKind};
 use crate::files::read::read_file;
 use crate::files::snapshot::{capture_pre_write, no_snapshot_warning};
@@ -35,8 +46,9 @@ use crate::files::validate::{
     ContentKind, kind_for, validate_compose, validate_compose_in, validate_local,
 };
 use crate::inventory::NodeEntry;
-use crate::priv_client::HelperCall;
+use crate::priv_client::{HelperCall, WriteConn};
 use crate::ssh::SshRunner;
+use crate::verify::PostState;
 
 /// What a remove or rename found, or left, at a path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +86,12 @@ pub struct Change {
     /// What the change left that the caller must know about.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ChangeWarning>,
+    /// What the node said when a removal read the path back. Absent from the
+    /// result for a rename or a create, which read nothing back. A target
+    /// the node still has never reaches here: it is
+    /// [`HlError::VerifyFailed`] instead.
+    #[serde(skip_serializing_if = "PostState::is_not_read")]
+    pub exists: PostState,
 }
 
 impl Change {
@@ -85,7 +103,15 @@ impl Change {
             before: m.before.as_ref().map(Observed::from),
             after: m.after.as_ref().map(Observed::from),
             warnings: no_snapshot_warning(entry).into_iter().collect(),
+            exists: PostState::default(),
         }
+    }
+
+    /// The `exists` field of the result: the read-back's answer, `null` when
+    /// the node could not be asked, and nothing when this change read no
+    /// state back. Both ingress edges render it the same way.
+    pub fn exists_field(&self) -> Option<serde_json::Value> {
+        self.exists.field()
     }
 }
 
@@ -133,8 +159,50 @@ fn require_exists(resolved: &ResolvedFile) -> Result<()> {
     }
 }
 
+/// The read-back after a removal: stat the path again, on the same connection
+/// that still holds the project lock, and record what the node said in
+/// `change` as `exists`.
+///
+/// A path the node still has after a removal that reported success is
+/// [`HlError::VerifyFailed`]: the caller must not act as though it were gone.
+/// A stat that failed for any other reason is not the removal's failure — the
+/// path may well be gone — so it leaves `exists` null and the call succeeds.
+/// The read-back changes nothing: it is a `path.stat`.
+async fn confirm_gone(
+    session: &mut WriteConn,
+    resolved: &ResolvedFile,
+    change: &mut Change,
+) -> Result<()> {
+    let there = match session
+        .call::<PathStat>(&PathStatParams {
+            role: resolved.role(),
+            path: resolved.path_ref.clone(),
+        })
+        .await
+    {
+        Ok(_) => true,
+        Err(HlError::NotFound { .. }) => false,
+        Err(_) => {
+            change.exists = PostState::Unknown;
+            return Ok(());
+        }
+    };
+    change.exists = PostState::There(there);
+    if there {
+        return Err(HlError::verify_failed(
+            "path",
+            format!(
+                "{} is still there after the removal reported success",
+                resolved.path
+            ),
+            &[("path", json!(resolved.path))],
+        ));
+    }
+    Ok(())
+}
+
 /// Remove the regular file `resolved` names, if it still has the content
-/// `expect` requires.
+/// `expect` requires, and read the path back: the change carries `exists`.
 ///
 /// # Errors
 ///
@@ -142,7 +210,9 @@ fn require_exists(resolved: &ResolvedFile) -> Result<()> {
 /// when the project lock is not acquired within [`WRITE_LOCK_WAIT_MS`]; a
 /// failed snapshot; [`HlError::StaleRead`] for content that is not what
 /// `expect` names; as the helper's `file.remove`. Nothing is removed after
-/// any of them.
+/// any of them. A path the node still has after the removal is
+/// [`HlError::VerifyFailed`]; a read-back that could not be answered is not
+/// an error.
 pub async fn remove_file(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -162,10 +232,13 @@ pub async fn remove_file(
             expect,
         })
         .await?;
-    Ok(Change::new(entry, snapshot, &removed))
+    let mut change = Change::new(entry, snapshot, &removed);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok(change)
 }
 
-/// Remove the empty directory `resolved` names.
+/// Remove the empty directory `resolved` names, and read the path back: the
+/// change carries `exists`.
 ///
 /// # Errors
 ///
@@ -188,7 +261,9 @@ pub async fn remove_dir(
             path: resolved.path_ref.clone(),
         })
         .await?;
-    Ok(Change::new(entry, snapshot, &removed))
+    let mut change = Change::new(entry, snapshot, &removed);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok(change)
 }
 
 /// What a recursive removal takes: the entries beneath the directory (the
@@ -235,7 +310,8 @@ pub async fn preview_dir_tree(runner: &dyn SshRunner, resolved: &ResolvedFile) -
 /// admin's `rm -r`), in the one lock session that takes the pre-write
 /// snapshot first, as [`remove_dir`] does. The helper judges every entry
 /// before it removes any: one it refuses refuses the whole removal and
-/// nothing is removed.
+/// nothing is removed. The path is read back afterwards, as every removal
+/// is: the change carries `exists`.
 ///
 /// # Errors
 ///
@@ -263,10 +339,256 @@ pub async fn remove_dir_tree(
         before: removed.before.clone(),
         after: None,
     };
-    Ok((
-        Change::new(entry, snapshot, &mutated),
-        TreeSize::from(&removed),
-    ))
+    let mut change = Change::new(entry, snapshot, &mutated);
+    confirm_gone(&mut session, resolved, &mut change).await?;
+    Ok((change, TreeSize::from(&removed)))
+}
+
+// ---------------------------------------------------------------------------
+// The preflight: what a removal would do
+// ---------------------------------------------------------------------------
+
+/// Whether a removal would find anything to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Would {
+    /// Something is at the path.
+    Remove,
+    /// Nothing is at the path — the real call's own answer for it is
+    /// `not_found`, and it removes nothing.
+    Nothing,
+}
+
+/// What a removal would do, from the reads the removal itself does first.
+///
+/// A preflight changes nothing: it takes no project lock, no snapshot, asks
+/// the admin nothing and writes no changelog entry. It resolves the path and
+/// applies the policy and floor judgement exactly as the removal does, then
+/// reads: `path.stat` for every kind, `dir.list` for an empty-directory
+/// removal, and `dir.remove_tree` as a dry run for a tree.
+///
+/// A refusal the removal would answer with is in [`would_refuse`](Self::would_refuse),
+/// and the preflight itself is not an error: a preflight reports, it does not
+/// fail for the thing it is checking. A failure of the reading itself, or a
+/// refusal of the *call* (a malformed request, an op outside a grant, a node
+/// that is down), is still an error.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Preflight {
+    /// The node the target resolved to. Absent only when the target did not
+    /// resolve at all, which is what `would_refuse` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The target, as the node names it; the caller's own `path` when the
+    /// target did not resolve.
+    pub path: String,
+    /// The kind the call asked for: `file` or `dir`.
+    pub kind: EntryKind,
+    /// Whether anything is at the path.
+    pub exists: bool,
+    /// The path as it is; absent when nothing is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Observed>,
+    /// A directory's entries, as a listing shows them, bounded by the same
+    /// cap; [`truncated`](Self::truncated) says the list is cut short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<String>>,
+    /// The node stopped listing at its entry bound: `entries` is not the
+    /// whole directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// The bytes a tree removal would take, and the entries beneath the
+    /// directory, from the helper's dry run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<u64>,
+    /// `remove` when something is at the path, `nothing` when nothing is.
+    pub would: Would,
+    /// The refusal the real call would answer with, in its own envelope. A
+    /// refusal means nothing would be removed, whatever
+    /// [`would`](Self::would) says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_refuse: Option<Value>,
+}
+
+impl Preflight {
+    fn new(node: Option<&str>, path: &str, kind: EntryKind) -> Self {
+        Self {
+            node: node.map(str::to_string),
+            path: path.to_string(),
+            kind,
+            exists: false,
+            before: None,
+            entries: None,
+            truncated: false,
+            bytes: None,
+            entry_count: None,
+            would: Would::Nothing,
+            would_refuse: None,
+        }
+    }
+
+    /// The preflight of a target that was refused before anything of it could
+    /// be read: it names what the caller did, and carries the refusal.
+    pub fn refused(node: Option<&str>, path: &str, kind: EntryKind, e: &HlError) -> Self {
+        let mut pre = Self::new(node, path, kind);
+        pre.would_refuse = Some(envelope(e));
+        pre
+    }
+}
+
+/// The refusals a preflight reports rather than fails on: what the removal
+/// itself would answer with, from the node's policy and floor or from the
+/// entry it would not touch. Anything else is the preflight's own failure.
+///
+/// A helper error counts only when the helper *judged* the target. A helper
+/// that died, is not reachable, is too old for the op or could not take the
+/// lock did not judge anything, and the preflight cannot say what the removal
+/// would have done.
+pub fn removal_refusal(e: &HlError) -> Option<Value> {
+    match e {
+        HlError::Denied { .. } => Some(envelope(e)),
+        HlError::Helper { error, .. } if helper_judged(error.kind) => Some(envelope(e)),
+        _ => None,
+    }
+}
+
+/// Whether the helper answered this kind about the target itself, rather than
+/// failing to serve at all.
+fn helper_judged(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::Internal
+            | ErrorKind::Unavailable
+            | ErrorKind::HelperUnavailable
+            | ErrorKind::Protocol
+            | ErrorKind::Schema
+            | ErrorKind::UnsupportedOperation
+            | ErrorKind::Unrecognized
+            | ErrorKind::Locked
+            | ErrorKind::CommandFailed
+    )
+}
+
+/// `Ok(pre)` with `e` recorded as the refusal, when `e` is one; `Err(e)` when
+/// it is not, and the preflight cannot say what the removal would do.
+fn refused(pre: Preflight, e: HlError) -> Result<Preflight> {
+    match removal_refusal(&e) {
+        Some(body) => Ok(Preflight {
+            would_refuse: Some(body),
+            ..pre
+        }),
+        None => Err(e),
+    }
+}
+
+async fn stat_of(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Result<Stat> {
+    runner
+        .priv_client(&resolved.host, &resolved.user)
+        .call::<PathStat>(&PathStatParams {
+            role: resolved.role(),
+            path: resolved.path_ref.clone(),
+        })
+        .await
+}
+
+/// What removing `resolved` would do, as `kind` and `recursive` decide the
+/// call: the same reads the removal does first, and nothing else. No lock
+/// session is opened, so nothing is locked, snapshotted, asked or logged.
+///
+/// `recursive` with `kind` other than [`EntryKind::Dir`] is the caller's
+/// mistake, refused by both edges before this runs.
+///
+/// # Errors
+///
+/// What the reads fail with, when that failure is not a refusal the removal
+/// would itself make: a node that is down, a path that cannot be resolved.
+/// A refusal the removal would make is in the result's `would_refuse`, and
+/// the call is `Ok`.
+pub async fn preflight(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+    kind: EntryKind,
+    recursive: bool,
+) -> Result<Preflight> {
+    let mut pre = Preflight::new(Some(&resolved.node), &resolved.path, kind);
+    let st = match stat_of(runner, resolved).await {
+        Ok(st) => st,
+        // Nothing at the path. The removal's own answer for that is
+        // `not_found`; the preflight says there is nothing to do.
+        Err(HlError::NotFound { .. }) => return Ok(pre),
+        Err(e) => return refused(pre, e),
+    };
+    pre.exists = true;
+    pre.would = Would::Remove;
+    pre.before = Some(Observed::from(&st));
+    // The removal's own refusal for the wrong kind of thing, said before the
+    // reads that would only fail the same way. `file.remove` takes a regular
+    // file and `dir.remove` takes a directory; the wording is the helper's
+    // (`FsOpError::WrongKind`, which lives behind the helper-only `server`
+    // feature and so cannot be named here). A preflight that reported
+    // `remove` here would promise a removal the real call refuses to make.
+    let expected = match (kind, st.kind) {
+        (EntryKind::File, Kind::Dir) => Some("regular file"),
+        (EntryKind::Dir, Kind::File) => Some("directory"),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        let why = format!("the target is a {:?}, not a {expected}", st.kind);
+        return refused(
+            pre,
+            HlError::Helper {
+                node: resolved.node.clone(),
+                error: Box::new(HelperError::new(ErrorKind::Conflict, why).with("reason", "kind")),
+            },
+        );
+    }
+    if kind != EntryKind::Dir {
+        return Ok(pre);
+    }
+    if recursive {
+        return match runner
+            .priv_client(&resolved.host, &resolved.user)
+            .call::<DirRemoveTree>(&DirRemoveTreeParams {
+                role: resolved.role(),
+                path: resolved.path_ref.clone(),
+                dry_run: true,
+            })
+            .await
+        {
+            Ok(r) => {
+                pre.entry_count = Some(r.entries);
+                pre.bytes = Some(r.bytes);
+                Ok(pre)
+            }
+            Err(e) => refused(pre, e),
+        };
+    }
+    let listed = match list_dir(runner, resolved, None).await {
+        Ok(listed) => listed,
+        Err(e) => return refused(pre, e),
+    };
+    let hidden = listed.hidden_count;
+    let truncated = listed.truncated;
+    pre.truncated = truncated;
+    pre.entries = Some(listed.entries.into_iter().map(|e| e.path).collect());
+    // The listing is how the preflight sees what `dir.remove` refuses an
+    // entry for. An entry the controller's guard hid is still on the node,
+    // and so is one past the listing's bound: either way the directory is
+    // not empty, and the removal is the helper's `conflict` / `not_empty`.
+    if truncated || hidden > 0 || pre.entries.as_deref().is_some_and(|e| !e.is_empty()) {
+        let message = format!("{} is not empty", resolved.path);
+        return refused(
+            pre,
+            HlError::Helper {
+                node: resolved.node.clone(),
+                error: Box::new(
+                    HelperError::new(ErrorKind::Conflict, message).with("reason", "not_empty"),
+                ),
+            },
+        );
+    }
+    Ok(pre)
 }
 
 /// Create the directory `resolved` names, whose parent exists (that is what
@@ -908,5 +1230,408 @@ mod tests {
             serde_json::to_value(&c.warnings).unwrap()[1],
             serde_json::json!({"warning": "compose_file_removed", "file": "compose.yaml"})
         );
+        // A rename leaves its path in place: it reads no state back, so the
+        // result carries no `exists` field at all.
+        assert_eq!(c.exists_field(), None);
+    }
+
+    // ---- the read-back after a removal -------------------------------------
+    //
+    // A removal reports what the node did; the read-back reports whether the
+    // thing is gone. Both callers see it, from here: the MCP tool and the
+    // `hlctrl` command render the same `exists`.
+
+    /// The node no longer has the path: `exists` is false.
+    #[tokio::test]
+    async fn remove_file_reads_the_path_back_and_reports_it_gone() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|p| {
+            assert_eq!(p.path.rel().as_str(), "myapp/conf/a.yml");
+            Err(HelperError::new(ErrorKind::NotFound, "no such file"))
+        });
+        let r = at(&h, "conf/a.yml").await;
+        let c = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap();
+        assert_eq!(c.exists, PostState::There(false));
+        assert_eq!(c.exists_field(), Some(json!(false)));
+        assert!(h.methods().contains(&Method::PathStat));
+    }
+
+    /// The node still has the path after the removal said it succeeded: that is
+    /// `verify_failed`, naming what was being removed, and it is raised for
+    /// either caller by this shared code.
+    #[tokio::test]
+    async fn a_path_still_there_after_the_removal_is_verify_failed() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::File, 7)));
+        let r = at(&h, "conf/a.yml").await;
+        let e = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap_err();
+        match &e {
+            HlError::VerifyFailed { message, data } => {
+                assert!(message.contains("conf/a.yml"), "{message}");
+                assert_eq!(data.get("what"), Some(&json!("path")));
+                assert_eq!(data.get("exists"), Some(&json!(true)));
+                assert!(
+                    data.get("path")
+                        .is_some_and(|p| p.as_str().is_some_and(|p| p.ends_with("conf/a.yml"))),
+                    "{data:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // The code an agent branches on, with the read-back beside it.
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "verify_failed");
+        assert_eq!(body["data"]["exists"], true);
+        assert_eq!(body["data"]["what"], "path");
+    }
+
+    /// A read-back the node could not answer is not the removal's failure: the
+    /// call succeeds and `exists` is null.
+    #[tokio::test]
+    async fn a_read_back_that_cannot_be_answered_leaves_exists_null() {
+        let h = canned_helper();
+        h.on::<FileRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::File, 7)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let r = at(&h, "conf/a.yml").await;
+        let c = remove_file(&h, &entry(), &r, RemoveExpect::Any, holder())
+            .await
+            .unwrap();
+        assert_eq!(c.exists, PostState::Unknown);
+        assert_eq!(c.exists_field(), Some(json!(null)));
+    }
+
+    /// A directory removal is read back the same way, and so is a recursive
+    /// one: the tree is gone as one path.
+    #[tokio::test]
+    async fn a_dir_removal_reports_the_path_gone_and_a_still_there_one_fails() {
+        for tree in [false, true] {
+            let h = canned_helper();
+            let gone = |_: PathStatParams| Err(HelperError::new(ErrorKind::NotFound, "gone"));
+            h.on::<DirRemove, _>(|_| {
+                Ok(Mutated {
+                    before: Some(stat(Kind::Dir, 4096)),
+                    after: None,
+                })
+            });
+            h.on::<DirRemoveTree, _>(|_| Ok(tree_result(false)));
+            h.on::<PathStat, _>(gone);
+            let r = at(&h, "conf").await;
+            let c = if tree {
+                remove_dir_tree(&h, &entry(), &r, holder()).await.unwrap().0
+            } else {
+                remove_dir(&h, &entry(), &r, holder()).await.unwrap()
+            };
+            assert_eq!(c.exists, PostState::There(false), "tree={tree}");
+        }
+
+        let h = canned_helper();
+        h.on::<DirRemove, _>(|_| {
+            Ok(Mutated {
+                before: Some(stat(Kind::Dir, 4096)),
+                after: None,
+            })
+        });
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        let r = at(&h, "conf").await;
+        let e = remove_dir(&h, &entry(), &r, holder()).await.unwrap_err();
+        assert!(matches!(e, HlError::VerifyFailed { .. }), "{e:?}");
+    }
+
+    // ---- the preflight ------------------------------------------------------
+    //
+    // The preflight is the removal's reads without the removal. Every test
+    // here asserts the same two things about the recorded requests: no
+    // `lock.session` was opened, and no write op ran.
+
+    fn dir_entry(rel: &str) -> hlctrl_priv::proto::fs_ops::DirEntry {
+        hlctrl_priv::proto::fs_ops::DirEntry {
+            rel: rel.into(),
+            kind: Kind::File,
+            size: 7,
+            mtime_ns: 0,
+            uid: Some(1000),
+            gid: Some(1000),
+            owner: Some("app".into()),
+            group: None,
+            mode: Some(0o640),
+            nlink: Some(1),
+            symlink_target: None,
+        }
+    }
+
+    /// Only a refusal the removal itself would answer with is reported; a
+    /// malformed request, an op outside a grant or a node that is down stay
+    /// the preflight's own errors.
+    #[test]
+    fn only_the_removals_own_refusals_are_reported() {
+        for e in [
+            HlError::Denied {
+                message: "no".into(),
+                data: Default::default(),
+            },
+            HlError::Helper {
+                node: "box4".into(),
+                error: Box::new(
+                    HelperError::new(ErrorKind::Conflict, "not empty").with("reason", "not_empty"),
+                ),
+            },
+        ] {
+            let body = removal_refusal(&e).unwrap_or_else(|| panic!("{e:?}"));
+            assert_eq!(body["error"], envelope(&e)["error"]);
+        }
+        for e in [
+            HlError::InvalidInput {
+                message: "bad".into(),
+            },
+            HlError::ForbiddenByGrant {
+                op: "file.remove".into(),
+            },
+            HlError::not_found("gone"),
+            HlError::Unreachable {
+                node: "box4".into(),
+                message: "down".into(),
+                outcome_unknown: false,
+            },
+            // The helper did not judge the path; it failed.
+            HlError::Helper {
+                node: "box4".into(),
+                error: Box::new(HelperError::new(ErrorKind::Internal, "helper died")),
+            },
+            HlError::Helper {
+                node: "box4".into(),
+                error: Box::new(HelperError::new(ErrorKind::Locked, "project is locked")),
+            },
+        ] {
+            assert!(removal_refusal(&e).is_none(), "{e:?}");
+        }
+    }
+
+    /// A file preflight reports the stat and the removal it would make, and
+    /// the helper records no write op and no lock session.
+    #[tokio::test]
+    async fn preflight_of_a_file_reports_the_stat_and_writes_nothing() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|p| {
+            assert_eq!(p.path.rel().as_str(), "myapp/conf/a.yml");
+            Ok(stat(Kind::File, 7))
+        });
+        let r = at(&h, "conf/a.yml").await;
+        let pre = preflight(&h, &r, EntryKind::File, false).await.unwrap();
+        assert_eq!(pre.node.as_deref(), Some("box4"));
+        assert!(pre.exists);
+        assert_eq!(pre.would, Would::Remove);
+        assert_eq!(pre.would_refuse, None);
+        assert_eq!(pre.before.as_ref().unwrap().size, 7);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["kind"], "file");
+        assert_eq!(body["would"], "remove");
+        assert_eq!(body["exists"], true);
+        assert_eq!(body["before"]["size"], 7);
+        assert_eq!(body["before"]["mode"], "0640");
+        assert!(body.get("would_refuse").is_none(), "{body}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
+        for m in [
+            Method::FileRemove,
+            Method::DirRemove,
+            Method::DirRemoveTree,
+            Method::DirList,
+        ] {
+            assert!(h.calls_of(m).is_empty(), "{m:?}");
+        }
+    }
+
+    /// A preflight of the wrong kind of thing says so the way the removal
+    /// does, instead of promising a removal the real call refuses to make.
+    #[tokio::test]
+    async fn preflight_of_the_wrong_kind_reports_the_removals_refusal() {
+        // `kind: file` where a directory is.
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::File, false).await.unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["exists"], true);
+        assert_eq!(body["before"]["kind"], "dir");
+        assert_eq!(body["would_refuse"]["error"], "helper", "{body}");
+        assert_eq!(body["would_refuse"]["kind"], "conflict", "{body}");
+        assert_eq!(body["would_refuse"]["data"]["reason"], "kind", "{body}");
+        assert!(
+            body["would_refuse"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file"),
+            "{body}"
+        );
+        // The stat answered it; nothing was listed.
+        assert!(h.calls_of(Method::DirList).is_empty());
+
+        // `kind: dir` where a regular file is.
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::File, 7)));
+        let r = at(&h, "conf/a.yml").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, false).await.unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would_refuse"]["data"]["reason"], "kind", "{body}");
+        assert!(
+            body["would_refuse"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a directory"),
+            "{body}"
+        );
+        assert!(
+            h.calls_of(Method::DirList).is_empty(),
+            "no listing was needed"
+        );
+        assert!(h.sessions().is_empty());
+    }
+
+    /// Nothing at the path: the removal's own answer is `not_found`, and the
+    /// preflight says there is nothing to do, without refusing.
+    #[tokio::test]
+    async fn preflight_of_a_missing_path_would_do_nothing() {
+        let h = canned_helper();
+        h.on::<hlctrl_priv::proto::fs_ops::PathResolve, _>(|p| {
+            Ok(hlctrl_priv::proto::fs_ops::PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel()),
+            })
+        });
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no such file")));
+        let r = at(&h, "conf/missing.yml").await;
+        let pre = preflight(&h, &r, EntryKind::File, false).await.unwrap();
+        assert!(!pre.exists);
+        assert_eq!(pre.would, Would::Nothing);
+        assert!(pre.before.is_none());
+        assert_eq!(pre.would_refuse, None);
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::FileRemove).is_empty());
+    }
+
+    /// A directory with entries is the removal's `conflict` / `not_empty`,
+    /// reported rather than raised, and the listing is shown.
+    #[tokio::test]
+    async fn preflight_of_a_non_empty_directory_reports_the_refusal_and_the_entries() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        h.on::<hlctrl_priv::proto::fs_ops::DirList, _>(|_| {
+            Ok(hlctrl_priv::proto::fs_ops::DirListResult {
+                entries: vec![dir_entry("a.yml")],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, false).await.unwrap();
+        assert_eq!(
+            pre.entries.as_deref(),
+            Some(&[format!("{CANNED_ROOT}/myapp/conf/a.yml")][..])
+        );
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["kind"], "dir");
+        assert_eq!(body["would_refuse"]["error"], "helper");
+        assert_eq!(body["would_refuse"]["kind"], "conflict");
+        assert_eq!(body["would_refuse"]["data"]["reason"], "not_empty");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::DirRemove).is_empty());
+    }
+
+    /// An empty directory is reported as removable, with no entries.
+    #[tokio::test]
+    async fn preflight_of_an_empty_directory_would_remove_it() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        h.on::<hlctrl_priv::proto::fs_ops::DirList, _>(|_| {
+            Ok(hlctrl_priv::proto::fs_ops::DirListResult {
+                entries: vec![],
+                hidden: 0,
+                truncated: false,
+            })
+        });
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, false).await.unwrap();
+        assert_eq!(pre.would, Would::Remove);
+        assert_eq!(pre.entries.as_deref(), Some(&[][..]));
+        assert_eq!(pre.would_refuse, None);
+    }
+
+    /// A tree preflight is the helper's dry run: the counts come back, the
+    /// real removal never runs, and no lock session is opened for it.
+    #[tokio::test]
+    async fn preflight_of_a_tree_dry_runs_and_never_removes() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(p.dry_run, "only the dry run");
+            Ok(tree_result(true))
+        });
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, true).await.unwrap();
+        assert_eq!(pre.entry_count, Some(12));
+        assert_eq!(pre.bytes, Some(3456));
+        assert_eq!(pre.would, Would::Remove);
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["entry_count"], 12);
+        assert_eq!(body["bytes"], 3456);
+        assert!(body.get("entries").is_none(), "{body}");
+        let calls = h.calls_of(Method::DirRemoveTree);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["dry_run"], serde_json::json!(true));
+        assert!(!calls[0].in_session, "a dry run needs no lock");
+        assert!(h.sessions().is_empty());
+    }
+
+    /// An entry the dry run refuses is the removal's own refusal, listed as
+    /// the helper lists it, and the preflight is still ok.
+    #[tokio::test]
+    async fn preflight_of_a_tree_with_a_refused_entry_reports_it() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Ok(stat(Kind::Dir, 4096)));
+        h.on::<DirRemoveTree, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Denied, "a secret is not removed this way")
+                    .with("rule", "secret_name"),
+            )
+        });
+        let r = at(&h, "conf").await;
+        let pre = preflight(&h, &r, EntryKind::Dir, true).await.unwrap();
+        let body = serde_json::to_value(&pre).unwrap();
+        assert_eq!(body["would_refuse"]["error"], "denied");
+        assert_eq!(body["would_refuse"]["data"]["rule"], "secret_name");
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::DirRemoveTree)[0].params["dry_run"] == json!(true));
+    }
+
+    /// A node that cannot be reached is not a refusal the removal would make:
+    /// the preflight fails, it does not report a removal.
+    #[tokio::test]
+    async fn a_node_that_cannot_be_read_fails_the_preflight() {
+        let h = canned_helper();
+        h.on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Internal, "helper died")));
+        let r = at(&h, "conf/a.yml").await;
+        let e = preflight(&h, &r, EntryKind::File, false).await.unwrap_err();
+        assert!(matches!(e, HlError::Helper { .. }), "{e:?}");
     }
 }

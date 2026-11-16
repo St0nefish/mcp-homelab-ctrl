@@ -11,6 +11,8 @@
 use std::collections::BTreeMap;
 
 use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::{
@@ -19,8 +21,9 @@ use hlctrl_priv::proto::docker_ops::{
 };
 use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, ServiceName};
 
+use crate::caller::CallerRole;
 use crate::config::Config;
-use crate::error::{HlError, Result, SshError, error_chain};
+use crate::error::{HlError, Result, SshError, envelope, error_chain};
 use crate::inventory::Inventory;
 use crate::remote_cmd::validate_identifier;
 use crate::ssh::SshRunner;
@@ -775,6 +778,407 @@ fn pick_representative(group: Vec<ServiceMatch>) -> ServiceMatch {
         .expect("group is never empty")
 }
 
+// ---------------------------------------------------------------------------
+// how a name matched
+// ---------------------------------------------------------------------------
+
+/// How a caller's name matched the location [`resolve_target`] resolved it to.
+///
+/// A compose verb that can act on one service has to know whether the caller
+/// named the project or one thing inside it: `rm web` of project `myapp` means
+/// `web`, and running it on the whole project instead silently widens what was
+/// asked. This is that distinction, and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedAs {
+    /// The name was the compose project's own label.
+    Project,
+    /// The name was one service's compose label.
+    Service,
+    /// The name was a container's name.
+    Container,
+}
+
+/// How a compose call's name matched, and what the call was narrowed to: the
+/// `target` object of a `homelab_compose_remove` answer, and the CLI's echo of
+/// the same. Both ingress paths render this one value, so they cannot drift.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetMatch {
+    /// The compose project the call resolved to.
+    pub project: String,
+    /// How the caller's name matched it.
+    pub matched_as: MatchedAs,
+    /// The services the call ran on because the name narrowed it. Absent when
+    /// it ran on the whole project, or on the services the caller named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrowed_to: Option<Vec<String>>,
+}
+
+impl TargetMatch {
+    /// The echo of a call named `query` that resolved to `m` and ran on
+    /// `narrowed_to` (`None`: the whole project, or the caller's own list).
+    pub fn new(query: &str, m: &ServiceMatch, narrowed_to: Option<Vec<String>>) -> Self {
+        Self {
+            project: m.project.clone(),
+            matched_as: matched_as(query, m),
+            narrowed_to,
+        }
+    }
+}
+
+/// How `query` matched `m`, the location its matches resolved to.
+///
+/// [`which`] tries the project label, then the service label, then the
+/// container name, so a name that equals the project label matched as the
+/// project even when the project also holds a service of that name. A name
+/// that equals none of the three reached `m` through the fuzzy fallback (a
+/// substring of an image or a container name): it named something inside the
+/// project rather than the project, so it is read as naming that service and a
+/// verb that can narrow never widens a fuzzy alias to the whole project.
+pub fn matched_as(query: &str, m: &ServiceMatch) -> MatchedAs {
+    if query == m.project {
+        MatchedAs::Project
+    } else if query == m.container {
+        MatchedAs::Container
+    } else {
+        MatchedAs::Service
+    }
+}
+
+/// The compose services a `rm` must be narrowed to, or `None` when it runs on
+/// the whole project.
+///
+/// `Some` only when the caller named one service or one container rather than
+/// the project and named no `services` of its own: `docker compose rm -f` then
+/// gets exactly that service, so `hlctrl compose rm web` and
+/// `homelab_compose_remove` `rm` of `web` remove `web`'s stopped containers
+/// and not the whole project's. A caller's own `services` list always wins,
+/// and a name that is the project's own leaves the run on the whole project.
+///
+/// Call it for `rm` only: `down` and `rmi` act on the whole project and refuse
+/// `services`, and a lifecycle verb of `homelab_compose` is unchanged.
+pub fn narrow_rm_services(
+    query: &str,
+    m: &ServiceMatch,
+    caller_services: &[String],
+) -> Option<Vec<String>> {
+    if !caller_services.is_empty() {
+        return None;
+    }
+    match matched_as(query, m) {
+        MatchedAs::Project => None,
+        MatchedAs::Service | MatchedAs::Container => Some(vec![m.service.clone()]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// what a compose removal would do
+// ---------------------------------------------------------------------------
+
+/// A compose removal verb a preflight can report on. The three verbs differ in
+/// what they take, so the report is built from which of these it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOp {
+    /// `docker compose down`: the project's containers and its networks.
+    Down,
+    /// `docker compose rm -f`: the project's stopped containers only.
+    Rm,
+    /// `docker compose down --rmi all`: its containers, networks and images.
+    Rmi,
+}
+
+impl RemoveOp {
+    /// The verb's name, as the tools and the CLI name it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Down => "down",
+            Self::Rm => "rm",
+            Self::Rmi => "rmi",
+        }
+    }
+
+    /// Whether the verb takes running containers (`down`, `rmi`) rather than
+    /// leaving them where they are (`rm`).
+    fn stops_running(self) -> bool {
+        !matches!(self, Self::Rm)
+    }
+
+    /// Whether the verb removes the project's own networks.
+    fn removes_networks(self) -> bool {
+        !matches!(self, Self::Rm)
+    }
+
+    /// Whether the verb removes images of the project's services.
+    fn removes_images(self) -> bool {
+        matches!(self, Self::Rmi)
+    }
+
+    /// Whether the verb is refused when none of the services it names has a
+    /// container: `docker compose rm` of services with nothing to remove
+    /// acted on nothing, so the run is not a success. A whole-project verb
+    /// never is: an empty project is a clean success.
+    fn needs_matching_containers(self) -> bool {
+        matches!(self, Self::Rm)
+    }
+}
+
+/// What a removal would do to one of the project's containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Would {
+    /// The removal takes it as it stands: a stopped container of an `rm`, or
+    /// any container of a `down` or `rmi` that is already stopped.
+    Remove,
+    /// `rm` leaves it alone: it removes stopped containers, and this one runs.
+    KeepRunning,
+    /// `down` or `rmi` stops it first and then removes it.
+    StopAndRemove,
+}
+
+/// One of the project's containers, and what the removal would do to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContainerWould {
+    /// The container's name, as the node lists it.
+    pub name: String,
+    /// Its compose service label.
+    pub service: String,
+    /// Its state, as the node reports it (`running`, `exited`, …).
+    pub state: String,
+    /// What the removal would do to it.
+    pub would: Would,
+}
+
+/// What a compose removal would do, from the reads it does first.
+///
+/// A preflight changes nothing: it takes no project lock, runs no compose
+/// command, asks the admin nothing and writes no changelog entry. It resolves
+/// the target exactly as the removal does and then reads the project's
+/// containers (`docker.ps`, stopped ones included) and, for a verb that
+/// removes networks, the project's own networks.
+///
+/// A refusal the removal would answer with is in
+/// [`would_refuse`](Self::would_refuse), and the preflight itself is not an
+/// error: a preflight reports, it does not fail for the thing it is checking.
+/// A failure of the reading, or a refusal of the *call* (a malformed request,
+/// an op outside a grant, a node that is down, a name that resolves to no
+/// project), is still an error.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RemovePreflight {
+    /// The node the target resolved to. Absent only when the target did not
+    /// resolve at all, which is what `would_refuse` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The project the removal would act on; the caller's own `service` when
+    /// the target did not resolve.
+    pub project: String,
+    /// The verb: `down`, `rm` or `rmi`.
+    pub operation: String,
+    /// How the caller's name matched, and what `rm` narrowed to — the same
+    /// echo the removal itself carries. Absent only when the target did not
+    /// resolve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetMatch>,
+    /// The project's containers the verb would act on, as the node lists them.
+    pub containers: Vec<ContainerWould>,
+    /// The images `rmi` would remove, as the node names them on those
+    /// containers. Present for `rmi` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
+    /// The project's own networks `down` or `rmi` would remove. The admin
+    /// sees them; a tenant does not, and [`networks_omitted`](Self::networks_omitted)
+    /// says so. Absent when the verb removes no networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub networks: Option<Vec<String>>,
+    /// Why [`networks`](Self::networks) is not there: `admin only` for a
+    /// tenant, or that the node could not render the project's networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub networks_omitted: Option<String>,
+    /// Named and anonymous volumes are kept by all three verbs, always: none
+    /// of them passes docker's `-v`. The answer says it rather than leaving it
+    /// to be inferred.
+    pub volumes: &'static str,
+    /// The refusal the real call would answer with, in that refusal's own
+    /// envelope. A refusal means nothing would be removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_refuse: Option<Value>,
+}
+
+impl RemovePreflight {
+    /// The preflight of a target that was refused before anything of it could
+    /// be read: it names what the caller asked for and carries the refusal.
+    pub fn refused(node: Option<&str>, project: &str, operation: RemoveOp, e: &HlError) -> Self {
+        Self {
+            node: node.map(str::to_string),
+            project: project.to_string(),
+            operation: operation.as_str().to_string(),
+            target: None,
+            containers: Vec::new(),
+            images: None,
+            networks: None,
+            networks_omitted: None,
+            volumes: VOLUMES_KEPT,
+            would_refuse: Some(envelope(e)),
+        }
+    }
+}
+
+/// What every compose removal says about volumes: none of the three verbs
+/// passes docker's `-v`, so a volume outlives all of them.
+pub const VOLUMES_KEPT: &str = "kept";
+
+/// The refusals a preflight reports rather than fails on: the protections the
+/// real call raises against the target itself — this server's own project
+/// (`self_target`) and a network this server is attached to (`self_network`).
+/// Anything else is the preflight's own failure: a name that resolves to no
+/// project is `not_found` for the real call too, and stays an error here.
+pub fn remove_refusal(e: &HlError) -> Option<Value> {
+    match e {
+        HlError::SelfTarget { .. } | HlError::SelfNetwork { .. } => Some(envelope(e)),
+        _ => None,
+    }
+}
+
+/// Whether the node's `docker ps` state means the container is up: docker
+/// reports a live container as `running`, and a `docker compose rm` leaves
+/// anything it did not stop, so `restarting` and `paused` count as up too.
+fn container_is_up(state: &str) -> bool {
+    matches!(state, "running" | "restarting" | "paused")
+}
+
+/// What removing `project` on `node` would do, as `operation` and `services`
+/// decide the call: the same reads the removal does first, and nothing else.
+/// No lock is taken, no compose command runs, nothing is asked and nothing is
+/// logged.
+///
+/// `services` is the list the run would name — the caller's own, or the one
+/// service `rm` narrowed to — and is empty for a whole-project verb.
+///
+/// # Errors
+///
+/// What the reads fail with, when that failure is not a refusal the removal
+/// would itself make: a node that is down, a project name the helper refuses.
+/// A refusal the removal would make is in the result's `would_refuse`, and
+/// the call is `Ok`.
+#[allow(clippy::too_many_arguments)]
+pub async fn remove_preflight(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+    project: &str,
+    caller: &CallerRole,
+    operation: RemoveOp,
+    services: &[String],
+    target: Option<TargetMatch>,
+) -> Result<RemovePreflight> {
+    use crate::self_network;
+
+    let entry = inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        node: node.to_string(),
+    })?;
+    let name = ProjectName::parse(project).map_err(|e| HlError::InvalidInput {
+        message: format!("project '{project}': {e}"),
+    })?;
+    // The same listing the run's own no-matching-containers check makes:
+    // stopped containers included, because `rm` acts on exactly those.
+    let rows = ps_on_node(
+        runner,
+        &entry.ssh_host,
+        &cfg.deploy_user,
+        PsFilter::Project(name),
+        true,
+    )
+    .await?;
+    let narrows = operation == RemoveOp::Rm && !services.is_empty();
+    let targeted: Vec<&ContainerRow> = rows
+        .iter()
+        .filter(|r| {
+            !narrows
+                || r.service
+                    .as_deref()
+                    .is_some_and(|s| services.iter().any(|n| n == s))
+        })
+        .collect();
+
+    let containers: Vec<ContainerWould> = targeted
+        .iter()
+        .map(|r| ContainerWould {
+            name: r.name.clone(),
+            service: r.service.clone().unwrap_or_default(),
+            state: r.state.clone(),
+            would: match (operation.stops_running(), container_is_up(&r.state)) {
+                (true, true) => Would::StopAndRemove,
+                (true, false) => Would::Remove,
+                (false, true) => Would::KeepRunning,
+                (false, false) => Would::Remove,
+            },
+        })
+        .collect();
+
+    let images = operation.removes_images().then(|| {
+        let mut seen: Vec<String> = Vec::new();
+        for r in &targeted {
+            if !seen.contains(&r.image) {
+                seen.push(r.image.clone());
+            }
+        }
+        seen
+    });
+
+    // A tenant never sees the network list of a project beyond what the
+    // container rows give it; the admin sees what `down` would take away.
+    let (networks, networks_omitted) = if !operation.removes_networks() {
+        (None, None)
+    } else if *caller == CallerRole::Admin {
+        match self_network::project_networks(runner, inv, cfg, node, project).await {
+            Ok(report) if report.ok => (
+                Some(
+                    report
+                        .networks
+                        .iter()
+                        .filter(|n| !n.external)
+                        .map(|n| n.name.clone())
+                        .collect(),
+                ),
+                None,
+            ),
+            // The render failed: the preflight cannot say what would go, and
+            // says that instead of guessing at an empty list.
+            _ => (
+                None,
+                Some("the project's networks could not be rendered".to_string()),
+            ),
+        }
+    } else {
+        (None, Some("admin only".to_string()))
+    };
+
+    // `rm` of services none of which has a container acted on nothing, and the
+    // real run answers `no_matching_containers`; the preflight reports that
+    // refusal beside the empty container list it read.
+    let would_refuse = if operation.needs_matching_containers() && narrows && containers.is_empty()
+    {
+        Some(envelope(&HlError::NoMatchingContainers {
+            services: services.to_vec(),
+        }))
+    } else {
+        None
+    };
+
+    Ok(RemovePreflight {
+        node: Some(node.to_string()),
+        project: project.to_string(),
+        operation: operation.as_str().to_string(),
+        target,
+        containers,
+        images,
+        networks,
+        networks_omitted,
+        volumes: VOLUMES_KEPT,
+        would_refuse,
+    })
+}
+
 /// Resolve a list of `which` matches to exactly one **container**.
 ///
 /// For operations that act on a single container rather than on a project —
@@ -963,7 +1367,9 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
     use crate::test_nodes::Nodes;
     use hlctrl_priv::proto::HelperError;
-    use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
+    use hlctrl_priv::proto::docker_ops::{
+        ComposeNetworks, LocateResult, NetworkSpec, NetworksReport, ProjectNetwork, ProjectSource,
+    };
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::types::RootName;
 
@@ -2309,6 +2715,78 @@ nodes:
         assert_eq!(containers.into_iter().next().unwrap(), "traefik");
     }
 
+    /// A project with three services, resolved to the `traefik` one.
+    fn one_location() -> ServiceMatch {
+        resolve_target(traefik_matches(), None).unwrap()
+    }
+
+    /// The name decides how the target matched: the project's own label is the
+    /// project, a container's name is that container, a service label is that
+    /// service — and a name that is none of the three (the fuzzy fallback) is
+    /// read as the service it reached, never as the whole project.
+    #[test]
+    fn matched_as_names_the_project_the_container_or_the_service() {
+        let m = one_location();
+        assert_eq!(m.project, "traefik");
+        assert_eq!(m.service, "traefik");
+        assert_eq!(matched_as("traefik", &m), MatchedAs::Project);
+        assert_eq!(matched_as("socket-proxy", &m), MatchedAs::Service);
+        assert_eq!(matched_as("whoami", &m), MatchedAs::Service);
+        // A container name that is not its service's name.
+        let container = make_match_full("nodeA", "myapp", "web", "myapp-web-1", "/p");
+        assert_eq!(matched_as("myapp-web-1", &container), MatchedAs::Container);
+        assert_eq!(matched_as("myapp", &container), MatchedAs::Project);
+        assert_eq!(matched_as("web", &container), MatchedAs::Service);
+        // Neither label, nor name: a fuzzy alias names something inside.
+        assert_eq!(matched_as("nginx", &container), MatchedAs::Service);
+    }
+
+    /// `rm` narrows to the one service the name denoted, and stays on the whole
+    /// project when the name was the project's own or the caller named its own
+    /// services. A container match narrows to that container's service.
+    #[test]
+    fn narrow_rm_services_narrows_a_service_or_a_container_only() {
+        let m = make_match_full("nodeA", "myapp", "web", "myapp-web", "/p");
+        assert_eq!(
+            narrow_rm_services("web", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+        assert_eq!(
+            narrow_rm_services("myapp-web", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+        assert_eq!(narrow_rm_services("myapp", &m, &[]), None);
+        // The caller's own list wins, whatever the name matched as.
+        assert_eq!(narrow_rm_services("web", &m, &["db".to_string()]), None);
+        assert_eq!(
+            narrow_rm_services("myapp-web", &m, &["db".to_string()]),
+            None
+        );
+        // A fuzzy alias narrows to what it reached rather than widening.
+        assert_eq!(
+            narrow_rm_services("nginx", &m, &[]).as_deref(),
+            Some(&["web".to_string()][..])
+        );
+    }
+
+    /// The echo carries the project, how the name matched, and the narrowing
+    /// only where there was one.
+    #[test]
+    fn target_match_echoes_the_project_the_match_and_the_narrowing() {
+        let m = make_match_full("nodeA", "myapp", "web", "myapp-web", "/p");
+        let narrowed = TargetMatch::new("web", &m, narrow_rm_services("web", &m, &[]));
+        assert_eq!(
+            serde_json::to_value(&narrowed).unwrap(),
+            serde_json::json!({"project": "myapp", "matched_as": "service",
+                               "narrowed_to": ["web"]})
+        );
+        let whole = TargetMatch::new("myapp", &m, narrow_rm_services("myapp", &m, &[]));
+        assert_eq!(
+            serde_json::to_value(&whole).unwrap(),
+            serde_json::json!({"project": "myapp", "matched_as": "project"})
+        );
+    }
+
     #[test]
     fn resolve_container_prefers_service_matching_query() {
         let m = resolve_container(traefik_matches(), None, "traefik").unwrap();
@@ -2622,5 +3100,290 @@ nodes:
             .up("nodeb.host", empty());
         let result = which(&runner, &test_inv(), &test_cfg(), "my-app_1", None).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    // ---- the removal preflight -------------------------------------------
+
+    /// A `docker.ps` row of `project`/`service` in `state`, on `image`.
+    fn pre_row(project: &str, service: &str, state: &str, image: &str) -> ContainerRow {
+        ContainerRow {
+            id: format!("{:0>64}", service.len()),
+            name: format!("{project}-{service}"),
+            state: state.to_string(),
+            status: state.to_string(),
+            image: image.to_string(),
+            project: Some(project.to_string()),
+            service: Some(service.to_string()),
+            working_dir: None,
+            config_files: None,
+            ports: vec![],
+        }
+    }
+
+    /// A helper that lists `rows` for project `myapp` and renders two of its
+    /// networks: one compose owns, one external.
+    fn pre_helper(rows: Vec<ContainerRow>) -> FakeHelper {
+        let h = ps_helper(move |f| {
+            if is_project(f, "myapp") {
+                rows.clone()
+            } else {
+                vec![]
+            }
+        });
+        h.on::<ComposeNetworks, _>(|_| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![
+                    ProjectNetwork {
+                        key: "default".into(),
+                        name: "myapp_default".into(),
+                        external: false,
+                        rendered: NetworkSpec::default(),
+                        live: None,
+                    },
+                    ProjectNetwork {
+                        key: "ext".into(),
+                        name: "net-shared".into(),
+                        external: true,
+                        rendered: NetworkSpec::default(),
+                        live: None,
+                    },
+                ],
+                redactions: 0,
+            })
+        });
+        h
+    }
+
+    fn pre_runner(rows: Vec<ContainerRow>) -> Nodes {
+        Nodes::new().up("nodea.host", pre_helper(rows))
+    }
+
+    fn web() -> String {
+        "web".to_string()
+    }
+
+    /// `rm` removes stopped containers only: the running one is kept, the
+    /// stopped one goes, and only the narrowed service's rows are named.
+    #[tokio::test]
+    async fn remove_preflight_rm_keeps_a_running_container_and_removes_a_stopped_one() {
+        let runner = pre_runner(vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "web", "exited", "web:latest"),
+            pre_row("myapp", "db", "exited", "db:latest"),
+        ]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Rm,
+            &[web()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pre.operation, "rm");
+        assert_eq!(pre.volumes, "kept");
+        assert!(pre.would_refuse.is_none(), "{pre:?}");
+        // `db` is not what the run would name, so it is not in the answer.
+        let got: Vec<(&str, &str, &str)> = pre
+            .containers
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.state.as_str(),
+                    match c.would {
+                        Would::Remove => "remove",
+                        Would::KeepRunning => "keep_running",
+                        Would::StopAndRemove => "stop_and_remove",
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("myapp-web", "running", "keep_running"),
+                ("myapp-web", "exited", "remove"),
+            ]
+        );
+        // `rm` removes no networks and no images, so neither is reported.
+        assert!(
+            pre.networks.is_none() && pre.networks_omitted.is_none(),
+            "{pre:?}"
+        );
+        assert!(pre.images.is_none(), "{pre:?}");
+    }
+
+    /// `down` stops and removes every container of the project, and names the
+    /// networks it takes — the non-external ones only.
+    #[tokio::test]
+    async fn remove_preflight_down_stops_everything_and_names_the_networks() {
+        let runner = pre_runner(vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "db", "exited", "db:latest"),
+        ]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Down,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let would: Vec<&str> = pre
+            .containers
+            .iter()
+            .map(|c| match c.would {
+                Would::Remove => "remove",
+                Would::KeepRunning => "keep_running",
+                Would::StopAndRemove => "stop_and_remove",
+            })
+            .collect();
+        assert_eq!(would, ["stop_and_remove", "remove"]);
+        assert_eq!(
+            pre.networks.as_deref().unwrap_or_default().join(","),
+            "myapp_default"
+        );
+        assert!(pre.networks_omitted.is_none(), "{pre:?}");
+        assert!(pre.images.is_none(), "{pre:?}");
+    }
+    /// A tenant never sees the project's network list: the field is left out
+    /// and the answer says why.
+    #[tokio::test]
+    async fn remove_preflight_down_omits_the_networks_for_a_tenant() {
+        let runner = pre_runner(vec![pre_row("myapp", "web", "running", "web:latest")]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+            RemoveOp::Down,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(pre.networks.is_none(), "{pre:?}");
+        assert_eq!(pre.networks_omitted.as_deref(), Some("admin only"));
+    }
+
+    /// `rmi` reports the images of the containers it would take, once each,
+    /// and the same container outcomes as `down`.
+    #[tokio::test]
+    async fn remove_preflight_rmi_reports_the_images() {
+        let runner = pre_runner(vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "api", "running", "web:latest"),
+            pre_row("myapp", "db", "exited", "db:latest"),
+        ]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Rmi,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pre.images.as_deref().unwrap_or_default().join(","),
+            "web:latest,db:latest"
+        );
+        assert_eq!(
+            pre.networks.as_deref().unwrap_or_default().join(","),
+            "myapp_default"
+        );
+        assert_eq!(pre.containers.len(), 3);
+    }
+
+    /// `rm` narrowed to a service with no container acted on nothing, and the
+    /// real run answers `no_matching_containers`: the preflight reports that
+    /// refusal in an ok result, beside the empty list it read.
+    #[tokio::test]
+    async fn remove_preflight_rm_of_a_service_with_no_container_reports_the_refusal() {
+        let runner = pre_runner(vec![pre_row("myapp", "db", "exited", "db:latest")]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Rm,
+            &[web()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(pre.containers.is_empty(), "{pre:?}");
+        let body = pre.would_refuse.expect("the refusal is reported");
+        assert_eq!(body["error"], "no_matching_containers", "{body}");
+        assert_eq!(body["services"], serde_json::json!(["web"]), "{body}");
+    }
+
+    /// A whole-project `rm` of a project with no containers is not that
+    /// refusal: compose would succeed and remove nothing.
+    #[tokio::test]
+    async fn remove_preflight_whole_project_rm_of_an_empty_project_is_not_a_refusal() {
+        let runner = pre_runner(vec![]);
+        let pre = remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Rm,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(pre.containers.is_empty(), "{pre:?}");
+        assert!(pre.would_refuse.is_none(), "{pre:?}");
+    }
+
+    /// The preflight asks the node for the project's containers and, for a
+    /// verb that removes networks, its networks — and nothing else: no
+    /// `compose.run`, no lock.
+    #[tokio::test]
+    async fn remove_preflight_asks_only_for_the_reads() {
+        let h = pre_helper(vec![pre_row("myapp", "web", "running", "web:latest")]);
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        remove_preflight(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "nodeA",
+            "myapp",
+            &CallerRole::Admin,
+            RemoveOp::Down,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let methods = h.methods();
+        assert!(methods.contains(&Method::DockerPs), "{methods:?}");
+        assert!(methods.contains(&Method::ComposeNetworks), "{methods:?}");
+        assert!(!methods.contains(&Method::ComposeRun), "{methods:?}");
+        assert!(h.sessions().is_empty(), "a preflight takes no lock");
     }
 }

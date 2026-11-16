@@ -41,6 +41,9 @@ pub mod scan;
 pub mod service;
 #[cfg(test)]
 mod service_tests;
+pub mod service_update;
+#[cfg(test)]
+mod service_update_tests;
 pub mod storage;
 pub mod teardown;
 #[cfg(test)]
@@ -65,6 +68,8 @@ pub enum Lifecycle {
     ServiceCreate,
     /// A service taken out of a project ([`service`]).
     ServiceRemove,
+    /// A service changed in place ([`service_update`]).
+    ServiceUpdate,
 }
 
 impl Lifecycle {
@@ -76,6 +81,7 @@ impl Lifecycle {
             Lifecycle::Route => "route",
             Lifecycle::ServiceCreate => "service_create",
             Lifecycle::ServiceRemove => "service_remove",
+            Lifecycle::ServiceUpdate => "service_update",
         }
     }
 
@@ -88,6 +94,7 @@ impl Lifecycle {
             Lifecycle::Route => "project.route",
             Lifecycle::ServiceCreate => service::CREATE_OP,
             Lifecycle::ServiceRemove => service::REMOVE_OP,
+            Lifecycle::ServiceUpdate => service_update::UPDATE_OP,
         }
     }
 }

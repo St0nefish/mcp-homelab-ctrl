@@ -672,6 +672,121 @@ fn status_reports_held_locks_in_key_order() {
     }
 }
 
+/// Background lock traffic for the status stress test: `threads` threads each
+/// keep a sliding window of `window` held `flock`s over `files` scratch files
+/// (take the next, drop the oldest), so `/proc/locks` stays several pages
+/// long and its rows keep shifting.
+struct Churn {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handles: Vec<thread::JoinHandle<()>>,
+    _dir: TempDir,
+}
+
+impl Churn {
+    fn start(root: &Path, threads: usize, window: usize, files: usize) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("churn")
+            .tempdir_in(root)
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let handles = (0..threads)
+            .map(|t| {
+                let opened: Vec<std::fs::File> = (0..files)
+                    .map(|i| std::fs::File::create(dir.path().join(format!("t{t}-f{i}"))).unwrap())
+                    .collect();
+                let (stop, ready) = (Arc::clone(&stop), Arc::clone(&ready));
+                thread::spawn(move || {
+                    for f in &opened[..window] {
+                        f.lock().unwrap();
+                    }
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    let mut next = window;
+                    while !stop.load(Ordering::Relaxed) {
+                        let oldest = (next + files - window) % files;
+                        opened[next % files].lock().unwrap();
+                        opened[oldest].unlock().unwrap();
+                        next += 1;
+                    }
+                })
+            })
+            .collect();
+        while ready.load(Ordering::SeqCst) < threads {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Self {
+            stop,
+            handles,
+            _dir: dir,
+        }
+    }
+}
+
+impl Drop for Churn {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// `lock.status` is exact while the rest of the system takes and drops locks
+/// all the time (#348). `/proc/locks` is a multi-call seq_file, so with more
+/// than a page of system-wide locks a concurrent change can skip or repeat a
+/// row in one pass. Every single result must equal the held set: no polling
+/// and no retry here.
+#[test]
+fn status_is_exact_under_system_wide_lock_churn() {
+    let Some(fx) = Fx::new() else { return };
+    let l = fx.locker();
+    let long = format!("tank/{}", "n".repeat(150));
+    let (_r, _session) = l
+        .open_session(
+            session_params(
+                &[
+                    (LockKind::Dataset, "tank", LockMode::Sh),
+                    (LockKind::Project, "web", LockMode::Ex),
+                    (LockKind::Dataset, &long, LockMode::Ex),
+                ],
+                0,
+            ),
+            77,
+        )
+        .unwrap();
+    let _other = take(&fx.other(), &keys(&[(&dataset("tank"), LockMode::Sh)])).unwrap();
+    let want = vec![
+        (LockKind::Project, "web".to_string(), LockMode::Ex),
+        (LockKind::Dataset, "tank".into(), LockMode::Sh),
+        (LockKind::Dataset, "tank".into(), LockMode::Sh),
+        (LockKind::Dataset, long.clone(), LockMode::Ex),
+    ];
+
+    // 4 threads x 40 held rows: well over 4096 bytes of /proc/locks.
+    let churn = Churn::start(fx.root.path(), 4, 40, 80);
+    let started = Instant::now();
+    for n in 0..400 {
+        let all = l.status(&LockStatusParams::default()).unwrap();
+        let got: Vec<_> = all
+            .iter()
+            .map(|h| (h.key.kind, h.key.name.clone(), h.mode))
+            .collect();
+        assert_eq!(
+            got,
+            want,
+            "status call {n} (after {:?}) differs; full status: {all:#?}",
+            started.elapsed()
+        );
+        assert!(
+            all.iter().all(|h| h.pid == own_pid()
+                && h.peer_uid == Some(77)
+                && h.holder == Some(holder("test.session"))),
+            "status call {n}: pid, peer_uid or holder wrong; full status: {all:#?}"
+        );
+    }
+    drop(churn);
+}
+
 #[test]
 fn status_is_empty_when_nothing_is_held() {
     let Some(fx) = Fx::new() else { return };
