@@ -145,7 +145,7 @@ mod value;
 pub use error::{EmitError, Error, ParseError};
 pub use mapping::{Entry, IntoIter, Iter, IterMut, Keys, Mapping, Values, ValuesMut};
 pub use number::Number;
-pub use scan::{Rules, Summary};
+pub use scan::{Rules, Summary, TagSite};
 pub use ser::to_string;
 pub use value::{Index, Sequence, Value};
 

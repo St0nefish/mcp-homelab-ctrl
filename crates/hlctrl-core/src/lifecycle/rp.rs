@@ -8,7 +8,7 @@
 //! hand"). The result must parse to exactly the original plus (or minus)
 //! the declaration and the attachment, or nothing is written.
 
-use serde_yaml_ng::{Mapping, Value};
+use hlctrl_priv::yaml::{Mapping, Value};
 
 use crate::error::{HlError, Result};
 use crate::files::yaml_edit::{self, Change, Doc, Form, Mismatch, check_layout, render, spaces};
@@ -63,7 +63,7 @@ fn parse(text: &str) -> Result<Value> {
     if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
         return Err(by_hand(at));
     }
-    serde_yaml_ng::from_str(text).map_err(|e| by_hand(format!("it does not parse ({e})")))
+    hlctrl_priv::yaml::value(text).map_err(|e| by_hand(format!("it does not parse ({e})")))
 }
 
 /// Whether the top-level `networks` declares `net` (by key or `name:`).
@@ -239,8 +239,8 @@ fn attach(doc: &Doc<'_>, svc: &Svc, net: &str) -> Result<Change> {
     }
 }
 
-fn verify(after: &str, expected: &Value) -> Result<()> {
-    match yaml_edit::verify(after, expected) {
+fn verify(before: &str, after: &str, expected: &Value) -> Result<()> {
+    match yaml_edit::verify(before, after, expected) {
         Ok(()) => Ok(()),
         Err(Mismatch::Unparsable(e)) => {
             Err(by_hand(format!("the edited file would not parse ({e})")))
@@ -318,7 +318,7 @@ pub fn plan_add(before: &str, service: &str, slug: &str) -> Result<Option<RpEdit
     }
     let _ = svc.line;
     let after = render(&doc, changes);
-    verify(&after, &expected)?;
+    verify(doc.text(), &after, &expected)?;
     Ok(Some(RpEdit {
         after,
         warnings: Vec::new(),
@@ -425,7 +425,7 @@ pub fn plan_remove(before: &str, service: &str, slug: &str) -> Result<Option<RpE
         }
     }
     let after = render(&doc, changes);
-    verify(&after, &expected)?;
+    verify(doc.text(), &after, &expected)?;
     Ok(Some(RpEdit { after, warnings }))
 }
 
@@ -590,14 +590,17 @@ networks:
 
     #[test]
     fn a_tagged_networks_value_is_not_a_list_or_a_mapping() {
-        // characterized: a custom tag (`!reset`, `!override`) makes the value
-        // neither null, a list nor a mapping, so the edit is refused.
+        // characterized: a custom tag (`!reset`, `!override`) on the networks
+        // value makes the edit refused.
+        // characterized (serde-saphyr): the value is read as the list it holds,
+        // and the text check refuses the tagged key line (it is not block
+        // style), where the tagged value was "neither a list nor a mapping".
         for tag in ["!reset", "!override", "!custom"] {
             let before = format!(
                 "services:\n  traefik:\n    image: t\n    networks: {tag}\n      - net-a\n"
             );
             let e = why(&before, "traefik");
-            assert!(e.contains("neither a list nor a mapping"), "{tag}: {e}");
+            assert!(e.contains("not in block style"), "{tag}: {e}");
         }
     }
 

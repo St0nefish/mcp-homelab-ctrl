@@ -114,7 +114,7 @@ impl ComposeText {
             return None;
         }
         Some(self.files.iter().filter(|f| !f.included).any(|f| {
-            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&f.text)
+            hlctrl_priv::yaml::value(&f.text)
                 .ok()
                 .and_then(|v| v.get("name").and_then(|n| n.as_str().map(str::to_string)))
                 .is_some()
@@ -220,7 +220,7 @@ async fn read_raw(
     )
     .await?;
     let read = crate::files::read::read_file(ctx.runner.as_ref(), &resolved).await?;
-    if let Err(e) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&read.content) {
+    if let Err(e) = hlctrl_priv::yaml::value(&read.content) {
         return Err(HlError::ValidationFailed {
             message: format!("{path} is not YAML: {e}"),
         });

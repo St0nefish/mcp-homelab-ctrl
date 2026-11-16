@@ -778,7 +778,7 @@ mod tests {
     /// The scaffold, as compose would render it (the template is explicit:
     /// every network named, nothing interpolated).
     fn sources(text: &str) -> StandardsSources {
-        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).unwrap();
+        let yaml: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(text).unwrap();
         StandardsSources {
             project_dir: "/srv/app".into(),
             files: vec![StandardsFile {
@@ -825,9 +825,9 @@ mod tests {
         };
         let mut text = String::from("services:\n");
         render_service(&mut text, &s, &layout).unwrap();
-        let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
         let web = &y["services"]["web"];
-        let compose_reads = |v: &serde_yaml_ng::Value| {
+        let compose_reads = |v: &hlctrl_priv::yaml::Value| {
             let raw = v.as_str().unwrap();
             assert!(
                 crate::lifecycle::service::interpolated_vars(raw).is_empty(),
@@ -857,7 +857,7 @@ mod tests {
         s.environment.insert("PW".into(), "pa$word".into());
         s.healthcheck = Some(HealthcheckTest::Shell("test \"$X\" = 1".into()));
         let text = compose("app", None, None, &[s]).unwrap();
-        let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
         let web = &y["services"]["web"];
         assert_eq!(web["environment"]["PW"].as_str(), Some("pa$$word"));
         assert_eq!(
@@ -944,10 +944,10 @@ mod tests {
             "{text}"
         );
         // It parses as the compose it says it is.
-        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let v: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
         assert_eq!(
             v["services"]["worker"]["labels"][TEMPORARY_LABEL],
-            serde_yaml_ng::Value::String("true".into())
+            hlctrl_priv::yaml::Value::String("true".into())
         );
     }
 
@@ -967,7 +967,7 @@ mod tests {
             },
         ];
         let text = compose("app", None, None, std::slice::from_ref(&s)).unwrap();
-        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let v: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
         let vols = v["services"]["web"]["volumes"].as_sequence().unwrap();
         assert_eq!(vols[0]["type"].as_str(), Some("volume"));
         assert_eq!(vols[1]["source"].as_str(), Some("/srv/media"));

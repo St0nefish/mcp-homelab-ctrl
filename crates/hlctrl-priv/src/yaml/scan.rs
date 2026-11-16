@@ -422,6 +422,181 @@ fn scalar_key(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> (char, Stri
     string()
 }
 
+/// A node of a text that carries a tag other than a core-schema one
+/// ([`tag_sites`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TagSite {
+    /// Where the node is: each step from the root is a mapping key (its
+    /// kind and text as [`duplicate_key`] compares keys: `s"a"`, `i"1"`) or
+    /// a sequence index (`[0]`). A tag on a key itself ends with `?`.
+    pub path: Vec<String>,
+    /// The tag as written (`!reset`).
+    pub tag: String,
+}
+
+impl TagSite {
+    /// Whether `value` has a node at this site's path (for a tag on a key,
+    /// whether it has the key).
+    pub fn exists_in(&self, value: &super::Value) -> bool {
+        use super::Value;
+        let mut node = value;
+        for step in &self.path {
+            if step == "?" {
+                return true;
+            }
+            let index = step
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .and_then(|s| s.parse::<usize>().ok());
+            let next = match (node, index) {
+                (Value::Sequence(items), Some(i)) => items.get(i),
+                (Value::Mapping(m), None) => m
+                    .iter()
+                    .find(|(k, _)| key_step(k).as_deref() == Some(step.as_str()))
+                    .map(|(_, v)| v),
+                _ => None,
+            };
+            match next {
+                Some(v) => node = v,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// The path step of a scalar mapping key, as [`tag_sites`] writes it from
+/// the text (`None` for a collection key).
+fn key_step(key: &super::Value) -> Option<String> {
+    use super::Value;
+    let (kind, text) = match key {
+        Value::Null => ('n', "null".to_owned()),
+        Value::Bool(b) => ('b', b.to_string()),
+        Value::String(s) => ('s', s.clone()),
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => ('i', i.to_string()),
+            (None, Some(u)) => ('i', u.to_string()),
+            (None, None) => ('f', n.to_string()),
+        },
+        Value::Sequence(_) | Value::Mapping(_) => return None,
+    };
+    Some(format!("{kind}{text:?}"))
+}
+
+/// Every node of `text` with a tag other than a core-schema one, in document
+/// order. The document model drops tags ([`super`], "Tags"), so a writer
+/// that edits a text and checks the result against a [`super::Value`] uses
+/// this to check that the edit kept every tag where it was. Nodes inside a
+/// collection used as a mapping key are not visited.
+///
+/// A syntax error ends the walk (the parse that follows reports it).
+pub fn tag_sites(text: &str) -> Vec<TagSite> {
+    enum Frame {
+        Mapping {
+            step: Option<String>,
+            at_key: bool,
+            key: String,
+        },
+        Sequence {
+            step: Option<String>,
+            next: usize,
+        },
+    }
+    fn path(stack: &[Frame], last: Option<String>) -> Vec<String> {
+        stack
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Mapping { step, .. } | Frame::Sequence { step, .. } => step.clone(),
+            })
+            .chain(last)
+            .collect()
+    }
+    let custom = |tag: &Option<std::borrow::Cow<'_, Tag>>| {
+        tag.as_ref()
+            .filter(|t| !t.is_yaml_core_schema())
+            .map(|t| format!("{}{}", t.original_handle(), t.suffix()))
+    };
+    let mut sites = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    // The depth inside a collection used as a key, whose nodes are skipped.
+    let mut skip = 0usize;
+    for item in Parser::new_from_str(text) {
+        let Ok((event, _)) = item else { break };
+        if skip > 0 {
+            match event {
+                Event::SequenceStart(..) | Event::MappingStart(..) => skip += 1,
+                Event::SequenceEnd | Event::MappingEnd => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        let (tag, collection) = match &event {
+            Event::Scalar(_, _, _, tag) => (custom(tag), false),
+            Event::SequenceStart(_, _, tag) | Event::MappingStart(_, _, tag) => (custom(tag), true),
+            Event::Alias(_) => (None, false),
+            Event::SequenceEnd | Event::MappingEnd => {
+                stack.pop();
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(Frame::Mapping {
+            at_key: at_key @ true,
+            key,
+            ..
+        }) = stack.last_mut()
+        {
+            *at_key = false;
+            *key = match &event {
+                Event::Scalar(value, style, _, t) => {
+                    let (kind, text) = scalar_key(value, *style, t.as_deref());
+                    format!("{kind}{text:?}")
+                }
+                Event::Alias(id) => format!("*{id}"),
+                _ => "{}".to_owned(),
+            };
+            let key = key.clone();
+            if let Some(tag) = tag {
+                let mut p = path(&stack, Some(key));
+                p.push("?".to_owned());
+                sites.push(TagSite { path: p, tag });
+            }
+            if collection {
+                skip = 1;
+            }
+            continue;
+        }
+        // The step from the parent to this node; `None` for the root.
+        let step = match stack.last_mut() {
+            Some(Frame::Mapping { at_key, key, .. }) => {
+                *at_key = true;
+                Some(key.clone())
+            }
+            Some(Frame::Sequence { next, .. }) => {
+                *next += 1;
+                Some(format!("[{}]", *next - 1))
+            }
+            None => None,
+        };
+        if let Some(tag) = tag {
+            sites.push(TagSite {
+                path: path(&stack, step.clone()),
+                tag,
+            });
+        }
+        match event {
+            Event::SequenceStart(..) => stack.push(Frame::Sequence { step, next: 0 }),
+            Event::MappingStart(..) => stack.push(Frame::Mapping {
+                step,
+                at_key: true,
+                key: String::new(),
+            }),
+            _ => {}
+        }
+    }
+    sites
+}
+
 /// `(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?` without its sign, with a
 /// `.` or an exponent (an integer spelling is not a float).
 fn is_float_spelling(s: &str) -> bool {

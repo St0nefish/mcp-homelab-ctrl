@@ -50,9 +50,9 @@ use hlctrl_priv::proto::fs_ops::{
 use hlctrl_priv::proto::role::{CallerKind, Role};
 use hlctrl_priv::proto::types::{Kind, PathRef, ProjectName, RelPath, ServiceName};
 use hlctrl_priv::proto::zfs_ops::{ZfsResolvePath, ZfsResolvePathParams};
+use hlctrl_priv::yaml::Value as Yaml;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_yaml_ng::Value as Yaml;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
@@ -209,8 +209,10 @@ impl ServiceDef {
     ///
     /// `InvalidInput` naming what did not parse.
     pub fn parse(text: &str) -> Result<Self> {
-        serde_yaml_ng::from_str(text).map_err(|e| HlError::InvalidInput {
-            message: format!("the service definition does not parse: {e}"),
+        hlctrl_priv::yaml::from_str(text, hlctrl_priv::yaml::Profile::Config).map_err(|e| {
+            HlError::InvalidInput {
+                message: format!("the service definition does not parse: {e}"),
+            }
         })
     }
 
@@ -281,7 +283,7 @@ impl RenderedProject {
     fn raw(&self) -> Vec<Yaml> {
         self.files
             .iter()
-            .filter_map(|(_, t, _)| serde_yaml_ng::from_str::<Yaml>(t).ok())
+            .filter_map(|(_, t, _)| hlctrl_priv::yaml::value(t).ok())
             .collect()
     }
 }
@@ -370,7 +372,7 @@ pub(crate) fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
         return Err(edit_by_hand(path, at));
     }
     check_layout(&Doc::new(text)).map_err(|why| edit_by_hand(path, why))?;
-    serde_yaml_ng::from_str(text)
+    hlctrl_priv::yaml::value(text)
         .map_err(|e| edit_by_hand(path, format!("it does not parse ({e})")))
 }
 
@@ -573,7 +575,7 @@ pub fn interpolated_vars(text: &str) -> BTreeSet<String> {
 }
 
 fn yaml_text(v: &Yaml) -> String {
-    serde_yaml_ng::to_string(v).unwrap_or_default()
+    hlctrl_priv::yaml::to_string(v).unwrap_or_default()
 }
 
 /// A path a compose file names, absolute: `${PROJECT_BASE_PATH}` from the
@@ -691,7 +693,7 @@ fn named_of(p: &RenderedProject, service: &str, def: &Value, raw: &[Yaml]) -> Na
 /// The file a top-level secret or config (`section`) is read from.
 fn source_file(p: &RenderedProject, section: &str, name: &str) -> Option<String> {
     p.files.iter().find_map(|(_, text, base)| {
-        let y: Yaml = serde_yaml_ng::from_str(text).ok()?;
+        let y: Yaml = hlctrl_priv::yaml::value(text).ok()?;
         let f = y
             .get(section)?
             .get(name)?
@@ -866,7 +868,7 @@ impl Block {
     /// The block of `key` from `lines` (indent 0, 2-space steps).
     fn new(key: &str, lines: Vec<String>, file: &str) -> Result<Self> {
         let text = lines.join("\n") + "\n";
-        let parsed: Yaml = serde_yaml_ng::from_str(&text)
+        let parsed: Yaml = hlctrl_priv::yaml::value(&text)
             .map_err(|e| edit_by_hand(file, format!("the new block does not parse ({e})")))?;
         let value = parsed
             .get(key)
@@ -1011,7 +1013,7 @@ fn edit(
         }
     }
     let after = render(&doc, changes);
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => Ok(after),
         Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
             file,
@@ -1509,7 +1511,7 @@ fn copied_block(file: &str, key: &str, def: &Yaml) -> Result<Block> {
         Yaml::Null => vec![format!("{key}: {{}}")],
         Yaml::Mapping(m) if m.is_empty() => vec![format!("{key}: {{}}")],
         Yaml::Mapping(_) => {
-            let body = serde_yaml_ng::to_string(def).map_err(|e| {
+            let body = hlctrl_priv::yaml::to_string(def).map_err(|e| {
                 edit_by_hand(
                     file,
                     format!("the declaration of {key} does not render ({e})"),
@@ -1602,7 +1604,7 @@ fn add_include(file: &str, before: &str, parsed: &Yaml, item: &str) -> Result<St
     .ok_or_else(|| edit_by_hand(file, "the top-level `include` is not a sequence"))?;
     seq.push(Yaml::String(item.to_string()));
     let after = render(&doc, vec![change]);
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => Ok(after),
         Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
             file,
@@ -2807,8 +2809,8 @@ fn remove_keys(
     let after = render(&doc, changes);
     // A file left with no key parses to null, not to an empty mapping.
     let emptied = expected.as_mapping().is_some_and(|m| m.is_empty())
-        && serde_yaml_ng::from_str::<Yaml>(&after).is_ok_and(|v| v.is_null());
-    match yaml_edit::verify(&after, &expected) {
+        && hlctrl_priv::yaml::value(&after).is_ok_and(|v| v.is_null());
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => Ok((after, expected, warnings)),
         Err(_) if emptied => Ok((after, expected, warnings)),
         Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
@@ -3029,7 +3031,7 @@ pub async fn plan_remove(
         .rendered
         .files
         .iter()
-        .filter_map(|(path, t, _)| Some((path.clone(), serde_yaml_ng::from_str(t).ok()?)))
+        .filter_map(|(path, t, _)| Some((path.clone(), hlctrl_priv::yaml::value(t).ok()?)))
         .collect();
     let declared = |section: &str, key: &str| {
         raw.iter()
@@ -4674,7 +4676,7 @@ mod tests {
     use super::*;
 
     fn rendered(text: &str) -> RenderedProject {
-        let y: Yaml = serde_yaml_ng::from_str(text).unwrap();
+        let y: Yaml = hlctrl_priv::yaml::value(text).unwrap();
         RenderedProject {
             dir: "/srv/app".into(),
             render: serde_json::to_value(y).unwrap(),
@@ -4756,7 +4758,7 @@ mod tests {
     fn the_edit_keeps_comments_and_follows_the_files_indent() {
         let before = "# head\nname: app\nservices:\n    web:   # the web\n        image: nginx\n\n\
                       # tail comment\nnetworks:\n    a:\n        name: a\n";
-        let parsed: Yaml = serde_yaml_ng::from_str(before).unwrap();
+        let parsed: Yaml = hlctrl_priv::yaml::value(before).unwrap();
         let net = Block::new("b", vec!["b:".into(), "  name: b".into()], "f").unwrap();
         let vol = Block::new("v", vec!["v: {}".into()], "f").unwrap();
         let after = edit(
@@ -4783,7 +4785,7 @@ mod tests {
     #[test]
     fn flow_style_anchors_and_tabs_are_edited_by_hand() {
         let refuse = |before: &str| {
-            let parsed: Yaml = serde_yaml_ng::from_str(before).unwrap_or_default();
+            let parsed: Yaml = hlctrl_priv::yaml::value(before).unwrap_or_default();
             let e = edit("f", before, &parsed, &svc_block("api"), &[]).unwrap_err();
             assert_eq!(
                 crate::error::envelope(&e)["rule"],
@@ -4793,7 +4795,7 @@ mod tests {
         };
         refuse("services: {web: {image: x}}\n");
         let parsed: Yaml =
-            serde_yaml_ng::from_str("services:\n  web:\n    image: x\nnetworks: {a: {}}\n")
+            hlctrl_priv::yaml::value("services:\n  web:\n    image: x\nnetworks: {a: {}}\n")
                 .unwrap();
         let net = Block::new("b", vec!["b: {}".into()], "f").unwrap();
         let e = edit(
@@ -4812,7 +4814,7 @@ mod tests {
     // ── YAML characterization: block text spliced into files ─────────────────
 
     fn yaml(text: &str) -> Yaml {
-        serde_yaml_ng::from_str(text).unwrap()
+        hlctrl_priv::yaml::value(text).unwrap()
     }
 
     #[test]
@@ -4832,10 +4834,12 @@ mod tests {
                 "  ipam:",
                 "    config:",
                 "    - subnet: 10.0.0.0/24",
-                "      gateway: 10.0.0.1",
+                // characterized (serde-saphyr): a dotted number, `1` and the
+                // YAML 1.1 boolean `on` are double-quoted.
+                "      gateway: \"10.0.0.1\"",
                 "  labels:",
-                "    a: '1'",
-                "    b: on",
+                "    a: \"1\"",
+                "    b: \"on\"",
                 "  internal: true",
             ]
         );
@@ -4884,20 +4888,21 @@ mod tests {
             "a: 'on'\nb: 'yes'\nc: '0644'\nd: '1.0'\ne: 'null'\nf: 'true'\ng: ''\nh: 'a: b'\ni: ' x'\nj: 7\nk: 1.5\nl: false\nm: null\n",
         );
         let b = copied_block("f", "n", &def).unwrap();
-        // characterized: `on` and `yes` stay plain; the others are single-quoted.
+        // characterized (serde-saphyr): every one is double-quoted, `on` and
+        // `yes` included (they were plain).
         assert_eq!(
             b.lines,
             [
                 "n:",
-                "  a: on",
-                "  b: yes",
-                "  c: '0644'",
-                "  d: '1.0'",
-                "  e: 'null'",
-                "  f: 'true'",
-                "  g: ''",
-                "  h: 'a: b'",
-                "  i: ' x'",
+                "  a: \"on\"",
+                "  b: \"yes\"",
+                "  c: \"0644\"",
+                "  d: \"1.0\"",
+                "  e: \"null\"",
+                "  f: \"true\"",
+                "  g: \"\"",
+                "  h: \"a: b\"",
+                "  i: \" x\"",
                 "  j: 7",
                 "  k: 1.5",
                 "  l: false",
@@ -4911,10 +4916,20 @@ mod tests {
     fn copied_block_keeps_key_order_and_empty_collections() {
         let def = yaml("z: 1\na: {}\nm: []\nb:\n  y: {}\n");
         let b = copied_block("f", "n", &def).unwrap();
+        // characterized (serde-saphyr): the key `y` (a YAML 1.1 boolean) is
+        // quoted.
         assert_eq!(
             b.lines,
-            ["n:", "  z: 1", "  a: {}", "  m: []", "  b:", "    y: {}"]
+            [
+                "n:",
+                "  z: 1",
+                "  a: {}",
+                "  m: []",
+                "  b:",
+                "    \"y\": {}"
+            ]
         );
+        assert_eq!(b.value, def);
     }
 
     #[test]
@@ -4930,10 +4945,13 @@ mod tests {
         let def = yaml(
             "image: nginx:latest\nports:\n  - \"80:80\"\ncommand: [\"sh\", \"-c\", \"echo hi\"]\nenvironment:\n  A: b\n  N: 1\n  F: false\nhealthcheck:\n  test: [\"CMD\", \"true\"]\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: \"0644\"\nenabled: \"true\"\nversion: \"1.0\"\nnote: \"null\"\n",
         );
+        // characterized (serde-saphyr): double quotes, and the key `N` (a YAML
+        // 1.1 boolean) is quoted.
         assert_eq!(
             yaml_text(&def),
-            "image: nginx:latest\nports:\n- 80:80\ncommand:\n- sh\n- -c\n- echo hi\nenvironment:\n  A: b\n  N: 1\n  F: false\nhealthcheck:\n  test:\n  - CMD\n  - 'true'\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: '0644'\nenabled: 'true'\nversion: '1.0'\nnote: 'null'\n"
+            "image: nginx:latest\nports:\n- 80:80\ncommand:\n- sh\n- -c\n- echo hi\nenvironment:\n  A: b\n  \"N\": 1\n  F: false\nhealthcheck:\n  test:\n  - CMD\n  - \"true\"\n  interval: 30s\ndeploy: {}\nlabels: []\nmode: \"0644\"\nenabled: \"true\"\nversion: \"1.0\"\nnote: \"null\"\n"
         );
+        assert_eq!(yaml(&yaml_text(&def)), def);
     }
 
     #[test]
@@ -5100,13 +5118,20 @@ mod tests {
 
     #[test]
     fn service_def_booleans_are_strict() {
-        for b in ["yes", "'true'", "1", "on", "~"] {
+        for b in ["yes", "1", "on", "~"] {
             let r = ServiceDef::parse(&format!(
                 "service: {{name: web, image: nginx, healthcheck: 'true'}}\nstart: {b}\n"
             ));
             // characterized: only `true` and `false` are booleans; a null is refused too.
             assert!(r.is_err(), "start: {b}");
         }
+        // characterized (serde-saphyr): a typed boolean ignores quoting, so a
+        // quoted `'true'` is `true`, where it was refused.
+        let d = ServiceDef::parse(
+            "service: {name: web, image: nginx, healthcheck: 'true'}\nstart: 'true'\n",
+        )
+        .unwrap();
+        assert!(d.start);
         let d = ServiceDef::parse(
             "service: {name: web, image: nginx, healthcheck: 'true'}\nstart: false\nfragment: true\n",
         )

@@ -825,30 +825,91 @@ pub struct LokiSection {
     url: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawLokiSection {
-    url: String,
+impl<'de> Deserialize<'de> for LokiSection {
+    /// Read by a visitor that never hands a scalar to serde's own "invalid
+    /// type" message, which quotes the value it was given: for `loki: <url>`
+    /// that value is the URL. A refusal names the rule and the keys, never a
+    /// value.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(SectionVisitor)
+    }
 }
 
-impl<'de> Deserialize<'de> for LokiSection {
-    /// Read through a YAML value first, so that a refusal names the rule and
-    /// the keys, never a value: the parser's own "invalid type" message
-    /// quotes a string it was handed, which for `loki: <url>` is the URL.
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+/// The visitor of [`LokiSection`]: a mapping with the one key `url`;
+/// anything else is refused without its text.
+struct SectionVisitor;
+
+fn not_a_mapping<E: serde::de::Error>() -> E {
+    E::custom(format!("{SECTION_KEY} must be a mapping with a `url` key"))
+}
+
+/// Every scalar visit refuses the same way, quoting nothing.
+macro_rules! refuse_scalar {
+    ($($name:ident: $ty:ty),* $(,)?) => {
+        $(fn $name<E: serde::de::Error>(self, _: $ty) -> std::result::Result<Self::Value, E> {
+            Err(not_a_mapping())
+        })*
+    };
+}
+
+impl<'de> serde::de::Visitor<'de> for SectionVisitor {
+    type Value = LokiSection;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a mapping with a `url` key")
+    }
+
+    refuse_scalar!(
+        visit_bool: bool,
+        visit_i64: i64,
+        visit_u64: u64,
+        visit_i128: i128,
+        visit_u128: u128,
+        visit_f64: f64,
+        visit_str: &str,
+        visit_bytes: &[u8],
+    );
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Err(not_a_mapping())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        _: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        Err(not_a_mapping())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
         use serde::de::Error;
-        let value = serde_yaml_ng::Value::deserialize(d)?;
-        if !value.is_mapping() {
-            return Err(D::Error::custom(format!(
-                "{SECTION_KEY} must be a mapping with a `url` key"
-            )));
+        let mut url: Option<String> = None;
+        // A key is the file's structure, not a value: naming an unknown one
+        // is what a `deny_unknown_fields` refusal does.
+        while let Some(key) = map.next_key::<String>()? {
+            if key != "url" {
+                return Err(A::Error::custom(format!(
+                    "{SECTION_KEY}: unknown field `{key}`, expected `url`"
+                )));
+            }
+            if url.is_some() {
+                return Err(A::Error::custom(format!(
+                    "{SECTION_KEY}: duplicate field `url`"
+                )));
+            }
+            // The YAML layer's type error names what it expected, never the
+            // value found.
+            let value = map
+                .next_value::<String>()
+                .map_err(|e| A::Error::custom(format!("{SECTION_KEY}: {e}")))?;
+            url = Some(value);
         }
-        let raw: RawLokiSection = serde_yaml_ng::from_value(value).map_err(|e| {
-            // A field's name or a type mismatch on `url`; the latter quotes
-            // only non-string values, which are no URL.
-            D::Error::custom(format!("{SECTION_KEY}: {e}"))
-        })?;
-        Self::new(&raw.url).map_err(D::Error::custom)
+        let url =
+            url.ok_or_else(|| A::Error::custom(format!("{SECTION_KEY}: missing field `url`")))?;
+        LokiSection::new(&url).map_err(A::Error::custom)
     }
 }
 
@@ -879,11 +940,7 @@ pub enum SectionError {
     DuplicateKey(String),
     /// Not YAML, or an invalid `loki` section.
     #[error(transparent)]
-    Yaml(#[from] serde_yaml_ng::Error),
-    /// Not YAML, as the shared duplicate-key pre-pass
-    /// (`hlctrl_priv::yaml_guard`) reads it.
-    #[error(transparent)]
-    Guard(hlctrl_priv::yaml::Error),
+    Yaml(#[from] hlctrl_priv::yaml::Error),
 }
 
 impl LokiSection {
@@ -937,12 +994,13 @@ impl LokiSection {
             return Err(SectionError::Anchor(at));
         }
         hlctrl_priv::yaml_guard::check_duplicate_keys(text).map_err(|e| match e {
-            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Guard(e),
+            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Yaml(e),
             hlctrl_priv::yaml_guard::KeyCheckError::Duplicate { key } => {
                 SectionError::DuplicateKey(key)
             }
         })?;
-        let only: Option<LokiOnly> = serde_yaml_ng::from_str(text)?;
+        let only: Option<LokiOnly> =
+            hlctrl_priv::yaml::from_str_opt(text, hlctrl_priv::yaml::Profile::Config)?;
         Ok(only.unwrap_or_default().loki)
     }
 
@@ -2338,13 +2396,10 @@ mod tests {
     fn section_text_that_is_not_a_mapping_at_the_root_is_refused() {
         let read = LokiSection::from_server_yaml;
         // characterized: a list or a scalar document is not a `LokiOnly`.
-        // A syntax error is the duplicate-key pre-pass's refusal (`Guard`).
+        // A syntax error is the duplicate-key pre-pass's refusal, a `Yaml` error too.
         for text in ["- a\n- b\n", "just a string\n", "42\n", "[\n"] {
             let e = read(text).expect_err(text);
-            assert!(
-                matches!(e, SectionError::Yaml(_) | SectionError::Guard(_)),
-                "{text}: {e:?}"
-            );
+            assert!(matches!(e, SectionError::Yaml(_)), "{text}: {e:?}");
         }
     }
 
@@ -2361,15 +2416,15 @@ mod tests {
     }
 
     #[test]
-    fn section_a_merge_key_is_not_an_alias_but_is_an_ordinary_key() {
+    fn section_a_merge_key_is_refused() {
         // characterized: `<<` with an inline mapping holds no anchor or alias, so
-        // it passes the guard; in the `loki` mapping it is an unknown field.
+        // it passes the guard.
+        // characterized (serde-saphyr): server.yaml is read as a configuration
+        // file, where a merge key is refused as such; it was an unknown field
+        // of the `loki` mapping. Refused either way.
         let e =
             LokiSection::from_server_yaml("loki:\n  <<: {url: http://loki:3100}\n").unwrap_err();
-        assert!(
-            e.to_string().contains("unknown field") || e.to_string().contains("missing field"),
-            "{e}"
-        );
+        assert!(e.to_string().contains("merge key"), "{e}");
     }
 
     /// A repeated `loki:` key is refused as a duplicate, exactly as the

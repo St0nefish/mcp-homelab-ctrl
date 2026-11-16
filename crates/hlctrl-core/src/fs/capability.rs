@@ -292,16 +292,28 @@ mod tests {
         ] {
             assert_eq!(fs.to_string(), s);
             assert_eq!(serde_json::to_value(fs).unwrap(), s);
-            assert_eq!(serde_yaml_ng::from_str::<Filesystem>(s).unwrap(), fs);
+            assert_eq!(
+                hlctrl_priv::yaml::from_str::<Filesystem>(s, hlctrl_priv::yaml::Profile::Config)
+                    .unwrap(),
+                fs
+            );
         }
-        assert!(serde_yaml_ng::from_str::<Filesystem>("zsf").is_err());
-        assert!(serde_yaml_ng::from_str::<Filesystem>("plain").is_err());
+        assert!(
+            hlctrl_priv::yaml::from_str::<Filesystem>("zsf", hlctrl_priv::yaml::Profile::Config)
+                .is_err()
+        );
+        assert!(
+            hlctrl_priv::yaml::from_str::<Filesystem>("plain", hlctrl_priv::yaml::Profile::Config)
+                .is_err()
+        );
         assert_eq!(Filesystem::default(), Filesystem::Directory);
     }
 
     #[test]
     fn filesystem_reads_a_quoted_or_bare_name_and_refuses_every_other_scalar() {
-        let read = serde_yaml_ng::from_str::<Filesystem>;
+        let read = |s: &str| {
+            hlctrl_priv::yaml::from_str::<Filesystem>(s, hlctrl_priv::yaml::Profile::Config)
+        };
         for ok in ["zfs", "'zfs'", "\"btrfs\"", "directory"] {
             assert!(read(ok).is_ok(), "{ok}");
         }

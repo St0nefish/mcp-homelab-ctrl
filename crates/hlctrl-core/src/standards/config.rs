@@ -483,11 +483,7 @@ pub enum SectionError {
     #[error("duplicate map key `{0}`")]
     DuplicateKey(String),
     #[error(transparent)]
-    Yaml(#[from] serde_yaml_ng::Error),
-    /// Not YAML, as the shared duplicate-key pre-pass
-    /// (`hlctrl_priv::yaml_guard`) reads it.
-    #[error(transparent)]
-    Guard(hlctrl_priv::yaml::Error),
+    Yaml(#[from] hlctrl_priv::yaml::Error),
 }
 
 #[derive(Deserialize, Default)]
@@ -511,12 +507,13 @@ impl StandardsConfig {
             return Err(SectionError::Anchor(at));
         }
         hlctrl_priv::yaml_guard::check_duplicate_keys(text).map_err(|e| match e {
-            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Guard(e),
+            hlctrl_priv::yaml_guard::KeyCheckError::Parse(e) => SectionError::Yaml(e),
             hlctrl_priv::yaml_guard::KeyCheckError::Duplicate { key } => {
                 SectionError::DuplicateKey(key)
             }
         })?;
-        let only: Option<StandardsOnly> = serde_yaml_ng::from_str(text)?;
+        let only: Option<StandardsOnly> =
+            hlctrl_priv::yaml::from_str_opt(text, hlctrl_priv::yaml::Profile::Config)?;
         Ok(only.unwrap_or_default().standards)
     }
 
@@ -752,13 +749,10 @@ standards:
 
     #[test]
     fn a_document_that_is_not_a_mapping_is_refused() {
-        // A syntax error is the duplicate-key pre-pass's refusal (`Guard`).
+        // A syntax error is the duplicate-key pre-pass's refusal, a `Yaml` error too.
         for text in ["- a\n- b\n", "just text\n", "42\n", "standards: [\n"] {
             let e = StandardsConfig::from_server_yaml(text).expect_err(text);
-            assert!(
-                matches!(e, SectionError::Yaml(_) | SectionError::Guard(_)),
-                "{text:?}: {e:?}"
-            );
+            assert!(matches!(e, SectionError::Yaml(_)), "{text:?}: {e:?}");
         }
     }
 
@@ -824,20 +818,18 @@ standards:
     }
 
     #[test]
-    fn a_null_where_a_string_is_wanted_reads_as_its_spelling() {
-        // characterized: serde_yaml_ng hands a plain `~` or `null` to a `String`
-        // field as that literal text, rather than refusing a null.
-        let y = format!("{HEAD}, nodes: {{a: {{datasets: {{props: {{atime: ~}}}}}}}}}}\n");
-        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
-        assert_eq!(c.node("a").datasets.unwrap().props["atime"], "~");
-        let y = format!("{HEAD}, nodes: {{a: {{replica: {{node: null, prefix: p}}}}}}}}\n");
-        let c = StandardsConfig::from_server_yaml(&y).unwrap().unwrap();
-        assert_eq!(c.node("a").replica.unwrap().node, "null");
-        let c =
-            StandardsConfig::from_server_yaml("standards: {enabled: true, traefik_project: ~}\n")
-                .unwrap()
-                .unwrap();
-        assert_eq!(c.traefik_project, "~");
+    fn a_null_where_a_string_is_wanted_is_refused() {
+        // characterized (serde-saphyr): a null into a `String` field is
+        // refused, where a plain `~` or `null` was read as that literal text
+        // (a property `atime: ~` became the value `~`).
+        for y in [
+            format!("{HEAD}, nodes: {{a: {{datasets: {{props: {{atime: ~}}}}}}}}}}\n"),
+            format!("{HEAD}, nodes: {{a: {{replica: {{node: null, prefix: p}}}}}}}}\n"),
+            "standards: {enabled: true, traefik_project: ~}\n".to_string(),
+        ] {
+            let e = StandardsConfig::from_server_yaml(&y).unwrap_err();
+            assert!(matches!(e, SectionError::Yaml(_)), "{y}: {e:?}");
+        }
     }
 
     #[test]

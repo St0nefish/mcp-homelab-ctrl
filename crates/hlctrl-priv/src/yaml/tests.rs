@@ -759,3 +759,59 @@ fn characterized_differences_from_serde_yaml_ng() {
     assert_eq!(to_string(&Value::from(1e16)).unwrap(), "1.0e+16\n");
     assert_eq!(Number::from(1e16).to_string(), "1e16");
 }
+
+#[test]
+fn tag_sites_name_each_custom_tag_by_its_path() {
+    let sites = |text: &str| -> Vec<(Vec<String>, String)> {
+        scan::tag_sites(text)
+            .into_iter()
+            .map(|s| (s.path, s.tag))
+            .collect()
+    };
+    let p = |steps: &[&str]| steps.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        sites("services:\n  web:\n    ports: !override\n      - 80\n    env: !reset []\n"),
+        [
+            (
+                p(&["s\"services\"", "s\"web\"", "s\"ports\""]),
+                "!override".to_string()
+            ),
+            (
+                p(&["s\"services\"", "s\"web\"", "s\"env\""]),
+                "!reset".to_string()
+            ),
+        ]
+    );
+    // A list item, a key, the root; core-schema tags are not listed.
+    assert_eq!(
+        sites("a: [x, !t y]\n!k b: !!str 1\n"),
+        [
+            (p(&["s\"a\"", "[1]"]), "!t".to_string()),
+            (p(&["s\"b\"", "?"]), "!k".to_string()),
+        ]
+    );
+    assert_eq!(sites("!root {a: 1}\n"), [(p(&[]), "!root".to_string())]);
+    // A key is named by its kind and text as the reader types it.
+    assert_eq!(sites("1: !t x\n")[0].0, p(&["i\"1\""]));
+    // Nodes inside a collection key are not visited; a syntax error ends
+    // the walk.
+    assert!(sites("? [!t a]\n: b\n").is_empty());
+    assert_eq!(sites("a: !t x\nb: [\n").len(), 1);
+}
+
+#[test]
+fn a_tag_site_exists_in_a_value_that_has_its_node() {
+    let site = |text: &str| scan::tag_sites(text).remove(0);
+    let ports = site("services:\n  web:\n    ports: !override [80]\n");
+    assert!(ports.exists_in(&v("services: {web: {ports: [80, 443]}}\n")));
+    assert!(!ports.exists_in(&v("services: {web: {image: x}}\n")));
+    assert!(!ports.exists_in(&v("services: [web]\n")));
+    let item = site("a: [x, !t y]\n");
+    assert!(item.exists_in(&v("a: [x, z]\n")));
+    assert!(!item.exists_in(&v("a: [x]\n")));
+    let key = site("!k b: 1\n");
+    assert!(key.exists_in(&v("b: 2\n")));
+    assert!(!key.exists_in(&v("c: 2\n")));
+    assert!(site("1: !t x\n").exists_in(&v("1: y\n")));
+    assert!(!site("1: !t x\n").exists_in(&v("'1': y\n")));
+}

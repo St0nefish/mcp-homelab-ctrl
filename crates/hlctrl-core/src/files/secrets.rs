@@ -175,7 +175,7 @@ pub fn lint_content(path: &str, content: &str) -> Vec<Finding> {
     // YAML is a superset of JSON, so one parser covers both. A file that does
     // not parse is not an error here — the lint falls back to a line scan
     // rather than refusing to report anything.
-    if let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content) {
+    if let Ok(value) = hlctrl_priv::yaml::value(content) {
         walk_yaml(&value, &mut findings);
         if !findings.is_empty() {
             return findings;
@@ -268,9 +268,9 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
+fn walk_yaml(value: &hlctrl_priv::yaml::Value, out: &mut Vec<Finding>) {
     match value {
-        serde_yaml_ng::Value::Mapping(map) => {
+        hlctrl_priv::yaml::Value::Mapping(map) => {
             for (k, v) in map {
                 if let (Some(key), Some(scalar)) = (k.as_str(), scalar_text(v)) {
                     push_finding(out, key, &scalar);
@@ -278,7 +278,7 @@ fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
                 walk_yaml(v, out);
             }
         }
-        serde_yaml_ng::Value::Sequence(items) => {
+        hlctrl_priv::yaml::Value::Sequence(items) => {
             for item in items {
                 walk_yaml(item, out);
             }
@@ -287,11 +287,11 @@ fn walk_yaml(value: &serde_yaml_ng::Value, out: &mut Vec<Finding>) {
     }
 }
 
-fn scalar_text(value: &serde_yaml_ng::Value) -> Option<String> {
+fn scalar_text(value: &hlctrl_priv::yaml::Value) -> Option<String> {
     match value {
-        serde_yaml_ng::Value::String(s) => Some(s.clone()),
-        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
-        serde_yaml_ng::Value::Bool(b) => Some(b.to_string()),
+        hlctrl_priv::yaml::Value::String(s) => Some(s.clone()),
+        hlctrl_priv::yaml::Value::Number(n) => Some(n.to_string()),
+        hlctrl_priv::yaml::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
 }

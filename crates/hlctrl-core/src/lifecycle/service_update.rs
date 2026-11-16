@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, PsFilter, RenderItem};
 use hlctrl_priv::proto::role::CallerKind;
 use hlctrl_priv::proto::types::ServiceName;
+use hlctrl_priv::yaml::Value as Yaml;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use serde_yaml_ng::Value as Yaml;
 
 use crate::approval_gate::bind_denied;
 use crate::error::{HlError, Result};
@@ -104,15 +104,17 @@ pub struct ServiceChanges {
 
 impl ServiceChanges {
     /// `text` as YAML (JSON is YAML), as `hlctrl service-update --file`
-    /// holds it.
+    /// holds it. An empty document (or a null one) is the empty change.
     ///
     /// # Errors
     ///
     /// `InvalidInput` naming what did not parse.
     pub fn parse(text: &str) -> Result<Self> {
-        serde_yaml_ng::from_str(text).map_err(|e| HlError::InvalidInput {
-            message: format!("the service change does not parse: {e}"),
-        })
+        hlctrl_priv::yaml::from_str_opt(text, hlctrl_priv::yaml::Profile::Config)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| HlError::InvalidInput {
+                message: format!("the service change does not parse: {e}"),
+            })
     }
 
     /// Whether the call asks for anything. An empty map asks for nothing.
@@ -273,7 +275,7 @@ fn probe(service: &str, c: &ServiceChanges) -> Result<(String, Yaml)> {
 }
 
 fn parse_rendered(text: &str) -> Result<Yaml> {
-    serde_yaml_ng::from_str(text).map_err(|e| invalid(format!("the rendered service: {e}")))
+    hlctrl_priv::yaml::value(text).map_err(|e| invalid(format!("the rendered service: {e}")))
 }
 
 /// The lines of one key of the rendered service block (dedented to a 2-space
@@ -839,7 +841,7 @@ pub fn apply(
                         continue;
                     }
                     let mut lines = vec![format!("{section}:")];
-                    let mut m = serde_yaml_ng::Mapping::default();
+                    let mut m = hlctrl_priv::yaml::Mapping::default();
                     for e in set {
                         lines.push(format!("  {}", e.mapping));
                         m.insert(Yaml::String(e.key.clone()), Yaml::String(e.value.clone()));
@@ -936,7 +938,7 @@ pub fn apply(
         }
     }
     let after = render(&doc, changes);
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => Ok(after),
         Err(Mismatch::Unparsable(e)) => Err(edit_by_hand(
             file,
@@ -1638,14 +1640,12 @@ mod tests {
         assert_eq!(parse("temporary: true\n").temporary, Some(true));
         assert_eq!(parse("temporary: false\n").temporary, Some(false));
         assert_eq!(parse("temporary: ~\n").temporary, None);
-        for text in [
-            "temporary: yes\n",
-            "temporary: 'true'\n",
-            "temporary: 1\n",
-            "clear_command: on\n",
-        ] {
+        for text in ["temporary: yes\n", "temporary: 1\n", "clear_command: on\n"] {
             assert!(ServiceChanges::parse(text).is_err(), "{text:?}");
         }
+        // characterized (serde-saphyr): a typed boolean ignores quoting, so a
+        // quoted `'true'` is `true`, where it was refused.
+        assert_eq!(parse("temporary: 'true'\n").temporary, Some(true));
         assert!(parse("clear_command: true\n").clear_command);
     }
 

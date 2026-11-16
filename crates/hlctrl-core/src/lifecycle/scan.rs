@@ -39,7 +39,7 @@ use hlctrl_priv::proto::ops::{MetaPolicyGet, NoParams};
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::ProjectName;
 use hlctrl_priv::proto::zfs_ops::Dataset;
-use serde_yaml_ng::Value as Yaml;
+use hlctrl_priv::yaml::Value as Yaml;
 
 use super::Dependent;
 use super::ctx::LifecycleCtx;
@@ -485,7 +485,7 @@ pub async fn external_consumers(
 /// The networks a compose file declares `external` (by `name:`, else by
 /// key), each with the line of its key when it can be placed.
 pub fn external_joins(text: &str) -> Vec<(Option<u32>, String)> {
-    let Ok(doc) = serde_yaml_ng::from_str::<Yaml>(text) else {
+    let Ok(doc) = hlctrl_priv::yaml::value(text) else {
         return Vec::new();
     };
     let Some(nets) = doc.get("networks").and_then(Yaml::as_mapping) else {

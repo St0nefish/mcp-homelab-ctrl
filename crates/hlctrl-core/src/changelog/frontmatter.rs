@@ -121,22 +121,20 @@ fn yaml_str_list(items: &[String]) -> String {
 /// *any* input survives a `render()` → `parse()` round trip.
 ///
 /// Two independent hazards exist for a naive "only escape `\` and `\"`"
-/// approach, both confirmed empirically against `serde_yaml_ng`:
+/// approach:
 ///
 /// 1. **Outright parse failure.** A raw C0 control character (other than
-///    tab) embedded unescaped in a double-quoted scalar is rejected by the
-///    YAML reader with "control characters are not allowed" — the whole
-///    frontmatter block fails to parse.
-/// 2. **Silent data loss.** YAML (per YAML 1.1, which `serde_yaml_ng`
-///    follows here) treats NEL (U+0085), LINE SEPARATOR (U+2028), and
-///    PARAGRAPH SEPARATOR (U+2029) as line-break characters even inside a
-///    double-quoted flow scalar, exactly like an embedded LF. Flow scalar
-///    line-folding then strips whitespace adjacent to that "line break" and
-///    folds it away. A raw `" \u{2028}"` (space + U+2028) round-trips back
-///    as `"\u{2028}"` — the leading space is silently dropped — and a raw
-///    `"\u{85}"` alone folds all the way down to a plain space. This is the
-///    literal mechanism behind the `tags = [" \u{2028}"]` regression: writing
-///    these characters raw, escaping only `\` and `"`, triggers it.
+///    tab) or DEL embedded unescaped in a double-quoted scalar is refused by
+///    the YAML reader ([`hlctrl_priv::yaml`]: "unexpected character") — the
+///    whole frontmatter block fails to parse.
+/// 2. **Silent data loss in a YAML 1.1 reader.** YAML 1.1 treats NEL
+///    (U+0085), LINE SEPARATOR (U+2028), and PARAGRAPH SEPARATOR (U+2029) as
+///    line-break characters even inside a double-quoted flow scalar, exactly
+///    like an embedded LF; line folding then strips whitespace adjacent to
+///    that "line break" and folds it away (a raw `" \u{2028}"` reads back as
+///    `"\u{2028}"`, a raw `"\u{85}"` as a space). This crate's reader is YAML
+///    1.2 and keeps them, but the changelog corpus is also read by other
+///    tools, so they are never written raw either.
 ///
 /// The rule is to never write either hazard class raw: every C0 control
 /// character, DEL, and the three Unicode line-break-equivalent characters
@@ -178,23 +176,28 @@ fn escape_yaml_scalar(s: &str) -> String {
 // Parse
 // ---------------------------------------------------------------------------
 
-/// Helper for `serde_yaml_ng` deserialization of the frontmatter block.
+/// Helper for the YAML deserialization of the frontmatter block. A bare
+/// `tags:` (or `nodes:`, `issues:`) is an empty list, as an absent key is,
+/// and a null `date` or `summary` (`summary:`) the empty string. Both are
+/// still required.
 #[derive(Deserialize)]
 struct RawFrontmatter {
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     date: String,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     nodes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "hlctrl_priv::yaml::null_default")]
     issues: Vec<u64>,
 }
 
 /// Parse a changelog `.md` file into a [`ChangelogEntry`].
 ///
 /// Splits the content on the first two `---` fences, parses the YAML block
-/// with `serde_yaml_ng`, and captures any text after the second fence as the
+/// with [`hlctrl_priv::yaml`], and captures any text after the second fence as the
 /// optional body.
 ///
 /// Returns `HlError::Schema { field: "frontmatter", .. }` on YAML parse errors.
@@ -315,10 +318,13 @@ pub fn parse(content: &str) -> Result<ChangelogEntry> {
     };
 
     // Parse YAML.
-    let raw: RawFrontmatter = serde_yaml_ng::from_str(yaml_block).map_err(|e| HlError::Schema {
-        field: "frontmatter".to_string(),
-        message: e.to_string(),
-    })?;
+    let raw: RawFrontmatter =
+        hlctrl_priv::yaml::from_str(yaml_block, hlctrl_priv::yaml::Profile::Config).map_err(
+            |e| HlError::Schema {
+                field: "frontmatter".to_string(),
+                message: e.to_string(),
+            },
+        )?;
 
     Ok(ChangelogEntry {
         date: raw.date,
@@ -532,8 +538,8 @@ mod tests {
     #[test]
     fn tag_with_raw_control_char_does_not_break_parsing() {
         // A raw (unescaped) C0 control character other than tab makes
-        // serde_yaml_ng reject the whole frontmatter block with
-        // "control characters are not allowed" — not just a lossy round
+        // the YAML reader refuse the whole frontmatter block with
+        // "unexpected character" — not just a lossy round
         // trip, an outright parse failure.
         let entry = ChangelogEntry {
             date: "2026-01-01".to_string(),
@@ -598,9 +604,11 @@ mod tests {
     #[test]
     fn a_null_or_scalar_summary_reads_as_its_spelling() {
         // characterized: a `String` field takes the plain scalar's own text, so
-        // `null`, `~`, numbers and booleans are strings, never errors.
-        assert_eq!(summary_of("null"), "null");
-        assert_eq!(summary_of("~"), "~");
+        // numbers and booleans are strings, never errors.
+        // characterized (serde-saphyr): a null (`null`, `~`) is the empty
+        // string, as an empty node is; a quoted `"null"` is the text.
+        assert_eq!(summary_of("null"), "");
+        assert_eq!(summary_of("~"), "");
         assert_eq!(summary_of("\"null\""), "null");
         assert_eq!(summary_of("42"), "42");
         assert_eq!(summary_of("true"), "true");
@@ -609,8 +617,10 @@ mod tests {
 
     #[test]
     fn a_collection_summary_is_refused() {
-        assert!(refused("date: d\nsummary: [a]\n").contains("summary"));
-        assert!(refused("date: d\nsummary: {a: b}\n").contains("summary"));
+        // characterized (serde-saphyr): the message names the position, not
+        // the field.
+        assert!(refused("date: d\nsummary: [a]\n").contains("line 2"));
+        assert!(refused("date: d\nsummary: {a: b}\n").contains("line 2"));
     }
 
     #[test]
@@ -651,8 +661,9 @@ mod tests {
         assert_eq!(issues("\n  - 1\n  - 2"), [1, 2]);
         assert_eq!(issues(""), Vec::<u64>::new());
         assert_eq!(issues("[]"), Vec::<u64>::new());
+        // characterized (serde-saphyr): a typed integer ignores quoting.
+        assert_eq!(issues("[\"1\"]"), [1]);
         for bad in [
-            "[\"1\"]",
             "[-1]",
             "[1.5]",
             "[1.0]",
@@ -663,34 +674,41 @@ mod tests {
             "x",
         ] {
             let m = refused(&format!("date: d\nsummary: s\nissues: {bad}\n"));
-            assert!(m.contains("issues"), "{bad}: {m}");
-            assert!(m.contains("invalid type"), "{bad}: {m}");
+            // characterized (serde-saphyr): the message names the position
+            // and what was expected, not the field.
+            assert!(m.contains("line 3"), "{bad}: {m}");
         }
     }
 
     #[test]
-    fn an_explicit_null_list_is_refused_but_an_empty_one_is_empty() {
-        // characterized: `tags:` (empty) is an empty list; `tags: ~` is refused.
+    fn a_null_list_is_empty_and_a_scalar_one_refused() {
+        // characterized: `tags:` (empty) is an empty list.
         let e = parse(&fm("date: d\nsummary: s\ntags:\nnodes:\n")).unwrap();
         assert!(e.tags.is_empty() && e.nodes.is_empty());
+        // characterized (serde-saphyr): `tags: ~` is an empty list too (a null
+        // list is its default), where it was refused.
         for key in ["tags", "nodes", "issues"] {
-            let m = refused(&format!("date: d\nsummary: s\n{key}: ~\n"));
-            assert!(m.contains(key), "{key}: {m}");
+            let e = parse(&fm(&format!("date: d\nsummary: s\n{key}: ~\n"))).unwrap();
+            assert!(e.tags.is_empty() && e.nodes.is_empty() && e.issues.is_empty());
         }
         for key in ["tags", "nodes"] {
             let m = refused(&format!("date: d\nsummary: s\n{key}: x\n"));
-            assert!(m.contains(key), "{key}: {m}");
+            assert!(m.contains("line 3"), "{key}: {m}");
         }
     }
 
     #[test]
     fn list_items_of_any_scalar_type_read_as_their_spelling() {
         let e = parse(&fm(
-            "date: d\nsummary: s\ntags: [1, true, null, 1.5, on]\nnodes: [a, \"b\", 'c']\n",
+            "date: d\nsummary: s\ntags: [1, true, 1.5, on]\nnodes: [a, \"b\", 'c']\n",
         ))
         .unwrap();
-        assert_eq!(e.tags, ["1", "true", "null", "1.5", "on"]);
+        assert_eq!(e.tags, ["1", "true", "1.5", "on"]);
         assert_eq!(e.nodes, ["a", "b", "c"]);
+        // characterized (serde-saphyr): a null item is refused, where it was
+        // the text `null`.
+        let m = refused("date: d\nsummary: s\ntags: [a, null]\n");
+        assert!(m.contains("null"), "{m}");
     }
 
     #[test]
@@ -710,19 +728,23 @@ mod tests {
     fn an_alias_is_expanded_and_a_merge_key_is_not_applied() {
         let e = parse(&fm("date: &a d\nsummary: *a\n")).unwrap();
         assert_eq!(e.summary, "d");
-        // characterized: `<<` is an ordinary key, so merged fields are missing.
+        // characterized (serde-saphyr): a merge key is refused as such (the
+        // configuration profile), where it was an ordinary key and the merged
+        // fields were missing.
         let m = refused("x: &a {date: d, summary: s}\n<<: *a\n");
-        assert!(m.contains("missing field"), "{m}");
+        assert!(m.contains("merge key"), "{m}");
     }
 
     #[test]
     fn a_frontmatter_that_is_not_a_mapping_is_refused() {
+        // characterized (serde-saphyr): the library's wording.
         let m = refused("- a\n- b\n");
-        assert!(m.contains("invalid type"), "{m}");
+        assert!(m.contains("expected mapping"), "{m}");
         let m = refused("just text\n");
-        assert!(m.contains("invalid type"), "{m}");
-        // A comment-only block has no fields.
-        assert!(refused("# just a comment\n").contains("missing field"));
+        assert!(m.contains("expected mapping"), "{m}");
+        // characterized (serde-saphyr): a comment-only block is an empty
+        // document, refused as such (it was "missing field").
+        assert!(refused("# just a comment\n").contains("empty YAML document"));
         // No lines at all between the fences has no closing fence to find.
         let err = parse("---\n---\n").unwrap_err();
         assert!(matches!(err, HlError::Schema { .. }), "{err:?}");
@@ -748,10 +770,11 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_byte_order_mark_hides_the_first_key() {
-        // characterized: a BOM on the first frontmatter line is part of its key.
-        let m = refused("\u{feff}date: d\nsummary: s\n");
-        assert!(m.contains("missing field"), "{m}");
+    fn a_leading_byte_order_mark_is_not_part_of_the_first_key() {
+        // characterized (serde-saphyr): a BOM at the start of the block is a
+        // byte order mark, accepted, where it was part of the first key.
+        let e = parse(&fm("\u{feff}date: d\nsummary: s\n")).unwrap();
+        assert_eq!((e.date.as_str(), e.summary.as_str()), ("d", "s"));
     }
 
     #[test]
@@ -760,7 +783,8 @@ mod tests {
             for style in ["\"a{}b\"", "'a{}b'", "a{}b"] {
                 let block = format!("date: d\nsummary: {}\n", style.replace("{}", ch));
                 let m = refused(&block);
-                assert!(m.contains("control characters"), "{block:?}: {m}");
+                // characterized (serde-saphyr): worded "unexpected character".
+                assert!(m.contains("unexpected character"), "{block:?}: {m}");
             }
         }
     }
@@ -772,27 +796,30 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_nel_in_a_quoted_scalar_is_folded_to_a_space() {
-        // characterized: NEL (U+0085) is a line break to the reader, so line
-        // folding replaces it, and the whitespace around it, with one space.
-        assert_eq!(summary_of("\"a\u{85}b\""), "a b");
-        assert_eq!(summary_of("\"a \u{85} b\""), "a b");
-        assert_eq!(summary_of("'a\u{85}b'"), "a b");
+    fn a_raw_nel_in_a_quoted_scalar_is_kept() {
+        // characterized (serde-saphyr): NEL (U+0085) is a character (YAML
+        // 1.2), kept with the whitespace around it, where the YAML 1.1 reader
+        // folded it into one space. `render` escapes it either way.
+        assert_eq!(summary_of("\"a\u{85}b\""), "a\u{85}b");
+        assert_eq!(summary_of("\"a \u{85} b\""), "a \u{85} b");
+        assert_eq!(summary_of("'a\u{85}b'"), "a\u{85}b");
     }
 
     #[test]
     fn a_raw_line_or_paragraph_separator_in_a_quoted_scalar_is_kept() {
-        // characterized: U+2028 and U+2029 are kept as characters, but a space
-        // before one is dropped (the one hazard the escaper exists for).
+        // characterized: U+2028 and U+2029 are kept as characters.
         assert_eq!(summary_of("\"a\u{2028}b\""), "a\u{2028}b");
         assert_eq!(summary_of("\"a\u{2029}b\""), "a\u{2029}b");
-        assert_eq!(summary_of("\" \u{2028}\""), "\u{2028}");
+        // characterized (serde-saphyr): a space before one is kept too, where
+        // it was dropped (the hazard the escaper exists for).
+        assert_eq!(summary_of("\" \u{2028}\""), " \u{2028}");
     }
 
     #[test]
-    fn a_raw_nel_in_a_plain_scalar_is_a_parse_error() {
-        let m = refused("date: d\nsummary: a\u{85}b\n");
-        assert!(!m.is_empty());
+    fn a_raw_nel_in_a_plain_scalar_is_kept() {
+        // characterized (serde-saphyr): a character of the plain scalar, where
+        // it was a parse error.
+        assert_eq!(summary_of("a\u{85}b"), "a\u{85}b");
     }
 
     #[test]
@@ -813,9 +840,10 @@ mod tests {
     #[test]
     fn multi_line_scalars_fold_or_keep_their_breaks() {
         assert_eq!(summary_of("\"a\n  b\""), "a b");
-        // The closing fence takes the last line break, so a literal block keeps no
-        // trailing one here.
-        assert_eq!(summary_of("|\n  a\n  b"), "a\nb");
+        // characterized (serde-saphyr): the closing fence takes the last line
+        // break, and a `|` block that ends the text gains one, so the literal
+        // block keeps its trailing break (it read "a\nb").
+        assert_eq!(summary_of("|\n  a\n  b"), "a\nb\n");
         assert_eq!(summary_of(">-\n  a\n  b"), "a b");
     }
 
@@ -977,7 +1005,7 @@ mod tests {
     //
     // This test FAILS if the render function introduces a quoting bug — for
     // example, failing to escape a backslash or a double quote in summary/tags
-    // would cause serde_yaml_ng to parse a different value back, breaking the
+    // would cause the YAML reader to parse a different value back, breaking the
     // round-trip assertion. It also caught (see
     // `proptest-regressions/changelog/frontmatter.txt`) a subtler bug: raw
     // Unicode line-break-equivalent characters (NEL, U+2028, U+2029) written

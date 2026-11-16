@@ -136,9 +136,9 @@ fn ids(v: &[(&str, StepStatus)]) -> Vec<(String, StepStatus)> {
     v.iter().map(|(i, s)| ((*i).to_string(), *s)).collect()
 }
 
-fn web_def(t: &T) -> serde_yaml_ng::Value {
+fn web_def(t: &T) -> hlctrl_priv::yaml::Value {
     let text = t.compose_text("media");
-    let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&text).unwrap();
     y["services"]["web"].clone()
 }
 

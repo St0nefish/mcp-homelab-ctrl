@@ -27,8 +27,8 @@
 //! write gate (an admin's content approval through the server, a tenant's
 //! refusals).
 
+use hlctrl_priv::yaml::{Mapping, Value};
 use serde_json::json;
-use serde_yaml_ng::{Mapping, Value};
 
 use crate::approval_gate::{ItemKey, WriteGate, item_key};
 use crate::caller::CallerRole;
@@ -167,7 +167,7 @@ fn wire_name(name: &str) -> Result<()> {
 /// The scalar `s` as YAML: plain when it reads back as that string, else
 /// double-quoted (a wired name holds no character a double quote escapes).
 fn scalar(s: &str) -> String {
-    match serde_yaml_ng::from_str::<Value>(s) {
+    match hlctrl_priv::yaml::value(s) {
         Ok(Value::String(v)) if v == s => s.to_string(),
         _ => format!("\"{s}\""),
     }
@@ -223,7 +223,7 @@ pub fn plan_wiring(
     if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(before) {
         return Err(by_hand(at));
     }
-    let parsed: Value = serde_yaml_ng::from_str(before)
+    let parsed: Value = hlctrl_priv::yaml::value(before)
         .map_err(|e| invalid(format!("the compose file does not parse as YAML: {e}")))?;
     let services = parsed
         .get("services")
@@ -246,7 +246,9 @@ pub fn plan_wiring(
             )));
         }
     };
-    let svc = &services[service.as_str()];
+    let svc = services
+        .get(service.as_str())
+        .ok_or_else(|| invalid(format!("the compose file defines no service {service:?}")))?;
     let need = needs(&parsed, svc, wiring)?;
     if need.is_empty() {
         return Ok(WirePlan {
@@ -262,7 +264,7 @@ pub fn plan_wiring(
 
     // The result must be the original plus exactly the intended additions.
     let expected = with_additions(parsed, &service, wiring, &need)?;
-    match yaml_edit::verify(&after, &expected) {
+    match yaml_edit::verify(doc.text(), &after, &expected) {
         Ok(()) => {}
         Err(Mismatch::Unparsable(e)) => {
             return Err(by_hand(format!("the edited file would not parse ({e})")));
@@ -368,7 +370,7 @@ fn env_entries(svc: &Value, var: &str, file_var: &str) -> Result<(bool, Option<S
     let text = |v: &Value| match v {
         Value::String(s) => Some(s.clone()),
         Value::Null => None,
-        other => serde_yaml_ng::to_string(other)
+        other => hlctrl_priv::yaml::to_string(other)
             .ok()
             .map(|s| s.trim_end().to_string()),
     };
@@ -1189,7 +1191,7 @@ volumes: {}
             ("123", "\"123\""),
             ("1.5", "\"1.5\""),
             ("1e3", "\"1e3\""),
-            // characterized: serde_yaml_ng reads `0644` as a string, so it stays plain
+            // characterized: the YAML layer reads `0644` as a string, so it stays plain
             // (YAML 1.2 would read it as the integer 644).
             ("0644", "0644"),
             ("0x1F", "\"0x1F\""),
@@ -1226,11 +1228,15 @@ volumes: {}
 
     #[test]
     fn a_tagged_value_where_the_wiring_reads_is_refused_or_ignored() {
-        // characterized: a custom tag on env_file is not a list, a string or
-        // null, so the wiring refuses rather than guessing.
+        // characterized: a custom tag on env_file makes the wiring refuse
+        // rather than guess.
+        // characterized (serde-saphyr): the value is read as the list it holds,
+        // and the edit is refused by the check that the edit keeps every tag
+        // where it was (`yaml_edit::verify`), where the tagged value was "not a
+        // list".
         let before = "services:\n  web:\n    image: x\n    env_file: !override\n      - .env\n";
         let m = refused(before, None, &env("a.env"));
-        assert!(m.contains("env_file is not a list"), "{m}");
+        assert!(m.contains("edit it by hand"), "{m}");
     }
 
     #[test]
