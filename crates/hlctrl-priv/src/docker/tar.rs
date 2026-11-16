@@ -13,7 +13,7 @@
 //! [`TarError`] rather than a best guess.
 
 /// One ustar block, and the size of every header.
-const BLOCK: usize = 512;
+pub const BLOCK: usize = 512;
 
 /// Offsets within a header block, from the ustar layout.
 const OFF_NAME: usize = 0;
@@ -159,19 +159,46 @@ pub fn write_one(
     Ok(out)
 }
 
-/// The single regular-file entry of `bytes`.
+/// The bytes [`write_one`] produces for a payload of `data_len`: the header,
+/// the payload padded out to a block, and the two zero blocks. A reader that
+/// knows the size it wrote knows the size to expect back.
+pub fn archive_len(data_len: usize) -> usize {
+    BLOCK + data_len + padding(data_len) + 2 * BLOCK
+}
+
+/// The first header block of an archive, and nothing after it: enough to
+/// know that an entry is there and what kind of thing it is, without reading
+/// a byte of its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarHeader {
+    pub name: String,
+    /// The typeflag byte as the archive spells it. A regular file is `b'0'`,
+    /// or `0` from a pre-ustar writer; anything else is a directory, a link
+    /// or a device, and the caller decides what that means.
+    pub typeflag: u8,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+}
+
+/// The first header block of `bytes`, validated: its length, magic and
+/// version, its own checksum, and every numeric field. The payload is not
+/// read, so one block is enough and a declared size that runs past the buffer
+/// is no refusal here — [`read_one`] applies that rule to a whole archive.
 ///
-/// The archive must be one entry and nothing else: a header that names a
-/// directory, a link or a device, a pax or GNU extension header, a second
-/// entry, a size past the end of the buffer, a bad checksum or a non-octal
-/// field are all refusals. Trailing zero blocks are tolerated, as the format
-/// requires them.
+/// An extension header is refused, as in [`read_one`]: its payload is the
+/// only place the real name can be. Every other typeflag is returned as the
+/// header's own, because what a directory or a symlink means is the caller's
+/// business, not the parser's.
 ///
 /// # Errors
 ///
-/// Any [`TarError`] above. Every byte of `bytes` is treated as hostile input:
-/// no slice is taken before its bound is checked, and nothing is sanitised.
-pub fn read_one(bytes: &[u8]) -> Result<TarEntry, TarError> {
+/// [`TarError::Truncated`] (less than one block), [`TarError::Empty`],
+/// [`TarError::BadMagic`], [`TarError::BadChecksum`], [`TarError::BadField`],
+/// [`TarError::FieldTooWide`], [`TarError::ExtensionHeader`],
+/// [`TarError::Name`] or [`TarError::NameNotUtf8`].
+pub fn read_header(bytes: &[u8]) -> Result<TarHeader, TarError> {
     if bytes.len() < BLOCK {
         return Err(TarError::Truncated {
             have: bytes.len(),
@@ -190,23 +217,53 @@ pub fn read_one(bytes: &[u8]) -> Result<TarEntry, TarError> {
         ));
     }
     check_checksum(header)?;
-
     let typeflag = header[OFF_TYPEFLAG];
-    match typeflag {
-        // `0`, and a NUL typeflag from a pre-ustar writer, are a regular file.
-        b'0' | 0 => {}
-        b'x' | b'g' | b'L' | b'K' | b'A' => {
-            return Err(TarError::ExtensionHeader { typeflag });
-        }
-        other => return Err(TarError::NotRegularFile { typeflag: other }),
+    if matches!(typeflag, b'x' | b'g' | b'L' | b'K' | b'A') {
+        return Err(TarError::ExtensionHeader { typeflag });
     }
+    Ok(TarHeader {
+        name: entry_name(header)?,
+        typeflag,
+        mode: narrow("mode", octal("mode", &header[OFF_MODE..OFF_MODE + 8])?)?,
+        uid: narrow("uid", octal("uid", &header[OFF_UID..OFF_UID + 8])?)?,
+        gid: narrow("gid", octal("gid", &header[OFF_GID..OFF_GID + 8])?)?,
+        size: octal("size", &header[OFF_SIZE..OFF_SIZE + 12])?,
+    })
+}
 
-    let size = octal("size", &header[OFF_SIZE..OFF_SIZE + 12])?;
-    let available = (bytes.len() - BLOCK) as u64;
-    if size > available {
-        return Err(TarError::SizeBeyondArchive { size, available });
+/// Whether `typeflag` names a regular file: `0`, and a NUL typeflag from a
+/// pre-ustar writer.
+pub fn is_regular(typeflag: u8) -> bool {
+    matches!(typeflag, b'0' | 0)
+}
+
+/// The single regular-file entry of `bytes`.
+///
+/// The archive must be one entry and nothing else: a header that names a
+/// directory, a link or a device, a pax or GNU extension header, a second
+/// entry, a size past the end of the buffer, a bad checksum or a non-octal
+/// field are all refusals. Trailing zero blocks are tolerated, as the format
+/// requires them.
+///
+/// # Errors
+///
+/// Any [`TarError`] above. Every byte of `bytes` is treated as hostile input:
+/// no slice is taken before its bound is checked, and nothing is sanitised.
+pub fn read_one(bytes: &[u8]) -> Result<TarEntry, TarError> {
+    let header = read_header(bytes)?;
+    if !is_regular(header.typeflag) {
+        return Err(TarError::NotRegularFile {
+            typeflag: header.typeflag,
+        });
     }
-    let size = size as usize;
+    let available = (bytes.len() - BLOCK) as u64;
+    if header.size > available {
+        return Err(TarError::SizeBeyondArchive {
+            size: header.size,
+            available,
+        });
+    }
+    let size = header.size as usize;
     let end = BLOCK + size;
     let padded = end + padding(size);
     if padded > bytes.len() {
@@ -227,11 +284,11 @@ pub fn read_one(bytes: &[u8]) -> Result<TarEntry, TarError> {
     }
 
     Ok(TarEntry {
-        name: entry_name(header)?,
-        mode: narrow("mode", octal("mode", &header[OFF_MODE..OFF_MODE + 8])?)?,
-        uid: narrow("uid", octal("uid", &header[OFF_UID..OFF_UID + 8])?)?,
-        gid: narrow("gid", octal("gid", &header[OFF_GID..OFF_GID + 8])?)?,
-        size: size as u64,
+        name: header.name,
+        mode: header.mode,
+        uid: header.uid,
+        gid: header.gid,
+        size: header.size,
         data: bytes[BLOCK..end].to_vec(),
     })
 }

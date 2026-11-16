@@ -11,7 +11,7 @@ use std::fmt;
 use crate::exec::ArgValue;
 use crate::exec::cmd::sealed::Sealed;
 use crate::proto::docker_ops::{
-    ExecArg, ExecUser, ExecWorkdir, ImageRef, LogTail, PruneHours, Since,
+    ContainerPath, ExecArg, ExecUser, ExecWorkdir, ImageRef, LogTail, PruneHours, Since,
 };
 use crate::proto::types::{ProjectName, RelPath, ServiceName};
 
@@ -217,6 +217,68 @@ impl ProfileName {
 }
 
 str_value!(ProfileName);
+
+/// `docker cp`'s `<id>:<path>` operand (`docker.copy_in`, §11.9): the full id
+/// the helper resolved, and a path derived from a decoded [`ContainerPath`].
+/// Neither half is a caller's raw string — the id comes from `docker ps -a`,
+/// the path is the validated one split at its last `/`, so it is absolute and
+/// carries no empty, `.` or `..` component and no control character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpEndpoint<'a> {
+    id: &'a ContainerId,
+    path: &'a str,
+}
+
+impl<'a> CpEndpoint<'a> {
+    /// `<id>:<path>`: the file itself, for a read.
+    pub fn of(id: &'a ContainerId, path: &'a ContainerPath) -> Self {
+        Self {
+            id,
+            path: path.as_str(),
+        }
+    }
+
+    /// `<id>:<dir>`: the directory that holds `path`, for a write. `docker cp`
+    /// unpacks its tar into a directory, so the destination is the parent and
+    /// the member name is the file's own name.
+    pub fn parent(id: &'a ContainerId, path: &'a ContainerPath) -> Self {
+        Self {
+            id,
+            path: parent_of(path),
+        }
+    }
+}
+
+impl std::fmt::Display for CpEndpoint<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.id.as_str(), self.path)
+    }
+}
+
+impl Sealed for CpEndpoint<'_> {}
+impl ArgValue for CpEndpoint<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Owned(OsString::from(self.to_string()))
+    }
+}
+
+/// The directory that holds `path`: its text up to the last `/`, and `/` for
+/// a file at the root. A `ContainerPath` is absolute and never ends in `/`,
+/// so the last `/` is never the last byte.
+fn parent_of(path: &ContainerPath) -> &str {
+    let text = path.as_str();
+    match text.rfind('/') {
+        Some(i) if i > 0 => &text[..i],
+        _ => "/",
+    }
+}
+
+/// The basename of `path`: the tar member name that lands in
+/// [`parent_of`]'s directory. Never empty, for the same reason.
+pub fn basename_of(path: &ContainerPath) -> &str {
+    let text = path.as_str();
+    &text[text.rfind('/').unwrap_or(0) + 1..]
+}
 
 #[cfg(test)]
 mod tests {

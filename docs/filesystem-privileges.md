@@ -475,6 +475,17 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
   removes the one-off container by the name it gave it (`docker rm -f`).
+- `docker.copy_in` writes one caller-supplied file into a running container. It needs no
+  privilege beyond the `docker` calls the helper already makes as root: the bytes travel as
+  the op's input stream (capped at `STREAM_IN_COPY`), are held in memory only for the call,
+  and reach the container through `docker cp` of a one-entry tar the helper builds itself.
+  Nothing is written on the host, and no path the caller names is ever opened here: the
+  container is a lookup key the helper resolved, and the path is used only as docker's own
+  operand. The container must be running, and the same judgement `docker.exec` makes of the
+  container it execs into is made of it (`exec_into_privileged`), because a file the
+  container may read is the same reach as a command run in it. The helper reads the file
+  back after writing it, so `verified` says the container really holds those bytes; the
+  bytes themselves are never written to a log, an error or the audit record.
 - `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
   ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
   like every other docker call; they need no privilege beyond it. `docker.networks` is the

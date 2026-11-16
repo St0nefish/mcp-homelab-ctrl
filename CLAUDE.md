@@ -587,7 +587,10 @@ project's own rendered services; the command is an argv array only; the
 `docker compose run` flags are static, and no TTY, privileged, detach, env,
 volume, port, entrypoint, build or name flag is representable; the service
 definition is judged by the same bind and capability checks as `up` before
-anything runs. An op's destructive variants are separate ops, not a flag on a
+anything runs. A third carve-out, `docker.copy_in`, writes caller-supplied *bytes* rather
+than a command: the file arrives on the op's input stream, declared by size and digest, and
+reaches a container the helper resolved through `docker cp` with static argv and a typed
+path, so it adds no command surface at all. An op's destructive variants are separate ops, not a flag on a
 read op.
 
 **2. Children are built with `exec::Cmd`, never from a string.**

@@ -88,6 +88,22 @@ exec)
   *' leak_split') printf 'pw=hunt'; sleep 0.3; printf 'er22 ok\n'; printf 'err hunter22\n' >&2; exit 0 ;;
   *) cat; exit 3 ;;
   esac ;;
+cp)
+  # A write (`cp -- - <id>:<dir>`) keeps the tar it was fed and puts it where
+  # a read will find it; a read (`cp -- <id>:<path> -`) serves that, or says
+  # what docker says when nothing is there.
+  if [ "$3" = "-" ]; then
+    if [ -e "$T/fx/cp.fail" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
+    cat > "$T/fx/cp_in.bin"
+    if [ -e "$T/fx/cp_corrupt" ]; then cat "$T/fx/cp_corrupt" > "$T/fx/cp_out"; else cat "$T/fx/cp_in.bin" > "$T/fx/cp_out"; fi
+    exit 0
+  fi
+  if [ -e "$T/fx/cp_in.bin" ] && [ -e "$T/fx/cp_readfail" ]; then echo 'Error: failure' >&2; exit 1; fi
+  if [ -e "$T/fx/cp_readall" ]; then echo 'Error: Cannot create temporary file: permission denied' >&2; exit 1; fi
+  if [ -e "$T/fx/cp_silent" ]; then exit 0; fi
+  if [ -e "$T/fx/cp_out" ]; then cat "$T/fx/cp_out"; exit 0; fi
+  echo "Error: No such container:path: $3" >&2
+  exit 1 ;;
 image)
   case "$2" in
   inspect) case "$*" in *missing*) echo 'Error: No such image: missing' >&2; exit 1 ;; esac; cat "$T/fx/image.out" ;;
@@ -7887,4 +7903,643 @@ fn container_remove_scopes_a_tenant_to_its_projects_containers() {
         &tenant(&["web"], false),
     );
     assert_eq!(ok(&r)["removed"], true, "{r}");
+}
+
+// ---------------------------------------------------------------------------
+// docker.copy_in
+// ---------------------------------------------------------------------------
+
+use crate::docker::tar;
+use crate::proto::stream::Sha256Hex;
+
+/// The file every copy-in test uploads: distinctive bytes that must never
+/// reach an error, the argv log, or a result.
+const COPY_BODY: &[u8] = b"PAYLOAD-9d4f2c-copy-in\n";
+
+/// The digest of `bytes`, as the params and the result spell it.
+fn digest(bytes: &[u8]) -> String {
+    Sha256Hex::of(bytes).to_string()
+}
+
+/// Containers for `docker.copy_in`: `web-1` and `halted-1` in project `web`,
+/// `priv-1` in `web` and answered as privileged by `docker inspect`, `db-1`
+/// in project `db`.
+fn copy_fixture(fx: &Fx) {
+    let row = |i: char, name: &str, state: &str, project: &str| {
+        format!(
+            r#"{{"id":"{i64}","names":"{name}","state":"{state}","status":"Up","image":"nginx","ports":"","project":"{project}","service":"web","working_dir":"","config_files":""}}"#,
+            i64 = id(i)
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        row('a', "web-1", "running", "web")
+            + &row('b', "priv-1", "running", "web")
+            + &row('c', "db-1", "running", "db")
+            + &row('d', "halted-1", "exited", "web"),
+    )
+    .unwrap();
+}
+
+/// The params of a copy-in of `body`: they declare the stream exactly, which
+/// is what the op holds the bytes to.
+fn copy_params(container: &str, path: &str, body: &[u8]) -> Value {
+    json!({
+        "container": container,
+        "path": path,
+        "size": body.len(),
+        "sha256": digest(body),
+    })
+}
+
+/// [`copy_params`] with further members (`overwrite`, `mode`, `uid`, `gid`).
+fn copy_params_with(container: &str, path: &str, body: &[u8], extra: Value) -> Value {
+    let mut p = copy_params(container, path, body);
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// One copy-in call: the params, then `body` as stream 0.
+fn copy_in(fx: &Fx, params: Value, body: &[u8]) -> Value {
+    fx.call_in("docker.copy_in", params, Some(body)).2
+}
+
+/// As [`copy_in`], as `role`.
+fn copy_in_as(fx: &Fx, params: Value, role: &Value, body: &[u8]) -> Value {
+    copy_in(fx, as_role(params, role), body)
+}
+
+/// The `docker cp` invocations, in the order docker ran them.
+fn copy_argv(fx: &Fx) -> Vec<Vec<String>> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| r.argv.first().map(String::as_str) == Some("cp"))
+        .map(|r| r.argv)
+        .collect()
+}
+
+/// The probe, the write and the read-back of `path`, as the argv they are.
+fn copy_cps(path: &str, id: &str) -> Vec<Vec<String>> {
+    // The write goes to the directory that holds the path; a file at the root
+    // of the container has `/` for one.
+    let dir = path.rsplit_once('/').unwrap().0;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    vec![
+        strs(&["cp", "--", &format!("{id}:{path}"), "-"]),
+        strs(&["cp", "--", "-", &format!("{id}:{dir}")]),
+        strs(&["cp", "--", &format!("{id}:{path}"), "-"]),
+    ]
+}
+
+/// The tar the fake docker serves for a path that already exists.
+fn existing(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_out"), archive).unwrap();
+}
+
+/// The tar the fake docker serves once something has been written, whatever
+/// was written: a container that did not keep the file.
+fn read_back_differs(fx: &Fx, archive: &[u8]) {
+    std::fs::write(fx.path("fx/cp_corrupt"), archive).unwrap();
+}
+
+/// The fake docker fails every read-back, having taken the write.
+fn read_back_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_readfail"), "").unwrap();
+}
+
+/// The fake docker fails every write.
+fn write_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp.fail"), "").unwrap();
+}
+
+/// The fake docker fails every read, the probe's included, and does not say
+/// the path is missing while it does.
+fn every_read_fails(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_readall"), "").unwrap();
+}
+
+/// The fake docker answers every read with success and no bytes at all.
+fn read_returns_nothing(fx: &Fx) {
+    std::fs::write(fx.path("fx/cp_silent"), "").unwrap();
+}
+
+/// The bytes the fake docker was fed on the write's stdin.
+fn uploaded(fx: &Fx) -> Vec<u8> {
+    std::fs::read(fx.path("fx/cp_in.bin")).expect("the write ran")
+}
+
+/// A one-block ustar header for `name` and `typeflag`, checksummed, and the
+/// zero blocks that end the archive: what a tar of a directory or a link
+/// starts with, whose payload is nothing.
+fn header(name: &str, typeflag: u8) -> Vec<u8> {
+    let mut b = [0u8; 512];
+    b[..name.len()].copy_from_slice(name.as_bytes());
+    b[100..108].copy_from_slice(b"0000644\0");
+    b[108..116].copy_from_slice(b"0000000\0");
+    b[116..124].copy_from_slice(b"0000000\0");
+    b[124..136].copy_from_slice(b"00000000000\0");
+    b[136..148].copy_from_slice(b"00000000000\0");
+    b[156] = typeflag;
+    b[257..262].copy_from_slice(b"ustar");
+    b[263..265].copy_from_slice(b"00");
+    b[148..156].copy_from_slice(b"        ");
+    let sum: u32 = b.iter().map(|x| u32::from(*x)).sum();
+    b[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
+    b[154] = 0;
+    b[155] = b' ';
+    let mut out = b.to_vec();
+    out.resize(3 * 512, 0);
+    out
+}
+
+/// The archive of a regular file already in the container.
+fn existing_file(name: &str, data: &[u8]) -> Vec<u8> {
+    tar::write_one(name, data, 0o600, 0, 0, 0).unwrap()
+}
+
+#[test]
+fn copy_in_writes_a_new_file_and_reads_it_back() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "path": "/etc/app.conf",
+            "size": COPY_BODY.len(),
+            "sha256": digest(COPY_BODY),
+            "verified": true,
+            "replaced": false,
+        }),
+        "{r}"
+    );
+    // Probe, write, read back. Each names the id the helper resolved, never
+    // the caller's name, and the write goes to the parent directory so the
+    // member name the tar carries is the file's own.
+    assert_eq!(copy_argv(&fx), copy_cps("/etc/app.conf", &id('a')));
+}
+
+#[test]
+fn copy_in_replaces_a_regular_file_only_when_told_to() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    existing(&fx, &existing_file("app.conf", b"what was there"));
+    // Without `overwrite` the file stands, and nothing is written.
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "exists");
+    assert_eq!(r["error"]["data"]["target"], "/etc/app.conf");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "the probe was all docker saw"
+    );
+    // With it, the file is replaced and the result says so.
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx).len(), 4, "the second call wrote");
+}
+
+#[test]
+fn copy_in_never_replaces_what_is_not_a_regular_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // A directory and a symlink are both "there, but not a file": the probe
+    // reads one header and stops, and nothing is written over either.
+    const DIR: u8 = b'5';
+    const SYMLINK: u8 = b'2';
+    for typeflag in [DIR, SYMLINK] {
+        fx.clear_log();
+        existing(&fx, &header("app.conf", typeflag));
+        let r = copy_in(
+            &fx,
+            copy_params_with(
+                "web-1",
+                "/etc/app.conf",
+                COPY_BODY,
+                json!({"overwrite": true}),
+            ),
+            COPY_BODY,
+        );
+        assert_eq!(err_kind(&r), "conflict", "{r}");
+        assert_eq!(r["error"]["data"]["reason"], "not_a_file");
+        assert_eq!(
+            copy_argv(&fx),
+            vec![strs(&[
+                "cp",
+                "--",
+                &format!("{}:/etc/app.conf", id('a')),
+                "-"
+            ])],
+            "nothing was written over the entry"
+        );
+    }
+}
+
+#[test]
+fn copy_in_probes_a_large_file_by_its_header_only() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // The probe needs one header, and the file behind it may be megabytes.
+    // The fake docker prints the lot; the helper stops it at the header, so
+    // the read neither runs to its cap nor holds the file in memory, and the
+    // write goes ahead over the file the header described.
+    let big = vec![b'x'; 256 * 1024];
+    existing(&fx, &existing_file("app.conf", &big));
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["replaced"], true, "{r}");
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(
+        copy_argv(&fx).len(),
+        3,
+        "the probe, the write and the read-back"
+    );
+}
+
+#[test]
+fn copy_in_passes_on_what_docker_says_about_a_failing_probe() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // docker refused the read and said why, in its own words. They are the
+    // error, not a guess that the path is missing, and nothing is written.
+    every_read_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(
+        copy_argv(&fx),
+        vec![strs(&[
+            "cp",
+            "--",
+            &format!("{}:/etc/app.conf", id('a')),
+            "-"
+        ])],
+        "nothing was written over a path docker would not read"
+    );
+}
+
+#[test]
+fn copy_in_never_reads_a_silent_probe_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // docker came back empty and happy. That is not "nothing is here": only
+    // its own not-found refusal says that, so the helper stops rather than
+    // write over whatever may be there.
+    read_returns_nothing(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "probe_failed", "{r}");
+    assert_eq!(copy_argv(&fx).len(), 1, "the probe was all docker saw");
+}
+
+#[test]
+fn copy_in_never_reads_an_unparsable_probe_as_an_absent_file() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // Something came back, and it is not a tar header: the same rule says the
+    // helper does not decide from it that nothing is there.
+    existing(&fx, &vec![b'#'; 512]);
+    let r = copy_in(
+        &fx,
+        copy_params_with(
+            "web-1",
+            "/etc/app.conf",
+            COPY_BODY,
+            json!({"overwrite": true}),
+        ),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "internal", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "unparsable_output", "{r}");
+    assert_eq!(copy_argv(&fx).len(), 1, "the probe was all docker saw");
+}
+
+#[test]
+fn copy_in_refuses_bytes_that_are_not_what_they_declared() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // Longer than the declared size, shorter than it, and the right length
+    // with the wrong content: one refusal, and docker never runs.
+    let short = &COPY_BODY[..4];
+    let mut other = COPY_BODY.to_vec();
+    other[0] = b'X';
+    for (what, declared, sent) in [
+        ("longer", copy_params("web-1", "/etc/a", short), COPY_BODY),
+        ("shorter", copy_params("web-1", "/etc/a", COPY_BODY), short),
+        (
+            "different",
+            copy_params("web-1", "/etc/a", COPY_BODY),
+            &other[..],
+        ),
+    ] {
+        fx.clear_log();
+        let r = copy_in(&fx, declared, sent);
+        assert_eq!(err_kind(&r), "conflict", "{what}: {r}");
+        assert_eq!(r["error"]["data"]["reason"], "checksum_mismatch", "{what}");
+        assert!(fx.runs().is_empty(), "{what}: docker ran anyway");
+    }
+}
+
+#[test]
+fn copy_in_needs_a_running_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("halted-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "conflict", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "not_running");
+    assert_eq!(r["error"]["data"]["target"], "halted-1");
+    assert!(
+        copy_argv(&fx).is_empty(),
+        "nothing was copied: {:?}",
+        copy_argv(&fx)
+    );
+    let r = copy_in(
+        &fx,
+        copy_params("nope", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "not_found", "{r}");
+    assert!(copy_argv(&fx).is_empty());
+}
+
+#[test]
+fn copy_in_scopes_a_tenant_to_its_own_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in_as(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx).len(), 3);
+    fx.clear_log();
+    let r = copy_in_as(
+        &fx,
+        copy_params("db-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    // The listing that named the container's project was all docker did: the
+    // refusal came before any copy.
+    assert!(copy_argv(&fx).is_empty(), "nothing was copied");
+}
+
+#[test]
+fn copy_in_into_a_privileged_container_follows_the_role() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let r = copy_in_as(
+        &fx,
+        copy_params("priv-1", "/etc/app.conf", COPY_BODY),
+        &web_tenant(),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+    assert!(copy_argv(&fx).is_empty(), "nothing was written");
+    let r = copy_in_as(
+        &fx,
+        copy_params("priv-1", "/etc/app.conf", COPY_BODY),
+        &tenant(&["web"], true),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+}
+
+#[test]
+fn copy_in_refuses_a_basename_no_tar_header_holds() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let long = "/".to_string() + &"a".repeat(100);
+    let r = copy_in(&fx, copy_params("web-1", &long, COPY_BODY), COPY_BODY);
+    assert_eq!(err_kind(&r), "invalid_input", "{r}");
+    assert!(copy_argv(&fx).is_empty(), "nothing ran");
+    // One byte less fits the name field whole, and the file sits at the root.
+    let at_root = "/".to_string() + &"a".repeat(99);
+    let r = copy_in(&fx, copy_params("web-1", &at_root, COPY_BODY), COPY_BODY);
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    assert_eq!(copy_argv(&fx), copy_cps(at_root.as_str(), &id('a')));
+}
+
+#[test]
+fn copy_in_reports_a_write_it_cannot_confirm() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    // The read-back fails: the op still answers, and `verified` is the whole
+    // of what it can say. The request's own digest names the file.
+    read_back_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "path": "/etc/app.conf",
+            "size": COPY_BODY.len(),
+            "sha256": digest(COPY_BODY),
+            "verified": false,
+            "replaced": false,
+        }),
+        "{r}"
+    );
+    // A read-back that is a different file is the same answer, with the
+    // digest the container actually holds.
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let other = b"something else entirely";
+    read_back_differs(&fx, &existing_file("app.conf", other));
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], false, "{r}");
+    assert_eq!(ok(&r)["sha256"], digest(other), "{r}");
+    assert_eq!(ok(&r)["size"], COPY_BODY.len() as u64, "{r}");
+}
+
+#[test]
+fn copy_in_carries_the_file_nowhere_but_the_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    write_fails(&fx);
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    let text = r.to_string();
+    assert!(
+        !text.contains("PAYLOAD-9d4f2c"),
+        "the response carried the file: {text}"
+    );
+    assert!(
+        !std::fs::read_to_string(fx.path("argv.log"))
+            .unwrap_or_default()
+            .contains("PAYLOAD-9d4f2c"),
+        "the argv log carried the file"
+    );
+    // And a read-back that differs reports a digest, never the bytes.
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    read_back_differs(&fx, &existing_file("app.conf", b"READBACK-7e1b-differs"));
+    let r = copy_in(
+        &fx,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], false, "{r}");
+    let text = r.to_string();
+    assert!(
+        !text.contains("PAYLOAD-9d4f2c") && !text.contains("READBACK-7e1b"),
+        "the response carried a file: {text}"
+    );
+}
+
+#[test]
+fn copy_in_puts_the_mode_and_the_owner_in_the_header() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    copy_fixture(&fx);
+    let params = copy_params_with(
+        "web-1",
+        "/etc/app.conf",
+        COPY_BODY,
+        json!({"mode": 0o640, "uid": 1001, "gid": 1002}),
+    );
+    let r = copy_in(&fx, params, COPY_BODY);
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx)).unwrap();
+    assert_eq!(entry.name, "app.conf", "the member is the basename");
+    assert_eq!(entry.mode, 0o640);
+    assert_eq!(entry.uid, 1001);
+    assert_eq!(entry.gid, 1002);
+    assert_eq!(entry.data, COPY_BODY);
+    // With none of them, the file is the helper's default: readable, root's.
+    let fx2 = Fx::new().unwrap();
+    if !fx2.locks_ok {
+        return;
+    }
+    copy_fixture(&fx2);
+    let r = copy_in(
+        &fx2,
+        copy_params("web-1", "/etc/app.conf", COPY_BODY),
+        COPY_BODY,
+    );
+    assert_eq!(ok(&r)["verified"], true, "{r}");
+    let entry = tar::read_one(&uploaded(&fx2)).unwrap();
+    assert_eq!(entry.mode, 0o644, "the helper's default mode");
+    assert_eq!((entry.uid, entry.gid), (0, 0));
 }
