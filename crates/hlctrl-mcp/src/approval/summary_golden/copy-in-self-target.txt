@@ -1,0 +1,14 @@
+Write /home/hlctrl-mcp/.ssh/id_ed25519 into container hlctrl-mcp-1 of hlctrl on box1
+Why it asks: this server's own project
+
+Reasons:
+  - it acts on this server's own compose project: the file lands at /home/hlctrl-mcp/.ssh/id_ed25519 in container hlctrl-mcp-1 of 'hlctrl' on box1, beside this server's credentials and secrets
+Target (as the server resolved it):
+  node: box1
+  project: hlctrl
+  service: hlctrl-mcp
+  container: hlctrl-mcp-1
+  path: /home/hlctrl-mcp/.ssh/id_ed25519
+  size: 1831
+  overwrite: true
+Tool: homelab_docker_copy_in (docker.copy_in)

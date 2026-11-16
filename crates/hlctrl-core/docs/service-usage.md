@@ -61,8 +61,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
   destroy, sanoid changes, image prune, volume remove, helper update, compose baseline changes, project
   rename and teardown, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
-  something new outside the project (**compose-operations**), an exec or one-shot into a
-  privileged container, a call on the server's own project, a change of a policy root's
+  something new outside the project (**compose-operations**), an exec, copy-in or one-shot
+  into a privileged container, a call on the server's own project, a change of a policy root's
   own attributes, a change of a path no `allow_paths` entry covers (a host file outside
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
   create with a property a tenant could not set or of a dataset no `allow_datasets` entry
@@ -727,7 +727,21 @@ name, judged here.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
-- Exec (`homelab_docker_exec`) and one-shots (`homelab_compose_run`) into a privileged
+- A file that belongs **inside** a running container (a config file, a script, a
+  public key) goes in with `homelab_docker_copy_in` (`hlctrl docker-copy-in`): the
+  bytes are the call's own payload (`content` for text, `content_base64` for
+  bytes, exactly one, at most 16 MiB), never a path on the node, and the helper
+  writes them with `docker cp` and reads them back to confirm them. **Never pass
+  file contents through `homelab_docker_exec`'s argv**: each element is at most
+  4096 bytes, the content sits in the container's process list, and nothing
+  checks that it arrived whole. A file already at `path` needs `overwrite`; a
+  directory or a symlink there is never replaced (`conflict`, reason
+  `not_a_file`). Nothing is written when the call is refused. The write is not
+  undoable. The content is in no answer, audit record or changelog entry — only
+  the container, path, size and sha256 are. A node needs a helper that serves
+  `docker.copy_in` (`homelab_helper_update`).
+- Exec (`homelab_docker_exec`), a copy-in (`homelab_docker_copy_in`) and
+  one-shots (`homelab_compose_run`) into a privileged
   container or service (privileged mode, the host's pid or network namespace, a
   privileged capability, a device, a docker socket, a writable bind of a host system
   directory) depend on the caller. An operator session (admin) runs them; an exec into a
@@ -735,8 +749,8 @@ name, judged here.
   refused (`denied`, rule `exec_into_privileged`) unless its grant's allowance sets
   `exec_privileged`; ask the owner for it rather than working around it.
 - The MCP server's own project (`self_target`):
-  - **admin:** a compose operation, exec, one-shot, secret write or file change on it
-    asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
+  - **admin:** a compose operation, exec, copy-in, one-shot, secret write or file
+    change on it asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
     `rebuild`, `kill`, `rm`, `down`, `rmi`) that touches the server's own service is
     refused (`self_target`): a verb on the whole project (no `services`; `down` and `rmi`
     always are), one that names that service, or `up`, `start` or `rebuild` of a service
@@ -1278,12 +1292,12 @@ document that explains it.
 | `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` bind an admin too, and so does `allow_paths` for `homelab_secret_wire` and the secret tools: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; an admin's file-tool write needs no `allow_paths` entry, in a root or outside them (it asks `write_unlisted_path` instead), and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
-| `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
+| `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, copy-in, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
 | `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
-| `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
+| `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
 | `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A host journal always ends here (it needs every project's secrets); read your containers' logs instead. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
@@ -1292,7 +1306,8 @@ document that explains it.
 | `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. | Same. |
 | `ambiguous` | The project exists on several nodes or directories. | Pass `node`, or fix the duplicate name. | Same. |
 | `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. | Same. |
-| `verify_failed` | A removal reported success and the state read back from the node afterwards found the target still there. `data` names the target (`path`, `name`, `key` or `snapshot`) and carries `exists: true`. Nothing was retried. | Re-read the target (`homelab_file_list`, `homelab_secret_list`, the snapshot listing) and report what you found; do not assume the removal happened. The pre-removal snapshot it would have named still stands. | Same. |
+| `conflict`, reason `exists` / `not_a_file` / `not_running` / `changed` / `checksum_mismatch` | `homelab_docker_copy_in` wrote nothing: a file is already at the path (`exists`: pass `overwrite` when replacing it is what you mean), the path holds a directory or a symlink (`not_a_file`: never replaced, and no force exists), the container stopped (`not_running`, or `changed` when it was replaced between the two listings), or the bytes that arrived were not the ones declared (`checksum_mismatch`, and no docker call was made). | Fix what the reason names and call again; nothing was written and nothing was snapshotted. | Same. |
+| `verify_failed` | A removal reported success and the state read back from the node afterwards found the target still there. `data` names the target (`path`, `name`, `key` or `snapshot`) and carries `exists: true`. Nothing was retried. The same code covers a copy into a container that did not read back (`data.what` is `upload`): `exists` says whether anything is at the path, and no changelog entry was written. | Re-read the target (`homelab_file_list`, `homelab_secret_list`, the snapshot listing) and report what you found; do not assume the removal happened. The pre-removal snapshot it would have named still stands. For `upload`, read the file in the container (`homelab_docker_exec` with `cat`) before deciding what to send again. | Same. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. | Same. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
@@ -1311,5 +1326,11 @@ document that explains it.
   `hidden_count`, never named.
 - Paths: 4096 bytes, 64 components.
 - Modes: 3 to 4 octal digits up to `2777`; no setuid or sticky. Owner and group are
-  `[A-Za-z0-9._-]{1,32}` or numeric ids.
+  `[A-Za-z0-9._-]{1,32}` or numeric ids. Inside a container (`homelab_docker_copy_in`)
+  the owner is `uid:gid`, both decimal numbers, default `0:0`, because there is no
+  name to resolve there.
+- A file copied into a container (`homelab_docker_copy_in`): at most 16 MiB, sent as
+  the call's own payload, not as an argument. Its path inside the container is
+  absolute, at most 4096 bytes, with no `..` component, and its last component at
+  most 99 bytes (the longest one tar header holds).
 - `.zfs` and `.snapshots` paths are refused to every write, and to a tenant's read.

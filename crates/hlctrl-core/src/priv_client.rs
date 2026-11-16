@@ -1683,6 +1683,37 @@ impl PrivClient {
         )
         .await
     }
+
+    /// `docker.copy_in`: one file into a running container, carried as the
+    /// call's input stream rather than in its params.
+    ///
+    /// `params` must declare `bytes` exactly — the same `size` and `sha256`
+    /// the helper checks the stream against — because the op declares its
+    /// stream in its params and the helper refuses a stream that is not what
+    /// it declares (`conflict`, reason `checksum_mismatch`) before docker
+    /// runs. `bytes` are never in the params, an error or a log line.
+    ///
+    /// # Errors
+    ///
+    /// As [`call_streaming`](Self::call_streaming): `not_found` (no such
+    /// container); `denied` (`tenant_scope`, `exec_into_privileged`);
+    /// `conflict` (reason `not_running`, `exists`, `not_a_file`, `changed`,
+    /// `checksum_mismatch`); `invalid_input` (a path or basename the
+    /// helper's grammar refuses); `schema` (a `size` past the op's stream
+    /// limit); `locked`.
+    pub async fn docker_copy_in(
+        &self,
+        params: &proto::docker_ops::CopyInParams,
+        bytes: &[u8],
+    ) -> Result<proto::docker_ops::CopyInResult, HlError> {
+        let mut input = bytes;
+        self.call_streaming::<proto::docker_ops::DockerCopyIn>(
+            params,
+            Some(&mut input),
+            &mut StreamBuffers::default(),
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------

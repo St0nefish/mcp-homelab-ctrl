@@ -152,6 +152,8 @@
 //!   default.)
 //! - `docker.exec` — `homelab_docker_exec`. Its project is the resolved
 //!   container's compose project.
+//! - `docker.copy_in` — `homelab_docker_copy_in`. Its project is the resolved
+//!   container's compose project.
 //! - `compose.oneshot` — `homelab_compose_run`. Its project is the resolved
 //!   compose project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are

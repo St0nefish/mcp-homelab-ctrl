@@ -9,7 +9,8 @@ Every node operation goes through the node's privileged helper (`hlctrl-priv`);
 no tool runs a command on the node's host. The command-running tools,
 `homelab_docker_exec` (in a running container) and `homelab_compose_run` (in a
 new container of a compose service), run an argv, never a shell string and
-never on the host.
+never on the host. `homelab_docker_copy_in` writes one file it carries into a
+running container, and runs nothing.
 
 ---
 
@@ -49,7 +50,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -184,6 +185,7 @@ and disagree resolve to `required`.
     §Configuration, over the compiled-in table): `always` asks on every call
     (the tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
+    `homelab_docker_copy_in`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
     `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`); `never` never asks (every
@@ -191,7 +193,9 @@ and disagree resolve to `required`.
     triggers in force:
     `exec_privileged`: `homelab_docker_exec` into a container the node's
     helper judges privileged (`docker.container_inspect`'s `privileged`)
-    asks, and so does `homelab_compose_run` of a service whose rendered
+    asks, and so does `homelab_docker_copy_in` into one (a file the container
+    may read is the same reach as a command run in it), and
+    `homelab_compose_run` of a service whose rendered
     items (baseline or not) make it privileged by the same judgement
     (`hlctrl_priv::privilege`: `privileged`, a host `pid` or network, a
     root-equivalent capability, a host device or device cgroup rule, a mount of
@@ -437,7 +441,8 @@ and disagree resolve to `required`.
     twice. In every other session the flag is not advertised and the server
     gates the call before it runs. A tool whose call can find a reason of
     its own (`homelab_compose`, `homelab_compose_remove`,
-    `homelab_compose_run`, `homelab_docker_exec`, the file tools that
+    `homelab_compose_run`, `homelab_docker_exec`, `homelab_docker_copy_in`,
+    the file tools that
     change, `homelab_secret_set`, `homelab_secret_generate`,
     `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`,
     `homelab_dataset_create`, ZFS and btrfs alike) never carries the flag, in any session: the
@@ -592,7 +597,7 @@ and disagree resolve to `required`.
 - **A grant's changes are always recorded, and always carry a `reason`.** Every
   tool that records a change under its `reason` (the file and secret tools,
   compose, the dataset, snapshot, sanoid, btrfs, docker image, helper update,
-  `homelab_docker_exec` and `homelab_compose_run` tools) writes no entry when
+  `homelab_docker_exec`, `homelab_docker_copy_in` and `homelab_compose_run` tools) writes no entry when
   an operator gives no `reason` (`{"logged": false, "reason": "no reason"}`). A
   grant principal's call to one of them without a non-empty `reason` (absent,
   null, blank or not a string) is refused `reason_required`, as the policy's
@@ -1118,7 +1123,9 @@ and disagree resolve to `required`.
   `homelab_logs` `/lines`; `homelab_file_read` `/content`,
   `/entries/*/path`, `/entries/*/link_target`; `homelab_file_edit` and
   `homelab_file_write` `/diff`; `homelab_docker_exec` and `homelab_compose_run`
-  `/stdout`, `/stderr`;
+  `/stdout`, `/stderr`; `homelab_docker_copy_in` has an empty list: its answer
+  names only what the call itself named and the digest the container gave
+  back, and no text from inside the container;
   `homelab_changelog_list` `/content`, `/entries/*/summary`,
   `/entries/*/tags/*`, `/entries/*/nodes/*`;
   `homelab_inspect` `/name`, `/image_ref`, `/env/*/name`, `/env/*/value`,
@@ -1151,6 +1158,9 @@ and disagree resolve to `required`.
   caller-supplied argv, but only inside a container the server resolved (or a
   new container of a compose service it resolved, with static `docker compose
   run` flags), never on the host, and never through a shell.
+  `homelab_docker_copy_in` carries caller-supplied bytes, not a command: they
+  reach one container the server resolved through `docker cp` of a one-entry
+  tar the helper builds, so it adds no command surface at all.
 
 ---
 
@@ -6213,6 +6223,138 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   no audit log, so a CLI run's full argv is recorded nowhere durable: its
   changelog entry names the container and the program (argv[0]) only.
 
+### `homelab_docker_copy_in`
+
+Write **one file** into one running container (`docker cp` of bytes the call
+carries), through the helper's `docker.copy_in` — a config file, a script, a
+public key — without editing anything on the node's filesystem. The bytes are
+the call's own input stream: they are never a node path, never a command
+argument, and never a shell string, and no code runs. The helper writes a
+one-entry tar it builds itself, into the container's parent directory, with no
+`-a`/`--archive` and no `-L`/`--follow-link`, so docker neither carries host
+ownership across nor follows a link that is inside the container. **Not
+undoable**: the file replaces whatever was at the path. `hlctrl docker-copy-in`
+is the CLI counterpart (see *CLI* below).
+
+- **Args:** `service` (required), `node?`, `path` (required: absolute inside
+  the container, 1 to 4096 bytes, no NUL or control character, no empty, `.`
+  or `..` component, no trailing `/`, and its last component at most 99 bytes),
+  exactly one of `content` (text) or `content_base64` (bytes) — both or
+  neither is `invalid_input`, `sha256?` (64 lowercase hex: checked **here**,
+  before anything is sent; a mismatch is `invalid_input` and no node is
+  contacted), `mode?` (three or four octal digits, at most `2777`, the same
+  spelling `homelab_file_attrs` takes; default `0644`), `owner?` (`uid:gid`,
+  both decimal numbers — a name is refused, because there is no `chown` inside
+  a container to resolve one; default `0:0`), `overwrite?` (default `false`),
+  `reason?` (required only where `server.yaml` sets `require_reason` for
+  `docker.copy_in`, and for a grant), `changelog?` (default `true`; `false`
+  writes no entry, and is refused for a grant). A value outside these rules is
+  `invalid_input`, refused whole, before any node is asked. An argument the
+  tool does not take (`encoding`, `append`, `mkdir`, `source`, any other) is
+  refused when the call is decoded, never ignored.
+- **Size limit.** At most **16777216 bytes (16 MiB) decoded** — the helper's
+  own stream limit for the op. More is `invalid_input` naming both the size it
+  was given and the limit. A `content_base64` text longer than what 16 MiB can
+  encode is refused on its encoded length, before it is decoded, so an
+  enormous string is never allocated; the message names the encoded size and
+  the encoded limit.
+- **Target resolution is exactly `homelab_docker_exec`'s**: `service` matched
+  exactly (never a substring, an operator's call included) to one compose
+  service, then to that service's one **running** container
+  (`discovery::resolve_exec_container`); a stopped service is `not_found`, an
+  ambiguity is `ambiguous` with `candidates`. The helper is sent the name
+  discovery resolved, never the caller's string, and resolves it again against
+  `docker ps -a`; only the full id it found reaches `docker cp`. For a grant,
+  only the container it resolves to must be in scope.
+- **Returns:** `{ "node", "container", "path", "size", "sha256", "verified",
+  "replaced", "changelog" }`. `size` and `sha256` are of what the container
+  gave back, not of what was sent; `verified` is true only when the container
+  returned exactly those bytes when the helper read the file back, and
+  `replaced` that a file already there was overwritten. **The content is in no
+  answer, audit row or changelog entry.**
+- **Nothing is written on a refusal.** The helper reads and checks its stream
+  first (a short stream or a digest that is not the declared one is `conflict`
+  with `reason: checksum_mismatch`, and no docker call is made), resolves the
+  container, takes the project's lock, resolves it again, and only then probes
+  the target by reading it back: a regular file already there is `conflict`
+  with `reason: exists` unless `overwrite`, and a directory or a link is
+  `conflict` with `reason: not_a_file` and is **never** replaced. A container
+  that stopped between the two listings is `conflict` (`not_running`,
+  `changed`). A probe docker refuses for another reason is that error, and one
+  that answers nothing at all is an internal error — neither is ever read as an
+  absent path and written over.
+- **A write that cannot be read back is not a success.** The helper reads the
+  file back and hashes it; if it does not get exactly the declared bytes, the
+  call is `verify_failed` with `data` `{what: "upload", exists: false,
+  verified: false, path, size, sha256}` — the bytes may or may not be there,
+  and the answer says which is unknown rather than claiming either. Such a call
+  writes no changelog entry: its error carries the path, size and digest.
+- Mode `dynamic` by default (§Conventions, *Approval*): it carries no
+  `_meta["anthropic/requiresUserInteraction"]` flag, and a grant's `approval`
+  map can set it for that grant (`"homelab_docker_copy_in": "required"`). Tier:
+  write. Policy key `docker.copy_in` (`require_reason` false by default for an
+  operator; a grant always needs a `reason`); the project the policy is
+  resolved for is the resolved container's compose project, and the check runs
+  after resolution.
+- **Grants.** Grantable on a container, project or root target only (§Routes
+  and principals) — the same three `docker.exec` takes, because writing a file
+  a container may read is the same reach as running a command in it. A node
+  rule listing `docker.copy_in` is refused when a spec is created or replaced.
+  A container rule reaches its own container only; a project rule every
+  container of the project; a root rule every container of its projects. A
+  grant is **never asked**: what its rules and the node's helper allow it does,
+  and anything else it is refused. Its copy into a privileged container needs
+  `exec_privileged: true` on a covering rule, exactly as `docker.exec` does
+  (`denied`, `rule: exec_into_privileged`, or `reason: unjudgeable_mount`), and
+  a container whose `com.docker.compose.project` label names none of its
+  projects is `denied`, `rule: tenant_scope`.
+- **Self-target.** A resolved container of the server's own compose project
+  (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`): a file written there
+  is one the server reads with its own credentials and secrets. A grant's call
+  is refused with `self_target` before anything is sent; an admin's asks for
+  approval (trigger `self_target`), in the same request as `exec_privileged`
+  when both fire. The guard exists only when both variables are set.
+- **Approval.** An operator's call into a container the node's helper judges
+  privileged (the `docker.container_inspect` judgement described under
+  `homelab_docker_exec`, *Privileged containers, by role*) asks for approval
+  through the session's gate (trigger `exec_privileged`), after the target
+  resolves and the reason is checked and before anything is written; the
+  summary names the node, project, service, container, path, size and
+  `overwrite`. The inspection is made only when the trigger can fire (an
+  operator, mode not `never`, `exec_privileged: ask`). A grant is never asked.
+- **Audit and changelog record different things.** The audit row (local to the
+  server) has the container as its target (`{type: container, node, project,
+  container, root?}`) plus `path`, `size`, `sha256` and `overwrite`, noted
+  before the write, and `replaced` and `verified` after it. No byte of the
+  content is in it. The changelog entry (git-tracked) has `reason` as its
+  summary, tags `docker` and `copy_in`, the node, and a body naming the
+  container, the path, the size and the digest: `<container>:<path> (<n>
+  bytes, sha256 <x>)` (`node_ops::copy_in_changelog_subject`). Only a write the
+  container read back is recorded.
+- **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
+  `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
+  `unreachable`, `verify_failed` (+`what`, `exists`, `verified`, `path`, `size`,
+  `sha256`), `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
+  `target`), `helper` (kind `conflict` with `data.reason` `exists`,
+  `not_a_file`, `not_running`, `changed` or `checksum_mismatch`; or
+  `helper_unavailable`), and for an operator the approval codes
+  (`approval_required`, `approval_declined`, `approval_unavailable`,
+  `approval_stale`).
+- **CLI.** `hlctrl docker-copy-in <service> --path P (--from FILE | --stdin)
+  [--node N] [--mode M] [--owner U:G] [--overwrite] [--sha256 S] [--reason R]
+  [--no-changelog]`. It runs the same core function as the tool
+  (`node_ops::run_recorded_copy_in` over `node_ops::copy_in_request` and
+  `node_ops::docker_copy_in`), so the same input is refused for the same
+  reason, the service resolves exactly as for the tool, and the printed fields
+  and the changelog entry are the tool's. The bytes come from `--from FILE` or
+  `--stdin`, exactly one (`--from` refuses a file whose size is over the limit
+  before reading it; `--stdin` reads at most one byte past it). `--reason` is
+  optional; given, it is the changelog summary, and without it no entry is
+  written. Nothing is asked: the CLI is the admin, and there is no approval
+  gate on it. The self-target refusal and the policy engine are the server's;
+  the CLI has neither. The CLI keeps no audit log, so a CLI run's path, size
+  and digest are recorded only in its changelog entry.
+
 ### `homelab_compose_run`
 
 Run a one-shot command in a **new** container of one compose service (`docker
@@ -7493,10 +7635,11 @@ What is guarded:
   lifecycle verb on other services of the project asks an admin. An admin who
   approves a write to the server's own compose file redeploys it with the CLI
   or by release, since `up` of the server's own service is refused.
-- `homelab_docker_exec` into one of its containers and `homelab_compose_run`
-  in one of its services: the command runs with the server's credentials and
-  secrets. For an admin this is one approval with the `exec_privileged`
-  reason when that fires too.
+- `homelab_docker_exec` into one of its containers, `homelab_docker_copy_in`
+  into one of them, and `homelab_compose_run` in one of its services: the
+  command runs with the server's credentials and secrets, and a file written
+  into the container is one the server reads with them. For an admin this is
+  one approval with the `exec_privileged` reason when that fires too.
 - `homelab_secret_generate`, `homelab_secret_set`, `homelab_secret_delete`,
   `homelab_secret_wire` and `homelab_secret_copy` (either side) on it.
 - The file tools, on the path they resolved, whether addressed by `service`
@@ -8007,9 +8150,9 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   node not tied to another project; the resolved path then decides), and for
   a root-addressed call (`root` + `node`) a rule listing the operation could
   cover a path in that root (a `node` rule, a `root` rule for that root, or a
-  `path` rule on the node not tied to a project; never a `project` rule); `homelab_compose` — below. `homelab_docker_exec` is the one
-  exception: only the container the name resolves to, and the candidates of
-  an ambiguity, must be in scope (§`homelab_docker_exec`).
+  `path` rule on the node not tied to a project; never a `project` rule); `homelab_compose` — below. `homelab_docker_exec` and
+  `homelab_docker_copy_in` are the exception: only the container the name
+  resolves to, and the candidates of an ambiguity, must be in scope (§`homelab_docker_exec`).
 - **Host logs: a node.** `homelab_logs` without a `service` reads a node's
   host journal and is the op `logs.host_read`, which only a `node` rule may
   list; it covers every unit of that node (a rule cannot name one).
@@ -8061,7 +8204,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `compose.oneshot`, `secret.copy`, `secret.delete` or `secret.wire` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `secret.copy`, `secret.delete` or `secret.wire` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
@@ -8072,7 +8215,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | tool | `project` rule | `container` rule |
   | --- | --- | --- |
-  | `homelab_logs` (`logs.read`), `homelab_inspect`, `homelab_which`, `homelab_status`, `homelab_docker_exec` | every container of the project | that container |
+  | `homelab_logs` (`logs.read`), `homelab_inspect`, `homelab_which`, `homelab_status`, `homelab_docker_exec`, `homelab_docker_copy_in` | every container of the project | that container |
   | `homelab_logs` (`logs.host_read`) | never (refused when the grant is created) | never (refused when the grant is created); a `node` rule only |
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
@@ -8399,6 +8542,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |
+| `homelab_docker_copy_in` | `docker.copy_in` | container (also project) | yes |
 | `homelab_compose_run` | `compose.oneshot` | project | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |

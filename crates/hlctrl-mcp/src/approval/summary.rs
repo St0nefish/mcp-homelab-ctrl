@@ -682,6 +682,12 @@ fn headline(req: &ApprovalRequest) -> String {
             of()
         )),
         "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),
+        "homelab_docker_copy_in" => at(format!(
+            "Write {} into container {}{}",
+            gs("path"),
+            gs("container"),
+            of()
+        )),
         "homelab_file_write" => at(format!("Write {}{}", path(), of())),
         "homelab_file_edit" => at(format!("Edit {}{}", path(), of())),
         "homelab_file_remove" if t.get("recursive") == Some(&Value::Bool(true)) => at(format!(

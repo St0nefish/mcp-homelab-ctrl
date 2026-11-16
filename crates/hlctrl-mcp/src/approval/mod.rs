@@ -105,6 +105,7 @@ pub const APPROVE_TOOL: &str = "homelab_approve";
 /// Every path of these handlers settles before it acts.
 pub const HANDLER_GATED: &[&str] = &[
     "homelab_docker_exec",
+    "homelab_docker_copy_in",
     "homelab_compose_run",
     "homelab_compose",
     "homelab_compose_remove",
@@ -186,6 +187,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_helper_status", Never),
         ("homelab_helper_update", Always),
         ("homelab_docker_exec", Dynamic),
+        ("homelab_docker_copy_in", Dynamic),
         ("homelab_compose_run", Dynamic),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
@@ -1225,6 +1227,80 @@ impl crate::HomelabServer {
             ApprovalRequest {
                 tool: TOOL.to_string(),
                 op: "docker.exec".to_string(),
+                target_label: "Target",
+                target: target.as_object().cloned().unwrap_or_default(),
+                reasons,
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `docker.copy_in` of `req` into `container`:
+    /// asks when the container is privileged (trigger `exec_privileged`, read
+    /// through `docker.container_inspect`: a file the container may read is
+    /// the same reach as a command run in it), when it is a container of this
+    /// server's own project (trigger `self_target`: the file lands beside
+    /// this server's credentials and secrets), or when the tool's mode is
+    /// `always`; both triggers make one request, so one prompt. A grant and a
+    /// `never` mode ask nothing and inspect nothing (a grant's copy into this
+    /// server's own project is refused by `docker_copy_in_on`).
+    pub(crate) async fn approve_copy_in(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        container: &crate::authz::Authorized<crate::authz::Container>,
+        req: &hlctrl_core::node_ops::CopyInRequest,
+    ) -> Result<(), HlError> {
+        const TOOL: &str = "homelab_docker_copy_in";
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        let m = &container.0;
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        if cfg.tool_mode(TOOL) == ToolMode::Never {
+            return Ok(());
+        }
+        let mut reasons = Vec::new();
+        if cfg.triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(m))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "the file lands at {} in container {} of '{}' on {}, beside this \
+                     server's credentials and secrets",
+                    req.path, m.container, id.project, id.node
+                ),
+            });
+        }
+        if cfg.triggers.exec_privileged == config::Ask::Ask
+            && hlctrl_core::inspect::container_privileged(
+                self.runner.as_ref(),
+                inv,
+                &self.cfg,
+                &container.caller(),
+                m,
+            )
+            .await?
+        {
+            reasons.push(Reason::ExecPrivileged {
+                container: m.container.clone(),
+            });
+        }
+        let target = json!({
+            "node": m.node,
+            "project": m.project,
+            "service": m.service,
+            "container": m.container,
+            "path": req.path,
+            "size": req.size.get(),
+            "overwrite": req.overwrite,
+        });
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: TOOL.to_string(),
+                op: "docker.copy_in".to_string(),
                 target_label: "Target",
                 target: target.as_object().cloned().unwrap_or_default(),
                 reasons,

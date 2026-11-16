@@ -797,6 +797,18 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   (`self_target`) and asks an admin's approval (§6.5). Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
+- `homelab_docker_copy_in` — one file the call carries (`content` or
+  `content_base64`, at most 16 MiB) written into one running container resolved
+  through discovery by exact name, over the helper's `docker.copy_in` (`docker
+  cp` of a one-entry tar the helper builds). The helper probes the target first:
+  an existing file needs `overwrite`, a directory or a link is never replaced;
+  it reads the file back and hashes it, and a write it cannot confirm is
+  `verify_failed`, not a success. Not undoable. Nothing comes back out of the
+  container but the path, size and digest, so there is no output to scrub. When
+  the self identity is configured, the server's own container is refused for a
+  tenant (`self_target`) and asks an admin's approval (§6.5). Its changelog
+  entry names the container, the path, the size and the digest. Grantable on a
+  container, project or root rule, never a node rule.
 - `homelab_compose_run` — an argv array run in a new container of one compose
   service (`compose.oneshot`: `docker compose run --rm --no-deps -T --pull
   never`, every flag static), the project resolved through discovery by exact
@@ -853,6 +865,10 @@ is the checklist, not a server guarantee.
   (a container rule, a project or a root rule, never a node rule) or in a new
   container of a compose service (project or root rule). Grantable; into a
   privileged container only when the rule sets `exec_privileged`.
+- [ ] `homelab_docker_copy_in`: one file the call carries written into a running
+  container (`docker.copy_in`). Grantable on the same three rule kinds as
+  `docker.exec`, never a node rule; into a privileged container only when the
+  rule sets `exec_privileged`.
 - [ ] `homelab_secret_generate`, `homelab_secret_copy`: write a secret the
   helper draws, or copy one between two projects on a node (a grant needs
   both projects; never a `node` rule). The value never reaches the agent, but
@@ -1079,9 +1095,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   to those the grant covers, so a project's name, which matches all of the
   project's containers, does not reach one of them through a `container`
   rule. With every match in scope the name resolves as for an operator,
-  an ambiguity included. `homelab_docker_exec` resolves first, over every
-  match, and requires only the resolved container, or every candidate of
-  an ambiguity, to be in scope (`HomelabServer::exec_target`). A `project` rule covers the project, every
+  an ambiguity included. `homelab_docker_exec` and `homelab_docker_copy_in`
+  resolve first, over every match, and require only the resolved container, or
+  every candidate of an ambiguity, to be in scope (`HomelabServer::exec_target`).
+  A `project` rule covers the project, every
   container and service of it, and the paths in its directory; a `root`
   rule covers the same for every project whose policy root, as the node's
   helper reports it (`compose.discover`, `compose.locate`, or the root a
@@ -1111,8 +1128,8 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   service uses outside its projects is admitted by its allowance. A rule on
   a `project`, `root`, `container` or `node` target may carry a `compose`
   allowance (the helper's `AllowanceFields`, optionally narrowed to some
-  `services`) and, when it lists `docker.exec` or `compose.oneshot`,
-  `exec_privileged`. `authorize` builds the witness's role from the
+  `services`) and, when it lists `docker.exec`, `docker.copy_in` or
+  `compose.oneshot`, `exec_privileged`. `authorize` builds the witness's role from the
   decision alone (`role::caller_for`): one allowance entry per rule covering
   the subject's project, whatever ops those rules list, for the rule's own
   `services` (a container rule's narrowed to its container's service), plus
@@ -1212,8 +1229,9 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend` and
   `homelab_grant_update` (`approval::DEFAULT_MODES` is the authoritative table);
 - `dynamic` asks when a trigger (`approval.triggers`) fires:
-  `exec_privileged` (`homelab_docker_exec` into a container the helper judges
-  privileged, `docker.container_inspect`; `homelab_compose_run` of a service
+  `exec_privileged` (`homelab_docker_exec` or `homelab_docker_copy_in` into a
+  container the helper judges privileged, `docker.container_inspect`;
+  `homelab_compose_run` of a service
   whose rendered items hold `privileged`), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root
@@ -1485,7 +1503,8 @@ controller decides:
     tenant the socket is admitted only by the baseline, under the service's
     recorded definition (no allowance field admits it). A stale
     container is refused on `start`/`restart`.
-  - **Exec into a privileged container** (`docker.exec`, `compose.oneshot`):
+  - **Exec into a privileged container** (`docker.exec`, `docker.copy_in`,
+    `compose.oneshot`):
     an admin's runs, behind the server's `exec_privileged` approval (§6.2);
     a tenant's needs `exec_privileged` in its allowance (`denied`, rule
     `exec_into_privileged`; default false).
@@ -1539,7 +1558,9 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   forward; the command-running ops are `docker.exec`, an argv inside a
   container the controller resolved (`homelab_docker_exec`), and
   `compose.oneshot`, an argv inside a new container of a compose service of a
-  project it resolved (`homelab_compose_run`), never on the host. The
+  project it resolved (`homelab_compose_run`), never on the host.
+  `docker.copy_in` (`homelab_docker_copy_in`) carries bytes, not a command, to
+  one path in a container the controller resolved. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
   policy allows, with the `admin` role the controller may assert: the helper
@@ -1592,7 +1613,9 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   required, and the helper exposes no docker passthrough. `docker.exec` is not
   one: it runs an argv in a resolved container only, with no flag that widens it;
   nor is `compose.oneshot`, whose container is the service as its definition
-  renders it, with no flag that adds a mount, port, env, entrypoint or privilege.
+  renders it, with no flag that adds a mount, port, env, entrypoint or privilege;
+  nor `docker.copy_in`, which writes the bytes one call carries to one absolute
+  path in a resolved container and has no flag that writes anywhere else.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
   against resolved targets, and its calls reach the helper as a `tenant`
   carrying its projects and resolved allowance, which the helper enforces as a
@@ -1782,7 +1805,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` or `homelab_docker_copy_in` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval (unless the client's gate is `none`). Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

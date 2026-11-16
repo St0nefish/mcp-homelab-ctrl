@@ -2353,6 +2353,61 @@ struct DockerExecParams {
     reason: Option<String>,
 }
 
+/// The file one `homelab_docker_copy_in` call writes: `content` or
+/// `content_base64`, exactly one of them.
+///
+/// Unknown fields are refused, not ignored: a caller passing `encoding`,
+/// `append`, `mkdir` or `source` must learn that the call does not do what it
+/// asked.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DockerCopyInParams {
+    /// Service name, matched exactly (a project, service or container name,
+    /// never a substring) and resolved to one running container.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The path inside the container the file lands at: absolute, at most
+    /// 4096 bytes, no `..` or empty component, no trailing `/`.
+    path: String,
+    /// The file as text. Exactly one of `content` and `content_base64`; at
+    /// most 16777216 bytes.
+    #[serde(default)]
+    content: Option<String>,
+    /// The file as base64, for bytes that are not text. Exactly one of
+    /// `content` and `content_base64`; at most 16777216 bytes once decoded.
+    #[serde(default)]
+    content_base64: Option<String>,
+    /// The sha256 the content must hash to, 64 lowercase hex. Checked here,
+    /// before anything is sent; a mismatch is `invalid_input` (optional).
+    #[serde(default)]
+    sha256: Option<String>,
+    /// The mode to give the file: three or four octal digits, at most 2777
+    /// (default 0644) (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// The owner to give the file, `uid:gid`, both decimal numbers (default
+    /// 0:0) (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Replace a file that is already at `path`. Without it, one is `conflict`
+    /// (`exists`). A directory or a link is never replaced.
+    #[serde(default)]
+    overwrite: bool,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 /// Unknown fields are refused, not ignored: a caller passing `env`,
 /// `volumes`, `ports`, `entrypoint`, `tty` or `privileged` must learn that
 /// the call does not do what it asked.
@@ -5461,6 +5516,69 @@ impl HomelabServer {
                 &p.argv,
                 p.reason.as_deref(),
                 self.docker_exec_on(&inv, &container, req),
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_copy_in",
+        description = "Write one file into one container (`docker cp` of a file the call carries, \
+                       through the node helper) — a config file, a script, a public key — without \
+                       editing anything on the node's filesystem. The bytes are the call's own \
+                       input stream, never a node path and never a shell argument: give `content` \
+                       (text) or `content_base64` (bytes), exactly one, at most 16777216 bytes. \
+                       `service` is matched exactly (never a substring) to one compose service, \
+                       then to its one running container; a stopped service is not_found. `path` \
+                       is absolute inside the container. The helper probes the target first: a \
+                       file already there needs `overwrite`, a directory or a link is never \
+                       replaced, and nothing is written in either case. It then reads the file \
+                       back and hashes it, and a write it cannot read back is an error \
+                       (`verify_failed`), not a success. Returns node, container, path, size, \
+                       sha256, verified, replaced and changelog; the content is in no answer, \
+                       log or changelog entry. `mode` (default 0644) and `owner` (`uid:gid`, \
+                       default 0:0) are the file's, set inside the container. A reason is \
+                       auto-logged as a changelog entry naming the container, the path, the \
+                       size and the digest. NOT undoable: the file replaces whatever was there."
+    )]
+    async fn homelab_docker_copy_in(
+        &self,
+        Parameters(p): Parameters<DockerCopyInParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.copy_in";
+        let result = async {
+            let principal = Self::caller()?;
+            // The caller's values first: a bad path, size or digest costs no
+            // round trip, and a declared digest that is not the content's is
+            // refused before a node is contacted at all.
+            let bytes =
+                node_ops::copy_in_content(p.content.as_deref(), p.content_base64.as_deref())?;
+            let req = node_ops::copy_in_request(
+                &p.path,
+                p.mode.as_deref(),
+                p.owner.as_deref(),
+                p.overwrite,
+                &bytes,
+                p.sha256.as_deref(),
+            )?;
+            // The same resolution `docker.exec` makes: exact name, running
+            // containers only, and the resolved container is what is sent.
+            let (inv, container) = self
+                .exec_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
+            self.approve_copy_in(&principal, &inv, &container, &req)
+                .await?;
+            // The write and its changelog entry are the CLI's path too.
+            node_ops::run_recorded_copy_in(
+                &self.cfg,
+                &self.state_git(),
+                &self.state_guard,
+                p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.copy_in_on(&inv, &container, req, &bytes),
             )
             .await
         }
@@ -25869,6 +25987,367 @@ nodes:
             );
         }
 
+        // ---- homelab_docker_copy_in ------------------------------------------
+
+        fn copy_in(service: &str, path: &str, content: &str) -> Parameters<DockerCopyInParams> {
+            Parameters(DockerCopyInParams {
+                service: service.into(),
+                node: None,
+                path: path.into(),
+                content: Some(content.into()),
+                content_base64: None,
+                sha256: None,
+                mode: None,
+                owner: None,
+                overwrite: false,
+                reason: Some("ship it".into()),
+                changelog: true,
+            })
+        }
+
+        /// [`authelia`], whose `docker.copy_in` echoes the request back after
+        /// reading its stream, and answers `verified` as given.
+        fn copy_in_server(verified: bool) -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+            use hlctrl_priv::proto::docker_ops::{CopyInResult, DockerCopyIn};
+            use hlctrl_priv::proto::stream::StreamIn;
+            let (d, server, h) = authelia();
+            h.with_container_env(&[]).with_container_privileged(false);
+            h.on_ctx::<DockerCopyIn, _>(move |ctx, p| {
+                ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+                Ok(CopyInResult {
+                    path: p.path.clone(),
+                    size: p.size.get(),
+                    sha256: p.sha256.clone(),
+                    verified,
+                    replaced: true,
+                })
+            });
+            (d, server, h)
+        }
+
+        fn copy_ins(h: &FakeHelper) -> Vec<Value> {
+            h.calls_of(Method::DockerCopyIn)
+                .iter()
+                .map(|c| json!([c.params["container"], c.params["path"], c.params["size"]]))
+                .collect()
+        }
+
+        /// `content` and `content_base64` both arrive as the op's input
+        /// stream; the answer is the helper's read-back, and the audit row
+        /// names the container, the path, the size and the digest — never the
+        /// content.
+        #[tokio::test]
+        async fn copy_in_writes_both_content_forms_and_records_the_call() {
+            use hlctrl_priv::proto::stream::Sha256Hex;
+            let (_d, server, h) = copy_in_server(true);
+            let me = principal::Principal::Operator {
+                credential: principal::OperatorCredential::Unauthenticated,
+                sub: None,
+                client_id: None,
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            ))
+            .await;
+            let out = out.0;
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["node"], "box1");
+            assert_eq!(out["container"], "authelia");
+            assert_eq!(out["path"], "/etc/app.conf");
+            assert_eq!(out["size"], 5);
+            assert_eq!(out["sha256"], Sha256Hex::of(b"hello").as_str());
+            assert_eq!(out["verified"], true);
+            assert_eq!(out["replaced"], true);
+            assert!(out["changelog"].is_object(), "{out}");
+            assert_eq!(
+                copy_ins(&h),
+                [json!(["authelia", "/etc/app.conf", 5])],
+                "{:?}",
+                h.methods()
+            );
+            let sent = &h.calls_of(Method::DockerCopyIn)[0].params;
+            assert_eq!(sent["role"], "admin", "{sent}");
+            assert_eq!(sent["overwrite"], false, "{sent}");
+            assert!(sent.get("mode").is_none(), "{sent}");
+
+            let row = audit::AuditRecord::for_call(&me, "homelab_docker_copy_in", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+            assert_eq!(row.op.as_deref(), Some("docker.copy_in"));
+            let t = row.target.expect("target");
+            assert_eq!(t["type"], "container", "{t}");
+            assert_eq!(t["container"], "authelia", "{t}");
+            assert_eq!(t["path"], "/etc/app.conf", "{t}");
+            assert_eq!(t["size"], 5, "{t}");
+            assert_eq!(t["sha256"], Sha256Hex::of(b"hello").as_str(), "{t}");
+            assert_eq!(t["replaced"], true, "{t}");
+            assert!(!t.to_string().contains("hello"), "{t}");
+
+            // The same call with the bytes as base64, and the attrs sent.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            p.content_base64 = Some("aGVsbG8=".to_string());
+            p.mode = Some("0640".into());
+            p.owner = Some("1000:0".into());
+            p.overwrite = true;
+            p.sha256 = Some(Sha256Hex::of(b"hello").as_str().to_string());
+            let Json(out) = server.homelab_docker_copy_in(Parameters(p)).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let sent = &h.calls_of(Method::DockerCopyIn)[1].params;
+            assert_eq!(sent["mode"], 0o640, "{sent}");
+            assert_eq!(sent["uid"], 1000, "{sent}");
+            assert_eq!(sent["gid"], 0, "{sent}");
+            assert_eq!(sent["overwrite"], true, "{sent}");
+        }
+
+        /// A write the container would not read back is `verify_failed`, and
+        /// it carries what cannot be confirmed.
+        #[tokio::test]
+        async fn copy_in_the_container_would_not_read_back_is_verify_failed() {
+            use hlctrl_priv::proto::stream::Sha256Hex;
+            let (_d, server, _h) = copy_in_server(false);
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["error"], "verify_failed", "{}", out.0);
+            assert_eq!(out.0["data"]["what"], "upload", "{}", out.0);
+            assert_eq!(out.0["data"]["exists"], false, "{}", out.0);
+            assert_eq!(out.0["data"]["verified"], false, "{}", out.0);
+            assert_eq!(out.0["data"]["path"], "/etc/app.conf", "{}", out.0);
+            assert_eq!(out.0["data"]["size"], 5, "{}", out.0);
+            assert_eq!(
+                out.0["data"]["sha256"],
+                Sha256Hex::of(b"hello").as_str(),
+                "{}",
+                out.0
+            );
+        }
+
+        /// Both content arguments, or neither, an oversized file, a digest
+        /// that is not the content's, and a bad path, mode or owner are all
+        /// refused before a node is contacted; a missing reason, where
+        /// `server.yaml` requires one, is `reason_required`.
+        #[tokio::test]
+        async fn copy_in_refusals_never_reach_the_helper() {
+            let (_d, mut server, h) = copy_in_server(true);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {docker.copy_in: {require_reason: true}}")
+                    .unwrap(),
+            );
+
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content_base64 = Some("aGVsbG8=".into());
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+
+            // A base64 text past what the limit can be: refused on its own
+            // length, and the message names both sizes.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.content = None;
+            p.content_base64 = Some("A".repeat(node_ops::COPY_IN_ENCODED_MAX + 1));
+            let out = server.homelab_docker_copy_in(Parameters(p)).await.0.0;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let msg = out["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&(node_ops::COPY_IN_ENCODED_MAX + 1).to_string()),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&node_ops::COPY_IN_ENCODED_MAX.to_string()),
+                "{msg}"
+            );
+
+            // More than the limit is refused with both sizes named, before
+            // anything is sent.
+            let over = "x".repeat(node_ops::COPY_IN_MAX_BYTES as usize + 1);
+            let out = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", &over))
+                .await
+                .0
+                .0;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            let msg = out["message"].as_str().unwrap();
+            assert!(
+                msg.contains(&(node_ops::COPY_IN_MAX_BYTES + 1).to_string()),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&node_ops::COPY_IN_MAX_BYTES.to_string()),
+                "{msg}"
+            );
+
+            // A declared digest that is not the content's.
+            let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+            p.sha256 = Some("0".repeat(64));
+            assert_eq!(
+                server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                "invalid_input"
+            );
+            let asked = h.calls().len();
+            for (path, mode, owner) in [
+                ("etc/app.conf", None, None),
+                ("/a/../b", None, None),
+                ("/etc/app.conf", Some("0999"), None),
+                ("/etc/app.conf", Some("4755"), None),
+                ("/etc/app.conf", None, Some("root:wheel")),
+                ("/etc/app.conf", None, Some("1000")),
+            ] {
+                let Parameters(mut p) = copy_in("authelia", path, "hello");
+                p.mode = mode.map(str::to_string);
+                p.owner = owner.map(str::to_string);
+                let out = server.homelab_docker_copy_in(Parameters(p)).await.0.0;
+                assert_eq!(out["error"], "invalid_input", "{path} {mode:?} {owner:?}");
+            }
+            assert_eq!(h.calls().len(), asked, "{:?}", h.methods());
+
+            for reason in [None, Some("  ".to_string())] {
+                let Parameters(mut p) = copy_in("authelia", "/etc/app.conf", "hello");
+                p.reason = reason;
+                assert_eq!(
+                    server.homelab_docker_copy_in(Parameters(p)).await.0.0["error"],
+                    "reason_required"
+                );
+            }
+            assert!(copy_ins(&h).is_empty(), "{:?}", h.methods());
+        }
+
+        /// The helper's refusal of a privileged target, and its `exists`
+        /// conflict, keep their code and rule.
+        #[tokio::test]
+        async fn copy_in_keeps_the_helpers_refusals_structured() {
+            use hlctrl_priv::proto::docker_ops::DockerCopyIn;
+            let (_d, server, h) = authelia();
+            h.with_container_env(&[]).with_container_privileged(false);
+            h.on::<DockerCopyIn, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Denied,
+                    "container authelia is privileged",
+                )
+                .with("rule", "exec_into_privileged")
+                .with("target", "0".repeat(64)))
+            });
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{}", out.0);
+            assert_eq!(out.0["rule"], "exec_into_privileged", "{}", out.0);
+
+            h.on::<DockerCopyIn, _>(|_| {
+                Err(hlctrl_priv::proto::HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Conflict,
+                    "a file is already there",
+                )
+                .with("reason", "exists"))
+            });
+            let Json(out) = server
+                .homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello"))
+                .await;
+            assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+            assert_eq!(out.0["data"]["reason"], "exists", "{}", out.0);
+        }
+
+        /// A grant in scope writes and is asked nothing; one out of scope gets
+        /// the uniform refusal and reaches no node.
+        #[tokio::test]
+        async fn copy_in_is_contained_to_the_grants_scope() {
+            let (_d, server, h) = copy_in_server(true);
+            let mine = grant(project_rule(&["docker.copy_in"], "authelia"));
+            let Json(out) = principal::scope(
+                mine.clone(),
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            let tenant = json!({"tenant": {"projects": ["authelia"]}});
+            assert_eq!(
+                h.calls_of(Method::DockerCopyIn)[0].params["role"],
+                tenant,
+                "a grant's own wire role"
+            );
+
+            let other = grant(project_rule(&["docker.copy_in"], "auth"));
+            let Json(out) = principal::scope(
+                other,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(out.0["op"], "docker.copy_in", "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+
+            // A container rule reaches its own container only.
+            let named = grant(container_rule(&["docker.copy_in"], &["authelia-whoami"]));
+            let Json(out) = principal::scope(
+                named,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// A copy into a privileged container, or into this server's own
+        /// project, asks the admin; a grant is refused the self-target and
+        /// never asked.
+        #[tokio::test]
+        async fn copy_in_asks_an_admin_for_a_privileged_or_self_target() {
+            let (_d, mut server, h) = copy_in_server(true);
+            // Privileged: the node's inspect says so, and the admin is asked.
+            h.with_container_privileged(true);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(copy_ins(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            h.with_container_privileged(false);
+
+            // This server's own project.
+            server.self_identity = Some(SelfIdentity {
+                project: "authelia".into(),
+                node: "box1".into(),
+                service: None,
+            });
+            let tenant = grant(project_rule(&["docker.copy_in"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert_eq!(copy_ins(&h).len(), 1, "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_copy_in",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_copy_in(copy_in("authelia", "/etc/app.conf", "hello")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert_eq!(copy_ins(&h).len(), 2, "{:?}", h.methods());
+        }
+
         // ---- homelab_compose_run ---------------------------------------------
 
         fn oneshot(
@@ -27885,6 +28364,7 @@ nodes:
                 "homelab_helper_status" => json!({"node": "nodeA"}),
                 "homelab_dataset_for_path" => json!({"node": "nodeA", "path": "/pool3/test/x"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
+                "homelab_docker_copy_in" => with(json!({"path": "/etc/app.conf", "content": "x"})),
                 "homelab_compose_run" => {
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
                 }
@@ -27955,6 +28435,7 @@ nodes:
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
                 "homelab_dataset_for_path" => server.homelab_dataset_for_path(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
+                "homelab_docker_copy_in" => server.homelab_docker_copy_in(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,

@@ -1408,6 +1408,56 @@ pub enum RuntimeCmd {
         argv: Vec<String>,
     },
 
+    /// Write one file into one running container
+    /// (`homelab_docker_copy_in`: `docker cp` of bytes the command carries,
+    /// through the node helper). NOT undoable: the file replaces whatever was
+    /// at the path.
+    ///
+    /// The bytes come from `--from FILE` or `--stdin`, exactly one of them,
+    /// at most 16 MiB; they are sent to the node as the call's own stream,
+    /// never as a command argument. `service` is resolved to one running
+    /// container, matched exactly (a project, service or container name,
+    /// never a substring). A file already at `--path` needs `--overwrite`; a
+    /// directory or a link is never replaced. The node reads the file back and
+    /// hashes it, and a write it cannot read back is an error
+    /// (`verify_failed`). `--reason` is recorded in the changelog when given.
+    #[command(name = "docker-copy-in")]
+    DockerCopyIn {
+        /// Service name: resolved, exactly, to one running container.
+        service: String,
+        /// The path inside the container the file lands at (absolute).
+        #[arg(long)]
+        path: String,
+        /// Read the file from this file. Not with --stdin.
+        #[arg(long, value_name = "FILE", conflicts_with = "stdin")]
+        from: Option<String>,
+        /// Read the file from stdin. Not with --from.
+        #[arg(long)]
+        stdin: bool,
+        /// Limit to a single node.
+        #[arg(long)]
+        node: Option<String>,
+        /// The mode to give the file: three or four octal digits (default 0644).
+        #[arg(long)]
+        mode: Option<String>,
+        /// The owner to give the file, `uid:gid`, both decimal numbers.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Replace a file that is already at the path.
+        #[arg(long)]
+        overwrite: bool,
+        /// The sha256 the file must hash to, 64 lowercase hex; checked here,
+        /// before anything is sent.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Why; recorded in the changelog when given.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Write no changelog entry for this call.
+        #[arg(long)]
+        no_changelog: bool,
+    },
+
     /// Run a one-shot command in a new container of one compose service
     /// (`homelab_compose_run`: `docker compose run --rm --no-deps -T --pull
     /// never`, no TTY, no stdin). NOT undoable; known secret values in the
@@ -3223,6 +3273,70 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             .map_err(Into::into)
         }
 
+        RuntimeCmd::DockerCopyIn {
+            service,
+            path,
+            from,
+            stdin,
+            node,
+            mode,
+            owner,
+            overwrite,
+            sha256,
+            reason,
+            no_changelog,
+        } => {
+            // Exactly one source, and its bytes before any session: the same
+            // order the MCP tool keeps them in.
+            let bytes = match (from.as_deref(), stdin) {
+                (Some(f), false) => read_bounded_file(f)?,
+                (None, true) => read_bounded(std::io::stdin())?,
+                (Some(_), true) => bail!("supply either --from or --stdin, not both"),
+                (None, false) => bail!("supply --from FILE or --stdin"),
+            };
+            let req = node_ops::copy_in_request(
+                &path,
+                mode.as_deref(),
+                owner.as_deref(),
+                overwrite,
+                &bytes,
+                sha256.as_deref(),
+            )?;
+            // Exactly by name, to one service and then its running
+            // container (as the MCP tool).
+            let m = exec_container(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                node.as_deref(),
+            )
+            .await?;
+            let container =
+                ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            node_ops::run_recorded_copy_in(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                reason.as_deref(),
+                EntryMode::from_flag(!no_changelog),
+                node_ops::docker_copy_in(
+                    env.runner.as_ref(),
+                    env.inv,
+                    &env.cfg.deploy_user,
+                    &m.node,
+                    crate::CLI_CALLER.role_for_label(&m.project),
+                    container,
+                    req,
+                    &bytes,
+                ),
+            )
+            .await
+            .map_err(Into::into)
+        }
+
         RuntimeCmd::ComposeRun(ComposeRunArgs {
             service,
             compose_service,
@@ -3446,6 +3560,40 @@ fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<
         (None, Some(f)) => Ok(Some(read_file_or_stdin(&f, name)?)),
         (None, None) => Ok(None),
     }
+}
+
+/// The bytes of `path`, refused before they are read when the file is bigger
+/// than [`node_ops::COPY_IN_MAX_BYTES`]: both sizes are named, and a huge
+/// file is never pulled into memory to find that out.
+fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading {path}"))?
+        .len();
+    if size > node_ops::COPY_IN_MAX_BYTES {
+        return Err(anyhow!(
+            "{path} is {size} bytes; the limit is {} bytes",
+            node_ops::COPY_IN_MAX_BYTES
+        ));
+    }
+    std::fs::read(path).with_context(|| format!("reading {path}"))
+}
+
+/// At most [`node_ops::COPY_IN_MAX_BYTES`] of `r`, plus one byte to notice
+/// there was more: the limit is enforced by reading no further, so an endless
+/// or enormous source never fills memory.
+fn read_bounded<R: std::io::Read>(r: R) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = node_ops::COPY_IN_MAX_BYTES as usize;
+    let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+    r.take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("reading the file")?;
+    if buf.len() > limit {
+        return Err(anyhow!(
+            "the file is more than {limit} bytes; the limit is {limit} bytes"
+        ));
+    }
+    Ok(buf)
 }
 
 /// The text of `path`, or of stdin for `-`.
@@ -4204,6 +4352,33 @@ mod tests {
                 "migrate",
             ],
             &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                "/tmp/app.conf",
+                "--node",
+                "box4",
+                "--mode",
+                "0640",
+                "--owner",
+                "1000:1000",
+                "--overwrite",
+                "--sha256",
+                "0".repeat(64).as_str(),
+                "--reason",
+                "why",
+                "--no-changelog",
+            ],
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--stdin",
+            ],
+            &[
                 "docker-image-prune",
                 "box4",
                 "--unused-older-than-hours",
@@ -4246,6 +4421,18 @@ mod tests {
             &["docker-exec", "myapp", "--reason", "why", "--"],
             &["compose-run", "myapp", "migrate", "--reason", "why"],
             &["compose-run", "myapp", "--reason", "why", "--", "ls"],
+            // `docker-copy-in` names its source: both at once is refused by
+            // the parser (`conflicts_with`); neither is refused until the
+            // command runs.
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                "x",
+                "--stdin",
+            ],
         ] {
             let mut args = vec!["hlctrl"];
             args.extend_from_slice(bad);
@@ -7614,6 +7801,203 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
+    // ---- docker-copy-in, against a canned helper -----------------------------------
+
+    fn copy_in_helper() -> (FakeHelper, Inventory) {
+        use hlctrl_core::priv_client::proto::docker_ops::{CopyInResult, DockerCopyIn};
+        use hlctrl_core::priv_client::proto::stream::StreamIn;
+        let (h, inv) = file_helper();
+        h.on_ctx::<DockerCopyIn, _>(|ctx, p| {
+            ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+            Ok(CopyInResult {
+                path: p.path.clone(),
+                size: p.size.get(),
+                sha256: p.sha256.clone(),
+                verified: true,
+                replaced: false,
+            })
+        });
+        (h, inv)
+    }
+
+    #[tokio::test]
+    async fn docker_copy_in_sends_the_file_and_reports_the_write() {
+        use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+        let (h, inv) = copy_in_helper();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.conf");
+        std::fs::write(&file, b"hello").unwrap();
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                file.to_str().unwrap(),
+                "--mode",
+                "640",
+                "--owner",
+                "1000:0",
+                "--reason",
+                "ship it",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["container"], "myapp");
+        assert_eq!(out["path"], "/etc/app.conf");
+        assert_eq!(out["size"], 5);
+        assert_eq!(out["sha256"], Sha256Hex::of(b"hello").as_str());
+        assert_eq!(out["verified"], true);
+        assert_eq!(out["replaced"], false);
+        assert!(out["changelog"].is_object(), "{out}");
+        let sent = &h.calls_of(Method::DockerCopyIn)[0].params;
+        assert_eq!(sent["container"], "myapp", "{sent}");
+        assert_eq!(sent["path"], "/etc/app.conf", "{sent}");
+        assert_eq!(sent["size"], 5, "{sent}");
+        assert_eq!(sent["mode"], 0o640, "{sent}");
+        assert_eq!(sent["uid"], 1000, "{sent}");
+        assert_eq!(sent["gid"], 0, "{sent}");
+        assert_eq!(sent["overwrite"], false, "{sent}");
+        assert_eq!(sent["role"], "admin", "{sent}");
+    }
+
+    /// `--stdin` reads the bytes, and the reader stops one byte past the
+    /// limit rather than filling memory.
+    #[test]
+    fn docker_copy_in_reads_stdin_up_to_the_limit() {
+        assert_eq!(read_bounded(&b"hello"[..]).unwrap(), b"hello");
+        let over = vec![b'x'; node_ops::COPY_IN_MAX_BYTES as usize + 1];
+        let msg = read_bounded(&over[..]).unwrap_err().to_string();
+        assert!(msg.contains("more than 16777216"), "{msg}");
+        assert!(msg.contains("the limit is 16777216"), "{msg}");
+    }
+
+    /// Neither source is refused before anything is read or sent; both at
+    /// once is refused by the parser (`every_command_parses` covers that).
+    #[tokio::test]
+    async fn docker_copy_in_needs_a_source() {
+        let (h, inv) = copy_in_helper();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["docker-copy-in", "myapp", "--path", "/etc/app.conf"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("--from"), "{e}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A file over the limit is refused on its size before it is read, and a
+    /// `--sha256` that is not the file's is refused before any node is asked.
+    #[tokio::test]
+    async fn docker_copy_in_refuses_an_oversize_file_and_a_bad_digest() {
+        let (h, inv) = copy_in_helper();
+        let dir = tempfile::tempdir().unwrap();
+        // Sparse: the command reads the size, not the bytes on disk.
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(node_ops::COPY_IN_MAX_BYTES + 1)
+            .unwrap();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                big.to_str().unwrap(),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("16777217"), "{msg}");
+        assert!(msg.contains("16777216"), "{msg}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+
+        let file = dir.path().join("app.conf");
+        std::fs::write(&file, b"hello").unwrap();
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "docker-copy-in",
+                "myapp",
+                "--path",
+                "/etc/app.conf",
+                "--from",
+                file.to_str().unwrap(),
+                "--sha256",
+                &"0".repeat(64),
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls().is_empty(), "{:?}", h.methods());
+    }
+
+    /// A conflict the helper raises (`exists`) keeps its kind and its reason,
+    /// and a write the container would not read back is `verify_failed`.
+    /// Neither writes a changelog entry.
+    #[tokio::test]
+    async fn docker_copy_in_keeps_a_conflict_and_a_failed_verify_typed() {
+        use hlctrl_core::priv_client::proto::docker_ops::{CopyInResult, DockerCopyIn};
+        let (h, inv) = copy_in_helper();
+        let args = [
+            "docker-copy-in",
+            "myapp",
+            "--path",
+            "/etc/app.conf",
+            "--stdin",
+        ];
+        h.on::<DockerCopyIn, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "a file is already there")
+                    .with("reason", "exists"),
+            )
+        });
+        let e = run_file_cmd(&h, &inv, &args, &never_asked)
+            .await
+            .unwrap_err();
+        let body = hlctrl_core::error::envelope(hl(&e));
+        assert_eq!(body["error"], "helper", "{body}");
+        assert_eq!(body["kind"], "conflict", "{body}");
+        assert_eq!(body["data"]["reason"], "exists", "{body}");
+
+        h.on::<DockerCopyIn, _>(|p| {
+            Ok(CopyInResult {
+                path: p.path.clone(),
+                size: p.size.get(),
+                sha256: p.sha256.clone(),
+                verified: false,
+                replaced: false,
+            })
+        });
+        let e = run_file_cmd(&h, &inv, &args, &never_asked)
+            .await
+            .unwrap_err();
+        let body = hlctrl_core::error::envelope(hl(&e));
+        assert_eq!(body["error"], "verify_failed", "{body}");
+        assert_eq!(body["data"]["what"], "upload", "{body}");
+        assert_eq!(body["data"]["exists"], false, "{body}");
+        assert_eq!(body["data"]["path"], "/etc/app.conf", "{body}");
+        assert_eq!(h.calls_of(Method::DockerCopyIn).len(), 2);
     }
 
     // ---- compose-run, against a canned helper --------------------------------------

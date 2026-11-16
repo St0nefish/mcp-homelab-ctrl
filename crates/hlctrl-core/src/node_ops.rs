@@ -13,16 +13,17 @@ use std::time::Instant;
 
 use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeOneshot, ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune,
-    EXEC_ARGV_MAX, ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir,
-    ImagePruneParams, ImagePruneResult, ImageRow, OneshotParams, PruneHours, PruneMode,
-    VolumeDetail, VolumeLsResult,
+    ComposeOneshot, ContainerPath, ContainerRef, CopyInMode, CopyInParams, CopyInSize, DfResult,
+    DockerDf, DockerExec, DockerImageLs, DockerImagePrune, EXEC_ARGV_MAX, ExecArg, ExecOutputMax,
+    ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir, ImagePruneParams, ImagePruneResult,
+    ImageRow, OneshotParams, PruneHours, PruneMode, VolumeDetail, VolumeLsResult,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
     UpdateState,
 };
 use hlctrl_priv::proto::role::VolumeName;
+use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Dataset;
 use serde::Serialize;
@@ -618,6 +619,350 @@ pub fn oneshot_service(service: &str) -> Result<ServiceName> {
     })
 }
 
+// ---- docker.copy_in ------------------------------------------------------
+
+/// The largest file [`docker_copy_in`] carries: the helper's own input-stream
+/// limit for the op, so a bigger file is refused here rather than in the
+/// middle of a stream the helper has already been told the size of.
+pub const COPY_IN_MAX_BYTES: u64 = hlctrl_priv::proto::frame::limits::STREAM_IN_COPY;
+
+/// The longest base64 text [`copy_in_content`] will decode: 4 characters per
+/// 3 bytes, plus the at-most-2 `=` of padding and a little slack. A text
+/// longer than this cannot be [`COPY_IN_MAX_BYTES`] of file, and refusing it
+/// on its length alone means a huge string is never decoded or allocated.
+pub const COPY_IN_ENCODED_MAX: usize =
+    (COPY_IN_MAX_BYTES as usize).div_ceil(3) * 4 + COPY_IN_ENCODED_SLACK;
+
+/// The room in [`COPY_IN_ENCODED_MAX`] for base64 padding.
+const COPY_IN_ENCODED_SLACK: usize = 4;
+
+/// What [`docker_copy_in`] writes: every value already the helper's own
+/// newtype (build one with [`copy_in_request`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyInRequest {
+    /// The path inside the container, as the helper's grammar accepts it.
+    pub path: ContainerPath,
+    /// The declared stream size: `bytes.len()`, at most [`COPY_IN_MAX_BYTES`].
+    pub size: CopyInSize,
+    /// The declared stream digest: the sha256 of `bytes`.
+    pub sha256: Sha256Hex,
+    /// `None` is the helper's default (`0o644`).
+    pub mode: Option<CopyInMode>,
+    /// The owner uid; `None` is the helper's default (0).
+    pub uid: Option<u32>,
+    /// The owner gid; `None` is the helper's default (0).
+    pub gid: Option<u32>,
+    /// Whether a file already at `path` may be replaced.
+    pub overwrite: bool,
+}
+
+/// The file's bytes from a caller that gave them as text (`content`) or as
+/// base64 (`content_base64`) — exactly one of the two, or nothing runs.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] when both or neither are given, when the base64
+/// text is not base64, when the text is longer than [`COPY_IN_ENCODED_MAX`]
+/// (named beside that limit, refused before it is decoded), or when the
+/// decoded bytes are more than [`COPY_IN_MAX_BYTES`] (again both sizes
+/// named).
+pub fn copy_in_content(content: Option<&str>, content_base64: Option<&str>) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    match (content, content_base64) {
+        (Some(_), Some(_)) | (None, None) => Err(HlError::InvalidInput {
+            message: "supply exactly one of `content` and `content_base64`".to_string(),
+        }),
+        (Some(text), None) => Ok(text.as_bytes().to_vec()),
+        (None, Some(text)) => {
+            // Bound the encoded text before decoding it: a caller that sends
+            // a gigabyte of base64 is refused on its length, not on the
+            // megabytes decoding it would allocate.
+            if text.len() > COPY_IN_ENCODED_MAX {
+                return Err(HlError::InvalidInput {
+                    message: format!(
+                        "content_base64 is {} bytes of base64, over the {COPY_IN_ENCODED_MAX} \
+                         bytes that can hold the {COPY_IN_MAX_BYTES}-byte limit",
+                        text.len()
+                    ),
+                });
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|e| HlError::InvalidInput {
+                    message: format!("content_base64 is not base64: {e}"),
+                })
+        }
+    }
+}
+
+/// The caller's raw values for a copy-in, as a [`CopyInRequest`]. `bytes` are
+/// the file; `sha256` is what the caller says they hash to, if it said.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a path, mode or owner the helper's or this
+/// crate's grammar refuses, for more than [`COPY_IN_MAX_BYTES`] bytes (both
+/// sizes named), or for a `sha256` that is malformed or is not the digest of
+/// `bytes`. Nothing is stripped or rewritten, and nothing is sent anywhere:
+/// a caller's own mismatch is caught here, before any node is contacted.
+pub fn copy_in_request(
+    path: &str,
+    mode: Option<&str>,
+    owner: Option<&str>,
+    overwrite: bool,
+    bytes: &[u8],
+    sha256: Option<&str>,
+) -> Result<CopyInRequest> {
+    fn invalid(e: impl std::fmt::Display) -> HlError {
+        HlError::InvalidInput {
+            message: e.to_string(),
+        }
+    }
+    if bytes.len() as u64 > COPY_IN_MAX_BYTES {
+        return Err(invalid(format_args!(
+            "the file is {} bytes; the limit is {COPY_IN_MAX_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    let sha256 = match sha256 {
+        Some(want) => {
+            let want = Sha256Hex::parse(want).map_err(invalid)?;
+            let got = Sha256Hex::of(bytes);
+            if want != got {
+                return Err(invalid(format_args!(
+                    "sha256 {want} does not match the content, which hashes to {got}"
+                )));
+            }
+            got
+        }
+        None => Sha256Hex::of(bytes),
+    };
+    let (uid, gid) = owner
+        .map(copy_in_owner)
+        .transpose()?
+        .unwrap_or((None, None));
+    Ok(CopyInRequest {
+        path: ContainerPath::parse(path).map_err(invalid)?,
+        size: CopyInSize::parse(bytes.len() as u64).map_err(invalid)?,
+        sha256,
+        mode: mode
+            .map(|m| {
+                // The same spelling `homelab_file_attrs` takes, widened to the
+                // helper's own newtype for a copy-in's mode.
+                crate::files::attrs::Mode::parse(m)
+                    .map(|m| u32::from(m.bits()))
+                    .and_then(|bits| CopyInMode::parse(bits).map_err(|e| invalid(e.to_string())))
+            })
+            .transpose()?,
+        uid,
+        gid,
+        overwrite,
+    })
+}
+
+/// A copy-in `owner` as the helper takes it: `uid:gid`, both numeric. A name
+/// is refused rather than looked up: the helper sets the tar header's ids, and
+/// there is no `chown` inside a container to resolve a name with.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for anything that is not two decimal numbers
+/// with one colon between them.
+pub fn copy_in_owner(owner: &str) -> Result<(Option<u32>, Option<u32>)> {
+    let bad = || HlError::InvalidInput {
+        message: format!(
+            "invalid owner {owner:?}: use `uid:gid` with both parts a decimal number, \
+             e.g. 1000:1000"
+        ),
+    };
+    let (uid, gid) = owner.split_once(':').ok_or_else(bad)?;
+    let number = |s: &str| {
+        (!s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.len() <= 10
+            && s.parse::<u32>().is_ok())
+        .then(|| s.parse::<u32>().ok())
+        .flatten()
+        .ok_or_else(bad)
+    };
+    Ok((Some(number(uid)?), Some(number(gid)?)))
+}
+
+/// What a [`docker_copy_in`] wrote, as the container gave it back.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CopyInOutcome {
+    /// The inventory node the container runs on.
+    pub node: String,
+    /// The container the call resolved to, as it was sent to the helper.
+    pub container: String,
+    /// The path the file was written to, as the request named it.
+    pub path: String,
+    /// The bytes written.
+    pub size: u64,
+    /// The sha256 of what the container holds at `path`.
+    pub sha256: String,
+    /// Always true here: a write the container would not read back is an
+    /// error, not a result ([`HlError::VerifyFailed`]).
+    pub verified: bool,
+    /// Whether a file that was already there was replaced.
+    pub replaced: bool,
+}
+
+impl CopyInOutcome {
+    /// The refusal of a write the container would not read back: the helper
+    /// reported `verified: false`, so nothing confirms the bytes are there.
+    /// `data` carries `what`, `exists: false`, `verified: false` and every
+    /// name the call used, so the caller can say what it cannot confirm
+    /// without re-reading its own request.
+    fn verify_failed(&self) -> HlError {
+        let mut data = crate::error::ErrorData::new();
+        data.insert("what".into(), "upload".into());
+        data.insert("exists".into(), serde_json::Value::Bool(false));
+        data.insert("verified".into(), serde_json::Value::Bool(false));
+        data.insert("path".into(), self.path.clone().into());
+        data.insert("size".into(), self.size.into());
+        data.insert("sha256".into(), self.sha256.clone().into());
+        HlError::VerifyFailed {
+            message: format!(
+                "container {} wrote {} but would not give the file back to be hashed; \
+                 nothing confirms the bytes arrived",
+                self.container, self.path
+            ),
+            data,
+        }
+    }
+}
+
+/// Write `bytes` to `req.path` in `container` on `node` (`docker.copy_in`).
+///
+/// `container` must be a container this codebase resolved itself (the name
+/// discovery returned), never the caller's string; the helper resolves it to
+/// an id against `docker ps -a`. `req` declares the stream, and must be the
+/// one built from `bytes` ([`copy_in_request`]).
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`]; the helper's errors (`not_found`, `denied` for
+/// `exec_into_privileged` or `tenant_scope`, `conflict` for `not_running`,
+/// `exists`, `not_a_file`, `changed` or `checksum_mismatch`, `locked`,
+/// `unreachable`, `helper_unavailable`, ...) as they are, with their own
+/// `reason`. A write the container would not read back is
+/// [`HlError::VerifyFailed`], not a success: the bytes may or may not be
+/// there, and the error says which is unknown.
+///
+/// `role` is the caller's for the container's compose project, as discovery
+/// reported it ([`crate::caller::CallerRole::role_for_label`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role and the file's bytes are each one of the call's own inputs"
+)]
+pub async fn docker_copy_in(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    role: Role,
+    container: ContainerRef,
+    req: CopyInRequest,
+    bytes: &[u8],
+) -> Result<CopyInOutcome> {
+    let client = node_client(runner, inv, user, node)?;
+    let params = CopyInParams {
+        container: container.clone(),
+        path: req.path,
+        size: req.size,
+        sha256: req.sha256,
+        mode: req.mode,
+        uid: req.uid,
+        gid: req.gid,
+        overwrite: req.overwrite,
+        role,
+    };
+    let r = client.docker_copy_in(&params, bytes).await?;
+    let out = CopyInOutcome {
+        node: node.to_string(),
+        container: container.as_str().to_string(),
+        path: r.path.as_str().to_string(),
+        size: r.size,
+        sha256: r.sha256.as_str().to_string(),
+        verified: r.verified,
+        replaced: r.replaced,
+    };
+    if !out.verified {
+        return Err(out.verify_failed());
+    }
+    Ok(out)
+}
+
+/// The response body of a copy-in: the outcome's fields and the changelog
+/// record beside them.
+pub fn copy_in_response_body(
+    out: &CopyInOutcome,
+    changelog: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node": out.node,
+        "container": out.container,
+        "path": out.path,
+        "size": out.size,
+        "sha256": out.sha256,
+        "verified": out.verified,
+        "replaced": out.replaced,
+        "changelog": changelog,
+    })
+}
+
+/// The body of a copy-in's changelog entry: `<container>:<path> (<n> bytes,
+/// sha256 <x>)`. Never the content: the changelog is a git repository, and a
+/// file put into a container is often one that holds a secret.
+pub fn copy_in_changelog_subject(out: &CopyInOutcome) -> String {
+    format!(
+        "{}:{} ({} bytes, sha256 {})",
+        out.container, out.path, out.size, out.sha256
+    )
+}
+
+/// Write a file at `run`'s site and record it in the changelog (area
+/// `docker`, op `copy_in`, body [`copy_in_changelog_subject`]: never the
+/// content), the one path both the CLI and the MCP server take for
+/// `docker.copy_in`.
+///
+/// `run` is the call itself ([`docker_copy_in`], after the caller's own
+/// gate). Only a write the container read back is recorded: every refusal the
+/// helper makes is made before it writes anything, and a write it could not
+/// read back records nothing it can vouch for — that call's error carries the
+/// path, size and digest instead.
+///
+/// # Errors
+///
+/// Whatever `run` returns, as it is.
+pub async fn run_recorded_copy_in(
+    cfg: &crate::config::Config,
+    git: &crate::git::GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    reason: Option<&str>,
+    mode: crate::changelog::EntryMode,
+    run: impl std::future::Future<Output = Result<CopyInOutcome>>,
+) -> Result<serde_json::Value> {
+    let out = run.await?;
+    let subject = copy_in_changelog_subject(&out);
+    let changelog = crate::changelog::log_change(
+        cfg,
+        git,
+        guard,
+        crate::changelog::ChangeRecord {
+            area: "docker",
+            op: "copy_in",
+            node: &out.node,
+            subject: &subject,
+        },
+        reason,
+        mode,
+    )
+    .await;
+    Ok(copy_in_response_body(&out, changelog))
+}
+
 /// What a killed exec leaves behind, said in its response.
 pub const EXEC_KILLED_NOTE: &str = "the helper killed the `docker exec` client; the command it \
                                     started inside the container may still be running";
@@ -939,7 +1284,9 @@ pub async fn lock_status(
 
 #[cfg(test)]
 mod tests {
-    use hlctrl_priv::proto::docker_ops::{DfRow, DockerContainerDetail, ExecResult};
+    use hlctrl_priv::proto::docker_ops::{
+        CopyInResult, DfRow, DockerContainerDetail, DockerCopyIn, DockerExec, ExecResult,
+    };
     use hlctrl_priv::proto::ops::{Holder, HolderTool, LockMode};
     use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
@@ -1915,5 +2262,266 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // ---- docker.copy_in --------------------------------------------------
+
+    fn copy_in_result(verified: bool) -> CopyInResult {
+        CopyInResult {
+            path: ContainerPath::parse("/etc/app.conf").unwrap(),
+            size: 3,
+            sha256: Sha256Hex::of(b"abc"),
+            verified,
+            replaced: false,
+        }
+    }
+
+    fn copy_req(bytes: &[u8]) -> CopyInRequest {
+        copy_in_request("/etc/app.conf", None, None, false, bytes, None).unwrap()
+    }
+
+    /// Exactly one of the two content arguments, and never more than the
+    /// limit: an oversized base64 text is refused on its own length, before
+    /// it is decoded, and the message names both the size it got and the
+    /// limit.
+    #[test]
+    fn copy_in_content_takes_one_argument_and_bounds_both_forms() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::STANDARD;
+
+        assert_eq!(copy_in_content(Some("abc"), None).unwrap(), b"abc");
+        assert_eq!(
+            copy_in_content(None, Some(&engine.encode(b"abc"))).unwrap(),
+            b"abc"
+        );
+        // An empty `content` is a real empty file; `None` is the absence.
+        assert_eq!(copy_in_content(Some(""), None).unwrap(), Vec::<u8>::new());
+
+        for both in [(Some("a"), Some("YWJj")), (None, None)] {
+            let e = copy_in_content(both.0, both.1).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{both:?}: {e:?}");
+        }
+        assert!(copy_in_content(None, Some("!!!")).is_err(), "not base64");
+
+        // One byte over what the limit can be, as base64: refused on the
+        // encoded length, and the message names both sizes.
+        let huge = "x".repeat(COPY_IN_ENCODED_MAX + 1);
+        let e = copy_in_content(None, Some(&huge)).unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "invalid_input", "{body}");
+        let msg = body["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&(COPY_IN_ENCODED_MAX + 1).to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains(&COPY_IN_ENCODED_MAX.to_string()), "{msg}");
+
+        // The limit's own text decodes; one byte more does not fit the op.
+        let at_limit = vec![b'a'; COPY_IN_MAX_BYTES as usize];
+        assert_eq!(
+            copy_in_content(None, Some(&engine.encode(&at_limit)))
+                .unwrap()
+                .len(),
+            COPY_IN_MAX_BYTES as usize
+        );
+        let over = vec![b'a'; COPY_IN_MAX_BYTES as usize + 1];
+        let e = copy_in_request("/p", None, None, false, &over, None).unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "invalid_input", "{body}");
+        let msg = body["message"].as_str().unwrap();
+        assert!(msg.contains(&(COPY_IN_MAX_BYTES + 1).to_string()), "{msg}");
+        assert!(msg.contains(&COPY_IN_MAX_BYTES.to_string()), "{msg}");
+    }
+
+    /// A `sha256` the caller brings is checked against the bytes here, so a
+    /// mismatch is a refusal and never a stream sent to a node. The path,
+    /// mode and owner are the helper's newtypes by the time anything runs.
+    #[test]
+    fn copy_in_request_checks_the_digest_and_parses_its_newtypes() {
+        let want = Sha256Hex::of(b"abc");
+        let r = copy_in_request(
+            "/etc/app.conf",
+            Some("0644"),
+            Some("1000:1000"),
+            true,
+            b"abc",
+            Some(want.as_str()),
+        )
+        .unwrap();
+        assert_eq!(r.path.as_str(), "/etc/app.conf");
+        assert_eq!(r.size.get(), 3);
+        assert_eq!(r.sha256, want);
+        assert_eq!(r.mode.map(CopyInMode::get), Some(0o644));
+        assert_eq!((r.uid, r.gid), (Some(1000), Some(1000)));
+        assert!(r.overwrite);
+
+        // Absent optionals are the helper's defaults, and a 3-digit mode and
+        // a 0 uid are values, not absences.
+        let r = copy_in_request(
+            "/etc/app.conf",
+            Some("600"),
+            Some("0:0"),
+            false,
+            b"abc",
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.mode.map(CopyInMode::get), Some(0o600));
+        assert_eq!((r.uid, r.gid), (Some(0), Some(0)));
+        assert!(!r.overwrite);
+
+        for (path, mode, owner, sha) in [
+            ("etc/app.conf", None, None, None),
+            ("/a/../b", None, None, None),
+            ("/", None, None, None),
+            ("/etc/app.conf", Some("0999"), None, None),
+            ("/etc/app.conf", Some("4755"), None, None),
+            ("/etc/app.conf", Some("64"), None, None),
+            ("/etc/app.conf", None, Some("root:wheel"), None),
+            ("/etc/app.conf", None, Some("1000"), None),
+            ("/etc/app.conf", None, Some("1000:"), None),
+            ("/etc/app.conf", None, Some(":1000"), None),
+            ("/etc/app.conf", None, Some("-1:0"), None),
+            ("/etc/app.conf", None, None, Some("nothex")),
+            ("/etc/app.conf", None, None, Some("0".repeat(64).as_str())),
+        ] {
+            let e = copy_in_request(path, mode, owner, false, b"abc", sha);
+            assert!(e.is_err(), "{path:?} {mode:?} {owner:?} {sha:?}");
+        }
+    }
+
+    /// The changelog entry names the container, the path, the size and the
+    /// digest — never a byte of the content.
+    #[test]
+    fn copy_in_changelog_subject_never_names_the_content() {
+        let out = CopyInOutcome {
+            node: "box4".into(),
+            container: "app-web-1".into(),
+            path: "/etc/app.conf".into(),
+            size: 12,
+            sha256: Sha256Hex::of(b"hunter2 secret").to_string(),
+            verified: true,
+            replaced: true,
+        };
+        let subject = copy_in_changelog_subject(&out);
+        assert_eq!(
+            subject,
+            format!(
+                "app-web-1:/etc/app.conf (12 bytes, sha256 {})",
+                Sha256Hex::of(b"hunter2 secret").as_str()
+            )
+        );
+        assert!(!subject.contains("hunter2"), "{subject}");
+    }
+
+    /// The stream the helper is sent is the file, and it is declared by the
+    /// params exactly. A conflict keeps its kind and its `reason`.
+    #[tokio::test]
+    async fn copy_in_sends_the_declared_stream_and_keeps_a_conflict_typed() {
+        use hlctrl_priv::proto::stream::StreamIn;
+        let h = FakeHelper::new();
+        h.on_ctx::<DockerCopyIn, _>(|ctx, p| {
+            assert_eq!(p.container.as_str(), "app-web-1");
+            assert_eq!(p.path.as_str(), "/etc/app.conf");
+            assert_eq!(p.size.get(), 3);
+            assert_eq!(p.sha256, Sha256Hex::of(b"abc"));
+            assert_eq!(p.mode.map(CopyInMode::get), Some(0o640));
+            assert_eq!((p.uid, p.gid), (Some(1000), Some(0)));
+            assert!(!p.overwrite);
+            assert_eq!(p.role, Role::Admin);
+            assert_eq!(
+                ctx.read_input(&StreamIn::for_bytes(b"abc")).unwrap(),
+                b"abc"
+            );
+            Ok(copy_in_result(true))
+        });
+        let req = copy_in_request(
+            "/etc/app.conf",
+            Some("640"),
+            Some("1000:0"),
+            false,
+            b"abc",
+            None,
+        )
+        .unwrap();
+        let out = docker_copy_in(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            ContainerRef::parse("app-web-1").unwrap(),
+            req,
+            b"abc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.node, "box4");
+        assert_eq!(out.container, "app-web-1");
+        assert_eq!(out.path, "/etc/app.conf");
+        assert_eq!(out.size, 3);
+        assert_eq!(out.sha256, Sha256Hex::of(b"abc").as_str());
+        assert!(out.verified);
+        assert!(!out.replaced);
+        assert_eq!(h.calls_of(Method::DockerCopyIn).len(), 1);
+
+        // `exists` is the helper's own structured refusal, kept whole.
+        h.on::<DockerCopyIn, _>(|_| {
+            Err(
+                HelperError::new(ErrorKind::Conflict, "a file is already there")
+                    .with("reason", "exists")
+                    .with("target", "/etc/app.conf"),
+            )
+        });
+        let e = docker_copy_in(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            ContainerRef::parse("app-web-1").unwrap(),
+            copy_req(b"abc"),
+            b"abc",
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "helper", "{body}");
+        assert_eq!(body["kind"], "conflict", "{body}");
+        assert_eq!(body["data"]["reason"], "exists", "{body}");
+        assert_eq!(body["data"]["target"], "/etc/app.conf", "{body}");
+    }
+
+    /// A write the container would not give back is not a success: the call
+    /// is `verify_failed`, and its data says what cannot be confirmed.
+    #[tokio::test]
+    async fn a_write_the_container_would_not_read_back_is_verify_failed() {
+        let h = FakeHelper::new();
+        h.on::<DockerCopyIn, _>(|_| Ok(copy_in_result(false)));
+        let e = docker_copy_in(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            Role::Admin,
+            ContainerRef::parse("app-web-1").unwrap(),
+            copy_req(b"abc"),
+            b"abc",
+        )
+        .await
+        .unwrap_err();
+        let body = crate::error::envelope(&e);
+        assert_eq!(body["error"], "verify_failed", "{body}");
+        assert_eq!(body["data"]["what"], "upload", "{body}");
+        assert_eq!(body["data"]["exists"], false, "{body}");
+        assert_eq!(body["data"]["verified"], false, "{body}");
+        assert_eq!(body["data"]["path"], "/etc/app.conf", "{body}");
+        assert_eq!(body["data"]["size"], 3, "{body}");
+        assert_eq!(
+            body["data"]["sha256"],
+            Sha256Hex::of(b"abc").as_str(),
+            "{body}"
+        );
+        assert_eq!(h.calls_of(Method::DockerCopyIn).len(), 1);
     }
 }

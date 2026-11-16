@@ -686,6 +686,18 @@ pub const TOOL_OPS: &[ToolOps] = &[
         entry("homelab_docker_exec", &["docker.exec"], Container, true),
         Project,
     )),
+    // A file written into one container, which the container may then read:
+    // the same reach as a command run in it, so the same targets and the same
+    // `exec_privileged` allowance. Never a node rule.
+    no_node_rule(also(
+        entry(
+            "homelab_docker_copy_in",
+            &["docker.copy_in"],
+            Container,
+            true,
+        ),
+        Project,
+    )),
     // A command in a new container of one compose service: a project or a
     // root rule covers it, never a container rule (the container is new)
     // and never a node rule.
@@ -1120,6 +1132,37 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
+    /// `docker.copy_in` is granted exactly as `docker.exec` is: a container,
+    /// a project or a root rule, never a node rule.
+    #[test]
+    fn docker_copy_in_is_grantable_on_containers_projects_and_roots() {
+        let spec = |target: serde_json::Value| {
+            serde_json::from_value::<crate::grants::GrantSpec>(serde_json::json!({
+                "allow": [{"ops": ["docker.copy_in"], "target": target}]
+            }))
+        };
+        for target in [
+            serde_json::json!({"type": "container", "node": "box1", "container": "authelia"}),
+            serde_json::json!({"type": "project", "node": "box1", "project": "authelia"}),
+            serde_json::json!({"type": "root", "node": "box1", "root": "docker"}),
+        ] {
+            let s = spec(target.clone()).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(grant_sees("homelab_docker_copy_in", &s), "{target}");
+        }
+        let node = spec(serde_json::json!({"type": "node", "node": "box1"})).unwrap_err();
+        assert!(
+            node.to_string().contains("docker.copy_in")
+                && node
+                    .to_string()
+                    .contains("a container or a compose project"),
+            "{node}"
+        );
+        let e = for_tool("homelab_docker_copy_in").expect("entry");
+        assert_eq!(e.target, TargetKind::Container);
+        assert_eq!(e.also, Some(TargetKind::Project));
+        assert!(e.grantable && !e.is_admin() && !e.node_rule);
+    }
+
     /// `compose.oneshot` may be granted on a project or a root rule only:
     /// a container rule cannot cover the new container it runs in, and a
     /// node rule is refused.
@@ -1150,8 +1193,8 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
-    /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`,
-    /// `homelab_secret_wire`, `homelab_secret_delete`,
+    /// `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`,
+    /// `homelab_secret_copy`, `homelab_secret_wire`, `homelab_secret_delete`,
     /// `homelab_project_create`, `homelab_service_create`,
     /// `homelab_service_update` and `homelab_service_remove` are the tools a
     /// node rule may not carry.
@@ -1173,6 +1216,7 @@ mod tests {
                 "homelab_secret_wire",
                 "homelab_secret_delete",
                 "homelab_docker_exec",
+                "homelab_docker_copy_in",
                 "homelab_compose_run"
             ]
         );

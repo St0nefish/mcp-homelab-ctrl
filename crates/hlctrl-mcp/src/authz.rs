@@ -2689,6 +2689,68 @@ impl HomelabServer {
         Ok(out)
     }
 
+    /// Write `bytes` at `req.path` in the authorized container
+    /// (`docker.copy_in`). The container sent is the name discovery resolved,
+    /// never the caller's string.
+    ///
+    /// A grant's copy into a container of this server's own compose project is
+    /// refused (`self_target`) before anything reaches the helper: a file
+    /// there lands beside the server's credentials and secrets, and the
+    /// container may read it. An admin's was asked for (`approve_copy_in`,
+    /// trigger `self_target`).
+    ///
+    /// The call's audit row records the container target with the path, the
+    /// size and the digest — never a byte of the content — noted before the
+    /// write and again after it with `replaced` and `verified`.
+    pub(crate) async fn copy_in_on(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<Container>,
+        req: node_ops::CopyInRequest,
+        bytes: &[u8],
+    ) -> Result<node_ops::CopyInOutcome, HlError> {
+        auth.require("docker.copy_in")?;
+        let m = &auth.subject.0;
+        if let CallerRole::Tenant(_) = auth.caller()
+            && let Some(id) = self.own_project(m)
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "'{}' is a container of this server's own compose project '{}' on {}: a \
+                     file written there is one the server reads with its own credentials and \
+                     secrets, which a grant cannot reach",
+                    m.container, id.project, id.node
+                ),
+            });
+        }
+        let mut noted = json!(container_of(m));
+        noted["path"] = json!(req.path.as_str());
+        noted["size"] = json!(req.size.get());
+        noted["sha256"] = json!(req.sha256.as_str());
+        noted["overwrite"] = json!(req.overwrite);
+        audit::note_allowed(auth.op, noted.clone());
+        let container =
+            hlctrl_core::priv_client::proto::docker_ops::ContainerRef::parse(&m.container)
+                .map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+        let out = node_ops::docker_copy_in(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg.deploy_user,
+            &m.node,
+            auth.caller().role_for_label(&m.project),
+            container,
+            req,
+            bytes,
+        )
+        .await?;
+        noted["replaced"] = json!(out.replaced);
+        noted["verified"] = json!(out.verified);
+        audit::note_allowed(auth.op, noted);
+        Ok(out)
+    }
+
     /// Run `req` in a new container of compose service `service` of the
     /// authorized project (`compose.oneshot`). The project sent is the one
     /// discovery resolved, never the caller's string; the helper resolves

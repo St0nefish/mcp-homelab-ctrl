@@ -308,7 +308,8 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
   socket), whatever its kind; it wins over the other three.
 - `other`: `ask` for every other new item (a capability, a device, a foreign volume, an
   unknown key, ...).
-- `exec_privileged` asks before `homelab_docker_exec` into, and `homelab_compose_run` of, a
+- `exec_privileged` asks before `homelab_docker_exec` or `homelab_docker_copy_in`
+  into, and `homelab_compose_run` of, a
   privileged container, and `self_target` before a call on the server's own project (Stage
   3.3).
 - `write_unlisted_path`: `ask` before an admin's file-tool write of a path no
@@ -1184,8 +1185,9 @@ ops list. Outside them it gets only:
   the secret checks (the project directory's ancestors, the `secrets/` scan, other projects'
   `secrets/`), for a backup service reading whole pools. A `binds` source at or above a
   projects root needs it.
-- **`exec_privileged: true`** (on the rule, beside `compose`): the rule's `docker.exec` and
-  `compose.oneshot` may reach a privileged container. Only on a rule that lists one of them.
+- **`exec_privileged: true`** (on the rule, beside `compose`): the rule's `docker.exec`,
+  `docker.copy_in` and `compose.oneshot` may reach a privileged container. Only on a rule
+  that lists one of them.
 - **`server.yaml` `shared`**, which every grant gets without naming it.
 
 ```json

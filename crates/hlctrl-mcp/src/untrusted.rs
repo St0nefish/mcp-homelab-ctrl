@@ -270,6 +270,9 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
+    // The answer names only what the call itself named and what the helper
+    // hashed back: no text from inside the container is in it.
+    ("homelab_docker_copy_in", &[]),
     (
         "homelab_compose_run",
         &["/stdout", "/stderr", "/baseline/error", "/baseline/changes"],
