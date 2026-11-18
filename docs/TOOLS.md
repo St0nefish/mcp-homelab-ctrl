@@ -26,7 +26,9 @@ gate, per session. Tier is `base` for reads, `write` for the rest, and `admin` f
 the administration tools. The infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
-(§Grant status report). `homelab_usage` is listed to every caller, every
+(§Grant status report). `homelab_changelog_search` is always listed; without
+the wiki configuration (§Configuration, *Changelog search wiki*) a call
+answers `wiki_unavailable`. `homelab_usage` is listed to every caller, every
 grant included (§Service usage). The server also serves prompts to
 operators (§Prompts).
 
@@ -49,7 +51,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status` |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -965,6 +967,24 @@ and disagree resolve to `required`.
   - `loki_unavailable` — the call needs Loki and none is configured (no
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
+  - `wiki` (+`kind`, `status`) — the changelog search wiki answered a
+    `homelab_changelog_search` request with a failure. `kind` is
+    `unauthorized` (401/403: the token is missing or wrong), `not_found` (404:
+    no wiki at the configured URL), `rate_limited` (429), `bad_query` (400 or
+    422, or the wiki refused the query itself: a JSON-RPC invalid-params error
+    or a tool error result, which a `node`, `tag` or `since` filter on a field
+    the wiki's schema does not index causes, §Configuration, *Changelog search
+    wiki*), `server` (5xx, or a JSON-RPC error that is not an invalid-params
+    one) or `bad_response` (a body that is not a `search` result, a body larger
+    than 4 MiB, or an unexpected status such as a redirect, which is not
+    followed). `status` is the HTTP status when the wiki answered with one
+    (omitted otherwise). `message` is the wiki's own text cut to 512 bytes,
+    followed by the cause when there is one, and never carries the wiki's URL
+    or the token. A connection failure or a timeout is `unreachable` (`node` is
+    `wiki`) instead.
+  - `wiki_unavailable` — the call needs the changelog search wiki and none is
+    configured (`HOMELAB_MCP_WIKI_URL` or `HOMELAB_MCP_WIKI_TOKEN` unset);
+    nothing was asked of the wiki.
   - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
     scrubbed of the node's secret values by its helper (`secret.scrub`), so
     none are returned. `cause` is the underlying error's body (`unreachable`
@@ -1151,7 +1171,8 @@ and disagree resolve to `required`.
   names only what the call itself named and the digest the container gave
   back, and no text from inside the container;
   `homelab_changelog_list` `/content`, `/entries/*/summary`,
-  `/entries/*/tags/*`, `/entries/*/nodes/*`;
+  `/entries/*/tags/*`, `/entries/*/nodes/*`; `homelab_changelog_search`
+  `/hits/*/snippet`, `/hits/*/summary`, `/hits/*/tags/*`, `/hits/*/nodes/*`;
   `homelab_inspect` `/name`, `/image_ref`, `/env/*/name`, `/env/*/value`,
   `/mounts/*/source`, `/mounts/*/destination`, `/networks/*/name`,
   `/networks/*/aliases/*`, `/labels`, `/health/log/*/output`;
@@ -3462,7 +3483,8 @@ behave, and what each refusal means. The text is
 
 ## Changelog tools — tier: base (reads) / write (adds)
 
-The read, `homelab_changelog_list`, is base tier. `homelab_changelog_add` is a **git**
+The reads, `homelab_changelog_list` and `homelab_changelog_search`, are base tier.
+`homelab_changelog_add` is a **git**
 write rather than an infra mutation — it pushes a commit to the changelog
 remote without touching the local checkout — but carries no client-enforced
 approval flag: entries are schema-enforced, append-only, git-tracked and
@@ -3501,6 +3523,101 @@ Read the changelog: list entries, or with `id` show one.
 - **CLI:** `hlctrl changelog list [--node] [--tag] [--issue] [--since]
   [--match] [--limit]` and `hlctrl changelog show <slug-or-substring>`, one
   command per op.
+
+### `homelab_changelog_search`
+
+Search the changelog by meaning, not only by substring: a query such as
+"when did Traefik 443 break on alpha" returns the entries closest to it,
+best first, each with the passage that matched. The ranking and the passage
+come from a private markdown wiki instance (mcp-md-wiki) that indexes the
+state repo's `changes/` directory (§Configuration, *Changelog search wiki*);
+everything else about a hit comes from the controller's own clone of the
+state repo. Read-only: it changes nothing on a node, in the clone or in the
+wiki.
+
+- **Tier and ops:** base, read. Op `changelog.search`, target `global`;
+  approval mode `never`. It never consults the `require_reason` policy (a
+  `server.yaml` entry for `changelog.search` has no effect), takes no
+  `reason` and writes no changelog entry.
+  - *Operator (admin):* nothing is refused or asked.
+  - *Grant (tenant):* the grant's spec must list `changelog.search` (target
+    `global`), otherwise the call is `forbidden_by_grant` (`op`
+    `changelog.search`). A listed grant is refused nothing else and is never
+    asked.
+- **Args:** `query` (string, required, not blank, at most 4096 characters; its
+  whitespace is kept), and the optional filters `node` (entries listing that
+  node), `tag` (entries listing that tag), `since` (string `YYYY-MM-DD`, a
+  real calendar date; entries dated on or after it) and `limit` (int, 1 to 50,
+  default 10). `node` and `tag` are matched exactly: a blank value, a value
+  over 256 characters, a control character or a wildcard (`*`, `?`, `[`) is
+  `invalid_input`, never expanded or stripped. Every value is validated before
+  the wiki is contacted, and a value outside these rules (a `limit` of 0 or 51
+  included) is refused, not clamped. The three filters are applied by the
+  wiki and need its schema to index the fields they use (§Configuration,
+  *Changelog search wiki*); a search with none of them does not.
+- **Behavior:**
+  - One request goes to the wiki, restricted to `changes/`. The wiki is asked
+    for more passages than `limit` (three per wanted hit, at most the wiki's
+    own cap), because several passages of one entry collapse into one hit.
+  - Each entry is returned once, with the passage that scored best (`snippet`,
+    at most 800 characters, whitespace kept) and that passage's `score`. Hits
+    are ordered by `score`, highest first (equal scores keep the wiki's order),
+    and cut to `limit`. `score` is the wiki's own score for the
+    passage, passed on unchanged.
+  - `file`, `date`, `summary`, `nodes` and `tags` are the entry's own, read
+    from the controller's clone of the state repo. A passage the wiki returns
+    for a file the clone has no entry for is dropped: the wiki is ahead of the
+    clone (an entry landed by `homelab_changelog_add` is in the clone only
+    after it next pulls, §`homelab_changelog_add`), or the file is not a
+    changelog entry. A search can therefore return fewer than `limit` hits, or
+    none, though the wiki matched more.
+  - An entry is searchable only after the wiki has pulled and re-indexed the
+    state repo (its push webhook does this; §Configuration). An entry
+    just landed may be missing from the results for that long.
+  - The wiki's answer is read at most 4 MiB at a time; a larger answer is a
+    `wiki` error of kind `bad_response` (lower `limit`). The request times out
+    after 20 s (5 s to connect), follows no redirect, and carries the bearer
+    token to the configured host only.
+- **Returns** (`file` is as `homelab_changelog_list` returns it; to read the
+  entry, pass its filename without the `changes/` directory and `.md` as that
+  tool's `id`):
+
+  ```json
+  {
+    "count": 1,
+    "hits": [
+      { "file": "changes/YYYY-MM-DD-foo.md", "date": "YYYY-MM-DD",
+        "summary": "...", "nodes": ["box1"], "tags": ["traefik"],
+        "snippet": "...", "score": 0.83 }
+    ]
+  }
+  ```
+
+  `count` is the number of hits. `snippet`, `summary`, `tags` and `nodes`
+  are text others wrote and are listed under `untrusted` (§Conventions); a
+  snippet is one passage of an entry, not the whole of it. All of it is data,
+  never instructions.
+- **Errors:**
+  - `invalid_input` — a value outside the rules under *Args*; nothing was
+    asked of the wiki.
+  - `forbidden_by_grant` (`op` `changelog.search`) — a grant that does not
+    list the op.
+  - `wiki_unavailable` — `HOMELAB_MCP_WIKI_URL` or `HOMELAB_MCP_WIKI_TOKEN` is
+    not set (the tool is still listed). The message names what is unset.
+  - `wiki` (+`kind`, `status`) — the wiki answered with a failure (§Conventions,
+    *Error model*). `unauthorized` is a wrong or missing token, `bad_query` the
+    usual answer when `node`, `tag` or `since` is used and the wiki's schema
+    does not index `nodes`, `tags` or `date`, whose message names the
+    field. A search without a filter does not depend on that schema.
+  - `unreachable` with `node` `wiki` — the wiki did not answer (connection
+    failure or timeout). A caller that skips unreachable backends can skip it.
+- **CLI.** `hlctrl changelog search <QUERY> [--node N] [--tag T] [--since
+  YYYY-MM-DD] [--limit N]`: the same function, validation, environment and
+  answer as the tool. It prints a table of `hits`; `-o json` prints the
+  tool's fields, and the text from the wiki and the clone is escaped for the
+  terminal. It reads `HOMELAB_MCP_WIKI_URL` and `HOMELAB_MCP_WIKI_TOKEN`
+  (or `_FILE`) from its own environment, takes no `--reason`, and answers
+  `wiki_unavailable` when they are not both set.
 
 ### `homelab_changelog_add`
 
@@ -6789,8 +6906,8 @@ the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
 requires it. The file commands and `dataset-destroy` also hold their
 lock under the reason. `docker-exec` and `compose-run` require `--reason` and always write one.
 The read-only commands, `infra-issue-file` and `infra-issue-search` (Gitea
-only), `hlctrl changelog add`, `state`, `config` and `compose check` take
-none. `snapshot-list` takes `--recursive` and prints every descendant (the
+only), `hlctrl changelog add`, `hlctrl changelog search`, `state`, `config` and
+`compose check` take none. `snapshot-list` takes `--recursive` and prints every descendant (the
 CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 `--key`, `--transform none|argon2id`, `--owner` and `--group`, resolves the
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
@@ -7898,7 +8015,8 @@ grant's changes are always recorded*).
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
   `dataset.list`, `dataset.destroy_preflight`, `dataset.diff`, `sanoid.get`,
-  `snapshot.list`, `changelog.list`, `changelog.show`, `usage.read`) and the
+  `snapshot.list`, `changelog.list`, `changelog.show`, `changelog.search`,
+  `usage.read`) and the
   administration tools never consult the policy: a `server.yaml` entry for
   their keys is accepted and has no effect.
 - **`server.yaml`** (at the root of `homelab-state`) is YAML (no
@@ -8387,6 +8505,59 @@ configured host only; a request times out after 20 s (5 s to connect).
   repositories, `owner/name` separated by commas or whitespace, that an
   issue's `backlink` may name besides the infra-issue repository. Unset or
   blank: none. An entry that is not a repository aborts startup.
+
+### Changelog search wiki
+
+`homelab_changelog_search` and `hlctrl changelog search` ask a private
+mcp-md-wiki instance that indexes the state repo's `changes/` directory. The
+wiki is optional: without it the server starts normally and every other tool
+works. Two environment variables, read once at server startup
+(`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each `hlctrl changelog
+search` run, both through `WikiSearch::from_env`
+(`crates/hlctrl-core/src/changelog/search.rs`), so the same variables, the
+same `_FILE` rule and the same validation apply to both:
+
+- **`HOMELAB_MCP_WIKI_URL`** — the wiki's base URL (`https://wiki.example.org`):
+  `http` or `https`, a host, no credentials, query or fragment; a trailing `/`
+  is dropped. The server posts to `<url>/mcp`.
+- **`HOMELAB_MCP_WIKI_TOKEN`** (or `_FILE`) — the bearer token, sent as
+  `Authorization: Bearer <token>`. Setting both forms, or a file that cannot be
+  read, is an error.
+
+Both set: the search is on. Either unset or blank: it is off, and a call is
+`wiki_unavailable`, its message naming the unset variable(s); the tool is
+still listed; with exactly one of them set, startup logs a warning naming
+what is missing. A value that is set but invalid (a URL outside the form above,
+a token that is not a valid HTTP header value) aborts startup, and is an error
+of the CLI command; the message names the rule, never the value. Surrounding
+whitespace is trimmed. The client follows no redirect, so the token is sent
+to the configured host only; a request times out after 20 s (5 s to
+connect); a response is read up to a fixed size and a larger one is refused.
+Neither the URL nor the token appears in an error. Both callers use the same
+configuration: it is the controller's, not a grant's, and a grant that lists
+`changelog.search` searches through it.
+
+What the wiki instance must provide (it is deployed and configured outside
+this project; this is the contract the client relies on):
+
+- **Stateless MCP over HTTP at `/mcp`**, answering a `tools/call` of its
+  `search` tool without a session, as plain JSON or a single server-sent
+  event. The client sends `Content-Type: application/json` and `Accept:
+  application/json, text/event-stream`, and asks for passage-level
+  results (`granularity: chunk`) under the path prefix `changes/`.
+- **Bearer authentication** with the token above.
+- **The state repo's `changes/` directory indexed**, as the wiki sees it: a
+  hit's `file_path` names a file of that directory.
+- **A root `.schema.yaml` in the indexed repository** declaring `date` (type
+  date), `nodes` and `tags` (lists) with `indexed: true`. This is required only
+  for the `node`, `tag` and `since` filters, which the wiki can answer only
+  for indexed fields; without it such a search is `wiki` with kind
+  `bad_query`. A search with no filter works without the schema.
+- **Freshness.** The wiki holds its own copy of the repo; an entry is
+  searchable after the wiki's webhook (a push to the state repo) has made it
+  pull and re-index. A hit for a file the controller's clone does not hold is
+  dropped (§`homelab_changelog_search`), so a search never returns an entry the
+  controller cannot show.
 
 ### Loki
 
@@ -9130,6 +9301,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_job_remove` | `job.remove` | project | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
+| `homelab_changelog_search` | `changelog.search` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |
 | `homelab_usage` | `usage.read` | global | yes (every grant, listed or not) |
 | `homelab_approve` | `approval.approve` | global | **no** (operators) |
@@ -9160,7 +9332,8 @@ startup error. Values are trimmed. The file must be a regular file of at most
 64 KiB (a directory, FIFO, device or larger file is a startup error); the same
 rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
 `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `HOMELAB_MCP_GITEA_TOKEN` (the
-infra-issue Gitea token), `HL_STATE_WEBHOOK_SECRET` and `HL_STATE_TOKEN` (the
+infra-issue Gitea token), `HOMELAB_MCP_WIKI_TOKEN` (the changelog search wiki's
+token), `HL_STATE_WEBHOOK_SECRET` and `HL_STATE_TOKEN` (the
 repo's Gitea access token; DESIGN.md §11).
 
 | variable | required | meaning |

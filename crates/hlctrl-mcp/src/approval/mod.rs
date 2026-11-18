@@ -197,6 +197,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_job_remove", Always),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
+        ("homelab_changelog_search", Never),
         ("homelab_changelog_add", Never),
         ("homelab_usage", Never),
         ("homelab_infra_issue_file", Never),

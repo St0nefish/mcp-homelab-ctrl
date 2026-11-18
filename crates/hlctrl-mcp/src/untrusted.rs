@@ -330,6 +330,17 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/entries/*/nodes/*",
         ],
     ),
+    // A hit's snippet is the wiki's text of the entry; the rest is the
+    // entry's own frontmatter and summary.
+    (
+        "homelab_changelog_search",
+        &[
+            "/hits/*/snippet",
+            "/hits/*/summary",
+            "/hits/*/tags/*",
+            "/hits/*/nodes/*",
+        ],
+    ),
     // The live gw_priority table names the node's networks.
     ("homelab_usage", &["/content", "/gw_priority"]),
     // Answers what the call it runs answers, marked as that tool's.
@@ -1257,6 +1268,27 @@ mod tests {
         };
         let v = serde_json::to_value(r).unwrap();
         assert!(!resolve("/entries/*/summary", &v).is_empty());
+    }
+
+    #[test]
+    fn changelog_search_paths_match_the_result() {
+        use hlctrl_core::types::{ChangelogSearchHit, ChangelogSearchResult};
+        let r = ChangelogSearchResult {
+            count: 1,
+            hits: vec![ChangelogSearchHit {
+                file: s("changes/f.md"),
+                date: s("2026-01-01"),
+                summary: s("did a thing"),
+                nodes: vec![s("box4")],
+                tags: vec![s("net")],
+                snippet: s("the text"),
+                score: 0.5,
+            }],
+        };
+        let v = serde_json::to_value(r).unwrap();
+        for p in paths("homelab_changelog_search") {
+            assert!(!resolve(p, &v).is_empty(), "{p} reaches nothing");
+        }
     }
 
     #[test]

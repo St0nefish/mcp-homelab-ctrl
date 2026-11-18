@@ -47,7 +47,7 @@
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
 //! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
 //! `HL_STATE_TOKEN_FILE`,
-//! `HOMELAB_MCP_GITEA_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
+//! `HOMELAB_MCP_GITEA_TOKEN_FILE`, `HOMELAB_MCP_WIKI_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
 //! environment variables, so without this the secrets would have to travel as
 //! plaintext env or an `env_file` on the share.  See [`secret_from_env`] and
@@ -279,6 +279,10 @@ struct HomelabServer {
     /// (`infra_issue.rs`). `None` when any of them is unconfigured, which
     /// hides those tools from every caller.
     infra_issues: Option<Arc<authz::GatedInfraIssues>>,
+    /// The wiki `homelab_changelog_search` queries (`HOMELAB_MCP_WIKI_URL`
+    /// and `HOMELAB_MCP_WIKI_TOKEN`), or the variables that are missing. The
+    /// tool is always listed; unconfigured it answers `wiki_unavailable`.
+    wiki: authz::WikiSlot,
     /// The Loki instance `homelab_logs` reads container history and host
     /// journals from: the `loki` section of `server.yaml`, following its
     /// reloads (`policy`'s [`policy::SharedPolicy::attach_loki`]). Loki is
@@ -392,12 +396,19 @@ impl HomelabServer {
             store,
             audit: None,
             infra_issues,
+            wiki: authz::WikiSlot::unconfigured(),
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
             fleet: fleet::LiveFleet::default(),
             operator_sessions: sessions::OperatorSessions::default(),
             pending: approval::pending::PendingStore::default(),
         })
+    }
+
+    /// This server searching the changelog through `wiki`.
+    fn with_wiki(mut self, wiki: authz::WikiSlot) -> Self {
+        self.wiki = wiki;
+        self
     }
 
     /// The state clone, with the credential every git command on it carries.
@@ -1907,6 +1918,25 @@ struct ChangelogListParams {
     /// any filter.
     #[serde(default)]
     id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ChangelogSearchParams {
+    /// What to look for, in words (required; at most 4096 characters). The
+    /// search is semantic: describe the change or the problem, not a keyword.
+    query: String,
+    /// Only entries for this node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Only entries with this tag (optional).
+    #[serde(default)]
+    tag: Option<String>,
+    /// Only entries with date >= YYYY-MM-DD (optional).
+    #[serde(default)]
+    since: Option<String>,
+    /// At most this many hits, 1-50 (optional, default 10).
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -6202,6 +6232,33 @@ impl HomelabServer {
         reply(result)
     }
 
+    #[tool(
+        name = "homelab_changelog_search",
+        description = "Search the changelog by meaning (op changelog.search): what changed on \
+                       the homelab, and why, found by describing it rather than by keyword. \
+                       Returns up to `limit` hits (1-50, default 10), best first, each with the \
+                       entry's `file` (the `id` homelab_changelog_list shows), `date`, \
+                       `summary`, `nodes`, `tags`, the matching `snippet` and a `score`. \
+                       `node`, `tag` and `since` (YYYY-MM-DD) narrow the search. Answers \
+                       `wiki_unavailable` when the search is not configured. Read-only."
+    )]
+    async fn homelab_changelog_search(
+        &self,
+        Parameters(p): Parameters<ChangelogSearchParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            // The grant is checked first, as for every tool: a caller
+            // without the op learns nothing from how its arguments fare.
+            let auth = self.global(&Self::caller()?, authz::CHANGELOG_SEARCH_OP)?;
+            let filter = hlctrl_core::changelog::search::ChangelogSearchFilter::new(
+                p.query, p.node, p.tag, p.since, p.limit,
+            )?;
+            self.changelog_search_of(&auth, &filter).await
+        }
+        .await;
+        reply(result)
+    }
+
     /// Served to every grant without a rule listing `usage.read`
     /// (`ops::ToolOps::every_grant`): it reads compiled-in text only.
     #[tool(
@@ -10068,6 +10125,33 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // The wiki behind `homelab_changelog_search`: a URL and a token, both or
+    // neither. Unset, the tool answers `wiki_unavailable`; a value that is set
+    // but invalid aborts startup.
+    let wiki =
+        match hlctrl_core::changelog::search::WikiSearch::from_env().map_err(|e| match e {
+            hlctrl_core::changelog::search::SetupError::Token(e) => anyhow::Error::new(e),
+            hlctrl_core::changelog::search::SetupError::Config(e) => {
+                anyhow::Error::new(e).context("invalid changelog-search configuration")
+            }
+        })? {
+            hlctrl_core::changelog::search::Setup::Enabled(w) => {
+                info!("changelog search enabled");
+                authz::WikiSlot::on(w)
+            }
+            hlctrl_core::changelog::search::Setup::Disabled { missing } if missing.len() == 2 => {
+                info!("changelog search disabled: no wiki is configured");
+                authz::WikiSlot::Off { missing }
+            }
+            hlctrl_core::changelog::search::Setup::Disabled { missing } => {
+                warn!(
+                    missing = ?missing,
+                    "changelog search disabled: its configuration is incomplete"
+                );
+                authz::WikiSlot::Off { missing }
+            }
+        };
+
     // Loki, for `homelab_logs`' container history and host journals, is
     // optional. Its URL is the `loki` section of server.yaml (loaded with the
     // policy above, and followed on every reload); only the bearer token is
@@ -10097,6 +10181,7 @@ async fn main() -> anyhow::Result<()> {
     let loki = authz::LiveLoki::new(Arc::clone(&server.cfg), loki_token);
     let server = server
         .with_loki(loki)
+        .with_wiki(wiki)
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
@@ -14719,6 +14804,7 @@ mod tests {
             store: None,
             audit: None,
             infra_issues: None,
+            wiki: authz::WikiSlot::unconfigured(),
             loki: authz::LiveLoki::fixed(None),
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: hlctrl_core::helper_update::UpdateOpts {
@@ -29896,6 +29982,7 @@ nodes:
                 "homelab_lock_status",
                 "homelab_changelog_list",
                 "homelab_changelog_add",
+                "homelab_changelog_search",
                 "homelab_usage",
                 "homelab_infra_issue_file",
                 "homelab_infra_issue_search",
@@ -30471,6 +30558,164 @@ nodes:
                 "target": {"type": "global"}}]});
             let out = as_admin(server.grant_create(create(both, 60))).await;
             assert!(out["token"].is_string(), "{out}");
+        }
+
+        use hlctrl_core::changelog::search::fake as wiki_fake;
+
+        fn search_params(v: Value) -> Parameters<ChangelogSearchParams> {
+            Parameters(serde_json::from_value(v).expect("search params"))
+        }
+
+        /// A seeded local changelog entry, as `homelab_changelog_list` reads it.
+        fn seed_entry(server: &HomelabServer, name: &str, date: &str, summary: &str) {
+            let dir = server.cfg.changes_dir();
+            std::fs::create_dir_all(&dir).expect("changes dir");
+            std::fs::write(
+                dir.join(name),
+                format!(
+                    "---\ndate: \"{date}\"\nsummary: \"{summary}\"\nnodes: []\ntags: [\"net\"]\n\
+                     issues: []\n---\n"
+                ),
+            )
+            .expect("entry");
+        }
+
+        /// Without the wiki configured the tool is listed and answers
+        /// `wiki_unavailable`, naming the variables to set.
+        #[tokio::test]
+        async fn changelog_search_is_unavailable_without_a_wiki() {
+            let (_d, server, _h) = server_with(vec![]);
+            assert!(
+                server
+                    .tools_for(&admin())
+                    .iter()
+                    .any(|t| t.name == "homelab_changelog_search")
+            );
+            let Json(out) = server
+                .homelab_changelog_search(search_params(json!({"query": "traefik"})))
+                .await;
+            assert_eq!(out.0["error"], "wiki_unavailable", "{}", out.0);
+            let message = out.0["message"].as_str().unwrap();
+            assert!(message.contains("HOMELAB_MCP_WIKI_URL"), "{message}");
+            assert!(message.contains("HOMELAB_MCP_WIKI_TOKEN"), "{message}");
+        }
+
+        /// With a wiki, hits are resolved against the local changelog; a
+        /// grant needs `changelog.search` and one without it is refused
+        /// before the wiki is asked; a bad argument sends nothing either.
+        #[tokio::test]
+        async fn changelog_search_resolves_hits_and_follows_grants() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            seed_entry(
+                &server,
+                "2026-06-01-traefik.md",
+                "2026-06-01",
+                "Traefik 443 broke",
+            );
+            let wiki = wiki_fake::FakeWiki::start().await;
+            wiki.set_reply(wiki_fake::rows(&[
+                ("changes/2026-06-01-traefik.md", 0.9, "port 443 closed"),
+                ("changes/2026-01-01-gone.md", 0.8, "not in the local clone"),
+            ]));
+            server = server.with_wiki(authz::WikiSlot::on(wiki.wiki()));
+            let search = |g: Option<Principal>, v: Value| {
+                let server = server.clone();
+                async move {
+                    let fut = server.homelab_changelog_search(search_params(v));
+                    let Json(out) = match g {
+                        Some(g) => principal::scope(g, fut).await,
+                        None => fut.await,
+                    };
+                    out.0
+                }
+            };
+
+            let out = search(None, json!({"query": "traefik 443", "node": "alpha"})).await;
+            assert_eq!(out["count"], 1, "{out}");
+            let hit = &out["hits"][0];
+            assert_eq!(hit["file"], "changes/2026-06-01-traefik.md");
+            assert_eq!(hit["summary"], "Traefik 443 broke");
+            assert_eq!(hit["snippet"], "port 443 closed");
+            assert_eq!(hit["tags"], json!(["net"]));
+            let reqs = wiki.requests();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].header("authorization"),
+                Some("Bearer wiki-test-token")
+            );
+            assert_eq!(reqs[0].arguments()["query"], "traefik 443");
+
+            // A grant with the op works.
+            let with_op = json!({"allow": [{"ops": ["changelog.search"],
+                "target": {"type": "global"}}]});
+            let out = search(Some(grant(with_op.clone())), json!({"query": "traefik"})).await;
+            assert_eq!(out["count"], 1, "{out}");
+            assert_eq!(wiki.requests().len(), 2);
+
+            // A grant without it is refused, and the wiki is not asked.
+            let without = json!({"allow": [{"ops": ["changelog.list"],
+                "target": {"type": "global"}}]});
+            let out = search(Some(grant(without)), json!({"query": "traefik"})).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+            assert_eq!(out["op"], "changelog.search");
+            assert_eq!(wiki.requests().len(), 2);
+
+            // Bad arguments: refused before any request.
+            for bad in [
+                json!({"query": "x", "node": "apo*"}),
+                json!({"query": "x", "tag": "a?"}),
+                json!({"query": "x", "since": "2026-13-45"}),
+                json!({"query": "x", "since": "yesterday"}),
+                json!({"query": "x".repeat(4097)}),
+                json!({"query": "  "}),
+                json!({"query": "x", "limit": 0}),
+                json!({"query": "x", "limit": 51}),
+            ] {
+                let out = search(None, bad.clone()).await;
+                assert_eq!(out["error"], "invalid_input", "{bad}: {out}");
+                let out = search(Some(grant(with_op.clone())), bad.clone()).await;
+                assert_eq!(out["error"], "invalid_input", "{bad}: {out}");
+            }
+            assert_eq!(wiki.requests().len(), 2);
+        }
+
+        /// A wiki that is down is `unreachable` naming the wiki; one that
+        /// rejects the token is the typed `wiki` error; neither envelope
+        /// carries the token or the URL.
+        #[tokio::test]
+        async fn changelog_search_reports_a_failing_wiki_typed() {
+            let (_d, server, _h) = server_with(vec![]);
+            let base = wiki_fake::refused_base();
+            let server = server.with_wiki(authz::WikiSlot::on(wiki_fake::client(
+                &base,
+                "s3cret-token",
+            )));
+            let Json(out) = server
+                .homelab_changelog_search(search_params(json!({"query": "traefik"})))
+                .await;
+            assert_eq!(out.0["error"], "unreachable", "{}", out.0);
+            assert_eq!(out.0["node"], "wiki", "{}", out.0);
+            let text = out.0.to_string();
+            assert!(
+                !text.contains("s3cret-token") && !text.contains(&base),
+                "{text}"
+            );
+
+            let wiki = wiki_fake::FakeWiki::start().await;
+            let server = server.with_wiki(authz::WikiSlot::on(wiki_fake::client(
+                &wiki.base,
+                "s3cret-token",
+            )));
+            let Json(out) = server
+                .homelab_changelog_search(search_params(json!({"query": "traefik"})))
+                .await;
+            assert_eq!(out.0["error"], "wiki", "{}", out.0);
+            assert_eq!(out.0["kind"], "unauthorized", "{}", out.0);
+            let text = out.0.to_string();
+            assert!(
+                !text.contains("s3cret-token") && !text.contains(&wiki.base),
+                "{text}"
+            );
         }
 
         /// A root rule names a root of the node's policy, as its helper
@@ -31093,6 +31338,7 @@ nodes:
                     json!({"service": "jellyfin", "job_id": "0".repeat(16), "reason": "r"})
                 }
                 "homelab_changelog_list" => json!({}),
+                "homelab_changelog_search" => json!({"query": "q"}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
                 "homelab_infra_issue_search" => json!({"query": "q"}),
@@ -31166,6 +31412,7 @@ nodes:
                 "homelab_job_remove" => server.homelab_job_remove(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
+                "homelab_changelog_search" => server.homelab_changelog_search(p(args)).await,
                 "homelab_changelog_add" => server.homelab_changelog_add(p(args)).await,
                 "homelab_infra_issue_file" => server.homelab_infra_issue_file(p(args)).await,
                 "homelab_infra_issue_search" => server.homelab_infra_issue_search(p(args)).await,

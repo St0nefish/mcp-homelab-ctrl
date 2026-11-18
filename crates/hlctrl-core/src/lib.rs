@@ -44,5 +44,5 @@ pub mod standards;
 pub mod usage;
 pub mod verify;
 
-pub use error::{HlError, Result, SshError};
+pub use error::{HlError, Result, SshError, WikiKind};
 pub use remote_cmd::{RemoteCmd, validate_identifier};
