@@ -559,9 +559,9 @@ fn outcome_note(outcome_unknown: bool) -> &'static str {
 
 /// How long ago an RFC 3339 `since` was, as `3m12s`; `None` when it does not
 /// parse.
-pub fn holder_age(since: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
-    let at = chrono::DateTime::parse_from_rfc3339(since).ok()?;
-    let secs = (now - at.with_timezone(&chrono::Utc)).num_seconds().max(0);
+pub fn holder_age(since: &str, now: jiff::Timestamp) -> Option<String> {
+    let at: jiff::Timestamp = since.parse().ok()?;
+    let secs = now.duration_since(at).as_secs().max(0);
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
     Some(if h > 0 {
         format!("{h}h{m:02}m")
@@ -574,7 +574,7 @@ pub fn holder_age(since: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Str
 
 /// One holder as text: `mcp zfs.destroy (pid 412, 3m12s)`, with whatever of
 /// the tool, op, pid and age the report has.
-pub fn render_holder(h: &LockHolder, now: chrono::DateTime<chrono::Utc>) -> String {
+pub fn render_holder(h: &LockHolder, now: jiff::Timestamp) -> String {
     use hlctrl_priv::proto::ops::HolderTool;
     let mut out = String::new();
     match &h.holder {
@@ -610,7 +610,7 @@ fn render_holders(holders: &[LockHolder], data: &ErrorData) -> String {
             _ => String::new(),
         };
     }
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let list: Vec<String> = holders.iter().map(|h| render_holder(h, now)).collect();
     format!("; held by {}", list.join(", "))
 }
@@ -867,7 +867,7 @@ fn body(e: &HlError) -> Value {
             holders,
             data,
         } => {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let rendered: Vec<Value> = holders
                 .iter()
                 .map(|h| {
@@ -1305,9 +1305,7 @@ mod tests {
 
     #[test]
     fn locked_holders_render_tool_op_pid_and_age() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-06T12:03:12Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now: jiff::Timestamp = "2026-10-06T12:03:12Z".parse().unwrap();
         assert_eq!(
             render_holder(
                 &holder(412, "compose.up", Some("2026-10-06T12:00:00Z")),

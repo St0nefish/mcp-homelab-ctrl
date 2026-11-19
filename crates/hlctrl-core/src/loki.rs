@@ -607,13 +607,11 @@ fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> 
 }
 
 /// An instant as RFC 3339 UTC with nanoseconds
-/// (`2024-01-02T03:04:05.000000000Z`); `None` outside chrono's range.
+/// (`2024-01-02T03:04:05.000000000Z`); `None` outside jiff's range.
 pub fn rfc3339_nanos(ns: i128) -> Option<String> {
     let ns = i64::try_from(ns).ok()?;
-    Some(
-        chrono::DateTime::from_timestamp_nanos(ns)
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-    )
+    let ts = jiff::Timestamp::from_nanosecond(i128::from(ns)).ok()?;
+    Some(format!("{ts:.9}"))
 }
 
 /// What a query returned, oldest first: each line with its timestamp at the

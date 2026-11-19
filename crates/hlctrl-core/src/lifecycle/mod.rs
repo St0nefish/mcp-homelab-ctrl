@@ -413,7 +413,7 @@ pub fn run_id() -> String {
     let _ = getrandom::fill(&mut b);
     format!(
         "lc-{}-{:02x}{:02x}",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S"),
         b[0],
         b[1]
     )
