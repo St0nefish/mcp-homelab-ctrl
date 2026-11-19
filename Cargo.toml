@@ -71,7 +71,7 @@ similar      = "3"
 # it to a node: zeroized on drop, never serialized, redacted in Debug.
 zeroize      = { version = "1", features = ["derive"] }
 # Timestamps and durations (replaces chrono, unmaintained: RUSTSEC-2026-0543). The tz features are
-# for the one system-local date, `Zoned::now()` in the changelog.
+# for the one system-local date, `ZonedDateTime::now()` in the changelog.
 jiff         = { version = "1",    default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo"] }
 regex        = "1"
 futures      = "0.3"

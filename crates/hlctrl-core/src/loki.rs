@@ -607,7 +607,7 @@ fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> 
 }
 
 /// An instant as RFC 3339 UTC with nanoseconds
-/// (`2024-01-02T03:04:05.000000000Z`); `None` outside jiff's range.
+/// (`2024-01-02T03:04:05.000000000Z`); `None` when `ns` does not fit an `i64` of nanoseconds.
 pub fn rfc3339_nanos(ns: i128) -> Option<String> {
     let ns = i64::try_from(ns).ok()?;
     let ts = jiff::Timestamp::from_nanosecond(i128::from(ns)).ok()?;
