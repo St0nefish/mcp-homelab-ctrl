@@ -428,7 +428,7 @@ mod tests {
         let last = LastApply::default();
         last.set_for_test(ApplyReport {
             delivery: "d-1".into(),
-            at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            at: jiff::Timestamp::from_second(1_700_000_000).unwrap(),
             old_head: Some("aaa".into()),
             new_head: Some("bbb".into()),
             outcome: Outcome::Failed,
@@ -559,7 +559,7 @@ mod tests {
         let pulls = LastApply::default();
         pulls.set_for_test(ApplyReport {
             delivery: "d-7".into(),
-            at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            at: jiff::Timestamp::from_second(1_700_000_000).unwrap(),
             old_head: Some("aaa".into()),
             new_head: None,
             outcome: Outcome::Failed,

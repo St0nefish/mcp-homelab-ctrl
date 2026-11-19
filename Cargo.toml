@@ -70,8 +70,7 @@ similar      = "3"
 # Secret plaintext held in the MCP server's memory only long enough to stream
 # it to a node: zeroized on drop, never serialized, redacted in Debug.
 zeroize      = { version = "1", features = ["derive"] }
-chrono       = { version = "0.4",  features = ["serde"] }
-# Timestamps and durations (chrono is unmaintained, RUSTSEC-2026-0543). The tz features are
+# Timestamps and durations (replaces chrono, unmaintained: RUSTSEC-2026-0543). The tz features are
 # for the one system-local date, `Zoned::now()` in the changelog.
 jiff         = { version = "1",    default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo"] }
 regex        = "1"
