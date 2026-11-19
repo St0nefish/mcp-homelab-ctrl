@@ -109,6 +109,14 @@ tempfile     = "3"
 # dev-only
 insta        = { version = "1", features = ["json"] }
 
+# rmcp with chrono made an optional default feature (jiff internally): the only way to drop
+# chrono (RUSTSEC-2026-0543, unmaintained) from the tree today. This is modelcontextprotocol/rust-sdk
+# PR #1474 (issue #1469), pinned by commit, not branch. hlctrl-mcp turns rmcp's default features off.
+# Remove this section and take the crates.io release once one ships the change (tracked in
+# issue #365).
+[patch.crates-io]
+rmcp = { git = "https://github.com/andreinknv/rust-sdk", rev = "9043cdfa8694d83bf506c2f3eb0313ec173edd7e" }
+
 # Thin LTO: most of fat LTO's cross-crate optimisation, but the modules are optimised in
 # parallel; fat LTO runs single-threaded and was ~10 minutes of every image build. Applies
 # to the release hlctrl-mcp image and to the static hlctrl-priv helper alike.
