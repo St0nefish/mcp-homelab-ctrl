@@ -35,7 +35,7 @@ pub use frontmatter::ChangelogEntry;
 
 use std::collections::HashSet;
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 
 use crate::config::Config;
 use crate::error::{HlError, Result};
@@ -148,9 +148,9 @@ pub async fn changelog_add(
     let summary = summary.as_str();
 
     // Step 1: resolve date and timestamp.
-    let now = Local::now();
-    let date_str = date.unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
-    let hms = now.format("%H%M%S").to_string();
+    let now = ZonedDateTime::now();
+    let date_str = date.unwrap_or_else(|| now.strftime("%Y-%m-%d").to_string());
+    let hms = now.strftime("%H%M%S").to_string();
 
     // Step 2: build and validate the entry.
     let entry = ChangelogEntry {

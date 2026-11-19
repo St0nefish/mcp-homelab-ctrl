@@ -21,4 +21,10 @@ ignore = [
   # serde_yaml, a dependency of rumdl. Only the maintenance status is flagged, no
   # vulnerability. Clears when a rumdl release ships rvben/rumdl#999 (serde-saphyr); issue #347.
   { id = "RUSTSEC-2024-0449", reason = "reached only through rumdl's serde_yaml; remove when a rumdl release ships rvben/rumdl#999 (serde-saphyr) (issue #347)" },
+  # chrono is unmaintained (soft-deprecated upstream, no successor named). Our own code no longer uses
+  # it (jiff); it is reached only through rmcp 3.x, which depends on it unconditionally and enables
+  # schemars/chrono04. Only the maintenance status is flagged, no vulnerability. Clears when an rmcp
+  # release ships modelcontextprotocol/rust-sdk#1474 (chrono becomes an optional default feature);
+  # then take that release with `default-features = false`. Issue #365.
+  { id = "RUSTSEC-2026-0543", reason = "reached only through rmcp 3.x; remove when an rmcp release ships modelcontextprotocol/rust-sdk#1474 (optional chrono) and hlctrl-mcp sets default-features = false (issue #365)" },
 ]

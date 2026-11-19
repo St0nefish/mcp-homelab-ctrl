@@ -26,7 +26,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use hlctrl_core::HlError;
 use hlctrl_core::discovery;
 use hlctrl_core::fs::model::Backend;
@@ -39,6 +38,7 @@ use hlctrl_core::priv_client::proto::types::ProjectName;
 use hlctrl_priv::path::NormPath;
 use hlctrl_priv::policy::Root;
 use hlctrl_priv::proto::role::BindGrant;
+use jiff::{SignedDuration, Timestamp};
 use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -350,7 +350,7 @@ pub(crate) fn state_unavailable() -> Value {
 
 /// A grant as the tools show it: its stored fields (never token material)
 /// and its status now.
-fn grant_json(g: &Grant, now: DateTime<Utc>) -> Value {
+fn grant_json(g: &Grant, now: Timestamp) -> Value {
     let mut v = serde_json::to_value(g).unwrap_or_else(|_| json!({}));
     v["status"] = json!(g.status(now));
     v
@@ -389,19 +389,19 @@ struct UpdateDraft {
     expected: SpecHash,
 }
 
-fn ttl(minutes: u32, what: &str) -> Result<Duration, Value> {
+fn ttl(minutes: u32, what: &str) -> Result<SignedDuration, Value> {
     if minutes == 0 || minutes > MAX_TTL_MINUTES {
         return Err(invalid_input(format!(
             "{what} must be 1 to {MAX_TTL_MINUTES} minutes, got {minutes}"
         )));
     }
-    Ok(Duration::minutes(i64::from(minutes)))
+    Ok(SignedDuration::from_mins(i64::from(minutes)))
 }
 
 /// The lifetime `homelab_grant_create` was asked for: `Some` for
 /// `ttl_minutes`, `None` for `no_expiry: true`. Exactly one must be given;
 /// neither or both is refused rather than defaulted.
-fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration>, Value> {
+fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<SignedDuration>, Value> {
     match (ttl_minutes, no_expiry) {
         (Some(m), false) => ttl(m, "ttl_minutes").map(Some),
         (None, true) => Ok(None),
@@ -681,7 +681,7 @@ impl HomelabServer {
             .create(NewGrant {
                 label,
                 spec,
-                expires_at: lifetime.map(|l| Utc::now() + l),
+                expires_at: lifetime.map(|l| Timestamp::now() + l),
                 created_by: caller.audit_name(),
             })
             .await
@@ -693,7 +693,7 @@ impl HomelabServer {
                        "spec": g.spec, "expires_at": g.expires_at}),
         );
         Ok(json!({
-            "grant": grant_json(g, Utc::now()),
+            "grant": grant_json(g, Timestamp::now()),
             "token": minted.token.expose(),
             "endpoint": principal::GRANT_PATH,
             "note": "the token is shown only in this response; it cannot be retrieved again",
@@ -719,7 +719,7 @@ impl HomelabServer {
             .latest()
             .await
             .map_err(|e| report_err_json(&e))?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let shown: Vec<Value> = listing
             .grants
             .iter()
@@ -743,7 +743,7 @@ impl HomelabServer {
             .recent(&id, REPORTS_SHOWN)
             .await
             .map_err(|e| report_err_json(&e))?;
-        let mut v = grant_json(&g, Utc::now());
+        let mut v = grant_json(&g, Timestamp::now());
         v["reports"] = json!(reports);
         Ok(json!({ "grant": v }))
     }
@@ -766,7 +766,7 @@ impl HomelabServer {
         audit::note_allowed("grant.revoke", json!({"type": "grant", "id": g.id}));
         let notified = self.sessions.notify_and_forget(&g.id).await;
         Ok(json!({
-            "grant": grant_json(&g, Utc::now()),
+            "grant": grant_json(&g, Timestamp::now()),
             "sessions_notified": notified.sent,
         }))
     }
@@ -777,7 +777,7 @@ impl HomelabServer {
         let id = parse_id(&p.id)?;
         let by = ttl(p.by_minutes, "by_minutes")?;
         let current = grants.show(&id).await.map_err(|e| grant_err_json(&e))?;
-        let inactive = match current.status(Utc::now()) {
+        let inactive = match current.status(Timestamp::now()) {
             GrantStatus::Active => None,
             GrantStatus::Revoked => Some(GrantError::Revoked { id: id.clone() }),
             GrantStatus::Expired => Some(GrantError::Expired { id: id.clone() }),
@@ -789,7 +789,7 @@ impl HomelabServer {
             return Err(grant_err_json(&GrantError::NoExpiry { id }));
         };
         let expires_at = current_expiry + by;
-        let ceiling = Utc::now() + Duration::minutes(i64::from(MAX_TTL_MINUTES));
+        let ceiling = Timestamp::now() + SignedDuration::from_mins(i64::from(MAX_TTL_MINUTES));
         if expires_at > ceiling {
             return Err(invalid_input(format!(
                 "the new expiry {expires_at} is more than {MAX_TTL_MINUTES} minutes from now"
@@ -803,7 +803,7 @@ impl HomelabServer {
             "grant.extend",
             json!({"type": "grant", "id": g.id, "expires_at": g.expires_at}),
         );
-        Ok(json!({ "grant": grant_json(&g, Utc::now()) }))
+        Ok(json!({ "grant": grant_json(&g, Timestamp::now()) }))
     }
 
     pub(crate) async fn grant_update(&self, p: GrantUpdateParams) -> Result<Value, Value> {
@@ -832,7 +832,7 @@ impl HomelabServer {
         );
         let notified = self.sessions.notify_tools_changed(&after.id).await;
         Ok(json!({
-            "grant": grant_json(after, Utc::now()),
+            "grant": grant_json(after, Timestamp::now()),
             "sessions_notified": notified.sent,
         }))
     }
@@ -1061,9 +1061,8 @@ impl HomelabServer {
         let log = self.audit_log().ok_or_else(state_unavailable)?;
         let since = match &p.since {
             Some(s) => Some(
-                DateTime::parse_from_rfc3339(s)
-                    .map_err(|e| invalid_input(format!("since {s:?}: {e}")))?
-                    .with_timezone(&Utc),
+                s.parse::<Timestamp>()
+                    .map_err(|e| invalid_input(format!("since {s:?}: {e}")))?,
             ),
             None => None,
         };
