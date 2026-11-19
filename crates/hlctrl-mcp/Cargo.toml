@@ -12,9 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 hlctrl-core = { workspace = true }
-# `default-features = false` keeps rmcp's `chrono` feature off (RUSTSEC-2026-0543); the other
-# defaults we use (`base64`, `macros`, `server`) are listed. See `[patch.crates-io]` in the root manifest.
-rmcp = { version = "3.9", default-features = false, features = ["base64", "server", "macros", "transport-streamable-http-server", "elicitation"] }
+rmcp = { version = "3.9", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
 tokio        = { workspace = true }
@@ -77,7 +75,7 @@ reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 # An rmcp client over an in-memory transport, for the approval tests
 # (elicitation answers, `homelab_approve`).
-rmcp = { version = "3.9", default-features = false, features = ["client"] }
+rmcp = { version = "3.9", features = ["client"] }
 serial_test = "4"
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }
