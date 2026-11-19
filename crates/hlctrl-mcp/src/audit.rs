@@ -26,7 +26,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -210,7 +210,7 @@ pub const HELPER_UPDATE_TOOL: &str = "helper/update";
 /// One audit row, as written.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuditRecord {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub principal_kind: PrincipalKind,
     /// [`Principal::audit_name`].
     pub principal: String,
@@ -238,7 +238,7 @@ impl AuditRecord {
             Principal::Grant(g) => (PrincipalKind::Grant, Some(g.id.to_string())),
         };
         Self {
-            at: Utc::now(),
+            at: Timestamp::now(),
             principal_kind,
             principal: principal.audit_name(),
             client_id: principal.client_id().map(str::to_owned),
@@ -265,7 +265,7 @@ impl AuditRecord {
         reason: Option<String>,
     ) -> Self {
         Self {
-            at: Utc::now(),
+            at: Timestamp::now(),
             principal_kind: PrincipalKind::System,
             principal: SYSTEM_PRINCIPAL.to_string(),
             client_id: None,
@@ -378,7 +378,7 @@ pub struct AuditQuery {
     pub principal: Option<String>,
     pub tool: Option<String>,
     /// Rows at or after this instant.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     /// Rows older than this row id: the previous page's `next_before_id`.
     pub before_id: Option<i64>,
     /// Page size, at most [`MAX_PAGE`].
@@ -496,7 +496,7 @@ impl AuditLimits {
     }
 }
 
-type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 /// One grant's counts within the current minute.
 #[derive(Debug, Default)]
@@ -658,7 +658,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     tx.execute(
         INSERT,
         params![
-            r.at.timestamp(),
+            r.at.as_second(),
             r.principal_kind.as_str(),
             &*principal,
             r.grant_id,
@@ -704,15 +704,15 @@ fn prune_rows(c: &rusqlite::Connection, cutoff: i64, keep: i64) -> rusqlite::Res
 }
 
 /// The minute an instant falls in (Unix seconds / 60).
-fn minute_of(t: DateTime<Utc>) -> i64 {
-    t.timestamp().div_euclid(60)
+fn minute_of(t: Timestamp) -> i64 {
+    t.as_second().div_euclid(60)
 }
 
 /// The row standing for `count` refused calls of `grant_id` in `minute` that
 /// were not stored one by one.
 fn suppressed_row(grant_id: &str, principal: &str, minute: i64, count: u32) -> AuditRecord {
     AuditRecord {
-        at: DateTime::from_timestamp(minute * 60 + 59, 0).unwrap_or_else(Utc::now),
+        at: Timestamp::from_second(minute * 60 + 59).unwrap_or_else(|_| Timestamp::now()),
         principal_kind: PrincipalKind::Grant,
         principal: principal.to_string(),
         client_id: None,
@@ -734,7 +734,7 @@ impl AuditLog {
     }
 
     pub fn with_limits(store: Arc<Store>, limits: AuditLimits) -> Self {
-        Self::with_clock(store, limits, Arc::new(Utc::now))
+        Self::with_clock(store, limits, Arc::new(Timestamp::now))
     }
 
     pub(crate) fn with_clock(store: Arc<Store>, limits: AuditLimits, clock: Clock) -> Self {
@@ -757,7 +757,7 @@ impl AuditLog {
         Arc::ptr_eq(&self.store, store)
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         (self.shared.clock)()
     }
 
@@ -786,7 +786,7 @@ impl AuditLog {
         let lines = u32::try_from(lines).unwrap_or(u32::MAX);
         if w.forge_lines.saturating_add(lines) > cap {
             return Err(RateLimited {
-                retry_after: u64::try_from(60 - now.timestamp().rem_euclid(60)).unwrap_or(60),
+                retry_after: u64::try_from(60 - now.as_second().rem_euclid(60)).unwrap_or(60),
             });
         }
         w.forge_lines += lines;
@@ -831,7 +831,7 @@ impl AuditLog {
     /// many were removed.
     pub async fn prune(&self) -> Result<u64, StoreError> {
         let limits = self.shared.limits;
-        let cutoff = self.now().timestamp() - i64::from(limits.retention_days) * 86_400;
+        let cutoff = self.now().as_second() - i64::from(limits.retention_days) * 86_400;
         let keep = i64::try_from(limits.max_rows).unwrap_or(i64::MAX);
         let removed = self
             .store
@@ -887,7 +887,7 @@ impl AuditLog {
             log_call(r);
         }
         let limits = self.shared.limits;
-        let cutoff = self.now().timestamp() - i64::from(limits.retention_days) * 86_400;
+        let cutoff = self.now().as_second() - i64::from(limits.retention_days) * 86_400;
         let keep = i64::try_from(limits.max_rows).unwrap_or(i64::MAX);
         let result = self
             .store
@@ -954,7 +954,7 @@ impl AuditLog {
                     params![
                         principal,
                         tool,
-                        q.since.map(|t| t.timestamp()),
+                        q.since.map(|t| t.as_second()),
                         q.before_id,
                         i64::from(limit) + 1,
                     ],
@@ -1013,7 +1013,7 @@ impl RawEntry {
 
     fn into_entry(self) -> Result<AuditEntry, AuditError> {
         let corrupt = |what| AuditError::Corrupt { id: self.id, what };
-        let at = DateTime::from_timestamp(self.at, 0).ok_or_else(|| corrupt("timestamp"))?;
+        let at = Timestamp::from_second(self.at).map_err(|_| corrupt("timestamp"))?;
         let principal_kind =
             PrincipalKind::parse(&self.principal_kind).ok_or_else(|| corrupt("principal_kind"))?;
         let decision = AuditDecision::parse(&self.decision).ok_or_else(|| corrupt("decision"))?;
@@ -1272,7 +1272,7 @@ mod tests {
     }
 
     fn grant() -> Principal {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Principal::Grant(Arc::new(Grant {
             id: GrantId::parse("grt_00000000000000aa").unwrap(),
             label: GrantLabel::parse("sandbox one").unwrap(),
@@ -1282,7 +1282,7 @@ mod tests {
             spec_hash: String::new(),
             created_at: now,
             created_by: "oauth:op".into(),
-            expires_at: Some(now + chrono::Duration::hours(1)),
+            expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
             revoked: None,
         }))
     }
@@ -1579,7 +1579,7 @@ mod tests {
         assert!(none.entries.is_empty());
         let future = log
             .list(AuditQuery {
-                since: Some(Utc::now() + chrono::Duration::hours(1)),
+                since: Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)),
                 limit: 10,
                 ..Default::default()
             })
@@ -1641,7 +1641,7 @@ mod tests {
     struct Clocked {
         _dir: tempfile::TempDir,
         log: AuditLog,
-        now: Arc<Mutex<DateTime<Utc>>>,
+        now: Arc<Mutex<Timestamp>>,
     }
 
     impl Clocked {
@@ -1662,9 +1662,7 @@ mod tests {
                 .unwrap();
             // The start of a minute (1_800_000_000 is a multiple of 60), so a
             // test stays inside it.
-            let now = Arc::new(Mutex::new(
-                DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
-            ));
+            let now = Arc::new(Mutex::new(Timestamp::from_second(1_800_000_000).unwrap()));
             let clock = Arc::clone(&now);
             let log = AuditLog::with_clock(store, limits, Arc::new(move || *clock.lock().unwrap()));
             Self {
@@ -1674,11 +1672,11 @@ mod tests {
             }
         }
 
-        fn advance(&self, by: chrono::Duration) {
+        fn advance(&self, by: jiff::SignedDuration) {
             *self.now.lock().unwrap() += by;
         }
 
-        fn row_at(&self, at: DateTime<Utc>) -> AuditRecord {
+        fn row_at(&self, at: Timestamp) -> AuditRecord {
             AuditRecord {
                 at,
                 ..AuditRecord::for_call(&operator(), "homelab_logs", &[])
@@ -1708,7 +1706,7 @@ mod tests {
         })
         .await;
         let now = *f.now.lock().unwrap();
-        let days = |d| now - chrono::Duration::days(d);
+        let days = |d: i64| now - jiff::SignedDuration::from_hours(24 * d);
         let rows = vec![
             f.row_at(days(10)),
             f.row_at(days(3)),
@@ -1726,7 +1724,7 @@ mod tests {
         // Nothing more to remove.
         assert_eq!(f.log.prune().await.unwrap(), 0);
         // Time passing ages the rest out.
-        f.advance(chrono::Duration::days(3));
+        f.advance(jiff::SignedDuration::from_hours(24 * 3));
         assert_eq!(f.log.prune().await.unwrap(), 3);
         assert!(f.rows().await.is_empty());
     }
@@ -1741,7 +1739,7 @@ mod tests {
         })
         .await;
         let now = *f.now.lock().unwrap();
-        let earlier = now - chrono::Duration::hours(1);
+        let earlier = now - jiff::SignedDuration::from_hours(1);
         let op_row = |at| AuditRecord {
             at,
             ..AuditRecord::for_call(&operator(), "homelab_logs", &[])
@@ -1851,7 +1849,7 @@ mod tests {
         assert!(!rows.iter().any(|e| e.record.tool == SUPPRESSED_TOOL));
 
         // The next minute: the next write carries the summary first.
-        f.advance(chrono::Duration::seconds(60));
+        f.advance(jiff::SignedDuration::from_secs(60));
         f.log
             .record(AuditRecord::refused(&g, "homelab_compose", "out of scope"))
             .await;
@@ -1894,7 +1892,7 @@ mod tests {
                 .any(|e| e.record.tool == SUPPRESSED_TOOL),
             "the minute is still open"
         );
-        f.advance(chrono::Duration::seconds(61));
+        f.advance(jiff::SignedDuration::from_secs(61));
         f.log.maintain().await;
         let rows = f.rows().await;
         let s = rows
@@ -1914,13 +1912,13 @@ mod tests {
         })
         .await;
         f.log.admit_forge_lines("grt_a", "a", 3).unwrap();
-        f.advance(chrono::Duration::seconds(20));
+        f.advance(jiff::SignedDuration::from_secs(20));
         let limited = f.log.admit_forge_lines("grt_a", "a", 3).unwrap_err();
         assert_eq!(limited.retry_after, 40);
         // The refused batch counted nothing.
         f.log.admit_forge_lines("grt_a", "a", 2).unwrap();
         f.log.admit_forge_lines("grt_b", "b", 5).unwrap();
-        f.advance(chrono::Duration::seconds(40));
+        f.advance(jiff::SignedDuration::from_secs(40));
         f.log.admit_forge_lines("grt_a", "a", 5).unwrap();
     }
 

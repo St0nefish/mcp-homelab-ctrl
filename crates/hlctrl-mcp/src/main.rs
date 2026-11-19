@@ -11508,14 +11508,14 @@ mod tests {
         _dir: tempfile::TempDir,
         store: Arc<store::Store>,
         grants: grants::GrantStore,
-        now: Arc<std::sync::Mutex<chrono::DateTime<chrono::Utc>>>,
+        now: Arc<std::sync::Mutex<jiff::Timestamp>>,
     }
 
     impl GrantFixture {
         async fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let store = Arc::new(store::Store::open(dir.path()).await.expect("open store"));
-            let now = Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+            let now = Arc::new(std::sync::Mutex::new(jiff::Timestamp::now()));
             let clock = Arc::clone(&now);
             let grants = grants::GrantStore::with_clock(
                 Arc::clone(&store),
@@ -11538,11 +11538,11 @@ mod tests {
             grant_router(service, self.grants.clone(), self.audit())
         }
 
-        fn advance(&self, by: chrono::Duration) {
+        fn advance(&self, by: jiff::SignedDuration) {
             *self.now.lock().expect("clock") += by;
         }
 
-        async fn mint(&self, label: &str, ttl: chrono::Duration) -> grants::MintedGrant {
+        async fn mint(&self, label: &str, ttl: jiff::SignedDuration) -> grants::MintedGrant {
             let spec: grants::GrantSpec = serde_json::from_value(json!({
                 "allow": [{"ops": ["logs.read"],
                            "target": {"type": "container", "node": "box4", "container": "app"}}]
@@ -11555,7 +11555,7 @@ mod tests {
             &self,
             label: &str,
             spec: grants::GrantSpec,
-            ttl: chrono::Duration,
+            ttl: jiff::SignedDuration,
         ) -> grants::MintedGrant {
             let expires_at = *self.now.lock().expect("clock") + ttl;
             self.mint_with_expiry(label, spec, Some(expires_at)).await
@@ -11566,7 +11566,7 @@ mod tests {
             &self,
             label: &str,
             spec: grants::GrantSpec,
-            expires_at: Option<chrono::DateTime<chrono::Utc>>,
+            expires_at: Option<jiff::Timestamp>,
         ) -> grants::MintedGrant {
             self.grants
                 .create(grants::NewGrant {
@@ -11601,7 +11601,7 @@ mod tests {
     #[tokio::test]
     async fn grant_token_is_refused_on_the_operator_route() {
         let f = GrantFixture::new().await;
-        let minted = f.mint("agent", chrono::Duration::hours(1)).await;
+        let minted = f.mint("agent", jiff::SignedDuration::from_hours(1)).await;
         let hlg = minted.token.expose().to_string();
         let hlg_bearer = format!("Bearer {hlg}");
         let static_bearer = format!("Bearer {TOKEN}");
@@ -11673,8 +11673,12 @@ mod tests {
     #[tokio::test]
     async fn grant_route_admits_only_active_grant_tokens() {
         let f = GrantFixture::new().await;
-        let minted = f.mint("agent one", chrono::Duration::minutes(10)).await;
-        let other = f.mint("agent two", chrono::Duration::hours(1)).await;
+        let minted = f
+            .mint("agent one", jiff::SignedDuration::from_mins(10))
+            .await;
+        let other = f
+            .mint("agent two", jiff::SignedDuration::from_hours(1))
+            .await;
         let hlg = minted.token.expose().to_string();
         let hlg_bearer = format!("Bearer {hlg}");
         let expected = format!("grant:{}:agent one", minted.grant.id);
@@ -11762,7 +11766,7 @@ mod tests {
         let resp = get(&server, path, &[("X-Homelab-Token", other_hlg.as_str())]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        f.advance(chrono::Duration::minutes(10));
+        f.advance(jiff::SignedDuration::from_mins(10));
         let resp = get(&server, path, &[("Authorization", hlg_bearer.as_str())]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -11795,7 +11799,7 @@ mod tests {
     #[tokio::test]
     async fn principal_reaches_the_mcp_request_context() {
         let f = GrantFixture::new().await;
-        let minted = f.mint("ctx", chrono::Duration::hours(1)).await;
+        let minted = f.mint("ctx", jiff::SignedDuration::from_hours(1)).await;
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
         let mcp = || {
@@ -11986,7 +11990,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversize_mcp_body_is_refused_on_both_routes() {
         let f = GrantFixture::new().await;
-        let minted = f.mint("body", chrono::Duration::hours(1)).await;
+        let minted = f.mint("body", jiff::SignedDuration::from_hours(1)).await;
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
         let mcp = || {
@@ -12073,7 +12077,7 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let f = GrantFixture::new().await;
-        let minted = f.mint("trace", chrono::Duration::hours(1)).await;
+        let minted = f.mint("trace", jiff::SignedDuration::from_hours(1)).await;
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
         let mcp = || {
@@ -14031,7 +14035,7 @@ mod tests {
 
     /// A grant whose spec is `spec`.
     fn grant_with(spec: Value) -> Principal {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         Principal::Grant(Arc::new(grants::Grant {
             id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
             label: grants::GrantLabel::parse("test").unwrap(),
@@ -14039,7 +14043,7 @@ mod tests {
             spec_hash: String::new(),
             created_at: now,
             created_by: "operator".into(),
-            expires_at: Some(now + chrono::Duration::hours(1)),
+            expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
             revoked: None,
         }))
     }
@@ -16628,7 +16632,7 @@ mod tests {
         }
 
         fn grant(target: Value) -> Principal {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000ad").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -16639,7 +16643,7 @@ mod tests {
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }))
         }
@@ -16750,7 +16754,7 @@ mod tests {
 
         /// A grant whose one rule allows `ops` on root `apps` of `box4`.
         fn root_grant(ops: &[&str]) -> Principal {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -16762,7 +16766,7 @@ mod tests {
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }))
         }
@@ -17006,7 +17010,7 @@ mod tests {
                 ..write(path)
             };
             let media_grant = || {
-                let now = chrono::Utc::now();
+                let now = jiff::Timestamp::now();
                 Principal::Grant(Arc::new(grants::Grant {
                     id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
                     label: grants::GrantLabel::parse("test").unwrap(),
@@ -17018,7 +17022,7 @@ mod tests {
                     spec_hash: String::new(),
                     created_at: now,
                     created_by: "operator".into(),
-                    expires_at: Some(now + chrono::Duration::hours(1)),
+                    expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                     revoked: None,
                 }))
             };
@@ -20963,7 +20967,7 @@ nodes:
         async fn a_grant_cannot_list_or_remove_volumes() {
             let h = volume_helper();
             let (_dir, server) = zfs_server(&h);
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let g = Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -20973,7 +20977,7 @@ nodes:
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }));
             let Json(out) = principal::scope(
@@ -21572,7 +21576,7 @@ nodes:
         }
 
         fn grant() -> Principal {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -21582,7 +21586,7 @@ nodes:
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }))
         }
@@ -21824,7 +21828,7 @@ nodes:
         }
 
         fn grant(spec: Value) -> Principal {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000ac").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -21832,7 +21836,7 @@ nodes:
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }))
         }
@@ -24788,7 +24792,7 @@ nodes:
 
         /// A grant principal with `spec` (JSON), as `/mcp/grant` would insert.
         fn grant(spec: Value) -> Principal {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             Principal::Grant(Arc::new(grants::Grant {
                 id: grants::GrantId::parse("grt_00000000000000aa").unwrap(),
                 label: grants::GrantLabel::parse("test").unwrap(),
@@ -24796,7 +24800,7 @@ nodes:
                 spec_hash: String::new(),
                 created_at: now,
                 created_by: "operator".into(),
-                expires_at: Some(now + chrono::Duration::hours(1)),
+                expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                 revoked: None,
             }))
         }
@@ -29610,7 +29614,7 @@ nodes:
                 .mint_spec(
                     "compose",
                     serde_json::from_value(restart_jellyfin()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let token = minted.token.expose().to_string();
@@ -29777,7 +29781,7 @@ nodes:
             }))
             .unwrap();
             let minted = f
-                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .mint_spec("devbox", spec, jiff::SignedDuration::from_hours(1))
                 .await;
             let auth = test_auth(Some(TOKEN), None);
             let (_probe, srv) = mcp_app(server, &f, auth).await;
@@ -29826,7 +29830,7 @@ nodes:
                     {"ops": ["compose.down"], "target": project("other")}]
             }))
             .unwrap();
-            let ttl = chrono::Duration::hours(1);
+            let ttl = jiff::SignedDuration::from_hours(1);
             let tightened = f.mint_spec("tightened", tightened, ttl).await;
             let loosened = f.mint_spec("loosened", loosened, ttl).await;
             let mixed = f.mint_spec("mixed", mixed, ttl).await;
@@ -29869,7 +29873,7 @@ nodes:
             }))
             .unwrap();
             let minted = f
-                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .mint_spec("devbox", spec, jiff::SignedDuration::from_hours(1))
                 .await;
             let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
             let args = |changelog: bool| {
@@ -30080,7 +30084,7 @@ nodes:
             }))
             .unwrap();
             let minted = f
-                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .mint_spec("devbox", spec, jiff::SignedDuration::from_hours(1))
                 .await;
             let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
             for args in [
@@ -30129,7 +30133,7 @@ nodes:
             }))
             .unwrap();
             let minted = f
-                .mint_spec("devbox", spec, chrono::Duration::hours(1))
+                .mint_spec("devbox", spec, jiff::SignedDuration::from_hours(1))
                 .await;
             let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
             let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
@@ -30980,9 +30984,12 @@ nodes:
                 by_minutes: 30,
             }))
             .await;
-            let after: chrono::DateTime<chrono::Utc> =
+            let after: jiff::Timestamp =
                 serde_json::from_value(out["grant"]["expires_at"].clone()).expect("{out}");
-            assert_eq!(after - before, chrono::Duration::minutes(30));
+            assert_eq!(
+                after.duration_since(before),
+                jiff::SignedDuration::from_mins(30)
+            );
             let out = as_admin(server.grant_extend(admin::GrantExtendParams {
                 id: id.clone(),
                 by_minutes: admin::MAX_TTL_MINUTES,
@@ -31042,7 +31049,9 @@ nodes:
         #[tokio::test]
         async fn the_sidecar_forge_log_is_audited_under_its_grant() {
             let f = GrantFixture::new().await;
-            let minted = f.mint("sandbox one", chrono::Duration::hours(1)).await;
+            let minted = f
+                .mint("sandbox one", jiff::SignedDuration::from_hours(1))
+                .await;
             let dir = tempfile::tempdir().expect("tempdir");
             std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
             let srv = serve(app_with_grant_route(
@@ -31143,8 +31152,10 @@ nodes:
         #[tokio::test]
         async fn forge_lines_past_the_minute_allowance_are_refused_with_429() {
             let f = GrantFixture::new().await;
-            let minted = f.mint("sandbox one", chrono::Duration::hours(1)).await;
-            let at = chrono::Utc::now();
+            let minted = f
+                .mint("sandbox one", jiff::SignedDuration::from_hours(1))
+                .await;
+            let at = jiff::Timestamp::now();
             let log = audit::AuditLog::with_clock(
                 Arc::clone(&f.store),
                 audit::AuditLimits {
@@ -31210,8 +31221,8 @@ nodes:
             let (_d, mut server, _h) = server_with(vec![]);
             let f = GrantFixture::new().await;
             server.store = Some(Arc::clone(&f.store));
-            let good = f.mint("good", chrono::Duration::hours(1)).await;
-            let bad = f.mint("bad", chrono::Duration::hours(1)).await;
+            let good = f.mint("good", jiff::SignedDuration::from_hours(1)).await;
+            let bad = f.mint("bad", jiff::SignedDuration::from_hours(1)).await;
             let id = bad.grant.id.to_string();
             f.store
                 .call(move |c| {
@@ -31944,9 +31955,11 @@ nodes:
                 }))
                 .unwrap()
             };
-            let expiring = f.mint("expiring", chrono::Duration::minutes(10)).await;
+            let expiring = f
+                .mint("expiring", jiff::SignedDuration::from_mins(10))
+                .await;
             let forever = f.mint_with_expiry("forever", spec(), None).await;
-            let revoked = f.mint("revoked", chrono::Duration::hours(1)).await;
+            let revoked = f.mint("revoked", jiff::SignedDuration::from_hours(1)).await;
             f.grants
                 .revoke(&revoked.grant.id, "operator", Some("done"))
                 .await
@@ -32008,11 +32021,11 @@ nodes:
             assert_eq!(body["reason"], "revoked");
             assert!(body["expires_at"].is_string());
 
-            f.advance(chrono::Duration::minutes(10));
+            f.advance(jiff::SignedDuration::from_mins(10));
             let (_, body) = poll(bearer(&expiring)).await;
             assert_eq!(body["live"], false);
             assert_eq!(body["reason"], "expired");
-            f.advance(chrono::Duration::days(365 * 100));
+            f.advance(jiff::SignedDuration::from_hours(24 * 365 * 100));
             let (_, body) = poll(bearer(&forever)).await;
             assert_eq!(body["live"], true);
 
@@ -32087,7 +32100,7 @@ nodes:
                 .mint_spec(
                     "silent",
                     serde_json::from_value(restart_jellyfin()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
@@ -32296,14 +32309,14 @@ nodes:
                 .mint_spec(
                     "reporter",
                     serde_json::from_value(reporting_spec()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let silent = f
                 .mint_spec(
                     "silent",
                     serde_json::from_value(restart_jellyfin()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
@@ -32406,7 +32419,7 @@ nodes:
                 .mint_spec(
                     "reporter",
                     serde_json::from_value(reporting_spec()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let me = Principal::Grant(Arc::new(minted.grant.clone()));
@@ -32482,7 +32495,7 @@ nodes:
                 .mint_spec(
                     "other",
                     serde_json::from_value(restart_jellyfin()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let out = principal::scope(
@@ -32503,13 +32516,13 @@ nodes:
             server.store = Some(Arc::clone(&f.store));
             let spec = || serde_json::from_value(reporting_spec()).unwrap();
             let busy = f
-                .mint_spec("busy", spec(), chrono::Duration::hours(1))
+                .mint_spec("busy", spec(), jiff::SignedDuration::from_hours(1))
                 .await;
             let quiet = f
-                .mint_spec("quiet", spec(), chrono::Duration::hours(1))
+                .mint_spec("quiet", spec(), jiff::SignedDuration::from_hours(1))
                 .await;
             let idle = f
-                .mint_spec("idle", spec(), chrono::Duration::hours(1))
+                .mint_spec("idle", spec(), jiff::SignedDuration::from_hours(1))
                 .await;
             let auth = server.global(&admin(), grant_report::REPORT_OP).unwrap();
             let log = grant_report::ReportLog::new(Arc::clone(&f.store));
@@ -32608,7 +32621,7 @@ nodes:
             assert_eq!(out["grant"]["status"], "active");
             let id = out["grant"]["id"].as_str().unwrap().to_string();
 
-            f.advance(chrono::Duration::days(365 * 100));
+            f.advance(jiff::SignedDuration::from_hours(24 * 365 * 100));
             f.grants.verify(&token).await.expect("still verifies");
             let listed = as_admin(server.grant_list(admin::GrantListParams {
                 include_inactive: false,
@@ -33746,7 +33759,7 @@ nodes:
                 .mint_spec(
                     "devbox",
                     serde_json::from_value(restart_jellyfin()).unwrap(),
-                    chrono::Duration::hours(1),
+                    jiff::SignedDuration::from_hours(1),
                 )
                 .await;
             let token = minted.token.expose().to_string();
@@ -34406,7 +34419,7 @@ nodes:
             f.mint_spec(
                 label,
                 serde_json::from_value(restart_jellyfin()).unwrap(),
-                chrono::Duration::hours(1),
+                jiff::SignedDuration::from_hours(1),
             )
             .await
         }
@@ -36657,7 +36670,7 @@ nodes:
         #[tokio::test]
         async fn a_grant_needs_a_node_rule_for_a_btrfs_path() {
             fn grant(spec: Value) -> Principal {
-                let now = chrono::Utc::now();
+                let now = jiff::Timestamp::now();
                 Principal::Grant(Arc::new(grants::Grant {
                     id: grants::GrantId::parse("grt_00000000000000ab").unwrap(),
                     label: grants::GrantLabel::parse("test").unwrap(),
@@ -36665,7 +36678,7 @@ nodes:
                     spec_hash: String::new(),
                     created_at: now,
                     created_by: "operator".into(),
-                    expires_at: Some(now + chrono::Duration::hours(1)),
+                    expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
                     revoked: None,
                 }))
             }

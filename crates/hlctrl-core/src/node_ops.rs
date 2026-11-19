@@ -2386,7 +2386,7 @@ pub async fn lock_status(
     let held = node_client(runner, inv, user, node)?
         .call::<LockStatus>(&LockStatusParams { keys: filter })
         .await?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     Ok(held
         .into_iter()
         .map(|lock| HeldLock {

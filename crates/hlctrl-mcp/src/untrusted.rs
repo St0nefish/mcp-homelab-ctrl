@@ -1472,7 +1472,7 @@ mod tests {
         use crate::grant_report::{GrantReport, ReportStatus};
         let report = || GrantReport {
             id: 1,
-            at: chrono::Utc::now(),
+            at: jiff::Timestamp::now(),
             status: ReportStatus::Done,
             message: s("m"),
             link: Some(s("https://x/pr/1")),

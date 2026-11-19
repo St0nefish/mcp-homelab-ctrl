@@ -89,7 +89,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -273,7 +273,7 @@ pub struct ApplyReport {
     /// `X-Gitea-Delivery`, or [`STARTUP_DELIVERY`] for the startup
     /// reconcile (and the startup pull of the state clone).
     pub delivery: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub old_head: Option<String>,
     pub new_head: Option<String>,
     /// `ok` when every step was `ok` or `skipped`, else `failed`.
@@ -500,7 +500,7 @@ impl Propagator {
     /// still differs from the clone. Every step is logged and audited; the
     /// report is kept as the last apply and returned.
     pub async fn apply(&self, delivery: &str) -> ApplyReport {
-        let at = Utc::now();
+        let at = Timestamp::now();
         let Routed {
             old_head,
             new_head,
@@ -605,7 +605,7 @@ impl Propagator {
     /// and audited, and kept as the last apply with delivery
     /// [`STARTUP_DELIVERY`].
     pub async fn reconcile(&self) -> ApplyReport {
-        let at = Utc::now();
+        let at = Timestamp::now();
         let Routed {
             old_head,
             new_head,
@@ -656,7 +656,7 @@ impl Propagator {
     /// push. In the startup report each such node's new `policy_sync` step
     /// replaces the reconcile's, and the retry set is updated from it.
     pub async fn update_helpers(&self) -> ApplyReport {
-        let at = Utc::now();
+        let at = Timestamp::now();
         let mut actions = self.update_steps().await;
         actions.sort_by(|a, b| a.target.cmp(&b.target));
         self.record(HELPER_UPDATE_TOOL, &actions, None).await;

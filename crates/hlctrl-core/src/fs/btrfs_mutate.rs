@@ -100,13 +100,13 @@ pub struct SnapshotListing {
 /// `Creation time` as `btrfs subvolume show` prints it
 /// (`2024-01-01 12:34:56 +0000`), in epoch seconds.
 pub fn parse_creation_time(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z")
+    jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", s)
         .ok()
-        .map(|t| t.timestamp())
+        .map(|t| t.as_second())
 }
 
 fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 impl BtrfsManager {

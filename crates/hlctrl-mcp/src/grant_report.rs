@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rmcp::schemars;
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
@@ -128,7 +128,7 @@ impl ReportLink {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GrantReport {
     pub id: i64,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub status: ReportStatus,
     pub message: String,
     /// `null` when the report has no link.
@@ -188,7 +188,7 @@ impl RawReport {
 
     fn into_report(self) -> Result<(String, GrantReport), ReportError> {
         let corrupt = |what| ReportError::Corrupt { id: self.id, what };
-        let at = DateTime::from_timestamp(self.at, 0).ok_or_else(|| corrupt("timestamp"))?;
+        let at = Timestamp::from_second(self.at).map_err(|_| corrupt("timestamp"))?;
         let status = ReportStatus::parse(&self.status).ok_or_else(|| corrupt("status"))?;
         Ok((
             self.grant_id,
@@ -220,8 +220,8 @@ impl ReportLog {
     ) -> Result<GrantReport, ReportError> {
         auth.require(REPORT_OP)
             .map_err(|_| ReportError::NotAuthorized)?;
-        let at = Utc::now();
-        let at = DateTime::from_timestamp(at.timestamp(), 0).unwrap_or(at);
+        let at = Timestamp::now();
+        let at = Timestamp::from_second(at.as_second()).unwrap_or(at);
         let key = grant.as_str().to_string();
         let (message, link) = (message.0, link.map(|l| l.0));
         self.store
@@ -230,7 +230,7 @@ impl ReportLog {
                 tx.execute(
                     "INSERT INTO grant_reports (grant_id, at, status, message, link) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![key, at.timestamp(), status.as_str(), message, link],
+                    params![key, at.as_second(), status.as_str(), message, link],
                 )?;
                 let id = tx.last_insert_rowid();
                 tx.execute(
