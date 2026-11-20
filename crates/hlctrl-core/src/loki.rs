@@ -75,7 +75,7 @@
 //! for one line more than the limit: when it returns more than the limit, the
 //! line outside the direction's end is dropped and the result is `truncated`;
 //! a window holding exactly the limit is not. With a `grep` the limit asked
-//! is the fetch cap ([`GREP_FETCH_MAX`], or `limit` when larger): the match
+//! is the fetch cap ([`GREP_FETCH_MAX`]; `limit` never exceeds it): the match
 //! is made within the newest (or, with [`Direction::Oldest`], the oldest)
 //! that many lines of the window, and `truncated` also says the window held
 //! more than that, so a match beyond them was not looked for.
@@ -142,8 +142,8 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const LOKI_MAX_ENTRIES: u32 = 5_000;
 /// The largest fetch limit: [`LOKI_MAX_ENTRIES`] less the one probe line.
 pub const MAX_FETCH_LIMIT: u32 = LOKI_MAX_ENTRIES - 1;
-/// How many lines of the window a query with a [`Grep`] fetches (or its
-/// `limit`, when larger): the substring is matched on the controller, on the
+/// How many lines of the window a query with a [`Grep`] fetches (its
+/// `limit` is held to this too): the substring is matched on the controller, on the
 /// scrubbed lines, never by Loki on the raw ones. With the probe line the
 /// request is exactly [`LOKI_MAX_ENTRIES`].
 pub const GREP_FETCH_MAX: u32 = MAX_FETCH_LIMIT;

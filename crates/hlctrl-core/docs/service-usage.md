@@ -430,7 +430,7 @@ name, judged here.
   clear. Fix the entry the helper's log names.
 - `homelab_logs` `grep` is matched after the scrub, on the lines as returned, never by
   Loki: a `<redacted>` value cannot be matched. It looks at most at the newest 4999 lines
-  of the window (or `tail`, when larger; the oldest with `direction=oldest`) and keeps
+  of the window (the oldest with `direction=oldest`; `tail` never widens it) and keeps
   `tail` of the matches; `truncated` says there may be more. Narrow `since`/`until`,
   `level` or `stream` to see further.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos

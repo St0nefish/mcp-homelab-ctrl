@@ -1250,7 +1250,7 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   otherwise). No line filter reaches Loki: one would run on the raw lines,
   and which lines come back would tell any role whether a raw line holds a
   guessed value, one byte at a time. A `grep` query fetches up to 4999 lines
-  of the window (`loki::GREP_FETCH_MAX`, or `limit` when larger), and the
+  of the window (`loki::GREP_FETCH_MAX`; `limit` never widens it), and the
   controller matches the substring on the scrubbed lines, then cuts to
   `limit` (`LokiLines::grep`); `truncated` says the window held more than the
   fetch or more than `limit` matched.

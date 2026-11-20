@@ -1571,7 +1571,7 @@ Loki (container history across recreation, and the nodes' host journals).
     the node scrubbed them, never sent to Loki: a filter Loki ran on the raw
     lines would tell, by which lines come back, whether a raw line holds a
     guessed value, one byte at a time. A `grep` read fetches up to 4999 lines
-    of the window (or `tail`, when larger): the newest ones, or the oldest
+    of the window (`tail` never widens it): the newest ones, or the oldest
     with `direction=oldest`. It keeps those holding the text, then cuts them
     to `tail` from the same end. A match outside the fetched lines is not
     found, and `truncated` says the window held more than was fetched or more
