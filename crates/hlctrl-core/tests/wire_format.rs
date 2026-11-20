@@ -6,9 +6,9 @@
 
 use hlctrl_core::fs::capability::Filesystem;
 use hlctrl_core::types::{
-    ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ComposeReadResult,
-    ContainerInfo, LogsResult, LogsSource, NodeInfo, NodeStatus, NodesResult, ServiceMatch,
-    StatusResult, WhichResult,
+    ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult, ChangelogSearchHit,
+    ChangelogSearchResult, ComposeReadResult, ContainerInfo, LogsResult, LogsSource, NodeInfo,
+    NodeStatus, NodesResult, ServiceMatch, StatusResult, WhichResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -259,6 +259,35 @@ fn changelog_list() {
     };
 
     insta::assert_json_snapshot!("changelog_list", resp);
+}
+
+#[test]
+fn changelog_search() {
+    let resp = ChangelogSearchResult {
+        count: 2,
+        hits: vec![
+            ChangelogSearchHit {
+                file: "changes/2026-06-01-traefik-config.md".to_string(),
+                date: "2026-06-01".to_string(),
+                summary: "Tweaked Traefik TLS config".to_string(),
+                nodes: vec!["alpha".to_string()],
+                tags: vec!["traefik".to_string(), "tls".to_string()],
+                snippet: "Port 443 stopped answering after the TLS option change.".to_string(),
+                score: 0.8125,
+            },
+            ChangelogSearchHit {
+                file: "changes/2026-05-30-jellyfin-upgrade.md".to_string(),
+                date: "2026-05-30".to_string(),
+                summary: "Upgraded Jellyfin to 10.9".to_string(),
+                nodes: vec![],
+                tags: vec![],
+                snippet: String::new(),
+                score: 0.5,
+            },
+        ],
+    };
+
+    insta::assert_json_snapshot!("changelog_search", resp);
 }
 
 // ---------------------------------------------------------------------------

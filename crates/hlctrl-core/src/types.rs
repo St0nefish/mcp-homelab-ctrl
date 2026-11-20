@@ -233,6 +233,27 @@ pub struct ChangelogListResult {
     pub entries: Vec<ChangelogEntrySummary>,
 }
 
+/// One changelog entry a search matched: the entry's own fields from the
+/// local clone, the wiki's best-scoring `snippet` and its `score`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangelogSearchHit {
+    pub file: String,
+    pub date: String,
+    pub summary: String,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub snippet: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangelogSearchResult {
+    pub count: usize,
+    pub hits: Vec<ChangelogSearchHit>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangelogEntrySummary {
     pub file: String,

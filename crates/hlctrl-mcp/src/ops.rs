@@ -741,6 +741,13 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
+    // Semantic search of the changelog through the configured wiki.
+    entry(
+        "homelab_changelog_search",
+        &["changelog.search"],
+        Global,
+        true,
+    ),
     // The service-usage rules: every grant, listed or not.
     every_grant("homelab_usage", &["usage.read"]),
     // Runs a call the approve_tool gate held: an operator's own approval.

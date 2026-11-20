@@ -4,6 +4,57 @@
 //! `not_found`, `ambiguous`, `unreachable`, `reason_required`, `schema`,
 //! `unknown_node`, `unreadable`.  Keep them exactly.
 
+/// The `kind` of an [`HlError::Wiki`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiKind {
+    /// 401 or 403: the token is missing or wrong.
+    Unauthorized,
+    /// 404: no wiki at the configured URL.
+    NotFound,
+    /// 429: the wiki's rate limit.
+    RateLimited,
+    /// 400 or 422, or the wiki refused the query itself (a filter on a field
+    /// its schema does not index, an invalid argument).
+    BadQuery,
+    /// 5xx, or a JSON-RPC error that is not about the query.
+    Server,
+    /// A body that is not a `search` result, or a status this client does
+    /// not expect (a redirect, which it does not follow).
+    BadResponse,
+}
+
+impl WikiKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WikiKind::Unauthorized => "unauthorized",
+            WikiKind::NotFound => "not_found",
+            WikiKind::RateLimited => "rate_limited",
+            WikiKind::BadQuery => "bad_query",
+            WikiKind::Server => "server",
+            WikiKind::BadResponse => "bad_response",
+        }
+    }
+
+    /// The kind of an HTTP failure status.
+    pub fn of_status(status: u16) -> Self {
+        match status {
+            401 | 403 => WikiKind::Unauthorized,
+            404 => WikiKind::NotFound,
+            429 => WikiKind::RateLimited,
+            400 | 422 => WikiKind::BadQuery,
+            500..=599 => WikiKind::Server,
+            _ => WikiKind::BadResponse,
+        }
+    }
+}
+
+impl std::fmt::Display for WikiKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     /// SSH transport-level connection failure (refused, timeout, exit 255, etc.).
@@ -251,6 +302,26 @@ pub enum HlError {
     /// (no `loki.url` in `server.yaml`). Nothing was asked of any node or of Loki.
     #[error("loki_unavailable: {message}")]
     LokiUnavailable { message: String },
+    /// The wiki answered a changelog search with a failure, or with a body
+    /// that is not a `search` result ([`crate::changelog::search`]). `status`
+    /// is the HTTP status when the wiki answered with one; `message` is the
+    /// wiki's own text, at most 512 bytes, and never carries the wiki's URL or
+    /// token; `source` is the cause when there was one (the HTTP client's
+    /// error with its URL removed, or the JSON decoder's). A connection
+    /// failure or a timeout is [`HlError::Unreachable`] instead.
+    #[error("wiki: {kind}: {message}")]
+    Wiki {
+        kind: WikiKind,
+        status: Option<u16>,
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    /// The request needs the changelog search wiki
+    /// ([`crate::changelog::search`]) and none is configured. Nothing was
+    /// asked of it.
+    #[error("wiki_unavailable: {message}")]
+    WikiUnavailable { message: String },
     /// Lines read from Loki could not be scrubbed of the node's secret values
     /// (the helper's `secret.scrub` failed), so none are returned. `source`
     /// is why, kept whole: an unreachable node, a set the helper could not
@@ -912,6 +983,29 @@ fn body(e: &HlError) -> Value {
         }
         HlError::LokiUnavailable { message } => json!({
             "error": "loki_unavailable",
+            "message": message,
+        }),
+        HlError::Wiki {
+            kind,
+            status,
+            message,
+            source,
+        } => {
+            let mut body = json!({
+                "error": "wiki",
+                "kind": kind.as_str(),
+                "message": match source {
+                    Some(s) => format!("{message}: {}", error_chain(s.as_ref())),
+                    None => message.clone(),
+                },
+            });
+            if let Some(status) = status {
+                body["status"] = json!(status);
+            }
+            body
+        }
+        HlError::WikiUnavailable { message } => json!({
+            "error": "wiki_unavailable",
             "message": message,
         }),
         HlError::ScrubUnavailable {

@@ -4003,6 +4003,77 @@ impl GatedInfraIssues {
 }
 
 // ---------------------------------------------------------------------------
+// The changelog search: the wiki client, behind the witness
+// ---------------------------------------------------------------------------
+
+/// The op of `homelab_changelog_search`.
+pub(crate) const CHANGELOG_SEARCH_OP: &str = "changelog.search";
+
+/// The shared wiki client ([`hlctrl_core::changelog::search::WikiSearch`],
+/// which takes no witness because the CLI uses it too) as the server holds
+/// it: the only way to search through it is
+/// [`HomelabServer::changelog_search_of`], which takes the
+/// [`Authorized<Global>`] of `changelog.search`. The inner client is private
+/// to this module.
+pub(crate) struct GatedWikiSearch(hlctrl_core::changelog::search::WikiSearch);
+
+/// Whether the wiki is configured: the client, or the variables whose
+/// absence left it off (named in the `wiki_unavailable` error).
+#[derive(Clone)]
+pub(crate) enum WikiSlot {
+    On(Arc<GatedWikiSearch>),
+    Off { missing: Vec<&'static str> },
+}
+
+impl WikiSlot {
+    pub(crate) fn on(inner: hlctrl_core::changelog::search::WikiSearch) -> Self {
+        Self::On(Arc::new(GatedWikiSearch(inner)))
+    }
+
+    /// Unconfigured, naming both variables.
+    pub(crate) fn unconfigured() -> Self {
+        Self::Off {
+            missing: vec![
+                hlctrl_core::changelog::search::URL_VAR,
+                hlctrl_core::changelog::search::TOKEN_VAR,
+            ],
+        }
+    }
+}
+
+impl HomelabServer {
+    /// Search the changelog through the wiki, for the caller `auth`
+    /// authorizes for `changelog.search`. Holds the state read guard only
+    /// while the local entries the hits resolve against are read; it is
+    /// released before the wiki is called, so a slow wiki never queues state
+    /// writers (and the readers behind them).
+    pub(crate) async fn changelog_search_of(
+        &self,
+        auth: &Authorized<Global>,
+        filter: &hlctrl_core::changelog::search::ChangelogSearchFilter,
+    ) -> Result<hlctrl_core::types::ChangelogSearchResult, HlError> {
+        auth.require(CHANGELOG_SEARCH_OP)?;
+        let wiki = match &self.wiki {
+            WikiSlot::On(w) => w,
+            WikiSlot::Off { missing } => {
+                return Err(HlError::WikiUnavailable {
+                    message: format!(
+                        "the changelog search is not configured: set {}",
+                        missing.join(" and ")
+                    ),
+                });
+            }
+        };
+        // Every entry, not a page of them: a wiki hit may be any of them.
+        let local = {
+            let _guard = self.state_guard.read().await;
+            changelog_list(&self.cfg, &ChangelogFilter::default())?
+        };
+        wiki.0.search_with_entries(filter, &local.entries).await
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Loki: the log store, behind the witness
 // ---------------------------------------------------------------------------
 

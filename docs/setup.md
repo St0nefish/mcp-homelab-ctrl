@@ -109,7 +109,8 @@ issue, and otherwise needs no setting), Watchtower,
 the KVM integration host, a signing key, the cargo registry, the `nixbump` job. Optional
 features that are off until configured: 1Password (`homelab_secret_set` and
 `homelab_secret_check` only), the infra-issue
-tools (need a Gitea API token), Loki log queries, and helper self-update.
+tools (need a Gitea API token), Loki log queries, changelog search (needs a
+private mcp-md-wiki instance indexing the state repo), and helper self-update.
 
 Gate: on each node, `uname -m` prints `x86_64`, `uname -r` is 5.11 or newer,
 `/usr/bin/docker compose version` works (Debian/Ubuntu), and `systemctl --version` works.
@@ -891,8 +892,16 @@ Notes:
   Configuration): the infra-issue tools need `HOMELAB_MCP_GITEA_URL`,
   `HOMELAB_MCP_GITEA_TOKEN(_FILE)` and `HOMELAB_MCP_INFRA_ISSUE_REPO` (any one missing hides
   them); Loki reads take `loki.url` in `server.yaml` and `LOKI_TOKEN(_FILE)` (a `LOKI_URL`
-  variable is not read, and startup warns that it is ignored); `HOMELAB_MCP_DESCRIPTIONS_FILE`
-  overrides tool descriptions.
+  variable is not read, and startup warns that it is ignored); changelog search
+  (`homelab_changelog_search`) takes `HOMELAB_MCP_WIKI_URL` and
+  `HOMELAB_MCP_WIKI_TOKEN(_FILE)`, both or neither (the tool stays listed and answers
+  `wiki_unavailable` until both are set, and a value that is set but invalid stops startup).
+  The wiki is deployed outside this project and must serve stateless MCP over HTTP at `/mcp`
+  with bearer authentication and index the state repo's `changes/` directory, refreshed by a
+  push webhook; the `node`, `tag` and `since` filters also need a root `.schema.yaml` in the
+  state repo declaring `date`, `nodes` and `tags` as `indexed: true` (TOOLS.md,
+  *Changelog search wiki*). `hlctrl changelog search` reads the same variables from its own
+  environment. `HOMELAB_MCP_DESCRIPTIONS_FILE` overrides tool descriptions.
 - `HOMELAB_MCP_POLICY_FILE` and `HOMELAB_MCP_POLICY_FILE_FILE` are not read: the server
   refuses to start while either is set, naming `server.yaml` in the state repo as where its
   content goes.

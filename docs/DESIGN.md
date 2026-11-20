@@ -383,6 +383,14 @@ What the container holds (the standing credentials of §6.5):
   `HOMELAB_MCP_GITEA_URL`) and reads back-links only in that repository and
   those of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS` (TOOLS.md §Configuration;
   the CLI's `infra-issue-file` / `infra-issue-search` read the same variables),
+  and, when `homelab_changelog_search` is configured, a **wiki bearer token**
+  (`HOMELAB_MCP_WIKI_TOKEN`) for the private mcp-md-wiki instance at
+  `HOMELAB_MCP_WIKI_URL` that indexes the state repo's `changes/` directory
+  (TOOLS.md §Configuration, Changelog search wiki; `hlctrl changelog search`
+  reads the same variables; the wiki is optional, and without it only that
+  tool answers `wiki_unavailable`; the controller calls it directly over HTTP,
+  read-only, not through the node helper, and sends the token to the
+  configured host only, following no redirect),
   and, when `homelab_logs` reads Loki, an optional **Loki bearer token**
   (`LOKI_TOKEN`) for the instance at `loki.url` in `server.yaml` (TOOLS.md
   §Configuration, Loki; `hlctrl logs` reads the same token and the `loki` key
@@ -710,6 +718,13 @@ Gated only by base server auth (§6.1). No approval prompt.
   its service, docker's one-off label), so a service's ordinary containers are
   never in the answer. Read-only, and it asks nobody.
 - `homelab_changelog_list` — list the changelog, or show one entry.
+- `homelab_changelog_search` — semantic search of the changelog through a
+  private wiki that indexes it (`changelog.search`, base tier, global target,
+  never asks anyone): the best-scoring passage of each matching entry with
+  the entry's date, summary, nodes and tags from the controller's clone, and
+  optional `node`, `tag` and `since` filters (§7). Always listed; without the
+  wiki's configuration it answers `wiki_unavailable`. A grant must list the
+  op.
 - `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
   compose, refusals), compiled into the server; served to every grant without
   a rule (§6.1).
@@ -939,6 +954,11 @@ What the read surface (§5.2) exposes, to check before granting a read op:
 - [ ] `homelab_secret_list`: secret names, kinds, sizes, attributes, value
   lengths and env-file key names with their value lengths, never values.
 - [ ] `homelab_changelog_list`, `_show`: every recorded change and its reason.
+- [ ] `homelab_changelog_search`: the same entries, as ranked passages and the
+  entries' own metadata. The query, the filters and the token leave the
+  controller for the wiki, and the wiki's passages come back; nothing from a
+  node is involved. Passages are the wiki's text and are only returned for
+  files the controller's clone holds.
 - [ ] `homelab_dataset_list`, `homelab_snapshot_list`,
   `homelab_dataset_destroy_preflight`: dataset layout, mountpoints and holds.
 - [ ] `homelab_dataset_diff` (`dataset.diff`): the names of files changed
@@ -948,7 +968,8 @@ What the read surface (§5.2) exposes, to check before granting a read op:
   issues.
 
 Reading is also an injection surface, not only a secrecy one: log lines, file
-content, diffs and names, command output, changelog text, container env,
+content, diffs and names, command output, changelog text (including a search
+hit's snippet), container env,
 mounts, networks, labels and health output, snapshot names and hold tags,
 sanoid configuration text, compose's own words, forge issue titles and
 labels, changelog tags and nodes, per-node and per-container error text, grant
@@ -1811,10 +1832,35 @@ node it meant to reach.
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
+- **Search ranks in a wiki and reads the entry from the clone**
+  (`changelog::search`, `homelab_changelog_search`, `hlctrl changelog search`).
+  Substring matching on `summary` is what `changelog_list` offers; a topic
+  question is answered by a private mcp-md-wiki instance that indexes the
+  state repo's `changes/` directory and ranks its passages. The search sends
+  the wiki one stateless `tools/call` of its `search` tool over HTTP (bearer
+  token, no redirect, bounded time and body size) and receives passages
+  (`file_path`, `score`, `text`). Each file is then resolved against the
+  entries `changelog_list` reads from the controller's clone: the hit's `file`,
+  `date`, `summary`, `nodes` and `tags` are the clone's, its `snippet` and
+  `score` the wiki's, and the best-scoring passage stands for an entry whose
+  several passages matched. The clone stays the authority on what an entry
+  says and whether it exists, so a passage for a file the clone does not hold
+  (the wiki is ahead of the clone, or the file is not a changelog entry) is
+  dropped, and a search can return fewer hits than asked for. The `node`,
+  `tag` and `since` filters are applied by the wiki and need its schema to index
+  `nodes`, `tags` and `date`; a wiki that cannot answer a filter refuses the
+  query (`wiki` kind `bad_query`) rather than the search silently ignoring it.
+  Search is a read: it writes nothing to the clone, the wiki or a node, and
+  needs no push access. The wiki holds its own copy of the repo, refreshed by
+  its own push webhook, so a just-landed entry is searchable after the wiki
+  has pulled and re-indexed, and shown after the clone has pulled (TOOLS.md
+  §Changelog tools, §Configuration *Changelog search wiki*). Without a
+  configured wiki the tool is still listed and answers `wiki_unavailable`.
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
 - The changelog is controller-local: it is written after a helper session
-  closes and never touches a node.
+  closes and never touches a node. A search likewise asks no node; its one
+  outbound request goes to the wiki.
 
 ---
 

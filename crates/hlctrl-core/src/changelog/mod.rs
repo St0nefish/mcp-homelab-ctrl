@@ -28,6 +28,7 @@
 
 mod frontmatter;
 pub mod mdfix;
+pub mod search;
 mod slug;
 pub mod validate;
 

@@ -13,6 +13,7 @@
 //! `hlctrl state` and `hlctrl_core::state`.
 
 mod baseline_history;
+mod changelog_search;
 mod compose_ops;
 mod dataset_destroy;
 mod explore_cmds;
@@ -635,6 +636,25 @@ enum ChangelogCmd {
         limit: Option<usize>,
     },
 
+    /// Search the changelog by meaning, through the configured wiki
+    /// (`HOMELAB_MCP_WIKI_URL` and `HOMELAB_MCP_WIKI_TOKEN`, or its `_FILE`).
+    Search {
+        /// What to look for, in words (at most 4096 characters).
+        query: String,
+        /// Only entries for this node.
+        #[arg(long)]
+        node: Option<String>,
+        /// Only entries with this tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only entries with date >= YYYY-MM-DD.
+        #[arg(long)]
+        since: Option<String>,
+        /// At most this many hits, 1-50 (default 10).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
     /// Show the raw content of a single changelog entry.
     Show {
         /// Slug (stem) or substring to look up.
@@ -1224,6 +1244,36 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 };
                 let result = changelog_list(&cfg, &filter)?;
                 emit(out, &result);
+            }
+
+            ChangelogCmd::Search {
+                query,
+                node,
+                tag,
+                since,
+                limit,
+            } => {
+                let args = changelog_search::SearchArgs {
+                    query,
+                    node,
+                    tag,
+                    since,
+                    limit,
+                };
+                let result = match changelog_search::WikiEnv::from_env() {
+                    Ok(env) => changelog_search::run(&cfg, &env, args).await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(r) => emit(out, &r),
+                    Err(e) => {
+                        if matches!(out, OutputFormat::Json) {
+                            emit(out, &node_cmds::error_json(&e));
+                            return Err(Failure::body_printed(e));
+                        }
+                        return Err(e.into());
+                    }
+                }
             }
 
             ChangelogCmd::Show { slug_or_substr } => {
@@ -3074,6 +3124,28 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         return out;
     }
 
+    // ChangelogSearchResult — keyed on `hits`, never on `entries`.
+    if let Some(hits) = v.get("hits").and_then(|h| h.as_array()) {
+        if hits.is_empty() {
+            out.push_str("(no matches)\n");
+        }
+        for h in hits {
+            let score = h.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+            let _ = writeln!(
+                out,
+                "{} {}  {score:.2}  {}",
+                str_field(h, "date"),
+                str_field(h, "file"),
+                str_field(h, "summary")
+            );
+            let snippet = one_line(str_field(h, "snippet"), 200);
+            if !snippet.is_empty() {
+                let _ = writeln!(out, "    {snippet}");
+            }
+        }
+        return out;
+    }
+
     // ChangelogListResult
     if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
         for e in entries {
@@ -3235,6 +3307,19 @@ fn post_state_line(v: &serde_json::Value) -> Option<String> {
         None => {}
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// `text` on one line (every run of whitespace a single space), cut to at
+/// most `max` characters with a trailing `…`. For a table cell only; the
+/// JSON output keeps the text whole.
+fn one_line(text: &str, max: usize) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= max {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
@@ -4985,6 +5070,93 @@ mod tests {
             !rendered.contains(" — "),
             "must not render via ChangelogListResult: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn changelog_search_parses_its_arguments() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "changelog",
+            "search",
+            "traefik 443 broke",
+            "--node",
+            "alpha",
+            "--tag",
+            "traefik",
+            "--since",
+            "2026-01-01",
+            "--limit",
+            "5",
+        ])
+        .expect("parses");
+        let Cmd::Changelog {
+            subcommand:
+                ChangelogCmd::Search {
+                    query,
+                    node,
+                    tag,
+                    since,
+                    limit,
+                },
+        } = cli.command
+        else {
+            panic!("not a changelog search");
+        };
+        assert_eq!(query, "traefik 443 broke");
+        assert_eq!(node.as_deref(), Some("alpha"));
+        assert_eq!(tag.as_deref(), Some("traefik"));
+        assert_eq!(since.as_deref(), Some("2026-01-01"));
+        assert_eq!(limit, Some(5));
+
+        // The query is required; the filters are not.
+        assert!(Cli::try_parse_from(["hlctrl", "changelog", "search"]).is_err());
+        assert!(Cli::try_parse_from(["hlctrl", "changelog", "search", "q"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hlctrl", "changelog", "search", "q", "--limit", "x"]).is_err()
+        );
+    }
+
+    #[test]
+    fn changelog_search_result_renders_via_its_own_branch_and_escapes() {
+        let v = serde_json::json!({
+            "count": 1,
+            "hits": [{
+                "file": "changes/2026-06-01-traefik.md",
+                "date": "2026-06-01",
+                "summary": "Traefik 443 broke",
+                "nodes": ["alpha"],
+                "tags": ["traefik"],
+                "snippet": "port 443\n\nwas closed \u{1b}[31mred",
+                "score": 0.8734
+            }]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("2026-06-01 changes/2026-06-01-traefik.md  0.87  Traefik 443 broke"),
+            "{rendered:?}"
+        );
+        // The snippet is one line, and its escape sequence is shown, not obeyed.
+        assert!(
+            rendered.contains("    port 443 was closed \\u{1b}[31mred"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        // No hits.
+        let none = format_table_value(&serde_json::json!({"count": 0, "hits": []}));
+        assert!(none.contains("(no matches)"), "{none:?}");
+        // A changelog listing still renders as one.
+        let list = format_table_value(&serde_json::json!({"count": 1, "entries": [
+            {"file": "f.md", "date": "2026-01-01", "summary": "did a thing",
+             "nodes": [], "tags": [], "issues": []}]}));
+        assert!(list.contains("2026-01-01 — did a thing"), "{list:?}");
+    }
+
+    #[test]
+    fn one_line_collapses_whitespace_and_cuts_on_a_char_boundary() {
+        assert_eq!(one_line("a \n\t b", 10), "a b");
+        assert_eq!(one_line("abcdef", 4), "abc…");
+        assert_eq!(one_line("ééééé", 3), "éé…");
+        assert_eq!(one_line("", 3), "");
     }
 
     #[test]

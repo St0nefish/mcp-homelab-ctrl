@@ -1,0 +1,32 @@
+---
+source: crates/hlctrl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "count": 2,
+  "hits": [
+    {
+      "file": "changes/2026-06-01-traefik-config.md",
+      "date": "2026-06-01",
+      "summary": "Tweaked Traefik TLS config",
+      "nodes": [
+        "alpha"
+      ],
+      "tags": [
+        "traefik",
+        "tls"
+      ],
+      "snippet": "Port 443 stopped answering after the TLS option change.",
+      "score": 0.8125
+    },
+    {
+      "file": "changes/2026-05-30-jellyfin-upgrade.md",
+      "date": "2026-05-30",
+      "summary": "Upgraded Jellyfin to 10.9",
+      "nodes": [],
+      "tags": [],
+      "snippet": "",
+      "score": 0.5
+    }
+  ]
+}
