@@ -1405,8 +1405,9 @@ pub struct ZfsResolvePath;
 #[serde(deny_unknown_fields)]
 pub struct ZfsResolvePathParams {
     pub path: PathRef,
-    /// Who the request is made for: the path is judged as this caller
-    /// would be judged reading it.
+    /// Who the request is made for: a tenant's path is judged as the tenant
+    /// would be judged reading it; an admin's is an identity lookup, which
+    /// no configured block entry refuses (only the floor does).
     pub role: Role,
 }
 
