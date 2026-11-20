@@ -2101,7 +2101,13 @@ its owner, group and mode.
   depends on a secret's value. Also refused: a `new` containing `<redacted>`
   (`invalid_input`); edits after which the file no longer parses; under
   `inline_secrets: deny`, any new masked value (add a `{{ secret "…" }}`
-  reference instead); any new alias to a masked value or reference; a value
+  reference instead; the message ends its path with `(matched: …)`, naming
+  the test that fired and, for the entropy test, the length and bits per
+  character, never the value, and `data.detail` is one of `key_name`,
+  `hash_prefix`, `pem`, `url_password`, `auth_header`, `high_entropy`; the
+  entropy test does not fire on a hostname, a `^` regex with regex syntax or
+  a `user:`, `group:` or `oauth2:client:` identifier, §file-management-design
+  3.5); any new alias to a masked value or reference; a value
   holding a template that pulls external data (`{{` plus `secret`,
   `fileContent`, `env`, `mustEnv`, `expandenv`, `readFile`, `glob`, `walk`)
   at a path whose keys do not name a secret slot, unless that exact text was

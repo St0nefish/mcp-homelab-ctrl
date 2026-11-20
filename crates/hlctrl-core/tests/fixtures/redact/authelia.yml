@@ -116,4 +116,10 @@ access_control:
       resources:
         - '^/oauth/oidc/callback([?].*)?$'
       policy: bypass
+    - domain: books.example.test
+      resources:
+        - '^/books/some-long-library-slug/.*(?i)'
+      subject:
+        - 'oauth2:client:dbm-manager'
+      policy: one_factor
 last_key: CANARY-15-eof-Ll0n

@@ -41,7 +41,8 @@ pub fn value_looks_random(value: &str) -> bool {
     shannon_bits_per_char(v) >= ENTROPY_BITS_PER_CHAR
 }
 
-fn shannon_bits_per_char(value: &str) -> f64 {
+/// Shannon entropy of `value` in bits per character.
+pub fn shannon_bits_per_char(value: &str) -> f64 {
     let mut counts = std::collections::HashMap::new();
     let mut total = 0usize;
     for c in value.chars() {

@@ -1180,7 +1180,8 @@ path's `fs.redact` rule on the controller (`PathGuard::redaction_for`).
 serves a config file with its inline secret values replaced by `<redacted>`
 (`file-management-design.md`). Redaction runs on the controller, on raw content
 the helper returned; the rules reach the controller through `meta.policy_get`
-and are not returned by any tool. It is a heuristic (key name and value shape),
+and are not returned by any tool. It is a heuristic (key name and value shape;
+a `homelab_file_edit` refusal names which test fired, never the value),
 not the path-based separation above, and it never overrides it: the floor and the
 path policy are evaluated first, so a redact rule on a floored path is inert.
 Compose's stderr is redacted in the helper (a dotenv parse error naming a file
