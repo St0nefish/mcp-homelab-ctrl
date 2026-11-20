@@ -89,6 +89,14 @@ The issue's acceptance cases still hold: an unsigned or wrongly signed commit th
   state repo can pick among the admin's signed states, not write a new one. Delete branches
   that hold signed states you do not want installable, and treat a signed commit as an
   endorsement of its tree for as long as the commit exists in the repository.
+- **The policy a node already holds is trusted.** Verification covers what a sync changes.
+  A fetched commit whose `nodes/H/` tree equals the installed one passes, so a node that
+  gets the pin after its clone was made (or whose clone the Ansible role seeded with a plain
+  `git clone`) keeps whatever policy it holds until a signed commit changes the directory.
+  Provisioning is the admin's own act, as installing the pin is; after enabling the pin on a
+  node, compare its policy digest with the commit you reviewed, or push a signed commit
+  under `nodes/<host>/` to have it installed under verification. Only a first clone made by
+  the helper's own bootstrap is verified from the start.
 - It does not check who pushed, only what the tree is. A pinned-key holder is trusted for
   the whole directory.
 

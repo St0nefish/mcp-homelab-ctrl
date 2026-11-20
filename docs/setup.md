@@ -586,6 +586,10 @@ root-owned and not group- or other-writable, as must every directory above it (`
 does not verify. The helper never writes the file. A node needs `ssh-keygen`
 (OpenSSH client); the role and the module install it.
 
+- **What is already installed.** The check covers changes a sync brings in. A node that
+  already holds a clone (including the one the Ansible role makes) keeps its current policy
+  when you add the pin; compare its digest with the commit you reviewed, or push a signed
+  commit under `nodes/<host>/` so the node installs it under verification.
 - **A refusal.** `policy.sync` answers `validation_failed`, reason `commit_signature`, when
   the fetched `nodes/<host>/` is not signed by a pinned key; the live policy stays as it
   was. Push a commit that touches `nodes/<host>/`, signed by a pinned key, on top of the
