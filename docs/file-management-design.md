@@ -304,12 +304,15 @@ when either test hits, subject to the exemptions below.
   test alone is waived for structural shapes: a DNS hostname or wildcard
   (`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`,
   so `app.host.example.test` and `*.example.test`); an anchored regex (starts
-  with `^` and contains regex syntax: `.*`, `(?`, `\`, `[` or `$`, so
+  with `^`, contains regex syntax (`.*`, `(?`, `\`, `[` or `$`) and ends with
+  a regex terminator (`$`, `)`, `*`, `+`, `?` or `]`), so
   `^/books/slug/.*(?i)` and `^…$` both count, while `^` in front of random
-  text does not); and a subject identifier (one of the prefixes `user:`,
-  `group:` or `oauth2:client:` followed by exactly one segment of
-  `[A-Za-z0-9._@-]`, so `oauth2:client:dbm-manager`; a closed list, not a
-  general `word:word` shape, so `foo:<random>` is still tested). Every other
+  text does not, with or without a stray `$`, `[` or `\` in its middle: random
+  text ends in a letter or digit); and a subject identifier (one of the
+  prefixes `user:`, `group:` or `oauth2:client:` followed by exactly one
+  segment of `[A-Za-z0-9._@-]` that does not itself look random, so
+  `oauth2:client:dbm-manager` but not `user:<24 random characters>`; a closed
+  list, not a general `word:word` shape, so `foo:<random>` is still tested). Every other
   shape test and every key test still applies: a hostname under `password:`
   is masked. The value test has no in-file opt-out (a comment marker would
   be writable by the agent it constrains).
@@ -391,9 +394,11 @@ Refused:
   existing secret: `denied`, pointing to `homelab_secret_set` plus a
   `{{ … }}` reference. The message names the test that fired, never the
   value: `(matched: the key name marks a secret)`, or for a value test
-  `(matched: value looks random, 25 chars, 4.0 bits/char; the key name is not
-  involved)` (also: password-hash prefix, PEM, URL with a password,
-  authorization header); `data.rule` stays `redacted` and `data.detail` is
+  `(matched: value looks random; the key name is not involved)` (also:
+  password-hash prefix, PEM, URL with a password, authorization header). The
+  text carries no length or entropy: the node named is the first new masked
+  one, which can be an existing secret the edit only moved, and its
+  measure is not the caller's to learn. `data.rule` stays `redacted` and `data.detail` is
   `key_name`, `hash_prefix`, `pem`, `url_password`, `auth_header` or
   `high_entropy`. Under `allow`, new masked values are accepted;
 - a result holding a new alias to a masked value or a reference

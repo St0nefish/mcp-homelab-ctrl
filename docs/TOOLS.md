@@ -2102,12 +2102,13 @@ its owner, group and mode.
   (`invalid_input`); edits after which the file no longer parses; under
   `inline_secrets: deny`, any new masked value (add a `{{ secret "…" }}`
   reference instead; the message ends its path with `(matched: …)`, naming
-  the test that fired and, for the entropy test, the length and bits per
-  character, never the value, and `data.detail` is one of `key_name`,
+  the test that fired, never the value or any measure of it (no length, no
+  entropy), and `data.detail` is one of `key_name`,
   `hash_prefix`, `pem`, `url_password`, `auth_header`, `high_entropy`; the
-  entropy test does not fire on a hostname, a `^` regex with regex syntax or
-  a `user:`, `group:` or `oauth2:client:` identifier, §file-management-design
-  3.5); any new alias to a masked value or reference; a value
+  entropy test does not fire on a hostname, a `^` regex that uses regex
+  syntax and ends in a regex terminator, or a `user:`, `group:` or
+  `oauth2:client:` identifier that does not itself look random,
+  §file-management-design 3.5); any new alias to a masked value or reference; a value
   holding a template that pulls external data (`{{` plus `secret`,
   `fileContent`, `env`, `mustEnv`, `expandenv`, `readFile`, `glob`, `walk`)
   at a path whose keys do not name a secret slot, unless that exact text was
@@ -7623,15 +7624,18 @@ read-only. Grantable on a project rule; a grant reads its own projects.
 **Arguments:** `project`; `node?`.
 
 **Result:** `node`, `project`, `project_dir`, `storage` (the project's:
-`dataset`, `subvolume`, `directory`; `null` when its dataset lookup failed, a
-service's `data` storage likewise: see `storage_error` of `homelab_which`),
+`dataset`, `subvolume`, `directory`; `null` when its dataset lookup failed),
 `render_error` (when the project does
 not render), `services: [{name, state (running, exited, ... or absent
 without a container), containers, image, ports, networks, mounts,
 healthcheck, drift (current, stale, not_created), temporary, data: [{source,
 relative_path, target, read_only, storage, dataset}]}]` (a service's
 `data` are its binds beneath the project directory, each with its storage
-and the dataset mounted there) and `next` (suggested calls, those of tools
+and the dataset mounted there; a `storage` of `null` means the kind is
+unknown, either a lookup the caller may not make or one that failed. The
+project-level `storage_error` of `homelab_which` is set only when the
+project directory's own lookup failed; no reason is given per data
+directory) and `next` (suggested calls, those of tools
 the caller may call).
 
 **CLI:** `hlctrl service-list <project> [--node N]`; `-o json` prints the

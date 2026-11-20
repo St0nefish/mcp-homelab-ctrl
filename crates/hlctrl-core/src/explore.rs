@@ -2560,18 +2560,18 @@ pub fn render_project(d: &ProjectDetail) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "project {} on {}", d.project, d.node);
     if let Some(dir) = &d.project_dir {
-        let storage = d
-            .storage
-            .map(|s| {
-                format!(
-                    " ({})",
-                    serde_json::to_value(s)
-                        .unwrap_or_default()
-                        .as_str()
-                        .unwrap_or("")
-                )
-            })
-            .unwrap_or_default();
+        let storage = match (d.storage, &d.storage_error) {
+            (Some(s), _) => format!(
+                " ({})",
+                serde_json::to_value(s)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or("")
+            ),
+            // A failed lookup is unknown, not a plain directory.
+            (None, Some(_)) => " (unknown)".to_string(),
+            (None, None) => String::new(),
+        };
         let _ = writeln!(out, "  dir: {dir}{storage}");
     }
     if let Some(ds) = &d.dataset {

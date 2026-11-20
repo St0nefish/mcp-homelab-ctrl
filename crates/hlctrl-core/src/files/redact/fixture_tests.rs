@@ -608,8 +608,8 @@ fn hostnames_and_anchored_regexes_are_not_random_looking() {
         // The subject exemption lifts the entropy test only.
         ("password: oauth2:client:x\n", true),
         ("x: oauth2:client:dbm-manager\n", false),
-        ("x: user:alice.smith@example.test\n", false),
-        ("x: group:admins-with-a-long-name\n", false),
+        ("x: user:alice@example.test\n", false),
+        ("x: group:homelab-admins\n", false),
         // A token with a prefix colon, an unlisted prefix and a second
         // segment are not subjects.
         ("x: ghp_Zx9pQ2rT7vLm4Ks8Wn3Yb6HdQe5Fa\n", true),
@@ -618,6 +618,14 @@ fn hostnames_and_anchored_regexes_are_not_random_looking() {
         // `^` with regex syntax is a pattern; a random `^` value is not.
         ("x: '^/books/some-long-slug/.*(?i)'\n", false),
         ("x: '^Zx9pQ2rT7vLm4Ks8Wn3Yb6HdQe5Fa'\n", true),
+        ("x: '^app-with-a-long-name-here$'\n", false),
+        // Regex syntax in the middle of random text, no terminator at the end.
+        ("x: '^Zx9$pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        ("x: '^Zx9[pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        ("x: '^Zx9\\\\pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        // A random identifier after a subject prefix is still a credential.
+        ("x: user:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\n", true),
+        ("x: oauth2:client:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\n", true),
         // The other value tests still apply to a `^` value.
         ("x: '^https://u:p@host.example.test/.*'\n", true),
     ] {

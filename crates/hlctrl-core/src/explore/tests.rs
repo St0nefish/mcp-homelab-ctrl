@@ -936,7 +936,13 @@ async fn a_denied_dataset_lookup_leaves_storage_unknown_and_says_why() {
     assert!(v["storage_error"].as_str().is_some(), "{v}");
     assert!(!v.to_string().contains("\"directory\""), "{v}");
     // The terminal rendering says it too.
-    assert!(render_project(&d).contains("storage error:"));
+    let text = render_project(&d);
+    assert!(text.contains("storage error:"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("  dir: ") && l.ends_with(" (unknown)")),
+        "{text}"
+    );
 }
 
 #[tokio::test]

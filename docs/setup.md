@@ -955,7 +955,10 @@ Notes:
   Configuration): the infra-issue tools need `HOMELAB_MCP_GITEA_URL`,
   `HOMELAB_MCP_GITEA_TOKEN(_FILE)` and `HOMELAB_MCP_INFRA_ISSUE_REPO` (any one missing hides
   them); Loki reads take `loki.url` in `server.yaml` and `LOKI_TOKEN(_FILE)` (a `LOKI_URL`
-  variable is not read, and startup warns that it is ignored); changelog search
+  variable is not read, and startup warns that it is ignored; `LOG_TAIL_MAX` caps a Loki
+  read as it caps `docker.logs`, and is held to 4999 whatever its value, because the
+  controller fetches one extra row to detect truncation and Loki's default per-query
+  entry limit is 5000; the cap is fixed, not a setting); changelog search
   (`homelab_changelog_search`) takes `HOMELAB_MCP_WIKI_URL` and
   `HOMELAB_MCP_WIKI_TOKEN(_FILE)`, both or neither (the tool stays listed and answers
   `wiki_unavailable` until both are set, and a value that is set but invalid stops startup).

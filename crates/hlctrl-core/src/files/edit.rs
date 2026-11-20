@@ -1110,10 +1110,10 @@ mod tests {
         let (message, detail) = denied_message_and_detail(err);
         assert!(message.contains("log.note"), "{message}");
         assert!(
-            message.contains("(matched: value looks random, 30 chars, "),
+            message.contains("(matched: value looks random; the key name is not involved)"),
             "{message}"
         );
-        assert!(message.contains("bits/char; the key name is not involved)"));
+        assert!(!message.contains("chars") && !message.contains("bits"));
         assert!(!message.contains(value) && !message.contains("Zx9pQ2rT7"));
         assert_eq!(detail.as_deref(), Some("high_entropy"));
     }
