@@ -1304,8 +1304,10 @@ make before any destructive operation on a path.
   transport failure) is not counted as defining the project, is not
   `skipped`, and is named in `notes` (`<node>: whether it defines project
   <name> could not be read, so it is not listed: <why>`); the search goes on
-  (the fuzzy pass still asks it). `notes` is omitted when empty. For both
-  callers.
+  (the fuzzy pass still asks it). When nothing matches at all, the call fails
+  with that helper's error instead (never an empty result or `not_found`), as
+  does every tool that resolves a `service` the same way. `notes` is omitted
+  when empty. For both callers.
 - Each enabled node with a helper is asked through it (`docker.ps`), whether
   or not it has a `docker_root`. A node marked `helper: false` in the
   inventory (a firewall) is never contacted: it contributes no matches, and

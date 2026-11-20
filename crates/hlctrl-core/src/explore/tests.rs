@@ -1187,6 +1187,24 @@ async fn an_old_helper_without_identify_is_told_to_update() {
     assert!(l.storage_error.is_some());
     let web = l.services.iter().find(|s| s.summary.name == "web").unwrap();
     assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
+    // Whether there is a `.env` is not known: its keys are `null` with the
+    // reason, never an empty list.
+    let v = ex
+        .describe(&DescribeReq {
+            kind: DescribeKind::Project,
+            node: NODE.to_string(),
+            project: Some("media".into()),
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["env_keys"], Value::Null, "{v}");
+    assert!(
+        v["env_keys_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not serve storage.identify")),
+        "{v}"
+    );
     // A path query: a project directory stays one; another path is `none`
     // with `exists: null` and the note, kept on a multi-node query.
     let apps = t.apps();

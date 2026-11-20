@@ -507,6 +507,8 @@ struct Facts {
     /// [`ProjectDetail::project_dir_error`]).
     dir_error: Option<String>,
     env_file: Option<String>,
+    /// Why whether the project has a `.env` is not known.
+    env_error: Option<String>,
     /// The render (`compose config --format json`, cut to the keys the
     /// standards read).
     render: Option<Value>,
@@ -841,17 +843,25 @@ impl Explore<'_> {
             Err(e) => (None, Some(e)),
         };
         let (dir, files, dir_error) = self.place(&client, &containers, located.as_ref()).await?;
-        let env_file = match &dir {
+        // Whether the project has a `.env`; a failed lookup is kept, never
+        // read as "no `.env`".
+        let (env_file, env_error) = match &dir {
             Some(d) => {
                 let env = format!("{d}/.env");
                 match identify(&client, &env).await {
-                    Ok(id) if id.exists && id.kind == Some(IdentityKind::File) => Some(env),
-                    Ok(_) => None,
+                    Ok(id) if id.exists && id.kind == Some(IdentityKind::File) => (Some(env), None),
+                    Ok(_) => (None, None),
                     Err(e) if is_transport(&e) => return Err(e),
-                    Err(_) => None,
+                    Err(e) => (
+                        None,
+                        Some(format!(
+                            "whether the project has a .env could not be read: {}",
+                            identify_error(node, &e)
+                        )),
+                    ),
                 }
             }
-            None => None,
+            None => (None, None),
         };
         let (render, render_error, raw) = if located.is_some() {
             match crate::files::validate::dry_run(
@@ -946,6 +956,7 @@ impl Explore<'_> {
             files,
             dir_error,
             env_file,
+            env_error,
             render,
             render_error,
             raw,
@@ -1493,7 +1504,11 @@ impl Explore<'_> {
                 Err(e) if is_transport(&e) => return Err(e),
                 Err(e) => (None, Some(e.to_string())),
             },
-            None => (Some(Vec::new()), None),
+            // No `.env`, unless whether there is one is not known.
+            None => match &f.env_error {
+                Some(e) => (None, Some(e.clone())),
+                None => (Some(Vec::new()), None),
+            },
         };
         v["env_keys"] = json!(keys);
         if let Some(e) = keys_error {

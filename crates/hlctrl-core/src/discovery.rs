@@ -299,7 +299,10 @@ pub async fn which_scoped(
                 skips.notes.extend(note);
             }
             Ok(Defined::No) => {}
-            Ok(Defined::Unknown(note)) => skips.notes.push(note),
+            Ok(Defined::Unknown(note, e)) => {
+                skips.notes.push(note);
+                skips.lookup_failed.get_or_insert(e);
+            }
             Err(e) => skips.absorb(node_name, e)?,
         }
     }
@@ -367,6 +370,9 @@ struct Skips {
     /// What a reachable node could not answer ([`WhichResult::notes`]).
     /// Such a node is not skipped: it stays a target of the later passes.
     notes: Vec<String>,
+    /// The first helper failure behind a note: the search's error when
+    /// nothing was found, so no caller reads it as "no such service".
+    lookup_failed: Option<HlError>,
 }
 
 impl Skips {
@@ -392,10 +398,12 @@ impl Skips {
 
     /// The search's result. A search that found nothing while a node could not
     /// be asked fails with that node's error (a named node, or every node,
-    /// being down is an error, never "not found"); otherwise the matches carry
-    /// the skipped nodes.
+    /// being down is an error, never "not found"), and so does one that found
+    /// nothing while a node's helper failed to say whether it defines the
+    /// project (its typed error); otherwise the matches carry the skipped
+    /// nodes and the notes.
     fn finish(self, service: &str, matches: Vec<ServiceMatch>) -> Result<WhichResult> {
-        match self.first {
+        match self.first.or(self.lookup_failed) {
             Some(e) if matches.is_empty() => Err(e),
             _ => Ok(WhichResult {
                 query: service.to_string(),
@@ -420,8 +428,9 @@ enum Defined {
     /// The node's helper says it does not (`not_found`, or no docker).
     No,
     /// The helper failed to say (a refusal, an internal failure): not
-    /// counted as defining it, and said so.
-    Unknown(String),
+    /// counted as defining it, and said so (the note); the failure is kept
+    /// whole for a search that finds nothing.
+    Unknown(String, HlError),
 }
 
 /// The nodes among `targets` whose helper defines compose project `service`
@@ -459,10 +468,11 @@ async fn defined_projects<'a>(
                     }
                     Err(e @ HlError::Unreachable { .. }) => return Err(e),
                     Err(e) => {
-                        return Ok(Defined::Unknown(format!(
+                        let note = format!(
                             "{name}: whether it defines project {project_name} could not be \
                              read, so it is not listed: {e}"
-                        )));
+                        );
+                        return Ok(Defined::Unknown(note, e));
                     }
                 };
                 let (policy, note) = match client.policy().await {
@@ -1812,24 +1822,19 @@ nodes:
         assert!(result.matches.is_empty());
     }
 
-    /// A non-transport `compose.locate` failure is never silently "no such
-    /// project": the node is not listed as defining it, a note says why,
-    /// it is not skipped, and the search (fuzzy here) goes on.
+    /// A non-transport `compose.locate` failure is never "no such project":
+    /// when nothing else matches (the fuzzy pass included), the search fails
+    /// with the helper's typed error, so every resolver built on `which`
+    /// reports it instead of `not_found`.
     #[tokio::test]
     async fn which_does_not_read_a_failed_locate_as_no_project() {
         let a = empty();
         a.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::Internal, "boom")));
         let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", empty());
-        let r = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+        let err = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
             .await
-            .expect("a node's helper failure is noted, not the search's error");
-        assert!(r.matches.is_empty(), "{r:?}");
-        assert!(r.skipped.is_empty(), "{r:?}");
-        assert_eq!(r.notes.len(), 1, "{r:?}");
-        assert!(
-            r.notes[0].starts_with("nodeA: ") && r.notes[0].contains("boom"),
-            "{r:?}"
-        );
+            .unwrap_err();
+        assert!(matches!(err, HlError::Helper { .. }), "{err:?}");
     }
 
     /// A name that only a substring matches: found fuzzily, never exactly,
@@ -2286,37 +2291,48 @@ nodes:
 
     /// A reachable node whose helper fails to say whether it defines the
     /// project (here an internal failure of `compose.locate`) does not fail
-    /// the whole `which`: it is not counted as defining it, a note says so,
-    /// and it is not `skipped` (it is not unreachable).
+    /// a `which` another node answers: it is not counted as defining it, a
+    /// note says so, and it is not `skipped` (it is not unreachable). When
+    /// no node defines it, that failure is the search's typed error, never
+    /// an empty result.
     #[tokio::test]
     async fn a_failed_locate_on_one_node_is_a_note_not_the_search_error() {
         let failing = empty();
         failing.on::<ComposeLocate, _>(|_| Err(HelperError::internal("locate failed (test)")));
-        for (a, expect) in [(defining_helper(), 1), (empty(), 0)] {
+        let search = |a: FakeHelper| {
             let runner = Nodes::new()
                 .up("nodea.host", a)
                 .up("nodeb.host", failing.clone());
-            let r = which_with(
-                &runner,
-                &test_inv(),
-                &test_cfg(),
-                "traefik",
-                None,
-                NameMatch::Exact,
-            )
+            async move {
+                which_with(
+                    &runner,
+                    &test_inv(),
+                    &test_cfg(),
+                    "traefik",
+                    None,
+                    NameMatch::Exact,
+                )
+                .await
+            }
+        };
+        let r = search(defining_helper())
             .await
             .expect("one node's helper failure is not the search's");
-            assert_eq!(r.matches.len(), expect, "{r:?}");
-            assert!(r.skipped.is_empty(), "{r:?}");
-            assert_eq!(r.notes.len(), 1, "{r:?}");
-            assert!(
-                r.notes[0].starts_with("nodeB: whether it defines project traefik")
-                    && r.notes[0].contains("locate failed"),
-                "{r:?}"
-            );
-            let v = serde_json::to_value(&r).unwrap();
-            assert!(v["notes"].is_array(), "{v}");
-        }
+        assert_eq!(r.matches.len(), 1, "{r:?}");
+        assert!(r.skipped.is_empty(), "{r:?}");
+        assert_eq!(r.notes.len(), 1, "{r:?}");
+        assert!(
+            r.notes[0].starts_with("nodeB: whether it defines project traefik")
+                && r.notes[0].contains("locate failed"),
+            "{r:?}"
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["notes"].is_array(), "{v}");
+        let err = search(empty()).await.unwrap_err();
+        assert!(
+            matches!(&err, HlError::Helper { .. }) && err.to_string().contains("locate failed"),
+            "{err:?}"
+        );
     }
 
     /// A project the helper located whose compose path cannot be made

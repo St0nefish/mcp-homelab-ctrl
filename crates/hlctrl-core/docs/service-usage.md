@@ -1388,7 +1388,8 @@ than by hand: each is one call that plans every step first and then runs them in
   fails the query. Treat unknown storage as possibly a dataset or subvolume before
   removing anything.
 - A node whose helper fails to say whether it defines a project is named in the
-  `which` result's `notes`, not counted as defining it; a project directory the
+  `which` result's `notes`, not counted as defining it, when another node answers;
+  when none does, the call fails with that helper's error. A project directory the
   helper located but that could not be made absolute is `project_dir: null` with
   `project_dir_error`.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
