@@ -71,6 +71,9 @@
           # One non-blank allowed_signers line; a newline would smuggle in another.
           isSignerLine = l: !(lib.hasInfix "\n" l) && !(lib.hasInfix "\r" l)
             && builtins.match "[[:space:]]*" l == null;
+          # A line `ssh-keygen` reads as a key: not blank, not a `#` comment.
+          isKeyLine = l: builtins.match "[[:space:]]*" l == null
+            && builtins.match "[[:space:]]*#.*" l == null;
           # A URL helper-side `RepoUrl` accepts, without what systemd would
           # treat as a specifier, quote or separator.
           isRepoUrl = u: builtins.match "(https|ssh|file)://[A-Za-z0-9._@+:/-]+" u != null;
@@ -278,6 +281,11 @@
                 assertion = lib.all isSignerLine cfg.policySigners;
                 message = "services.hlctrl-priv.policySigners entries must be single, non-blank allowed_signers lines.";
               }
+              {
+                # The helper refuses a file with no key line (only comments) on every sync.
+                assertion = cfg.policySigners == [ ] || lib.any isKeyLine cfg.policySigners;
+                message = "services.hlctrl-priv.policySigners needs at least one key line, not only # comments.";
+              }
             ];
 
             users.groups.hlctrl.gid = cfg.uid;
@@ -418,6 +426,8 @@
                 failed (eval { policyPath = path; policyRepoUrl = url; policySigners = [ "a\nb" ]; }) != [ ];
               "policySigners blank entry: refused" =
                 failed (eval { policyPath = path; policyRepoUrl = url; policySigners = [ "  " ]; }) != [ ];
+              "policySigners comments only: refused" =
+                failed (eval { policyPath = path; policyRepoUrl = url; policySigners = [ "# TODO add key" ]; }) != [ ];
               "policySigners: no assertion fails" = failed signed == [ ];
               "policySigners: allowed_signers rendered, one line each" =
                 signed.environment.etc."hlctrl/allowed_signers".text == "${signer}\n${signer}\n";

@@ -220,10 +220,12 @@
           - hlctrl_priv_policy_signers | map('string') | reject('search', '[\r\n]') | list | length
             == hlctrl_priv_policy_signers | length
           - hlctrl_priv_policy_signers | map('trim') | select('equalto', '') | list | length == 0
+          - hlctrl_priv_policy_signers | map('trim') | reject('match', '#') | list | length > 0
         fail_msg: >-
           hlctrl_priv_policy_signers needs hlctrl_priv_policy_repo_url (policy.sync is what
           verifies the signatures) and must be a list of single, non-blank allowed_signers
-          lines.
+          lines, at least one of them a key rather than a # comment (the helper refuses a file
+          with no key).
 
     # Exists in policy-repo mode too (the templated policy creates it for itself).
     - name: Create /etc/hlctrl for the signers file
