@@ -294,8 +294,12 @@ pub async fn which_scoped(
     let mut defined_matches = Vec::new();
     for (node_name, outcome) in defined {
         match outcome {
-            Ok(Some(m)) => defined_matches.push(m),
-            Ok(None) => {}
+            Ok(Defined::Yes(m, note)) => {
+                defined_matches.push(*m);
+                skips.notes.extend(note);
+            }
+            Ok(Defined::No) => {}
+            Ok(Defined::Unknown(note)) => skips.notes.push(note),
             Err(e) => skips.absorb(node_name, e)?,
         }
     }
@@ -360,6 +364,9 @@ pub async fn which_scoped(
 struct Skips {
     skipped: Vec<SkippedNode>,
     first: Option<HlError>,
+    /// What a reachable node could not answer ([`WhichResult::notes`]).
+    /// Such a node is not skipped: it stays a target of the later passes.
+    notes: Vec<String>,
 }
 
 impl Skips {
@@ -394,6 +401,7 @@ impl Skips {
                 query: service.to_string(),
                 matches,
                 skipped: self.skipped,
+                notes: self.notes,
             }),
         }
     }
@@ -403,18 +411,35 @@ impl Skips {
 /// directory but that has no container.
 pub const STATE_ABSENT: &str = "absent";
 
+/// What [`defined_projects`] learnt of one reachable node.
+#[derive(Debug)]
+enum Defined {
+    /// The node defines the project: one container-less match, and a note
+    /// when its compose path stayed root-relative.
+    Yes(Box<ServiceMatch>, Option<String>),
+    /// The node's helper says it does not (`not_found`, or no docker).
+    No,
+    /// The helper failed to say (a refusal, an internal failure): not
+    /// counted as defining it, and said so.
+    Unknown(String),
+}
+
 /// The nodes among `targets` whose helper defines compose project `service`
 /// (`compose.locate`), as one container-less match each. Exact name only: a
 /// name outside the project grammar matches nothing, and a node whose helper
-/// answers `not_found` (or has no docker) does not define it. Any other
+/// answers `not_found` (or has no docker) does not define it. A transport
 /// failure is returned with its node, so an unreachable node is not read as
-/// "no such project".
+/// "no such project"; any other failure of the helper is [`Defined::Unknown`],
+/// so one node's refusal does not fail the whole search. The match's compose
+/// path is made absolute with the node policy's root path (the helper names
+/// it beneath a root); when the policy cannot be read it stays root-relative,
+/// with a note.
 async fn defined_projects<'a>(
     runner: &dyn SshRunner,
     targets: &[(&'a str, &crate::inventory::NodeEntry)],
     user: &str,
     service: &str,
-) -> Result<Vec<(&'a str, Result<Option<ServiceMatch>>)>> {
+) -> Result<Vec<(&'a str, Result<Defined>)>> {
     let Ok(project) = ProjectName::parse(service) else {
         return Ok(Vec::new());
     };
@@ -425,16 +450,32 @@ async fn defined_projects<'a>(
         };
         let project_name = project.as_str().to_string();
         async move {
-            let outcome: Result<Option<ServiceMatch>> = async {
+            let outcome: Result<Defined> = async {
                 let located = match client.call::<ComposeLocate>(&params).await {
                     Ok(l) => l,
-                    Err(HlError::NotFound { .. }) => return Ok(None),
+                    Err(HlError::NotFound { .. }) => return Ok(Defined::No),
                     Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
-                        return Ok(None);
+                        return Ok(Defined::No);
                     }
-                    Err(e) => return Err(e),
+                    Err(e @ HlError::Unreachable { .. }) => return Err(e),
+                    Err(e) => {
+                        return Ok(Defined::Unknown(format!(
+                            "{name}: whether it defines project {project_name} could not be \
+                             read, so it is not listed: {e}"
+                        )));
+                    }
                 };
-                let policy = client.policy().await?;
+                let (policy, note) = match client.policy().await {
+                    Ok(p) => (Some(p), None),
+                    Err(e @ HlError::Unreachable { .. }) => return Err(e),
+                    Err(e) => (
+                        None,
+                        Some(format!(
+                            "{name}: the compose path of project {project_name} is root-relative: \
+                             the node policy that gives the root's path could not be read: {e}"
+                        )),
+                    ),
+                };
                 let mut paths = Vec::with_capacity(located.files.len());
                 for f in &located.files {
                     let rel =
@@ -447,9 +488,14 @@ async fn defined_projects<'a>(
                         root: located.dir.root.clone(),
                         rel,
                     };
-                    paths.push(policy.abs_path(&r).unwrap_or_else(|| r.to_string()));
+                    paths.push(
+                        policy
+                            .as_ref()
+                            .and_then(|p| p.abs_path(&r))
+                            .unwrap_or_else(|| r.to_string()),
+                    );
                 }
-                Ok(Some(ServiceMatch {
+                let m = ServiceMatch {
                     project: project_name.clone(),
                     service: project_name,
                     node: (*name).to_string(),
@@ -460,7 +506,8 @@ async fn defined_projects<'a>(
                     compose_path: paths.join(","),
                     ports: Vec::new(),
                     root: Some(located.dir.root.to_string()),
-                }))
+                };
+                Ok(Defined::Yes(Box::new(m), note))
             }
             .await;
             (*name, outcome)
@@ -1765,19 +1812,24 @@ nodes:
         assert!(result.matches.is_empty());
     }
 
-    /// A non-transport `compose.locate` failure is an error, never "no such
-    /// project", and is not skipped.
+    /// A non-transport `compose.locate` failure is never silently "no such
+    /// project": the node is not listed as defining it, a note says why,
+    /// it is not skipped, and the search (fuzzy here) goes on.
     #[tokio::test]
     async fn which_does_not_read_a_failed_locate_as_no_project() {
-        // No helper behind either host: `helper_unavailable` on docker.ps
-        // already propagates; make docker.ps succeed and locate fail.
         let a = empty();
         a.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::Internal, "boom")));
         let runner = Nodes::new().up("nodea.host", a).up("nodeb.host", empty());
-        let err = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
+        let r = which(&runner, &test_inv(), &test_cfg(), "traefik", None)
             .await
-            .unwrap_err();
-        assert!(matches!(err, HlError::Helper { .. }), "{err:?}");
+            .expect("a node's helper failure is noted, not the search's error");
+        assert!(r.matches.is_empty(), "{r:?}");
+        assert!(r.skipped.is_empty(), "{r:?}");
+        assert_eq!(r.notes.len(), 1, "{r:?}");
+        assert!(
+            r.notes[0].starts_with("nodeA: ") && r.notes[0].contains("boom"),
+            "{r:?}"
+        );
     }
 
     /// A name that only a substring matches: found fuzzily, never exactly,
@@ -2227,9 +2279,86 @@ nodes:
             .await
             .unwrap();
         assert_eq!(out.len(), 2);
-        assert!(matches!(&out[0].1, Ok(Some(m)) if m.node == "nodeA"));
+        assert!(matches!(&out[0].1, Ok(Defined::Yes(m, None)) if m.node == "nodeA"));
         assert_eq!(out[1].0, "nodeB");
         assert!(matches!(&out[1].1, Err(HlError::Unreachable { .. })));
+    }
+
+    /// A reachable node whose helper fails to say whether it defines the
+    /// project (here an internal failure of `compose.locate`) does not fail
+    /// the whole `which`: it is not counted as defining it, a note says so,
+    /// and it is not `skipped` (it is not unreachable).
+    #[tokio::test]
+    async fn a_failed_locate_on_one_node_is_a_note_not_the_search_error() {
+        let failing = empty();
+        failing.on::<ComposeLocate, _>(|_| Err(HelperError::internal("locate failed (test)")));
+        for (a, expect) in [(defining_helper(), 1), (empty(), 0)] {
+            let runner = Nodes::new()
+                .up("nodea.host", a)
+                .up("nodeb.host", failing.clone());
+            let r = which_with(
+                &runner,
+                &test_inv(),
+                &test_cfg(),
+                "traefik",
+                None,
+                NameMatch::Exact,
+            )
+            .await
+            .expect("one node's helper failure is not the search's");
+            assert_eq!(r.matches.len(), expect, "{r:?}");
+            assert!(r.skipped.is_empty(), "{r:?}");
+            assert_eq!(r.notes.len(), 1, "{r:?}");
+            assert!(
+                r.notes[0].starts_with("nodeB: whether it defines project traefik")
+                    && r.notes[0].contains("locate failed"),
+                "{r:?}"
+            );
+            let v = serde_json::to_value(&r).unwrap();
+            assert!(v["notes"].is_array(), "{v}");
+        }
+    }
+
+    /// A project the helper located whose compose path cannot be made
+    /// absolute (the node policy that gives the root's path does not load)
+    /// is still a match, with its root-relative path and a note.
+    #[tokio::test]
+    async fn a_located_project_without_a_policy_is_a_match_with_a_note() {
+        let h = empty();
+        h.on::<ComposeLocate, _>(|_| {
+            Ok(LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("docker").unwrap(),
+                    rel: RelPath::parse("traefik").unwrap(),
+                },
+                files: vec![RelPath::parse("docker-compose.yml").unwrap()],
+                from: ProjectSource::Probe,
+            })
+        });
+        let runner = Nodes::new().up("nodea.host", h).up("nodeb.host", empty());
+        let r = which_with(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            "traefik",
+            None,
+            NameMatch::Exact,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.matches.len(), 1, "{r:?}");
+        assert!(
+            !r.matches[0].compose_path.starts_with('/'),
+            "{}",
+            r.matches[0].compose_path
+        );
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n
+                    .starts_with("nodeA: the compose path of project traefik is root-relative")),
+            "{r:?}"
+        );
     }
 
     /// Skipping absorbs only `Unreachable`.
@@ -2994,6 +3123,7 @@ nodes:
             query: "svc".to_string(),
             matches: vec![m1, m2],
             skipped: Vec::new(),
+            notes: Vec::new(),
         };
         assert_eq!(wr.matches.len(), 2);
     }

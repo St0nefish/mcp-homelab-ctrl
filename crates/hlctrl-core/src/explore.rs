@@ -1146,6 +1146,7 @@ impl Explore<'_> {
                 query: query.to_string(),
                 matches: Vec::new(),
                 skipped,
+                notes: Vec::new(),
             },
             detail: WhichDetail {
                 detail: true,

@@ -1134,7 +1134,7 @@ and disagree resolve to `required`.
   a command, a forge or a file said. Paths by tool:
   `homelab_which` `/matches/*/project`, `/matches/*/service`,
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
-  `/skipped/*/error`, and of its detail `/projects/*/project`,
+  `/skipped/*/error`, `/notes`, and of its detail `/projects/*/project`,
   `/projects/*/project_dir`, `/projects/*/compose_files`,
   `/projects/*/project_dir_error`, `/projects/*/env_file`,
   `/projects/*/dataset`, `/projects/*/storage_error`,
@@ -1297,6 +1297,15 @@ make before any destructive operation on a path.
   `"state": "absent"`, `"container": ""`, empty `status` and `image`, no
   `ports`, `service` equal to `project`, and `compose_path` from the helper's
   `compose.locate`. It is looked up only when no container carries the name.
+  The helper names the files beneath a policy root, and the root's path comes
+  from the node policy: when that cannot be read the match stands with a
+  root-relative `compose_path` and a line in `notes`. A reachable node whose
+  helper fails the lookup (anything but `not_found`, docker absent or a
+  transport failure) is not counted as defining the project, is not
+  `skipped`, and is named in `notes` (`<node>: whether it defines project
+  <name> could not be read, so it is not listed: <why>`); the search goes on
+  (the fuzzy pass still asks it). `notes` is omitted when empty. For both
+  callers.
 - Each enabled node with a helper is asked through it (`docker.ps`), whether
   or not it has a `docker_root`. A node marked `helper: false` in the
   inventory (a firewall) is never contacted: it contributes no matches, and
@@ -1305,7 +1314,8 @@ make before any destructive operation on a path.
 - A node that cannot be reached does not fail a search over several nodes: it
   is listed in `skipped` (`[{"node": "box5", "error": "..."}]`, omitted when
   empty) and the matches of the other nodes are returned. Only an
-  `unreachable` failure is skipped; any other failure fails the call. The call
+  `unreachable` failure is skipped; any other failure of `docker.ps` fails
+  the call (a failed project lookup is a note, above). The call
   fails `unreachable` when `node` names the unreachable node, when every node
   asked was unreachable, or when nothing matched while a node was skipped
   (the service may be on that node), never `not_found` or an empty result. A
@@ -1447,7 +1457,7 @@ make before any destructive operation on a path.
   table form prints the container rows (none for a path), then each project
   (with a `dir error:` line for `project_dir_error`, and a `storage error:`
   line when the storage lookup failed, its directory marked `(unknown)`) or
-  path as indented lines.
+  path as indented lines, and a `warning:` line per `notes` entry on stderr.
 
 ### `homelab_describe`
 

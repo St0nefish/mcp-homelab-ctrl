@@ -1387,8 +1387,10 @@ than by hand: each is one call that plans every step first and then runs them in
   with a note (its binds are not shown) unless its directory holds the path, which
   fails the query. Treat unknown storage as possibly a dataset or subvolume before
   removing anything.
-- A project directory the helper located but that could not be made absolute is
-  `project_dir: null` with `project_dir_error`; the rest of the answer stands.
+- A node whose helper fails to say whether it defines a project is named in the
+  `which` result's `notes`, not counted as defining it; a project directory the
+  helper located but that could not be made absolute is `project_dir: null` with
+  `project_dir_error`.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
   each with the other services that share it, plus its `references`, `data` and

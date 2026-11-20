@@ -55,6 +55,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/matches/*/image",
             "/matches/*/compose_path",
             "/skipped/*/error",
+            "/notes",
             // `detail`: what the nodes report of each project, and the
             // classification of a path (its names, binds and dataset).
             "/projects/*/project",
@@ -937,6 +938,7 @@ mod tests {
                 node: s("n2"),
                 error: s("timeout"),
             }],
+            notes: vec![s("n3: whether it defines project web could not be read")],
         };
         // The detailed shapes: a project's detail and a path's.
         let detailed = json!({
