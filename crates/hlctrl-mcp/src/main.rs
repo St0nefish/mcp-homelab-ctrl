@@ -863,7 +863,7 @@ struct LogsParams {
     #[serde(default)]
     until: Option<String>,
     /// Keep only lines containing this text (optional; Loki only): a plain, case-sensitive
-    /// substring, not a regex, matched on the scrubbed lines within the newest 5000 lines of the
+    /// substring, not a regex, matched on the scrubbed lines within the newest 4999 lines of the
     /// window.
     #[serde(default)]
     grep: Option<String>,
@@ -3478,7 +3478,7 @@ impl HomelabServer {
                        `since` such as `7d`) or reads host logs, which come from Loki only; \
                        Loki keeps history across container recreation. `source=docker` or \
                        `source=loki` forces one. `grep` is a plain substring, not a regex, \
-                       matched on the scrubbed lines within the newest 5000 lines of the \
+                       matched on the scrubbed lines within the newest 4999 lines of the \
                        window (`truncated` is also true when the window held more). \
                        Lines are oldest first, at most `tail` of them (the newest of the \
                        window); `source` says which was read, Loki results carry \

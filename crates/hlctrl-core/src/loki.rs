@@ -62,7 +62,9 @@
 //! A date without a zone is **UTC** (Loki has no notion of the node's local
 //! time). `until` defaults to now and `since` to [`DEFAULT_SINCE`] before
 //! `until`; a window wider than [`Config::loki_max_range_hours`], or empty,
-//! is refused. `limit` is clamped to `1..=Config::log_tail_max`.
+//! is refused. `limit` is clamped to `1..=Config::log_tail_max`, and to at most
+//! [`MAX_FETCH_LIMIT`] whatever `log_tail_max` is, so the request stays inside
+//! Loki's per-query entry limit ([`LOKI_MAX_ENTRIES`]).
 //!
 //! # Results
 //!
@@ -133,10 +135,18 @@ pub const MAX_GREP_BYTES: usize = 512;
 pub const MAX_UNIT_BYTES: usize = 256;
 /// Largest response body read from Loki, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Most entries Loki returns for one query (its default
+/// `max_entries_limit_per_query`); a request above it is a 400. Loki is asked
+/// for one line more than the fetch limit (to tell a full window apart), so a
+/// fetch limit may be at most one less ([`MAX_FETCH_LIMIT`]).
+pub const LOKI_MAX_ENTRIES: u32 = 5_000;
+/// The largest fetch limit: [`LOKI_MAX_ENTRIES`] less the one probe line.
+pub const MAX_FETCH_LIMIT: u32 = LOKI_MAX_ENTRIES - 1;
 /// How many lines of the window a query with a [`Grep`] fetches (or its
 /// `limit`, when larger): the substring is matched on the controller, on the
-/// scrubbed lines, never by Loki on the raw ones.
-pub const GREP_FETCH_MAX: u32 = 5_000;
+/// scrubbed lines, never by Loki on the raw ones. With the probe line the
+/// request is exactly [`LOKI_MAX_ENTRIES`].
+pub const GREP_FETCH_MAX: u32 = MAX_FETCH_LIMIT;
 /// Longest Loki message kept from an error body, in bytes.
 const MAX_LOKI_MESSAGE: usize = 512;
 /// Most digits of a [`LokiTime`] day count.
@@ -500,7 +510,9 @@ impl LokiQuery {
             grep,
             start_ns,
             end_ns,
-            limit: args.limit.clamp(1, cfg.log_tail_max.max(1)),
+            limit: args
+                .limit
+                .clamp(1, cfg.log_tail_max.clamp(1, MAX_FETCH_LIMIT)),
             direction: args.direction,
             since,
             until,
@@ -556,12 +568,14 @@ impl LokiQuery {
 
     /// How many lines Loki is asked for (one more is fetched, to tell a full
     /// window apart): `limit`, or with a `grep` at least [`GREP_FETCH_MAX`],
-    /// since the filter runs after the fetch.
+    /// since the filter runs after the fetch. Never above [`MAX_FETCH_LIMIT`],
+    /// so the request with its probe line is within [`LOKI_MAX_ENTRIES`].
     pub fn fetch_limit(&self) -> u32 {
         match self.grep {
             Some(_) => GREP_FETCH_MAX.max(self.limit),
             None => self.limit,
         }
+        .min(MAX_FETCH_LIMIT)
     }
 
     pub fn direction(&self) -> Direction {
@@ -1424,8 +1438,10 @@ fn parse_ts(ts: &str) -> Result<i128> {
 pub mod fake {
     //! [`FakeLoki`]: serves `/loki/api/v1/query_range` from preloaded
     //! streams, honouring `start` (inclusive), `end` (exclusive), `limit`
-    //! (across streams) and `direction`, and records every request. It does
-    //! not evaluate LogQL: every stream is a candidate.
+    //! (across streams) and `direction`, and records every request. A `limit`
+    //! above [`super::LOKI_MAX_ENTRIES`] is a 400 with Loki's message, as a
+    //! default Loki answers. It does not evaluate LogQL: every stream is a
+    //! candidate.
 
     use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex};
@@ -1519,7 +1535,19 @@ pub mod fake {
         let num = |k: &str| q.get(k).and_then(|v| v.parse::<i128>().ok());
         let start = num("start").unwrap_or(i128::MIN);
         let end = num("end").unwrap_or(i128::MAX);
-        let limit = num("limit").unwrap_or(100).max(0) as usize;
+        let limit_param = num("limit").unwrap_or(100);
+        if limit_param > i128::from(super::LOKI_MAX_ENTRIES) {
+            // A request above the per-query entry limit is refused, never cut.
+            return (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "max entries limit per query exceeded, limit > max_entries_limit_per_query ({limit_param} > {})\n",
+                    super::LOKI_MAX_ENTRIES
+                ),
+            )
+                .into_response();
+        }
+        let limit = limit_param.max(0) as usize;
         let backward = q.get("direction").map(String::as_str) != Some("forward");
 
         let mut picked: Vec<(usize, i128, &str)> = s
@@ -2141,6 +2169,28 @@ mod tests {
         assert_eq!(q(&container(), &args(u32::MAX)).unwrap().limit(), 500);
     }
 
+    /// A raised `log_tail_max` cannot lift the limit above what Loki answers,
+    /// with its probe line: the limit and the fetch stop at `MAX_FETCH_LIMIT`.
+    #[test]
+    fn limit_is_held_inside_lokis_entry_limit() {
+        assert_eq!(GREP_FETCH_MAX, 4_999);
+        assert_eq!(LOKI_MAX_ENTRIES, 5_000);
+        let mut c = cfg();
+        c.log_tail_max = 100_000;
+        let a = |limit, grep| LokiArgs {
+            grep,
+            ..args(limit)
+        };
+        let plain = LokiQuery::parse(&c, &container(), &a(u32::MAX, None), now()).unwrap();
+        assert_eq!(plain.limit(), MAX_FETCH_LIMIT);
+        assert_eq!(plain.fetch_limit(), MAX_FETCH_LIMIT);
+        let grep = LokiQuery::parse(&c, &container(), &a(u32::MAX, Some("x")), now()).unwrap();
+        assert_eq!(grep.fetch_limit(), MAX_FETCH_LIMIT);
+        // Below the ceiling nothing changes.
+        let some = LokiQuery::parse(&c, &container(), &a(4_000, None), now()).unwrap();
+        assert_eq!(some.limit(), 4_000);
+    }
+
     #[test]
     fn rfc3339_has_nanoseconds() {
         assert_eq!(
@@ -2582,6 +2632,113 @@ mod tests {
         let oldest = loki.query(&window(4, Direction::Oldest)).await.unwrap();
         assert_eq!(oldest.lines, ["out-50", "err-40", "out-30", "err-20  "]);
         assert!(oldest.truncated);
+    }
+
+    /// A `grep` read asks Loki for `GREP_FETCH_MAX` + 1 = the per-query entry
+    /// limit, which the fake enforces as a default Loki does: it succeeds,
+    /// and the match is made on the fetched lines.
+    #[tokio::test]
+    async fn grep_fetch_stays_inside_lokis_entry_limit() {
+        let fake = FakeLoki::start().await;
+        fake.push(
+            &[("container", "jellyfin")],
+            &[(t(30), "keep one"), (t(20), "skip"), (t(10), "keep two")],
+        );
+        let q = LokiQuery::parse(
+            &cfg(),
+            &container(),
+            &LokiArgs {
+                since: Some("1h"),
+                grep: Some("keep"),
+                ..args(10)
+            },
+            now(),
+        )
+        .unwrap();
+        let fetched = fake.loki().query(&q).await.unwrap();
+        assert_eq!(fake.requests()[0].params["limit"], "5000");
+        let out = fetched.grep("keep", q.limit(), q.direction());
+        assert_eq!(out.lines, ["keep one", "keep two"]);
+        assert!(!out.truncated);
+    }
+
+    /// The fake answers a request above Loki's per-query limit as Loki does,
+    /// so a client that exceeded it would fail here (the bug this guards).
+    #[tokio::test]
+    async fn fake_refuses_a_limit_above_lokis_entry_limit() {
+        let fake = FakeLoki::start().await;
+        let mut c = cfg();
+        c.log_tail_max = LOKI_MAX_ENTRIES + 1;
+        let query = |limit, grep| {
+            LokiQuery::parse(
+                &c,
+                &container(),
+                &LokiArgs {
+                    since: Some("1h"),
+                    grep,
+                    ..args(limit)
+                },
+                now(),
+            )
+            .unwrap()
+        };
+        // Even with `log_tail_max` raised above the ceiling, the limit and
+        // the fetch (with or without a grep) stay one under it.
+        for q in [
+            query(u32::MAX, None),
+            query(u32::MAX, Some("x")),
+            query(10, Some("x")),
+        ] {
+            assert!(q.fetch_limit() <= MAX_FETCH_LIMIT);
+            fake.loki().query(&q).await.unwrap();
+        }
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|r| r.params["limit"].parse::<u32>().unwrap() <= LOKI_MAX_ENTRIES)
+        );
+        // The fake itself refuses one more, as a default Loki does.
+        let resp = reqwest::Client::new()
+            .get(format!("{}{QUERY_RANGE_PATH}", fake.base))
+            .query(&[("query", "{job=\"docker\"}"), ("limit", "5001")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("max entries limit per query exceeded") && body.contains("(5001 > 5000)"),
+            "{body}"
+        );
+    }
+
+    /// A window holding more than `GREP_FETCH_MAX` lines is `truncated` with a
+    /// `grep`: the match was made within the newest fetch cap only.
+    #[tokio::test]
+    async fn grep_over_a_window_larger_than_the_fetch_cap_is_truncated() {
+        let fake = FakeLoki::start().await;
+        let entries: Vec<(i128, String)> = (0..GREP_FETCH_MAX + 100)
+            .map(|i| (now_ns() - i128::from(i) * 1_000_000, format!("line {i} x")))
+            .collect();
+        let borrowed: Vec<(i128, &str)> = entries.iter().map(|(t, l)| (*t, l.as_str())).collect();
+        fake.push(&[("container", "jellyfin")], &borrowed);
+        let q = LokiQuery::parse(
+            &cfg(),
+            &container(),
+            &LokiArgs {
+                since: Some("1h"),
+                grep: Some("x"),
+                ..args(10)
+            },
+            now(),
+        )
+        .unwrap();
+        let fetched = fake.loki().query(&q).await.unwrap();
+        assert_eq!(fetched.lines.len(), GREP_FETCH_MAX as usize);
+        assert!(fetched.truncated);
+        let out = fetched.grep("x", q.limit(), q.direction());
+        assert_eq!(out.lines.len(), 10);
+        assert!(out.truncated);
     }
 
     #[test]

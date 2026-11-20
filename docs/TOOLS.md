@@ -1543,7 +1543,8 @@ Loki (container history across recreation, and the nodes' host journals).
     `service`.
   - `tail` (int, default 200; clamped to between 1 and `LOG_TAIL_MAX`,
     default 500) — the number of lines. On Loki it is the query's limit and
-    keeps the newest lines of the window.
+    keeps the newest lines of the window; there it is also capped at 4999,
+    one under Loki's per-query limit of 5000 entries.
   - `since` (string, optional, at most 64 bytes) — a Go duration such as
     `10m`, `1h30m` or `1.5h`, units `ns`, `us`, `ms`, `s`, `m`, `h`; a unix
     timestamp such as `1700000000`; or a date `YYYY-MM-DD`, optionally
@@ -1560,7 +1561,7 @@ Loki (container history across recreation, and the nodes' host journals).
     control character. It is matched on the server, on the lines **after**
     the node scrubbed them, never sent to Loki: a filter Loki ran on the raw
     lines would tell, by which lines come back, whether a raw line holds a
-    guessed value, one byte at a time. A `grep` read fetches up to 5000 lines
+    guessed value, one byte at a time. A `grep` read fetches up to 4999 lines
     of the window (or `tail`, when larger): the newest ones, or the oldest
     with `direction=oldest`. It keeps those holding the text, then cuts them
     to `tail` from the same end. A match outside the fetched lines is not
@@ -8644,9 +8645,11 @@ startup and `hlctrl logs` prints one, both naming `loki.url` in
 `server.yaml`, and the variable is ignored.
 
 `LOG_TAIL_MAX` (default 500) caps the Loki limit as it caps `tail` on
-`docker.logs`. The client follows no redirect, and neither the URL nor the
-token appears in an error. A value that is set but invalid (non-numeric or zero
-for the two numbers) stops startup.
+`docker.logs`; the Loki limit is also held to 4999, so the request (one line
+more, to detect truncation) stays within Loki's default
+`max_entries_limit_per_query` of 5000. The client follows no redirect, and
+neither the URL nor the token appears in an error. A value that is set but
+invalid (non-numeric or zero for the two numbers) stops startup.
 
 ### The state repo
 
