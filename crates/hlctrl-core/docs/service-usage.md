@@ -1365,20 +1365,30 @@ than by hand: each is one call that plans every step first and then runs them in
 - **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
   path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
   `dataset` (a dataset's mountpoint), `subvolume` (a btrfs subvolume), `directory`,
-  `file`, `unknown` (there, but how it is stored could not be determined) or `none`;
+  `file` or `none` (nothing there, or not told: `exists` says which);
   the project whose directory holds it and the path relative to it;
   every service bind it is, lies inside or contains (`relation` `same`, `inside`,
   `contains`: removing it removes that service's data); and its dataset. A tenant gets
   an answer only for paths of its own projects; anything else is `none`.
-- **A storage answer is never a guess.** `directory` means the dataset or subvolume
-  lookup ran and said no. When a lookup fails, the storage is unknown, not `directory`:
+- **Storage answers consult no node policy.** Whether a path exists, its kind, and
+  the dataset or subvolume that holds it come from the node helper's
+  `storage.identify`, for any absolute path: a path outside every policy root or on a
+  block entry is answered like any other, for the admin and a tenant alike (a tenant
+  is asked about only its own projects' directories and binds). The policy still
+  applies where contents are read (the `.env` keys) and to every write.
+- **A storage answer is never a guess.** `directory` means the helper identified the
+  directory and it is neither a dataset's mountpoint nor a subvolume, on whatever
+  filesystem. When the lookup fails, the storage is unknown, not `directory`:
   `homelab_which` and `homelab_service_list` give `storage: null` with
   `storage_error`; a path query fails the call for the admin, and for a tenant whose
-  lookup was refused it is `none` with a note. A directory beneath none of the node's
-  policy roots is `unknown` on a ZFS or btrfs node (an admin's query; its storage cannot
-  be looked up there). A project that cannot be read is skipped with a note (its binds
-  are not shown) unless its directory holds the path, which fails the query. Treat
-  unknown storage as possibly a dataset or subvolume before removing anything.
+  lookup was refused it is `none` with a note. A node whose helper does not serve
+  `storage.identify` says so and names the update (`hlctrl privileges --update --node
+  <node>`); the rest of the answer stands. A project that cannot be read is skipped
+  with a note (its binds are not shown) unless its directory holds the path, which
+  fails the query. Treat unknown storage as possibly a dataset or subvolume before
+  removing anything.
+- A project directory the helper located but that could not be made absolute is
+  `project_dir: null` with `project_dir_error`; the rest of the answer stands.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
   each with the other services that share it, plus its `references`, `data` and

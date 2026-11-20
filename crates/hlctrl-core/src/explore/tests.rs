@@ -4,14 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hlctrl_priv::proto::Method;
-use hlctrl_priv::proto::btrfs_ops::{BtrfsSubvolumeInfo, BtrfsSubvolumeShow};
 use hlctrl_priv::proto::docker_ops::ComposeLocate;
 use hlctrl_priv::proto::docker_ops::{
     BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline, VolumeDetail, VolumeUser,
 };
 use hlctrl_priv::proto::error::{ErrorKind, HelperError};
-use hlctrl_priv::proto::fs_ops::PathStat;
-use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+use hlctrl_priv::proto::storage_ops::ZfsIdentity;
+use hlctrl_priv::proto::zfs_ops::Dataset;
 use serde_json::{Value, json};
 
 use super::*;
@@ -60,7 +59,10 @@ impl T {
     }
 
     fn on(fs: Filesystem) -> Option<Self> {
-        let lab = Lab::with(fs)?;
+        Self::with_lab(Lab::with(fs)?)
+    }
+
+    fn with_lab(lab: Lab) -> Option<Self> {
         let apps = lab.apps();
         std::fs::write(
             apps.join("media/compose.yaml"),
@@ -910,21 +912,44 @@ fn relative_to_is_component_wise() {
     assert_eq!(relative_to("/", "/x").as_deref(), Some("x"));
 }
 
-/// Make the helper refuse every `zfs.resolve_path`, as a block entry in the
-/// node policy does.
-fn deny_dataset_lookups(t: &T) {
-    t.lab.h.on::<ZfsResolvePath, _>(|_| {
-        Err(HelperError::new(
-            ErrorKind::Denied,
-            "the path is on a block entry (test)",
-        ))
+/// Make every `storage.identify` fail with `kind`.
+fn fail_identity(t: &T, kind: ErrorKind) {
+    t.lab
+        .h
+        .on::<StorageIdentify, _>(move |_| Err(HelperError::new(kind, "identify failed (test)")));
+}
+
+/// Answer `storage.identify` as the lab does, but with `edit` applied to
+/// the answer for `path`.
+fn edit_identity(t: &T, path: String, edit: impl Fn(&mut StorageIdentity) + Send + Sync + 'static) {
+    let (state, fs) = (t.lab.state.clone(), t.lab.fs);
+    t.lab.h.on::<StorageIdentify, _>(move |p| {
+        let abs = p.path.to_string();
+        let mut id = crate::lifecycle::lab::identity_of(&state, fs, &abs);
+        if abs == path {
+            edit(&mut id);
+        }
+        Ok(id)
     });
 }
 
+/// The `meta.policy_get` calls made so far: a read that consults no node
+/// policy makes none.
+fn policy_fetches(t: &T) -> usize {
+    // The runtime serves `meta.policy_get`, so it is in the server's log,
+    // not among the canned calls.
+    t.lab
+        .h
+        .logged()
+        .iter()
+        .filter(|c| c.op == Method::MetaPolicyGet.as_str())
+        .count()
+}
+
 #[tokio::test]
-async fn a_denied_dataset_lookup_leaves_storage_unknown_and_says_why() {
+async fn a_failed_identity_leaves_storage_unknown_and_says_why() {
     let Some(t) = T::new() else { return };
-    deny_dataset_lookups(&t);
+    fail_identity(&t, ErrorKind::Internal);
     let d = t
         .ex(CallerRole::Admin)
         .project_detail(NODE, "media")
@@ -933,7 +958,7 @@ async fn a_denied_dataset_lookup_leaves_storage_unknown_and_says_why() {
     assert_eq!(d.storage, None, "{d:?}");
     assert!(d.dataset.is_none(), "{d:?}");
     let e = d.storage_error.as_deref().expect("storage_error");
-    assert!(e.contains("block entry"), "{e}");
+    assert!(e.contains("identify failed"), "{e}");
     let v = serde_json::to_value(&d).unwrap();
     assert_eq!(v["storage"], Value::Null);
     assert!(v["storage_error"].as_str().is_some(), "{v}");
@@ -965,40 +990,41 @@ async fn a_dataset_lookup_that_worked_carries_no_storage_error() {
     );
 }
 
-/// An admin's dataset lookup that fails is the error of the path query,
-/// never a kind read off the stat alone.
+/// An admin's identity lookup that fails is the error of the path query,
+/// never a kind guessed without it.
 #[tokio::test]
-async fn a_failed_dataset_lookup_fails_an_admin_path_query() {
+async fn a_failed_identity_fails_an_admin_path_query() {
     let Some(t) = T::new() else { return };
-    deny_dataset_lookups(&t);
+    fail_identity(&t, ErrorKind::Internal);
     let e = t
         .ex(CallerRole::Admin)
         .classify_path(NODE, &format!("{}/media/misc", t.apps()), None)
         .await
         .unwrap_err();
-    assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+    assert!(e.to_string().contains("identify failed"), "{e}");
 }
 
-/// A tenant's refused dataset lookup leaves the path's storage unknown and
-/// says why: a directory is kind `none`, never `directory`; a project
-/// directory stays `project` (which says nothing about storage).
+/// A tenant's refused identity lookup leaves what the path is unknown and
+/// says why: a directory is kind `none` with `exists: null`, never
+/// `directory`; a project directory stays `project` (which says nothing
+/// about storage). Any other failure is the tenant's error too.
 #[tokio::test]
-async fn a_denied_dataset_lookup_is_noted_on_a_tenant_path() {
+async fn a_denied_identity_is_noted_on_a_tenant_path() {
     let Some(t) = T::new() else { return };
-    deny_dataset_lookups(&t);
+    fail_identity(&t, ErrorKind::Denied);
     let ex = t.ex(tenant());
     let scope = media_only();
     let noted = |p: &PathInfo| {
         p.notes
             .iter()
-            .any(|n| n.starts_with("the dataset could not be resolved:") && n.contains("block"))
+            .any(|n| n.starts_with("the path could not be read:") && n.contains("identify failed"))
     };
     let p = ex
         .classify_path(NODE, &format!("{}/media/misc", t.apps()), Some(&scope))
         .await
         .unwrap();
     assert_eq!(p.kind, PathKind::None, "{p:?}");
-    assert_eq!(p.exists, Some(true), "{p:?}");
+    assert_eq!(p.exists, None, "{p:?}");
     assert!(p.dataset.is_none() && noted(&p), "{p:?}");
     let p = ex
         .classify_path(NODE, &format!("{}/media", t.apps()), Some(&scope))
@@ -1006,12 +1032,18 @@ async fn a_denied_dataset_lookup_is_noted_on_a_tenant_path() {
         .unwrap();
     assert_eq!(p.kind, PathKind::Project, "{p:?}");
     assert!(p.dataset.is_none() && noted(&p), "{p:?}");
+    fail_identity(&t, ErrorKind::Internal);
+    assert!(
+        ex.classify_path(NODE, &format!("{}/media/misc", t.apps()), Some(&scope))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
-async fn a_denied_dataset_lookup_leaves_data_dir_storage_unknown() {
+async fn a_failed_identity_leaves_data_dir_storage_unknown() {
     let Some(t) = T::new() else { return };
-    deny_dataset_lookups(&t);
+    fail_identity(&t, ErrorKind::Internal);
     let l = t
         .ex(CallerRole::Admin)
         .service_list(NODE, "media")
@@ -1019,7 +1051,7 @@ async fn a_denied_dataset_lookup_leaves_data_dir_storage_unknown() {
         .unwrap();
     assert_eq!(l.storage, None, "{l:?}");
     let e = l.storage_error.as_deref().expect("storage_error");
-    assert!(e.contains("block entry"), "{e}");
+    assert!(e.contains("identify failed"), "{e}");
     let web = l.services.iter().find(|s| s.summary.name == "web").unwrap();
     assert!(!web.data.is_empty());
     assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
@@ -1042,100 +1074,170 @@ async fn a_service_list_whose_lookup_worked_carries_no_storage_error() {
             .get("storage_error")
             .is_none()
     );
-}
-
-/// A reply that names the dataset but not its mount point cannot say
-/// whether the directory is the dataset: storage is unknown, with the
-/// reason, and an admin's path query fails.
-#[tokio::test]
-async fn a_dataset_without_a_mount_point_is_unknown_storage() {
-    let Some(t) = T::new() else { return };
-    t.lab.h.on::<ZfsResolvePath, _>(|_| {
-        Ok(ZfsResolvePathResult {
-            dataset: Some(Dataset::parse("tank/apps/media").unwrap()),
-            snapshot: None,
-            mountpoint: None,
-        })
-    });
-    let ex = t.ex(CallerRole::Admin);
-    let d = ex.project_detail(NODE, "media").await.unwrap();
-    assert_eq!(d.storage, None, "{d:?}");
-    let e = d.storage_error.as_deref().expect("storage_error");
-    assert!(e.contains("mount point of dataset tank/apps/media"), "{e}");
-    assert_eq!(d.dataset.as_ref().unwrap().name, "tank/apps/media");
-    let l = ex.service_list(NODE, "media").await.unwrap();
     let web = l.services.iter().find(|s| s.summary.name == "web").unwrap();
-    assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
-    let e = ex
-        .classify_path(NODE, &format!("{}/media/misc", t.apps()), None)
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("mount point"), "{e}");
+    let data = web.data.iter().find(|d| d.relative_path == "data").unwrap();
+    assert_eq!(data.storage, Some(StorageKind::Directory), "{web:?}");
 }
 
-/// An admin's stat that fails (other than "nothing there") is the error,
-/// never kind `none`.
+/// A dataset mounted only through a bind of a sub-directory has no mount
+/// point of its own: the helper says the path is not its root, and that is
+/// an answer, not an error: a directory inside the dataset, the dataset
+/// named with `mountpoint: null`.
 #[tokio::test]
-async fn a_failed_stat_fails_an_admin_path_query() {
+async fn a_dataset_without_a_mount_point_is_a_directory_inside_it() {
     let Some(t) = T::new() else { return };
-    t.lab
-        .h
-        .on::<PathStat, _>(|_| Err(HelperError::internal("stat failed (test)")));
-    let e = t
-        .ex(CallerRole::Admin)
-        .classify_path(NODE, &format!("{}/media/misc", t.apps()), None)
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("stat failed"), "{e}");
+    let apps = t.apps();
+    for p in [format!("{apps}/media"), format!("{apps}/media/misc")] {
+        let path = p.clone();
+        edit_identity(&t, path, |id| {
+            id.zfs = Some(ZfsIdentity {
+                dataset: Dataset::parse("tank/apps/media").unwrap(),
+                snapshot: None,
+                mountpoint: None,
+                is_dataset_root: false,
+            });
+        });
+        let ex = t.ex(CallerRole::Admin);
+        if p.ends_with("/media") {
+            let d = ex.project_detail(NODE, "media").await.unwrap();
+            assert_eq!(d.storage, Some(StorageKind::Directory), "{d:?}");
+            assert!(d.storage_error.is_none(), "{d:?}");
+            let ds = d.dataset.as_ref().unwrap();
+            assert_eq!(ds.name, "tank/apps/media");
+            assert!(!ds.is_root && ds.mountpoint.is_none(), "{ds:?}");
+        } else {
+            let i = ex.classify_path(NODE, &p, None).await.unwrap();
+            assert_eq!(i.kind, PathKind::Directory, "{i:?}");
+            let ds = i.dataset.as_ref().unwrap();
+            assert_eq!(
+                (ds.name.as_str(), ds.is_root, ds.mountpoint.as_deref()),
+                ("tank/apps/media", false, None)
+            );
+        }
+    }
 }
 
-/// A tenant's refused stat is "nothing the caller may see", with a note;
-/// any other failure is the tenant's error too.
+/// `is_dataset_root` is the helper's: a path whose mountpoint string matches
+/// but that the helper says is not the dataset's root is a directory.
 #[tokio::test]
-async fn a_denied_stat_is_noted_for_a_tenant() {
+async fn is_root_is_the_helpers_judgement_not_a_string_comparison() {
     let Some(t) = T::new() else { return };
     let path = format!("{}/media/misc", t.apps());
-    let scope = media_only();
-    t.lab
-        .h
-        .on::<PathStat, _>(|_| Err(HelperError::new(ErrorKind::Denied, "refused (test)")));
+    let mp = path.clone();
+    edit_identity(&t, path.clone(), move |id| {
+        id.zfs = Some(ZfsIdentity {
+            dataset: Dataset::parse("tank/apps/media").unwrap(),
+            snapshot: None,
+            mountpoint: Some(mp.clone()),
+            is_dataset_root: false,
+        });
+    });
     let p = t
-        .ex(tenant())
-        .classify_path(NODE, &path, Some(&scope))
+        .ex(CallerRole::Admin)
+        .classify_path(NODE, &path, None)
         .await
         .unwrap();
-    assert_eq!(p.kind, PathKind::None);
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    assert!(!p.dataset.as_ref().unwrap().is_root, "{p:?}");
+}
+
+/// A node whose helper predates `storage.identify` is answered per part:
+/// storage `None` with a `storage_error` naming the update, everything else
+/// in the detail still read; the path query notes it and keeps the node in
+/// a multi-node answer. The old policy-bound lookups are never called.
+#[tokio::test]
+async fn an_old_helper_without_identify_is_told_to_update() {
+    let Some(t) = T::new() else { return };
+    t.lab
+        .h
+        .on::<StorageIdentify, _>(|_| Err(HelperError::unsupported_operation("storage.identify")));
+    let ex = t.ex(CallerRole::Admin);
+    let old_ops = |t: &T| {
+        [
+            Method::ZfsResolvePath,
+            Method::BtrfsSubvolumeShow,
+            Method::PathStat,
+        ]
+        .iter()
+        .map(|m| {
+            t.lab
+                .h
+                .logged()
+                .iter()
+                .filter(|c| c.op == m.as_str())
+                .count()
+        })
+        .sum::<usize>()
+    };
+    let before = old_ops(&t);
+    let d = ex.project_detail(NODE, "media").await.unwrap();
+    assert_eq!(d.storage, None, "{d:?}");
+    assert!(d.dataset.is_none());
+    let e = d.storage_error.as_deref().unwrap();
+    assert!(
+        e.contains("does not serve storage.identify")
+            && e.contains("hlctrl privileges --update --node box4"),
+        "{e}"
+    );
+    // The rest is answered.
+    assert!(d.project_dir.is_some() && !d.compose_files.is_empty());
+    assert!(d.render_error.is_none(), "{d:?}");
+    assert!(d.services.iter().any(|s| s.name == "web"));
+    let l = ex.service_list(NODE, "media").await.unwrap();
+    assert!(l.storage_error.is_some());
+    let web = l.services.iter().find(|s| s.summary.name == "web").unwrap();
+    assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
+    // A path query: a project directory stays one; another path is `none`
+    // with `exists: null` and the note, kept on a multi-node query.
+    let apps = t.apps();
+    let p = ex
+        .classify_path(NODE, &format!("{apps}/media"), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Project, "{p:?}");
     assert_eq!(p.exists, None);
+    let r = ex
+        .which_path(
+            &format!("{apps}/media/misc/x"),
+            &[(NODE.to_string(), None), (NODE.to_string(), None)],
+        )
+        .await
+        .unwrap();
+    let p = &r.detail.paths[0];
+    assert_eq!(p.kind, PathKind::None, "{p:?}");
+    assert_eq!(p.exists, None, "{p:?}");
     assert!(
         p.notes
             .iter()
-            .any(|n| n.starts_with("the path could not be read:")),
+            .any(|n| n.contains("does not serve storage.identify")),
         "{p:?}"
     );
-    t.lab
-        .h
-        .on::<PathStat, _>(|_| Err(HelperError::internal("stat failed (test)")));
-    assert!(
-        t.ex(tenant())
-            .classify_path(NODE, &path, Some(&scope))
-            .await
-            .is_err()
-    );
+    assert_eq!(old_ops(&t), before, "no fallback to the policy-bound ops");
 }
 
-fn subvolume_info() -> BtrfsSubvolumeInfo {
-    BtrfsSubvolumeInfo {
-        uuid: "uuid-test".into(),
-        name: None,
-        parent_uuid: None,
-        received_uuid: None,
-        creation_time: None,
-        subvolume_id: Some(300),
-        generation: None,
-        parent_id: None,
-        top_level_id: None,
-        flags: None,
-    }
+/// [`lacks_identify`] reads the typed errors, never the text.
+#[test]
+fn lacks_identify_matches_the_typed_refusals_only() {
+    assert!(lacks_identify(&HlError::UnsupportedOperation {
+        node: "n".into(),
+        op: "storage.identify".into(),
+    }));
+    assert!(lacks_identify(&HlError::HelperSchemaMismatch {
+        node: "n".into(),
+        op: Method::StorageIdentify,
+        helper_version: "0".into(),
+        client_version: "1".into(),
+        params: true,
+        result: false,
+    }));
+    assert!(!lacks_identify(&HlError::UnsupportedOperation {
+        node: "n".into(),
+        op: "zfs.pools".into(),
+    }));
+    assert!(!lacks_identify(&HlError::Helper {
+        node: "n".into(),
+        error: Box::new(HelperError::internal("storage.identify does not serve")),
+    }));
 }
 
 /// On a btrfs node a subvolume is reported as one: its own kind, or a note
@@ -1145,12 +1247,12 @@ async fn a_btrfs_subvolume_is_classified_as_one() {
     let Some(t) = T::on(Filesystem::Btrfs) else {
         return;
     };
-    t.lab.h.on::<BtrfsSubvolumeShow, _>(|p| {
-        let rel = p.path.rel.to_string();
-        Ok((rel == "media" || rel == "media/misc").then(subvolume_info))
-    });
-    let ex = t.ex(CallerRole::Admin);
     let apps = t.apps();
+    t.lab
+        .st()
+        .subvolumes
+        .insert(format!("{apps}/media/misc"), (300, "uuid-test".into()));
+    let ex = t.ex(CallerRole::Admin);
     let p = ex
         .classify_path(NODE, &format!("{apps}/media/misc"), None)
         .await
@@ -1175,21 +1277,22 @@ async fn a_btrfs_subvolume_is_classified_as_one() {
     assert_eq!(p.kind, PathKind::Directory, "{p:?}");
 }
 
-/// A btrfs subvolume lookup that fails leaves the storage unknown, with the
+/// A btrfs identity lookup that fails leaves the storage unknown, with the
 /// reason, and fails an admin's path query: never `directory`.
 #[tokio::test]
 async fn a_failed_subvolume_lookup_is_never_a_directory() {
     let Some(t) = T::on(Filesystem::Btrfs) else {
         return;
     };
-    t.lab.h.on::<BtrfsSubvolumeShow, _>(|_| {
-        Err(HelperError::new(ErrorKind::Denied, "refused (test)"))
-    });
+    fail_identity(&t, ErrorKind::Internal);
     let ex = t.ex(CallerRole::Admin);
     let d = ex.project_detail(NODE, "media").await.unwrap();
     assert_eq!(d.storage, None, "{d:?}");
     assert!(
-        d.storage_error.as_deref().unwrap().contains("refused"),
+        d.storage_error
+            .as_deref()
+            .unwrap()
+            .contains("identify failed"),
         "{d:?}"
     );
     let l = ex.service_list(NODE, "media").await.unwrap();
@@ -1200,62 +1303,240 @@ async fn a_failed_subvolume_lookup_is_never_a_directory() {
     assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
     let path = format!("{}/media/misc", t.apps());
     let e = ex.classify_path(NODE, &path, None).await.unwrap_err();
-    assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
-    // A tenant gets kind `none` and the note.
-    let p = t
-        .ex(tenant())
-        .classify_path(NODE, &path, Some(&media_only()))
-        .await
-        .unwrap();
-    assert_eq!(p.kind, PathKind::None, "{p:?}");
-    assert!(
-        p.notes
-            .iter()
-            .any(|n| n.starts_with("whether the path is a btrfs subvolume could not be read:")),
-        "{p:?}"
-    );
+    assert!(e.to_string().contains("identify failed"), "{e}");
 }
 
-/// A directory beneath none of the node's policy roots cannot have its
-/// dataset looked up: on a ZFS node it is kind `none`, there, and noted,
-/// never `directory`.
+/// A plain directory on a filesystem that is neither ZFS nor btrfs is a
+/// directory, definitively, with no dataset.
 #[tokio::test]
-async fn an_admin_directory_outside_every_root_is_not_called_a_directory() {
+async fn a_plain_directory_on_another_filesystem_is_a_directory() {
+    let Some(t) = T::on(Filesystem::Directory) else {
+        return;
+    };
+    let p = t
+        .ex(CallerRole::Admin)
+        .classify_path(NODE, &format!("{}/media/misc", t.apps()), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    assert!(p.dataset.is_none());
+    assert_eq!(p.exists, Some(true));
+}
+
+/// A directory beneath none of the node's policy roots is identified as any
+/// other: here the tempdir above the projects root, which is the mountpoint
+/// of dataset `tank`, and a directory inside it.
+#[tokio::test]
+async fn an_admin_directory_outside_every_root_resolves_its_dataset() {
     let Some(t) = T::new() else { return };
     let outside = t.lab.apps().parent().unwrap().display().to_string();
-    let r = t
-        .ex(CallerRole::Admin)
+    std::fs::create_dir_all(format!("{outside}/elsewhere")).unwrap();
+    t.lab.st().datasets.get_mut("tank").unwrap().mountpoint = Some(outside.clone());
+    let ex = t.ex(CallerRole::Admin);
+    let r = ex
         .which_path(&outside, &[(NODE.to_string(), None)])
         .await
         .unwrap();
     let p = &r.detail.paths[0];
     assert_eq!(p.exists, Some(true), "{p:?}");
-    assert_eq!(p.kind, PathKind::Unknown, "{p:?}");
-    assert_eq!(serde_json::to_value(p.kind).unwrap(), "unknown");
-    assert!(render_path(p).contains(": unknown\n"), "{}", render_path(p));
-    assert!(p.dataset.is_none(), "{p:?}");
-    assert!(
-        p.notes
-            .iter()
-            .any(|n| n.starts_with("whether the path is a dataset's mountpoint")),
-        "{p:?}"
+    assert_eq!(p.kind, PathKind::Dataset, "{p:?}");
+    let ds = p.dataset.as_ref().unwrap();
+    assert_eq!((ds.name.as_str(), ds.is_root), ("tank", true));
+    assert!(!p.notes.iter().any(|n| n.contains("policy root")), "{p:?}");
+    let p = ex
+        .classify_path(NODE, &format!("{outside}/elsewhere"), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    let ds = p.dataset.as_ref().unwrap();
+    assert_eq!(
+        (ds.name.as_str(), ds.is_root, ds.relative_path.as_deref()),
+        ("tank", false, Some("elsewhere"))
     );
-    // It is still there to read by its absolute path.
     assert!(
         p.next.iter().any(|n| n.tool == "homelab_file_read"),
         "{p:?}"
     );
 }
 
+/// A nonexistent path is `none` with `exists: false`, inside a project or
+/// outside every root alike.
+#[tokio::test]
+async fn a_nonexistent_path_is_none() {
+    let Some(t) = T::new() else { return };
+    let ex = t.ex(CallerRole::Admin);
+    for path in [
+        format!("{}/media/nothing", t.apps()),
+        "/nonexistent-hlctrl-test/x".to_string(),
+    ] {
+        let p = ex.classify_path(NODE, &path, None).await.unwrap();
+        assert_eq!(p.kind, PathKind::None, "{p:?}");
+        assert_eq!(p.exists, Some(false), "{p:?}");
+        assert!(p.notes.iter().any(|n| n == "nothing exists at the path"));
+    }
+}
+
+/// Block entries in the node policy do not touch the storage answer: the
+/// policy would refuse the dataset and the directory, and which, the
+/// detail and the service list still say what they are, without fetching
+/// the policy at all.
+#[tokio::test]
+async fn block_entries_are_never_consulted_for_storage() {
+    use crate::fs::guard::{Operation, Target};
+    use crate::fs::path::DatasetName;
+    let Some(lab) = Lab::with_blocks(Filesystem::Zfs, &["media/misc"], &["tank/apps/media"]) else {
+        return;
+    };
+    let Some(t) = T::with_lab(lab) else { return };
+    let apps = t.apps();
+    let ex = t.ex(CallerRole::Admin);
+    let before = policy_fetches(&t);
+    let p = ex
+        .classify_path(NODE, &format!("{apps}/media/misc"), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    assert_eq!(p.dataset.as_ref().unwrap().name, "tank/apps/media");
+    let d = ex.project_detail(NODE, "media").await.unwrap();
+    assert_eq!(d.storage, Some(StorageKind::Dataset), "{d:?}");
+    assert!(d.storage_error.is_none(), "{d:?}");
+    let l = ex.service_list(NODE, "media").await.unwrap();
+    assert_eq!(l.storage, Some(StorageKind::Dataset));
+    assert_eq!(policy_fetches(&t), before, "the policy was fetched");
+    // The policy refuses both, so an answer that consulted it would differ.
+    let pol = t.lab.h.priv_client(NODE, "hlctrl").policy().await.unwrap();
+    assert!(policy_fetches(&t) > before, "the count sees a fetch");
+    let misc = crate::fs::path::NormPath::parse(&format!("{apps}/media/misc")).unwrap();
+    assert!(
+        !pol.guard()
+            .evaluate(Target::Path(&misc), Operation::Read)
+            .is_allowed()
+    );
+    let ds = DatasetName::parse("tank/apps/media").unwrap();
+    assert!(
+        !pol.guard()
+            .evaluate(Target::Dataset(&ds), Operation::Read)
+            .is_allowed()
+    );
+}
+
+/// The admin's project directory comes from its containers' compose labels,
+/// which need no node policy: a project the helper cannot place (here the
+/// node policy does not name its root) is still described in full.
+#[tokio::test]
+async fn the_admins_project_directory_comes_from_the_labels() {
+    use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+    let Some(t) = T::new() else { return };
+    t.lab.h.on::<ComposeLocate, _>(|p| {
+        Ok(LocateResult {
+            dir: PathRef {
+                root: RootName::parse("elsewhere").unwrap(),
+                rel: RelPath::parse(p.project.as_str()).unwrap(),
+            },
+            files: vec![RelPath::parse("compose.yaml").unwrap()],
+            from: ProjectSource::Probe,
+        })
+    });
+    let apps = t.apps();
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(
+        d.project_dir.as_deref(),
+        Some(format!("{apps}/media").as_str())
+    );
+    assert_eq!(d.compose_files, [format!("{apps}/media/compose.yaml")]);
+    assert!(d.project_dir_error.is_none(), "{d:?}");
+    assert_eq!(d.storage, Some(StorageKind::Dataset));
+    // A tenant's directory is the helper's (the containment of its
+    // projects), and its root is unknown here: the directory is `None`,
+    // `project_dir_error` says why, and the rest is still answered.
+    let d = t.ex(tenant()).project_detail(NODE, "media").await.unwrap();
+    assert!(d.project_dir.is_none(), "{d:?}");
+    let e = d.project_dir_error.as_deref().unwrap();
+    assert!(e.contains("names no root elsewhere"), "{e}");
+    assert!(d.services.iter().any(|s| s.name == "web"), "{d:?}");
+    assert_eq!(d.storage, None);
+}
+
+/// A project with no container whose located directory cannot be named
+/// (the node policy does not name its root) is still found, its directory
+/// `None` with `project_dir_error`: never "not found".
+#[tokio::test]
+async fn a_project_without_containers_whose_dir_cannot_be_named_is_still_found() {
+    use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+    let Some(t) = T::new() else { return };
+    t.lab.st().containers.retain(|c| c.project != "media");
+    t.lab.h.on::<ComposeLocate, _>(|p| {
+        Ok(LocateResult {
+            dir: PathRef {
+                root: RootName::parse("elsewhere").unwrap(),
+                rel: RelPath::parse(p.project.as_str()).unwrap(),
+            },
+            files: vec![RelPath::parse("compose.yaml").unwrap()],
+            from: ProjectSource::Probe,
+        })
+    });
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert!(d.project_dir.is_none(), "{d:?}");
+    assert!(
+        d.project_dir_error
+            .as_deref()
+            .is_some_and(|e| e.contains("names no root elsewhere")),
+        "{d:?}"
+    );
+    let v = serde_json::to_value(&d).unwrap();
+    assert!(v["project_dir_error"].is_string(), "{v}");
+    let text = render_project(&d);
+    assert!(text.contains("  dir error: "), "{text}");
+}
+
+/// A tenant's path that only holds one of its binds is not identified
+/// (`storage.identify` takes no role, so the controller contains it): kind
+/// `none`, `exists: null`, the binds shown.
+#[tokio::test]
+async fn a_tenant_path_that_only_holds_a_bind_is_not_identified() {
+    let Some(t) = T::new() else { return };
+    let apps = t.apps();
+    let before = t.lab.h.calls_of(Method::StorageIdentify).len();
+    let p = t
+        .ex(tenant())
+        .classify_path(NODE, &apps, Some(&media_only()))
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::None, "{p:?}");
+    assert_eq!(p.exists, None);
+    assert!(p.dataset.is_none());
+    assert!(
+        p.bindings.iter().any(|b| b.relation == Relation::Contains),
+        "{p:?}"
+    );
+    let asked: Vec<String> = t.lab.h.calls_of(Method::StorageIdentify)[before..]
+        .iter()
+        .map(|c| c.params["path"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(!asked.contains(&apps), "{asked:?}");
+}
+
 /// A project in scope that cannot be read is skipped with a note when the
 /// path is not in its directory (its binds are not shown; the storage
 /// answer is unchanged), and is the error when its directory holds the
-/// path.
+/// path. Here traefik has no container, so its locate failure fails its
+/// read.
 #[tokio::test]
 async fn an_unreadable_project_is_noted_unless_it_owns_the_path() {
     use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
-    use hlctrl_priv::proto::types::{RelPath, RootName};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
     let Some(t) = T::new() else { return };
+    t.lab.st().containers.retain(|c| c.project != "traefik");
     let apps = t.lab.apps();
     t.lab.h.on::<ComposeLocate, _>(move |p| {
         let name = p.project.as_str();

@@ -660,6 +660,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   `homelab_which` also details each matched project (directory, storage,
   dataset, services, mounts, networks, drift, the next calls) and classifies an
   absolute path (project, service bind, dataset, directory, file or none).
+  Its storage answers come from the helper's `storage.identify` and consult
+  no node policy (§6.3, *What a call may touch*).
 - `homelab_describe` — the full definition of a project, service, network,
   volume or dataset, with no environment or `.env` value and every secret
   redacted.
@@ -1508,7 +1510,13 @@ controller decides:
   reads and storage identity is visible for the whole filesystem. It returns
   typed identity facts only, never content. Who may ask about which path is
   decided by the controller (the admin about any path, a tenant within its
-  grant), never by the helper; no controller path calls it yet.
+  grant), never by the helper. The discovery and definition reads
+  (`homelab_which` with its detail and path queries, `homelab_describe` of a
+  project or service, `homelab_service_list`, and their CLI commands) take
+  every storage answer from it (`hlctrl_core::explore::identify`), so they
+  consult no node policy for storage; the admin's project directories come
+  from the containers' compose labels. The policy-bound identity ops above
+  stay for the write paths (the lifecycles, the file tools' snapshots).
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the

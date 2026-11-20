@@ -95,33 +95,31 @@ async fn which_details_a_project_query_by_default_and_a_broad_one_on_request() {
 }
 
 #[tokio::test]
-async fn which_says_so_when_the_dataset_lookup_is_refused() {
-    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
-    use hlctrl_priv::proto::zfs_ops::ZfsResolvePath;
+async fn which_says_so_when_the_storage_lookup_fails() {
+    use hlctrl_priv::proto::error::HelperError;
+    use hlctrl_priv::proto::storage_ops::StorageIdentify;
     let Some(lab) = Lab::new() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
-    lab.h.on::<ZfsResolvePath, _>(|_| {
-        Err(HelperError::new(
-            ErrorKind::Denied,
-            "the path is on a block entry (test)",
-        ))
-    });
+    // A helper that predates `storage.identify`: the update is named.
+    lab.h
+        .on::<StorageIdentify, _>(|_| Err(HelperError::unsupported_operation("storage.identify")));
     let Json(out) = server
         .homelab_which(args(json!({"service": "media"})))
         .await;
     let out = out.0;
     assert!(out.get("error").is_none(), "{out}");
     let p = &out["projects"][0];
-    // Unknown, not a plain directory.
+    // Unknown, not a plain directory; the rest of the detail is there.
     assert_eq!(p["storage"], Value::Null, "{p}");
     assert_eq!(p["dataset"], Value::Null, "{p}");
     assert!(
         p["storage_error"]
             .as_str()
-            .is_some_and(|e| e.contains("block entry")),
+            .is_some_and(|e| e.contains("hlctrl privileges --update")),
         "{p}"
     );
+    assert!(p["project_dir"].is_string(), "{p}");
     assert!(!p.to_string().contains("\"directory\""), "{p}");
 }
 
@@ -244,20 +242,20 @@ async fn a_grant_path_query_whose_projects_cannot_be_read_fails() {
     assert!(out.get("paths").is_none(), "{out}");
 }
 
-/// An operator's path query whose dataset lookup fails is the error, never
-/// a kind read off the stat alone.
+/// An operator's path query whose storage lookup fails is the error, never
+/// a kind guessed without it.
 #[tokio::test]
-async fn an_operator_path_query_whose_dataset_lookup_fails_is_an_error() {
+async fn an_operator_path_query_whose_storage_lookup_fails_is_an_error() {
     use hlctrl_priv::proto::error::{ErrorKind, HelperError};
-    use hlctrl_priv::proto::zfs_ops::ZfsResolvePath;
+    use hlctrl_priv::proto::storage_ops::StorageIdentify;
     let Some(lab) = Lab::new() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
     let apps = lab.apps().display().to_string();
-    lab.h.on::<ZfsResolvePath, _>(|_| {
+    lab.h.on::<StorageIdentify, _>(|_| {
         Err(HelperError::new(
             ErrorKind::Internal,
-            "resolve failed (test)",
+            "identify failed (test)",
         ))
     });
     let Json(out) = server

@@ -1019,6 +1019,9 @@ fn render_service_list(v: &serde_json::Value) -> String {
         s(&v["project"]),
         s(&v["project_dir"]),
     );
+    if let Some(e) = v["project_dir_error"].as_str() {
+        out.push_str(&format!("dir error: {e}\n"));
+    }
     if let Some(e) = v["storage_error"].as_str() {
         out.push_str(&format!("storage error: {e}\n"));
     }
@@ -1367,6 +1370,23 @@ mod tests {
         let text = render_service_list(&v);
         assert!(text.starts_with("box1/media (/apps/media, dataset)\n"));
         assert!(!text.contains("storage error"), "{text}");
+    }
+
+    /// A directory the helper located but that could not be named is shown
+    /// with its reason.
+    #[test]
+    fn a_service_list_shows_why_the_directory_is_not_named() {
+        let v = serde_json::json!({
+            "node": "box1", "project": "media", "project_dir": null,
+            "project_dir_error": "the node policy names no root apps",
+            "storage": null, "services": [], "next": [],
+        });
+        let text = render_service_list(&v);
+        assert!(text.starts_with("box1/media (-, -)\n"), "{text}");
+        assert!(
+            text.contains("dir error: the node policy names no root apps"),
+            "{text}"
+        );
     }
 
     #[test]
