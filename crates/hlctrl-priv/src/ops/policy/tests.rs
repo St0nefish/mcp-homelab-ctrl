@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 mod bootstrap;
+mod signed;
 
 use super::*;
 use crate::exec::testing::{git_fixture, git_fixture_io};
@@ -16,6 +17,7 @@ use crate::proto::ops::Platform;
 use crate::proto::stream::Sha256Hex;
 
 const GIT: &str = "/usr/bin/git";
+const KEYGEN: &str = "/usr/bin/ssh-keygen";
 const NODE: &str = "config/nodes/node1/policy.yaml";
 const GOOD: &str = "version: 1\npeer_uid: 990\nroots:\n  srv:\n    path: /srv\n    projects: true\nfs:\n  allow_paths:\n    - \"/srv/**\"\n";
 const GOOD2: &str = "version: 1\npeer_uid: 990\nroots:\n  data:\n    path: /srv\n    projects: true\nfs:\n  allow_paths:\n    - \"/srv/**\"\n";
@@ -121,10 +123,16 @@ impl Fx {
                 .to_str()
                 .unwrap()
                 .to_string(),
+            // Absent unless a test writes it: verification off.
+            signers: self.path("allowed_signers").to_str().unwrap().to_string(),
             bootstrap: None,
             programs: Arc::new(Programs::for_tests(
                 Platform::Debian,
-                &[(Program::Git, GIT)],
+                if fixed::lstat(KEYGEN).is_ok() {
+                    &[(Program::Git, GIT), (Program::SshKeygen, KEYGEN)]
+                } else {
+                    &[(Program::Git, GIT)]
+                },
             )),
             lock_wait: Duration::from_millis(200),
         }

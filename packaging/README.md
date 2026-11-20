@@ -24,7 +24,9 @@ The per-node policy, the controller key and the Ansible inventory (with its sett
 Only the human admin writes these files: the server and the CLI commit to the repo only under
 `changes/` and `baseline/` (a guard in their code), and the nodes hold read-only tokens.
 A node deployed with `hlctrl_priv_policy_repo_url` reads its policy straight from a
-root-owned clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, Policy-repo mode).
+root-owned clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, Policy-repo mode). A node
+can additionally pin SSH signing keys (Ansible `hlctrl_priv_policy_signers`, NixOS
+`policySigners`), so that it installs only policy a pinned key signed.
 
 A NixOS node does not take `homelab-state` as a flake input: the key is copied into the
 host's configuration, and the helper reads the policy at run time from a root-owned clone of
@@ -82,6 +84,19 @@ one is set. `policyRepoUrl` and `configDir` extend `policyPath`:
   `policyPath` must then be `<configDir>/nodes/<host>/policy.yaml`, since the host is read
   from it; an assertion refuses any other `policyPath` at build time. An existing clone is
   never touched. Setting `configRepoUrl` fails evaluation with a message naming `policyRepoUrl`.
+- `policySigners` (a list of strings, default empty; requires `policyRepoUrl`, asserted):
+  the SSH keys whose signed commits endorse the node policy, one `allowed_signers` line each,
+  `<principal> namespaces="git" <key type> <base64 key>`. They are rendered to
+  `/etc/hlctrl/allowed_signers` (root-owned, 0644, a regular file) and `pkgs.openssh` is added
+  to `environment.systemPackages`, since the helper runs
+  `/run/current-system/sw/bin/ssh-keygen`. With the file present, `policy.sync` installs a
+  fetched commit only when its `nodes/<host>/` tree equals the installed one or the tree of
+  a non-merge commit touching `nodes/<host>/` that a listed key signed (SSH signatures; the
+  commit's `nodes/<host>/` content is what the signature endorses). Several lines let an old
+  and a new key overlap during rotation; dropping the option removes the file and turns
+  verification off. A refusal (`validation_failed`, reason `commit_signature`) binds every
+  caller and is cleared by a signed commit touching `nodes/<host>/`, or by changing this list;
+  no node-policy edit is needed. The admin's signing setup is in `docs/setup.md`, Stage 1.
 - `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.yaml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.

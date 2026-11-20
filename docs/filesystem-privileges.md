@@ -189,10 +189,11 @@ same ownership rules apply to every directory above the file. The helper updates
 on `policy.sync`, holding an exclusive `flock` on the clone's `.git` for the whole sync. It
 runs `git` (fixed argv, cleared environment) in the clone: `fetch` of the checked-out
 branch, `rev-parse FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-base
---is-ancestor` to require that commit to descend from the installed one, `cat-file blob
-<commit>:<policy path>` to validate the fetched policy, then, only if it passed, `reset
---hard <commit>`, after which the live file is read back and must match the validated
-blob. The credentials are the file `/root/.config/git/credentials-hlctrl-config`
+--is-ancestor` to require that commit to descend from the installed one, then, when
+`/etc/hlctrl/allowed_signers` is present (see *Signed node policy* below), the signature
+check, `cat-file blob <commit>:<policy path>` to validate the fetched policy, then, only
+if it passed, `reset --hard <commit>`, after which the live file is read back and must
+match the validated blob. The credentials are the file `/root/.config/git/credentials-hlctrl-config`
 (root-owned, mode 0600 or 0400, placed by the operator, holding a read-only token or the
 equivalent of a read-only deploy key for the state repo), read by a get-only credential
 helper passed per command and never stored in the clone: git cannot rewrite or erase the
@@ -204,7 +205,10 @@ file, so a `401` leaves the token in place. The fetch needs the network, so the 
 file and credential helper: `git clone --depth 1 --filter=blob:none --sparse` and
 `sparse-checkout set --no-cone /nodes/<host>/` in a sibling `<dir>.bootstrap`, `fchmod`
 0755, then a no-replace rename onto the clone directory; the sync continues in it. The
-directory is `HLCTRL_CONFIG_DIR` (default `/var/lib/hlctrl-config`); `<host>` is read from
+directory is `HLCTRL_CONFIG_DIR` (default `/var/lib/hlctrl-config`); with the signers file
+present the fresh clone is first deepened (`git fetch --unshallow`; the clone is blob-less, so
+the cost is the commit history), because the commit that signed the tip may not be the
+tip; `<host>` is read from
 `HLCTRL_POLICY_PATH`, which must be `<dir>/nodes/<host>/policy.yaml`. The directory above
 the clone must be root-owned and not group- or other-writable, and an exclusive `flock` on
 it serialises bootstraps. The helper removes nothing but an empty directory: a clone
@@ -216,6 +220,26 @@ configured directory is never adopted (`denied`, rule `config_clone`). An unusab
 `config_bootstrap`, only when a clone is missing. A fetched policy that fails validation
 leaves the new clone in place for the next sync to repair. Without `HLCTRL_CONFIG_URL` a
 missing clone is `unavailable`, feature `config_clone`.
+
+**Signed node policy.** `/etc/hlctrl/allowed_signers` pins the SSH keys whose signatures a
+node accepts on policy (OpenSSH `allowed_signers` format, `namespaces="git"` on each
+line, several lines for a rotation overlap). It is root-owned, not group- or other-writable
+(0644 is fine), at a compiled-in path; the helper never writes it, and no file op does
+for any caller (`helper_integrity`). It is installed by the node's provisioning
+(`hlctrl_priv_policy_signers` in the Ansible role, `policySigners` in the NixOS module). With
+no file, `policy.sync` does not verify. With the file, `policy.sync` accepts the
+fetched commit only if its `nodes/<host>/` tree equals the installed one, or equals the
+`nodes/<host>/` tree of a non-merge commit in `installed..fetched` that touches
+`nodes/<host>/` and carries an SSH signature from a pinned key, so the controller's own
+unsigned `changes/` and `baseline/` commits pass. Each check runs `ssh-keygen -Y
+find-principals`, then `ssh-keygen -Y verify -n git`, as a resolved `exec::Cmd` program
+(`Program::SshKeygen`, cleared environment). The commit's signature reaches `ssh-keygen` as
+`/proc/self/fd/N` of a sealed, close-on-exec in-memory file, and the signers file as the
+descriptor that passed the trust checks, so nothing is written to a filesystem; the signed
+payload goes on stdin. The helper does not use `git verify-commit`. A key's `valid-before`
+and `valid-after` options are judged at sync time, not at the commit's date. List each key
+under one principal per line. The check precedes the policy validation and every change to
+the live file and the work tree.
 
 What the helper refuses, leaving the work tree and the live policy as they were:
 
@@ -231,6 +255,19 @@ What the helper refuses, leaving the work tree and the live policy as they were:
 - a checkout whose file does not read back as the validated blob, for example through a
   `.gitattributes` conversion (`validation_failed`, reason `checkout_differs`); the clone is
   reset to the installed commit;
+- with the signers file present, a fetched `nodes/<host>/` tree that no pinned key signed
+  (`validation_failed`, reason `commit_signature`, with `target`, `installed` and
+  `fetched`): an unsigned or wrongly signed commit, a PGP signature, a key not in the file,
+  or a merge whose result is a tree no pinned-key commit signed. The floor binds both
+  roles (helper integrity). An admin clears it by pushing a commit that touches
+  `nodes/<host>/`, signed by a key in the node's `allowed_signers`; no node-policy edit or
+  ssh is needed. A signature endorses the whole `nodes/<host>/` tree at that commit, so a
+  later signed commit also installs what an earlier unsigned commit changed there;
+- a signers file that is empty, unreadable, not root-owned or group- or other-writable, or
+  that sits below a directory (`/etc/hlctrl`, `/etc`) that is not root-owned or is group- or
+  other-writable or a symlink (`denied`, rule `config_signers`; a missing directory is
+  "no file"). Removing the file, or redeploying it through
+  provisioning, is the recovery for a lost key; the helper cannot do either;
 - a clone holding a git lock file (`index.lock`, `shallow.lock`, `HEAD.lock`,
   `packed-refs.lock`, `config.lock`, or the branch's ref lock), left by a killed git
   (`conflict`, reason `clone_locked`, `target` the lock file). Once no git runs in the clone,
@@ -251,7 +288,9 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   generations mid-sync), the fetch is run once more with the new target.
 
 **The controller never writes node policy.** Validation is a syntax and host check, not an
-authorization check: a node applies any valid policy that reaches its branch. Node policy
+authorization check: a node without `/etc/hlctrl/allowed_signers` applies any valid policy
+that reaches its branch, and a node with it applies one only when a pinned key signed the
+`nodes/<host>/` content (*Signed node policy* above). Node policy
 is configuration in `homelab-state` (`nodes/<host>/policy.yaml`), which only the human
 admin writes, by hand. The server's credential (`HL_STATE_TOKEN`) has write access to the
 repo, because the server pushes the changelog (`changes/`) and the compose baselines
@@ -261,8 +300,9 @@ repo, server and CLI alike): it refuses, as `write_refused` and before anything 
 any change to a path outside `changes/` and `baseline/`, and never force-pushes or rewrites
 a human commit. The guard is a property of the controller's code, not of the token: a
 process that holds `HL_STATE_TOKEN` and does not use the guard can push anywhere in the
-repo, and the nodes would apply a valid policy it pushed. The nodes' credentials are
-read-only. The helper does not and cannot check any of this; `docs/setup.md` is the setup
+repo, and a node that does not pin signing keys would apply a valid policy it pushed (one
+that does would refuse it, since the process holds no pinned key). The nodes' credentials are
+read-only. The helper does not and cannot check the guard; `docs/setup.md` is the setup
 runbook.
 
 ### 2.5 Sysctl
@@ -591,7 +631,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   the helper's binary (its resolved `/proc/self/exe` path and the packaged
   `/usr/local/libexec/hlctrl-priv`) and the directory it is installed in (which holds the
   `helper.update` staging files); the policy file and its directory (`/etc/hlctrl/policy.yaml`
-  and the loaded `HLCTRL_POLICY_PATH`), which carries the `update.public_key`; the config
+  and the loaded `HLCTRL_POLICY_PATH`), which carries the `update.public_key`, and the policy
+  signers file `/etc/hlctrl/allowed_signers` in the same directory; the config
   clone (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`, and its `.bootstrap`
   sibling); `/var/lib/hlctrl-priv` (baseline store) and `/run/hlctrl-priv` (locks); the socket,
   the units and their drop-in directory, the tmpfiles entry, the sysctl file and the sshd

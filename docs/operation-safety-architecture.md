@@ -121,8 +121,9 @@ dataset mountpoint outside the policy roots; any operation on `/proc`, `/sys`
 and `/dev`; writes under `.zfs` and `.snapshots`; mutations of
 `**/docker/system/**`; creating or destroying a pool root; the setuid bit (and
 setgid or sticky on a non-directory); and the helper's own integrity
-(`helper_integrity`: its binary, policy, state, units and credentials, and the
-update signature, peer-uid, config-clone and sanoid-directory trust checks).
+(`helper_integrity`: its binary, policy, policy signers file, state, units and
+credentials, and the update signature, peer-uid, config-clone, node-policy
+signature and sanoid-directory trust checks).
 An admin's write to a path no `fs.allow_paths` entry covers (outside every
 policy root, for example `/etc/nginx`, or in a root the entries leave out) is
 not floor: it asks the owner (trigger `write_unlisted_path`, §6), and an admin's read outside the roots is allowed except where the floor
@@ -290,7 +291,9 @@ FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-base --is-ancestor` 
 fast-forward of the installed commit is applied, `cat-file blob <commit>:<policy path>` to
 validate the fetched policy, then, only if it passed and names the running policy's
 `peer_uid`, `reset --hard <commit>` and a read-back of the live file that must match the
-validated blob, else a reset to the installed commit) in the node's own clone of the state
+validated blob, else a reset to the installed commit; on a node with
+`/etc/hlctrl/allowed_signers`, a signature check by `ssh-keygen -Y` sits between the
+ancestry check and everything else) in the node's own clone of the state
 repo (`homelab-state`), under
 an exclusive `flock` on its `.git`, the remote taken from the clone's config and never from
 the request, with the credentials file read by a get-only helper passed per command. When
@@ -299,7 +302,16 @@ makes the clone (`git clone --depth 1 --filter=blob:none --sparse`, `sparse-chec
 --no-cone /nodes/<host>/`, the repository URL a validated `https://`, `ssh://` or `file://`
 value from the unit's environment and the host read from the configured policy path), and
 removes nothing but an empty directory. The
-helper validates syntax and host facts, not authorship. Only the human admin writes the
+helper validates syntax and host facts; authorship it checks only on a node that pins
+signing keys. There the fetched `nodes/<host>/` tree must equal the installed one or the
+tree of a non-merge commit in `installed..fetched` that touches `nodes/<host>/` and
+carries an SSH signature from a pinned key, else the sync is refused and nothing changes
+(`validation_failed`, reason `commit_signature`; a signers file that is empty or unsafe, or
+below an unsafe directory, is `denied`, rule `config_signers`). It is a floor of the helper (helper integrity) and binds
+both roles; an admin gets past it by signing a commit that touches `nodes/<host>/` with a
+pinned key, or by redeploying `allowed_signers` through the node's provisioning, never by
+a node-policy edit. A node with no signers file does not verify
+(`docs/decisions/signed-node-policy.md`). Only the human admin writes the
 configuration in the state repo (`nodes/<host>/policy.yaml` among it), and the controller
 never does: the server's token (`HL_STATE_TOKEN`) can push to the repo, so what keeps the
 controller off the configuration is the write guard every controller commit passes
@@ -318,7 +330,8 @@ staged file then runs through the same ownership checks as any program, as `--ve
 `check-policy` on the node's own policy; only then is the current binary copied to
 `<binary>.prev` and the new file renamed over it. Any failure removes the staged files and
 leaves the installed binary. A downgrade is refused. The pinned key is in the node policy, so
-it is as protected as write access to the configuration in the state repo. On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and `systemctl start
+it is as protected as write access to the configuration in the state repo (and, on a node
+that pins signing keys, as the keys in its `allowed_signers`). On NixOS the op runs `systemctl reset-failed nixos-upgrade.service` and `systemctl start
 --no-block nixos-upgrade.service`, and nothing from the request reaches either command.
 
 ### 4.2 Data-flow class
@@ -1096,7 +1109,7 @@ the real path. Names fold case.
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
 | `pseudo_fs` | `/proc`, `/sys`, `/dev` and everything beneath them | every path operation refuses, for every caller, metadata included: a read there can have side effects or block the helper. No root lies there; only the admin's absolute path form can name one |
-| `helper_integrity` | the helper's own files: its binary and install directory, the policy file and its directory, the policy clone, `/var/lib/hlctrl-priv`, `/run/hlctrl-priv`, the socket, units, tmpfiles entry, sysctl file and sshd drop-in the packaging installs, the `hlctrl` login's `authorized_keys.d/hlctrl`, and the registry and git credentials (`ops::integrity`) | every mutating path operation refuses, for every caller, through the root form and the absolute form alike, on a protected path, beneath a protected directory, and on a directory above one (a rename, removal or re-owning would move it; `dir.create` of an existing directory is let through); a read or listing refuses for a tenant only, and for the two credentials it is write-only (`secret_name`) for an admin too. The set depends on where the process runs from, so the helper alone decides it |
+| `helper_integrity` | the helper's own files: its binary and install directory, the policy file and its directory (the policy signers file `/etc/hlctrl/allowed_signers` among them), the policy clone, `/var/lib/hlctrl-priv`, `/run/hlctrl-priv`, the socket, units, tmpfiles entry, sysctl file and sshd drop-in the packaging installs, the `hlctrl` login's `authorized_keys.d/hlctrl`, and the registry and git credentials (`ops::integrity`) | every mutating path operation refuses, for every caller, through the root form and the absolute form alike, on a protected path, beneath a protected directory, and on a directory above one (a rename, removal or re-owning would move it; `dir.create` of an existing directory is let through); a read or listing refuses for a tenant only, and for the two credentials it is write-only (`secret_name`) for an admin too. The set depends on where the process runs from, so the helper alone decides it |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`,
 or when its source holds a private key (`secret_content`). Which rule binds
@@ -2467,7 +2480,7 @@ describes what the code does.
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
 | Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `update`, `snapshots`, `sanoid`, `btrfs`; any other key, `exec_into_privileged`, `bind`, `compose.grants`, `compose.networks` and `compose.pull_budget_secs` included, fails the load), fetched with `meta.policy_get` (digest, `peer_uid`, `roots`, `fs`), controller `PathGuard` built from it (`hlctrl_core::node_policy`). A `nodes.yaml` that carries `fs_rules` (or the boolean `zfs`) fails to load. |
-| Policy propagation (`policy.sync` + reconcile) | Done in code. The helper op `policy.sync` creates the node's shallow, sparse clone of the state repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook (one push hook on the state repo) requests it for `nodes/<host>/**` pushes (a push whose changed paths are all tool-owned, `changes/` and `baseline/`, only pulls the server's clone and applies nothing) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup and, for the helper nodes the push did not already sync, after a push that changed `inventory/**` (there a node with no policy file in the clone is `skipped`, not `failed`: that is its normal state); a webhook contacts the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any applied push that changes its digest; the server pulls its clone through a read-only view (`ReadOnlyClone`) and writes it only through the write guard (`GitRepo::land_tool_commit`: `changes/` and `baseline/`). **Unverified** against live nodes. |
+| Policy propagation (`policy.sync` + reconcile) | Done in code. The helper op `policy.sync` creates the node's shallow, sparse clone of the state repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, on a node that pins signing keys (`/etc/hlctrl/allowed_signers`) requires a pinned key's SSH signature on the `nodes/<host>/` content it would install, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook (one push hook on the state repo) requests it for `nodes/<host>/**` pushes (a push whose changed paths are all tool-owned, `changes/` and `baseline/`, only pulls the server's clone and applies nothing) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup and, for the helper nodes the push did not already sync, after a push that changed `inventory/**` (there a node with no policy file in the clone is `skipped`, not `failed`: that is its normal state); a webhook contacts the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any applied push that changes its digest; the server pulls its clone through a read-only view (`ReadOnlyClone`) and writes it only through the write guard (`GitRepo::land_tool_commit`: `changes/` and `baseline/`). **Unverified** against live nodes. |
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |

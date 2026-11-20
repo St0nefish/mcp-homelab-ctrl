@@ -44,6 +44,16 @@ hlctrl_priv_policy_repo_url: ""
 hlctrl_priv_policy_git_credentials: /root/.config/git/credentials-hlctrl-config
 hlctrl_priv_config_dir: /var/lib/hlctrl-config
 
+# SSH keys whose signed commits endorse the node policy: a list of `allowed_signers` lines,
+# each `<principal> namespaces="git" <key type> <base64 key>`. Non-empty installs
+# /etc/hlctrl/allowed_signers (root:root 0644) and the OpenSSH client (the helper runs
+# /usr/bin/ssh-keygen); the helper's policy.sync then installs a fetched commit only when the
+# nodes/<host>/ content is endorsed by a valid signature from one of these keys. Several lines
+# let an old and a new key overlap during rotation. Only for hlctrl_priv_policy_repo_url
+# (policy.sync is what verifies). Empty (the default) leaves the node as it is: no file is
+# installed, and an existing one is never removed (delete it by hand to turn verification off).
+hlctrl_priv_policy_signers: []
+
 # The policy file the helper reads; derived, not meant to be set.
 hlctrl_priv_policy_path: >-
   {{ (hlctrl_priv_config_dir ~ '/nodes/' ~ inventory_hostname ~ '/policy.yaml')

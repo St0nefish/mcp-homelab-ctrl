@@ -56,6 +56,12 @@ pub enum Program {
     /// only to check a candidate configuration, with `--readonly` and a private
     /// `--configdir`, `--cache-dir` and `--run-dir`. No `meta.hello` feature.
     Sanoid,
+    /// `ssh-keygen`, for `policy.sync` (§11.2) when the node pins policy signers
+    /// ([`crate::ops::policy::CONFIG_SIGNERS_PATH`]): only `-Y find-principals`
+    /// and `-Y verify -n git`, with the signers file and the signature passed
+    /// as `/proc/self/fd/N` and the signed payload on stdin. No `meta.hello`
+    /// feature: `policy.sync` reports its absence when the file is present.
+    SshKeygen,
     /// A downloaded helper release staged next to the installed binary, run
     /// by `helper.update` (`--version`, `check-policy`) after its signature
     /// verified and before it is installed. It has no candidates, so
@@ -66,7 +72,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Program; 9] = [
+    pub const ALL: [Program; 10] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
@@ -75,6 +81,7 @@ impl Program {
         Program::Curl,
         Program::Systemctl,
         Program::Sanoid,
+        Program::SshKeygen,
         Program::StagedHelper,
     ];
 
@@ -89,13 +96,14 @@ impl Program {
             Program::Curl => "curl",
             Program::Systemctl => "systemctl",
             Program::Sanoid => "sanoid",
+            Program::SshKeygen => "ssh-keygen",
             Program::StagedHelper => "hlctrl-priv (staged)",
         }
     }
 
     /// The `meta.hello` feature (§4.6) and `unavailable.data.feature` this
-    /// program serves. `git`, `curl`, `systemctl` and the staged helper name
-    /// only an `unavailable.data.feature`.
+    /// program serves. `git`, `curl`, `systemctl`, `ssh-keygen` and the staged
+    /// helper name only an `unavailable.data.feature`.
     pub const fn feature(self) -> &'static str {
         match self {
             Program::Zfs | Program::Zpool => "zfs",
@@ -105,6 +113,7 @@ impl Program {
             Program::Curl => "curl",
             Program::Systemctl => "systemctl",
             Program::Sanoid => "sanoid",
+            Program::SshKeygen => "ssh-keygen",
             Program::StagedHelper => "update",
         }
     }
@@ -134,6 +143,8 @@ impl Program {
                 "/usr/local/sbin/sanoid",
             ],
             (Program::Sanoid, Platform::Nixos) => &["/run/current-system/sw/bin/sanoid"],
+            (Program::SshKeygen, Platform::Debian) => &["/usr/bin/ssh-keygen"],
+            (Program::SshKeygen, Platform::Nixos) => &["/run/current-system/sw/bin/ssh-keygen"],
             (Program::StagedHelper, _) => &[],
         }
     }
@@ -148,7 +159,8 @@ impl Program {
             Program::Curl => 5,
             Program::Systemctl => 6,
             Program::Sanoid => 7,
-            Program::StagedHelper => 8,
+            Program::SshKeygen => 8,
+            Program::StagedHelper => 9,
         }
     }
 }
@@ -1283,12 +1295,28 @@ mod tests {
             assert_eq!(Program::ALL[p.index()], p);
             assert!(!p.as_str().is_empty() && !p.feature().is_empty());
         }
+        assert_eq!(
+            Program::SshKeygen.candidates(Platform::Debian),
+            ["/usr/bin/ssh-keygen"]
+        );
+        assert_eq!(
+            Program::SshKeygen.candidates(Platform::Nixos),
+            ["/run/current-system/sw/bin/ssh-keygen"]
+        );
         let f = Programs::for_tests(
             Platform::Debian,
-            &[(Program::Curl, "/bin/sh"), (Program::Systemctl, "/bin/sh")],
+            &[
+                (Program::Curl, "/bin/sh"),
+                (Program::Systemctl, "/bin/sh"),
+                (Program::SshKeygen, "/bin/sh"),
+            ],
         )
         .features();
-        assert_eq!(f, Features::default(), "curl and systemctl are no feature");
+        assert_eq!(
+            f,
+            Features::default(),
+            "curl, systemctl and ssh-keygen are no feature"
+        );
     }
 
     /// A staged file at `bin/prog` and its inode.

@@ -25,6 +25,7 @@ used from this repository's layout (a checkout or a submodule, e.g. `roles_path`
 | `hlctrl_priv_policy_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Policy-repo mode), validates `nodes/<inventory_hostname>/policy.yaml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
 | `hlctrl_priv_policy_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the homelab-state repo; the operator places it on the node (root, 0600 or 0400; a symlink to such a file, as agenix installs, is accepted) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
 | `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | where the homelab-state repo is cloned (root:root 0755) |
+| `hlctrl_priv_policy_signers` | `[]` | `allowed_signers` lines, one per SSH key whose signed commits endorse the node policy: `<principal> namespaces="git" <key type> <base64 key>`. Non-empty (needs `hlctrl_priv_policy_repo_url`, asserted; each entry one non-blank line) installs `/etc/hlctrl/allowed_signers` (root:root 0644, replaced on every run, so the list is the whole pin) and `openssh-client`, and turns on signature verification in the helper's `policy.sync` (Policy-repo mode). Several lines let an old and a new key overlap during rotation. Empty leaves the node as it is: no file is installed and an installed one is not removed (delete it as root to turn verification off) |
 | `hlctrl_priv_registry_auth_json` | unset | docker `config.json` text for root, written to `/root/.docker/config.json` (0600); keep it in a vault |
 | `hlctrl_priv_binary_path` | `/usr/local/libexec/hlctrl-priv` | install path; written into the unit's `ExecStart` and the sshd block's `ForceCommand <path> relay` |
 
@@ -84,6 +85,26 @@ the previous webhook. A policy `check-policy` refuses is never applied: the live
 stays as it was. A node's helper must serve `policy.sync`; one that does not is updated
 (`packaging/ansible/update-binary.sh`), and until then a policy
 push does not reach it.
+
+**Signed policy.** With `hlctrl_priv_policy_signers` set, `policy.sync` also checks the
+commit's authorship, after the ancestry check and before anything else: it installs the
+fetched commit only if its `nodes/<inventory_hostname>/` tree equals the installed one, or
+equals the tree of a non-merge commit in `installed..fetched` that touches that directory and
+carries an SSH signature from a listed key (`ssh-keygen -Y verify -n git`, so every line needs
+`namespaces="git"`). The controller's own unsigned `changes/` and `baseline/` commits pass,
+since they change nothing under the node's directory. A signature endorses the whole
+directory as it is in that commit. The first clone is deepened before the check. The helper
+never writes `/etc/hlctrl/allowed_signers`; the role does. A commit no listed key signed is
+refused (`validation_failed`, reason `commit_signature`) and the live policy stays as it was;
+a file that is empty, not root-owned or group- or other-writable is refused (`denied`, rule
+`config_signers`). Both bind every caller (a floor of the helper), and neither needs a
+node-policy edit or ssh: push a commit that touches `nodes/<host>/`, signed by a listed key,
+or redeploy the list. To rotate, list both keys, deploy, start signing with the new key, then
+remove the old line and deploy again; to recover from a lost key, deploy a list without it
+and with its replacement. A squash merge made by Gitea is not signed by a listed key, so
+merge without squash or sign what lands on the branch. The admin's signing setup
+(`ssh-keygen -t ed25519`, `gpg.format ssh`, `user.signingkey`, `commit.gpgsign`) is in
+`docs/setup.md`, Stage 1.
 
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
 not group- or other-writable, so the clone must stay root's; never edit it by hand. Setting the variable back to empty removes the drop-in, so the helper
