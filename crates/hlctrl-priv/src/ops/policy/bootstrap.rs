@@ -27,7 +27,15 @@
 //!    nothing but an empty directory;
 //! 3. `git clone` and `git sparse-checkout set --no-cone`, with the same
 //!    get-only credential helper `policy.sync` fetches with;
-//! 4. `fchmod` 0755, then `renameat2(RENAME_NOREPLACE)` onto `<dir>`.
+//! 4. only when the node pins policy signers
+//!    ([`CONFIG_SIGNERS_PATH`](super::CONFIG_SIGNERS_PATH), checked with
+//!    `ssh-keygen` resolved before anything is cloned): `git fetch` of the
+//!    branch, with `--unshallow` while the staging clone is shallow, then the
+//!    signature check of the fetched tip with no installed commit (see
+//!    `signers`), then `git reset --hard` of the staging clone to that tip. A
+//!    refusal leaves the staging clone unrenamed, as a failure after step 3
+//!    does; the next bootstrap fetches again;
+//! 5. `fchmod` 0755, then `renameat2(RENAME_NOREPLACE)` onto `<dir>`.
 //!
 //! `policy.sync` continues in the new clone: its fetch, validation and
 //! checkout are the ones every later sync runs. A policy that fails
@@ -249,6 +257,11 @@ pub(super) fn bootstrap_clone(cfg: &SyncConfig, b: &Bootstrap) -> Result<String,
     let owner = cfg.load.expected_owner;
     let git = cfg.programs.get(Program::Git)?;
     let helper = check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
+    let signers = signers::load(&cfg.signers, owner)?;
+    let keygen = match &signers {
+        Some(_) => Some(cfg.programs.get(Program::SshKeygen)?),
+        None => None,
+    };
 
     let (parent_path, name) = b.split();
     let staging_name = format!("{name}{STAGING_SUFFIX}");
@@ -335,6 +348,18 @@ pub(super) fn bootstrap_clone(cfg: &SyncConfig, b: &Bootstrap) -> Result<String,
         .map_err(ExecError::from)?
         .capture(&CaptureLimits::default())?
         .success()?;
+    if let (Some(signers), Some(keygen)) = (&signers, keygen) {
+        endorse_staging(
+            cfg,
+            b,
+            git,
+            keygen,
+            &helper,
+            signers,
+            &staging,
+            &staging_path,
+        )?;
+    }
     rustix::fs::fchmod(&staging, Mode::from_raw_mode(0o755))
         .map_err(|e| unsafe_at(&staging_path)(syscall("fchmod", e)))?;
     drop(staging);
@@ -348,6 +373,80 @@ pub(super) fn bootstrap_clone(cfg: &SyncConfig, b: &Bootstrap) -> Result<String,
     )
     .map_err(|e| unsafe_at(&b.dir)(syscall("renameat2", e)))?;
     Ok(b.dir.clone())
+}
+
+/// With pinned signers: bring the staging clone's branch up to date with
+/// its origin and make it whole (`git fetch --unshallow` while it is
+/// shallow; blob-less, so only commits and trees come), verify the fetched
+/// tip with no installed commit (a signed non-merge commit touching the
+/// node's directory must have the tip's directory tree), and only then reset
+/// the staging work tree to it. A refusal leaves the staging clone where it
+/// is, unrenamed, as any bootstrap that fails after its `git clone` does;
+/// the next bootstrap fetches again, so a signed fix pushed meanwhile is
+/// seen.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the bootstrap's own state, passed down once"
+)]
+fn endorse_staging(
+    cfg: &SyncConfig,
+    b: &Bootstrap,
+    git: &ResolvedProgram,
+    keygen: &ResolvedProgram,
+    helper: &CredentialHelper,
+    signers: &signers::Signers,
+    staging: &OwnedFd,
+    staging_path: &str,
+) -> Result<(), SyncError> {
+    let tree = staging.as_fd();
+    let branch = current_branch(git, tree, staging_path)?;
+    let git_dir = open_beneath(tree, ".git", OFlags::RDONLY | OFlags::DIRECTORY).map_err(|e| {
+        SyncError::CloneUnsafe {
+            path: format!("{staging_path}/.git"),
+            problem: open_problem(e, "directory"),
+        }
+    })?;
+    let shallow = match rustix::fs::statat(&git_dir, "shallow", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
+        Err(errno) => {
+            return Err(SyncError::CloneUnsafe {
+                path: format!("{staging_path}/.git/shallow"),
+                problem: Problem::Syscall {
+                    syscall: "fstatat",
+                    errno,
+                },
+            });
+        }
+    };
+    let fetch = fetch_cmd(git, tree, helper)?;
+    let fetch = if shallow {
+        fetch.lit("--unshallow")
+    } else {
+        fetch
+    };
+    fetch
+        .end_of_options()
+        .lit("origin")
+        .arg(&branch)
+        .map_err(ExecError::from)?
+        .capture(&CaptureLimits::default())?
+        .success()?;
+    let fetched = rev_parse(git, tree, staging_path, "FETCH_HEAD^{commit}", "fetched")?;
+    signers::Verifier {
+        git,
+        keygen,
+        tree,
+        helper,
+        signers,
+        dir: &signers::NodeDir::of_policy(&cfg.load.policy_path, &b.dir)?,
+        policy_path: &cfg.load.policy_path,
+    }
+    .verify(None, &fetched)?;
+    reset_cmd(git, tree, helper, &fetched)?
+        .capture(&CaptureLimits::default())?
+        .success()?;
+    Ok(())
 }
 
 /// Whether the staging directory `name` in `parent` already holds a clone

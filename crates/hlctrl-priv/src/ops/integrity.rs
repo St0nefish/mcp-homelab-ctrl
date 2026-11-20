@@ -37,7 +37,9 @@ use crate::policy::load::DEFAULT_POLICY_PATH;
 use crate::proto::role::CallerKind;
 
 use super::Runtime;
-use super::policy::{CONFIG_CREDENTIALS_PATH, CONFIG_DIR_ENV, DEFAULT_CONFIG_DIR};
+use super::policy::{
+    CONFIG_CREDENTIALS_PATH, CONFIG_DIR_ENV, CONFIG_SIGNERS_PATH, DEFAULT_CONFIG_DIR,
+};
 use super::update::{InstalledBinary, REGISTRY_TOKEN_PATH};
 
 /// The helper's state: the baseline store (`crate::baseline::store::BASELINE_DIR`)
@@ -173,6 +175,9 @@ impl HelperFiles {
         set.add(SYSCTL_PATH, Reach::File, false);
         set.add(SSHD_DROPIN_PATH, Reach::File, false);
         set.add(AUTHORIZED_KEYS_PATH, Reach::File, false);
+        // The keys whose signatures endorse a synced policy: readable (they
+        // are public keys), never writable through an op.
+        set.add(CONFIG_SIGNERS_PATH, Reach::File, false);
         // The credentials of the helper's own fetches.
         set.add(REGISTRY_TOKEN_PATH, Reach::File, true);
         set.add(CONFIG_CREDENTIALS_PATH, Reach::File, true);
@@ -300,6 +305,7 @@ mod tests {
         "/opt/hl/bin/anything",
         "/etc/hlctrl/policy.yaml",
         "/etc/hlctrl/other",
+        "/etc/hlctrl/allowed_signers",
         "/var/lib/hlctrl-config/nodes/h1/policy.yaml",
         "/var/lib/hlctrl-config/.git/config",
         "/var/lib/hlctrl-config.bootstrap/x",

@@ -40,7 +40,16 @@
 //!    <installed> <fetched>`: a fetched commit that does not descend from the
 //!    installed one (a rewound or force-pushed branch) is refused
 //!    (`conflict`, reason `not_fast_forward`);
-//! 8. the policy file of the fetched commit is the configured policy path
+//! 8. when the node pins policy signers ([`CONFIG_SIGNERS_PATH`], loaded and
+//!    checked with `ssh-keygen` resolved before step 3; see `signers`): the
+//!    directory of the policy file in the fetched commit must be the one the
+//!    installed commit has, or the one a non-merge commit in
+//!    `installed..fetched` touching it has and that commit must carry a valid
+//!    SSH signature, namespace `git`, from a pinned key. Otherwise the sync
+//!    is refused (`validation_failed`, reason `commit_signature`) with the
+//!    clone and the live policy as they were. An unsafe or empty signers file
+//!    is `denied`, rule `config_signers`;
+//! 9. the policy file of the fetched commit is the configured policy path
 //!    (a `.yaml` or `.yml` file, [`require_yaml_path`]), which
 //!    `git ls-tree <fetched> -- <that path relative to the clone>` must list
 //!    as a regular file: listed as anything else (a symlink, a directory, a
@@ -51,14 +60,14 @@
 //!    its `peer_uid` must be the one the connection's policy names
 //!    ([`SyncError::PeerUidChanged`]), so that a synced policy cannot lock
 //!    the controller out;
-//! 9. only if it passed, `git reset --hard <fetched> --`; then the live file
-//!    is read again as the loader reads it ([`check`]). If that read fails,
-//!    names another file than the validated one, or its digest is not the
-//!    validated blob's (a `.gitattributes` conversion rewrote it on
-//!    checkout), the clone is
-//!    reset back to the installed commit and the sync fails
-//!    ([`SyncError::CheckoutDiffers`]). The returned digest is that of the
-//!    file as read back.
+//! 10. only if it passed, `git reset --hard <fetched> --`; then the live file
+//!     is read again as the loader reads it ([`check`]). If that read fails,
+//!     names another file than the validated one, or its digest is not the
+//!     validated blob's (a `.gitattributes` conversion rewrote it on
+//!     checkout), the clone is
+//!     reset back to the installed commit and the sync fails
+//!     ([`SyncError::CheckoutDiffers`]). The returned digest is that of the
+//!     file as read back.
 //!
 //! A refused policy is an error (`validation_failed`), never a success, and
 //! the work tree and the live policy file are left as they were. This op is
@@ -93,9 +102,11 @@ use crate::proto::types::Kind;
 use crate::server::Dispatcher;
 
 mod bootstrap;
+mod signers;
 pub use bootstrap::{
     Bootstrap, CONFIG_DIR_ENV, CONFIG_URL_ENV, DEFAULT_CONFIG_DIR, NodeName, RepoUrl,
 };
+pub use signers::{CONFIG_SIGNERS_PATH, SignatureRefusal, SignersProblem};
 
 /// The git credentials file `policy.sync` fetches with. Compiled in: no
 /// policy, environment or request names another.
@@ -139,6 +150,9 @@ pub struct SyncConfig {
     /// `credentials` is a symlink: `/` in production, so every directory
     /// above the resolved target is checked. Only this module's tests move it.
     credentials_anchor: String,
+    /// The pinned policy signers: [`CONFIG_SIGNERS_PATH`] in production.
+    /// Absent, fetched commits are installed unsigned.
+    pub signers: String,
     /// The first-time clone, when the unit names a repository
     /// ([`CONFIG_URL_ENV`]): `Err` holds why that configuration is unusable.
     /// `None` leaves a missing clone a [`SyncError::NotAClone`].
@@ -156,6 +170,7 @@ impl SyncConfig {
             check: CheckOpts::default(),
             credentials: CONFIG_CREDENTIALS_PATH.to_string(),
             credentials_anchor: "/".to_string(),
+            signers: CONFIG_SIGNERS_PATH.to_string(),
             bootstrap: None,
             programs,
             lock_wait: SYNC_LOCK_WAIT,
@@ -423,6 +438,36 @@ pub enum SyncError {
         installed: ObjectId,
         fetched: ObjectId,
     },
+    /// The pinned signers file ([`CONFIG_SIGNERS_PATH`]) exists but is
+    /// unsafe, unreadable or holds no key: nothing is fetched or installed.
+    #[error("policy signers file {path} {problem}")]
+    Signers {
+        path: String,
+        problem: SignersProblem,
+    },
+    /// No signature from a pinned key endorses the node's directory in the
+    /// fetched commit; the work tree and the live policy were not touched.
+    #[error(
+        "the fetched commit {fetched} changes {dir} without a valid signature from a key in the node's allowed signers: {refusal}{}",
+        commit.as_ref().map(|c| format!(" (commit {c})")).unwrap_or_default()
+    )]
+    Signature {
+        /// The policy file.
+        path: String,
+        /// The node's directory in the clone.
+        dir: String,
+        /// The installed commit; `None` at a first clone.
+        installed: Option<ObjectId>,
+        fetched: ObjectId,
+        /// The newest commit whose node directory is the fetched one, when
+        /// there is one.
+        commit: Option<ObjectId>,
+        refusal: SignatureRefusal,
+    },
+    /// The scratch memfd that hands a signature to `ssh-keygen` could not be
+    /// made.
+    #[error("policy signature check: {syscall} failed: {errno}")]
+    SignatureScratch { syscall: &'static str, errno: Errno },
     /// A git command failed.
     #[error(transparent)]
     Exec(#[from] ExecError),
@@ -542,6 +587,30 @@ impl From<SyncError> for HelperError {
                 .with("target", path)
                 .with("installed", installed.as_str())
                 .with("fetched", fetched.as_str()),
+            SyncError::Signers { path, .. } => super::denied("config_signers", &path, message),
+            SyncError::Signature {
+                path,
+                dir,
+                installed,
+                fetched,
+                commit,
+                refusal,
+            } => {
+                let mut h = HelperError::new(ErrorKind::ValidationFailed, message)
+                    .with("reason", "commit_signature")
+                    .with("target", path)
+                    .with("dir", dir)
+                    .with("fetched", fetched.as_str())
+                    .with("signature", refusal.as_str());
+                if let Some(installed) = installed {
+                    h = h.with("installed", installed.as_str());
+                }
+                if let Some(commit) = commit {
+                    h = h.with("commit", commit.as_str());
+                }
+                h
+            }
+            SyncError::SignatureScratch { syscall: s, errno } => syscall(s, errno),
             SyncError::Exec(e) => e.into(),
             SyncError::Policy { path, .. } => {
                 HelperError::new(ErrorKind::ValidationFailed, message)
@@ -599,6 +668,13 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     let git = cfg.programs.get(Program::Git)?;
     let mut helper =
         check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
+    // The pinned signers, before anything is fetched: an unsafe file, or a
+    // node without `ssh-keygen`, refuses the sync outright.
+    let signers = signers::load(&cfg.signers, owner)?;
+    let keygen = match &signers {
+        Some(_) => Some(cfg.programs.get(Program::SshKeygen)?),
+        None => None,
+    };
 
     // Held until this function returns: one sync of the clone at a time.
     lock_clone(&clone, &clone_path, cfg.lock_wait)?;
@@ -626,6 +702,20 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
             installed,
             fetched,
         });
+    }
+    // With pinned signers, the node's directory in the fetched commit must
+    // be endorsed by a signature before anything else is read from it.
+    if let (Some(signers), Some(keygen)) = (&signers, keygen) {
+        signers::Verifier {
+            git,
+            keygen,
+            tree,
+            helper: &helper,
+            signers,
+            dir: &signers::NodeDir::of_policy(&cfg.load.policy_path, &clone_path)?,
+            policy_path: &cfg.load.policy_path,
+        }
+        .verify(Some(&installed), &fetched)?;
     }
 
     // Validate the fetched policy before the work tree is touched: a refused

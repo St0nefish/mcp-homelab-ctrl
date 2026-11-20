@@ -126,6 +126,28 @@ pub(crate) fn git_fixture_io(
     out.stdout
 }
 
+/// Make an unencrypted Ed25519 key pair `<path>` and `<path>.pub` with the
+/// `ssh-keygen` at `keygen`, for a test that signs fixture commits; panics
+/// with its stderr on failure. Not an operation's child.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test fixture builder, not an operation's child"
+)]
+pub(crate) fn ssh_keygen_fixture(keygen: &str, path: &std::path::Path) {
+    let out = std::process::Command::new(keygen)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f"])
+        .arg(path)
+        .output()
+        .expect("run ssh-keygen");
+    assert!(
+        out.status.success(),
+        "ssh-keygen: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A started child the test holds; dropping it kills the group and reaps.
 pub(crate) struct Held(Running);
 

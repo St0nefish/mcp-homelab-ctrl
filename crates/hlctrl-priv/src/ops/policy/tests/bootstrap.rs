@@ -356,3 +356,128 @@ fn a_bootstrap_from_a_repository_with_only_policy_toml_is_refused() {
         GOOD2
     );
 }
+
+// ---------------------------------------------------------------------------
+// With pinned policy signers
+// ---------------------------------------------------------------------------
+
+/// Commit `policy` as node1's file in the bootstrap origin, signed with
+/// `key` when there is one.
+fn boot_commit_signed(fx: &Fx, policy: &str, key: Option<&Path>) {
+    let seed = fx.path("bootseed");
+    std::fs::write(seed.join("nodes/node1/policy.yaml"), policy).unwrap();
+    git(&seed, &["add", "."]);
+    super::signed::commit_in(&seed, key, "policy");
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            fx.path("boot.git").to_str().unwrap(),
+            "HEAD:refs/heads/master",
+        ],
+    );
+}
+
+/// The first clone is made whole and its tip verified with no installed
+/// commit: a signed commit that touched the node's directory, under an
+/// unsigned one that did not, endorses it.
+#[test]
+fn a_bootstrap_with_pinned_signers_installs_a_signed_tip() {
+    let Some(fx) = Fx::new() else { return };
+    let Some(k) = super::signed::keys(&fx) else {
+        return;
+    };
+    super::signed::pin(&fx, &[&k.k1]);
+    let url = boot_origin(&fx, GOOD);
+    boot_commit_signed(&fx, GOOD2, Some(&k.k1));
+    std::fs::write(fx.path("bootseed/changelog/later.md"), "y").unwrap();
+    boot_commit_signed(&fx, GOOD2, None);
+    let cfg = boot_config(&fx, &url);
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
+    let dir = fx.path("boot");
+    // Deepened: the whole history is there to check, still sparse.
+    assert!(!dir.join(".git/shallow").exists());
+    assert!(!dir.join("nodes/node2").exists());
+    assert!(!fx.path("boot.bootstrap").exists());
+    // Later syncs check against the installed commit as usual.
+    boot_commit_signed(&fx, GOOD, None);
+    let e = sync(&cfg, UID).unwrap_err();
+    assert!(matches!(e, SyncError::Signature { .. }), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("nodes/node1/policy.yaml")).unwrap(),
+        GOOD2
+    );
+}
+
+/// An unsigned first policy is refused: nothing is renamed into place, the
+/// staging clone stays as after any failure past `git clone`, and once a
+/// signed commit is pushed the next bootstrap fetches it and finishes.
+#[test]
+fn a_bootstrap_with_pinned_signers_refuses_an_unsigned_tip_until_one_is_signed() {
+    let Some(fx) = Fx::new() else { return };
+    let Some(k) = super::signed::keys(&fx) else {
+        return;
+    };
+    super::signed::pin(&fx, &[&k.k1]);
+    let url = boot_origin(&fx, GOOD);
+    let cfg = boot_config(&fx, &url);
+    let e = sync(&cfg, UID).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            SyncError::Signature {
+                installed: None,
+                refusal: SignatureRefusal::Unsigned,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    let h = HelperError::from(e);
+    assert_eq!(h.data["reason"], "commit_signature");
+    assert!(h.data.get("installed").is_none(), "{:?}", h.data);
+    assert!(!fx.path("boot").exists());
+    assert!(fx.path("boot.bootstrap/.git").exists());
+
+    // Signed by a key the node does not pin: still refused.
+    boot_commit_signed(&fx, GOOD2, Some(&k.k2));
+    let e = sync(&cfg, UID).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            SyncError::Signature {
+                refusal: SignatureRefusal::UnknownKey,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert!(!fx.path("boot").exists());
+
+    let fixed = format!("{GOOD2}# signed\n");
+    boot_commit_signed(&fx, &fixed, Some(&k.k1));
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(&fixed));
+    assert!(fx.path("boot/.git").exists());
+    assert!(!fx.path("boot.bootstrap").exists());
+}
+
+#[test]
+fn a_bootstrap_with_pinned_signers_needs_ssh_keygen_before_it_clones() {
+    let Some(fx) = Fx::new() else { return };
+    let Some(k) = super::signed::keys(&fx) else {
+        return;
+    };
+    super::signed::pin(&fx, &[&k.k1]);
+    let url = boot_origin(&fx, GOOD);
+    let mut cfg = boot_config(&fx, &url);
+    cfg.programs = Arc::new(Programs::for_tests(
+        Platform::Debian,
+        &[(Program::Git, GIT)],
+    ));
+    let h = HelperError::from(sync(&cfg, UID).unwrap_err());
+    assert_eq!(h.kind, ErrorKind::Unavailable);
+    assert_eq!(h.data["feature"], "ssh-keygen");
+    assert!(!fx.path("boot.bootstrap").exists());
+    assert!(!fx.path("boot").exists());
+}
