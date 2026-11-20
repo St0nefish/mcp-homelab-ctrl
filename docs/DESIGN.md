@@ -308,7 +308,8 @@ On every managed node:
   publishes (`HLCTRL_SIGNING_KEY`) and, when configured, opens a bump PR on a NixOS
   configuration repo (`NIX_CONFIG_REPO`). Because the pinned
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
-  access to the configuration in the state repo. At startup, after the policy reconcile, the server updates each
+  access to the configuration in the state repo; on a node that pins signing keys
+  (`/etc/hlctrl/allowed_signers`, §11) it is as pinned as those keys. At startup, after the policy reconcile, the server updates each
   helper that is older than its own version, so a server release brings its nodes with it;
   a node whose policy has no `update` section has not opted in and is skipped, as is a
   helper that predates `helper.update` (bootstrapped with `update-binary.sh`). Results are
@@ -1933,7 +1934,9 @@ The MCP server and the CLI are backed by one git repo, never used directly:
   - **`server.yaml`** — the server's policy and its optional `loki` section
     (TOOLS.md §Configuration).
   - **`nodes/<host>/policy.yaml`** — each node helper's policy, delivered to the
-    node by `policy.sync` (§3.1).
+    node by `policy.sync` (§3.1). Where the node pins signing keys, the commits
+    that change `nodes/<host>/` are signed by the admin (below, and `docs/setup.md`
+    Stage 1).
   - **`inventory/nodes.yaml`** — read by `hlctrl-core` (`Config::inventory_path`).
   - **`hlctrl_key.pub`** and **`ansible/inventory/`** — the controller's public
     key and the Ansible inventory of `packaging/` (`packaging/README.md`).
@@ -2018,7 +2021,17 @@ refused at startup by the server and the CLI, naming their replacements
 Each node's clone is the opposite: shallow (`--depth 1`), sparse, restricted to
 `nodes/<host>/`, fetched with a read-only credential and created (when
 `HLCTRL_CONFIG_URL` names the repo and none exists) and updated only by the
-helper's `policy.sync`. The standalone `hlctrl` CLI manages its own clone instead
+helper's `policy.sync`. A node can also pin SSH signing keys
+(`/etc/hlctrl/allowed_signers`, installed by the node's provisioning, never written by the
+helper): `policy.sync` then installs a fetched commit only if its `nodes/<host>/` tree
+equals the installed one or the tree of a non-merge commit in `installed..fetched` that
+touches `nodes/<host>/` and is signed by a pinned key, so a push by anyone but the holder of
+a pinned key does not change a node's policy, whatever Gitea holds. The controller's own
+`changes/` and `baseline/` commits are unsigned and pass because they change nothing under
+`nodes/<host>/`. A refusal (`validation_failed`, reason `commit_signature`) binds both
+roles and is cleared by pushing a commit that touches `nodes/<host>/`, signed by a pinned
+key; a node with no file does not verify
+(`docs/decisions/signed-node-policy.md`). The standalone `hlctrl` CLI manages its own clone instead
 (`hlctrl_core::state::sync`), outside any project checkout, so nothing edits the
 files by hand; the CLI reads the inventory and `server.yaml` from it.
 

@@ -84,7 +84,9 @@ policing a caller:
    and sanoid directory trust; and the helper's own files, which no file op changes for any
    caller, the admin's absolute form included (rule `helper_integrity`, `ops::integrity`): its
    binary and install directory (the `helper.update` staging area), the policy file and
-   directory (the `update.public_key` with it), the config clone, `/var/lib/hlctrl-priv`,
+   directory (the `update.public_key` with it), the node's pinned `allowed_signers` file
+   (`/etc/hlctrl/allowed_signers`, against which `policy.sync` verifies signed commits), the
+   config clone, `/var/lib/hlctrl-priv`,
    the packaged units, socket, tmpfiles entry and sshd drop-in, the `hlctrl` login's
    `authorized_keys`, and the helper's credentials, plus any directory above them. Reads stay
    allowed except the credentials. The config repo and `helper.update` are the channels.

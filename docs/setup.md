@@ -547,6 +547,62 @@ startup, the message naming the replacement: `HL_STATE_REPO`, `HL_STATE_URL`, `H
 `HL_CHANGELOG_BRANCH`, `HL_STATE_TOKEN`, `HL_STATE_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_REPO` and
 `HL_CHANGELOG_BRANCH`. Keep them out of the environment.
 
+**Signing node policy (optional, HUMAN).** Without it, anyone who can push to `homelab-state`
+(a stolen token, a compromised Gitea) can change what every node's root helper permits, because
+`policy.sync` installs any valid policy that fast-forwards. A node that pins SSH signing keys
+installs a change under `nodes/<host>/` only when a pinned key signed it. The rule binds both
+callers (it is a floor of the helper, not a per-role rule), and the owner needs neither a
+node-policy edit nor ssh to a node to satisfy it. Per admin who pushes configuration:
+
+```bash
+# A signing key, separate from any login key. Ed25519.
+ssh-keygen -t ed25519 -f ~/.ssh/hlctrl_policy_signing -C "homelab-state policy signing"
+
+# In the clone of homelab-state, or globally for the admin:
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/hlctrl_policy_signing.pub
+git config commit.gpgsign true
+```
+
+Every commit that touches `nodes/<host>/` is then signed when made. Commits elsewhere (the
+server's and the CLI's own `changes/` and `baseline/` commits) stay unsigned and are accepted,
+since they change nothing under `nodes/<host>/`. A signature endorses the whole `nodes/<host>/`
+directory as it is in that commit, not only the lines the commit changed: read what is
+in the tree before signing on top of someone else's commit.
+
+Each node's pin is `/etc/hlctrl/allowed_signers`, one line per accepted key, in OpenSSH
+`allowed_signers` format with the `git` namespace:
+
+```text
+admin namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... homelab-state policy signing
+```
+
+The first field is a principal name of your choosing; the key is the contents of the `.pub`
+file. Install it with the Ansible role (`hlctrl_priv_policy_signers`, a list of such lines) or
+the NixOS module (`policySigners`), in policy-repo mode (Stage 2.1). The file must be
+root-owned and not group- or other-writable; one that is empty or unsafe makes every
+`policy.sync` on that node answer `denied` (rule `config_signers`), and a node with no file
+does not verify. The helper never writes the file. A node needs `ssh-keygen`
+(OpenSSH client); the role and the module install it.
+
+- **A refusal.** `policy.sync` answers `validation_failed`, reason `commit_signature`, when
+  the fetched `nodes/<host>/` is not signed by a pinned key; the live policy stays as it
+  was. Push a commit that touches `nodes/<host>/`, signed by a pinned key, on top of the
+  branch. An unsigned commit already in the history does not need removing.
+- **Rotation.** Add the new key's line next to the old one on every node and redeploy, start
+  signing with the new key, and when every node has synced a commit signed by it, remove the
+  old line and redeploy. While both are listed, either signs.
+- **Lost or compromised key.** Redeploy the file without that key (and with the replacement)
+  through Ansible or Nix; that needs the node's provisioning and no repo (the Ansible role
+  replaces the whole file, so the list is the full pin). Then push a signed commit under
+  `nodes/<host>/`. To turn verification off instead, remove the file: on NixOS drop
+  `policySigners`; on an Ansible node an empty list does not remove an installed file, so
+  delete `/etc/hlctrl/allowed_signers` as root.
+- **Merging pull requests.** A squash merge made by Gitea creates a commit that is not signed
+  by a pinned key, so its `nodes/<host>/` change is refused. Merge without squash (the pull
+  request's own signed commits are what the node checks), or sign what lands on the branch.
+  This flow is unconfirmed against the deployed repo.
+
 Gate: `git clone` of the repo works from the controller; `inventory/nodes.yaml` parses as
 YAML and `nodes/node1/policy.yaml` exists.
 
@@ -628,7 +684,9 @@ Re-install the file by hand after a change, or use the policy-repo mode of the A
 (`services.hlctrl-priv.policyRepoUrl`): the node then keeps a shallow, sparse clone of
 `homelab-state` (only `nodes/<host>/`), fetched with a **read-only** token the operator places
 on the node, and the helper updates it on `policy.sync`
-([`../packaging/README.md`](../packaging/README.md)). The Ansible role refuses
+([`../packaging/README.md`](../packaging/README.md)). In that mode a node can also pin signing
+keys, so that `policy.sync` installs only commits a pinned key signed
+(`hlctrl_priv_policy_signers` or `policySigners`; Stage 1, *Signing node policy*). The Ansible role refuses
 `hlctrl_priv_config_repo_url` / `hlctrl_priv_config_git_credentials`, and the NixOS option
 `configRepoUrl` fails evaluation, each naming the replacement.
 
