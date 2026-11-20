@@ -206,6 +206,70 @@ async fn a_grant_classifies_only_paths_of_its_own_projects() {
     assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
 }
 
+/// A grant's path query whose projects cannot be enumerated fails: it is
+/// never answered `none` ("outside every project this caller may see").
+#[tokio::test]
+async fn a_grant_path_query_whose_projects_cannot_be_read_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hlctrl_priv::proto::docker_ops::{ComposeDiscover, DiscoverResult};
+    use hlctrl_priv::proto::error::HelperError;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let apps = lab.apps().display().to_string();
+    // The grant's enumeration fails; a later read would find nothing, so an
+    // enumeration failure read as "no projects" would answer `none`.
+    let calls = AtomicUsize::new(0);
+    lab.h.on::<ComposeDiscover, _>(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(HelperError::internal("discover failed (test)"))
+        } else {
+            Ok(DiscoverResult {
+                projects: Vec::new(),
+                skipped: Vec::new(),
+            })
+        }
+    });
+    let Json(out) = principal::scope(
+        media_grant(&["service.which"]),
+        server.homelab_which(args(
+            json!({"service": format!("{apps}/media/data"), "node": "box4"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_some(), "{out}");
+    assert!(out.to_string().contains("discover failed"), "{out}");
+    assert!(out.get("paths").is_none(), "{out}");
+}
+
+/// An operator's path query whose dataset lookup fails is the error, never
+/// a kind read off the stat alone.
+#[tokio::test]
+async fn an_operator_path_query_whose_dataset_lookup_fails_is_an_error() {
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::zfs_ops::ZfsResolvePath;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let apps = lab.apps().display().to_string();
+    lab.h.on::<ZfsResolvePath, _>(|_| {
+        Err(HelperError::new(
+            ErrorKind::Internal,
+            "resolve failed (test)",
+        ))
+    });
+    let Json(out) = server
+        .homelab_which(args(
+            json!({"service": format!("{apps}/media/data"), "node": "box4"}),
+        ))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_some(), "{out}");
+    assert!(!out.to_string().contains("\"directory\""), "{out}");
+}
+
 #[tokio::test]
 async fn describe_serves_each_kind_to_the_operator_without_secrets() {
     let Some(lab) = Lab::new() else { return };

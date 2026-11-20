@@ -1364,11 +1364,19 @@ than by hand: each is one call that plans every step first and then runs them in
   usual next calls need no further exploration; they are listed in `next`.
 - **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
   path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
-  `dataset` (a dataset's mountpoint), `directory`, `file` or `none`; the project whose
-  directory holds it and the path relative to it; every service bind it is, lies inside
-  or contains (`relation` `same`, `inside`, `contains`: removing it removes that
-  service's data); and its dataset. A tenant gets an answer only for paths of its own
-  projects; anything else is `none`.
+  `dataset` (a dataset's mountpoint), `subvolume` (a btrfs subvolume), `directory`,
+  `file` or `none`; the project whose directory holds it and the path relative to it;
+  every service bind it is, lies inside or contains (`relation` `same`, `inside`,
+  `contains`: removing it removes that service's data); and its dataset. A tenant gets
+  an answer only for paths of its own projects; anything else is `none`.
+- **A storage answer is never a guess.** `directory` means the dataset or subvolume
+  lookup ran and said no. When a lookup fails, the storage is unknown, not `directory`:
+  `homelab_which` and `homelab_service_list` give `storage: null` with
+  `storage_error`; a path query fails the call for the admin, and for a tenant whose
+  lookup was refused it is `none` with a note. A directory beneath none of the node's
+  policy roots is `none` with `exists: true` on a ZFS or btrfs node (its storage cannot
+  be looked up there). Treat unknown storage as possibly a dataset or subvolume before
+  removing anything.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
   each with the other services that share it, plus its `references`, `data` and

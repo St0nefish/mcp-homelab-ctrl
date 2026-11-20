@@ -1335,10 +1335,14 @@ make before any destructive operation on a path.
 
   `storage` is `dataset` (a ZFS dataset is mounted at the directory),
   `subvolume` (a btrfs subvolume) or `directory`; `dataset` is the dataset the
-  directory lives in (ZFS nodes; `null` elsewhere). On a ZFS node whose
-  dataset lookup the helper refused or failed (for instance a block entry in
-  the node policy), `storage` and `dataset` are `null` (unknown, never
-  `directory`) and `storage_error` says why; the field is absent otherwise.
+  directory lives in (ZFS nodes; `null` elsewhere). When the storage lookup
+  fails, for either caller: on a ZFS node the helper refused or failed the
+  dataset lookup, or named the dataset without its mount point; on a btrfs
+  node it refused or failed the subvolume lookup. `storage` is then `null`
+  (unknown, never `directory`) and `storage_error` says why; `dataset` is
+  `null`, or the dataset with `mountpoint: null` when only the mount point is
+  unknown. `storage_error` is absent otherwise. An unreachable node fails the
+  read instead.
   A service's `state` is
   its container's, or `absent`; `drift` is `current`, `stale` (an `up` would
   recreate it), `not_created` or `null` when it could not be read;
@@ -1369,21 +1373,43 @@ make before any destructive operation on a path.
 
   `kind` is `project` (a project's directory), `service_dir` (a directory a
   service binds, or inside one), `dataset` (a dataset's mountpoint),
-  `directory`, `file` or `none` (nothing there, or nothing the caller may
-  see). `bindings` are the service binds the path is (`same`), lies inside
-  (`inside`) or contains (`contains`: removing the path removes that
+  `subvolume` (a btrfs subvolume), `directory` (any other directory: its
+  storage was looked up and it is neither), `file` or `none` (nothing there,
+  nothing the caller may see, or a directory whose storage could not be
+  looked up: then `exists` is `true` and `notes` say why). The first that
+  applies wins, in that order; a `project` or `service_dir` that is also a
+  dataset's mountpoint or a subvolume keeps its `dataset` and says so in
+  `notes` (`the path is a dataset's mountpoint`, `the path is a btrfs
+  subvolume`). `bindings` are the service binds the path is (`same`), lies
+  inside (`inside`) or contains (`contains`: removing the path removes that
   service's data); `notes` say so in words. `exists` is `null` when the path
-  could not be read. When the dataset lookup of an existing path failed, `notes`
-  carries `the dataset could not be resolved: <why>` and `dataset` is `null`.
-  A path beneath none of the node's policy roots is
-  stat'ed for an operator and has no dataset. A grant classifies a path only
-  within the projects it covers on each node (a `project` or `root` rule);
-  anything else is `none` with no project, bind or dataset, and nothing is
-  asked about it.
+  could not be read.
+
+  A lookup that fails is never turned into an answer about storage. For an
+  operator (admin), a failed stat (other than nothing there), a failed or
+  incomplete dataset or subvolume lookup, and a project in scope that cannot
+  be read each fail the call with that error. For a grant (tenant), the
+  helper's refusal (`denied`) of the stat leaves `exists: null` and kind
+  `none` with `the path could not be read: <why>`; its refusal of the
+  dataset or subvolume lookup adds `the dataset could not be resolved: <why>`
+  (or `whether the path is a btrfs subvolume could not be read: <why>`),
+  leaves `dataset` `null`, and makes a directory `none` (a `project`,
+  `service_dir` or `file` keeps its kind, which says nothing about storage);
+  any other failure fails a grant's call too. A path beneath none of the
+  node's policy roots is stat'ed for an operator, but the helper looks a
+  dataset or subvolume up beneath a policy root only, so on a ZFS or btrfs
+  node such a directory is `none` with `exists: true` and the notes `the path
+  is beneath none of the node's policy roots` and `whether the path is a
+  dataset's mountpoint or a btrfs subvolume is unknown: ...`, never
+  `directory`. A grant classifies a path only within the projects it covers
+  on each node (a `project` or `root` rule); anything else is `none` with no
+  project, bind or dataset, and nothing is asked about it. A node whose
+  projects a grant's call cannot enumerate fails the call (`unreachable`
+  skips it, as above); it is never answered `none`.
 - **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
   same core functions, default rule, argument rules and `-o json` body. The
   table form prints the container rows (none for a path), then each project
-  (with a `storage error:` line when the dataset lookup failed) or path as
+  (with a `storage error:` line when the storage lookup failed) or path as
   indented lines.
 
 ### `homelab_describe`
@@ -7624,22 +7650,24 @@ read-only. Grantable on a project rule; a grant reads its own projects.
 **Arguments:** `project`; `node?`.
 
 **Result:** `node`, `project`, `project_dir`, `storage` (the project's:
-`dataset`, `subvolume`, `directory`; `null` when its dataset lookup failed),
-`render_error` (when the project does
+`dataset`, `subvolume`, `directory`; `null` when its storage lookup failed,
+never `directory`), `storage_error` (why that lookup failed, as in
+`homelab_which`; absent otherwise), `render_error` (when the project does
 not render), `services: [{name, state (running, exited, ... or absent
 without a container), containers, image, ports, networks, mounts,
 healthcheck, drift (current, stale, not_created), temporary, data: [{source,
 relative_path, target, read_only, storage, dataset}]}]` (a service's
 `data` are its binds beneath the project directory, each with its storage
 and the dataset mounted there; a `storage` of `null` means the kind is
-unknown, either a lookup the caller may not make or one that failed. The
-project-level `storage_error` of `homelab_which` is set only when the
-project directory's own lookup failed; no reason is given per data
-directory) and `next` (suggested calls, those of tools
-the caller may call).
+unknown: the path is absent, a lookup the caller may not make, or one that
+failed, never shown as `directory`. The project-level `storage_error` is set
+only when the project directory's own lookup failed; no reason is given per
+data directory) and `next` (suggested calls, those of tools the caller may
+call). The same for both callers; an unreachable node fails the call.
 
 **CLI:** `hlctrl service-list <project> [--node N]`; `-o json` prints the
-result.
+result. The table form shows the project's storage as `unknown` with a
+`storage error:` line when its lookup failed.
 
 ### `homelab_service_remove`
 

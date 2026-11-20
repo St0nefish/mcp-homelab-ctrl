@@ -83,10 +83,13 @@ impl BtrfsManager {
 /// and a path beneath it), from the node policy's roots.
 ///
 /// The controller's guard still runs first, as an early error under
-/// [`Operation::Enumerate`]: a denied mount or path is skipped, never an
-/// error, and costs no call. The helper applies the node's own path policy
-/// again; a mount or path it refuses (`denied`), or one that lies beneath no
-/// policy root, is skipped the same way. Every other failure is wrapped with
+/// [`Operation::Enumerate`]: for the enumerations (`filesystem_usage`,
+/// `list_subvolumes`) a denied mount or path is skipped, never an error, and
+/// costs no call. The helper applies the node's own path policy again; a
+/// mount or path it refuses (`denied`), or one that lies beneath no policy
+/// root, is skipped the same way. `subvolume_show` answers about one path,
+/// so for it each of those is an error instead (a skip would read as "not a
+/// subvolume"). Every other failure is wrapped with
 /// [`FsError::btrfs_call`], which keeps the cause's class — a node that is
 /// down is still `unreachable`.
 ///
@@ -200,28 +203,34 @@ impl BtrfsExtras for BtrfsManager {
     }
 
     /// `btrfs.subvolume_show` — the key/value block for one subvolume, or
-    /// `None` when `path` is not a subvolume. A denied path is skipped
-    /// (`Ok(None)`), never an error.
+    /// `None` only when the helper says `path` is not a subvolume. Unlike
+    /// the enumerations, a path that cannot be asked about is an error, not
+    /// skipped: a denied path (by the controller's guard, no call made, or
+    /// by the helper) is [`FsError::Denied`] or the helper's `denied`, and a
+    /// path beneath no policy root is [`FsError::Denied`], so `None` never
+    /// stands for "could not tell".
     async fn subvolume_show(&self, path: &str) -> Result<Option<SubvolumeInfo>, FsError> {
         let path_norm = NormPath::parse(path)?;
         if !self.guard.permits_path(&path_norm, Operation::Enumerate)? {
-            return Ok(None);
+            return Err(FsError::Denied(format!(
+                "{path_norm} is not reachable under this node's filesystem rules"
+            )));
         }
         let context = format!("show subvolume {path}");
         let client = self.helper();
         let Some(path) = self.path_ref(&client, &path_norm, &context).await? else {
-            return Ok(None);
+            return Err(FsError::Denied(format!(
+                "{path_norm} lies beneath none of the node's policy roots"
+            )));
         };
-        skip_denied(
-            client
-                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                    path,
-                    role: self.role(),
-                })
-                .await,
-        )
-        .map(|info| info.flatten().map(Into::into))
-        .map_err(|e| FsError::btrfs_call(context, e))
+        client
+            .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+                path,
+                role: self.role(),
+            })
+            .await
+            .map(|info| info.map(Into::into))
+            .map_err(|e| FsError::btrfs_call(context, e))
     }
 }
 
@@ -646,14 +655,41 @@ mod tests {
             );
         }
 
+        /// A denied path is an error, never `None` ("not a subvolume"), and
+        /// never reaches the node.
         #[tokio::test]
-        async fn subvolume_show_denied_path_skips_without_a_call() {
+        async fn subvolume_show_of_a_denied_path_is_an_error_without_a_call() {
             let h = helper();
-            let result = mgr_on(&h).subvolume_show("/data/blocked/x").await.unwrap();
-            assert!(result.is_none());
+            let e = mgr_on(&h)
+                .subvolume_show("/data/blocked/x")
+                .await
+                .unwrap_err();
+            assert!(matches!(e, FsError::Denied(_)), "{e:?}");
             assert!(
                 h.methods().is_empty(),
                 "a denied path must never reach the node"
+            );
+        }
+
+        /// A path under no policy root cannot be asked about: an error, not
+        /// "not a subvolume".
+        #[tokio::test]
+        async fn subvolume_show_of_a_path_under_no_root_is_an_error() {
+            let h = helper();
+            let e = mgr_on(&h).subvolume_show("/srv/x").await.unwrap_err();
+            assert!(matches!(e, FsError::Denied(_)), "{e:?}");
+            assert!(h.methods().is_empty());
+        }
+
+        /// The helper's refusal is an error that keeps its class, not `None`.
+        #[tokio::test]
+        async fn subvolume_show_refused_by_the_node_is_an_error() {
+            let h = helper();
+            h.on::<BtrfsSubvolumeShow, _>(|_p: BtrfsSubvolumeShowParams| Err(denied()));
+            let e = mgr_on(&h).subvolume_show("/data/app").await.unwrap_err();
+            assert!(
+                matches!(HlError::from(e), HlError::Denied { .. }),
+                "a refusal keeps its class"
             );
         }
 

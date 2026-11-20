@@ -204,14 +204,17 @@ pub struct ProjectDetail {
     /// The project's `.env` (absolute) when it has one.
     pub env_file: Option<String>,
     /// How the project directory is kept; `None` when it has no directory
-    /// or when the dataset lookup failed on a ZFS node (see
-    /// `storage_error`), which is not the same as a plain directory.
+    /// or when its storage lookup (the dataset on a ZFS node, the subvolume
+    /// on a btrfs node) failed (see `storage_error`), which is not the same
+    /// as a plain directory.
     pub storage: Option<StorageKind>,
-    /// The dataset the project directory lives in (ZFS nodes).
+    /// The dataset the project directory lives in (ZFS nodes). When the
+    /// lookup named the dataset but not its mount point, it is the dataset
+    /// with `mountpoint: null`, and `storage_error` says so.
     pub dataset: Option<DatasetRef>,
-    /// Why the dataset lookup failed (the helper refused or failed it, for
-    /// instance a block entry in the node policy); `storage` is then `None`
-    /// and `dataset` empty because they are unknown.
+    /// Why the storage lookup failed (the helper refused or failed it, or
+    /// named a dataset without its mount point); `storage` is then `None`
+    /// because it is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_error: Option<String>,
     /// Why compose did not render the project; the services are then those
@@ -236,7 +239,8 @@ pub struct DataDir {
     pub target: String,
     pub read_only: bool,
     /// How it is kept: its own dataset, a subvolume, or a directory; `None`
-    /// when it does not exist (yet) or could not be read.
+    /// when it does not exist (yet), could not be read, or its storage
+    /// lookup failed (never `directory` for a failed lookup).
     pub storage: Option<StorageKind>,
     /// The dataset mounted at it (`storage: dataset`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,7 +265,12 @@ pub struct ServiceList {
     pub node: String,
     pub project: String,
     pub project_dir: Option<String>,
+    /// As [`ProjectDetail::storage`].
     pub storage: Option<StorageKind>,
+    /// As [`ProjectDetail::storage_error`]: why the project directory's
+    /// storage lookup failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_error: Option<String>,
     pub services: Vec<ServiceRow>,
@@ -278,11 +287,15 @@ pub enum PathKind {
     ServiceDir,
     /// A dataset's mountpoint.
     Dataset,
-    /// Any other directory.
+    /// A btrfs subvolume.
+    Subvolume,
+    /// Any other directory: its storage was looked up and it is neither a
+    /// dataset's mountpoint nor a subvolume.
     Directory,
     /// A file (or a symlink, or another non-directory).
     File,
-    /// Nothing there, or nothing the caller may see.
+    /// Nothing there, nothing the caller may see, or a directory whose
+    /// storage could not be looked up (`exists: true`, and a note says why).
     None,
 }
 
@@ -465,18 +478,40 @@ struct Facts {
     drift: Option<BTreeMap<String, String>>,
     storage: Option<StorageKind>,
     dataset: Option<DatasetRef>,
-    /// The non-transport failure of the dataset lookup, when there was one.
+    /// The non-transport failure of the storage lookup (dataset or
+    /// subvolume), when there was one.
     storage_error: Option<String>,
 }
 
 /// The outcome of [`Explore::dataset_of`]: the dataset when the helper named
-/// one, and the failure when it refused or failed the lookup. Neither set
-/// means the path is on no dataset (or the node is not ZFS).
+/// one, and the failure when it refused or failed the lookup, or named a
+/// dataset without its mount point (whether the path is its mountpoint is
+/// then unknown). Neither set means the path is on no dataset (or the node
+/// is not ZFS).
 struct DatasetLookup {
     dataset: Option<DatasetRef>,
-    /// The helper's refusal or failure, rendered with `{e}`; transport
-    /// failures are errors of the call instead.
-    error: Option<String>,
+    /// The helper's refusal or failure, kept whole; transport failures are
+    /// errors of the call instead.
+    error: Option<HlError>,
+}
+
+/// The error of a `zfs.resolve_path` reply that names `dataset` as holding
+/// `path` but gives no mount point for it: whether `path` is the dataset's
+/// mountpoint cannot be told, so it is neither "the dataset" nor "a
+/// directory inside it".
+pub(crate) fn mountpoint_unknown(node: &str, dataset: &str, path: &str) -> HlError {
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(hlctrl_priv::proto::HelperError::internal(format!(
+            "the mount point of dataset {dataset} (which holds {path}) could not be determined: \
+             the node's mount table names none for it"
+        ))),
+    }
+}
+
+/// Whether `e` is the helper's refusal (`denied`).
+fn is_denied(e: &HlError) -> bool {
+    matches!(e, HlError::Denied { .. })
 }
 
 /// What one pass of [`Explore::data_dirs`] reads a node with: the node's
@@ -576,10 +611,24 @@ impl Explore<'_> {
         }
     }
 
+    /// Whether `r` is a btrfs subvolume, as `role`: `Ok(false)` only when the
+    /// helper positively says it is not one. Any failure (a refusal, a path
+    /// gone) is the error, never "not a subvolume".
+    async fn subvolume_of(&self, client: &PrivClient, r: &PathRef, role: Role) -> Result<bool> {
+        Ok(client
+            .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+                path: r.clone(),
+                role,
+            })
+            .await?
+            .is_some())
+    }
+
     /// The dataset `r` lives in, as `role`; none off ZFS or when the helper
     /// says there is none. A helper refusal or failure (a block entry, an
-    /// internal error) is carried in [`DatasetLookup::error`], never read as
-    /// "no dataset".
+    /// internal error), and a reply that names the dataset without its mount
+    /// point, are carried in [`DatasetLookup::error`], never read as "no
+    /// dataset" or "a directory inside it".
     async fn dataset_of(
         &self,
         node: &str,
@@ -601,22 +650,29 @@ impl Explore<'_> {
             })
             .await
         {
-            Ok(res) => Ok(DatasetLookup {
-                dataset: res.dataset.map(|d| {
-                    let relative_path = res.mountpoint.as_deref().and_then(|m| relative_to(m, abs));
-                    DatasetRef {
-                        name: d.to_string(),
-                        is_root: res.mountpoint.as_deref() == Some(abs),
-                        mountpoint: res.mountpoint,
-                        relative_path,
-                    }
-                }),
-                error: None,
-            }),
+            Ok(res) => {
+                let error = match (&res.dataset, &res.mountpoint) {
+                    (Some(d), None) => Some(mountpoint_unknown(node, &d.to_string(), abs)),
+                    _ => None,
+                };
+                Ok(DatasetLookup {
+                    dataset: res.dataset.map(|d| {
+                        let relative_path =
+                            res.mountpoint.as_deref().and_then(|m| relative_to(m, abs));
+                        DatasetRef {
+                            name: d.to_string(),
+                            is_root: res.mountpoint.as_deref() == Some(abs),
+                            mountpoint: res.mountpoint,
+                            relative_path,
+                        }
+                    }),
+                    error,
+                })
+            }
             Err(e) if is_transport(&e) => Err(e),
             Err(e) => Ok(DatasetLookup {
                 dataset: None,
-                error: Some(e.to_string()),
+                error: Some(e),
             }),
         }
     }
@@ -643,35 +699,32 @@ impl Explore<'_> {
                     .stat(&reads.client, r.clone().into(), reads.role.clone())
                     .await
                 {
-                    Ok(Some(Kind::Dir)) => {
-                        let lookup = self
-                            .dataset_of(reads.node, &reads.client, &r, src, reads.role.clone())
-                            .await?;
-                        match (reads.filesystem, lookup) {
-                            (
-                                Filesystem::Zfs,
+                    // A failed lookup is unknown (`None`), never a directory;
+                    // the error text is not carried per data directory.
+                    Ok(Some(Kind::Dir)) => match reads.filesystem {
+                        Filesystem::Zfs => {
+                            let lookup = self
+                                .dataset_of(reads.node, &reads.client, &r, src, reads.role.clone())
+                                .await?;
+                            match lookup {
+                                DatasetLookup { error: Some(_), .. } => (None, None),
                                 DatasetLookup {
                                     dataset: Some(d), ..
-                                },
-                            ) if d.is_root => (Some(StorageKind::Dataset), Some(d.name)),
-                            // A failed lookup is unknown, not a directory; the
-                            // error text is not carried per data directory.
-                            (Filesystem::Zfs, DatasetLookup { error: Some(_), .. }) => (None, None),
-                            (Filesystem::Btrfs, _) => match reads
-                                .client
-                                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                                    path: r.clone(),
-                                    role: reads.role.clone(),
-                                })
-                                .await
-                            {
-                                Ok(Some(_)) => (Some(StorageKind::Subvolume), None),
-                                Err(e) if is_transport(&e) => return Err(e),
+                                } if d.is_root => (Some(StorageKind::Dataset), Some(d.name)),
                                 _ => (Some(StorageKind::Directory), None),
-                            },
-                            _ => (Some(StorageKind::Directory), None),
+                            }
                         }
-                    }
+                        Filesystem::Btrfs => match self
+                            .subvolume_of(&reads.client, &r, reads.role.clone())
+                            .await
+                        {
+                            Ok(true) => (Some(StorageKind::Subvolume), None),
+                            Ok(false) => (Some(StorageKind::Directory), None),
+                            Err(e) if is_transport(&e) => return Err(e),
+                            Err(_) => (None, None),
+                        },
+                        Filesystem::Directory => (Some(StorageKind::Directory), None),
+                    },
                     Ok(_) => (None, None),
                     Err(e) if is_transport(&e) => return Err(e),
                     Err(_) => (None, None),
@@ -808,31 +861,28 @@ impl Explore<'_> {
             Err(e) if is_transport(&e) => return Err(e),
             Err(_) => None,
         };
+        // A failed lookup leaves the storage unknown and says why; it is
+        // never read as a plain directory.
         let (storage, dataset, storage_error) = match (&dir, &dir_ref) {
-            (Some(d), Some(r)) => {
-                let DatasetLookup { dataset, error } =
-                    self.dataset_of(node, &client, r, d, role.clone()).await?;
-                let storage = match entry.filesystem {
-                    Filesystem::Zfs if error.is_some() => None,
-                    Filesystem::Zfs if dataset.as_ref().is_some_and(|ds| ds.is_root) => {
-                        Some(StorageKind::Dataset)
-                    }
-                    Filesystem::Btrfs => match client
-                        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                            path: r.clone(),
-                            role: role.clone(),
-                        })
-                        .await
-                    {
-                        Ok(Some(_)) => Some(StorageKind::Subvolume),
-                        Ok(None) => Some(StorageKind::Directory),
-                        Err(e) if is_transport(&e) => return Err(e),
-                        Err(_) => Some(StorageKind::Directory),
-                    },
-                    _ => Some(StorageKind::Directory),
-                };
-                (storage, dataset, error)
-            }
+            (Some(d), Some(r)) => match entry.filesystem {
+                Filesystem::Zfs => {
+                    let DatasetLookup { dataset, error } =
+                        self.dataset_of(node, &client, r, d, role.clone()).await?;
+                    let storage = match (&error, &dataset) {
+                        (Some(_), _) => None,
+                        (None, Some(ds)) if ds.is_root => Some(StorageKind::Dataset),
+                        _ => Some(StorageKind::Directory),
+                    };
+                    (storage, dataset, error.map(|e| e.to_string()))
+                }
+                Filesystem::Btrfs => match self.subvolume_of(&client, r, role.clone()).await {
+                    Ok(true) => (Some(StorageKind::Subvolume), None, None),
+                    Ok(false) => (Some(StorageKind::Directory), None, None),
+                    Err(e) if is_transport(&e) => return Err(e),
+                    Err(e) => (None, None, Some(e.to_string())),
+                },
+                Filesystem::Directory => (Some(StorageKind::Directory), None, None),
+            },
             _ => (None, None, None),
         };
         Ok(Facts {
@@ -860,7 +910,7 @@ impl Explore<'_> {
     /// outside the project grammar; [`HlError::NotFound`] when the node
     /// knows neither a directory nor a container of the project; a transport
     /// failure as it came. A part that cannot be read (the render, drift,
-    /// the dataset) is left empty and said so (`render_error`,
+    /// the dataset or subvolume) is left empty and said so (`render_error`,
     /// `storage_error`; `storage` is then `None`, not `directory`), never an
     /// error.
     pub async fn project_detail(&self, node: &str, project: &str) -> Result<ProjectDetail> {
@@ -932,6 +982,7 @@ impl Explore<'_> {
             project: f.project.to_string(),
             project_dir: f.dir.clone(),
             storage: f.storage,
+            storage_error: f.storage_error.clone(),
             render_error: f.render_error.clone(),
             services: rows,
             next: next_calls,
@@ -1003,8 +1054,12 @@ impl Explore<'_> {
         for ((node, _), r) in nodes.iter().zip(reads) {
             match r {
                 Ok(p) => {
-                    let something =
-                        p.kind != PathKind::None || p.project.is_some() || !p.bindings.is_empty();
+                    // `exists`: a directory whose storage is unknown is
+                    // kind `none` but is there.
+                    let something = p.kind != PathKind::None
+                        || p.exists == Some(true)
+                        || p.project.is_some()
+                        || !p.bindings.is_empty();
                     if something || nodes.len() == 1 {
                         paths.push(p);
                     }
@@ -1048,10 +1103,23 @@ impl Explore<'_> {
     /// directories nor touching one of their binds is `none`, with nothing
     /// asked about it. `None` for the admin.
     ///
+    /// A lookup that fails is never turned into an answer about storage.
+    /// For the admin every failure (of the stat, of the dataset or
+    /// subvolume lookup, of reading a project in scope) is the error. For a
+    /// tenant the helper's refusal (`denied`) of the stat or of the storage
+    /// lookup is a note: what the path is stays unknown (kind `none`, unless
+    /// it is a project directory, a bound directory or a file, which say
+    /// nothing about storage); any other failure is the error. A directory
+    /// beneath none of the node's policy roots cannot have its dataset or
+    /// subvolume looked up (the helper resolves them beneath a root only):
+    /// on a ZFS or btrfs node it is kind `none` with `exists: true` and a
+    /// note, never `directory`.
+    ///
     /// # Errors
     ///
     /// [`HlError::InvalidInput`] for a path that is not absolute, holds `..`
-    /// or a wildcard; [`HlError::UnknownNode`]; a transport failure.
+    /// or a wildcard; [`HlError::UnknownNode`]; a transport failure; any
+    /// failure of a lookup as above.
     pub async fn classify_path(
         &self,
         node: &str,
@@ -1092,11 +1160,9 @@ impl Explore<'_> {
             .await;
         let mut bindings = Vec::new();
         for r in renders {
-            let f = match r {
-                Ok(f) => f,
-                Err(e) if is_transport(&e) => return Err(e),
-                Err(_) => continue,
-            };
+            // A project that cannot be read is the error: skipping it would
+            // drop its binds and misreport a bound directory.
+            let f = r?;
             for (service, mounts) in render_mounts(&f) {
                 for m in mounts.into_iter().filter(|m| m.kind == "bind") {
                     let Some(src) = &m.source else { continue };
@@ -1140,36 +1206,73 @@ impl Explore<'_> {
             None if !tenant => FsAbsPath::parse(&path).ok().map(FsPathRef::abs),
             None => None,
         };
+        // Only a tenant's `denied` is a note; any other failure, and every
+        // failure for the admin, is the error (see the doc above).
+        let noted = |e: &HlError| tenant && is_denied(e);
+        let filesystem = self.entry(node)?.filesystem;
         let mut notes = Vec::new();
         let stat = match target {
             Some(t) => match self.stat(&client, t, role.clone()).await {
                 Ok(k) => Some(k),
-                Err(e) if is_transport(&e) => return Err(e),
-                Err(e) => {
+                Err(e) if noted(&e) => {
                     notes.push(format!("the path could not be read: {e}"));
                     None
                 }
+                Err(e) => return Err(e),
             },
             None => None,
         };
+        let is_dir = stat == Some(Some(Kind::Dir));
+        // The storage of the path could not be told.
+        let mut storage_unknown = false;
         let dataset = match &root_ref {
             Some(r) if stat.flatten().is_some() => {
-                let lookup = self.dataset_of(node, &client, r, &path, role).await?;
-                if let Some(e) = lookup.error {
-                    notes.push(format!("the dataset could not be resolved: {e}"));
+                let lookup = self
+                    .dataset_of(node, &client, r, &path, role.clone())
+                    .await?;
+                match lookup.error {
+                    None => lookup.dataset,
+                    Some(e) if noted(&e) => {
+                        notes.push(format!("the dataset could not be resolved: {e}"));
+                        storage_unknown = true;
+                        None
+                    }
+                    Some(e) => return Err(e),
                 }
-                lookup.dataset
             }
             _ => None,
         };
+        let mut subvolume = false;
+        if let Some(r) = &root_ref
+            && is_dir
+            && filesystem == Filesystem::Btrfs
+        {
+            match self.subvolume_of(&client, r, role.clone()).await {
+                Ok(s) => subvolume = s,
+                Err(e) if noted(&e) => {
+                    notes.push(format!(
+                        "whether the path is a btrfs subvolume could not be read: {e}"
+                    ));
+                    storage_unknown = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if root_ref.is_none() {
             notes.push("the path is beneath none of the node's policy roots".to_string());
+            if is_dir && filesystem != Filesystem::Directory {
+                notes.push(
+                    "whether the path is a dataset's mountpoint or a btrfs subvolume is unknown: \
+                     the node's helper looks storage up beneath a policy root only"
+                        .to_string(),
+                );
+                storage_unknown = true;
+            }
         }
         let kind = match stat {
             Some(None) => PathKind::None,
             None => PathKind::None,
-            Some(Some(k)) => {
-                let is_dir = k == Kind::Dir;
+            Some(Some(_)) => {
                 if owner.as_ref().is_some_and(|(_, _, rel)| rel.is_empty()) {
                     PathKind::Project
                 } else if is_dir
@@ -1180,6 +1283,11 @@ impl Explore<'_> {
                     PathKind::ServiceDir
                 } else if dataset.as_ref().is_some_and(|d| d.is_root) {
                     PathKind::Dataset
+                } else if subvolume {
+                    PathKind::Subvolume
+                } else if is_dir && storage_unknown {
+                    // Never `directory` for a storage that was not read.
+                    PathKind::None
                 } else if is_dir {
                     PathKind::Directory
                 } else {
@@ -1198,6 +1306,9 @@ impl Explore<'_> {
         }
         if dataset.as_ref().is_some_and(|d| d.is_root) && kind != PathKind::Dataset {
             notes.push("the path is a dataset's mountpoint".to_string());
+        }
+        if subvolume && kind != PathKind::Subvolume {
+            notes.push("the path is a btrfs subvolume".to_string());
         }
         let mut info = PathInfo {
             kind,

@@ -1007,13 +1007,21 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
 /// `hlctrl service-list` on lines: a row per service, its data beneath.
 fn render_service_list(v: &serde_json::Value) -> String {
     let s = |x: &serde_json::Value| x.as_str().unwrap_or("-").to_string();
+    // A failed storage lookup reads `unknown`, never a bare `-`.
+    let storage = match (v["storage"].as_str(), v["storage_error"].as_str()) {
+        (Some(k), _) => k.to_string(),
+        (None, Some(_)) => "unknown".to_string(),
+        (None, None) => "-".to_string(),
+    };
     let mut out = format!(
-        "{}/{} ({}, {})\n",
+        "{}/{} ({}, {storage})\n",
         s(&v["node"]),
         s(&v["project"]),
         s(&v["project_dir"]),
-        s(&v["storage"])
     );
+    if let Some(e) = v["storage_error"].as_str() {
+        out.push_str(&format!("storage error: {e}\n"));
+    }
     if let Some(e) = v["render_error"].as_str() {
         out.push_str(&format!("render error: {e}\n"));
     }
@@ -1332,6 +1340,34 @@ fn parse_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed storage lookup is shown as unknown with its reason, never
+    /// as a bare `-` or a storage kind.
+    #[test]
+    fn a_service_list_shows_a_failed_storage_lookup() {
+        let v = serde_json::json!({
+            "node": "box1", "project": "media", "project_dir": "/apps/media",
+            "storage": null, "storage_error": "denied: block entry",
+            "services": [], "next": [],
+        });
+        let text = render_service_list(&v);
+        assert!(
+            text.starts_with("box1/media (/apps/media, unknown)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("storage error: denied: block entry"),
+            "{text}"
+        );
+        assert!(!text.contains("directory"), "{text}");
+        let v = serde_json::json!({
+            "node": "box1", "project": "media", "project_dir": "/apps/media",
+            "storage": "dataset", "services": [], "next": [],
+        });
+        let text = render_service_list(&v);
+        assert!(text.starts_with("box1/media (/apps/media, dataset)\n"));
+        assert!(!text.contains("storage error"), "{text}");
+    }
 
     #[test]
     fn a_service_spec_parses() {
