@@ -1529,6 +1529,49 @@ async fn a_failed_project_dataset_lookup_fails_the_create_plan() {
     }
 }
 
+/// An existing `storage: dataset` data directory whose dataset lookup fails
+/// fails the plan with that error: it is never "not the dataset"
+/// (`lifecycle:data_exists`).
+#[tokio::test]
+async fn a_failed_lookup_of_existing_dataset_data_fails_the_create_plan() {
+    let Some(t) = T::new() else { return };
+    std::fs::create_dir_all(t.lab.apps().join("media/db")).unwrap();
+    resolve_with(&t, false, |_, rel| rel == "media/db");
+    let mut r = req("media", svc("api"));
+    r.data = vec![data("db", DataStorage::Dataset, "/db")];
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert!(e.to_string().contains("resolve failed (test)"), "{e:?}");
+    assert_ne!(rule(&e).as_deref(), Some("lifecycle:data_exists"), "{e:?}");
+}
+
+/// A tenant's subvolume lookups in a removal plan are asked as the tenant
+/// confined to the project, not as a tenant of no project.
+#[tokio::test]
+async fn a_tenants_subvolume_lookup_is_asked_for_its_project() {
+    use hlctrl_priv::proto::Method;
+    use hlctrl_priv::proto::types::ProjectName;
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let mut r = req("media", svc("api"));
+    r.data = vec![data("db", DataStorage::Dataset, "/db")];
+    service::create(&t.ctx(), r).await.unwrap();
+    let tenant = CallerRole::Tenant(TenantAllowance::none());
+    let before = t.lab.h.calls_of(Method::BtrfsSubvolumeShow).len();
+    let _ = service::remove_preflight(&t.ctx_as(tenant.clone()), rm("media", "api")).await;
+    let media = ProjectName::parse("media").unwrap();
+    let want = serde_json::to_value(tenant.role_for([&media])).unwrap();
+    let calls = t.lab.h.calls_of(Method::BtrfsSubvolumeShow);
+    let db: Vec<_> = calls[before..]
+        .iter()
+        .filter(|c| c.params["path"]["rel"] == "media/db")
+        .collect();
+    assert!(!db.is_empty(), "the bind directory was looked up");
+    for c in db {
+        assert_eq!(c.params["role"], want, "{:?}", c.params);
+    }
+}
+
 /// Locating a project for a teardown or rename fails when its dataset
 /// lookup fails or names no mount point: it never says the directory is not
 /// its own dataset's mountpoint on a guess.

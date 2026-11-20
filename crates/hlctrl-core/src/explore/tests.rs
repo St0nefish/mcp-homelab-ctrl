@@ -1238,6 +1238,11 @@ async fn an_admin_directory_outside_every_root_is_not_called_a_directory() {
             .any(|n| n.starts_with("whether the path is a dataset's mountpoint")),
         "{p:?}"
     );
+    // It is still there to read by its absolute path.
+    assert!(
+        p.next.iter().any(|n| n.tool == "homelab_file_read"),
+        "{p:?}"
+    );
 }
 
 /// A project in scope that cannot be read fails the path query rather than

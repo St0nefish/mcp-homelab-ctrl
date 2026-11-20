@@ -2561,7 +2561,8 @@ fn path_next(info: &PathInfo) -> Vec<NextCall> {
                 },
             ));
         }
-        _ if info.kind != PathKind::None => out.push(next(
+        // `exists`: a directory whose storage is unknown is kind `none`.
+        _ if info.kind != PathKind::None || info.exists == Some(true) => out.push(next(
             "homelab_file_read",
             json!({"node": node, "path": info.path}),
             "read it by its absolute path (an operator's form)",
