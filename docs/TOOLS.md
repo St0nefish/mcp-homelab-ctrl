@@ -1448,10 +1448,19 @@ make before any destructive operation on a path.
   path only within the projects it covers on each node (a `project` or
   `root` rule); anything else is `none` with no project, bind or dataset,
   and nothing is asked about it. Since `storage.identify` takes no role,
-  that containment is the controller's: a grant's path is identified only
-  when it is inside one of its project directories or is (or is inside) one
-  of its binds; a path that only contains one of its binds is `none` with
-  `exists: null`, the binds and a note, and is not asked about. A node
+  and follows symlinks, that containment is the controller's: a grant's
+  path is identified only when it is inside one of its project
+  directories, and the answer is kept only when the path exists and its
+  canonical path is still inside that directory. A path that leads out of
+  the project through a symlink, and a path that does not exist (which a
+  dangling symlink also reads as), are both `none` with `exists: null` and
+  the same note, which names no target; a path that only touches one of its
+  binds (a bind source outside the project directory included: the render
+  names what the compose file says, judged or not) is `none` with `exists:
+  null`, the binds and a note, and is not asked about. Only an operator is
+  told the canonical path (the `resolves to` note). The same holds for a
+  grant's `.env` (one that leads out of the project is not shown, as a
+  missing one is not) and data directories (`storage: null`). A node
   whose projects a grant's call cannot enumerate fails the call
   (`unreachable` skips it, as above); it is never answered `none`.
 - **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the

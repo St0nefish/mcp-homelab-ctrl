@@ -95,10 +95,19 @@ pub struct StorageEnv {
     pub fs_type: FsTypeOf,
 }
 
-/// `fstatfs(fd).f_type`.
+/// `fstatfs(fd).f_type`, as its filesystem magic ([`fs_magic`]).
 fn fstatfs_type(fd: BorrowedFd<'_>, _st: &RawStat) -> Result<i128, FsOpError> {
     let fs = rustix::fs::fstatfs(fd).map_err(|e| FsOpError::syscall("fstatfs", e))?;
-    Ok(i128::from(fs.f_type))
+    Ok(fs_magic(i128::from(fs.f_type)))
+}
+
+/// A raw `f_type` as the unsigned 32-bit filesystem magic it carries. The
+/// magics are 32-bit values, but `f_type`'s C type differs by architecture
+/// (a signed 32-bit word on some, so `BTRFS_SUPER_MAGIC`, `0x9123683e`,
+/// arrives negative and sign-extended); masking to the low 32 bits makes
+/// every width and signedness compare equal to the constants.
+pub fn fs_magic(f_type: i128) -> i128 {
+    f_type & 0xffff_ffff
 }
 
 impl StorageEnv {

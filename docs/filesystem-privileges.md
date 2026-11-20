@@ -626,7 +626,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   and its params carry no role; which caller may ask about which path is the controller's
   decision (the discovery and definition reads, `homelab_which`, `homelab_describe` and
   `homelab_service_list`, send it for every storage answer; a tenant's only for paths
-  inside its projects or binds). It needs root only to see every path
+  inside its project directories, and the answer is kept only when the canonical path
+  stays inside). It needs root only to see every path
   and to read `/proc/self/mountinfo`: it
   follows symlinks with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` from `/` into
   an `O_PATH` fd, which no read or listing accepts, takes the filesystem type from

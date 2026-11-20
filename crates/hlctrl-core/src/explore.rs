@@ -715,6 +715,29 @@ impl Explore<'_> {
         self.caller.role_for([project])
     }
 
+    fn is_tenant(&self) -> bool {
+        matches!(self.caller, CallerRole::Tenant(_))
+    }
+
+    /// Whether the caller may be told `id`, the identity of a path the
+    /// caller asked about beneath `dir` (one of its project directories).
+    /// The admin may always. `storage.identify` follows symlinks and takes no
+    /// role, so for a tenant the textual check that the path is beneath
+    /// `dir` is not enough: the path must exist and its canonical path must
+    /// still be beneath `dir`. A symlink the tenant planted that leads out of
+    /// its project, a path whose canonical path is not given, and a path that
+    /// does not exist (which a dangling symlink also reads as) are all
+    /// withheld alike, so the answer says nothing about any target outside
+    /// the project.
+    fn may_see(&self, id: &StorageIdentity, dir: &str) -> bool {
+        !self.is_tenant()
+            || (id.exists
+                && id
+                    .resolved_path
+                    .as_deref()
+                    .is_some_and(|r| relative_to(dir, r).is_some()))
+    }
+
     /// The data directories of the service whose `mounts` are `mounts`,
     /// when its project directory is `dir`: the binds beneath the project
     /// directory, each with how it is kept and the dataset it is (from
@@ -734,8 +757,10 @@ impl Explore<'_> {
                 continue;
             };
             // A failed lookup is unknown (`None`), never a directory; the
-            // error text is not carried per data directory.
+            // error text is not carried per data directory. A tenant's bind
+            // that resolves out of its project is not told ([`Self::may_see`]).
             let (storage, dataset) = match identify(client, src).await {
+                Ok(id) if !self.may_see(&id, dir) => (None, None),
                 Ok(id) => {
                     let storage = storage_kind(&id);
                     let dataset = (storage == Some(StorageKind::Dataset))
@@ -844,11 +869,14 @@ impl Explore<'_> {
         };
         let (dir, files, dir_error) = self.place(&client, &containers, located.as_ref()).await?;
         // Whether the project has a `.env`; a failed lookup is kept, never
-        // read as "no `.env`".
+        // read as "no `.env`". A tenant's `.env` that resolves out of its
+        // project is not shown, as a missing one is not ([`Self::may_see`]):
+        // the two cannot be told apart, so nothing about a target leaks.
         let (env_file, env_error) = match &dir {
             Some(d) => {
                 let env = format!("{d}/.env");
                 match identify(&client, &env).await {
+                    Ok(id) if !self.may_see(&id, d) => (None, None),
                     Ok(id) if id.exists && id.kind == Some(IdentityKind::File) => (Some(env), None),
                     Ok(_) => (None, None),
                     Err(e) if is_transport(&e) => return Err(e),
@@ -893,9 +921,16 @@ impl Explore<'_> {
                 Err(e) => (None, Some(e.to_string()), Vec::new()),
             }
         } else {
-            let why = match &locate_error {
-                Some(e) => format!("the node's helper could not locate the project: {e}"),
-                None => "the node knows no directory for the project".to_string(),
+            let why = match (&locate_error, &dir) {
+                (Some(e), _) => format!("the node's helper could not locate the project: {e}"),
+                // The directory is known from the containers' labels, but the
+                // helper renders only a project it locates beneath its policy
+                // roots.
+                (None, Some(d)) => format!(
+                    "the node's helper renders only projects beneath its policy roots, and \
+                     it does not locate this one (its containers name {d})"
+                ),
+                (None, None) => "the node knows no directory for the project".to_string(),
             };
             (None, Some(why), Vec::new())
         };
@@ -936,6 +971,11 @@ impl Explore<'_> {
                     None,
                     None,
                     Some(format!("nothing exists at the project directory {d}")),
+                ),
+                Ok(id) if !self.may_see(&id, d) => (
+                    None,
+                    None,
+                    Some("the project directory's storage is not told to this caller".to_string()),
                 ),
                 Ok(id) if id.kind != Some(IdentityKind::Dir) => (
                     None,
@@ -1176,9 +1216,12 @@ impl Explore<'_> {
     /// holds it come from the helper's `storage.identify` ([`identify`]),
     /// which consults no node policy: a path outside every policy root, or on
     /// a block entry, is answered as any other. A tenant's path is identified
-    /// only when it is inside one of its project directories or is (or is
-    /// inside) one of its binds; one that only holds a bind is `none` with
-    /// `exists: null` and a note.
+    /// only when it is inside one of its project directories, and the answer
+    /// is kept only when the path exists and its canonical path (every
+    /// symlink followed) is still inside that directory; otherwise, and for a
+    /// path that only touches one of its binds, it is `none` with
+    /// `exists: null` and a note that names no target. Only the admin is
+    /// told the canonical path.
     ///
     /// A lookup that fails is never turned into an answer about storage: it
     /// is the error, except the tenant's `denied` (a note) and a helper that
@@ -1341,18 +1384,35 @@ impl Explore<'_> {
             .any(|b| matches!(b.relation, Relation::Same | Relation::Inside));
         let mut notes = skipped_notes;
         let mut identity_unavailable = false;
-        // `storage.identify` takes no role: the containment of a tenant is
-        // this check. A tenant's path that only holds one of its binds is
-        // not asked about.
-        let identity = if tenant && owner.is_none() && !bound {
+        // `storage.identify` takes no role and follows symlinks: the
+        // containment of a tenant is here. A tenant's path is asked about
+        // only inside one of its project directories, and its answer is
+        // kept only when the path's canonical path is still inside that
+        // directory ([`Self::may_see`]). A bind source outside the project
+        // is not enough: the render names whatever the tenant's compose file
+        // says, judged or not.
+        let identity = if tenant && owner.is_none() {
             notes.push(
-                "the path holds a bind of a project this caller may see but is outside its \
-                 projects: only the binds are shown"
+                "the path touches a bind of a project this caller may see but is outside its \
+                 project directories: only the binds are shown"
                     .to_string(),
             );
             None
         } else {
             match identify(&client, &path).await {
+                Ok(id)
+                    if owner
+                        .as_ref()
+                        .is_some_and(|(_, d, _)| !self.may_see(&id, d)) =>
+                {
+                    // Nothing about where it leads, or whether that exists.
+                    notes.push(
+                        "what is at the path is not told to this caller: nothing is there, or \
+                         it leads outside the project directory"
+                            .to_string(),
+                    );
+                    None
+                }
                 Ok(id) => Some(id),
                 Err(e) if is_transport(&e) => return Err(e),
                 Err(e) if lacks_identify(&e) => {
@@ -1406,7 +1466,9 @@ impl Explore<'_> {
         if identity.as_ref().is_some_and(|id| !id.exists) {
             notes.push("nothing exists at the path".to_string());
         }
-        if let Some(r) = identity.as_ref().and_then(|id| id.resolved_path.as_deref())
+        // The canonical path is the admin's only.
+        if !tenant
+            && let Some(r) = identity.as_ref().and_then(|id| id.resolved_path.as_deref())
             && r != path
         {
             notes.push(format!("the path resolves to {r} (a symlink is followed)"));

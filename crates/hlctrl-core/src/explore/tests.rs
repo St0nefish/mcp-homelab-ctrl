@@ -1600,3 +1600,123 @@ async fn an_unreadable_project_is_noted_unless_it_owns_the_path() {
         .unwrap_err();
     assert!(e.to_string().contains("locate failed"), "{e}");
 }
+
+/// A project the helper does not locate (outside its policy roots) but
+/// whose containers name its directory: the directory is known, and the
+/// render error says why it is not rendered, never that no directory is
+/// known.
+#[tokio::test]
+async fn an_unlocated_project_with_containers_says_why_it_is_not_rendered() {
+    let Some(t) = T::new() else { return };
+    t.lab.h.on::<ComposeLocate, _>(|p| {
+        Err(HelperError::new(
+            ErrorKind::NotFound,
+            p.project.as_str().to_string(),
+        ))
+    });
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    let dir = format!("{}/media", t.apps());
+    assert_eq!(d.project_dir.as_deref(), Some(dir.as_str()));
+    let e = d.render_error.as_deref().unwrap();
+    assert!(
+        e.contains("renders only projects beneath its policy roots") && e.contains(&dir),
+        "{e}"
+    );
+    assert!(!e.contains("knows no directory"), "{e}");
+}
+
+/// A tenant's symlink inside its project that leads out of it (to another
+/// project, existing or not) is not identified: kind `none`, `exists: null`,
+/// one generic note, and nothing names the target. A symlink that stays
+/// inside works, and the admin is told where each leads.
+#[tokio::test]
+async fn a_tenant_symlink_out_of_its_project_is_not_identified() {
+    let Some(t) = T::new() else { return };
+    let apps = t.apps();
+    let media = t.lab.apps().join("media");
+    std::os::unix::fs::symlink(format!("{apps}/traefik"), media.join("escape")).unwrap();
+    std::os::unix::fs::symlink(format!("{apps}/traefik/nothing"), media.join("dangle")).unwrap();
+    std::os::unix::fs::symlink(format!("{apps}/media/misc"), media.join("inner")).unwrap();
+    let ex = t.ex(tenant());
+    let scope = media_only();
+    let mut seen = Vec::new();
+    for name in ["escape", "dangle"] {
+        let p = ex
+            .classify_path(NODE, &format!("{apps}/media/{name}"), Some(&scope))
+            .await
+            .unwrap();
+        assert_eq!(p.kind, PathKind::None, "{p:?}");
+        assert_eq!(p.exists, None, "{p:?}");
+        assert!(p.dataset.is_none(), "{p:?}");
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(!text.contains("traefik"), "{text}");
+        seen.push(p.notes.clone());
+    }
+    // The two read alike: whether the target exists is not told either.
+    assert_eq!(seen[0], seen[1]);
+    let p = ex
+        .classify_path(NODE, &format!("{apps}/media/inner"), Some(&scope))
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    assert_eq!(p.exists, Some(true));
+    assert!(!p.notes.iter().any(|n| n.contains("resolves to")), "{p:?}");
+    // The admin sees where it leads.
+    let p = t
+        .ex(CallerRole::Admin)
+        .classify_path(NODE, &format!("{apps}/media/escape"), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::Directory, "{p:?}");
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n == &format!("the path resolves to {apps}/traefik (a symlink is followed)")),
+        "{p:?}"
+    );
+}
+
+/// A tenant's bind directory and `.env` that are symlinks out of its
+/// project are not identified either: the data directory's storage is
+/// `null` and the `.env` is not shown, while the admin sees both.
+#[tokio::test]
+async fn a_tenant_bind_or_env_symlinked_out_of_its_project_is_not_identified() {
+    let Some(t) = T::new() else { return };
+    let apps = t.apps();
+    let media = t.lab.apps().join("media");
+    std::fs::remove_dir_all(media.join("data")).unwrap();
+    std::os::unix::fs::symlink(format!("{apps}/traefik"), media.join("data")).unwrap();
+    std::fs::remove_file(media.join(".env")).unwrap();
+    std::os::unix::fs::symlink(format!("{apps}/traefik/compose.yaml"), media.join(".env")).unwrap();
+    let data_storage = |l: &ServiceList| {
+        l.services
+            .iter()
+            .find(|s| s.summary.name == "web")
+            .and_then(|s| s.data.iter().find(|d| d.relative_path == "data"))
+            .map(|d| d.storage)
+    };
+    let l = t.ex(tenant()).service_list(NODE, "media").await.unwrap();
+    assert_eq!(data_storage(&l), Some(None), "{l:?}");
+    let d = t.ex(tenant()).project_detail(NODE, "media").await.unwrap();
+    assert!(d.env_file.is_none(), "{d:?}");
+    let l = t
+        .ex(CallerRole::Admin)
+        .service_list(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(
+        data_storage(&l),
+        Some(Some(StorageKind::Directory)),
+        "{l:?}"
+    );
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(d.env_file, Some(format!("{apps}/media/.env")));
+}

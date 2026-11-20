@@ -394,7 +394,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | Tool | Helper operations | Class |
 |---|---|---|
 | `homelab_nodes` | none (inventory) | read |
-| `homelab_which`, `homelab_status` | `docker.ps`; a project with no container `compose.locate` and `meta.policy_get` (the root's path); `homelab_which` with detail per project also `docker.ps` (its containers' compose labels), `compose.locate`, `compose.config`, `compose.drift` (as the caller's role), `meta.policy_get` only to make a located directory absolute (a tenant's, or a project without a labelled container), and `storage.identify` for the project directory and its `.env` (no policy, no role); a path query `compose.discover`, the operator's `docker.ps` of every container (the labelled project directories), those per project in scope, and `storage.identify` for the path (no policy, no role; a tenant's only inside its projects or binds) | read |
+| `homelab_which`, `homelab_status` | `docker.ps`; a project with no container `compose.locate` and `meta.policy_get` (the root's path); `homelab_which` with detail per project also `docker.ps` (its containers' compose labels), `compose.locate`, `compose.config`, `compose.drift` (as the caller's role), `meta.policy_get` only to make a located directory absolute (a tenant's, or a project without a labelled container), and `storage.identify` for the project directory and its `.env` (no policy, no role); a path query `compose.discover`, the operator's `docker.ps` of every container (the labelled project directories), those per project in scope, and `storage.identify` for the path (no policy, no role; a tenant's only inside its project directories, its answer kept only when the canonical path stays inside) | read |
 | `homelab_describe` | as `homelab_which` detail for the project, and `file.read` (the `.env`, for its keys), `compose.baseline`, `secret.scrub` (a service definition); `docker.networks` or `docker.volume_ls` (an operator's network or volume), `docker.volumes` (a tenant's); `zfs.get`, `zfs.snapshots`, `compose.discover` (a dataset) | read |
 | `homelab_check` | `compose.ps`, `docker.container_inspect`, `docker.image_inspect`; registry manifests are fetched by the controller | read |
 | `homelab_logs` | container logs from `docker.ps` (resolution) and `docker.logs`; or, for history and filtered reads, `docker.ps` and then a controller-side read of Loki. Host journals (no service) are read from Loki alone. Loki is queried by the controller over HTTP, read-only, from typed selectors; it involves no helper op | read |
@@ -1355,7 +1355,9 @@ enforced by the server, never by the helper: the discovery and definition
 reads (`homelab_which`, `homelab_describe`, `homelab_service_list` and their
 CLI commands) send it for every storage answer and consult no node policy
 for one, and identify a tenant's path only when it is inside one of the
-tenant's project directories or binds. The policy-bound identity lookups
+tenant's project directories, keeping the answer only when the path exists
+and its canonical path (the op follows symlinks) is still inside that
+directory, and never showing a tenant the canonical path. The policy-bound identity lookups
 above remain the write paths'. A missing path is `exists:
 false`; the filesystem type comes from the inode's own `f_type`, so a path on
 neither ZFS nor btrfs is the definitive plain answer; a ZFS inode the mount

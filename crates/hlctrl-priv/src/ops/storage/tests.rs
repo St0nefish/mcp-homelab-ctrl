@@ -597,3 +597,19 @@ fn a_relative_or_unnormalised_path_is_refused() {
         assert!(r.get("result").is_none(), "{bad}: {r}");
     }
 }
+
+/// `f_type` compares as its 32-bit magic whatever its C type: a signed
+/// 32-bit `f_type` carries `BTRFS_SUPER_MAGIC` as a negative value, which
+/// sign-extends when widened, and still matches; the positive form and ZFS's
+/// magic are unchanged.
+#[test]
+fn a_signed_f_type_still_matches_its_magic() {
+    #[allow(clippy::cast_possible_wrap)]
+    let signed = 0x9123_683e_u32 as i32;
+    assert!(signed < 0);
+    assert_eq!(fs_magic(i128::from(signed)), BTRFS_SUPER_MAGIC);
+    assert_eq!(fs_magic(i128::from(i64::from(signed))), BTRFS_SUPER_MAGIC);
+    assert_eq!(fs_magic(BTRFS_SUPER_MAGIC), BTRFS_SUPER_MAGIC);
+    assert_eq!(fs_magic(ZFS_SUPER_MAGIC), ZFS_SUPER_MAGIC);
+    assert_ne!(fs_magic(0xEF53), BTRFS_SUPER_MAGIC);
+}

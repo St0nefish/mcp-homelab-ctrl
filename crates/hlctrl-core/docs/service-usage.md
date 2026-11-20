@@ -1373,8 +1373,11 @@ than by hand: each is one call that plans every step first and then runs them in
 - **Storage answers consult no node policy.** Whether a path exists, its kind, and
   the dataset or subvolume that holds it come from the node helper's
   `storage.identify`, for any absolute path: a path outside every policy root or on a
-  block entry is answered like any other, for the admin and a tenant alike (a tenant
-  is asked about only its own projects' directories and binds). The policy still
+  block entry is answered like any other, for the admin and a tenant alike. A tenant
+  is answered only inside its own project directories, and only while the path,
+  every symlink followed, stays inside: a path that leads out, or is not there, is
+  `none` with `exists: null` and a note, and a tenant is never told where a symlink
+  leads. The admin is (the `resolves to` note). The policy still
   applies where contents are read (the `.env` keys) and to every write.
 - **A storage answer is never a guess.** `directory` means the helper identified the
   directory and it is neither a dataset's mountpoint nor a subvolume, on whatever
