@@ -45,6 +45,7 @@ use crate::policy::Policy;
 use crate::policy::load::Loaded;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
+use crate::proto::role::Role;
 use crate::proto::types::{FsAbsPath, FsPathRef, LockName, PathRef, RelPath, Stat};
 use crate::server::{Dispatcher, PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
 use caller::{Caller, CallerKind};
@@ -253,6 +254,140 @@ fn check_with<'a>(
     caller: &Caller,
     ancestors: bool,
 ) -> Result<Checked<'a>, HelperError> {
+    check_judged(rt, path, Judge::Op(op), caller, ancestors)
+}
+
+// ---------------------------------------------------------------------------
+// Storage identity lookups
+// ---------------------------------------------------------------------------
+
+/// How the path policy judges a check: as the op it is ([`path_decision`]),
+/// or as an admin's storage identity lookup ([`check_identity`]). Private,
+/// and built as `Identity` only by [`check_identity`].
+#[derive(Clone, Copy)]
+enum Judge {
+    Op(Operation),
+    Identity,
+}
+
+impl Judge {
+    /// The operation the floor and the lock rules see: an identity lookup is
+    /// a read.
+    fn op(self) -> Operation {
+        match self {
+            Judge::Op(op) => op,
+            Judge::Identity => Operation::Read,
+        }
+    }
+
+    fn decision(self, rt: &Runtime, abs: &NormPath, caller: CallerKind) -> Decision {
+        match (self, caller) {
+            (Judge::Identity, CallerKind::Admin) => rt
+                .policy
+                .path_rules()
+                .evaluate_identity_admin(Target::Path(abs)),
+            (Judge::Identity, CallerKind::Tenant) => {
+                path_decision(rt, abs, Operation::Read, caller)
+            }
+            (Judge::Op(op), _) => path_decision(rt, abs, op, caller),
+        }
+    }
+}
+
+mod sealed {
+    /// Seals [`super::IdentityLookup`] to the params of the ops listed there.
+    pub trait Sealed {}
+}
+
+/// The path an identity lookup names, in the form its op takes.
+pub enum IdentityPath<'p> {
+    Root(&'p PathRef),
+    Fs(&'p FsPathRef),
+}
+
+/// The params of an op that answers only what a path *is* (which dataset or
+/// subvolume holds it, its mountpoint, its kind, size, mode and owner),
+/// never what it contains: `zfs.resolve_path`, `btrfs.subvolume_show`,
+/// `path.stat` and `path.resolve`. Sealed: another op joins only by a new
+/// impl here, which is the review point.
+pub trait IdentityLookup: sealed::Sealed {
+    fn identity_path(&self) -> IdentityPath<'_>;
+    fn identity_role(&self) -> &Role;
+}
+
+macro_rules! identity_lookup {
+    ($($ty:ty => $form:ident),* $(,)?) => {$(
+        impl sealed::Sealed for $ty {}
+        impl IdentityLookup for $ty {
+            fn identity_path(&self) -> IdentityPath<'_> {
+                IdentityPath::$form(&self.path)
+            }
+            fn identity_role(&self) -> &Role {
+                &self.role
+            }
+        }
+    )*};
+}
+
+identity_lookup! {
+    crate::proto::zfs_ops::ZfsResolvePathParams => Root,
+    crate::proto::btrfs_ops::BtrfsSubvolumeShowParams => Root,
+    crate::proto::fs_ops::PathStatParams => Fs,
+    crate::proto::fs_ops::PathResolveParams => Fs,
+}
+
+/// [`check`] (or [`check_fs`]) for a storage identity lookup ([`IdentityLookup`]).
+///
+/// - A tenant is judged exactly as [`check`] judges its read: the closed
+///   fallthrough, every configured block, the floor. Its containment is
+///   unchanged.
+/// - An admin is judged by
+///   [`evaluate_identity_admin`](crate::guard::RuleSet::evaluate_identity_admin):
+///   no `fs.block_paths` entry refuses the lookup, because what it returns
+///   (which dataset or subvolume a path is on, its kind and mode) is an
+///   identity fact the owner must always get, and right; a refused lookup
+///   turns into a wrong answer upstream (a project on a dataset reported as
+///   a plain directory). Content stays behind the blocks: `file.read`,
+///   `dir.list` and every mutation are judged by [`check`].
+///
+/// Everything else is as [`check`]: the root lookup, symlink and escape
+/// handling in the resolver, and the floor rules that bind the caller's read
+/// (`pseudo_fs` and `run_secrets` for both; for a tenant also `snapshot_dir`,
+/// `docker_system` and the helper's own files).
+///
+/// # Errors
+///
+/// As [`check`] and [`check_fs`].
+pub fn check_identity<'a>(
+    rt: &'a Runtime,
+    params: &impl IdentityLookup,
+) -> Result<Checked<'a>, HelperError> {
+    let caller = Caller::of(params.identity_role());
+    let path = params.identity_path();
+    if caller.kind() != CallerKind::Admin {
+        return match path {
+            IdentityPath::Root(p) => check(rt, p, Operation::Read, &caller),
+            IdentityPath::Fs(p) => check_fs(rt, p, Operation::Read, &caller),
+        };
+    }
+    match path {
+        IdentityPath::Root(p) => check_judged(rt, p, Judge::Identity, &caller, true),
+        IdentityPath::Fs(FsPathRef::Root(p)) => check_judged(rt, p, Judge::Identity, &caller, true),
+        IdentityPath::Fs(FsPathRef::Abs(a)) => {
+            check_host_judged(rt, a, Judge::Identity, &caller, true)
+        }
+    }
+}
+
+/// [`check_with`], judged as `judge` says.
+fn check_judged<'a>(
+    rt: &'a Runtime,
+    path: &PathRef,
+    judge: Judge,
+    caller: &Caller,
+    ancestors: bool,
+) -> Result<Checked<'a>, HelperError> {
+    let op = judge.op();
     let root = rt.roots.get(&path.root).ok_or_else(|| {
         HelperError::new(
             ErrorKind::NotFound,
@@ -274,7 +409,7 @@ fn check_with<'a>(
     let abs = root
         .abs(&path.rel)
         .map_err(|e| helper_error(e, path.root.as_str()))?;
-    check_abs_with(rt, root, abs, &path.rel, op, caller, ancestors)
+    check_abs_judged(rt, root, abs, &path.rel, judge, caller, ancestors)
 }
 
 /// The path policy's decision on `abs`, beneath a policy root or (an
@@ -288,7 +423,8 @@ fn check_with<'a>(
 ///   or outside them: every block binds, no allow entry is needed. A read
 ///   is also spared the compiled-in blocks the floor lifts for it. A
 ///   mutation no allow entry covers is one the controller asks approval for
-///   (`write_unlisted_path`) before it sends it.
+///   (`write_unlisted_path`) before it sends it. A storage identity lookup
+///   is not judged here but by [`check_identity`].
 pub fn path_decision(rt: &Runtime, abs: &NormPath, op: Operation, caller: CallerKind) -> Decision {
     let rules = rt.policy.path_rules();
     match caller {
@@ -381,7 +517,9 @@ pub const ABS_PATH: &str = "abs_path";
 /// [`RuleSet::evaluate_admin`](crate::guard::RuleSet::evaluate_admin)
 /// and the floor, both on the real path: the `pseudo_fs`, `snapshot_dir`,
 /// `docker_system`, `run_secrets` and secret-name rules, and every
-/// `fs.block_paths` entry, as for any path.
+/// `fs.block_paths` entry, as for any path. (An admin's storage identity
+/// lookup is judged by [`check_identity`] instead, where no configured block
+/// applies.)
 ///
 /// # Errors
 ///
@@ -416,6 +554,17 @@ fn check_host<'a>(
     caller: &Caller,
     ancestors: bool,
 ) -> Result<Checked<'a>, HelperError> {
+    check_host_judged(rt, path, Judge::Op(op), caller, ancestors)
+}
+
+/// [`check_host`], judged as `judge` says.
+fn check_host_judged<'a>(
+    rt: &'a Runtime,
+    path: &FsAbsPath,
+    judge: Judge,
+    caller: &Caller,
+    ancestors: bool,
+) -> Result<Checked<'a>, HelperError> {
     if caller.kind() != CallerKind::Admin {
         return Err(denied(
             ABS_PATH,
@@ -432,9 +581,9 @@ fn check_host<'a>(
             root: root.name.clone(),
             rel,
         };
-        return check_with(rt, &at, op, caller, ancestors);
+        return check_judged(rt, &at, judge, caller, ancestors);
     }
-    check_abs_with(rt, host, abs, path.rel(), op, caller, ancestors)
+    check_abs_judged(rt, host, abs, path.rel(), judge, caller, ancestors)
 }
 
 /// [`check`] for a path already joined to its root.
@@ -459,9 +608,23 @@ pub fn check_abs_with<'a>(
     caller: &Caller,
     ancestors: bool,
 ) -> Result<Checked<'a>, HelperError> {
+    check_abs_judged(rt, root, abs, rel, Judge::Op(op), caller, ancestors)
+}
+
+/// [`check_abs_with`], judged as `judge` says.
+fn check_abs_judged<'a>(
+    rt: &'a Runtime,
+    root: &'a RootFd,
+    abs: NormPath,
+    rel: &RelPath,
+    judge: Judge,
+    caller: &Caller,
+    ancestors: bool,
+) -> Result<Checked<'a>, HelperError> {
+    let op = judge.op();
     let rel_components: Vec<&str> = rel.components().collect();
     let rel_components = &rel_components[..];
-    match path_decision(rt, &abs, op, caller.kind()) {
+    match judge.decision(rt, &abs, caller.kind()) {
         Decision::Allow => {}
         Decision::Deny(reason) => {
             return Err(denied(

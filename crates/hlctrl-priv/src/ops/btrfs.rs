@@ -351,11 +351,12 @@ pub fn subvolume_show(
     p: &BtrfsSubvolumeShowParams,
 ) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let (root, target) = match check(rt, &p.path, Operation::Read, &Caller::of(&p.role)) {
+    let (root, target) = match super::check_identity(rt, p) {
         Ok(c) => (c.root, c.target()),
         // A pre-op snapshot lives under `.snapshots`, which the floor refuses
-        // for path ops. Inspecting one is allowed: allow/block and the hard
-        // blocks still apply, and only its properties are read.
+        // a tenant's path ops. Inspecting one is allowed: allow/block and the
+        // hard blocks still apply, and only its properties are read. (An
+        // admin's read is not floored there, so only a tenant gets here.)
         Err(e) if e.data_str("rule") == Some("snapshot_dir") => {
             let root = rt
                 .roots

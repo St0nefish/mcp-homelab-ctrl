@@ -270,6 +270,39 @@ pub(crate) fn dataset_check_for(
     }
 }
 
+/// The dataset policy for a storage identity lookup (`zfs.resolve_path`:
+/// which dataset a path is on). A tenant is judged as by [`dataset_check`]
+/// for a read. An admin is judged by
+/// [`RuleSet::evaluate_identity_admin`](crate::guard::RuleSet::evaluate_identity_admin):
+/// no `fs.block_datasets` entry refuses it, nor the compiled-in
+/// `docker/system` block an admin read is spared; the answer names the
+/// dataset, never its content. Only `resolve_path` calls this.
+///
+/// # Errors
+///
+/// As [`dataset_check`], for a tenant.
+fn identity_dataset_check(
+    rt: &Runtime,
+    d: &DatasetName,
+    caller: &Caller,
+) -> Result<(), HelperError> {
+    if caller.kind() != CallerKind::Admin {
+        return dataset_check(rt, d, Operation::Read);
+    }
+    match rt
+        .policy
+        .dataset_rules()
+        .evaluate_identity_admin(Target::Dataset(d))
+    {
+        Decision::Allow => Ok(()),
+        Decision::Deny(r) => Err(denied(
+            deny_rule(r.source, r.pattern.as_deref(), "block_datasets"),
+            &d.to_string(),
+            r.to_string(),
+        )),
+    }
+}
+
 /// Whether setting or inheriting `prop` can change what is mounted where,
 /// or who reaches it: the mount itself (`mountpoint`, `canmount`), whether
 /// it can be written (`readonly`), or an export of it to the network
@@ -702,7 +735,7 @@ fn resolve_path(
     _ctx: &mut CallContext<'_>,
     p: ZfsResolvePathParams,
 ) -> Result<ZfsResolvePathResult, HelperError> {
-    let c = super::check(&env.rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
+    let c = super::check_identity(&env.rt, &p)?;
     let target = c.target();
     let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
     let dev = DevId::from_dev_t(st.st_dev);
@@ -743,7 +776,7 @@ fn resolve_path(
         })?;
         (ds, None)
     };
-    dataset_check(&env.rt, dataset.name(), Operation::Read)?;
+    identity_dataset_check(&env.rt, dataset.name(), &Caller::of(&p.role))?;
     let mountpoint = matches
         .iter()
         .filter(|(_, m)| m.root.text == "/" && m.mount_point.exact)

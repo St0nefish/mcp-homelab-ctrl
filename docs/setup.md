@@ -219,6 +219,15 @@ A write under an entry does not ask. `homelab_secret_wire` and the secret tools 
 such question, so they need an entry for an admin too. A tenant never reaches a path
 outside the roots.
 
+`fs.block_paths` and `fs.block_datasets` bind mutations and content reads (`file.read`,
+`dir.list`, a dataset's own reads), for both callers. An admin's storage identity lookup is
+never refused by them: which dataset or subvolume a path is on, its mountpoint, and
+whether it exists, its kind, size and mode (`zfs.resolve_path`, `btrfs.subvolume_show`,
+`path.stat`, `path.resolve`). Those answer what a path is, never what it holds, and a
+refusal there would make the controller report storage wrongly. The floor still binds
+them (`pseudo_fs`, `run_secrets`). A tenant's lookup is held to every block, as any of
+its reads is.
+
 Node policy holds the node's own facts and the floor every caller shares, nothing per
 caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/schema.rs`):
 

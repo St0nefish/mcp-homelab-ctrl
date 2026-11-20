@@ -1496,7 +1496,11 @@ controller decides:
   (path and dataset allow minus block) and the compiled-in floor (§2.2). An
   admin's absolute path form (`node` alone) also reads outside the roots
   outright and writes there with the server's approval (§6.2); `fs.block_paths`
-  and the floor still bind it. A tenant never gets the absolute form (`denied`,
+  and the floor still bind it. An admin's storage identity lookup (which
+  dataset or subvolume a path is on, its kind and mode: `zfs.resolve_path`,
+  `btrfs.subvolume_show`, `path.stat`, `path.resolve`) is the exception: no
+  `fs.block_paths` or `fs.block_datasets` entry refuses it, only the floor; a
+  tenant's is held to both. A tenant never gets the absolute form (`denied`,
   rule `abs_path`). A refusal is a typed `denied` naming the rule.
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host

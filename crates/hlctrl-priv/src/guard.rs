@@ -165,6 +165,10 @@
 //! lifted. [`RuleSet::evaluate_admin`] is its evaluation of every admin op:
 //! a read as above, and a mutation open too (no allow entry is needed) but
 //! held to every block, compiled-in or configured.
+//! [`RuleSet::evaluate_identity_admin`] is its evaluation of an admin's
+//! storage identity lookup (which dataset or subvolume a path is on, its
+//! kind and mode; never its content): no configured entry takes part, and of
+//! [`ALWAYS_BLOCKED`] only the entries that bind an admin read apply.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -1365,6 +1369,41 @@ impl RuleSet {
         decision
     }
 
+    /// An admin's storage identity lookup of `target`: which dataset or
+    /// subvolume holds a path, its mountpoint, its kind, size and mode. Only
+    /// the ops that return such identity facts, never content, reach it
+    /// ([`crate::ops::check_identity`], sealed to `zfs.resolve_path`,
+    /// `btrfs.subvolume_show`, `path.stat` and `path.resolve`).
+    ///
+    /// 1. Of [`ALWAYS_BLOCKED`], only an entry whose floor rule binds an
+    ///    admin read ([`crate::floor::refuses`]) refuses, as in
+    ///    [`evaluate_read_admin`](Self::evaluate_read_admin): `/run/secrets`
+    ///    does, `docker/system` is lifted.
+    /// 2. Otherwise the lookup is permitted. No configured entry takes part:
+    ///    a block binds a mutation and a content read, and saying how a path
+    ///    is stored is neither. Answering it wrong (a project on a dataset
+    ///    reported as a plain directory) is worse than answering it.
+    ///
+    /// There is no `op`: the evaluation is a read by construction, and no
+    /// mutation can be judged by it. The floor rules the caller applies after
+    /// the path policy (`pseudo_fs`, `run_secrets`) are not part of this
+    /// evaluation and still bind.
+    pub fn evaluate_identity_admin(&self, target: Target<'_>) -> Decision {
+        let op = Operation::Read;
+        for rule in hard_blocks() {
+            if rule.covers(target)
+                && crate::floor::refuses(
+                    crate::floor::FloorRule::for_hard_block(rule.source()),
+                    op,
+                    crate::proto::role::CallerKind::Admin,
+                )
+            {
+                return Decision::Deny(rule.deny_reason(DenySource::Hardcoded, target, op));
+            }
+        }
+        Decision::Allow
+    }
+
     /// An admin's op on `target`, inside a policy root or outside every root
     /// (D7, the absolute path form).
     ///
@@ -1600,6 +1639,53 @@ mod tests {
                     .evaluate_read_admin(Target::Path(&path(p)), Operation::Mutate)
                     .is_allowed(),
                 "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_admin_identity_lookup_skips_every_configured_block_but_not_run_secrets() {
+        let rules = set(&["/pool1/docker"], &["/pool1/docker/hl-ctrl"]);
+        let look = |s: &str| rules.evaluate_identity_admin(Target::Path(&path(s)));
+        assert!(look("/pool3/other").is_allowed());
+        assert!(look("/pool1/docker/hl-ctrl/x").is_allowed());
+        assert!(look("/pool1/docker/.zfs/snapshot/s1/hl-ctrl/x").is_allowed());
+        assert!(look("/pool1/docker/system/abc").is_allowed());
+        match look("/run/secrets/db") {
+            Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded),
+            Decision::Allow => panic!("run_secrets lifted for an identity lookup"),
+        }
+        // The same paths stay refused to an admin's read and to a tenant.
+        assert!(
+            !rules
+                .evaluate_read_admin(
+                    Target::Path(&path("/pool1/docker/hl-ctrl/x")),
+                    Operation::Read
+                )
+                .is_allowed()
+        );
+        assert!(
+            !rules
+                .evaluate_closed(
+                    Target::Path(&path("/pool1/docker/hl-ctrl/x")),
+                    Operation::Read
+                )
+                .is_allowed()
+        );
+
+        // The dataset namespace: a configured block and dockerd's datasets.
+        let mut ds = RuleSet::new();
+        ds.push(Rule::block_literal(Namespace::Dataset, "tank/data/blocked").unwrap());
+        for d in ["tank/data/blocked/x", "tank/docker/system/abc"] {
+            let d = DatasetName::parse(d).unwrap();
+            assert!(
+                ds.evaluate_identity_admin(Target::Dataset(&d)).is_allowed(),
+                "{d}"
+            );
+            assert!(
+                !ds.evaluate(Target::Dataset(&d), Operation::Read)
+                    .is_allowed(),
+                "{d}"
             );
         }
     }

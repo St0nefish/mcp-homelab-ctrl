@@ -604,7 +604,10 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   what they may read inside the policy roots (`hlctrl_priv::floor::refuses`). A tenant reads
   only what `fs.allow_paths` admits, never inside a snapshot directory (`.zfs`,
   `.snapshots`) or dockerd's `docker/system` tree. An admin reads anywhere inside the
-  roots outside `fs.block_paths`, snapshot directories and `docker/system` included:
+  roots outside `fs.block_paths`, snapshot directories and `docker/system` included
+  (its storage identity lookups, `path.stat`, `path.resolve`, `zfs.resolve_path` and
+  `btrfs.subvolume_show`, are not refused by `fs.block_paths` or `fs.block_datasets`
+  either: they say what a path is, never what it holds; a tenant's are held to both):
   reading a ZFS snapshot through `.zfs/snapshot` or dockerd's layer store needs no
   privilege beyond the root the helper already has, and changes nothing. Writes there are
   refused for every caller (a `mkdir` or `rmdir` under `.zfs/snapshot` creates or destroys a
