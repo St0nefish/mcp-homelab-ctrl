@@ -68,6 +68,9 @@
           policyPathLine = "Environment=HLCTRL_POLICY_PATH=${cfg.policyPath}";
           policyRepoUrlLine = "Environment=HLCTRL_CONFIG_URL=${cfg.policyRepoUrl}";
           configDirLine = "Environment=HLCTRL_CONFIG_DIR=${cfg.configDir}";
+          # One non-blank allowed_signers line; a newline would smuggle in another.
+          isSignerLine = l: !(lib.hasInfix "\n" l) && !(lib.hasInfix "\r" l)
+            && builtins.match "[[:space:]]*" l == null;
           # A URL helper-side `RepoUrl` accepts, without what systemd would
           # treat as a specifier, quote or separator.
           isRepoUrl = u: builtins.match "(https|ssh|file)://[A-Za-z0-9._@+:/-]+" u != null;
@@ -176,6 +179,26 @@
               '';
             };
 
+            policySigners = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [
+                "ops@example.org namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..."
+              ];
+              description = ''
+                SSH keys whose signed commits endorse the node policy, one
+                `allowed_signers` line each (`<principal> namespaces="git"
+                <key type> <base64 key>`), rendered to /etc/hlctrl/allowed_signers
+                (root-owned, 0644, a regular file). With the file present,
+                `policy.sync` installs a fetched commit only when the
+                `nodes/<host>/` content is endorsed by a valid signature from one of
+                these keys; several lines let an old and a new key overlap during
+                rotation. Empty leaves the file out and verification off. `openssh`
+                is added to the system packages (the helper runs ssh-keygen from
+                /run/current-system/sw/bin). Requires `policyRepoUrl`.
+              '';
+            };
+
             registryAuthFile = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
@@ -245,6 +268,16 @@
                   || lib.hasInfix "HLCTRL_CONFIG_" serviceText;
                 message = "services.hlctrl-priv: could not add HLCTRL_CONFIG_* to hlctrl-priv@.service.";
               }
+              {
+                # policy.sync is what verifies the signatures; without the repo mode
+                # nothing would read the file.
+                assertion = cfg.policySigners == [ ] || cfg.policyRepoUrl != null;
+                message = "services.hlctrl-priv.policySigners needs policyRepoUrl (policy.sync verifies the signatures).";
+              }
+              {
+                assertion = lib.all isSignerLine cfg.policySigners;
+                message = "services.hlctrl-priv.policySigners entries must be single, non-blank allowed_signers lines.";
+              }
             ];
 
             users.groups.hlctrl.gid = cfg.uid;
@@ -266,8 +299,19 @@
 
             boot.kernel.sysctl."fs.protected_hardlinks" = lib.mkDefault 1;
 
-            # policy.sync runs /run/current-system/sw/bin/git in the policyPath clone.
-            environment.systemPackages = lib.optional (cfg.policyPath != null) pkgs.git;
+            # policy.sync runs /run/current-system/sw/bin/git in the policyPath clone, and
+            # /run/current-system/sw/bin/ssh-keygen to verify signed commits.
+            environment.systemPackages = lib.optional (cfg.policyPath != null) pkgs.git
+              ++ lib.optional (cfg.policySigners != [ ]) pkgs.openssh;
+
+            # A regular file (a mode is set, so it is copied, not linked): the helper
+            # refuses a pin that is not root-owned and plain.
+            environment.etc."hlctrl/allowed_signers" = lib.mkIf (cfg.policySigners != [ ]) {
+              text = lib.concatStringsSep "\n" cfg.policySigners + "\n";
+              mode = "0644";
+              user = "root";
+              group = "root";
+            };
 
             environment.etc."hlctrl/policy.yaml" = lib.mkIf (cfg.policy != null) {
               # Built through the helper's own validator, so an invalid `policy` fails the
@@ -334,6 +378,12 @@
               policyRepoUrl = url;
               configDir = "/var/lib/hlctrl-config";
             };
+            signer = "ops@example.org namespaces=\"git\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+            signed = eval {
+              policyPath = path;
+              policyRepoUrl = url;
+              policySigners = [ signer signer ];
+            };
             results = {
               "bootstrap: no assertion fails" = failed bootstrapped == [ ];
               "bootstrap: HLCTRL_CONFIG_URL set" = lib.hasInfix "Environment=HLCTRL_CONFIG_URL=${url}\n"
@@ -361,6 +411,21 @@
                 failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.conf"; policyRepoUrl = url; }) != [ ];
               "bootstrap: custom configDir accepted" =
                 failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.yaml"; policyRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
+              "policySigners without policyRepoUrl: refused" =
+                lib.any (m: lib.hasInfix "policySigners needs policyRepoUrl" m)
+                  (failed (eval { policyPath = path; policySigners = [ signer ]; }));
+              "policySigners with a newline: refused" =
+                failed (eval { policyPath = path; policyRepoUrl = url; policySigners = [ "a\nb" ]; }) != [ ];
+              "policySigners blank entry: refused" =
+                failed (eval { policyPath = path; policyRepoUrl = url; policySigners = [ "  " ]; }) != [ ];
+              "policySigners: no assertion fails" = failed signed == [ ];
+              "policySigners: allowed_signers rendered, one line each" =
+                signed.environment.etc."hlctrl/allowed_signers".text == "${signer}\n${signer}\n";
+              "policySigners: allowed_signers root 0644" =
+                signed.environment.etc."hlctrl/allowed_signers".mode == "0644"
+                && signed.environment.etc."hlctrl/allowed_signers".user == "root";
+              "policySigners: openssh installed" = lib.any (p: lib.getName p == "openssh") signed.environment.systemPackages;
+              "no policySigners: no allowed_signers" = !(bootstrapped.environment.etc ? "hlctrl/allowed_signers");
               "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
                 atPath.systemd.units."hlctrl-priv@.service".text);
               "policy: no assertion fails" = failed inline == [ ];

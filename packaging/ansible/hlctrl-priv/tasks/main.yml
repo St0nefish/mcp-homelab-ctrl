@@ -207,6 +207,64 @@
         # host checks (peer_uid exists, roots exist) do run, on this node.
         validate: "{{ hlctrl_priv_binary_path }} check-policy %s --no-owner-check"
 
+# The pin policy.sync verifies signed commits against. It lives outside the state repo and
+# the policy, so neither can change it. It is only ever written here, never removed.
+- name: Pin the policy signers
+  when: hlctrl_priv_policy_signers | length > 0
+  block:
+    - name: Require the policy repo and well-formed signer lines
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_policy_repo_url | length > 0
+          - hlctrl_priv_policy_signers is not string
+          - hlctrl_priv_policy_signers | map('string') | reject('search', '[\r\n]') | list | length
+            == hlctrl_priv_policy_signers | length
+          - hlctrl_priv_policy_signers | map('trim') | select('equalto', '') | list | length == 0
+        fail_msg: >-
+          hlctrl_priv_policy_signers needs hlctrl_priv_policy_repo_url (policy.sync is what
+          verifies the signatures) and must be a list of single, non-blank allowed_signers
+          lines.
+
+    # Exists in policy-repo mode too (the templated policy creates it for itself).
+    - name: Create /etc/hlctrl for the signers file
+      ansible.builtin.file:
+        path: /etc/hlctrl
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the OpenSSH client (ssh-keygen verifies the signatures)
+      ansible.builtin.apt:
+        name: openssh-client
+        state: present
+
+    - name: Look up ssh-keygen
+      ansible.builtin.stat:
+        path: /usr/bin/ssh-keygen
+      register: hlctrl_priv_ssh_keygen
+
+    # In check mode the package is not installed on a first run.
+    - name: Require /usr/bin/ssh-keygen
+      ansible.builtin.assert:
+        that:
+          - hlctrl_priv_ssh_keygen.stat.exists
+        fail_msg: >-
+          /usr/bin/ssh-keygen is missing on {{ inventory_hostname }}: the helper runs it
+          from there to verify signed commits.
+      when: not ansible_check_mode
+
+    - name: Install the allowed signers
+      ansible.builtin.copy:
+        dest: /etc/hlctrl/allowed_signers
+        content: |
+          {% for line in hlctrl_priv_policy_signers %}
+          {{ line }}
+          {% endfor %}
+        owner: root
+        group: root
+        mode: "0644"
+
 # The helper requires the policy file and every directory above it to be root-owned and
 # not group- or other-writable, so the clone is root's and made under umask 022.
 - name: Clone the policy from the state repo
