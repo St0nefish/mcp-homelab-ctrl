@@ -306,8 +306,8 @@ helper validates syntax and host facts; authorship it checks only on a node that
 signing keys. There the fetched `nodes/<host>/` tree must equal the installed one or the
 tree of a non-merge commit in `installed..fetched` that touches `nodes/<host>/` and
 carries an SSH signature from a pinned key, else the sync is refused and nothing changes
-(`validation_failed`, reason `commit_signature`; a signers file that is empty or unsafe is
-`denied`, rule `config_signers`). It is a floor of the helper (helper integrity) and binds
+(`validation_failed`, reason `commit_signature`; a signers file that is empty or unsafe, or
+below an unsafe directory, is `denied`, rule `config_signers`). It is a floor of the helper (helper integrity) and binds
 both roles; an admin gets past it by signing a commit that touches `nodes/<host>/` with a
 pinned key, or by redeploying `allowed_signers` through the node's provisioning, never by
 a node-policy edit. A node with no signers file does not verify

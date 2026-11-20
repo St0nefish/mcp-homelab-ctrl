@@ -580,7 +580,8 @@ admin namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... homelab-state pol
 The first field is a principal name of your choosing; the key is the contents of the `.pub`
 file. Install it with the Ansible role (`hlctrl_priv_policy_signers`, a list of such lines) or
 the NixOS module (`policySigners`), in policy-repo mode (Stage 2.1). The file must be
-root-owned and not group- or other-writable; one that is empty or unsafe makes every
+root-owned and not group- or other-writable, as must every directory above it (`/etc/hlctrl`,
+`/etc`); one that is empty or unsafe makes every
 `policy.sync` on that node answer `denied` (rule `config_signers`), and a node with no file
 does not verify. The helper never writes the file. A node needs `ssh-keygen`
 (OpenSSH client); the role and the module install it.

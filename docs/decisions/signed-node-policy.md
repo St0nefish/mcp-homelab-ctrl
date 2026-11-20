@@ -80,6 +80,15 @@ The issue's acceptance cases still hold: an unsigned or wrongly signed commit th
   `nodes/H/`, a fetched commit whose tree equals the older one is accepted (it equals a
   signed commit's tree). That is within the admin's own signatures; a state the admin never
   signed cannot be installed.
+- **A signed commit that was never merged can be installed.** The endorsing commit has to
+  be in `installed..fetched`, not on the first-parent line, because a PR merged without
+  squash carries its signed commits only on the merge's second parent. An unsigned merge
+  that brings a signed commit from a side branch (an abandoned draft, say) into the range,
+  with the same `nodes/H/` tree, is therefore accepted. It is still a state the admin
+  signed; a state the admin never signed cannot be installed. Someone who can push to the
+  state repo can pick among the admin's signed states, not write a new one. Delete branches
+  that hold signed states you do not want installable, and treat a signed commit as an
+  endorsement of its tree for as long as the commit exists in the repository.
 - It does not check who pushed, only what the tree is. A pinned-key holder is trusted for
   the whole directory.
 

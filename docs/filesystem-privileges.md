@@ -263,8 +263,10 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   `nodes/<host>/`, signed by a key in the node's `allowed_signers`; no node-policy edit or
   ssh is needed. A signature endorses the whole `nodes/<host>/` tree at that commit, so a
   later signed commit also installs what an earlier unsigned commit changed there;
-- a signers file that is empty, unreadable, not root-owned or group- or other-writable
-  (`denied`, rule `config_signers`). Removing the file, or redeploying it through
+- a signers file that is empty, unreadable, not root-owned or group- or other-writable, or
+  that sits below a directory (`/etc/hlctrl`, `/etc`) that is not root-owned or is group- or
+  other-writable or a symlink (`denied`, rule `config_signers`; a missing directory is
+  "no file"). Removing the file, or redeploying it through
   provisioning, is the recovery for a lost key; the helper cannot do either;
 - a clone holding a git lock file (`index.lock`, `shallow.lock`, `HEAD.lock`,
   `packed-refs.lock`, `config.lock`, or the branch's ref lock), left by a killed git
