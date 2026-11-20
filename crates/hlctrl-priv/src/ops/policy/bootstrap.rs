@@ -257,7 +257,7 @@ pub(super) fn bootstrap_clone(cfg: &SyncConfig, b: &Bootstrap) -> Result<String,
     let owner = cfg.load.expected_owner;
     let git = cfg.programs.get(Program::Git)?;
     let helper = check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
-    let signers = signers::load(&cfg.signers, owner)?;
+    let signers = signers::load(&cfg.signers, owner, &cfg.credentials_anchor)?;
     let keygen = match &signers {
         Some(_) => Some(cfg.programs.get(Program::SshKeygen)?),
         None => None,

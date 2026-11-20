@@ -392,7 +392,10 @@ fn an_unsafe_or_empty_signers_file_is_denied() {
 
     // Owned by another uid than the policy's owner (root in production).
     pin(&fx, &[&k.k1]);
-    let e = signers::load(path.to_str().unwrap(), own_uid() + 1).unwrap_err();
+    // The file itself as the anchor: no directory above it is checked (the
+    // fixture's are ours, and would be refused first).
+    let p = path.to_str().unwrap();
+    let e = signers::load(p, own_uid() + 1, p).unwrap_err();
     assert!(
         matches!(
             e,
@@ -407,11 +410,86 @@ fn an_unsafe_or_empty_signers_file_is_denied() {
 
     // Absent: off. Present and sound: on, and this commit is signed.
     assert!(
-        signers::load(fx.path("none").to_str().unwrap(), own_uid())
-            .unwrap()
-            .is_none()
+        signers::load(
+            fx.path("none").to_str().unwrap(),
+            own_uid(),
+            &fx.config().credentials_anchor
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(sync(&fx.config(), UID).unwrap().digest, digest(GOOD2));
+}
+
+/// Every directory above the signers file is checked, from the root down:
+/// one that is missing turns verification off like a missing file, one that
+/// exists must be the owner's, not group- or other-writable and not a
+/// symlink, or the sync is denied before anything is fetched.
+#[test]
+fn a_directory_above_the_signers_file_must_be_trusted() {
+    let Some(fx) = Fx::new() else { return };
+    let Some(k) = keys(&fx) else { return };
+    let mut cfg = fx.config();
+    // Canonical, like the anchor, so the walk reaches the fixture's
+    // directories (a raw temp path under a symlink would skip them all).
+    let root = std::fs::canonicalize(fx.dir.path()).unwrap();
+    assert_eq!(root.to_str().unwrap(), cfg.credentials_anchor);
+    let dir = root.join("hlctrl");
+    let path = dir.join("allowed_signers");
+    cfg.signers = path.to_str().unwrap().to_string();
+
+    // The directory is missing: verification off, an unsigned commit installs.
+    fx.commit_signed(&[(NODE, GOOD2)], None);
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD2));
+
+    std::fs::create_dir(&dir).unwrap();
+    chmod(&dir, 0o755);
+    pin(&fx, &[&k.k1]);
+    std::fs::rename(fx.path("allowed_signers"), &path).unwrap();
+    fx.commit_signed(&[(NODE, GOOD)], Some(&k.k1));
+
+    let denied = |problem: fn(&Problem) -> bool| {
+        let e = sync(&cfg, UID).unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                SyncError::Signers {
+                    problem: SignersProblem::Directory { dir: d, problem: p },
+                    ..
+                } if d == dir.to_str().unwrap() && problem(p)
+            ),
+            "{e}"
+        );
+        let h = HelperError::from(e);
+        assert_eq!(h.kind, ErrorKind::Denied);
+        assert_eq!(h.data["rule"], "config_signers");
+        assert_eq!(h.data["target"], path.to_str().unwrap());
+        // Nothing was installed.
+        assert_eq!(fx.on_disk(), GOOD2);
+    };
+    for mode in [0o775, 0o757, 0o777] {
+        chmod(&dir, mode);
+        denied(|p| matches!(p, Problem::Writable { .. }));
+    }
+    chmod(&dir, 0o755);
+
+    // A symlink in its place, to a directory that would pass.
+    let real = root.join("hlctrl-real");
+    std::fs::rename(&dir, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &dir).unwrap();
+    denied(|p| *p == Problem::Symlink);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&real, &dir).unwrap();
+
+    // Trusted all the way down: verification on, the signed commit installs.
+    assert_eq!(sync(&cfg, UID).unwrap().digest, digest(GOOD));
+
+    // An unsigned commit on top is refused, so the pin really is in force.
+    fx.commit_signed(&[(NODE, GOOD2)], None);
+    assert!(matches!(
+        sync(&cfg, UID).unwrap_err(),
+        SyncError::Signature { .. }
+    ));
 }
 
 #[test]

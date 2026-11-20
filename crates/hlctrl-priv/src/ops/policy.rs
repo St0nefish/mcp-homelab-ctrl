@@ -47,8 +47,8 @@
 //!    `installed..fetched` touching it has and that commit must carry a valid
 //!    SSH signature, namespace `git`, from a pinned key. Otherwise the sync
 //!    is refused (`validation_failed`, reason `commit_signature`) with the
-//!    clone and the live policy as they were. An unsafe or empty signers file
-//!    is `denied`, rule `config_signers`;
+//!    clone and the live policy as they were. An unsafe or empty signers file,
+//!    or one below an unsafe directory, is `denied`, rule `config_signers`;
 //! 9. the policy file of the fetched commit is the configured policy path
 //!    (a `.yaml` or `.yml` file, [`require_yaml_path`]), which
 //!    `git ls-tree <fetched> -- <that path relative to the clone>` must list
@@ -147,8 +147,9 @@ pub struct SyncConfig {
     /// The credentials file: [`CONFIG_CREDENTIALS_PATH`] in production.
     pub credentials: String,
     /// The topmost directory whose ownership and mode are checked when
-    /// `credentials` is a symlink: `/` in production, so every directory
-    /// above the resolved target is checked. Only this module's tests move it.
+    /// `credentials` is a symlink, and above `signers` (always): `/` in
+    /// production, so every directory above the resolved target and above
+    /// the signers file is checked. Only this module's tests move it.
     credentials_anchor: String,
     /// The pinned policy signers: [`CONFIG_SIGNERS_PATH`] in production.
     /// Absent, fetched commits are installed unsigned.
@@ -670,7 +671,7 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
         check_credentials(&cfg.credentials, git.path(), owner, &cfg.credentials_anchor)?;
     // The pinned signers, before anything is fetched: an unsafe file, or a
     // node without `ssh-keygen`, refuses the sync outright.
-    let signers = signers::load(&cfg.signers, owner)?;
+    let signers = signers::load(&cfg.signers, owner, &cfg.credentials_anchor)?;
     let keygen = match &signers {
         Some(_) => Some(cfg.programs.get(Program::SshKeygen)?),
         None => None,

@@ -8,8 +8,17 @@
 //! repository nor `policy.sync` can change it. It binds every caller: it is
 //! part of the helper-integrity floor, not a per-role rule.
 //!
-//! - Absent: verification is off, and `policy.sync` installs what
-//!   fast-forwards, as it did before the pin existed.
+//! Every directory above the file (`/`, `/etc`, `/etc/hlctrl`), checked from
+//! the root down before the file is opened, must be a directory (not a
+//! symlink) owned by the policy's owner (root) and not group- or
+//! other-writable; otherwise the sync is refused ([`SyncError::Signers`],
+//! `denied` rule `config_signers`). Nobody but root can then delete, rename
+//! or replace the file to switch verification off or swap the keys.
+//!
+//! - Absent (the file, or a directory above it, does not exist, and every
+//!   directory above that exists passes the check): verification is off, and
+//!   `policy.sync` installs what fast-forwards, as it did before the pin
+//!   existed.
 //! - Present: it must be a regular file (not a symlink) owned by the
 //!   policy's owner (root), not group- or other-writable, and hold at least
 //!   one line that is neither blank nor a `#` comment; otherwise the sync is
@@ -37,7 +46,12 @@
 //! signature endorses the whole directory as that commit has it, so a signed
 //! commit on top of an unsigned change to the directory endorses that change
 //! too; and a fetched commit that brings the directory back to the content of
-//! a signed commit inside the range is accepted.
+//! a signed commit inside the range is accepted. The endorsing commit need
+//! not be on the first-parent line of `fetched` (a pull request merged
+//! without squash carries its signed commits on the merge's second parent),
+//! so an unsigned merge that brings in a signed commit that was never merged
+//! can install that commit's directory: only a state the admin signed can be
+//! installed, never one they did not.
 //!
 //! The signature is read by the helper itself from `git cat-file commit`,
 //! as git splits it (the `gpgsig` header in a SHA-1 repository,
@@ -71,11 +85,14 @@ const SSH_ARMOR: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
 const PRINCIPALS_MAX: usize = 64;
 
 /// What is wrong with the signers file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignersProblem {
     /// The file fails the ownership, kind or mode checks, or could not be
     /// opened.
     File(Problem),
+    /// `dir`, a directory above the file, fails the ownership, kind or mode
+    /// checks, or could not be opened.
+    Directory { dir: String, problem: Problem },
     /// It holds no key line: only blank lines and comments.
     Empty,
     /// It is larger than the helper reads.
@@ -88,6 +105,9 @@ impl std::fmt::Display for SignersProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SignersProblem::File(problem) => problem.fmt(f),
+            SignersProblem::Directory { dir, problem } => {
+                write!(f, "is beneath {dir}, which {problem}")
+            }
             SignersProblem::Empty => f.write_str("holds no key: only blank lines and comments"),
             SignersProblem::TooLarge { max } => write!(f, "is larger than {max} bytes"),
             SignersProblem::Read { errno } => write!(f, "could not be read: {errno}"),
@@ -156,17 +176,49 @@ pub(super) struct Signers {
 }
 
 /// The signers file at `path`, or `None` when it does not exist (verification
-/// off). It must be a regular file owned by `owner`, not group- or
-/// other-writable, with at least one key line.
+/// off). Every directory above it at or below `anchor` (`/` in production:
+/// all of them) is checked first, from the root down: each must be a
+/// directory owned by `owner`, not group- or other-writable, and not a
+/// symlink. A directory that does not exist means the file does not either
+/// (`None`); one that exists and fails the check refuses the sync. The file
+/// must be a regular file owned by `owner`, not group- or other-writable,
+/// with at least one key line.
 ///
 /// # Errors
 ///
 /// [`SyncError::Signers`].
-pub(super) fn load(path: &str, owner: u32) -> Result<Option<Signers>, SyncError> {
+pub(super) fn load(path: &str, owner: u32, anchor: &str) -> Result<Option<Signers>, SyncError> {
     let refused = |problem| SyncError::Signers {
         path: path.to_string(),
         problem,
     };
+    let dirs = policy_ancestors(path)
+        .map_err(|_| refused(SignersProblem::File(Problem::NotAPlainPath)))?;
+    // Top down: an untrusted directory is refused before anything below it
+    // can read as absent.
+    for dir in dirs.iter().rev().filter(|d| within(d, anchor)) {
+        let checked = match fixed::open_nofollow(dir, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(fd) => trusted(fd, Kind::Dir, owner, 0o022).map(drop),
+            Err(Errno::NOENT) => return Ok(None),
+            // `O_NOFOLLOW | O_DIRECTORY` fails a symlink with ENOTDIR: name
+            // what is there.
+            Err(Errno::NOTDIR) => Err(match fixed::lstat(dir) {
+                Ok(st) if kind_of(st.st_mode) == Kind::Symlink => Problem::Symlink,
+                Ok(st) => Problem::WrongKind {
+                    expected: "directory",
+                    found: kind_of(st.st_mode),
+                },
+                Err(e) => open_problem(e, "directory"),
+            }),
+            Err(e) => Err(open_problem(e, "directory")),
+        };
+        checked.map_err(|problem| {
+            refused(SignersProblem::Directory {
+                dir: dir.clone(),
+                problem,
+            })
+        })?;
+    }
     // `O_NONBLOCK`: a FIFO at the path must not stall the open; the kind
     // check refuses it right after.
     let fd = match fixed::open_nofollow(path, OFlags::RDONLY | OFlags::NONBLOCK) {
