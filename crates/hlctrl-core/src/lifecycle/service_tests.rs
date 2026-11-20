@@ -1395,6 +1395,8 @@ async fn data_entries_take_owner_group_and_mode() {
     assert!(!t.lab.apps().join("media/bad").exists());
 }
 
+const ADMIN: hlctrl_priv::proto::role::Role = hlctrl_priv::proto::role::Role::Admin;
+
 /// A subvolume read on a node that cannot be reached is the error, not "not
 /// a subvolume".
 #[tokio::test]
@@ -1408,16 +1410,208 @@ async fn an_unreachable_node_is_not_read_as_no_subvolume() {
         rel: RelPath::parse("media").unwrap(),
     };
     assert!(
-        super::storage::is_subvolume(&t.ctx(), "box4", &at)
+        super::storage::is_subvolume(&t.ctx(), "box4", &at, ADMIN)
             .await
             .unwrap()
     );
     t.lab.h.lose_node(true);
-    let e = super::storage::is_subvolume(&t.ctx(), "box4", &at)
+    let e = super::storage::is_subvolume(&t.ctx(), "box4", &at, ADMIN)
         .await
         .unwrap_err();
     t.lab.h.lose_node(false);
     assert!(matches!(e, HlError::Unreachable { .. }), "{e:?}");
+}
+
+/// A subvolume read the helper refuses or fails is the error, not "not a
+/// subvolume"; only "nothing there" is `false`.
+#[tokio::test]
+async fn a_failed_subvolume_read_is_not_read_as_no_subvolume() {
+    use hlctrl_priv::proto::btrfs_ops::BtrfsSubvolumeShow;
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let at = PathRef {
+        root: RootName::parse("apps").unwrap(),
+        rel: RelPath::parse("media").unwrap(),
+    };
+    for kind in [ErrorKind::Denied, ErrorKind::Internal] {
+        t.lab
+            .h
+            .on::<BtrfsSubvolumeShow, _>(move |_| Err(HelperError::new(kind, "refused (test)")));
+        let e = super::storage::is_subvolume(&t.ctx(), "box4", &at, ADMIN)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("refused (test)"), "{e:?}");
+    }
+    t.lab
+        .h
+        .on::<BtrfsSubvolumeShow, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
+    assert!(
+        !super::storage::is_subvolume(&t.ctx(), "box4", &at, ADMIN)
+            .await
+            .unwrap()
+    );
+}
+
+/// `zfs.resolve_path` over the lab's datasets, answering `fail` for the
+/// paths `fail_at` picks (it sees the lab state and the path's `rel`), and
+/// `mountpoint: None` for every dataset when `no_mountpoint`.
+fn resolve_with(
+    t: &T,
+    no_mountpoint: bool,
+    fail_at: impl Fn(&super::lab::LabState, &str) -> bool + Send + Sync + 'static,
+) {
+    use hlctrl_priv::proto::error::HelperError;
+    use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+    let state = t.lab.state.clone();
+    let root = t.lab.apps();
+    t.lab.h.on::<ZfsResolvePath, _>(move |p| {
+        let rel = p.path.rel.to_string();
+        let st = state.lock().unwrap();
+        if fail_at(&st, &rel) {
+            return Err(HelperError::internal("resolve failed (test)"));
+        }
+        let abs = if rel == "." {
+            root.display().to_string()
+        } else {
+            root.join(&rel).display().to_string()
+        };
+        let owner = st
+            .datasets
+            .iter()
+            .filter(|(_, d)| {
+                d.mountpoint
+                    .as_deref()
+                    .is_some_and(|m| abs == m || abs.starts_with(&format!("{m}/")))
+            })
+            .max_by_key(|(_, d)| d.mountpoint.as_ref().map_or(0, String::len));
+        Ok(match owner {
+            Some((name, d)) => ZfsResolvePathResult {
+                dataset: Some(Dataset::parse(name).unwrap()),
+                snapshot: None,
+                mountpoint: if no_mountpoint {
+                    None
+                } else {
+                    d.mountpoint.clone()
+                },
+            },
+            None => ZfsResolvePathResult::default(),
+        })
+    });
+}
+
+/// A failed or incomplete lookup of the project's dataset fails the
+/// service-create plan: it is never "no dataset", which would plan a
+/// `storage: dataset` data entry as a plain directory.
+#[tokio::test]
+async fn a_failed_project_dataset_lookup_fails_the_create_plan() {
+    for no_mountpoint in [false, true] {
+        let Some(t) = T::new() else { return };
+        resolve_with(&t, no_mountpoint, move |_, rel| {
+            !no_mountpoint && rel == "media"
+        });
+        let mut r = req("media", svc("api"));
+        r.data = vec![data("db", DataStorage::Dataset, "/db")];
+        let e = service::create(&t.ctx(), r).await.unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains(if no_mountpoint {
+                "mount point of dataset tank/apps/media"
+            } else {
+                "resolve failed (test)"
+            }),
+            "{e:?}"
+        );
+        assert!(!t.lab.apps().join("media/db").exists());
+        assert!(!t.lab.st().datasets.contains_key("tank/apps/media/db"));
+    }
+}
+
+/// Locating a project for a teardown or rename fails when its dataset
+/// lookup fails or names no mount point: it never says the directory is not
+/// its own dataset's mountpoint on a guess.
+#[tokio::test]
+async fn a_failed_dataset_lookup_fails_locating_a_project() {
+    let Some(t) = T::new() else { return };
+    let at = super::teardown::locate(&t.ctx(), "box4", "media")
+        .await
+        .unwrap();
+    assert_eq!(
+        at.dataset.as_ref().map(ToString::to_string).as_deref(),
+        Some("tank/apps/media")
+    );
+    let located_err = async || match super::teardown::locate(&t.ctx(), "box4", "media").await {
+        Ok(_) => panic!("a failed or incomplete lookup is the error"),
+        Err(e) => e,
+    };
+    resolve_with(&t, false, |_, rel| rel == "media");
+    let e = located_err().await;
+    assert!(e.to_string().contains("resolve failed (test)"), "{e:?}");
+    resolve_with(&t, true, |_, _| false);
+    let e = located_err().await;
+    assert!(e.to_string().contains("mount point"), "{e:?}");
+}
+
+/// A bind directory whose dataset lookup fails fails the removal plan: it
+/// is never planned as a plain directory (a tree removal of a dataset).
+#[tokio::test]
+async fn a_failed_bind_dir_dataset_lookup_fails_the_removal_plan() {
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.data = vec![data("db", DataStorage::Dataset, "/db")];
+    service::create(&t.ctx(), r).await.unwrap();
+    resolve_with(&t, false, |_, rel| rel == "media/db");
+    let e = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("resolve failed (test)"), "{e:?}");
+    assert!(t.lab.st().datasets.contains_key("tank/apps/media/db"));
+}
+
+/// The removal's verification of a destroyed dataset whose directory is
+/// still there fails when its lookup fails: the run is unverified, never
+/// `ok` as though the dataset were gone.
+#[tokio::test]
+async fn a_failed_lookup_leaves_a_dataset_removal_unverified() {
+    use hlctrl_priv::proto::zfs_ops::{ZfsDestroy, ZfsDestroyResult};
+    let Some(t) = T::new() else { return };
+    let mut r = req("media", svc("api"));
+    r.data = vec![data("db", DataStorage::Dataset, "/db")];
+    service::create(&t.ctx(), r).await.unwrap();
+    // The destroy drops the dataset but leaves its directory; after it, the
+    // directory's lookup fails.
+    let state = t.lab.state.clone();
+    t.lab.h.on::<ZfsDestroy, _>(move |p| {
+        let name = p.dataset.to_string();
+        if p.dry_run {
+            return Ok(ZfsDestroyResult {
+                would_destroy: Some(vec![name]),
+                reclaim: Some("4M".into()),
+                hidden: Some(0),
+            });
+        }
+        state.lock().unwrap().datasets.remove(&name);
+        Ok(ZfsDestroyResult::default())
+    });
+    resolve_with(&t, false, |st, rel| {
+        rel == "media/db" && !st.datasets.contains_key("tank/apps/media/db")
+    });
+    let e = service::remove(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap_err();
+    let HlError::Lifecycle(l) = e else {
+        panic!("{e:?}")
+    };
+    let verify = l.journal.steps.iter().find(|s| s.id == "verify").unwrap();
+    assert_eq!(verify.status, Failed, "{}", l.journal.render());
+    assert!(
+        l.journal.render().contains("resolve failed (test)"),
+        "{}",
+        l.journal.render()
+    );
+    assert_ne!(l.journal.post_state["ok"], true, "{}", l.journal.render());
 }
 
 /// `.env` keys stay when another service reads the file whole

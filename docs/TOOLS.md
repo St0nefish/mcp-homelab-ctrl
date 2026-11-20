@@ -7414,7 +7414,9 @@ exists and is not the project's dataset (ZFS) or subvolume (btrfs), or is
 not a directory (`denied`, `lifecycle:project_exists`), or one holding
 other files (`lifecycle:dataset_not_empty`); a grant's `route`
 (`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
-run `homelab_project_route`) or a property it may not set.
+run `homelab_project_route`) or a property it may not set. For both
+callers, a subvolume lookup of an existing btrfs directory that fails fails
+the call with the helper's error, never read as "not a subvolume".
 
 **Approval:** the owner is asked once, every step listed, when the ZFS
 dataset is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
@@ -7467,8 +7469,10 @@ the project's (`invalid_input` for a bad one, before anything runs). A
 relative path); `storage` `dir` (default) is a plain directory, `dataset` a
 child dataset of the project's on ZFS (it inherits the project's
 properties; `props` adds ZFS properties) or a subvolume on btrfs. On a
-directory node, or a ZFS project that is not a dataset's mountpoint, a
-`dataset` entry is a plain directory and `warnings` says so. `files` seeds
+directory node, or a ZFS project the helper says is not a dataset's
+mountpoint, a `dataset` entry is a plain directory and `warnings` says so;
+a project whose dataset lookup fails is never taken for one (below).
+`files` seeds
 the directory (relative paths, through the validated file write path).
 The limits are `service::DATA_MAX`, `SEED_FILES_MAX` and
 `SEED_BYTES_MAX`.
@@ -7528,7 +7532,11 @@ compose standards in the file as it would be written (`denied`, rule
 `standards`), and a `dataset` entry kept as a dataset or subvolume that no
 `dataset.create` rule of the grant covers (`forbidden_by_grant`). This
 server's own project: a grant is refused (`self_target`); the admin is asked
-(reason `self_target`).
+(reason `self_target`). For both callers, a storage lookup the plan needs
+that fails (the project's dataset, an existing data entry's dataset or
+subvolume) fails the call with the helper's error (`denied`, `helper`,
+`unreachable`), as does a dataset reply without its mount point (`helper`,
+kind `internal`); it is never read as "no dataset" or "not a subvolume".
 
 **Approval:** the admin is asked once, every step listed, only when the
 candidate render holds items no baseline holds that the server's content
@@ -7755,7 +7763,10 @@ Each step checks its own end state first: what is gone is `skipped`.
 ok}`, read back from the node: the render has no such service, no
 container of it is left (else `verify` fails), and `residual` lists what
 the plan named that the node still has (each also in `left_for_you`;
-`ok` is `false`).
+`ok` is `false`). For both callers, a dataset or subvolume lookup that
+fails (or a dataset reply without its mount point) fails the plan with the
+helper's error, never read as "a plain directory"; in `verify` it fails the
+step, so the removal is unverified, never `ok`.
 
 **An orphan service.** A name the project's render does not define, whose
 containers are still on the node carrying the project and service labels
@@ -7910,7 +7921,10 @@ id that is not a fixable dependent is `invalid_input`); `preflight?`;
 
 **Plan:** the new directory must not exist (`denied`, rule
 `lifecycle:exists`). On ZFS the project's directory must be the
-mountpoint of its own dataset (else `invalid_input`: rename it by hand); the helper's
+mountpoint of its own dataset (else `invalid_input`: rename it by hand); a
+dataset lookup that fails, or names the dataset without its mount point,
+fails the call with the helper's error instead, never taken as "not its
+own dataset" (the same holds for `homelab_project_teardown`); the helper's
 `zfs.rename_keys` must accept the rename (same pool, target absent, its
 mountpoint absent or empty, the dataset policy; the admin needs no
 `allow_datasets` entry). With a `standards.nodes.<node>.replica`, the

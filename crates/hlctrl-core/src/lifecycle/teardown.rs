@@ -240,7 +240,9 @@ fn invalid(m: impl Into<String>) -> HlError {
 ///
 /// # Errors
 ///
-/// `not_found` for a project the node does not know.
+/// `not_found` for a project the node does not know; any failure of the
+/// dataset lookup on a ZFS node but `not_found` (a refusal, an internal
+/// error, a reply without the dataset's mount point).
 pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result<Located> {
     let project = ProjectName::parse(project).map_err(|e| invalid(e.to_string()))?;
     let client = ctx.client(node)?;
@@ -254,18 +256,20 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
         .abs_path(&loc.dir)
         .ok_or_else(|| invalid("the project directory is outside every root"))?;
     let storage = Storage::of(ctx.entry(node)?);
+    // A failed lookup is the error, never "not the mountpoint of its own
+    // dataset": a teardown or rename planned on that guess would treat a
+    // dataset as a plain directory.
     let dataset = if storage == Storage::Zfs {
-        let at = client
+        match client
             .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                 path: loc.dir.clone(),
                 role: ctx.caller.role_outside_projects(),
             })
-            .await;
-        match at {
-            Ok(r) if r.mountpoint.as_deref() == Some(dir.as_str()) => r
-                .dataset
-                .and_then(|d| DatasetName::parse(&d.to_string()).ok()),
-            _ => None,
+            .await
+        {
+            Ok(r) => super::storage::own_dataset(node, r, &dir)?,
+            Err(HlError::NotFound { .. }) => None,
+            Err(e) => return Err(e),
         }
     } else {
         None
