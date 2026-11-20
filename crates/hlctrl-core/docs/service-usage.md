@@ -1365,7 +1365,8 @@ than by hand: each is one call that plans every step first and then runs them in
 - **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
   path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
   `dataset` (a dataset's mountpoint), `subvolume` (a btrfs subvolume), `directory`,
-  `file` or `none`; the project whose directory holds it and the path relative to it;
+  `file`, `unknown` (there, but how it is stored could not be determined) or `none`;
+  the project whose directory holds it and the path relative to it;
   every service bind it is, lies inside or contains (`relation` `same`, `inside`,
   `contains`: removing it removes that service's data); and its dataset. A tenant gets
   an answer only for paths of its own projects; anything else is `none`.
@@ -1374,9 +1375,10 @@ than by hand: each is one call that plans every step first and then runs them in
   `homelab_which` and `homelab_service_list` give `storage: null` with
   `storage_error`; a path query fails the call for the admin, and for a tenant whose
   lookup was refused it is `none` with a note. A directory beneath none of the node's
-  policy roots is `none` with `exists: true` on a ZFS or btrfs node (its storage cannot
-  be looked up there). Treat unknown storage as possibly a dataset or subvolume before
-  removing anything.
+  policy roots is `unknown` on a ZFS or btrfs node (an admin's query; its storage cannot
+  be looked up there). A project that cannot be read is skipped with a note (its binds
+  are not shown) unless its directory holds the path, which fails the query. Treat
+  unknown storage as possibly a dataset or subvolume before removing anything.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
   each with the other services that share it, plus its `references`, `data` and

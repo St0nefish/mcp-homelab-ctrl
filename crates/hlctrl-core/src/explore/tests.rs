@@ -1230,7 +1230,9 @@ async fn an_admin_directory_outside_every_root_is_not_called_a_directory() {
         .unwrap();
     let p = &r.detail.paths[0];
     assert_eq!(p.exists, Some(true), "{p:?}");
-    assert_eq!(p.kind, PathKind::None, "{p:?}");
+    assert_eq!(p.kind, PathKind::Unknown, "{p:?}");
+    assert_eq!(serde_json::to_value(p.kind).unwrap(), "unknown");
+    assert!(render_path(p).contains(": unknown\n"), "{}", render_path(p));
     assert!(p.dataset.is_none(), "{p:?}");
     assert!(
         p.notes
@@ -1245,17 +1247,56 @@ async fn an_admin_directory_outside_every_root_is_not_called_a_directory() {
     );
 }
 
-/// A project in scope that cannot be read fails the path query rather than
-/// dropping its binds.
+/// A project in scope that cannot be read is skipped with a note when the
+/// path is not in its directory (its binds are not shown; the storage
+/// answer is unchanged), and is the error when its directory holds the
+/// path.
 #[tokio::test]
-async fn an_unreadable_project_fails_the_path_query() {
+async fn an_unreadable_project_is_noted_unless_it_owns_the_path() {
+    use hlctrl_priv::proto::docker_ops::{LocateResult, ProjectSource};
+    use hlctrl_priv::proto::types::{RelPath, RootName};
     let Some(t) = T::new() else { return };
-    t.lab
-        .h
-        .on::<ComposeLocate, _>(|_| Err(HelperError::internal("locate failed (test)")));
-    let e = t
-        .ex(CallerRole::Admin)
+    let apps = t.lab.apps();
+    t.lab.h.on::<ComposeLocate, _>(move |p| {
+        let name = p.project.as_str();
+        if name == "traefik" {
+            return Err(HelperError::internal("locate failed (test)"));
+        }
+        let dir = apps.join(name);
+        if !dir.is_dir() {
+            return Err(HelperError::new(ErrorKind::NotFound, name));
+        }
+        Ok(LocateResult {
+            dir: PathRef {
+                root: RootName::parse("apps").unwrap(),
+                rel: RelPath::parse(name).unwrap(),
+            },
+            files: ["compose.yaml"]
+                .iter()
+                .filter(|f| dir.join(f).is_file())
+                .map(|f| RelPath::parse(f).unwrap())
+                .collect(),
+            from: ProjectSource::Probe,
+        })
+    });
+    let ex = t.ex(CallerRole::Admin);
+    let p = ex
         .classify_path(NODE, &format!("{}/media/data", t.apps()), None)
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::ServiceDir, "{p:?}");
+    assert_eq!(
+        p.dataset.as_ref().map(|d| d.name.as_str()),
+        Some("tank/apps/media")
+    );
+    assert!(
+        p.notes.iter().any(|n| n
+            .starts_with("project traefik could not be read: its bindings are not shown:")
+            && n.contains("locate failed")),
+        "{p:?}"
+    );
+    let e = ex
+        .classify_path(NODE, &format!("{}/traefik", t.apps()), None)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("locate failed"), "{e}");

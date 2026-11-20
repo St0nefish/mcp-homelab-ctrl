@@ -1149,7 +1149,9 @@ and disagree resolve to `required`.
   `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/references`,
   `/data`, `/baseline`, `/labels`, `/containers`,
   `/declared`, `/driver`, `/subnets`, `/compose_volume`, `/mountpoint`,
-  `/properties`, `/projects`, `/baseline_error`, `/next/*/args`; `homelab_status` `/nodes/*/containers/*/name`,
+  `/properties`, `/projects`, `/baseline_error`, `/next/*/args`;
+  `homelab_service_list` `/project`, `/project_dir`, `/storage_error`,
+  `/render_error`, `/services`, `/next/*/args`; `homelab_status` `/nodes/*/containers/*/name`,
   `/nodes/*/containers/*/image`, `/nodes/*/error`;
   `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
   `homelab_docker_volumes` `/volumes/*/name`, `/volumes/*/driver`, `/volumes/*/size`,
@@ -1374,10 +1376,12 @@ make before any destructive operation on a path.
   `kind` is `project` (a project's directory), `service_dir` (a directory a
   service binds, or inside one), `dataset` (a dataset's mountpoint),
   `subvolume` (a btrfs subvolume), `directory` (any other directory: its
-  storage was looked up and it is neither), `file` or `none` (nothing there,
-  nothing the caller may see, or a directory whose storage could not be
-  looked up: then `exists` is `true` and `notes` say why). The first that
-  applies wins, in that order; a `project` or `service_dir` that is also a
+  storage was looked up and it is neither), `file`, `unknown` (the path
+  exists but how it is stored could not be determined: an operator's
+  directory beneath none of the node's policy roots, below; `notes` say why)
+  or `none` (nothing there, or nothing the caller may see; for a grant whose
+  storage lookup was refused `exists` is `true` and `notes` say why). The
+  first that applies wins, in that order; a `project` or `service_dir` that is also a
   dataset's mountpoint or a subvolume keeps its `dataset` and says so in
   `notes` (`the path is a dataset's mountpoint`, `the path is a btrfs
   subvolume`). `bindings` are the service binds the path is (`same`), lies
@@ -1386,9 +1390,13 @@ make before any destructive operation on a path.
   could not be read.
 
   A lookup that fails is never turned into an answer about storage. For an
-  operator (admin), a failed stat (other than nothing there), a failed or
-  incomplete dataset or subvolume lookup, and a project in scope that cannot
-  be read each fail the call with that error. For a grant (tenant), the
+  operator (admin), a failed stat (other than nothing there) and a failed or
+  incomplete dataset or subvolume lookup each fail the call with that error.
+  For both callers, a project in scope that cannot be read fails the call
+  when its directory holds the path; any other is skipped with the note
+  `project <name> could not be read: its bindings are not shown: <why>` (its
+  binds decide only `service_dir` and `bindings`, never the storage kind).
+  For a grant (tenant), the
   helper's refusal (`denied`) of the stat leaves `exists: null` and kind
   `none` with `the path could not be read: <why>`; its refusal of the
   dataset or subvolume lookup adds `the dataset could not be resolved: <why>`
@@ -1398,7 +1406,8 @@ make before any destructive operation on a path.
   any other failure fails a grant's call too. A path beneath none of the
   node's policy roots is stat'ed for an operator, but the helper looks a
   dataset or subvolume up beneath a policy root only, so on a ZFS or btrfs
-  node such a directory is `none` with `exists: true` and the notes `the path
+  node such a directory is `unknown` (`exists: true`, `dataset` `null`) with
+  the notes `the path
   is beneath none of the node's policy roots` and `whether the path is a
   dataset's mountpoint or a btrfs subvolume is unknown: ...`, never
   `directory`. A grant classifies a path only within the projects it covers

@@ -466,6 +466,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         &[
             "/project",
             "/project_dir",
+            "/storage_error",
             "/render_error",
             "/services",
             "/next/*/args",
@@ -991,6 +992,15 @@ mod tests {
                 json!({"kind": "dataset", "name": "tank/web", "mountpoint": "/srv/web",
                     "properties": {"used": {"value": "1"}}, "projects": [{"project": "web"}]}),
             ],
+        );
+        // `homelab_service_list`'s shape, `storage_error` included.
+        assert!(paths("homelab_service_list").contains(&"/storage_error"));
+        assert_paths_resolve(
+            "homelab_service_list",
+            &json!({"node": "n1", "project": "web", "project_dir": "/srv/web",
+                "storage": null, "storage_error": "s", "render_error": "r",
+                "services": [{"name": "app", "data": [{"source": "/srv/web/data"}]}],
+                "next": [{"tool": "homelab_describe", "args": {"name": "app"}, "why": "w"}]}),
         );
         let status = StatusResult {
             nodes: vec![

@@ -294,8 +294,13 @@ pub enum PathKind {
     Directory,
     /// A file (or a symlink, or another non-directory).
     File,
-    /// Nothing there, nothing the caller may see, or a directory whose
-    /// storage could not be looked up (`exists: true`, and a note says why).
+    /// The path exists but how it is stored could not be determined (a
+    /// directory beneath none of the node's policy roots on a ZFS or btrfs
+    /// node, where the helper cannot look storage up); a note says why.
+    Unknown,
+    /// Nothing there, or nothing the caller may see (a tenant's refused
+    /// stat or storage lookup, with a note; `exists: true` when only the
+    /// storage lookup was refused).
     None,
 }
 
@@ -1054,12 +1059,9 @@ impl Explore<'_> {
         for ((node, _), r) in nodes.iter().zip(reads) {
             match r {
                 Ok(p) => {
-                    // `exists`: a directory whose storage is unknown is
-                    // kind `none` but is there.
-                    let something = p.kind != PathKind::None
-                        || p.exists == Some(true)
-                        || p.project.is_some()
-                        || !p.bindings.is_empty();
+                    // `unknown` (there, its storage not told) counts.
+                    let something =
+                        p.kind != PathKind::None || p.project.is_some() || !p.bindings.is_empty();
                     if something || nodes.len() == 1 {
                         paths.push(p);
                     }
@@ -1104,16 +1106,18 @@ impl Explore<'_> {
     /// asked about it. `None` for the admin.
     ///
     /// A lookup that fails is never turned into an answer about storage.
-    /// For the admin every failure (of the stat, of the dataset or
-    /// subvolume lookup, of reading a project in scope) is the error. For a
-    /// tenant the helper's refusal (`denied`) of the stat or of the storage
-    /// lookup is a note: what the path is stays unknown (kind `none`, unless
-    /// it is a project directory, a bound directory or a file, which say
-    /// nothing about storage); any other failure is the error. A directory
-    /// beneath none of the node's policy roots cannot have its dataset or
-    /// subvolume looked up (the helper resolves them beneath a root only):
-    /// on a ZFS or btrfs node it is kind `none` with `exists: true` and a
-    /// note, never `directory`.
+    /// For the admin every failure of the stat or of the dataset or
+    /// subvolume lookup is the error. For a tenant the helper's refusal
+    /// (`denied`) of the stat or of the storage lookup is a note: what the
+    /// path is stays unknown (kind `none`, unless it is a project directory,
+    /// a bound directory or a file, which say nothing about storage); any
+    /// other failure is the error. A project in scope that cannot be read
+    /// is the error when its directory holds the path; any other is skipped
+    /// with a note (its binds are not shown, which never changes a storage
+    /// answer). A directory beneath none of the node's policy roots cannot
+    /// have its dataset or subvolume looked up (the helper resolves them
+    /// beneath a root only): on a ZFS or btrfs node it is kind `unknown`
+    /// with a note, never `directory`.
     ///
     /// # Errors
     ///
@@ -1159,10 +1163,25 @@ impl Explore<'_> {
             .collect()
             .await;
         let mut bindings = Vec::new();
-        for r in renders {
-            // A project that cannot be read is the error: skipping it would
-            // drop its binds and misreport a bound directory.
-            let f = r?;
+        // Projects whose binds are not shown, each said in `notes`. Binds
+        // decide only `service_dir` and the relations, never the storage
+        // kind (which comes from the path's own lookups below), so a skipped
+        // project cannot make a storage answer wrong.
+        let mut skipped_notes = Vec::new();
+        for ((p, _), r) in dirs.iter().zip(renders) {
+            let f = match r {
+                Ok(f) => f,
+                Err(e) if is_transport(&e) => return Err(e),
+                // The project whose directory holds the path cannot be left
+                // out: the answer would be about it.
+                Err(e) if owner.as_ref().is_some_and(|(o, _, _)| *o == p) => return Err(e),
+                Err(e) => {
+                    skipped_notes.push(format!(
+                        "project {p} could not be read: its bindings are not shown: {e}"
+                    ));
+                    continue;
+                }
+            };
             for (service, mounts) in render_mounts(&f) {
                 for m in mounts.into_iter().filter(|m| m.kind == "bind") {
                     let Some(src) = &m.source else { continue };
@@ -1188,11 +1207,17 @@ impl Explore<'_> {
         }
         let tenant = projects.is_some();
         if tenant && owner.is_none() && bindings.is_empty() {
-            return Ok(PathInfo::none(
+            let mut info = PathInfo::none(
                 Some(node),
                 &path,
-                "outside every project this caller may see",
-            ));
+                if skipped_notes.is_empty() {
+                    "outside every project this caller may see"
+                } else {
+                    "outside every project this caller may see that could be read"
+                },
+            );
+            info.notes.extend(skipped_notes);
+            return Ok(info);
         }
         let role = match owner {
             Some((p, _, _)) => ProjectName::parse(p)
@@ -1210,7 +1235,7 @@ impl Explore<'_> {
         // failure for the admin, is the error (see the doc above).
         let noted = |e: &HlError| tenant && is_denied(e);
         let filesystem = self.entry(node)?.filesystem;
-        let mut notes = Vec::new();
+        let mut notes = skipped_notes;
         let stat = match target {
             Some(t) => match self.stat(&client, t, role.clone()).await {
                 Ok(k) => Some(k),
@@ -1223,8 +1248,12 @@ impl Explore<'_> {
             None => None,
         };
         let is_dir = stat == Some(Some(Kind::Dir));
-        // The storage of the path could not be told.
+        // A tenant's storage lookup was refused: what the path is stays
+        // unknown to it (`none`, nothing the caller may see).
         let mut storage_unknown = false;
+        // The path exists but its storage cannot be looked up at all (an
+        // admin's directory beneath no policy root): `unknown`.
+        let mut unresolvable = false;
         let dataset = match &root_ref {
             Some(r) if stat.flatten().is_some() => {
                 let lookup = self
@@ -1266,7 +1295,7 @@ impl Explore<'_> {
                      the node's helper looks storage up beneath a policy root only"
                         .to_string(),
                 );
-                storage_unknown = true;
+                unresolvable = true;
             }
         }
         let kind = match stat {
@@ -1285,8 +1314,10 @@ impl Explore<'_> {
                     PathKind::Dataset
                 } else if subvolume {
                     PathKind::Subvolume
-                } else if is_dir && storage_unknown {
+                } else if is_dir && unresolvable {
                     // Never `directory` for a storage that was not read.
+                    PathKind::Unknown
+                } else if is_dir && storage_unknown {
                     PathKind::None
                 } else if is_dir {
                     PathKind::Directory
@@ -2561,8 +2592,7 @@ fn path_next(info: &PathInfo) -> Vec<NextCall> {
                 },
             ));
         }
-        // `exists`: a directory whose storage is unknown is kind `none`.
-        _ if info.kind != PathKind::None || info.exists == Some(true) => out.push(next(
+        _ if info.kind != PathKind::None => out.push(next(
             "homelab_file_read",
             json!({"node": node, "path": info.path}),
             "read it by its absolute path (an operator's form)",
