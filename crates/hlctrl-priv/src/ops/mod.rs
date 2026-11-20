@@ -25,6 +25,7 @@ pub mod remove_tree;
 pub mod sanoid;
 pub mod scrub;
 pub mod secret;
+pub mod storage;
 pub mod update;
 pub mod zfs;
 
@@ -125,6 +126,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     update::register(d, rt);
     sanoid::register(d, rt);
     host::register(d, rt);
+    storage::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------

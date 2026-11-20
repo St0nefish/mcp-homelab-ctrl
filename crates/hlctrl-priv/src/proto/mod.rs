@@ -18,6 +18,8 @@
 //! - [`role`] — the caller's role every content op carries.
 //! - [`sanoid_ops`] — the `sanoid.*` ops.
 //! - [`host_ops`] — the `host.*` ops.
+//! - [`storage_ops`] — `storage.identify`, the policy-free storage identity
+//!   read.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -32,6 +34,7 @@ pub mod method;
 pub mod ops;
 pub mod role;
 pub mod sanoid_ops;
+pub mod storage_ops;
 pub mod stream;
 pub mod types;
 pub mod version;

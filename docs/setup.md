@@ -228,6 +228,12 @@ refusal there would make the controller report storage wrongly. The floor still 
 them (`pseudo_fs`, `run_secrets`). A tenant's lookup is held to every block, as any of
 its reads is.
 
+No node policy key applies to `storage.identify`, the helper's policy-free storage
+identity read: `roots`, `fs.allow_paths`, `fs.block_paths` and `fs.block_datasets` never
+change or refuse its answer, for any caller. There is nothing to configure for it on a
+node; which caller may ask about which path is the server's decision (no server path
+calls the op yet).
+
 Node policy holds the node's own facts and the floor every caller shares, nothing per
 caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/schema.rs`):
 

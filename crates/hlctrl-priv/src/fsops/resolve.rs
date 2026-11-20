@@ -357,6 +357,72 @@ pub fn locate(root: &RootFd, rel: &RelPath) -> Result<Located, FsOpError> {
     })
 }
 
+/// What [`open_following`] found.
+#[derive(Debug)]
+pub enum Followed {
+    /// The inode the path names after every symlink, as an `O_PATH` fd
+    /// (which reads nothing and lists nothing), and its stat.
+    Found(OwnedFd, RawStat),
+    /// No such path: a component is missing (a dangling symlink included)
+    /// or is not a directory.
+    Missing,
+}
+
+/// Open the absolute path `/<rel>` the way the kernel's own lookup would,
+/// **following** every symlink, for a storage identity read: `openat2(/,
+/// rel, O_PATH | O_CLOEXEC, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` from a
+/// fresh `O_PATH` fd of `/`, tried with `O_DIRECTORY` first so a final
+/// automount point is mounted before it is answered for. `RESOLVE_IN_ROOT` from `/` resolves an absolute
+/// link target and `..` exactly as an ordinary lookup does; magic links
+/// (`/proc/<pid>/fd/*`, `/proc/<pid>/root`) are refused. The result is an
+/// `O_PATH` fd, which no read or `getdents` accepts and which is never
+/// re-opened here, so nothing reached through it can disclose content.
+///
+/// This is the one lookup in the crate that follows symlinks. Every other
+/// target is resolved with every symlink refused ([`open_beneath`]).
+///
+/// # Errors
+///
+/// [`FsOpError::Symlink`] for `ELOOP` (too many links, or a magic link),
+/// [`FsOpError::NoOpenat2`], or the open's or `fstat`'s syscall error.
+pub fn open_following(rel: &RelPath) -> Result<Followed, FsOpError> {
+    let root = open_root(&NormPath::parse("/").map_err(|e| FsOpError::InvalidPath {
+        detail: e.to_string(),
+    })?)?;
+    let open = |oflags: OFlags| {
+        let mut attempts = 0;
+        loop {
+            match rustix::fs::openat2(
+                root.as_fd(),
+                rel.as_str(),
+                oflags | OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+            ) {
+                Err(Errno::AGAIN) if attempts < RACE_RETRIES => attempts += 1,
+                r => return r,
+            }
+        }
+    };
+    // A final component that is an automount point (`.zfs/snapshot/<s>`) is
+    // mounted by a lookup with a directory or open intent, and an `O_PATH`
+    // open carries no open intent; so a directory is opened `O_DIRECTORY`
+    // first, which mounts it and answers for what is mounted there. Only a
+    // target that is not a directory falls back to the plain open.
+    let fd = match open(OFlags::DIRECTORY) {
+        Ok(fd) => fd,
+        Err(Errno::NOTDIR) => match open(OFlags::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(Followed::Missing),
+            Err(e) => return Err(classify_open(e, "target")),
+        },
+        Err(Errno::NOENT) => return Ok(Followed::Missing),
+        Err(e) => return Err(classify_open(e, "target")),
+    };
+    let st = fstat(fd.as_fd())?;
+    Ok(Followed::Found(fd, st))
+}
+
 /// Open `rel` beneath `root` as an `O_PATH | O_NOFOLLOW` fd and `fstat` it:
 /// the first step for every existing target.
 ///

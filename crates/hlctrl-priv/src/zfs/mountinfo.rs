@@ -87,6 +87,10 @@ pub struct MountEntry {
     pub root: Field,
     /// Field 5: the mount point, relative to the reader's root.
     pub mount_point: Field,
+    /// Field 5 decoded to the kernel's bytes, whatever they are: what a
+    /// path the kernel printed (`/proc/self/fd/N`) is compared with, since
+    /// [`Field::text`] is lossy for a name that is not UTF-8.
+    pub mount_point_bytes: Vec<u8>,
     /// The optional fields (`shared:N`, `master:N`, …).
     pub optional: Vec<String>,
     pub fs_type: String,
@@ -121,7 +125,22 @@ pub fn source_within(source: &str, dataset: &str) -> bool {
 /// Decode mountinfo's three-digit octal escapes. A backslash not followed by
 /// three octal digits is kept.
 pub fn decode_octal(s: &str) -> Field {
-    let b = s.as_bytes();
+    field_of(unescape(s.as_bytes()))
+}
+
+/// Decoded bytes as a [`Field`]: exact when they are UTF-8.
+fn field_of(out: Vec<u8>) -> Field {
+    match String::from_utf8(out) {
+        Ok(text) => Field { text, exact: true },
+        Err(e) => Field {
+            text: String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            exact: false,
+        },
+    }
+}
+
+/// [`decode_octal`]'s escape decoding, bytes to bytes.
+fn unescape(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -141,13 +160,7 @@ pub fn decode_octal(s: &str) -> Field {
         out.push(b[i]);
         i += 1;
     }
-    match String::from_utf8(out) {
-        Ok(text) => Field { text, exact: true },
-        Err(e) => Field {
-            text: String::from_utf8_lossy(e.as_bytes()).into_owned(),
-            exact: false,
-        },
-    }
+    out
 }
 
 /// Encode a path as the kernel's `qword_get` (nfsd's write parser) and
@@ -173,41 +186,76 @@ pub fn encode_octal(s: &str) -> String {
 /// [`OutputError`] for a row with too few fields, no `-` separator, or a
 /// non-numeric id or device.
 pub fn parse_line(line: &str) -> Result<MountEntry, OutputError> {
-    let bad = |why: &str| OutputError::new("mountinfo", format!("row {line:?}: {why}"));
-    let fields: Vec<&str> = line.split(' ').collect();
+    parse_row(line.as_bytes())
+}
+
+/// [`parse_line`] over the row's bytes. The kernel escapes only a space,
+/// tab, newline and backslash, so a name that is not UTF-8 reaches the
+/// table raw; its fields decode to a [`Field`] that is not `exact`, and
+/// the row still parses.
+fn parse_row(line: &[u8]) -> Result<MountEntry, OutputError> {
+    let bad = |why: &str| {
+        OutputError::new(
+            "mountinfo",
+            format!("row {:?}: {why}", String::from_utf8_lossy(line)),
+        )
+    };
+    let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
     let sep = fields
         .iter()
         .skip(6)
-        .position(|f| *f == "-")
+        .position(|f| *f == b"-")
         .map(|p| p + 6)
         .ok_or_else(|| bad("no ` - ` separator after six fields"))?;
     if fields.len() < sep + 3 {
         return Err(bad("fewer than two fields after the separator"));
     }
-    let id = |s: &str| {
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let id = |s: &[u8]| {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
             return Err(bad("non-numeric mount id"));
         }
-        s.parse::<u64>().map_err(|_| bad("mount id out of range"))
+        std::str::from_utf8(s)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| bad("mount id out of range"))
     };
-    let fs_type = decode_octal(fields[sep + 1]);
+    let decode = |f: &[u8]| field_of(unescape(f));
+    let fs_type = decode(fields[sep + 1]);
     if !fs_type.exact {
         return Err(bad("filesystem type is not UTF-8"));
     }
     let overlay = if fs_type.text == "overlay" {
-        overlay_dirs(fields.get(sep + 3).copied().unwrap_or_default())
+        let opts = fields.get(sep + 3).copied().unwrap_or_default();
+        match std::str::from_utf8(opts) {
+            Ok(opts) => overlay_dirs(opts),
+            // Every directory read from options that are not UTF-8 is
+            // marked inexact: none is handed back to the kernel.
+            Err(_) => overlay_dirs(&String::from_utf8_lossy(opts))
+                .into_iter()
+                .map(|(o, f)| (o, Field { exact: false, ..f }))
+                .collect(),
+        }
     } else {
         Vec::new()
     };
+    let dev = std::str::from_utf8(fields[2])
+        .ok()
+        .and_then(DevId::parse_decimal)
+        .ok_or_else(|| bad("invalid major:minor"))?;
+    let mount_point_bytes = unescape(fields[4]);
     Ok(MountEntry {
         mount_id: id(fields[0])?,
         parent_id: id(fields[1])?,
-        dev: DevId::parse_decimal(fields[2]).ok_or_else(|| bad("invalid major:minor"))?,
-        root: decode_octal(fields[3]),
-        mount_point: decode_octal(fields[4]),
-        optional: fields[6..sep].iter().map(|s| (*s).to_string()).collect(),
+        dev,
+        root: decode(fields[3]),
+        mount_point: field_of(mount_point_bytes.clone()),
+        mount_point_bytes,
+        optional: fields[6..sep]
+            .iter()
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect(),
         fs_type: fs_type.text,
-        source: decode_octal(fields[sep + 2]),
+        source: decode(fields[sep + 2]),
         overlay,
     })
 }
@@ -279,15 +327,36 @@ fn lower_layers(value: &str) -> Vec<Field> {
 ///
 /// # Errors
 ///
-/// [`OutputError`] for bytes that are not UTF-8 or the first bad row.
+/// [`OutputError`] for bytes that are not UTF-8 or the first bad row. A
+/// table with a raw non-UTF-8 name fails whole: every consumer of this
+/// parser places or compares mount points as text, and fails closed.
 pub fn parse(bytes: &[u8]) -> Result<Vec<MountEntry>, OutputError> {
-    // The kernel escapes every byte that could break a row; the raw file is
-    // ASCII whatever the names hold.
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| OutputError::new("mountinfo", "the table is not UTF-8".to_string()))?;
-    text.lines()
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(OutputError::new(
+            "mountinfo",
+            "the table is not UTF-8".to_string(),
+        ));
+    }
+    parse_bytes(bytes)
+}
+
+/// [`parse`] for a reader that compares mount points as bytes
+/// ([`MountEntry::mount_point_bytes`]) and never acts on an inexact
+/// [`Field`]: `storage.identify` alone. The kernel escapes every byte that
+/// could break a row (space, tab, newline, backslash) and nothing else, so a
+/// name that is not UTF-8 is raw in the table; here its row still parses,
+/// with that field inexact. Rows are split as bytes the way `str::lines()`
+/// splits text (one `\n`, optionally after one `\r`).
+///
+/// # Errors
+///
+/// [`OutputError`] for the first bad row.
+pub fn parse_bytes(bytes: &[u8]) -> Result<Vec<MountEntry>, OutputError> {
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .map(crate::line::strip_line_ending_bytes)
         .filter(|l| !l.is_empty())
-        .map(parse_line)
+        .map(parse_row)
         .collect()
 }
 
@@ -416,6 +485,24 @@ mod tests {
         assert_eq!(encode_octal("a b\tc\nd\\e"), "a\\040b\\011c\\012d\\134e");
         let lossy = decode_octal("\\377");
         assert!(!lossy.exact);
+    }
+
+    /// A name that is not UTF-8 is raw in the table (the kernel escapes only
+    /// a space, tab, newline and backslash): [`parse`] refuses the table;
+    /// [`parse_bytes`] parses the row, marks its text inexact and keeps the
+    /// bytes.
+    #[test]
+    fn a_raw_non_utf8_mount_point_parses_with_its_bytes() {
+        let table = b"1 0 0:1 / / rw shared:1 - ext4 /dev/sda1 rw\n\
+                      2 1 0:52 / /pool/caf\xe9\\040x rw shared:2 - zfs pool/app rw\r\n";
+        assert!(parse(table).is_err(), "the strict parser fails closed");
+        let rows = parse_bytes(table).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].mount_point_bytes, b"/pool/caf\xe9 x");
+        assert!(!rows[1].mount_point.exact);
+        assert_eq!(rows[1].source.text, "pool/app");
+        assert!(rows[1].source.exact);
+        assert_eq!(rows[0].mount_point_bytes, b"/");
     }
 
     #[test]

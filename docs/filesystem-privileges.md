@@ -620,6 +620,16 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   the compiled-in blocks, the floor and the project rules, and the server asks the user
   before it (trigger `write_unlisted_path`). No privilege beyond the root the helper
   already has is involved: the entry scopes what the server lets through unasked.
+- `storage.identify` answers how any absolute path on the node is stored (whether it
+  exists, its canonical path, its kind, its ZFS dataset or btrfs subvolume) and takes no
+  node policy: no root, allow or block entry and no floor rule applies, for any caller,
+  and its params carry no role; which caller may ask about which path is the controller's
+  decision (no controller path calls the op yet). It needs root only to see every path
+  and to read `/proc/self/mountinfo`: it
+  follows symlinks with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` from `/` into
+  an `O_PATH` fd, which no read or listing accepts, takes the filesystem type from
+  `fstatfs`, and runs only `btrfs subvolume show` on a btrfs directory. It never reads a
+  file's content, lists a directory or runs `zfs`.
 - The path ops also take an absolute path outside the roots, from an admin only (a
   tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
   helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |

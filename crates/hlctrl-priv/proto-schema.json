@@ -27755,6 +27755,179 @@
         "type": "object"
       }
     },
+    "storage.identify": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "btrfs": {
+            "properties": {
+              "is_subvolume": {
+                "type": "boolean"
+              },
+              "subvolume": {
+                "properties": {
+                  "creation_time": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "flags": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "generation": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "parent_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "parent_uuid": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "received_uuid": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "subvolume_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "top_level_id": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "uuid": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "uuid"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "is_subvolume"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "dir",
+                      "file"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "const": "other",
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolved_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zfs": {
+            "properties": {
+              "dataset": {
+                "type": "string"
+              },
+              "is_dataset_root": {
+                "type": "boolean"
+              },
+              "mountpoint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snapshot": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "dataset",
+              "is_dataset_root"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "exists"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.create": {
       "params": {
         "additionalProperties": false,

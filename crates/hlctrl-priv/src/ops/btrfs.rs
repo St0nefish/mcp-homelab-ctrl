@@ -345,6 +345,16 @@ fn show_fd(prog: &ResolvedProgram, fd: BorrowedFd<'_>) -> Result<Option<Shown>, 
         .map_err(unreadable)
 }
 
+/// `btrfs subvolume show` on a directory the caller already opened: its
+/// properties, or `None` when it is not a subvolume. The same reading
+/// `btrfs.subvolume_show` makes, for `storage.identify`.
+pub(crate) fn subvolume_info(
+    prog: &ResolvedProgram,
+    dir: BorrowedFd<'_>,
+) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
+    Ok(show_fd(prog, dir)?.map(|s| s.info))
+}
+
 /// The properties of the subvolume at `path`, or `None` when it is not one.
 pub fn subvolume_show(
     rt: &Runtime,

@@ -1502,6 +1502,13 @@ controller decides:
   `fs.block_paths` or `fs.block_datasets` entry refuses it, only the floor; a
   tenant's is held to both. A tenant never gets the absolute form (`denied`,
   rule `abs_path`). A refusal is a typed `denied` naming the rule.
+  `storage.identify` is outside this check altogether: it reads how any path
+  is stored (exists, canonical path, kind, ZFS dataset or btrfs subvolume)
+  with no node policy and no role, because policy governs writes and content
+  reads and storage identity is visible for the whole filesystem. It returns
+  typed identity facts only, never content. Who may ask about which path is
+  decided by the controller (the admin about any path, a tenant within its
+  grant), never by the helper; no controller path calls it yet.
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
