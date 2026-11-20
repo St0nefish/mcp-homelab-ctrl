@@ -215,7 +215,7 @@ fn check_date(kind: &str, value: &str) -> Result<()> {
                 c.is_ascii_digit()
             }
         });
-    if !shaped || chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
+    if !shaped || jiff::civil::Date::strptime("%Y-%m-%d", value).is_err() {
         return Err(invalid(format!("{kind} must be a date written YYYY-MM-DD")));
     }
     Ok(())
