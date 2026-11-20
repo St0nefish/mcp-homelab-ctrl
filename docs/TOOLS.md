@@ -1136,13 +1136,15 @@ and disagree resolve to `required`.
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
   `/skipped/*/error`, and of its detail `/projects/*/project`,
   `/projects/*/project_dir`, `/projects/*/compose_files`, `/projects/*/env_file`,
-  `/projects/*/dataset`, `/projects/*/render_error`, `/projects/*/services`,
+  `/projects/*/dataset`, `/projects/*/storage_error`,
+  `/projects/*/render_error`, `/projects/*/services`,
   `/projects/*/networks`, `/projects/*/volumes`, `/projects/*/next/*/args`,
   `/detail_errors`, `/paths/*/path`, `/paths/*/project`, `/paths/*/project_dir`,
   `/paths/*/relative_path`, `/paths/*/bindings`, `/paths/*/dataset`,
   `/paths/*/notes`, `/paths/*/next/*/args`; `homelab_describe` `/name`,
   `/project`, `/service`, `/project_dir`, `/compose_files`, `/env_file`,
-  `/env_keys`, `/env_keys_error`, `/dataset`, `/render_error`, `/services`,
+  `/env_keys`, `/env_keys_error`, `/dataset`, `/storage_error`,
+  `/render_error`, `/services`,
   `/networks`, `/volumes`, `/summary`, `/definition`, `/definition_withheld`,
   `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/references`,
   `/data`, `/baseline`, `/labels`, `/containers`,
@@ -1333,7 +1335,11 @@ make before any destructive operation on a path.
 
   `storage` is `dataset` (a ZFS dataset is mounted at the directory),
   `subvolume` (a btrfs subvolume) or `directory`; `dataset` is the dataset the
-  directory lives in (ZFS nodes; `null` elsewhere). A service's `state` is
+  directory lives in (ZFS nodes; `null` elsewhere). On a ZFS node whose
+  dataset lookup the helper refused or failed (for instance a block entry in
+  the node policy), `storage` and `dataset` are `null` (unknown, never
+  `directory`) and `storage_error` says why; the field is absent otherwise.
+  A service's `state` is
   its container's, or `absent`; `drift` is `current`, `stale` (an `up` would
   recreate it), `not_created` or `null` when it could not be read;
   `healthcheck` is `null` when the project did not render (`render_error`
@@ -1367,7 +1373,9 @@ make before any destructive operation on a path.
   see). `bindings` are the service binds the path is (`same`), lies inside
   (`inside`) or contains (`contains`: removing the path removes that
   service's data); `notes` say so in words. `exists` is `null` when the path
-  could not be read. A path beneath none of the node's policy roots is
+  could not be read. When the dataset lookup of an existing path failed, `notes`
+  carries `the dataset could not be resolved: <why>` and `dataset` is `null`.
+  A path beneath none of the node's policy roots is
   stat'ed for an operator and has no dataset. A grant classifies a path only
   within the projects it covers on each node (a `project` or `root` rule);
   anything else is `none` with no project, bind or dataset, and nothing is
@@ -1375,7 +1383,8 @@ make before any destructive operation on a path.
 - **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
   same core functions, default rule, argument rules and `-o json` body. The
   table form prints the container rows (none for a path), then each project
-  or path as indented lines.
+  (with a `storage error:` line when the dataset lookup failed) or path as
+  indented lines.
 
 ### `homelab_describe`
 
@@ -7608,7 +7617,9 @@ read-only. Grantable on a project rule; a grant reads its own projects.
 **Arguments:** `project`; `node?`.
 
 **Result:** `node`, `project`, `project_dir`, `storage` (the project's:
-`dataset`, `subvolume`, `directory`), `render_error` (when the project does
+`dataset`, `subvolume`, `directory`; `null` when its dataset lookup failed, a
+service's `data` storage likewise: see `storage_error` of `homelab_which`),
+`render_error` (when the project does
 not render), `services: [{name, state (running, exited, ... or absent
 without a container), containers, image, ports, networks, mounts,
 healthcheck, drift (current, stale, not_created), temporary, data: [{source,

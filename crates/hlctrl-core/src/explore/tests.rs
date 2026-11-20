@@ -7,6 +7,8 @@ use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
     BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline, VolumeDetail, VolumeUser,
 };
+use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+use hlctrl_priv::proto::zfs_ops::ZfsResolvePath;
 use serde_json::{Value, json};
 
 use super::*;
@@ -903,4 +905,86 @@ fn relative_to_is_component_wise() {
     assert_eq!(relative_to("/a/b", "/a/b/c/d").as_deref(), Some("c/d"));
     assert_eq!(relative_to("/a/b", "/a/bc"), None);
     assert_eq!(relative_to("/", "/x").as_deref(), Some("x"));
+}
+
+/// Make the helper refuse every `zfs.resolve_path`, as a block entry in the
+/// node policy does.
+fn deny_dataset_lookups(t: &T) {
+    t.lab.h.on::<ZfsResolvePath, _>(|_| {
+        Err(HelperError::new(
+            ErrorKind::Denied,
+            "the path is on a block entry (test)",
+        ))
+    });
+}
+
+#[tokio::test]
+async fn a_denied_dataset_lookup_leaves_storage_unknown_and_says_why() {
+    let Some(t) = T::new() else { return };
+    deny_dataset_lookups(&t);
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(d.storage, None, "{d:?}");
+    assert!(d.dataset.is_none(), "{d:?}");
+    let e = d.storage_error.as_deref().expect("storage_error");
+    assert!(e.contains("block entry"), "{e}");
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(v["storage"], Value::Null);
+    assert!(v["storage_error"].as_str().is_some(), "{v}");
+    assert!(!v.to_string().contains("\"directory\""), "{v}");
+    // The terminal rendering says it too.
+    assert!(render_project(&d).contains("storage error:"));
+}
+
+#[tokio::test]
+async fn a_dataset_lookup_that_worked_carries_no_storage_error() {
+    let Some(t) = T::new() else { return };
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert!(d.storage_error.is_none());
+    assert!(
+        serde_json::to_value(&d)
+            .unwrap()
+            .get("storage_error")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_denied_dataset_lookup_is_noted_on_a_classified_path() {
+    let Some(t) = T::new() else { return };
+    deny_dataset_lookups(&t);
+    let p = t
+        .ex(CallerRole::Admin)
+        .classify_path(NODE, &format!("{}/media", t.apps()), None)
+        .await
+        .unwrap();
+    assert!(p.dataset.is_none(), "{p:?}");
+    assert!(
+        p.notes
+            .iter()
+            .any(|n| n.starts_with("the dataset could not be resolved:") && n.contains("block")),
+        "{p:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_denied_dataset_lookup_leaves_data_dir_storage_unknown() {
+    let Some(t) = T::new() else { return };
+    deny_dataset_lookups(&t);
+    let l = t
+        .ex(CallerRole::Admin)
+        .service_list(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(l.storage, None, "{l:?}");
+    let web = l.services.iter().find(|s| s.summary.name == "web").unwrap();
+    assert!(!web.data.is_empty());
+    assert!(web.data.iter().all(|d| d.storage.is_none()), "{web:?}");
 }

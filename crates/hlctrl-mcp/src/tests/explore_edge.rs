@@ -95,6 +95,37 @@ async fn which_details_a_project_query_by_default_and_a_broad_one_on_request() {
 }
 
 #[tokio::test]
+async fn which_says_so_when_the_dataset_lookup_is_refused() {
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::zfs_ops::ZfsResolvePath;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.h.on::<ZfsResolvePath, _>(|_| {
+        Err(HelperError::new(
+            ErrorKind::Denied,
+            "the path is on a block entry (test)",
+        ))
+    });
+    let Json(out) = server
+        .homelab_which(args(json!({"service": "media"})))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    let p = &out["projects"][0];
+    // Unknown, not a plain directory.
+    assert_eq!(p["storage"], Value::Null, "{p}");
+    assert_eq!(p["dataset"], Value::Null, "{p}");
+    assert!(
+        p["storage_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("block entry")),
+        "{p}"
+    );
+    assert!(!p.to_string().contains("\"directory\""), "{p}");
+}
+
+#[tokio::test]
 async fn which_classifies_a_path_for_the_operator() {
     let Some(lab) = Lab::new() else { return };
     let tmp = tempfile::tempdir().unwrap();
