@@ -568,7 +568,9 @@ Every commit that touches `nodes/<host>/` is then signed when made. Commits else
 server's and the CLI's own `changes/` and `baseline/` commits) stay unsigned and are accepted,
 since they change nothing under `nodes/<host>/`. A signature endorses the whole `nodes/<host>/`
 directory as it is in that commit, not only the lines the commit changed: read what is
-in the tree before signing on top of someone else's commit.
+in the tree before signing on top of someone else's commit. Day-to-day practice (a push
+hook, rebase and merge pitfalls, rollout order, key care) is in
+[`signed-policy-practices.md`](signed-policy-practices.md).
 
 Each node's pin is `/etc/hlctrl/allowed_signers`, one line per accepted key, in OpenSSH
 `allowed_signers` format with the `git` namespace:
