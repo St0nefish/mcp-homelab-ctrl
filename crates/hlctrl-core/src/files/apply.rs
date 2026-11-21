@@ -202,7 +202,8 @@ pub(crate) fn attrs_of(st: &Stat) -> Attrs {
 ///
 /// For a created file, `request` is applied at creation; what it leaves
 /// unset takes the helper's defaults (§7.3: the parent directory's owner and
-/// group, the file mode derived from the parent's).
+/// group, the file mode derived from the parent's), unless an enforcing file
+/// rule (`crate::file_rules`) already filled it in before the call.
 ///
 /// # Errors
 ///

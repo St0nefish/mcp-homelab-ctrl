@@ -26,6 +26,8 @@ pub struct LifecycleCtx<'a> {
     pub caller: CallerRole,
     /// The `server.yaml` `standards` section (`None`: no section).
     pub standards: Option<&'a StandardsConfig>,
+    /// The `server.yaml` `file_rules` section (`None`: no section).
+    pub file_rules: Option<&'a crate::file_rules::FileRules>,
     /// Which ingress the call came through, for the lock holder.
     pub tool: HolderTool,
     pub reason: Option<String>,

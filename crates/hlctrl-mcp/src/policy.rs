@@ -203,6 +203,7 @@
 //! `homelab_changelog_add`'s `reason` is a mandatory schema field of its
 //! own, not gated through this mechanism.
 
+use hlctrl_core::file_rules::FileRules;
 use hlctrl_core::standards::StandardsConfig;
 use std::{
     collections::HashMap,
@@ -287,6 +288,7 @@ struct RawPolicyConfig {
     #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     principals: PrincipalsSection,
     standards: Option<StandardsConfig>,
+    file_rules: Option<FileRules>,
 }
 
 /// The `shared` section ([The `shared` section](#the-shared-section)):
@@ -336,6 +338,9 @@ pub struct PolicyConfig {
     /// The `standards` section (`hlctrl_core::standards`): `None` when the
     /// file has none (the checks are off).
     standards: Option<StandardsConfig>,
+    /// The `file_rules` section (`hlctrl_core::file_rules`): `None` when the
+    /// file has none (no rules).
+    file_rules: Option<FileRules>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -831,6 +836,7 @@ impl PolicyConfig {
             approval: ApprovalSection::default(),
             principals: PrincipalsSection::default(),
             standards: None,
+            file_rules: None,
         }
     }
 
@@ -892,12 +898,18 @@ impl PolicyConfig {
             approval: raw.approval,
             principals: raw.principals,
             standards: raw.standards,
+            file_rules: raw.file_rules,
         }
     }
 
     /// The `standards` section, when the file has one.
     pub fn standards(&self) -> Option<&StandardsConfig> {
         self.standards.as_ref()
+    }
+
+    /// The `file_rules` section, when the file has one.
+    pub fn file_rules(&self) -> Option<&FileRules> {
+        self.file_rules.as_ref()
     }
 
     /// The `approval` section ([`crate::approval`]).
@@ -975,6 +987,43 @@ mod tests {
         ] {
             assert!(PolicyConfig::from_yaml(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn file_rules_section_parses_and_a_bad_one_refuses_the_file() {
+        let good = "file_rules:\n  - {match: \"/**/.kbackup.toml\", owner: root, mode: \"0644\", enforce: true}\n";
+        let p = PolicyConfig::from_yaml(good).unwrap();
+        assert_eq!(p.file_rules().unwrap().rules().len(), 1);
+        assert!(PolicyConfig::defaults().file_rules().is_none());
+        assert!(
+            PolicyConfig::from_yaml("file_rules:\n")
+                .unwrap()
+                .file_rules()
+                .is_none()
+        );
+        for bad in [
+            "file_rules:\n  - {match: \"relative\", owner: root, enforce: true}\n",
+            "file_rules:\n  - {match: \"/a\", enforce: true}\n",
+            "file_rules:\n  - {match: \"/a\", owner: root}\n",
+            "file_rules:\n  - {match: \"/a\", owner: root, enforce: true, extra: 1}\n",
+        ] {
+            assert!(PolicyConfig::from_yaml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bad_file_rules_edit_keeps_the_running_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        std::fs::write(
+            &path,
+            "file_rules:\n  - {match: \"/a\", owner: root, enforce: true}\n",
+        )
+        .unwrap();
+        let shared = SharedPolicy::load(&path, None).unwrap();
+        std::fs::write(&path, "file_rules:\n  - {match: \"/a\", enforce: true}\n").unwrap();
+        assert!(shared.reload_if_changed(&path).is_err());
+        assert!(shared.current().file_rules().is_some());
     }
 
     #[test]

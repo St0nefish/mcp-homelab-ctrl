@@ -332,6 +332,12 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "editing-files",
             "Name a path inside the root; a grant only reads or lists a policy root itself.",
         ),
+        "file_rule" => h(
+            "editing-files",
+            "Leave owner, group and mode off the write, or give the file rule's value exactly as \
+             the rule spells it: the owner's `file_rules` set them for this path and a content \
+             write cannot give others.",
+        ),
         "redacted" => h(
             "secrets",
             "Edit a redacted file only with `homelab_file_edit` replacements that keep it valid \

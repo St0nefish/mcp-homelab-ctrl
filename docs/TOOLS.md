@@ -2000,6 +2000,36 @@ return `created` (bool), `attrs` and `attr_warnings`, and, when non-empty,
   standard error object (`denied`, `unreachable`, `helper`, …). An attribute
   listed here is not in `applied`. Fix it with `homelab_file_attrs`; do not
   repeat the write, whose `read_sha256` no longer matches.
+- `file_rule_notices`: present only when non-empty, `[{ "rule", "attrs":
+  ["owner" | "group" | "mode", …], "message" }]` — where an admin's explicit
+  value differs from the `file_rules` rule that covers the path and was
+  applied (below). `rule` is the rule's `match` as written.
+
+**File rules.** The `file_rules` section of `server.yaml` (§Configuration,
+*`file_rules`*) names files that must have a given owner, group or mode
+wherever they sit. A rule with `enforce: true` governs every content write of
+a file the tools make (`homelab_file_write`, `homelab_file_edit`,
+`homelab_secret_wire`, and the seed and compose files the project lifecycle
+tools write): a new file takes the rule's owner, group and mode in place of
+its parent directory's, and an existing file is corrected to them after the
+write, by the same follow-up as an explicit attribute change (so a failure
+is an `attr_warnings` entry). An attribute the rule does not set keeps the
+behaviour described above. A rule with `enforce: false` changes nothing on a
+write; only `homelab_drift` reports it. The first rule that names the node
+and matches the path decides. The rule's values need no `file.attrs`
+allowance: the owner set them.
+
+- **Admin** (an operator session or the CLI) is never refused by a rule. An
+  explicit `owner`, `group` or `mode` that differs from an enforcing rule's
+  wins and the response carries `file_rule_notices`; the CLI prints each
+  notice as a warning on stderr.
+- **Tenant** (a grant): an explicit `owner`, `group` or `mode` that differs
+  from an enforcing rule's is `denied` (rule `file_rule`); a value equal to
+  the rule's, or none, is accepted. A tenant that gives an attribute still
+  needs `file.attrs` for it, as below.
+
+A client that calls the node's helper directly is not subject to the rules;
+every tool and the CLI go through `hlctrl-core`, which applies them.
 
 **`warnings`.** A write, remove, rename, directory create or
 `homelab_secret_set` response carries `warnings` (omitted when empty): a list
@@ -2155,12 +2185,15 @@ its owner, group and mode.
   not read is not expressible. The write itself is compare-and-swap under the
   project lock (see **Writes keep attributes** above).
 - The file keeps its owner, group and mode; `owner`, `group` and `mode` change
-  them, applied only where the file differs.
+  them, applied only where the file differs. A `file_rules` rule that covers
+  the path with `enforce: true` sets the attributes it names, and a tenant's
+  differing value is refused (see **File rules** above).
 - **Returns:** `{ "node", "path", "diff", "sha256", "size", "created",
-  "attrs", "attr_warnings", "replacements", "snapshot", "changelog" }`.
+  "attrs", "attr_warnings", "file_rule_notices"?, "replacements", "snapshot",
+  "changelog" }`.
   `replacements` is how many replacements `edits` made, `null` for `content`.
-  `created` is always `false` here, and `attrs` and `attr_warnings` are
-  described above. `snapshot` is the list of pre-operation snapshot ids
+  `created` is always `false` here, and `attrs`, `attr_warnings` and
+  `file_rule_notices` are described above. `snapshot` is the list of pre-operation snapshot ids
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
   `baseline` is present after an approved compose-file edit (§Conventions,
@@ -2211,7 +2244,9 @@ its owner, group and mode.
   --target compose|env) (--edits-file FILE | --content S | --content-file FILE)
   --read-sha256 H [--owner O] [--group G] [--mode M] [--reason R]`. It runs the
   same function as the tool, so the same input is refused for the same reason
-  and `-o json` prints the same fields. `--edits-file` names a JSON file (`-`
+  and `-o json` prints the same fields (the CLI reads `file_rules` from its
+  state clone, and prints each `file_rule_notices` entry as a warning on
+  stderr). `--edits-file` names a JSON file (`-`
   for stdin) holding the `edits` array; `--content-file -` reads stdin.
   Content is taken byte for byte. `--reason` is held as the lock's reason and
   writes the changelog entry the tool writes; without it no entry is written
@@ -2240,12 +2275,15 @@ Write a file in full, creating it if needed; or create a directory.
   mode unless `owner`/`group`/`mode` change them (see **Writes keep
   attributes** above). A new file is created with `owner`/`group`/`mode` as
   given, and otherwise its parent directory's owner and group and the
-  parent's permission bits without execute (a `0755` directory gives `0644`).
+  parent's permission bits without execute (a `0755` directory gives `0644`);
+  an enforcing `file_rules` rule that covers the path supplies the attributes
+  it names in place of the parent's (**File rules** above).
 - A path under the project's `secrets/` is refused: secrets are written with
   `homelab_secret_set`.
 - A grant that gives `owner`, `group` or `mode` must also be allowed
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`. The
-  same holds for `homelab_file_edit`.
+  same holds for `homelab_file_edit`. Attributes a `file_rules` rule supplies
+  need no such allowance.
 - A compose file of the project is validated with `docker compose config`,
   every profile the project declares enabled, on the node before the lock
   is taken and again under it. A compose file
@@ -2266,7 +2304,7 @@ Write a file in full, creating it if needed; or create a directory.
   "max_bytes"`, `max`, `value`. The same holds for an edit whose result is
   over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
-  `true` for a new file.
+  `true` for a new file. `file_rule_notices` is present when non-empty.
 
 **Creating a directory** (kind `dir`, op `dir.create`):
 
@@ -2316,7 +2354,9 @@ Change owner, group or mode of an existing file. At least one must be given.
   root; `root_itself: never` runs it unasked), since a root's owner and mode
   decide who reaches everything under it. The CLI asks nothing.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
-  the attributes as the helper reports them after the change.
+  the attributes as the helper reports them after the change. An explicit change here is not
+  judged against `file_rules`; a file it leaves different from a rule shows
+  in the `file_rules` check of `homelab_drift`.
 - **CLI.** `hlctrl file-attrs (<service> | --root R) [--node N] --path P
   [--owner O] [--group G] [--mode M] [--reason R]`: the same function, rules and `-o json`
   fields as the tool (none of owner, group and mode is `invalid_input`,
@@ -8075,7 +8115,7 @@ What on a node no longer matches what it should be. Op `drift.read`, mode
 
 **Arguments:** `node?` (default every enabled node); `checks?` (default
 all): `policy_paths`, `orphan_networks`, `orphan_containers`,
-`rp_networks`, `routed_labels`, `container_config`, `standards`.
+`rp_networks`, `routed_labels`, `container_config`, `standards`, `file_rules`.
 
 **Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
 why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
@@ -8104,15 +8144,28 @@ per project, the compose standards findings of every drift source
 `standards::drift::container_drift`, which reads each running container
 once for its endpoint `gw_priority` and its health, findings of kind
 `drift`, as `homelab_compose_standards` adds them; a project whose
-containers could not be read has `drift_error`). An
+containers could not be read has `drift_error`);
+`file_rules`: the files that break a `server.yaml` `file_rules` rule
+(§Configuration, *`file_rules`*; admin only, node-wide), the check's value
+being `{violations: [{project, path, rule, enforce, expected: {owner, group,
+mode}, actual: {owner, group, mode}, differs: ["owner" | "group" | "mode",
+…]}], truncated: [project], unreadable: [{project, error}]}`. Each compose
+project's directory on the node is walked with `dir.list` (eight levels deep),
+and a file a rule covers whose owner, group or mode differs from what the rule
+sets is a violation, whether the rule enforces or only reports
+(`enforce: false`); `expected` holds only the attributes the rule sets
+(`null` for the others). A file outside every project directory is not seen;
+a project with more files than one listing holds is named in `truncated`, and
+one whose directory could not be listed is in `unreadable`. No `file_rules`
+section, or none naming the node, lists nothing. An
 unreachable node, or a check that could not be read, is in `skipped`.
 
 **Grants:** `container_config` and `standards` for the grant's own
 projects; the node-wide checks are skipped (`why: tenant_scope`).
 
 **CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
-check names with dashes, e.g. `orphan-containers`); `-o json` prints the
-result.
+check names with dashes, e.g. `orphan-containers`, `file-rules`; the CLI reads
+`file_rules` from its state clone); `-o json` prints the result.
 
 ## Configuration
 
@@ -8149,8 +8202,8 @@ grant's changes are always recorded*).
   spelling counting as one; a null for a string value is refused, and a section
   key with no value is that section's default) with the mappings `default`, `ops` (keyed by op) and `projects`
   (keyed by project, each with `default` and `ops`), as resolved below, and
-  the optional `loki` section (§Loki), validated with the rest of the file
-  and following its reloads. It is
+  the optional `loki` section (§Loki) and `file_rules` section (below),
+  validated with the rest of the file and following its reloads. It is
   the only server config file: no other name is read. It is read at startup and again after every
   applied push (one that changes a path other than `changes/` and `baseline/`) whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
@@ -8207,6 +8260,13 @@ grant's changes are always recorded*).
   approval:
     gate:
       clients: {agent-sandbox-dbm: none}
+
+  file_rules:
+    - match: "/**/.kbackup.toml"
+      owner: root
+      group: root
+      mode: "0644"
+      enforce: true
   ```
 
 - **`principals`: which OAuth clients may use `/mcp`, and what each may
@@ -8353,6 +8413,37 @@ grant's changes are always recorded*).
   line wider than 76 columns, asks through `approve_tool` (*Per-call
   choice*); `0` sends every such ask there. Change it only when the
   client's dialog changes.
+- **`file_rules`: files that must have a given owner, group or mode.**
+  Optional; a list, each rule one of these keys, and every level refuses an
+  unknown key:
+
+  ```yaml
+  file_rules:
+    - match: "/**/.kbackup.toml"   # absolute path pattern
+      nodes: [charlie]               # optional; default every node
+      owner: root                  # name or numeric id; each of the three optional
+      group: root
+      mode: "0644"                 # a quoted string; no setuid or sticky bit
+      enforce: true                # false: reported by homelab_drift only
+  ```
+
+  `match` and `enforce` are required, and so is at least one of `owner`,
+  `group` and `mode` (in the forms given in the File tools section). `match`
+  is a path pattern in the block grammar: whole path components, `**` for any
+  number of components, and `*` or `?` inside a component (`/**/*.env`);
+  matching is case-sensitive. The first rule that names the node (or names
+  none) and matches the path decides. With `enforce: true` the file tools apply
+  the rule on a write (§File tools, *File rules*: a new file takes the rule's
+  owner, group and mode in place of its parent directory's, an existing file is
+  corrected to them, an admin's differing explicit value wins with a notice, a
+  tenant's is refused `denied` with rule `file_rule`). With `enforce: false`
+  a write is unchanged, and only the `file_rules` check of `homelab_drift`
+  reports a file that differs. The section is validated whole with the rest of
+  the file (an invalid rule, such as a relative pattern, a rule setting none of
+  the three attributes, a setuid mode or a missing `enforce`, keeps the
+  previous policy in force) and is reloaded with it. The CLI reads the same
+  section from its state clone and refuses an invalid one. The rules bind the
+  tools and the CLI, not a client that calls the node's helper directly.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the

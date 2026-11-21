@@ -711,8 +711,9 @@ pub enum FilesCmd {
         /// The sha256 from your last read; only for a file that exists.
         #[arg(long)]
         read_sha256: Option<String>,
-        /// Owner: a user name or a numeric uid [default: the parent's for a
-        /// new file, unchanged for an existing one].
+        /// Owner: a user name or a numeric uid [default: the `file_rules` rule's
+        /// for the path, else the parent's for a new file, unchanged for an
+        /// existing one].
         #[arg(long)]
         owner: Option<String>,
         /// Group: a group name or a numeric gid [default: as `--owner`].
@@ -1962,6 +1963,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
             let standards = crate::load_standards(env.cfg)?;
+            let file_rules = crate::load_file_rules(env.cfg)?;
             let changed = change::edit_file(
                 env.runner.as_ref(),
                 entry,
@@ -1972,10 +1974,13 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 holder,
                 // The CLI is the admin at a terminal: nothing to ask, and the
                 // compose standards are warnings.
-                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
+                hlctrl_core::approval_gate::ADMIN
+                    .with_standards(standards.as_ref())
+                    .with_file_rules(file_rules.as_ref()),
             )
             .await?;
             warn_standards(&resolved.path, changed.standards.as_ref());
+            warn_rule_notices(&changed.rule_notices);
             let changelog = log_file_change(
                 env,
                 "file.edit",
@@ -2007,6 +2012,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
             let standards = crate::load_standards(env.cfg)?;
+            let file_rules = crate::load_file_rules(env.cfg)?;
             let changed = change::write_whole(
                 env.runner.as_ref(),
                 entry,
@@ -2015,10 +2021,13 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 &content,
                 &attrs,
                 holder,
-                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
+                hlctrl_core::approval_gate::ADMIN
+                    .with_standards(standards.as_ref())
+                    .with_file_rules(file_rules.as_ref()),
             )
             .await?;
             warn_standards(&resolved.path, changed.standards.as_ref());
+            warn_rule_notices(&changed.rule_notices);
             let changelog = log_file_change(
                 env,
                 "file.write",
@@ -2579,6 +2588,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                 holder: write_holder(HolderTool::Cli, "secret.wire", reason.as_deref()),
             };
             let standards = crate::load_standards(env.cfg)?;
+            let file_rules = crate::load_file_rules(env.cfg)?;
             let wired = secret_wire_matched(
                 env.runner.as_ref(),
                 env.inv,
@@ -2586,7 +2596,9 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                 crate::CLI_CALLER,
                 matched,
                 req,
-                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
+                hlctrl_core::approval_gate::ADMIN
+                    .with_standards(standards.as_ref())
+                    .with_file_rules(file_rules.as_ref()),
             )
             .await?;
             warn_standards(
@@ -11005,6 +11017,18 @@ mod btrfs_tests {
         .unwrap();
         assert_eq!(out["destroyed"], true);
         assert_eq!(out["subvolume_id"], 320);
+    }
+}
+
+/// Print where this write's explicit owner, group or mode overrode a file
+/// rule (the body, which `-o json` prints whole, carries them as
+/// `file_rule_notices`). The CLI is the admin: a rule never refuses it.
+fn warn_rule_notices(notices: &[hlctrl_core::file_rules::RuleNotice]) {
+    for n in notices {
+        eprintln!(
+            "warning: {}",
+            hlctrl_core::display_escape::escape_line(&n.message)
+        );
     }
 }
 

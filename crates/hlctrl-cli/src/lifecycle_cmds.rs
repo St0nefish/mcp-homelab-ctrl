@@ -32,6 +32,7 @@ pub enum DriftCheckArg {
     RoutedLabels,
     ContainerConfig,
     Standards,
+    FileRules,
 }
 
 /// The drift report on lines.
@@ -87,7 +88,8 @@ pub enum LifecycleCmd {
     /// paths, orphan networks, orphan containers (a compose service removed
     /// from the file whose container is still there), idle reverse-proxy
     /// networks, bad traefik
-    /// labels, stale containers, compose standards findings. Read-only.
+    /// labels, stale containers, compose standards findings, files that
+    /// break a `file_rules` rule. Read-only.
     Drift {
         /// One node (default: every enabled node).
         #[arg(long)]
@@ -539,12 +541,14 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         tool: HolderTool::Cli,
         caller: CallerRole::Admin,
     };
+    let file_rules = crate::load_file_rules(env.cfg)?;
     let ctx = |reason: &Option<String>| LifecycleCtx {
         runner: Arc::clone(&env.runner),
         inv: env.inv,
         cfg: env.cfg,
         caller: CallerRole::Admin,
         standards: env.standards,
+        file_rules: file_rules.as_ref(),
         tool: HolderTool::Cli,
         reason: reason.clone(),
         compose: &compose,
@@ -563,6 +567,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                     DriftCheckArg::RoutedLabels => DriftCheck::RoutedLabels,
                     DriftCheckArg::ContainerConfig => DriftCheck::ContainerConfig,
                     DriftCheckArg::Standards => DriftCheck::Standards,
+                    DriftCheckArg::FileRules => DriftCheck::FileRules,
                 })
                 .collect();
             let v = drift(

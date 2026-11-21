@@ -890,7 +890,10 @@ async fn rewrite_one(
         &crate::files::attrs::AttrRequest::default(),
         ctx.holder(Lifecycle::Rename.op()),
         None,
-        ctx.judge.write_gate().with_standards(ctx.standards),
+        ctx.judge
+            .write_gate()
+            .with_standards(ctx.standards)
+            .with_file_rules(ctx.file_rules),
     )
     .await?;
     Ok(n)
@@ -953,7 +956,10 @@ async fn rewrite_env(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
         &crate::files::attrs::AttrRequest::default(),
         ctx.holder(Lifecycle::Rename.op()),
         None,
-        ctx.judge.write_gate().with_standards(ctx.standards),
+        ctx.judge
+            .write_gate()
+            .with_standards(ctx.standards)
+            .with_file_rules(ctx.file_rules),
     )
     .await?;
     Ok(StepEnd::Done(

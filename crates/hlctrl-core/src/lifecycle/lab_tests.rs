@@ -67,6 +67,7 @@ impl T {
             cfg: &self.cfg,
             caller,
             standards: Some(&self.standards),
+            file_rules: None,
             tool: HolderTool::Cli,
             reason: None,
             compose: &self.compose,
@@ -1722,4 +1723,87 @@ fn project_dir_reads_the_name_the_compose_file_sets() {
     assert_eq!(project_dir(root.path(), "a"), None);
     assert_eq!(project_dir(root.path(), "b"), None);
     assert_eq!(project_dir(root.path(), "absent"), None);
+}
+
+// ------------------------------------------------------- file_rules drift
+
+#[tokio::test]
+async fn the_file_rules_check_lists_files_that_break_a_rule() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = T::new() else { return };
+    let media = t.lab.apps().join("media");
+    std::fs::create_dir_all(media.join("conf/ok")).unwrap();
+    let write = |rel: &str, mode: u32| {
+        let p = media.join(rel);
+        std::fs::write(&p, "x = 1\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write("conf/.kbackup.toml", 0o644);
+    write("conf/ok/.kbackup.toml", 0o600);
+    write("conf/other.toml", 0o644);
+    let rules = crate::file_rules::FileRules::from_server_yaml(
+        "file_rules:\n  - {match: \"/**/.kbackup.toml\", mode: \"0600\", enforce: true}\n  \
+         - {match: \"/**/other.toml\", mode: \"0640\", enforce: false}\n  \
+         - {match: \"/**/*.toml\", nodes: [elsewhere], mode: \"0400\", enforce: true}\n",
+    )
+    .unwrap()
+    .unwrap();
+    let mut ctx = t.ctx();
+    ctx.file_rules = Some(&rules);
+    let v = super::drift::drift(
+        &ctx,
+        super::drift::DriftReq {
+            nodes: vec!["box4".into()],
+            checks: vec![super::drift::DriftCheck::FileRules],
+            projects: None,
+        },
+    )
+    .await
+    .unwrap();
+    let node = &v["nodes"][0];
+    assert!(node["skipped"].as_array().unwrap().is_empty(), "{v}");
+    let found = &node["checks"]["file_rules"];
+    let mut got: Vec<(String, bool, String)> = found["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["path"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string(),
+                x["enforce"].as_bool().unwrap(),
+                x["actual"]["mode"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (".kbackup.toml".to_string(), true, "0644".to_string()),
+            ("other.toml".to_string(), false, "0644".to_string()),
+        ],
+        "{v}"
+    );
+    assert!(found["truncated"].as_array().unwrap().is_empty());
+
+    // A tenant is not given the node-wide check.
+    let mut tctx = t.ctx_as(tenant());
+    tctx.file_rules = Some(&rules);
+    let v = super::drift::drift(
+        &tctx,
+        super::drift::DriftReq {
+            nodes: vec!["box4".into()],
+            checks: vec![super::drift::DriftCheck::FileRules],
+            projects: Some(["media".to_string()].into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["nodes"][0]["skipped"][0]["why"], "tenant_scope", "{v}");
 }

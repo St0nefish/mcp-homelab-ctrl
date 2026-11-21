@@ -63,6 +63,7 @@ impl Parts {
             cfg: &self.cfg,
             caller,
             standards: Some(&self.standards),
+            file_rules: None,
             tool: HolderTool::Cli,
             reason: None,
             compose: &self.compose,

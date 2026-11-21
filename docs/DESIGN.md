@@ -768,6 +768,14 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   approval (trigger `root_itself`); a grant is refused. A change to a path
   that resolves into the server's own project, however it was addressed, is
   refused for a tenant (`self_target`) and asks an admin's approval (§6.5).
+  `server.yaml` `file_rules` pins the owner, group or mode of files by path
+  pattern: a content write of a file under an enforcing rule (`hlctrl_core::file_rules`,
+  applied in `write_validated`) gives a new file the rule's attributes in place of its
+  parent's and corrects an existing one after the write. An admin's explicit
+  differing value wins and is reported (`file_rule_notices`); a tenant's is refused
+  (rule `file_rule`). The rules bind the tools and the CLI, which share that code,
+  not a client of the node helper; the `file_rules` drift check
+  (`homelab_drift`, admin only) reports the files that differ.
 - `homelab_secret_check` — the dry run of `homelab_secret_set` (admin sessions
   only, not grantable): resolve an `op://` reference with the server's own
   1Password account and answer its length and whether it is a single line,
@@ -1950,8 +1958,8 @@ The MCP server and the CLI are backed by one git repo, never used directly:
 - **Configuration** — everything that defines what the server and the nodes do.
   Only the human admin writes it, by hand and a push; the server, the CLI and the
   nodes never do (the write guard below), and the nodes' clones are read-only.
-  - **`server.yaml`** — the server's policy and its optional `loki` section
-    (TOOLS.md §Configuration).
+  - **`server.yaml`** — the server's policy and its optional `loki` and
+    `file_rules` sections (TOOLS.md §Configuration).
   - **`nodes/<host>/policy.yaml`** — each node helper's policy, delivered to the
     node by `policy.sync` (§3.1). Where the node pins signing keys, the commits
     that change `nodes/<host>/` are signed by the admin (below, and `docs/setup.md`

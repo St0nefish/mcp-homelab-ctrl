@@ -1131,7 +1131,11 @@ pub async fn plan_update(
         if ctx.caller.kind() == CallerKind::Tenant && !candidate.refusals.is_empty() {
             return Err(bind_denied(&node, candidate.refusals.clone()));
         }
-        let gate = ctx.judge.write_gate().with_standards(ctx.standards);
+        let gate = ctx
+            .judge
+            .write_gate()
+            .with_standards(ctx.standards)
+            .with_file_rules(ctx.file_rules);
         if let Some(report) = gate
             .standards(
                 ctx.runner.as_ref(),
@@ -1287,7 +1291,10 @@ pub async fn run_update(ctx: &LifecycleCtx<'_>, plan: ServiceUpdatePlan) -> Resu
             &AttrRequest::default(),
             ctx.holder(UPDATE_OP),
             None,
-            ctx.judge.write_gate().with_standards(ctx.standards),
+            ctx.judge
+                .write_gate()
+                .with_standards(ctx.standards)
+                .with_file_rules(ctx.file_rules),
         )
         .await?;
         wrote = true;
