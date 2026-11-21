@@ -565,10 +565,13 @@ Edit an existing file: exact search/replace, or its whole content.
   expressible. The file is checked again under the project lock (§5).
 - **Attributes:** the file keeps its owner, group and mode. `owner`, `group` and
   `mode` change them explicitly; each is validated before anything runs (§5).
+  A `server.yaml` `file_rules` rule that enforces attributes for the path sets
+  them after the write (§5 step 9).
 - **Returns:** `{ node, path, diff, sha256, size, created, attrs, replacements,
   snapshot, changelog }` — a unified diff, the new hash, the attributes before
   and after the write, and how many replacements were made (`null` for
-  `content`).
+  `content`) — and `file_rule_notices` when an admin's explicit value overrode
+  an enforcing file rule.
 - **Redacted files** (§3.5): `old` is matched against the masked text, must not
   touch a `<redacted>` value or an alias to one, and `new` must not contain
   `<redacted>`; every protected node must survive in place (the structural
@@ -587,7 +590,10 @@ Create a file, or replace an existing file wholesale.
 - **New files:** owner and group default to those of the parent directory and
   mode to the parent directory's permission bits without execute bits
   (`mode & 0666`); explicit arguments override. **Existing files** keep their
-  owner, group and mode unless the arguments change them.
+  owner, group and mode unless the arguments change them. An enforcing
+  `file_rules` rule that covers the path supplies the attributes it names in
+  place of the parent's, for a new file, and is applied to an existing one (§5
+  step 9).
 - **Returns:** as `homelab_file_edit`, without `replacements`.
 - A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit`.
 
@@ -758,7 +764,18 @@ the same code):
 9. An attribute the caller asked to change is set with `file.attrs` where it differs
    from the file's. A new file takes the requested attributes, defaulting to the
    parent directory's owner and group and its permission bits without execute
-   bits. The content is written by then, so a failure in this step does not
+   bits. A `server.yaml` `file_rules` rule with `enforce: true` that covers the path
+   (first rule that names the node and matches; `hlctrl_core::file_rules`) is
+   merged into the request first (`write_validated`): for each of owner, group and
+   mode it sets, the rule's value stands in for the parent's default and for an
+   existing file's current value, and an explicit value equal to it changes nothing.
+   An explicit value that differs is the admin's to give (it wins, and the response
+   carries `file_rule_notices`; the CLI prints it as a warning) and a tenant's to be
+   refused (`denied`, rule `file_rule`, before anything is written). The rule's
+   values are not a tenant's request, so they need no `file.attrs` allowance. A
+   rule with `enforce: false` changes nothing here; the `file_rules` drift check
+   reports it. The rules bind this path (the tools and the CLI), not a client that
+   calls the helper directly. The content is written by then, so a failure in this step does not
    fail the write: it is reported in `attr_warnings` with its typed error. The
    response's `attrs` reports before, after, and which attributes were applied.
 10. Release the lock, and record a changelog entry — path and diffstat, never

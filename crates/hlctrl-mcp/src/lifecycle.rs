@@ -264,7 +264,7 @@ impl HomelabServer {
         inv: &'a Inventory,
         compose: &'a DispatchCompose,
         judge: &'a McpJudge<'a>,
-        standards: Option<&'a hlctrl_core::standards::StandardsConfig>,
+        policy: &'a crate::policy::PolicyConfig,
         reason: Option<String>,
     ) -> LifecycleCtx<'a> {
         LifecycleCtx {
@@ -272,7 +272,8 @@ impl HomelabServer {
             inv,
             cfg: &self.cfg,
             caller: principal.caller_role(),
-            standards,
+            standards: policy.standards(),
+            file_rules: policy.file_rules(),
             tool: HolderTool::Mcp,
             reason,
             compose,

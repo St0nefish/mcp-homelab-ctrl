@@ -16,6 +16,7 @@ use hlctrl_priv::proto::ops::Holder;
 use serde_json::{Value, json};
 
 use crate::error::{HlError, Result, envelope};
+use crate::file_rules::RuleNotice;
 use crate::files::apply::{
     FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file_gated,
 };
@@ -111,6 +112,9 @@ pub struct FileChange {
     pub created: bool,
     pub attrs: crate::files::apply::AttrsReport,
     pub warnings: Vec<AttrWarning>,
+    /// Where an admin's explicit owner, group or mode overrode the file rule
+    /// covering the path ([`crate::file_rules`]).
+    pub rule_notices: Vec<RuleNotice>,
     /// The pre-write snapshot ids, `None` when there was nothing to snapshot.
     pub snapshot: Option<Vec<String>>,
     /// What the change left that the caller must know about, as a remove's
@@ -141,6 +145,9 @@ impl FileChange {
         });
         if !self.change_warnings.is_empty() {
             body["warnings"] = json!(self.change_warnings);
+        }
+        if !self.rule_notices.is_empty() {
+            body["file_rule_notices"] = json!(self.rule_notices);
         }
         if let Some(s) = &self.standards {
             body["standards"] = s.to_value();
@@ -211,6 +218,14 @@ pub(crate) async fn write_validated(
     // A parser's or `docker compose config`'s message can quote the content
     // it choked on, so for a redacted file only the fact of the failure is
     // reported.
+    let applied = match gate.file_rules {
+        Some(rules) => rules.apply(&resolved.node, &resolved.path, attrs, &resolved.caller)?,
+        None => crate::file_rules::Applied {
+            request: attrs.clone(),
+            notices: Vec::new(),
+        },
+    };
+    let attrs = &applied.request;
     let redacted = resolved.redaction.as_ref();
     let withhold = |e: HlError| match (redacted, e) {
         (Some(_), HlError::ValidationFailed { .. }) => HlError::ValidationFailed {
@@ -252,6 +267,7 @@ pub(crate) async fn write_validated(
         created: commit.created,
         attrs: commit.attrs,
         warnings: commit.warnings,
+        rule_notices: applied.notices,
         snapshot,
         change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
@@ -640,6 +656,140 @@ mod tests {
         assert!(require_attrs(&some).is_ok());
     }
 
+    fn rules(enforce: bool) -> crate::file_rules::FileRules {
+        crate::file_rules::FileRules::from_server_yaml(&format!(
+            "file_rules:\n  - {{match: \"/**/new.txt\", mode: \"0640\", enforce: {enforce}}}\n  \
+             - {{match: \"/**/a.yml\", mode: \"0600\", enforce: {enforce}}}\n"
+        ))
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A create under an enforcing rule takes the rule's mode in place of the
+    /// parent-derived default.
+    #[tokio::test]
+    async fn a_create_under_an_enforcing_rule_takes_the_rules_mode() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let new = at(&h, &fx, "conf/new.txt").await;
+        let rules = rules(true);
+        let c = write_whole(
+            &h,
+            &entry(),
+            &new,
+            None,
+            "x\n",
+            &no_attrs(),
+            holder("file.write"),
+            crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+        )
+        .await
+        .unwrap();
+        assert!(c.created);
+        assert_eq!(c.attrs.after.as_ref().unwrap().mode, "0640");
+        assert!(c.rule_notices.is_empty());
+        assert!(c.to_value(json!(null)).get("file_rule_notices").is_none());
+    }
+
+    /// An edit of an existing file is corrected to the rule's mode after the
+    /// write.
+    #[tokio::test]
+    async fn an_edit_under_an_enforcing_rule_corrects_the_mode() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let r = at(&h, &fx, "conf/a.yml").await;
+        let rules = rules(true);
+        let c = edit_file(
+            &h,
+            &entry(),
+            &r,
+            &content_hash(CONTENT),
+            &FileEdit::Overwrite("a: 1\nb: 9\n".into()),
+            &no_attrs(),
+            holder("file.edit"),
+            crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.attrs.after.as_ref().unwrap().mode, "0600");
+        assert_eq!(c.attrs.applied, [crate::files::attrs::AttrName::Mode]);
+    }
+
+    /// An admin's explicit value wins over the rule and the response says so.
+    #[tokio::test]
+    async fn an_admins_explicit_value_beats_the_rule_with_a_notice() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let new = at(&h, &fx, "conf/new.txt").await;
+        let rules = rules(true);
+        let want = AttrRequest::parse(None, None, Some("0644")).unwrap();
+        let c = write_whole(
+            &h,
+            &entry(),
+            &new,
+            None,
+            "x\n",
+            &want,
+            holder("file.write"),
+            crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.attrs.after.as_ref().unwrap().mode, "0644");
+        assert_eq!(c.rule_notices.len(), 1);
+        let body = c.to_value(json!(null));
+        assert_eq!(body["file_rule_notices"][0]["rule"], "/**/new.txt");
+        assert_eq!(body["file_rule_notices"][0]["attrs"], json!(["mode"]));
+    }
+
+    /// A tenant's conflicting value is refused before anything is written.
+    #[tokio::test]
+    async fn a_tenants_conflicting_value_is_refused_before_a_write() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let mut new = at(&h, &fx, "conf/new.txt").await;
+        new.caller = crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let rules = rules(true);
+        let want = AttrRequest::parse(None, None, Some("0666")).unwrap();
+        let e = write_whole(
+            &h,
+            &entry(),
+            &new,
+            None,
+            "x\n",
+            &want,
+            holder("file.write"),
+            crate::approval_gate::TENANT.with_file_rules(Some(&rules)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+        assert!(h.sessions().is_empty());
+    }
+
+    /// A report-only rule leaves the write alone.
+    #[tokio::test]
+    async fn a_report_only_rule_leaves_a_write_alone() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let new = at(&h, &fx, "conf/new.txt").await;
+        let rules = rules(false);
+        let c = write_whole(
+            &h,
+            &entry(),
+            &new,
+            None,
+            "x\n",
+            &no_attrs(),
+            holder("file.write"),
+            crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+        )
+        .await
+        .unwrap();
+        assert_ne!(c.attrs.after.as_ref().unwrap().mode, "0640");
+        assert!(c.rule_notices.is_empty());
+    }
+
     #[test]
     fn the_edit_body_carries_replacements_and_the_write_body_does_not() {
         let change = FileChange {
@@ -655,6 +805,7 @@ mod tests {
                 applied: vec![],
             },
             warnings: vec![],
+            rule_notices: vec![],
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(2),
@@ -682,6 +833,7 @@ mod tests {
                 applied: vec![],
             },
             warnings: vec![],
+            rule_notices: vec![],
             snapshot: None,
             change_warnings: vec![ChangeWarning::NoSnapshotBackend {
                 filesystem: crate::fs::capability::Filesystem::Directory,

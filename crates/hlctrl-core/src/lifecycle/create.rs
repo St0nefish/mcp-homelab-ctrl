@@ -522,7 +522,10 @@ async fn write_once(
         content,
         &AttrRequest::default(),
         ctx.holder(Lifecycle::Create.op()),
-        ctx.judge.write_gate().with_standards(ctx.standards),
+        ctx.judge
+            .write_gate()
+            .with_standards(ctx.standards)
+            .with_file_rules(ctx.file_rules),
     )
     .await?;
     Ok(StepEnd::Done(json!({"path": resolved.path})))

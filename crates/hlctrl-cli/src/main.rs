@@ -2114,6 +2114,24 @@ fn load_standards(cfg: &Config) -> Result<Option<hlctrl_core::standards::Standar
     })
 }
 
+/// The `file_rules` section of `server.yaml` in the state clone, read as the
+/// MCP server reads it ([`hlctrl_core::file_rules::FileRules::load`], that key
+/// only). Absent (no clone, no file, no section): no rules.
+///
+/// # Errors
+///
+/// A `server.yaml` that cannot be read as file rules.
+fn load_file_rules(cfg: &Config) -> Result<Option<hlctrl_core::file_rules::FileRules>> {
+    let path = cfg.server_config_path();
+    hlctrl_core::file_rules::FileRules::load(&path).with_context(|| {
+        format!(
+            "{} in {} could not be read as file rules",
+            hlctrl_core::config::SERVER_CONFIG_FILE,
+            path.parent().unwrap_or(&path).display()
+        )
+    })
+}
+
 /// The CLI's Loki settings, read as the MCP server reads them: the `loki`
 /// section of `server.yaml` in the state clone ([`LokiSection::load`],
 /// which reads that key only and leaves the rest of the file to the

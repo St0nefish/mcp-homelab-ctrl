@@ -1150,7 +1150,8 @@ struct FileWriteParams {
     #[serde(default)]
     read_sha256: Option<String>,
     /// Owner, a name or numeric id (optional). A new file or directory defaults to its parent
-    /// directory's; an existing file keeps its own.
+    /// directory's; an existing file keeps its own. An enforcing `file_rules` rule for the path
+    /// sets it instead (a grant's differing value is refused).
     #[serde(default)]
     owner: Option<String>,
     /// Group, a name or numeric id (optional). A new file or directory defaults to its parent
@@ -3701,7 +3702,10 @@ impl HomelabServer {
     #[tool(
         name = "homelab_file_edit",
         description = "Edit an existing file under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval), keeping its owner, \
-                       group and mode unless owner/group/mode are given. Either 'edits' — exact \
+                       group and mode unless owner/group/mode are given or an enforcing \
+                       `file_rules` rule (server.yaml) covers the file, which then sets them \
+                       (an operator's differing explicit value wins, with `file_rule_notices`; \
+                       a grant's is refused). Either 'edits' — exact \
                        search/replace pairs, each 'old' occurring exactly once (or every \
                        occurrence with replace_all); no fuzzy matching — or 'content', the whole \
                        new file. Requires the sha256 from your last read of the file. In a \
@@ -3769,7 +3773,7 @@ impl HomelabServer {
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_EDIT, "file.edit");
         let shared = self.report_shared(&resolved.node);
         let policy = self.policy.current();
-        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
+        let gate = Self::write_gate(&principal, &judge, &shared, &policy);
         let change = match self
             .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder, gate)
             .await
@@ -3804,7 +3808,11 @@ impl HomelabServer {
                        kind `file` (default, op file.write): `content` is required; requires the \
                        sha256 from your last read when the file exists, and refuses it when \
                        creating. Existing files are rewritten in place, keeping owner, group \
-                       and mode unless owner/group/mode are given. Refused for redacted files \
+                       and mode unless owner/group/mode are given. A file covered by an \
+                       enforcing `file_rules` rule (server.yaml) gets the rule's owner, group \
+                       and mode, a new file instead of its parent's; an explicit value that \
+                       differs from the rule wins for an operator, with `file_rule_notices` \
+                       in the response, and is refused for a grant. Refused for redacted files \
                        (use homelab_file_edit). kind `dir` (op dir.create): creates one \
                        directory whose parent must exist (one level per call), refusing \
                        `content` and `read_sha256`; owner, group and mode default from the \
@@ -3884,7 +3892,7 @@ impl HomelabServer {
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_WRITE, "file.write");
         let shared = self.report_shared(&resolved.node);
         let policy = self.policy.current();
-        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
+        let gate = Self::write_gate(&principal, &judge, &shared, &policy);
         let change = match self
             .write_whole_of(
                 &inv,
@@ -4334,7 +4342,7 @@ impl HomelabServer {
             let judge = approval::content::WriteJudge::new(self, &principal, TOOL, OP);
             let shared = self.report_shared(&project.0.node);
             let policy = self.policy.current();
-            let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
+            let gate = Self::write_gate(&principal, &judge, &shared, &policy);
             let req = WireRequest {
                 wiring: &wiring,
                 compose_service: p.compose_service.as_deref(),
@@ -6590,7 +6598,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             route(
@@ -6661,7 +6669,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             // A grant: a root rule, or a project rule naming the new project.
@@ -6783,7 +6791,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             ctx.caller = auth.caller();
@@ -6919,7 +6927,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             ctx.caller = auth.caller();
@@ -7106,7 +7114,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             ctx.caller = auth.caller();
@@ -7190,7 +7198,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             let req = TeardownReq {
@@ -7271,7 +7279,7 @@ impl HomelabServer {
                 &inv,
                 &compose,
                 &judge,
-                policy.standards(),
+                &policy,
                 p.reason.clone(),
             );
             let req = RenameReq {
@@ -7304,7 +7312,10 @@ impl HomelabServer {
                        traefik.docker.network), `container_config` (containers created from \
                        another config than the files render: `stale`, `orphan_service`, and \
                        services `not_created`), `standards` (every project's compose \
-                       standards findings, live endpoint drift included). `checks` limits \
+                       standards findings, live endpoint drift included), `file_rules` \
+                       (files under the project directories that break a `file_rules` rule's \
+                       owner, group or mode: `violations`, `truncated`, `unreadable`). \
+                       `checks` limits \
                        them. An unreachable node is in `skipped`. A grant gets \
                        `container_config` and `standards` for its own projects; the node-wide \
                        checks are skipped (`tenant_scope`). Read-only."
@@ -7320,8 +7331,7 @@ impl HomelabServer {
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
             let judge = lifecycle::McpJudge::new(self, &principal, "homelab_drift", &inv);
-            let ctx =
-                self.lifecycle_ctx(&principal, &inv, &compose, &judge, policy.standards(), None);
+            let ctx = self.lifecycle_ctx(&principal, &inv, &compose, &judge, &policy, None);
             drift(
                 &ctx,
                 DriftReq {

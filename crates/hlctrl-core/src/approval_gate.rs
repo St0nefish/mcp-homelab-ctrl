@@ -33,6 +33,7 @@ use hlctrl_priv::proto::error::{ErrorKind, HelperError};
 use hlctrl_priv::proto::role::AllowanceFields;
 
 use crate::error::{HlError, Result};
+use crate::file_rules::FileRules;
 use crate::files::target::ResolvedFile;
 use crate::files::validate::RenderCheck;
 use crate::standards::{StandardsConfig, StandardsReport};
@@ -175,6 +176,9 @@ pub enum GateKind<'a> {
 pub struct WriteGate<'a> {
     pub kind: GateKind<'a>,
     pub standards: Option<&'a StandardsConfig>,
+    /// The file rules (`server.yaml` `file_rules`) a write of a file applies
+    /// ([`crate::file_rules::FileRules::apply`]); `None`: no rules.
+    pub file_rules: Option<&'a FileRules>,
 }
 
 /// The CLI's gate: nothing asked, nothing refused beyond what compose and
@@ -190,6 +194,7 @@ impl<'a> WriteGate<'a> {
         Self {
             kind: GateKind::Fixed(gate),
             standards: None,
+            file_rules: None,
         }
     }
 
@@ -204,7 +209,15 @@ impl<'a> WriteGate<'a> {
                 judge,
             },
             standards: None,
+            file_rules: None,
         }
+    }
+
+    /// This gate, applying the file rules `rules` (`None`: no rules).
+    #[must_use]
+    pub const fn with_file_rules(mut self, rules: Option<&'a FileRules>) -> Self {
+        self.file_rules = rules;
+        self
     }
 
     /// This gate, checking the compose standards `standards` (`None`: off).

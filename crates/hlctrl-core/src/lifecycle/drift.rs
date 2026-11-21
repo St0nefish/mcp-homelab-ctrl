@@ -43,6 +43,7 @@ pub enum DriftCheck {
     RoutedLabels,
     ContainerConfig,
     Standards,
+    FileRules,
 }
 
 impl DriftCheck {
@@ -54,6 +55,7 @@ impl DriftCheck {
         DriftCheck::RoutedLabels,
         DriftCheck::ContainerConfig,
         DriftCheck::Standards,
+        DriftCheck::FileRules,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -65,6 +67,7 @@ impl DriftCheck {
             DriftCheck::RoutedLabels => "routed_labels",
             DriftCheck::ContainerConfig => "container_config",
             DriftCheck::Standards => "standards",
+            DriftCheck::FileRules => "file_rules",
         }
     }
 
@@ -175,6 +178,7 @@ async fn node_drift(
             DriftCheck::OrphanContainers => orphan_containers(ctx, node).await,
             DriftCheck::ContainerConfig => container_config(ctx, node, &projects).await,
             DriftCheck::Standards => standards(ctx, node, &projects).await,
+            DriftCheck::FileRules => file_rules(ctx, node).await,
         };
         match got {
             Ok(v) => {
@@ -382,6 +386,138 @@ async fn networks_drift(
             .collect(),
     };
     Ok(Value::Array(out))
+}
+
+/// The files under each project directory of `node` that a `file_rules` rule
+/// covers and that do not have the rule's owner, group or mode (a rule with
+/// `enforce: false` is reported the same, with `enforce: false`).
+/// `{violations: [{project, path, rule, enforce, expected, actual,
+/// differs}], truncated: [project], unreadable: [{project, error}]}`.
+///
+/// Only a project's directory is walked (`dir.list`, eight levels deep): a
+/// covered file outside every project directory is not seen, and a project
+/// with more files than one listing holds is named in `truncated`. An entry
+/// the helper reports without its owner (a read-floored one) is not judged.
+/// No section, or no rule naming `node`: nothing is listed.
+async fn file_rules(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
+    use hlctrl_priv::proto::ErrorKind;
+    use hlctrl_priv::proto::docker_ops::{ComposeDiscover, DiscoverParams};
+    use hlctrl_priv::proto::fs_ops::{DirList, DirListParams, ListDepth, ListOnly};
+    use hlctrl_priv::proto::types::Kind;
+
+    let none = json!({"violations": [], "truncated": [], "unreadable": []});
+    let Some(rules) = ctx.file_rules else {
+        return Ok(none);
+    };
+    if !rules
+        .rules()
+        .iter()
+        .any(|r| r.nodes().is_none_or(|n| n.contains(node)))
+    {
+        return Ok(none);
+    }
+    let client = ctx.client(node)?;
+    let policy = client.policy().await?;
+    let mut violations = Vec::new();
+    let mut truncated = Vec::new();
+    let mut unreadable = Vec::new();
+    // Each project's own directory, as the helper discovered it (a directory
+    // may be named other than its project).
+    let found = match client
+        .call::<ComposeDiscover>(&DiscoverParams { root: None })
+        .await
+    {
+        Ok(f) => f,
+        Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+            return Ok(none);
+        }
+        Err(e) => return Err(e),
+    };
+    for p in found.projects {
+        let project = p.project.to_string();
+        let r = p.dir;
+        let Some(root) = policy.abs_path(&r) else {
+            unreadable.push(json!({
+                "project": project,
+                "error": format!("{r} is in no root of the node's policy"),
+            }));
+            continue;
+        };
+        let listed = client
+            .call::<DirList>(&DirListParams {
+                path: r.into(),
+                depth: ListDepth::parse(ListDepth::MAX).unwrap_or_default(),
+                only: ListOnly::Files,
+                role: Role::Admin,
+            })
+            .await;
+        let listed = match listed {
+            Ok(l) => l,
+            Err(e @ HlError::Unreachable { .. }) => return Err(e),
+            Err(e) => {
+                unreadable.push(json!({"project": project, "error": crate::error::envelope(&e)}));
+                continue;
+            }
+        };
+        if listed.truncated {
+            truncated.push(project.clone());
+        }
+        for e in listed.entries.iter().filter(|e| e.kind == Kind::File) {
+            let path = format!("{}/{}", root.trim_end_matches('/'), e.rel);
+            let Some(rule) = rules.matching(node, &path) else {
+                continue;
+            };
+            let (Some(uid), Some(gid), Some(mode)) = (e.uid, e.gid, e.mode) else {
+                continue;
+            };
+            let mode = mode & 0o7777;
+            let mut differs = Vec::new();
+            if rule
+                .attrs
+                .owner
+                .as_ref()
+                .is_some_and(|o| !o.matches(e.owner.as_deref(), uid))
+            {
+                differs.push("owner");
+            }
+            if rule
+                .attrs
+                .group
+                .as_ref()
+                .is_some_and(|g| !g.matches(e.group.as_deref(), gid))
+            {
+                differs.push("group");
+            }
+            if rule.attrs.mode.is_some_and(|m| u32::from(m.bits()) != mode) {
+                differs.push("mode");
+            }
+            if differs.is_empty() {
+                continue;
+            }
+            violations.push(json!({
+                "project": project,
+                "path": path,
+                "rule": rule.source,
+                "enforce": rule.enforce,
+                "expected": {
+                    "owner": rule.attrs.owner.as_ref().map(ToString::to_string),
+                    "group": rule.attrs.group.as_ref().map(ToString::to_string),
+                    "mode": rule.attrs.mode.map(|m| m.as_octal()),
+                },
+                "actual": {
+                    "owner": e.owner.clone().unwrap_or_else(|| uid.to_string()),
+                    "group": e.group.clone().unwrap_or_else(|| gid.to_string()),
+                    "mode": format!("{mode:04o}"),
+                },
+                "differs": differs,
+            }));
+        }
+    }
+    Ok(json!({
+        "violations": violations,
+        "truncated": truncated,
+        "unreadable": unreadable,
+    }))
 }
 
 /// `compose.drift` of every project: the containers that are not current.

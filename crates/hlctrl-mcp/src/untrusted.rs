@@ -1520,6 +1520,7 @@ mod tests {
                 applied: vec![],
             },
             warnings: vec![],
+            rule_notices: vec![],
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(1),

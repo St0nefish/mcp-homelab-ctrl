@@ -2037,7 +2037,11 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
     }
     // The standards as the write gate judges them: a tenant is refused an
     // error finding; the admin is warned of what the call adds.
-    let gate = ctx.judge.write_gate().with_standards(ctx.standards);
+    let gate = ctx
+        .judge
+        .write_gate()
+        .with_standards(ctx.standards)
+        .with_file_rules(ctx.file_rules);
     if let Some(report) = gate
         .standards(ctx.runner.as_ref(), &p.resolved, entry.lan_ip, &candidate)
         .await?
@@ -2315,7 +2319,10 @@ async fn seed(ctx: &LifecycleCtx<'_>, plan: &ServiceCreatePlan, d: &DataPlan) ->
             &s.content,
             &AttrRequest::default(),
             ctx.holder(CREATE_OP),
-            ctx.judge.write_gate().with_standards(ctx.standards),
+            ctx.judge
+                .write_gate()
+                .with_standards(ctx.standards)
+                .with_file_rules(ctx.file_rules),
         )
         .await?;
         written.push(resolved.path);
@@ -2351,7 +2358,10 @@ async fn write_fragment(
         &AttrRequest::default(),
         ctx.holder(CREATE_OP),
         None,
-        ctx.judge.write_gate().with_standards(ctx.standards),
+        ctx.judge
+            .write_gate()
+            .with_standards(ctx.standards)
+            .with_file_rules(ctx.file_rules),
     )
     .await?;
     let v = change.to_value(Value::Null);
@@ -2430,7 +2440,10 @@ pub async fn run(ctx: &LifecycleCtx<'_>, plan: ServiceCreatePlan) -> Result<Jour
             &AttrRequest::default(),
             ctx.holder(CREATE_OP),
             None,
-            ctx.judge.write_gate().with_standards(ctx.standards),
+            ctx.judge
+                .write_gate()
+                .with_standards(ctx.standards)
+                .with_file_rules(ctx.file_rules),
         )
         .await?;
         let v = change.to_value(Value::Null);
@@ -4289,7 +4302,10 @@ async fn write_compose(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Resu
             &AttrRequest::default(),
             ctx.holder(REMOVE_OP),
             None,
-            ctx.judge.write_gate().with_standards(ctx.standards),
+            ctx.judge
+                .write_gate()
+                .with_standards(ctx.standards)
+                .with_file_rules(ctx.file_rules),
         )
         .await?;
         let v = change.to_value(Value::Null);
@@ -4467,7 +4483,10 @@ async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Service
                 &AttrRequest::default(),
                 ctx.holder(REMOVE_OP),
                 None,
-                ctx.judge.write_gate().with_standards(ctx.standards),
+                ctx.judge
+                    .write_gate()
+                    .with_standards(ctx.standards)
+                    .with_file_rules(ctx.file_rules),
             )
             .await?;
             let v = change.to_value(Value::Null);

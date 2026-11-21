@@ -570,6 +570,24 @@ name, judged here.
   the file is new. A mismatch is `stale_read`: read again and redo the edit. When an
   admin's write asks the user, the `owner`, `group` and `mode` passed with it are listed
   in the question as `chown` and `chmod` lines.
+- A file can be under the owner's `file_rules` (`server.yaml`): a path pattern that fixes
+  its owner, group or mode (a `.kbackup.toml` that must be root's, say). A write or edit of a
+  covered file gives a new file the rule's values in place of its directory's and sets an
+  existing file's to them after the write, so you need not pass them. A rule's values need
+  no `file.attrs` allowance.
+  - **admin:** never refused. An `owner`, `group` or `mode` you pass that differs from the
+    rule's is applied and the response carries `file_rule_notices` (`rule`, `attrs`,
+    `message`); the CLI prints it as a warning. Pass a value only when you mean to override
+    the rule.
+  - **tenant:** an `owner`, `group` or `mode` that differs from the rule's is refused
+    (`denied`, rule `file_rule`); leave them off, or give the rule's value as the rule
+    spells it. That scope is final. A tenant that gives its own attributes on an uncovered path still needs
+    `file.attrs`.
+  - **both:** a rule marked `enforce: false` changes nothing on a write; the owner sees it
+    in `homelab_drift` (`file_rules`, admin only). A value is compared as written (`root` is
+    not `0`). Only content writes are held to a rule: `homelab_file_attrs` is not, and a
+    rule's correction of an existing file is a step after the write, reported in
+    `attr_warnings` if it fails.
 - A file whose read was scrubbed of a secret value cannot be the base of a write
   (`scrubbed_file`, see **secrets**), whichever caller read it.
 - In `homelab_file_edit` each `old` string must match exactly once, or set
@@ -1034,6 +1052,7 @@ Each rule, with the right form:
 - `standards:network_name`, `standards:network_unnamed`, `standards:network_default`
   (errors): every network is `net-*`, the project's own declared with `name:`, and every
   service lists its networks (no implicit `default`).
+
 - `standards:network_internal` (error): the project's own bridge networks are
   `internal: true`. `standards:egress_owner` (error): an egress network (`net-internet`, on
   some nodes `net-vpn`) is declared only by its configured owner; everyone else declares
@@ -1098,6 +1117,7 @@ Each rule, with the right form:
 
 - `standards:reserved_network` (error): `net-rp-*`, `net-socket-proxy` and `net-traefik`
   are declared (not `external`) only by the configured traefik project.
+
 - `standards:address_range` (error), `standards:address_comment` (warning): an `ipam`
   subnet or an `ipv4_address` pin lies inside the node's pinned range (the upper /17 of
   its docker /16, never 172.x) and carries a comment, on its line or the line above,

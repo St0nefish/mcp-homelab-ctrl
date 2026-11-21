@@ -264,7 +264,7 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
-`approval` and `standards`; every key at every level is optional. A bare section key (`approval:`,
+`approval`, `standards` and `file_rules`; every key at every level is optional. A bare section key (`approval:`,
 `shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
 or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
 empty. A grant-shaped entry's own allowance lists (`shared.all.networks`, `shared.nodes.<node>.binds`, ...) must
@@ -518,6 +518,49 @@ internal networks and other drivers are not checked. Without `gw_priority_label`
 is read and every non-internal bridge network expects the derived `-1`.
 `homelab_usage` section `standards` (`hlctrl usage --section standards`) lists, per node,
 every live network with its expected value and source.
+
+`file_rules` (both roles, judged per role) names files that must have a given owner, group or
+mode wherever they sit, for a program that checks them. kbackup, for instance, refuses a
+`.kbackup.toml` that root does not own:
+
+```yaml
+file_rules:
+  - match: "/**/.kbackup.toml"
+    owner: root
+    group: root
+    mode: "0644"
+    enforce: true
+```
+
+| Key | What |
+|---|---|
+| `match` | required; an absolute path pattern |
+| `nodes` | optional list of node names; absent, every node |
+| `owner`, `group` | optional; an account name or a numeric id |
+| `mode` | optional; a quoted octal string such as `"0644"`; no setuid or sticky bit |
+| `enforce` | required; `true` applies the rule on every file-tool write, `false` only reports it |
+
+A rule sets at least one of `owner`, `group` and `mode`. `match` is a path pattern in the block
+grammar: whole path components, `**` for any number of components, and `*` or `?` inside a
+component (`/**/*.env`), case-sensitive; a relative pattern is refused.
+The first rule that names the node (or names none) and matches the path decides, so put the
+specific rule above a broad one.
+
+With `enforce: true`, `homelab_file_write`, `homelab_file_edit`, `homelab_secret_wire` and the
+files the project lifecycle tools write (the CLI's commands over the same functions too) give
+a new file the rule's attributes in place of its parent directory's, and set an existing file's
+to them after the write. An attribute the rule does not set behaves as it does without a rule.
+The **admin** is never refused: an explicit `owner`, `group` or `mode` that differs from the
+rule wins, and the response carries `file_rule_notices` (the CLI prints a warning). A **tenant**
+whose explicit value differs is refused (`denied`, rule `file_rule`); the rule's own values need
+no `file.attrs` allowance, because the admin set them. With `enforce: false` a write is
+unchanged and only `hlctrl drift --check file-rules` (`homelab_drift`, admin only) lists the
+files that differ. That check walks each compose project's directory on the node, so a file
+outside every project directory is not seen. A client that calls the node's helper directly is
+not subject to the rules. The section is validated whole at load: an unknown key, a pattern
+that does not parse, a rule that sets none of the three attributes, an invalid value or a
+missing `enforce` refuses the whole file, which at a reload leaves the previous policy in
+force. The CLI reads the same section from its state clone and refuses an invalid one.
 
 Commit and push to `master`: the repo has one branch, `HL_CHANGELOG_BRANCH` (default
 `master`), which the server clones, applies, pushes the changelog to and takes webhooks for;

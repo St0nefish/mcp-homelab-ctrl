@@ -255,13 +255,14 @@ impl crate::HomelabServer {
         principal: &Principal,
         judge: &'a WriteJudge<'a>,
         shared: &'a AllowanceFields,
-        standards: Option<&'a hlctrl_core::standards::StandardsConfig>,
+        policy: &'a crate::policy::PolicyConfig,
     ) -> WriteGate<'a> {
         match principal {
             Principal::Grant(_) => hlctrl_core::approval_gate::TENANT,
             Principal::Operator { .. } => WriteGate::judged(Some(shared), judge),
         }
-        .with_standards(standards)
+        .with_standards(policy.standards())
+        .with_file_rules(policy.file_rules())
     }
 
     /// Ask an admin about `check`'s items the triggers fire for, beside
