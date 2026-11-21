@@ -46,6 +46,7 @@ fn which_result() {
             },
         ],
         skipped: vec![],
+        notes: vec![],
     };
 
     insta::assert_json_snapshot!("which_result", resp);
@@ -58,11 +59,14 @@ fn which_result_skipped_round_trips_and_is_omitted_when_empty() {
         query: "x".to_string(),
         matches: vec![],
         skipped: vec![],
+        notes: vec![],
     };
     let json = serde_json::to_value(&r).unwrap();
     assert!(json.get("skipped").is_none(), "{json}");
+    assert!(json.get("notes").is_none(), "{json}");
     let back: WhichResult = serde_json::from_value(json).unwrap();
     assert!(back.skipped.is_empty());
+    assert!(back.notes.is_empty());
 
     r.skipped.push(SkippedNode {
         node: "box5".to_string(),

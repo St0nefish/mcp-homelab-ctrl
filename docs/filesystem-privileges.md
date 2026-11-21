@@ -604,7 +604,10 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   what they may read inside the policy roots (`hlctrl_priv::floor::refuses`). A tenant reads
   only what `fs.allow_paths` admits, never inside a snapshot directory (`.zfs`,
   `.snapshots`) or dockerd's `docker/system` tree. An admin reads anywhere inside the
-  roots outside `fs.block_paths`, snapshot directories and `docker/system` included:
+  roots outside `fs.block_paths`, snapshot directories and `docker/system` included
+  (its storage identity lookups, `path.stat`, `path.resolve`, `zfs.resolve_path` and
+  `btrfs.subvolume_show`, are not refused by `fs.block_paths` or `fs.block_datasets`
+  either: they say what a path is, never what it holds; a tenant's are held to both):
   reading a ZFS snapshot through `.zfs/snapshot` or dockerd's layer store needs no
   privilege beyond the root the helper already has, and changes nothing. Writes there are
   refused for every caller (a `mkdir` or `rmdir` under `.zfs/snapshot` creates or destroys a
@@ -617,6 +620,19 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   the compiled-in blocks, the floor and the project rules, and the server asks the user
   before it (trigger `write_unlisted_path`). No privilege beyond the root the helper
   already has is involved: the entry scopes what the server lets through unasked.
+- `storage.identify` answers how any absolute path on the node is stored (whether it
+  exists, its canonical path, its kind, its ZFS dataset or btrfs subvolume) and takes no
+  node policy: no root, allow or block entry and no floor rule applies, for any caller,
+  and its params carry no role; which caller may ask about which path is the controller's
+  decision (the discovery and definition reads, `homelab_which`, `homelab_describe` and
+  `homelab_service_list`, send it for every storage answer; a tenant's only for paths
+  inside its project directories, and the answer is kept only when the canonical path
+  stays inside). It needs root only to see every path
+  and to read `/proc/self/mountinfo`: it
+  follows symlinks with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` from `/` into
+  an `O_PATH` fd, which no read or listing accepts, takes the filesystem type from
+  `fstatfs`, and runs only `btrfs subvolume show` on a btrfs directory. It never reads a
+  file's content, lists a directory or runs `zfs`.
 - The path ops also take an absolute path outside the roots, from an admin only (a
   tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
   helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |

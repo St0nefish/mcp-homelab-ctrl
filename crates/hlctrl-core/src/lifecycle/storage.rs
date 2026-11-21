@@ -23,7 +23,7 @@ use hlctrl_priv::proto::fs_ops::{
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::{Kind, PathRef, RelPath, RemoveExpect};
-use hlctrl_priv::proto::zfs_ops::{ProcMounts, ProcMountsParams};
+use hlctrl_priv::proto::zfs_ops::{ProcMounts, ProcMountsParams, ZfsResolvePathResult};
 use serde_json::{Value, json};
 
 use super::StepEnd;
@@ -143,28 +143,79 @@ pub async fn subvolume_uuid(
     node: &str,
     dir: &PathRef,
 ) -> Result<Option<String>> {
+    subvolume_uuid_as(ctx, node, dir, ctx.caller.role_outside_projects()).await
+}
+
+/// [`subvolume_uuid`], asked as `role`.
+async fn subvolume_uuid_as(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    dir: &PathRef,
+    role: Role,
+) -> Result<Option<String>> {
     Ok(ctx
         .client(node)?
         .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
             path: dir.clone(),
-            role: ctx.caller.role_outside_projects(),
+            role,
         })
         .await?
         .map(|i| i.uuid))
 }
 
-/// Whether `dir` is a subvolume. A refused or failed read is `false` (the
-/// caller treats the path as a plain directory); a node that cannot be
-/// reached is the error, so the plan is not made on a guess.
+/// Whether `dir` is a subvolume, asked as `role` (the caller's role for the
+/// project `dir` is in, or [`CallerRole::role_outside_projects`] for a path
+/// in none): `false` only when the helper says it is not one, or that
+/// nothing is there (`not_found`). Any other failure (a refusal, an internal
+/// error, a node that cannot be reached) is the error, so a plan is never
+/// made on a guess that a subvolume is a plain directory.
+///
+/// [`CallerRole::role_outside_projects`]: crate::caller::CallerRole::role_outside_projects
 ///
 /// # Errors
 ///
-/// [`HlError::Unreachable`](crate::error::HlError::Unreachable).
-pub async fn is_subvolume(ctx: &LifecycleCtx<'_>, node: &str, dir: &PathRef) -> Result<bool> {
-    match subvolume_uuid(ctx, node, dir).await {
+/// The helper's, other than `not_found`.
+pub async fn is_subvolume(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    dir: &PathRef,
+    role: Role,
+) -> Result<bool> {
+    match subvolume_uuid_as(ctx, node, dir, role).await {
         Ok(u) => Ok(u.is_some()),
-        Err(e @ crate::error::HlError::Unreachable { .. }) => Err(e),
-        Err(_) => Ok(false),
+        Err(HlError::NotFound { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The dataset mounted exactly at `abs`, from a `zfs.resolve_path` reply
+/// `r` about it: `None` when the path is on no dataset, or inside one whose
+/// mountpoint is elsewhere.
+///
+/// # Errors
+///
+/// A reply that names the dataset but no mount point (whether `abs` is its
+/// mountpoint cannot be told: [`crate::explore::mountpoint_unknown`]); a
+/// dataset name that does not parse (`invalid_input`). Neither is read as
+/// "not its own dataset".
+pub fn own_dataset(
+    node: &str,
+    r: ZfsResolvePathResult,
+    abs: &str,
+) -> Result<Option<crate::fs::path::DatasetName>> {
+    match (r.dataset, r.mountpoint) {
+        (None, _) => Ok(None),
+        (Some(d), None) => Err(crate::explore::mountpoint_unknown(
+            node,
+            &d.to_string(),
+            abs,
+        )),
+        (Some(d), Some(m)) if m == abs => crate::fs::path::DatasetName::parse(&d.to_string())
+            .map(Some)
+            .map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            }),
+        (Some(_), Some(_)) => Ok(None),
     }
 }
 

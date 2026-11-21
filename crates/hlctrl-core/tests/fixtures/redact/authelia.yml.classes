@@ -61,4 +61,8 @@ visible	access_control.rules[0].policy
 visible	access_control.rules[1].domain
 visible	access_control.rules[1].resources[0]
 visible	access_control.rules[1].policy
+visible	access_control.rules[2].domain
+visible	access_control.rules[2].resources[0]
+visible	access_control.rules[2].subject[0]
+visible	access_control.rules[2].policy
 masked	last_key

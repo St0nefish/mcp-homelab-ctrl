@@ -429,8 +429,8 @@ name, judged here.
   result then carries `scrub_incomplete: true`: a value it held may be in the output in
   clear. Fix the entry the helper's log names.
 - `homelab_logs` `grep` is matched after the scrub, on the lines as returned, never by
-  Loki: a `<redacted>` value cannot be matched. It looks at most at the newest 5000 lines
-  of the window (or `tail`, when larger; the oldest with `direction=oldest`) and keeps
+  Loki: a `<redacted>` value cannot be matched. It looks at most at the newest 4999 lines
+  of the window (the oldest with `direction=oldest`; `tail` never widens it) and keeps
   `tail` of the matches; `truncated` says there may be more. Narrow `since`/`until`,
   `level` or `stream` to see further.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
@@ -1364,11 +1364,37 @@ than by hand: each is one call that plans every step first and then runs them in
   usual next calls need no further exploration; they are listed in `next`.
 - **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
   path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
-  `dataset` (a dataset's mountpoint), `directory`, `file` or `none`; the project whose
-  directory holds it and the path relative to it; every service bind it is, lies inside
-  or contains (`relation` `same`, `inside`, `contains`: removing it removes that
-  service's data); and its dataset. A tenant gets an answer only for paths of its own
-  projects; anything else is `none`.
+  `dataset` (a dataset's mountpoint), `subvolume` (a btrfs subvolume), `directory`,
+  `file` or `none` (nothing there, or not told: `exists` says which);
+  the project whose directory holds it and the path relative to it;
+  every service bind it is, lies inside or contains (`relation` `same`, `inside`,
+  `contains`: removing it removes that service's data); and its dataset. A tenant gets
+  an answer only for paths of its own projects; anything else is `none`.
+- **Storage answers consult no node policy.** Whether a path exists, its kind, and
+  the dataset or subvolume that holds it come from the node helper's
+  `storage.identify`, for any absolute path: a path outside every policy root or on a
+  block entry is answered like any other, for the admin and a tenant alike. A tenant
+  is answered only inside its own project directories, and only while the path,
+  every symlink followed, stays inside: a path that leads out, or is not there, is
+  `none` with `exists: null` and a note, and a tenant is never told where a symlink
+  leads. The admin is (the `resolves to` note). The policy still
+  applies where contents are read (the `.env` keys) and to every write.
+- **A storage answer is never a guess.** `directory` means the helper identified the
+  directory and it is neither a dataset's mountpoint nor a subvolume, on whatever
+  filesystem. When the lookup fails, the storage is unknown, not `directory`:
+  `homelab_which` and `homelab_service_list` give `storage: null` with
+  `storage_error`; a path query fails the call for the admin, and for a tenant whose
+  lookup was refused it is `none` with a note. A node whose helper does not serve
+  `storage.identify` says so and names the update (`hlctrl privileges --update --node
+  <node>`); the rest of the answer stands. A project that cannot be read is skipped
+  with a note (its binds are not shown) unless its directory holds the path, which
+  fails the query. Treat unknown storage as possibly a dataset or subvolume before
+  removing anything.
+- A node whose helper fails to say whether it defines a project is named in the
+  `which` result's `notes`, not counted as defining it, when another node answers;
+  when none does, the call fails with that helper's error. A project directory the
+  helper located but that could not be made absolute is `project_dir: null` with
+  `project_dir_error`.
 - `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
   (its rendered definition, environment keys, env files, secrets, networks and mounts,
   each with the other services that share it, plus its `references`, `data` and

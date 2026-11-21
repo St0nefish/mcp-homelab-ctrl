@@ -8,8 +8,8 @@ use std::sync::Arc;
 use rustix::fs::Stat as RawStat;
 
 use super::{
-    Runtime, check_abs_with, check_fs, check_fs_with, helper_error, path_decision, path_floor,
-    project, project_rel_of,
+    Runtime, check_abs_with, check_fs, check_fs_with, check_identity, helper_error, path_decision,
+    path_floor, project, project_rel_of,
 };
 use crate::floor::FloorEffect;
 use crate::fsops::FsOpError;
@@ -45,9 +45,11 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<DirRemove, _>(move |ctx, p| remove(&r, ctx, p));
 }
 
-/// `path.resolve`: the parent must exist; the target may not.
+/// `path.resolve`: the parent must exist; the target may not. A storage
+/// identity lookup ([`check_identity`]): it answers whether the path exists
+/// and its kind, never its content, so no configured block refuses an admin.
 fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, HelperError> {
-    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
+    let c = check_identity(rt, &p)?;
     let target = c.target();
     let st = if c.rel.is_root() {
         // The root exists: it was opened at start.
@@ -67,9 +69,11 @@ fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, Help
     })
 }
 
-/// `path.stat`: metadata only, so allowed on a read-floored path.
+/// `path.stat`: metadata only, so allowed on a read-floored path. A storage
+/// identity lookup ([`check_identity`]): no configured block refuses an
+/// admin's.
 fn stat(rt: &Runtime, p: PathStatParams) -> Result<crate::proto::types::Stat, HelperError> {
-    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
+    let c = check_identity(rt, &p)?;
     let target = c.target();
     let (_fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     Ok(rt.stat(&st))

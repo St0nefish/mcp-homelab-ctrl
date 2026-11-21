@@ -575,6 +575,10 @@ fn hostnames_and_anchored_regexes_are_not_random_looking() {
         "access_control.rules.0.domain.2",
         "access_control.rules.1.domain",
         "access_control.rules.1.resources.0",
+        // `^` + regex syntax, but no closing `$` (it ends with the flag).
+        "access_control.rules.2.resources.0",
+        // A subject identifier: 25 chars of about 4 bits/char.
+        "access_control.rules.2.subject.0",
     ] {
         let parts: Vec<PathPart> = path
             .split('.')
@@ -601,6 +605,29 @@ fn hostnames_and_anchored_regexes_are_not_random_looking() {
         ("password: app.example.test\n", true),
         ("api_key: '*.example.test'\n", true),
         ("x: token.aGVsbG8gd29ybGQgdGhpcyBpcyBhIHNlY3JldA\n", true),
+        // The subject exemption lifts the entropy test only.
+        ("password: oauth2:client:x\n", true),
+        ("x: oauth2:client:dbm-manager\n", false),
+        ("x: user:alice@example.test\n", false),
+        ("x: group:homelab-admins\n", false),
+        // A token with a prefix colon, an unlisted prefix and a second
+        // segment are not subjects.
+        ("x: ghp_Zx9pQ2rT7vLm4Ks8Wn3Yb6HdQe5Fa\n", true),
+        ("x: foo:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\n", true),
+        ("x: user:Zx9pQ2rT7vLm4Ks8:Wn3Yb6Hd\n", true),
+        // `^` with regex syntax is a pattern; a random `^` value is not.
+        ("x: '^/books/some-long-slug/.*(?i)'\n", false),
+        ("x: '^Zx9pQ2rT7vLm4Ks8Wn3Yb6HdQe5Fa'\n", true),
+        ("x: '^app-with-a-long-name-here$'\n", false),
+        // Regex syntax in the middle of random text, no terminator at the end.
+        ("x: '^Zx9$pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        ("x: '^Zx9[pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        ("x: '^Zx9\\\\pQ2rT7vLm4Ks8Wn3Yb6Hd'\n", true),
+        // A random identifier after a subject prefix is still a credential.
+        ("x: user:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\n", true),
+        ("x: oauth2:client:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\n", true),
+        // The other value tests still apply to a `^` value.
+        ("x: '^https://u:p@host.example.test/.*'\n", true),
     ] {
         let a = analyze("f.yml", src, &spec()).unwrap();
         let key = src.split(':').next().unwrap();

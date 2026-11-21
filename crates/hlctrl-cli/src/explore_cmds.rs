@@ -140,6 +140,9 @@ pub async fn which(
             escape_line(&s.error)
         );
     }
+    for n in &r.which.notes {
+        eprintln!("warning: {}", escape_line(n));
+    }
     if r.detail.paths.is_empty() {
         crate::print_table(&r.which);
     }

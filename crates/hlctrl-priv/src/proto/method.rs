@@ -149,6 +149,8 @@ methods! {
     SanoidRemove => "sanoid.remove",
     // §11.13
     HostRefScan => "host.ref_scan",
+    // Storage identity: how a path is stored, read without policy.
+    StorageIdentify => "storage.identify",
 }
 
 impl Method {
@@ -211,6 +213,7 @@ impl Method {
             | Method::ComposeBaseline
             | Method::ComposeDrift
             | Method::HostRefScan
+            | Method::StorageIdentify
             | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -374,7 +377,9 @@ impl Method {
             | Method::ComposeLocate
             | Method::SanoidGet
             | Method::SanoidSet
-            | Method::SanoidRemove => false,
+            | Method::SanoidRemove
+            // Identity facts only, judged by nothing: see `storage_ops`.
+            | Method::StorageIdentify => false,
         }
     }
 }
@@ -436,6 +441,7 @@ mod tests {
             Method::DockerPs,
             Method::DockerContainerDetail,
             Method::ComposeConfig,
+            Method::StorageIdentify,
         ] {
             assert!(!m.is_mutating(), "{m} is read-only");
         }

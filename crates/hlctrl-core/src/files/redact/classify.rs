@@ -109,21 +109,125 @@ const HASH_PREFIXES: &[&str] = &[
 /// a secret-named key (a numeric PIN or password) are masked.
 const MAX_VISIBLE_NUMBER_LEN: usize = 6;
 
+/// Which test marked a node as a secret. Carries the measurements a refusal
+/// reports, never the value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Why {
+    /// The key (or an ancestor key) names a secret.
+    KeyName,
+    /// The value starts with a password-hash prefix.
+    HashPrefix,
+    /// The value holds PEM material.
+    Pem,
+    /// The value is a URL with a password in its userinfo.
+    UrlPassword,
+    /// The value is an `Authorization` header (`Bearer …`).
+    AuthHeader,
+    /// The value looks random: a long enough run at or above the entropy
+    /// bar. The measurement is never reported: the node a refusal names may be
+    /// a secret the edit only moved, and its length or entropy is not the
+    /// caller's to learn.
+    HighEntropy,
+}
+
+impl Why {
+    /// A short stable token (`data.detail` of a refusal).
+    pub fn token(&self) -> &'static str {
+        match self {
+            Why::KeyName => "key_name",
+            Why::HashPrefix => "hash_prefix",
+            Why::Pem => "pem",
+            Why::UrlPassword => "url_password",
+            Why::AuthHeader => "auth_header",
+            Why::HighEntropy => "high_entropy",
+        }
+    }
+
+    /// The reason in words, for a refusal. Says what was measured, never the
+    /// value itself.
+    pub fn describe(&self) -> String {
+        let value_test = |what: &str| format!("{what}; the key name is not involved");
+        match self {
+            Why::KeyName => "the key name marks a secret".to_string(),
+            Why::HashPrefix => value_test("value starts with a password-hash prefix"),
+            Why::Pem => value_test("value holds PEM key material"),
+            Why::UrlPassword => value_test("value is a URL with a password in it"),
+            Why::AuthHeader => value_test("value is an authorization header"),
+            Why::HighEntropy => value_test("value looks random"),
+        }
+    }
+}
+
+/// Which value test marks `value` as a secret, if any.
+pub(crate) fn value_why(value: &str) -> Option<Why> {
+    if HASH_PREFIXES.iter().any(|p| value.starts_with(p)) {
+        Some(Why::HashPrefix)
+    } else if value.contains("-----BEGIN") {
+        Some(Why::Pem)
+    } else if url_has_password(value) {
+        Some(Why::UrlPassword)
+    } else if is_auth_header(value) {
+        Some(Why::AuthHeader)
+    } else if value_looks_random(value) && !is_structural_value(value) {
+        Some(Why::HighEntropy)
+    } else {
+        None
+    }
+}
+
 /// Whether the value itself has a credential's shape.
 pub(crate) fn value_is_secret(value: &str) -> bool {
-    HASH_PREFIXES.iter().any(|p| value.starts_with(p))
-        || value.contains("-----BEGIN")
-        || url_has_password(value)
-        || is_auth_header(value)
-        || (value_looks_random(value) && !is_hostname_or_anchored_regex(value))
+    value_why(value).is_some()
 }
 
 /// Values whose shape is structure, not entropy: a DNS hostname or wildcard
-/// (at least one dot, alphabetic TLD) or a fully anchored regex (`^…$`).
-/// Exempt only from the entropy test; hash, PEM, URL-credential and header
-/// tests and every key test still apply.
-fn is_hostname_or_anchored_regex(value: &str) -> bool {
-    (value.len() > 1 && value.starts_with('^') && value.ends_with('$')) || is_dns_name(value)
+/// (at least one dot, alphabetic TLD), a `^`-anchored regex that uses regex
+/// syntax and ends with a regex terminator, or a subject identifier
+/// (`user:alice`, `group:admins`, `oauth2:client:app`; the identifier must
+/// not itself look random). Exempt only from the entropy test; hash, PEM,
+/// URL-credential and header tests and every key test still apply.
+fn is_structural_value(value: &str) -> bool {
+    is_anchored_regex(value) || is_subject_identifier(value) || is_dns_name(value)
+}
+
+/// Regex syntax whose presence marks a `^…` value as a pattern. A bare `^`
+/// in front of random text has none of it and stays under the entropy test.
+const REGEX_SYNTAX: &[&str] = &[".*", "(?", "\\", "[", "$"];
+
+/// The last character of a regex written as a pattern: an end anchor, a
+/// group close, a quantifier or a class close. Random text ends in a letter
+/// or digit, so a secret with a stray regex character in its middle
+/// (`^Zx9$pQ…`) does not qualify.
+const REGEX_TERMINATORS: &[char] = &['$', ')', '*', '+', '?', ']'];
+
+/// A value that starts with `^`, uses regex syntax and ends with a regex
+/// terminator (a path or host pattern such as `^/books/x/.*(?i)` or
+/// `^app\.example\.test$`).
+fn is_anchored_regex(value: &str) -> bool {
+    value.len() > 1
+        && value.starts_with('^')
+        && REGEX_SYNTAX.iter().any(|s| value.contains(s))
+        && value.ends_with(REGEX_TERMINATORS)
+}
+
+/// Prefixes of subject identifiers (`user:alice`). A closed list, not a
+/// general `word:word` shape: a `user:pass` credential under any other prefix
+/// stays under the entropy test.
+const SUBJECT_PREFIXES: &[&str] = &["user:", "group:", "oauth2:client:"];
+
+/// A known subject prefix followed by exactly one identifier segment that
+/// does not itself look random (`oauth2:client:dbm-manager` is an
+/// identifier; `user:<24 random characters>` is a credential).
+fn is_subject_identifier(value: &str) -> bool {
+    SUBJECT_PREFIXES.iter().any(|p| {
+        value.strip_prefix(p).is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'@' | b'-'))
+                && !value_looks_random(id)
+        })
+    })
 }
 
 fn is_dns_name(value: &str) -> bool {
@@ -356,18 +460,29 @@ fn is_reference(node: &ScalarNode) -> bool {
 /// `unmask_keys`/`unmask_paths` only lift the key test: a value that looks
 /// like a credential is masked under any key.
 pub fn classify(node: &ScalarNode, spec: &RedactSpec) -> Class {
+    classify_why(node, spec).0
+}
+
+/// [`classify`], and the test that masked the node (`Some` exactly when the
+/// class is [`Class::Masked`]). The key test is reported first when both
+/// fire.
+pub fn classify_why(node: &ScalarNode, spec: &RedactSpec) -> (Class, Option<Why>) {
     if is_reference(node) {
-        return Class::Reference;
+        return (Class::Reference, None);
     }
     if node.region.is_none() {
         // A block scalar with no content: nothing to hide.
-        return Class::Visible;
+        return (Class::Visible, None);
     }
     let key_hit = path_is_secret(&node.path, spec);
-    if (key_hit && !is_non_string_plain(node)) || value_is_secret(&node.value) {
-        Class::Masked
+    let why = if key_hit && !is_non_string_plain(node) {
+        Some(Why::KeyName)
     } else {
-        Class::Visible
+        value_why(&node.value)
+    };
+    match why {
+        Some(_) => (Class::Masked, why),
+        None => (Class::Visible, None),
     }
 }
 
@@ -430,6 +545,97 @@ mod tests {
         ] {
             assert!(!key_has_secret_suffix(no), "{no}");
         }
+    }
+
+    #[test]
+    fn value_why_names_the_test_that_fired() {
+        assert_eq!(value_why("$argon2id$v=19$x"), Some(Why::HashPrefix));
+        assert_eq!(value_why("-----BEGIN PRIVATE KEY-----"), Some(Why::Pem));
+        assert_eq!(
+            value_why("postgres://u:p@db.example.test/x"),
+            Some(Why::UrlPassword)
+        );
+        assert_eq!(value_why("Bearer abc"), Some(Why::AuthHeader));
+        assert_eq!(
+            value_why("Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd"),
+            Some(Why::HighEntropy)
+        );
+        assert_eq!(value_why("postgres"), None);
+    }
+
+    #[test]
+    fn why_text_never_holds_the_value() {
+        let v = "Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd";
+        let why = value_why(v).unwrap();
+        let text = format!("{} {} {why:?}", why.describe(), why.token());
+        assert!(!text.contains(v), "{text}");
+        assert_eq!(why.token(), "high_entropy");
+        assert_eq!(
+            why.describe(),
+            "value looks random; the key name is not involved"
+        );
+        assert_eq!(Why::KeyName.describe(), "the key name marks a secret");
+    }
+
+    #[test]
+    fn anchored_regexes_need_regex_syntax() {
+        for yes in [
+            "^/books/some-long-slug-name/.*(?i)",
+            "^/api/v1/things/[a-z0-9]+/.*",
+            "^app\\.example\\.test\\.more\\.*",
+            "^app-with-a-long-name-here$",
+        ] {
+            assert!(is_anchored_regex(yes), "{yes}");
+        }
+        for no in [
+            "^",
+            "^Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "/books/.*",
+            // Regex syntax mid-string, alphanumeric end: random text.
+            "^Zx9$pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9[pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9\\pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9.*pQ2rT7vLm4Ks8Wn3Yb6Hd",
+        ] {
+            assert!(!is_anchored_regex(no), "{no}");
+        }
+        for random in [
+            "^Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9$pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9[pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "^Zx9\\pQ2rT7vLm4Ks8Wn3Yb6Hd",
+        ] {
+            assert!(value_why(random).is_some(), "{random}");
+        }
+    }
+
+    #[test]
+    fn subject_identifiers_are_a_closed_prefix_list() {
+        for yes in [
+            "oauth2:client:dbm-manager",
+            "user:alice@example.test",
+            "group:admins",
+        ] {
+            assert!(is_subject_identifier(yes), "{yes}");
+            assert_eq!(value_why(yes), None, "{yes}");
+        }
+        for no in [
+            "oauth2:client:",
+            "user:a:b",
+            "foo:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "user:pass word",
+            "user:ab/cd",
+            // The identifier itself looks random: a credential.
+            "user:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "group:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+            "oauth2:client:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd",
+        ] {
+            assert!(!is_subject_identifier(no), "{no}");
+        }
+        assert!(matches!(
+            value_why("foo:Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd"),
+            Some(Why::HighEntropy)
+        ));
     }
 
     #[test]

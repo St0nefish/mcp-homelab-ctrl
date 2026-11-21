@@ -55,13 +55,16 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/matches/*/image",
             "/matches/*/compose_path",
             "/skipped/*/error",
+            "/notes",
             // `detail`: what the nodes report of each project, and the
             // classification of a path (its names, binds and dataset).
             "/projects/*/project",
             "/projects/*/project_dir",
             "/projects/*/compose_files",
+            "/projects/*/project_dir_error",
             "/projects/*/env_file",
             "/projects/*/dataset",
+            "/projects/*/storage_error",
             "/projects/*/render_error",
             "/projects/*/services",
             "/projects/*/networks",
@@ -88,10 +91,12 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/service",
             "/project_dir",
             "/compose_files",
+            "/project_dir_error",
             "/env_file",
             "/env_keys",
             "/env_keys_error",
             "/dataset",
+            "/storage_error",
             "/render_error",
             "/services",
             "/networks",
@@ -464,6 +469,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         &[
             "/project",
             "/project_dir",
+            "/project_dir_error",
+            "/storage_error",
             "/render_error",
             "/services",
             "/next/*/args",
@@ -931,6 +938,7 @@ mod tests {
                 node: s("n2"),
                 error: s("timeout"),
             }],
+            notes: vec![s("n3: whether it defines project web could not be read")],
         };
         // The detailed shapes: a project's detail and a path's.
         let detailed = json!({
@@ -938,7 +946,8 @@ mod tests {
             "projects": [{"kind": "project", "node": "n1", "project": "web",
                 "project_dir": "/srv/web", "compose_files": ["/srv/web/compose.yaml"],
                 "env_file": "/srv/web/.env", "dataset": {"name": "tank/web"},
-                "render_error": "x", "services": [{"name": "app"}],
+                "storage_error": "s", "render_error": "x", "project_dir_error": "d",
+                "services": [{"name": "app"}],
                 "networks": [{"name": "web_default"}], "volumes": [{"name": "web_data"}],
                 "next": [{"tool": "homelab_logs", "args": {"service": "web"}, "why": "w"}]}],
             "detail_errors": [{"project": "other"}],
@@ -960,7 +969,8 @@ mod tests {
                 json!({"kind": "project", "project": "web", "project_dir": "/srv/web",
                     "compose_files": ["/srv/web/compose.yaml"], "env_file": "/srv/web/.env",
                     "env_keys": ["A"], "env_keys_error": "e", "dataset": {"name": "tank/web"},
-                    "render_error": "r", "services": [{"name": "app"}],
+                    "storage_error": "s", "render_error": "r", "project_dir_error": "d",
+                    "services": [{"name": "app"}],
                     "networks": [{"name": "n"}], "volumes": [{"name": "v"}],
                     "baseline": {"exists": true, "project_items": 1,
                                  "services": {"app": {"items": 1, "elevated": 0}}},
@@ -989,6 +999,15 @@ mod tests {
                 json!({"kind": "dataset", "name": "tank/web", "mountpoint": "/srv/web",
                     "properties": {"used": {"value": "1"}}, "projects": [{"project": "web"}]}),
             ],
+        );
+        // `homelab_service_list`'s shape, `storage_error` included.
+        assert!(paths("homelab_service_list").contains(&"/storage_error"));
+        assert_paths_resolve(
+            "homelab_service_list",
+            &json!({"node": "n1", "project": "web", "project_dir": "/srv/web",
+                "storage": null, "storage_error": "s", "render_error": "r", "project_dir_error": "d",
+                "services": [{"name": "app", "data": [{"source": "/srv/web/data"}]}],
+                "next": [{"tool": "homelab_describe", "args": {"name": "app"}, "why": "w"}]}),
         );
         let status = StatusResult {
             nodes: vec![

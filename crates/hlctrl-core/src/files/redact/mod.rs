@@ -34,7 +34,7 @@ mod splice;
 pub mod token;
 
 pub(crate) use classify::path_is_secret;
-pub use classify::{Class, classify};
+pub use classify::{Class, Why, classify, classify_why};
 pub use path::{format_path, parse_path};
 pub use scan::{
     AliasNode, AnchorDef, Format, NodeKind, Region, ScalarNode, ScalarStyle, Scanned, SpanScanner,
@@ -143,10 +143,13 @@ pub fn mask_env(name: &str, value: &str, spec: &RedactSpec) -> String {
 }
 
 /// A value node and how it is served.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzedNode {
     pub node: ScalarNode,
     pub class: Class,
+    /// The test that masked the node: `Some` exactly when `class` is
+    /// [`Class::Masked`].
+    pub why: Option<Why>,
 }
 
 /// An alias and whether what it stands for holds a secret.
@@ -263,8 +266,8 @@ pub fn analyze(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<A
     let nodes: Vec<AnalyzedNode> = scanned
         .into_iter()
         .map(|node| {
-            let class = classify(&node, spec);
-            AnalyzedNode { node, class }
+            let (class, why) = classify_why(&node, spec);
+            AnalyzedNode { node, class, why }
         })
         .collect();
 

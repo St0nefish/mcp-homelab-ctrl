@@ -1180,11 +1180,14 @@ fn data_rel(name: &str, path: &str) -> Result<String> {
 }
 
 /// The project's dataset: the one mounted exactly at its directory (ZFS
-/// only).
+/// only); `None` when the helper says the directory is not a dataset's
+/// mountpoint.
 ///
 /// # Errors
 ///
-/// A transport failure; any other failure of the lookup is "no dataset".
+/// Any failure of the lookup (a refusal, an internal error, a node that
+/// cannot be reached, a reply without the dataset's mount point): never read
+/// as "no dataset", which would plan the data as plain directories.
 async fn project_dataset(
     ctx: &LifecycleCtx<'_>,
     p: &ProjectCompose,
@@ -1193,23 +1196,14 @@ async fn project_dataset(
     if storage != Storage::Zfs {
         return Ok(None);
     }
-    match ctx
+    let r = ctx
         .client(&p.node)?
         .call::<ZfsResolvePath>(&ZfsResolvePathParams {
             path: p.dir_ref.clone(),
             role: ctx.role_for(&p.project),
         })
-        .await
-    {
-        Ok(r) if r.mountpoint.as_deref() == Some(p.dir.as_str()) => r
-            .dataset
-            .map(|d| DatasetName::parse(&d.to_string()))
-            .transpose()
-            .map_err(|e| invalid(e.to_string())),
-        Ok(_) => Ok(None),
-        Err(e @ HlError::Unreachable { .. }) => Err(e),
-        Err(_) => Ok(None),
-    }
+        .await?;
+    super::storage::own_dataset(&p.node, r, &p.dir)
 }
 
 /// What the plan reads about one `data` entry on the node.
@@ -1324,22 +1318,22 @@ async fn plan_data(
     if here.exists {
         let is_it = match kind {
             DataKind::Dir => here.kind == Some(Kind::Dir),
-            DataKind::Subvolume => super::storage::is_subvolume(ctx, &p.node, &at).await?,
-            DataKind::Dataset => match client
-                .call::<ZfsResolvePath>(&ZfsResolvePathParams {
-                    path: at.clone(),
-                    role: role.clone(),
-                })
-                .await
-            {
-                Ok(r) => {
-                    r.dataset.as_ref().map(ToString::to_string)
+            DataKind::Subvolume => {
+                super::storage::is_subvolume(ctx, &p.node, &at, role.clone()).await?
+            }
+            // A failed lookup is the error, never "not the dataset".
+            DataKind::Dataset => {
+                let r = client
+                    .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+                        path: at.clone(),
+                        role: role.clone(),
+                    })
+                    .await?;
+                let own = super::storage::own_dataset(&p.node, r, &abs)?;
+                own.is_some()
+                    && own.as_ref().map(ToString::to_string)
                         == dataset.as_ref().map(ToString::to_string)
-                        && r.mountpoint.as_deref() == Some(abs.as_str())
-                }
-                Err(e) if matches!(e, HlError::Unreachable { .. }) => return Err(e),
-                Err(_) => false,
-            },
+            }
         };
         if !is_it {
             return Err(refusal(
@@ -3354,40 +3348,37 @@ pub async fn plan_remove(
                 // A dataset or subvolume of its own?
                 let mut store = None;
                 if storage == Storage::Zfs {
-                    match client
+                    // A failed lookup is the error: read as "a plain
+                    // directory" it would plan a dataset's removal as a
+                    // tree removal.
+                    let r = client
                         .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                             path: at.clone(),
                             role: role.clone(),
                         })
-                        .await
-                    {
-                        Ok(r) if r.mountpoint.as_deref() == Some(c.abs.as_str()) => {
-                            let ds = r.dataset.map(|d| d.to_string()).unwrap_or_default();
-                            let child = project_ds
-                                .as_ref()
-                                .is_some_and(|pd| ds.starts_with(&format!("{pd}/")));
-                            if !child {
-                                left.push(LeftItem::new(
-                                    "dataset",
-                                    &node,
-                                    format!("dataset {ds} at {}", c.abs),
-                                    "it is not a child dataset of the project's: destroy it \
-                                     with homelab_dataset_destroy if nothing needs it",
-                                ));
-                                continue;
-                            }
-                            store = Some(StorageRemoval::Dataset {
-                                dataset: DatasetName::parse(&ds)
-                                    .map_err(|e| invalid(e.to_string()))?,
-                                abs: c.abs.clone(),
-                            });
+                        .await?;
+                    if let Some(own) = super::storage::own_dataset(&node, r, &c.abs)? {
+                        let ds = own.to_string();
+                        let child = project_ds
+                            .as_ref()
+                            .is_some_and(|pd| ds.starts_with(&format!("{pd}/")));
+                        if !child {
+                            left.push(LeftItem::new(
+                                "dataset",
+                                &node,
+                                format!("dataset {ds} at {}", c.abs),
+                                "it is not a child dataset of the project's: destroy it \
+                                 with homelab_dataset_destroy if nothing needs it",
+                            ));
+                            continue;
                         }
-                        Ok(_) => {}
-                        Err(e @ HlError::Unreachable { .. }) => return Err(e),
-                        Err(_) => {}
+                        store = Some(StorageRemoval::Dataset {
+                            dataset: own,
+                            abs: c.abs.clone(),
+                        });
                     }
                 } else if storage == Storage::Btrfs
-                    && super::storage::is_subvolume(ctx, &node, &at).await?
+                    && super::storage::is_subvolume(ctx, &node, &at, role.clone()).await?
                 {
                     store = Some(StorageRemoval::Subvolume {
                         at: at.clone(),
@@ -4596,16 +4587,25 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
         match st {
             StorageRemoval::Dataset { dataset, abs } => {
                 let rel = crate::explore::relative_to(&p.dir, abs).unwrap_or_default();
-                if present(rel_ref(p, &rel)?).await?
-                    && let Ok(r) = client
+                if present(rel_ref(p, &rel)?).await? {
+                    // A lookup that fails leaves the removal unverified (the
+                    // step's error), never "gone"; nothing there is gone.
+                    match client
                         .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                             path: rel_ref(p, &rel)?,
                             role: role.clone(),
                         })
                         .await
-                    && r.dataset.map(|d| d.to_string()) == Some(dataset.to_string())
-                {
-                    residual.push(dataset.to_string());
+                    {
+                        Ok(r)
+                            if r.dataset.as_ref().map(ToString::to_string)
+                                == Some(dataset.to_string()) =>
+                        {
+                            residual.push(dataset.to_string());
+                        }
+                        Ok(_) | Err(HlError::NotFound { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             StorageRemoval::Subvolume { at, abs } => {

@@ -4505,35 +4505,58 @@ impl HomelabServer {
                 .collect(),
         };
         let mut nodes = Vec::with_capacity(names.len());
+        // A grant's nodes whose projects could not be enumerated because
+        // the node could not be reached: skipped, as `which_path` skips one.
+        // Never asked with an empty scope, which would answer "outside every
+        // project" for a path the grant may own.
+        let mut unreachable = Vec::new();
         for n in names {
             let projects = match gate.grant() {
                 None => None,
                 Some(_) => Some(
-                    discovery::project_roots(self.runner.as_ref(), &inv, &self.cfg, &n)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|(p, root)| {
-                            permits(
-                                principal,
-                                gate.op,
-                                &OpTarget::Project {
-                                    node: n.clone(),
-                                    project: p.clone(),
-                                    root: Some(root.clone()),
-                                },
-                            )
-                        })
-                        .map(|(p, _)| p)
-                        .collect(),
+                    match discovery::project_roots(self.runner.as_ref(), &inv, &self.cfg, &n).await
+                    {
+                        Ok(roots) => roots,
+                        Err(e @ HlError::Unreachable { .. }) => {
+                            unreachable.push((n, e));
+                            continue;
+                        }
+                        Err(e) => return self.conceal(principal, gate.op, &named, Err(e)),
+                    }
+                    .into_iter()
+                    .filter(|(p, root)| {
+                        permits(
+                            principal,
+                            gate.op,
+                            &OpTarget::Project {
+                                node: n.clone(),
+                                project: p.clone(),
+                                root: Some(root.clone()),
+                            },
+                        )
+                    })
+                    .map(|(p, _)| p)
+                    .collect(),
                 ),
             };
             nodes.push((n, projects));
         }
+        if nodes.is_empty() && !unreachable.is_empty() {
+            return Err(unreachable.swap_remove(0).1);
+        }
         let r = self
             .explore(&inv, principal.caller_role())
             .which_path(path, &nodes)
-            .await;
+            .await
+            .map(|mut r| {
+                r.which.skipped.extend(unreachable.iter().map(|(n, e)| {
+                    hlctrl_core::types::SkippedNode {
+                        node: n.clone(),
+                        error: hlctrl_core::error::error_chain(e),
+                    }
+                }));
+                r
+            });
         let r = self.conceal(principal, gate.op, &named, r)?;
         let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
         keep_next(principal, &mut v);

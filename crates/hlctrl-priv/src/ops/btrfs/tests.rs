@@ -896,8 +896,8 @@ fn snapshot_must_be_allowed_for_the_source_and_the_new_path() {
 
 /// An admin's pre-op snapshot of a subvolume in a root no `fs.allow_paths`
 /// entry covers: the subvolume is looked up and the snapshot taken (the
-/// write's tool asks the owner first). A tenant's lookup there is refused,
-/// and a block still binds an admin.
+/// write's tool asks the owner first). A tenant's lookup there is refused.
+/// A block does not refuse an admin's lookup, which is an identity fact.
 #[test]
 fn admin_snapshots_a_subvolume_no_allow_entry_covers() {
     let Some(fx) = Fx::new(true) else { return };
@@ -922,13 +922,55 @@ fn admin_snapshots_a_subvolume_no_allow_entry_covers() {
     let r = snapshot(&fx.rt, &snap_params("other", "sv"), T).unwrap();
     assert_eq!(r.snapshot, pref("other", &format!("sv/.snapshots/{LEAF}")));
 
-    let e = kind_and(subvolume_show(
+    fx.mkdir("data/mnt/blocksnap/.snapshots");
+    let shown = subvolume_show(
         &fx.rt,
         &BtrfsSubvolumeShowParams {
             path: pref("data", "mnt/blocksnap/.snapshots"),
             role: crate::proto::Role::Admin,
         },
+    );
+    assert!(shown.unwrap().is_some());
+}
+
+/// `btrfs.subvolume_show` is a storage identity lookup: no `fs.block_paths`
+/// entry refuses an admin's (`data/mnt/hidden/**` here), while a tenant's
+/// stays refused by it and an admin's other ops under the block (usage, a
+/// snapshot) stay refused too.
+#[test]
+fn a_block_never_refuses_an_admins_subvolume_show() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.mkdir("data/mnt/hidden/sv");
+    fx.out("subvolume_show", SHOW);
+    let show = |role: crate::proto::Role| {
+        subvolume_show(
+            &fx.rt,
+            &BtrfsSubvolumeShowParams {
+                path: pref("data", "mnt/hidden/sv"),
+                role,
+            },
+        )
+    };
+    let i = show(crate::proto::Role::Admin).unwrap().unwrap();
+    assert_eq!(i.uuid, "1f2e-aa");
+
+    let e = kind_and(show(tenant()));
+    assert_eq!(
+        (e.kind, e.data_str("rule")),
+        (ErrorKind::Denied, Some("block_paths"))
+    );
+    let e = kind_and(usage(
+        &fx.rt,
+        &BtrfsUsageParams {
+            mount: pref("data", "mnt/hidden/sv"),
+            role: crate::proto::Role::Admin,
+        },
     ));
+    assert_eq!(
+        (e.kind, e.data_str("rule")),
+        (ErrorKind::Denied, Some("block_paths"))
+    );
+    let e = kind_and(snapshot(&fx.rt, &snap_params("data", "mnt/hidden/sv"), T));
     assert_eq!(
         (e.kind, e.data_str("rule")),
         (ErrorKind::Denied, Some("block_paths"))

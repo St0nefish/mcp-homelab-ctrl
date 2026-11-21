@@ -660,6 +660,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   `homelab_which` also details each matched project (directory, storage,
   dataset, services, mounts, networks, drift, the next calls) and classifies an
   absolute path (project, service bind, dataset, directory, file or none).
+  Its storage answers come from the helper's `storage.identify` and consult
+  no node policy (§6.3, *What a call may touch*).
 - `homelab_describe` — the full definition of a project, service, network,
   volume or dataset, with no environment or `.env` value and every secret
   redacted.
@@ -1496,8 +1498,25 @@ controller decides:
   (path and dataset allow minus block) and the compiled-in floor (§2.2). An
   admin's absolute path form (`node` alone) also reads outside the roots
   outright and writes there with the server's approval (§6.2); `fs.block_paths`
-  and the floor still bind it. A tenant never gets the absolute form (`denied`,
+  and the floor still bind it. An admin's storage identity lookup (which
+  dataset or subvolume a path is on, its kind and mode: `zfs.resolve_path`,
+  `btrfs.subvolume_show`, `path.stat`, `path.resolve`) is the exception: no
+  `fs.block_paths` or `fs.block_datasets` entry refuses it, only the floor; a
+  tenant's is held to both. A tenant never gets the absolute form (`denied`,
   rule `abs_path`). A refusal is a typed `denied` naming the rule.
+  `storage.identify` is outside this check altogether: it reads how any path
+  is stored (exists, canonical path, kind, ZFS dataset or btrfs subvolume)
+  with no node policy and no role, because policy governs writes and content
+  reads and storage identity is visible for the whole filesystem. It returns
+  typed identity facts only, never content. Who may ask about which path is
+  decided by the controller (the admin about any path, a tenant within its
+  grant), never by the helper. The discovery and definition reads
+  (`homelab_which` with its detail and path queries, `homelab_describe` of a
+  project or service, `homelab_service_list`, and their CLI commands) take
+  every storage answer from it (`hlctrl_core::explore::identify`), so they
+  consult no node policy for storage; the admin's project directories come
+  from the containers' compose labels. The policy-bound identity ops above
+  stay for the write paths (the lifecycles, the file tools' snapshots).
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the

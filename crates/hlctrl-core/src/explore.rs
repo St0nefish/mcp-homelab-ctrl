@@ -20,6 +20,17 @@
 //! may read and nothing else; the edges confine a tenant to its projects
 //! before calling (a path outside them is `none`, never asked about).
 //!
+//! **Storage identity consults no node policy.** Whether a path exists, what
+//! it is, and the ZFS dataset or btrfs subvolume that holds it come from the
+//! helper's `storage.identify` ([`identify`]), for any absolute path and any
+//! caller: no policy root, `fs.allow_paths`, `fs.block_paths` or
+//! `fs.block_datasets` entry decides the answer. Who may ask about which
+//! path is decided here, before the call (a tenant only about its own
+//! projects' directories and binds). A failed lookup is reported as one
+//! (`storage_error`, a note, or the error), never as a plain directory.
+//! Policy still applies where contents are read (the `.env` keys) and to
+//! the helper's own compose reads (see `docs/TOOLS.md`).
+//!
 //! **Secrets.** No value of a service's `environment` is ever returned: the
 //! keys are, as written in the compose files. The `.env` file is read for
 //! its keys only. A string anywhere in a rendered service definition under a
@@ -38,16 +49,17 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use futures::stream::StreamExt;
-use hlctrl_priv::proto::ErrorKind;
-use hlctrl_priv::proto::btrfs_ops::{BtrfsSubvolumeShow, BtrfsSubvolumeShowParams};
 use hlctrl_priv::proto::docker_ops::{
     ComposeDiscover, ComposeDrift, ComposeLocate, ContainerRow, DiscoverParams, DriftParams,
     DriftStatus, NetworkRow, ProjectParams, PsFilter,
 };
-use hlctrl_priv::proto::fs_ops::{PathStat, PathStatParams, SecretScrub, SecretScrubParams};
+use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubParams};
 use hlctrl_priv::proto::role::Role;
-use hlctrl_priv::proto::types::{FsAbsPath, FsPathRef, Kind, PathRef, ProjectName};
-use hlctrl_priv::proto::zfs_ops::{ZfsResolvePath, ZfsResolvePathParams};
+use hlctrl_priv::proto::storage_ops::{
+    StorageIdentify, StorageIdentifyParams, StorageIdentity, StorageKind as IdentityKind,
+};
+use hlctrl_priv::proto::types::{FsAbsPath, ProjectName};
+use hlctrl_priv::proto::{ErrorKind, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -196,16 +208,37 @@ pub struct ProjectDetail {
     pub kind: String,
     pub node: String,
     pub project: String,
-    /// Absolute; `None` for a project whose directory the helper does not
-    /// know (containers only).
+    /// Absolute: the `working_dir` label of the project's containers (the
+    /// admin), else the directory the node's helper locates. `None` when
+    /// neither names one (`project_dir_error` says why when one was located
+    /// but could not be placed).
     pub project_dir: Option<String>,
-    /// Absolute, in `-f` order.
+    /// Absolute, in `-f` order: the containers' `config_files` label, or
+    /// the files the helper located.
     pub compose_files: Vec<String>,
+    /// Why a directory the node's helper located could not be named as an
+    /// absolute path (the helper names it beneath a policy root, and the
+    /// node policy that gives the root's path could not be read). The rest
+    /// of the detail is still answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir_error: Option<String>,
     /// The project's `.env` (absolute) when it has one.
     pub env_file: Option<String>,
+    /// How the project directory is kept, from the helper's
+    /// `storage.identify` (no node policy consulted); `None` when it has no
+    /// directory, nothing is there, or the lookup failed (see
+    /// `storage_error`), which is not the same as a plain directory.
     pub storage: Option<StorageKind>,
-    /// The dataset the project directory lives in (ZFS nodes).
+    /// The ZFS dataset the project directory lives in. `is_root` is the
+    /// helper's own judgement; a dataset mounted only through a bind of a
+    /// sub-directory has `mountpoint: null` and `is_root: false`.
     pub dataset: Option<DatasetRef>,
+    /// Why `storage` is `None` for a directory the project has: the lookup
+    /// failed (the node's helper does not serve `storage.identify` and
+    /// needs an update, or it failed the call), nothing is at the
+    /// directory, or it is not a directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_error: Option<String>,
     /// Why compose did not render the project; the services are then those
     /// with a container only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,8 +260,10 @@ pub struct DataDir {
     pub relative_path: String,
     pub target: String,
     pub read_only: bool,
-    /// How it is kept: its own dataset, a subvolume, or a directory; `None`
-    /// when it does not exist (yet) or could not be read.
+    /// How it is kept: its own dataset, a subvolume, or a directory (the
+    /// helper's `storage.identify`, no node policy consulted); `None` when
+    /// it does not exist (yet), is not a directory, or its storage lookup
+    /// failed (never `directory` for a failed lookup).
     pub storage: Option<StorageKind>,
     /// The dataset mounted at it (`storage: dataset`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,7 +288,15 @@ pub struct ServiceList {
     pub node: String,
     pub project: String,
     pub project_dir: Option<String>,
+    /// As [`ProjectDetail::project_dir_error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir_error: Option<String>,
+    /// As [`ProjectDetail::storage`].
     pub storage: Option<StorageKind>,
+    /// As [`ProjectDetail::storage_error`]: why the project directory's
+    /// storage lookup failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_error: Option<String>,
     pub services: Vec<ServiceRow>,
@@ -268,13 +311,19 @@ pub enum PathKind {
     Project,
     /// A directory a service binds, or one inside it.
     ServiceDir,
-    /// A dataset's mountpoint.
+    /// A dataset's mountpoint (the root of a mount of the dataset itself).
     Dataset,
-    /// Any other directory.
+    /// A btrfs subvolume.
+    Subvolume,
+    /// Any other directory: the helper identified its storage and it is
+    /// neither a dataset's mountpoint nor a subvolume.
     Directory,
-    /// A file (or a symlink, or another non-directory).
+    /// A file, or another non-directory (a device, FIFO or socket). A
+    /// symlink is followed to what it names.
     File,
-    /// Nothing there, or nothing the caller may see.
+    /// Nothing there, or what is there was not told: a tenant's path that
+    /// only holds one of its binds (not asked about), or a node whose helper
+    /// does not serve `storage.identify` (with a note; `exists: null`).
     None,
 }
 
@@ -307,8 +356,9 @@ pub struct PathInfo {
     pub kind: PathKind,
     pub node: Option<String>,
     pub path: String,
-    /// `None` when the node could not be asked (outside its roots for a
-    /// tenant, or a refused stat).
+    /// `None` when the node was not asked (a tenant's path outside its
+    /// projects) or could not answer (its helper does not serve
+    /// `storage.identify`).
     pub exists: Option<bool>,
     /// The project whose directory holds the path.
     pub project: Option<String>,
@@ -321,6 +371,11 @@ pub struct PathInfo {
     /// What to know before acting on the path.
     pub notes: Vec<String>,
     pub next: Vec<NextCall>,
+    /// The node's helper could not identify the path (it does not serve
+    /// `storage.identify`): kept in a multi-node answer although its kind is
+    /// `none`. Not part of the result shape (the note says it).
+    #[serde(skip)]
+    pub identity_unavailable: bool,
 }
 
 impl PathInfo {
@@ -337,6 +392,7 @@ impl PathInfo {
             dataset: None,
             notes: vec![note.to_string()],
             next: Vec::new(),
+            identity_unavailable: false,
         }
     }
 }
@@ -443,9 +499,16 @@ pub struct Explore<'a> {
 struct Facts {
     node: String,
     project: ProjectName,
+    /// The node's helper located the project (`compose.locate`).
+    located: bool,
     dir: Option<String>,
     files: Vec<String>,
+    /// Why a located directory could not be named (see
+    /// [`ProjectDetail::project_dir_error`]).
+    dir_error: Option<String>,
     env_file: Option<String>,
+    /// Why whether the project has a `.env` is not known.
+    env_error: Option<String>,
     /// The render (`compose config --format json`, cut to the keys the
     /// standards read).
     render: Option<Value>,
@@ -457,17 +520,102 @@ struct Facts {
     drift: Option<BTreeMap<String, String>>,
     storage: Option<StorageKind>,
     dataset: Option<DatasetRef>,
+    /// Why `storage` is `None` for the project's directory, when it is.
+    storage_error: Option<String>,
 }
 
-/// What one pass of [`Explore::data_dirs`] reads a node with: the node's
-/// client and policy, the filesystem the inventory declares for it, and the
-/// caller's role for the project.
-struct NodeReads<'a> {
-    node: &'a str,
-    client: PrivClient,
-    policy: Arc<NodePolicy>,
-    filesystem: Filesystem,
-    role: Role,
+/// How the helper's `storage.identify` answers `path` on the node `client`
+/// reaches: whether it exists, what it is, and the ZFS dataset or btrfs
+/// subvolume that holds it. No node policy is consulted, by the helper or
+/// here, and no role is sent: the caller decides who may ask about which
+/// path before calling.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a path that is not absolute and normalised;
+/// the helper's failure kept whole (see [`lacks_identify`] for a helper
+/// that predates the op); a transport failure as it came.
+pub async fn identify(client: &PrivClient, path: &str) -> Result<StorageIdentity> {
+    let path = FsAbsPath::parse(path).map_err(|e| invalid(format!("path: {e}")))?;
+    client
+        .call::<StorageIdentify>(&StorageIdentifyParams { path })
+        .await
+}
+
+/// Whether `e` says the node's helper does not serve `storage.identify`: a
+/// helper that predates the op answers `unsupported_operation`, and one
+/// whose schema for it differs is refused by the client before sending
+/// ([`HlError::HelperSchemaMismatch`]).
+pub fn lacks_identify(e: &HlError) -> bool {
+    match e {
+        HlError::UnsupportedOperation { op, .. } => op == Method::StorageIdentify.as_str(),
+        HlError::HelperSchemaMismatch { op, .. } => *op == Method::StorageIdentify,
+        _ => false,
+    }
+}
+
+/// What a failed [`identify`] says: for a helper that does not serve the op,
+/// that it needs an update and how; otherwise the failure itself.
+fn identify_error(node: &str, e: &HlError) -> String {
+    if lacks_identify(e) {
+        format!(
+            "the node's helper does not serve storage.identify, so how the path is stored \
+             is not known: update the helper (`hlctrl privileges --update --node {node}`): {e}"
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// The dataset [`identify`] named for a path, as a [`DatasetRef`]:
+/// `is_root` is the helper's own judgement, and the relative path is
+/// computed against the canonical path when the helper gave one (the
+/// mountpoint is canonical too).
+fn dataset_ref(id: &StorageIdentity, asked: &str) -> Option<DatasetRef> {
+    let z = id.zfs.as_ref()?;
+    let at = id.resolved_path.as_deref().unwrap_or(asked);
+    Some(DatasetRef {
+        name: z.dataset.to_string(),
+        mountpoint: z.mountpoint.clone(),
+        relative_path: z.mountpoint.as_deref().and_then(|m| relative_to(m, at)),
+        is_root: z.is_dataset_root,
+    })
+}
+
+/// How a directory [`identify`] answered is kept: a dataset when it is the
+/// root of a mount of its dataset, a subvolume when btrfs says it is one,
+/// otherwise a plain directory (the helper's answer is definitive for any
+/// filesystem). `None` when nothing is there or it is not a directory.
+fn storage_kind(id: &StorageIdentity) -> Option<StorageKind> {
+    if !id.exists || id.kind != Some(IdentityKind::Dir) {
+        return None;
+    }
+    if id.zfs.as_ref().is_some_and(|z| z.is_dataset_root) {
+        Some(StorageKind::Dataset)
+    } else if id.btrfs.as_ref().is_some_and(|b| b.is_subvolume) {
+        Some(StorageKind::Subvolume)
+    } else {
+        Some(StorageKind::Directory)
+    }
+}
+
+/// The error of a `zfs.resolve_path` reply that names `dataset` as holding
+/// `path` but gives no mount point for it: whether `path` is the dataset's
+/// mountpoint cannot be told, so it is neither "the dataset" nor "a
+/// directory inside it".
+pub(crate) fn mountpoint_unknown(node: &str, dataset: &str, path: &str) -> HlError {
+    HlError::Helper {
+        node: node.to_string(),
+        error: Box::new(hlctrl_priv::proto::HelperError::internal(format!(
+            "the mount point of dataset {dataset} (which holds {path}) could not be determined: \
+             the node's mount table names none for it"
+        ))),
+    }
+}
+
+/// Whether `e` is the helper's refusal (`denied`).
+fn is_denied(e: &HlError) -> bool {
+    matches!(e, HlError::Denied { .. })
 }
 
 fn invalid(m: impl Into<String>) -> HlError {
@@ -509,6 +657,45 @@ pub fn relative_to(base: &str, path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `s` as a normalised absolute path, or `None`.
+fn abs_label(s: &str) -> Option<String> {
+    s.starts_with('/')
+        .then(|| NormPath::parse(s).ok())
+        .flatten()
+        .map(|p| p.to_string())
+}
+
+/// The project directory and compose files the compose labels of
+/// `containers` (one project's) name: the first container with a usable
+/// `working_dir` label, and its `config_files` that are absolute paths.
+fn labelled_dir(containers: &[ContainerRow]) -> Option<(String, Vec<String>)> {
+    containers.iter().find_map(|c| {
+        let dir = abs_label(c.working_dir.as_deref()?)?;
+        let files = c
+            .config_files
+            .iter()
+            .flatten()
+            .filter_map(|f| abs_label(f))
+            .collect();
+        Some((dir, files))
+    })
+}
+
+/// Every project's directory as its containers' compose labels name it
+/// (see [`labelled_dir`]), by project.
+fn labelled_dirs(rows: &[ContainerRow]) -> BTreeMap<String, String> {
+    let mut by_project: BTreeMap<&str, Vec<ContainerRow>> = BTreeMap::new();
+    for r in rows {
+        if let Some(p) = r.project.as_deref() {
+            by_project.entry(p).or_default().push(r.clone());
+        }
+    }
+    by_project
+        .into_iter()
+        .filter_map(|(p, cs)| labelled_dir(&cs).map(|(d, _)| (p.to_string(), d)))
+        .collect()
+}
+
 impl Explore<'_> {
     fn entry(&self, node: &str) -> Result<&NodeEntry> {
         self.inv
@@ -528,74 +715,36 @@ impl Explore<'_> {
         self.caller.role_for([project])
     }
 
-    /// What a pass reading the project's data directories on `node` needs:
-    /// the helper client and the policy fetched once, the inventory's
-    /// filesystem for the node, and the caller's role for `project`
-    /// (see [`NodeReads`]).
-    async fn reads<'n>(&self, node: &'n str, project: &ProjectName) -> Result<NodeReads<'n>> {
-        let client = self.client(node)?;
-        let policy = client.policy().await?;
-        Ok(NodeReads {
-            node,
-            client,
-            policy,
-            filesystem: self.entry(node)?.filesystem,
-            role: self.role(project),
-        })
+    fn is_tenant(&self) -> bool {
+        matches!(self.caller, CallerRole::Tenant(_))
     }
 
-    /// Stat `path` as `role`: `Some(kind)`, `None` when it does not exist.
-    async fn stat(&self, client: &PrivClient, path: FsPathRef, role: Role) -> Result<Option<Kind>> {
-        match client
-            .call::<PathStat>(&PathStatParams { path, role })
-            .await
-        {
-            Ok(st) => Ok(Some(st.kind)),
-            Err(HlError::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The dataset `r` lives in, as `role`; `None` off ZFS or when the
-    /// helper does not say.
-    async fn dataset_of(
-        &self,
-        node: &str,
-        client: &PrivClient,
-        r: &PathRef,
-        abs: &str,
-        role: Role,
-    ) -> Result<Option<DatasetRef>> {
-        if self.entry(node)?.filesystem != Filesystem::Zfs {
-            return Ok(None);
-        }
-        match client
-            .call::<ZfsResolvePath>(&ZfsResolvePathParams {
-                path: r.clone(),
-                role,
-            })
-            .await
-        {
-            Ok(res) => Ok(res.dataset.map(|d| {
-                let relative_path = res.mountpoint.as_deref().and_then(|m| relative_to(m, abs));
-                DatasetRef {
-                    name: d.to_string(),
-                    is_root: res.mountpoint.as_deref() == Some(abs),
-                    mountpoint: res.mountpoint,
-                    relative_path,
-                }
-            })),
-            Err(e) if is_transport(&e) => Err(e),
-            Err(_) => Ok(None),
-        }
+    /// Whether the caller may be told `id`, the identity of a path the
+    /// caller asked about beneath `dir` (one of its project directories).
+    /// The admin may always. `storage.identify` follows symlinks and takes no
+    /// role, so for a tenant the textual check that the path is beneath
+    /// `dir` is not enough: the path must exist and its canonical path must
+    /// still be beneath `dir`. A symlink the tenant planted that leads out of
+    /// its project, a path whose canonical path is not given, and a path that
+    /// does not exist (which a dangling symlink also reads as) are all
+    /// withheld alike, so the answer says nothing about any target outside
+    /// the project.
+    fn may_see(&self, id: &StorageIdentity, dir: &str) -> bool {
+        !self.is_tenant()
+            || (id.exists
+                && id
+                    .resolved_path
+                    .as_deref()
+                    .is_some_and(|r| relative_to(dir, r).is_some()))
     }
 
     /// The data directories of the service whose `mounts` are `mounts`,
     /// when its project directory is `dir`: the binds beneath the project
-    /// directory, each with how it is kept and the dataset it is.
+    /// directory, each with how it is kept and the dataset it is (from
+    /// [`identify`]; a failed lookup leaves that one's storage `None`).
     async fn data_dirs(
         &self,
-        reads: &NodeReads<'_>,
+        client: &PrivClient,
         dir: Option<&str>,
         mounts: &[Mount],
     ) -> Result<Vec<DataDir>> {
@@ -607,38 +756,19 @@ impl Explore<'_> {
             let Some(rel) = relative_to(dir, src).filter(|r| !r.is_empty()) else {
                 continue;
             };
-            let (storage, dataset) = match reads.policy.path_ref_str(src) {
-                Ok(r) => match self
-                    .stat(&reads.client, r.clone().into(), reads.role.clone())
-                    .await
-                {
-                    Ok(Some(Kind::Dir)) => {
-                        let ds = self
-                            .dataset_of(reads.node, &reads.client, &r, src, reads.role.clone())
-                            .await?;
-                        match (reads.filesystem, ds) {
-                            (Filesystem::Zfs, Some(d)) if d.is_root => {
-                                (Some(StorageKind::Dataset), Some(d.name))
-                            }
-                            (Filesystem::Btrfs, _) => match reads
-                                .client
-                                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                                    path: r.clone(),
-                                    role: reads.role.clone(),
-                                })
-                                .await
-                            {
-                                Ok(Some(_)) => (Some(StorageKind::Subvolume), None),
-                                Err(e) if is_transport(&e) => return Err(e),
-                                _ => (Some(StorageKind::Directory), None),
-                            },
-                            _ => (Some(StorageKind::Directory), None),
-                        }
-                    }
-                    Ok(_) => (None, None),
-                    Err(e) if is_transport(&e) => return Err(e),
-                    Err(_) => (None, None),
-                },
+            // A failed lookup is unknown (`None`), never a directory; the
+            // error text is not carried per data directory. A tenant's bind
+            // that resolves out of its project is not told ([`Self::may_see`]).
+            let (storage, dataset) = match identify(client, src).await {
+                Ok(id) if !self.may_see(&id, dir) => (None, None),
+                Ok(id) => {
+                    let storage = storage_kind(&id);
+                    let dataset = (storage == Some(StorageKind::Dataset))
+                        .then(|| dataset_ref(&id, src).map(|d| d.name))
+                        .flatten();
+                    (storage, dataset)
+                }
+                Err(e) if is_transport(&e) => return Err(e),
                 Err(_) => (None, None),
             };
             data.push(DataDir {
@@ -653,47 +783,113 @@ impl Explore<'_> {
         Ok(data)
     }
 
+    /// Where the project's directory and compose files are, as absolute
+    /// paths. The admin's source is the compose labels of its containers
+    /// (`working_dir`, `config_files`), which need no node policy. A tenant's,
+    /// and the source of a project without a labelled container, is the
+    /// directory the helper located: the helper names it beneath a policy
+    /// root, so naming it needs the root's path from the node policy. When
+    /// that cannot be had, the directory is `None` and the third member says
+    /// why; nothing is guessed.
+    async fn place(
+        &self,
+        client: &PrivClient,
+        containers: &[ContainerRow],
+        located: Option<&hlctrl_priv::proto::docker_ops::LocateResult>,
+    ) -> Result<(Option<String>, Vec<String>, Option<String>)> {
+        if !matches!(self.caller, CallerRole::Tenant(_))
+            && let Some((dir, files)) = labelled_dir(containers)
+        {
+            return Ok((Some(dir), files, None));
+        }
+        let Some(l) = located else {
+            return Ok((None, Vec::new(), None));
+        };
+        let policy = match client.policy().await {
+            Ok(p) => p,
+            Err(e) if is_transport(&e) => return Err(e),
+            Err(e) => {
+                return Ok((
+                    None,
+                    Vec::new(),
+                    Some(format!(
+                        "the node's helper located the project at {} (beneath a policy root), \
+                         and the node policy that gives the root's path could not be read: {e}",
+                        l.dir
+                    )),
+                ));
+            }
+        };
+        match policy.abs_path(&l.dir) {
+            Some(d) => {
+                let files = l.files.iter().map(|f| format!("{d}/{f}")).collect();
+                Ok((Some(d), files, None))
+            }
+            None => Ok((
+                None,
+                Vec::new(),
+                Some(format!(
+                    "the node's helper located the project at {}, and the node policy names \
+                     no root {}",
+                    l.dir, l.dir.root
+                )),
+            )),
+        }
+    }
+
     async fn facts(&self, node: &str, project: &str) -> Result<Facts> {
         let project = ProjectName::parse(project).map_err(|e| invalid(e.to_string()))?;
         let entry = self.entry(node)?;
         let client = self.client(node)?;
         let role = self.role(&project);
-        let located = match client
+        let containers: Vec<ContainerRow> = discovery::ps_on_node(
+            self.runner.as_ref(),
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            PsFilter::Project(project.clone()),
+            true,
+        )
+        .await?
+        .into_iter()
+        .filter(|r| r.project.as_deref() == Some(project.as_str()))
+        .collect();
+        // A project without a container needs the helper's answer; one with
+        // containers is still described when the helper cannot locate it
+        // (the render then says why).
+        let (located, locate_error) = match client
             .call::<ComposeLocate>(&ProjectParams {
                 project: project.clone(),
             })
             .await
         {
-            Ok(l) => Some(l),
-            Err(e) if is_absent(&e) => None,
-            Err(e) => return Err(e),
+            Ok(l) => (Some(l), None),
+            Err(e) if is_absent(&e) => (None, None),
+            Err(e) if is_transport(&e) || containers.is_empty() => return Err(e),
+            Err(e) => (None, Some(e)),
         };
-        let policy = client.policy().await?;
-        let (dir, dir_ref, files) = match &located {
-            Some(l) => {
-                let dir = policy.abs_path(&l.dir);
-                let files = dir
-                    .as_ref()
-                    .map(|d| l.files.iter().map(|f| format!("{d}/{f}")).collect())
-                    .unwrap_or_default();
-                (dir, Some(l.dir.clone()), files)
-            }
-            None => (None, None, Vec::new()),
-        };
-        let env_file = match &dir {
+        let (dir, files, dir_error) = self.place(&client, &containers, located.as_ref()).await?;
+        // Whether the project has a `.env`; a failed lookup is kept, never
+        // read as "no `.env`". A tenant's `.env` that resolves out of its
+        // project is not shown, as a missing one is not ([`Self::may_see`]):
+        // the two cannot be told apart, so nothing about a target leaks.
+        let (env_file, env_error) = match &dir {
             Some(d) => {
                 let env = format!("{d}/.env");
-                match policy.path_ref_str(&env) {
-                    Ok(r) => match self.stat(&client, r.into(), role.clone()).await {
-                        Ok(Some(_)) => Some(env),
-                        Ok(None) => None,
-                        Err(e) if is_transport(&e) => return Err(e),
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
+                match identify(&client, &env).await {
+                    Ok(id) if !self.may_see(&id, d) => (None, None),
+                    Ok(id) if id.exists && id.kind == Some(IdentityKind::File) => (Some(env), None),
+                    Ok(_) => (None, None),
+                    Err(e) if is_transport(&e) => return Err(e),
+                    Err(e) => (
+                        None,
+                        Some(format!(
+                            "whether the project has a .env could not be read: {}",
+                            identify_error(node, &e)
+                        )),
+                    ),
                 }
             }
-            None => None,
+            None => (None, None),
         };
         let (render, render_error, raw) = if located.is_some() {
             match crate::files::validate::dry_run(
@@ -725,23 +921,19 @@ impl Explore<'_> {
                 Err(e) => (None, Some(e.to_string()), Vec::new()),
             }
         } else {
-            (
-                None,
-                Some("the node knows no directory for the project".to_string()),
-                Vec::new(),
-            )
+            let why = match (&locate_error, &dir) {
+                (Some(e), _) => format!("the node's helper could not locate the project: {e}"),
+                // The directory is known from the containers' labels, but the
+                // helper renders only a project it locates beneath its policy
+                // roots.
+                (None, Some(d)) => format!(
+                    "the node's helper renders only projects beneath its policy roots, and \
+                     it does not locate this one (its containers name {d})"
+                ),
+                (None, None) => "the node knows no directory for the project".to_string(),
+            };
+            (None, Some(why), Vec::new())
         };
-        let containers: Vec<ContainerRow> = discovery::ps_on_node(
-            self.runner.as_ref(),
-            &entry.ssh_host,
-            &self.cfg.deploy_user,
-            PsFilter::Project(project.clone()),
-            true,
-        )
-        .await?
-        .into_iter()
-        .filter(|r| r.project.as_deref() == Some(project.as_str()))
-        .collect();
         let drift = match client
             .call::<ComposeDrift>(&DriftParams {
                 project: project.clone(),
@@ -771,37 +963,40 @@ impl Explore<'_> {
             Err(e) if is_transport(&e) => return Err(e),
             Err(_) => None,
         };
-        let (storage, dataset) = match (&dir, &dir_ref) {
-            (Some(d), Some(r)) => {
-                let dataset = self.dataset_of(node, &client, r, d, role.clone()).await?;
-                let storage = match entry.filesystem {
-                    Filesystem::Zfs if dataset.as_ref().is_some_and(|ds| ds.is_root) => {
-                        StorageKind::Dataset
-                    }
-                    Filesystem::Btrfs => match client
-                        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
-                            path: r.clone(),
-                            role: role.clone(),
-                        })
-                        .await
-                    {
-                        Ok(Some(_)) => StorageKind::Subvolume,
-                        Ok(None) => StorageKind::Directory,
-                        Err(e) if is_transport(&e) => return Err(e),
-                        Err(_) => StorageKind::Directory,
-                    },
-                    _ => StorageKind::Directory,
-                };
-                (Some(storage), dataset)
-            }
-            _ => (None, None),
+        // A failed lookup leaves the storage unknown and says why; it is
+        // never read as a plain directory.
+        let (storage, dataset, storage_error) = match &dir {
+            Some(d) => match identify(&client, d).await {
+                Ok(id) if !id.exists => (
+                    None,
+                    None,
+                    Some(format!("nothing exists at the project directory {d}")),
+                ),
+                Ok(id) if !self.may_see(&id, d) => (
+                    None,
+                    None,
+                    Some("the project directory's storage is not told to this caller".to_string()),
+                ),
+                Ok(id) if id.kind != Some(IdentityKind::Dir) => (
+                    None,
+                    dataset_ref(&id, d),
+                    Some(format!("the project directory {d} is not a directory")),
+                ),
+                Ok(id) => (storage_kind(&id), dataset_ref(&id, d), None),
+                Err(e) if is_transport(&e) => return Err(e),
+                Err(e) => (None, None, Some(identify_error(node, &e))),
+            },
+            None => (None, None, None),
         };
         Ok(Facts {
             node: node.to_string(),
             project,
+            located: located.is_some(),
             dir,
             files,
+            dir_error,
             env_file,
+            env_error,
             render,
             render_error,
             raw,
@@ -809,6 +1004,7 @@ impl Explore<'_> {
             drift,
             storage,
             dataset,
+            storage_error,
         })
     }
 
@@ -818,12 +1014,15 @@ impl Explore<'_> {
     ///
     /// [`HlError::UnknownNode`]; [`HlError::InvalidInput`] for a name
     /// outside the project grammar; [`HlError::NotFound`] when the node
-    /// knows neither a directory nor a container of the project; a transport
-    /// failure as it came. A part that cannot be read (the render, drift,
-    /// the dataset) is left empty and said so, never an error.
+    /// neither locates nor has a container of the project; a transport
+    /// failure as it came; the helper's failure to locate a project that has
+    /// no container. A part that cannot be read (the directory's absolute
+    /// path, the render, drift, the storage) is left empty and said so
+    /// (`project_dir_error`, `render_error`, `storage_error`; `storage` is
+    /// then `None`, not `directory`), never an error.
     pub async fn project_detail(&self, node: &str, project: &str) -> Result<ProjectDetail> {
         let f = self.facts(node, project).await?;
-        if f.dir.is_none() && f.containers.is_empty() {
+        if !f.located && f.containers.is_empty() {
             return Err(not_found(format!("project {project} on {node}")));
         }
         Ok(detail_of(&f))
@@ -840,17 +1039,17 @@ impl Explore<'_> {
     /// As [`Self::project_detail`].
     pub async fn service_list(&self, node: &str, project: &str) -> Result<ServiceList> {
         let f = self.facts(node, project).await?;
-        if f.dir.is_none() && f.containers.is_empty() {
+        if !f.located && f.containers.is_empty() {
             return Err(not_found(format!("project {project} on {node}")));
         }
         let detail = detail_of(&f);
         let services = render_services(&f);
-        let reads = self.reads(node, &f.project).await?;
+        let client = self.client(node)?;
         let mut rows = Vec::new();
         for summary in detail.services {
             let temporary = is_temporary(services.get(&summary.name));
             let data = self
-                .data_dirs(&reads, f.dir.as_deref(), &summary.mounts)
+                .data_dirs(&client, f.dir.as_deref(), &summary.mounts)
                 .await?;
             rows.push(ServiceRow {
                 summary,
@@ -889,7 +1088,9 @@ impl Explore<'_> {
             node: node.to_string(),
             project: f.project.to_string(),
             project_dir: f.dir.clone(),
+            project_dir_error: f.dir_error.clone(),
             storage: f.storage,
+            storage_error: f.storage_error.clone(),
             render_error: f.render_error.clone(),
             services: rows,
             next: next_calls,
@@ -961,8 +1162,12 @@ impl Explore<'_> {
         for ((node, _), r) in nodes.iter().zip(reads) {
             match r {
                 Ok(p) => {
-                    let something =
-                        p.kind != PathKind::None || p.project.is_some() || !p.bindings.is_empty();
+                    // A node that could not identify the path counts: its
+                    // note says why, and "nothing there" would be a guess.
+                    let something = p.kind != PathKind::None
+                        || p.project.is_some()
+                        || !p.bindings.is_empty()
+                        || p.identity_unavailable;
                     if something || nodes.len() == 1 {
                         paths.push(p);
                     }
@@ -992,6 +1197,7 @@ impl Explore<'_> {
                 query: query.to_string(),
                 matches: Vec::new(),
                 skipped,
+                notes: Vec::new(),
             },
             detail: WhichDetail {
                 detail: true,
@@ -1006,10 +1212,31 @@ impl Explore<'_> {
     /// directories nor touching one of their binds is `none`, with nothing
     /// asked about it. `None` for the admin.
     ///
+    /// Whether the path exists, what it is and the dataset or subvolume that
+    /// holds it come from the helper's `storage.identify` ([`identify`]),
+    /// which consults no node policy: a path outside every policy root, or on
+    /// a block entry, is answered as any other. A tenant's path is identified
+    /// only when it is inside one of its project directories, and the answer
+    /// is kept only when the path exists and its canonical path (every
+    /// symlink followed) is still inside that directory; otherwise, and for a
+    /// path that only touches one of its binds, it is `none` with
+    /// `exists: null` and a note that names no target. Only the admin is
+    /// told the canonical path.
+    ///
+    /// A lookup that fails is never turned into an answer about storage: it
+    /// is the error, except the tenant's `denied` (a note) and a helper that
+    /// does not serve `storage.identify` (kind `none`, or `project` for a
+    /// project directory, `exists: null`, with a note naming the update). A
+    /// project in scope that cannot be read is the error when its directory
+    /// holds the path; any other is skipped with a note (its binds are not
+    /// shown, which never changes a storage answer), as is a project whose
+    /// directory cannot be named.
+    ///
     /// # Errors
     ///
     /// [`HlError::InvalidInput`] for a path that is not absolute, holds `..`
-    /// or a wildcard; [`HlError::UnknownNode`]; a transport failure.
+    /// or a wildcard; [`HlError::UnknownNode`]; a transport failure; any
+    /// failure of a lookup as above.
     pub async fn classify_path(
         &self,
         node: &str,
@@ -1019,7 +1246,8 @@ impl Explore<'_> {
         let norm = parse_abs(path)?;
         let path = norm.to_string();
         let client = self.client(node)?;
-        let policy = client.policy().await?;
+        let tenant = projects.is_some();
+        let in_scope = |p: &str| projects.is_none_or(|s| s.contains(p));
         let found = match client
             .call::<ComposeDiscover>(&DiscoverParams { root: None })
             .await
@@ -1028,11 +1256,63 @@ impl Explore<'_> {
             Err(e) if is_absent(&e) => Vec::new(),
             Err(e) => return Err(e),
         };
-        let mut dirs: Vec<(String, String)> = found
+        // Projects whose binds are not shown, each said in `notes`. Binds
+        // decide only `service_dir` and the relations, never the storage
+        // kind (which comes from the path's own lookup below), so a skipped
+        // project cannot make a storage answer wrong.
+        let mut skipped_notes = Vec::new();
+        // The project directories. The admin's are the containers' compose
+        // labels where a project has one (no policy needed, and a project
+        // outside every root is found too); a tenant's, and a project without
+        // a container, the helper's (beneath a policy root, named with the
+        // node policy's root path).
+        let labelled = if tenant {
+            BTreeMap::new()
+        } else {
+            let entry = self.entry(node)?;
+            let rows = discovery::ps_on_node(
+                self.runner.as_ref(),
+                &entry.ssh_host,
+                &self.cfg.deploy_user,
+                PsFilter::All,
+                true,
+            )
+            .await?;
+            labelled_dirs(&rows)
+        };
+        let mut dirs: Vec<(String, String)> = labelled
             .iter()
-            .filter(|p| projects.is_none_or(|s| s.contains(p.project.as_str())))
-            .filter_map(|p| policy.abs_path(&p.dir).map(|d| (p.project.to_string(), d)))
+            .map(|(p, d)| (p.clone(), d.clone()))
             .collect();
+        let mut policy: Option<std::result::Result<Arc<NodePolicy>, String>> = None;
+        for p in found.iter().filter(|p| in_scope(p.project.as_str())) {
+            if labelled.contains_key(p.project.as_str()) {
+                continue;
+            }
+            if policy.is_none() {
+                policy = Some(match client.policy().await {
+                    Ok(pol) => Ok(pol),
+                    Err(e) if is_transport(&e) => return Err(e),
+                    Err(e) => Err(e.to_string()),
+                });
+            }
+            match policy
+                .as_ref()
+                .map(|r| r.as_ref().map(|pol| pol.abs_path(&p.dir)))
+            {
+                Some(Ok(Some(d))) => dirs.push((p.project.to_string(), d)),
+                Some(Ok(None)) => skipped_notes.push(format!(
+                    "project {} could not be placed: the node policy names no root {}",
+                    p.project, p.dir.root
+                )),
+                Some(Err(e)) => skipped_notes.push(format!(
+                    "project {} could not be placed: the helper names its directory {} beneath \
+                     a policy root, and the node policy could not be read: {e}",
+                    p.project, p.dir
+                )),
+                None => {}
+            }
+        }
         dirs.sort();
         dirs.dedup();
         // The project whose directory holds the path: the deepest.
@@ -1049,11 +1329,19 @@ impl Explore<'_> {
             .collect()
             .await;
         let mut bindings = Vec::new();
-        for r in renders {
+        for ((p, _), r) in dirs.iter().zip(renders) {
             let f = match r {
                 Ok(f) => f,
                 Err(e) if is_transport(&e) => return Err(e),
-                Err(_) => continue,
+                // The project whose directory holds the path cannot be left
+                // out: the answer would be about it.
+                Err(e) if owner.as_ref().is_some_and(|(o, _, _)| *o == p) => return Err(e),
+                Err(e) => {
+                    skipped_notes.push(format!(
+                        "project {p} could not be read: its bindings are not shown: {e}"
+                    ));
+                    continue;
+                }
             };
             for (service, mounts) in render_mounts(&f) {
                 for m in mounts.into_iter().filter(|m| m.kind == "bind") {
@@ -1078,71 +1366,112 @@ impl Explore<'_> {
                 }
             }
         }
-        let tenant = projects.is_some();
         if tenant && owner.is_none() && bindings.is_empty() {
-            return Ok(PathInfo::none(
+            let mut info = PathInfo::none(
                 Some(node),
                 &path,
-                "outside every project this caller may see",
-            ));
+                if skipped_notes.is_empty() {
+                    "outside every project this caller may see"
+                } else {
+                    "outside every project this caller may see that could be read"
+                },
+            );
+            info.notes.extend(skipped_notes);
+            return Ok(info);
         }
-        let role = match owner {
-            Some((p, _, _)) => ProjectName::parse(p)
-                .map(|p| self.role(&p))
-                .unwrap_or_else(|_| self.caller.role_outside_projects()),
-            None => self.caller.role_outside_projects(),
-        };
-        let root_ref = policy.path_ref_for_read(&norm).ok();
-        let target: Option<FsPathRef> = match &root_ref {
-            Some(r) => Some(r.clone().into()),
-            None if !tenant => FsAbsPath::parse(&path).ok().map(FsPathRef::abs),
-            None => None,
-        };
-        let mut notes = Vec::new();
-        let stat = match target {
-            Some(t) => match self.stat(&client, t, role.clone()).await {
-                Ok(k) => Some(k),
+        let bound = bindings
+            .iter()
+            .any(|b| matches!(b.relation, Relation::Same | Relation::Inside));
+        let mut notes = skipped_notes;
+        let mut identity_unavailable = false;
+        // `storage.identify` takes no role and follows symlinks: the
+        // containment of a tenant is here. A tenant's path is asked about
+        // only inside one of its project directories, and its answer is
+        // kept only when the path's canonical path is still inside that
+        // directory ([`Self::may_see`]). A bind source outside the project
+        // is not enough: the render names whatever the tenant's compose file
+        // says, judged or not.
+        let identity = if tenant && owner.is_none() {
+            notes.push(
+                "the path touches a bind of a project this caller may see but is outside its \
+                 project directories: only the binds are shown"
+                    .to_string(),
+            );
+            None
+        } else {
+            match identify(&client, &path).await {
+                Ok(id)
+                    if owner
+                        .as_ref()
+                        .is_some_and(|(_, d, _)| !self.may_see(&id, d)) =>
+                {
+                    // Nothing about where it leads, or whether that exists.
+                    notes.push(
+                        "what is at the path is not told to this caller: nothing is there, or \
+                         it leads outside the project directory"
+                            .to_string(),
+                    );
+                    None
+                }
+                Ok(id) => Some(id),
                 Err(e) if is_transport(&e) => return Err(e),
-                Err(e) => {
+                Err(e) if lacks_identify(&e) => {
+                    notes.push(identify_error(node, &e));
+                    identity_unavailable = true;
+                    None
+                }
+                // Only a tenant's `denied` is a note; any other failure, and
+                // every failure for the admin, is the error.
+                Err(e) if tenant && is_denied(&e) => {
                     notes.push(format!("the path could not be read: {e}"));
                     None
                 }
-            },
-            None => None,
-        };
-        let dataset = match &root_ref {
-            Some(r) if stat.flatten().is_some() => {
-                self.dataset_of(node, &client, r, &path, role).await?
+                Err(e) => return Err(e),
             }
-            _ => None,
         };
-        if root_ref.is_none() {
-            notes.push("the path is beneath none of the node's policy roots".to_string());
-        }
-        let kind = match stat {
-            Some(None) => PathKind::None,
-            None => PathKind::None,
-            Some(Some(k)) => {
-                let is_dir = k == Kind::Dir;
-                if owner.as_ref().is_some_and(|(_, _, rel)| rel.is_empty()) {
+        let is_project_dir = owner.as_ref().is_some_and(|(_, _, rel)| rel.is_empty());
+        let (kind, dataset, subvolume) = match &identity {
+            // Not identified: a project directory is still one (it says
+            // nothing about storage); anything else is not told.
+            None => (
+                if is_project_dir {
                     PathKind::Project
-                } else if is_dir
-                    && bindings
-                        .iter()
-                        .any(|b| matches!(b.relation, Relation::Same | Relation::Inside))
-                {
+                } else {
+                    PathKind::None
+                },
+                None,
+                false,
+            ),
+            Some(id) if !id.exists => (PathKind::None, None, false),
+            Some(id) => {
+                let is_dir = id.kind == Some(IdentityKind::Dir);
+                let dataset = dataset_ref(id, &path);
+                let subvolume = is_dir && id.btrfs.as_ref().is_some_and(|b| b.is_subvolume);
+                let kind = if is_project_dir {
+                    PathKind::Project
+                } else if is_dir && bound {
                     PathKind::ServiceDir
-                } else if dataset.as_ref().is_some_and(|d| d.is_root) {
+                } else if is_dir && dataset.as_ref().is_some_and(|d| d.is_root) {
                     PathKind::Dataset
+                } else if subvolume {
+                    PathKind::Subvolume
                 } else if is_dir {
                     PathKind::Directory
                 } else {
                     PathKind::File
-                }
+                };
+                (kind, dataset, subvolume)
             }
         };
-        if stat == Some(None) {
+        if identity.as_ref().is_some_and(|id| !id.exists) {
             notes.push("nothing exists at the path".to_string());
+        }
+        // The canonical path is the admin's only.
+        if !tenant
+            && let Some(r) = identity.as_ref().and_then(|id| id.resolved_path.as_deref())
+            && r != path
+        {
+            notes.push(format!("the path resolves to {r} (a symlink is followed)"));
         }
         if bindings.iter().any(|b| b.relation == Relation::Contains) {
             notes.push(
@@ -1153,11 +1482,14 @@ impl Explore<'_> {
         if dataset.as_ref().is_some_and(|d| d.is_root) && kind != PathKind::Dataset {
             notes.push("the path is a dataset's mountpoint".to_string());
         }
+        if subvolume && kind != PathKind::Subvolume {
+            notes.push("the path is a btrfs subvolume".to_string());
+        }
         let mut info = PathInfo {
             kind,
             node: Some(node.to_string()),
             path: path.clone(),
-            exists: stat.map(|k| k.is_some()),
+            exists: identity.as_ref().map(|id| id.exists),
             project: owner.as_ref().map(|(p, _, _)| (*p).clone()),
             project_dir: owner.as_ref().map(|(_, d, _)| (*d).clone()),
             relative_path: owner.as_ref().map(|(_, _, rel)| rel.clone()),
@@ -1165,6 +1497,7 @@ impl Explore<'_> {
             dataset,
             notes,
             next: Vec::new(),
+            identity_unavailable,
         };
         info.next = path_next(&info);
         Ok(info)
@@ -1221,7 +1554,7 @@ impl Explore<'_> {
 
     async fn describe_project(&self, node: &str, project: &str) -> Result<Value> {
         let f = self.facts(node, project).await?;
-        if f.dir.is_none() && f.containers.is_empty() {
+        if !f.located && f.containers.is_empty() {
             return Err(not_found(format!("project {project} on {node}")));
         }
         let d = detail_of(&f);
@@ -1233,7 +1566,11 @@ impl Explore<'_> {
                 Err(e) if is_transport(&e) => return Err(e),
                 Err(e) => (None, Some(e.to_string())),
             },
-            None => (Some(Vec::new()), None),
+            // No `.env`, unless whether there is one is not known.
+            None => match &f.env_error {
+                Some(e) => (None, Some(e.clone())),
+                None => (Some(Vec::new()), None),
+            },
         };
         v["env_keys"] = json!(keys);
         if let Some(e) = keys_error {
@@ -1413,10 +1750,10 @@ impl Explore<'_> {
             _ => None,
         };
         // Its data directories, as `service_list` reports them.
-        let reads = self.reads(node, &f.project).await?;
+        let client = self.client(node)?;
         let data = self
             .data_dirs(
-                &reads,
+                &client,
                 f.dir.as_deref(),
                 mounts.get(service).map(Vec::as_slice).unwrap_or_default(),
             )
@@ -2361,9 +2698,11 @@ fn detail_of(f: &Facts) -> ProjectDetail {
         project: project.to_string(),
         project_dir: f.dir.clone(),
         compose_files: f.files.clone(),
+        project_dir_error: f.dir_error.clone(),
         env_file: f.env_file.clone(),
         storage: f.storage,
         dataset: f.dataset.clone(),
+        storage_error: f.storage_error.clone(),
         render_error: f.render_error.clone(),
         services: summaries,
         networks: declared(f, "networks"),
@@ -2513,22 +2852,28 @@ pub fn render_project(d: &ProjectDetail) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "project {} on {}", d.project, d.node);
     if let Some(dir) = &d.project_dir {
-        let storage = d
-            .storage
-            .map(|s| {
-                format!(
-                    " ({})",
-                    serde_json::to_value(s)
-                        .unwrap_or_default()
-                        .as_str()
-                        .unwrap_or("")
-                )
-            })
-            .unwrap_or_default();
+        let storage = match (d.storage, &d.storage_error) {
+            (Some(s), _) => format!(
+                " ({})",
+                serde_json::to_value(s)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or("")
+            ),
+            // A failed lookup is unknown, not a plain directory.
+            (None, Some(_)) => " (unknown)".to_string(),
+            (None, None) => String::new(),
+        };
         let _ = writeln!(out, "  dir: {dir}{storage}");
     }
     if let Some(ds) = &d.dataset {
         let _ = writeln!(out, "  dataset: {}", ds.name);
+    }
+    if let Some(e) = &d.project_dir_error {
+        let _ = writeln!(out, "  dir error: {e}");
+    }
+    if let Some(e) = &d.storage_error {
+        let _ = writeln!(out, "  storage error: {e}");
     }
     for f in &d.compose_files {
         let _ = writeln!(out, "  compose: {f}");

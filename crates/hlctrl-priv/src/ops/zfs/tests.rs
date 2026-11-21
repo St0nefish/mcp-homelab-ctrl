@@ -2987,6 +2987,66 @@ fn resolve_path_on_a_snapshot_mount() {
     );
 }
 
+/// `zfs.resolve_path` is a storage identity lookup: an admin's is refused by
+/// neither an `fs.block_paths` entry covering the path nor an
+/// `fs.block_datasets` entry naming the dataset it is on, while a tenant's
+/// stays refused by both, and an admin's listing of the blocked dataset
+/// (`zfs.list`) stays refused.
+#[test]
+fn a_block_never_refuses_an_admins_resolve_path() {
+    let Some(fx) = Fx::with_policy(vec![], "  block_paths: [\"/**/data/hidden/**\"]\n") else {
+        return;
+    };
+    std::fs::create_dir_all(fx.path("data/hidden")).unwrap();
+    std::fs::write(fx.path("data/hidden/f"), b"x").unwrap();
+    std::fs::create_dir_all(fx.path("data/blocked")).unwrap();
+    std::fs::write(fx.path("data/blocked/f"), b"x").unwrap();
+    let data_mp = format!("{}/data", fx.td());
+    let blocked_mp = format!("{}/data/blocked", fx.td());
+    let elsewhere = DevId {
+        major: 0,
+        minor: 9999,
+    };
+
+    // A path a `block_paths` entry covers, on `tank/data`.
+    fx.mounts(&[("tank/data", &data_mp, fx.dev)]);
+    let hidden = json!({"path": {"root": "data", "rel": "hidden/f"}});
+    let r = fx.call("zfs.resolve_path", hidden.clone());
+    assert_eq!(
+        result(&r),
+        &json!({"dataset": "tank/data", "mountpoint": data_mp}),
+        "{r}"
+    );
+    let r = fx.call("zfs.resolve_path", as_tenant(hidden));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+
+    // A path on `tank/data/blocked`, which `block_datasets` names.
+    fx.mounts(&[
+        ("tank/data", &data_mp, elsewhere),
+        ("tank/data/blocked", &blocked_mp, fx.dev),
+    ]);
+    let on_blocked = json!({"path": {"root": "data", "rel": "blocked/f"}});
+    let r = fx.call("zfs.resolve_path", on_blocked.clone());
+    assert_eq!(
+        result(&r),
+        &json!({"dataset": "tank/data/blocked", "mountpoint": blocked_mp}),
+        "{r}"
+    );
+    let r = fx.call("zfs.resolve_path", as_tenant(on_blocked));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_datasets");
+
+    // Nothing else is lifted: an admin's listing of the dataset itself is
+    // still refused by the block.
+    let r = fx.call(
+        "zfs.list",
+        json!({"root": "tank/data/blocked", "depth": "recursive", "view": "names"}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_datasets");
+}
+
 /// The pre-op snapshot of an admin's write in a root no `fs.allow_paths`
 /// entry covers (on a dataset `fs.allow_datasets` lists): the path
 /// resolves to its dataset and that dataset is snapshotted. The same resolution for a tenant is refused (closed

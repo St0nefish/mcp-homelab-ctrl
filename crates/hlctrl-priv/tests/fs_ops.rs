@@ -418,24 +418,70 @@ fn unknown_root_is_not_found() {
 #[test]
 fn policy_block_and_default_deny_name_their_rule() {
     let Some(fx) = Fx::new() else { return };
-    for params in [
-        pref("data", "blocked/x"),
-        as_tenant(pref("data", "blocked/x")),
-    ] {
-        let r = fx.call("path.resolve", params);
-        assert_eq!(kind(&r), "denied", "{r}");
-        assert_eq!(data(&r, "rule"), "block_paths");
-        assert_eq!(
-            data(&r, "target"),
-            fx.path("data/blocked/x").to_str().unwrap()
-        );
-    }
+    let r = fx.call("path.resolve", as_tenant(pref("data", "blocked/x")));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+    assert_eq!(
+        data(&r, "target"),
+        fx.path("data/blocked/x").to_str().unwrap()
+    );
 
     // `other` is a root with no allow rule: closed fallthrough (§5.3), for a
     // tenant's read.
     let r = fx.call("path.resolve", as_tenant(pref("other", "x")));
     assert_eq!(kind(&r), "denied");
     assert_eq!(data(&r, "rule"), "allow_paths");
+}
+
+/// `path.stat` and `path.resolve` are storage identity lookups: no
+/// `fs.block_paths` entry refuses an admin's, in the root form or the
+/// absolute form, while a tenant's stays refused and an admin's content read,
+/// listing and write under the block stay refused.
+#[test]
+fn a_block_never_refuses_an_admins_stat_or_resolve() {
+    let Some(fx) = Fx::new() else { return };
+    let blocked = fx.path("data/blocked/x");
+    let outside = fx.path("outside/blocked");
+    mkdir(&fx.path("outside"), 0o755);
+    mkdir(&outside, 0o755);
+    std::fs::write(outside.join("y"), b"y").unwrap();
+    for params in [
+        pref("data", "blocked/x"),
+        aref(&blocked),
+        aref(&outside.join("y")),
+    ] {
+        let r = fx.call("path.stat", params.clone());
+        assert_eq!(result(&r)["kind"], "file", "{params}: {r}");
+        let r = fx.call("path.resolve", params.clone());
+        assert_eq!(result(&r)["exists"], true, "{params}: {r}");
+        assert_eq!(result(&r)["kind"], "file", "{params}: {r}");
+    }
+    let r = fx.call("path.resolve", pref("data", "blocked/x"));
+    assert_eq!(result(&r)["abs_path"], blocked.to_str().unwrap());
+
+    // A tenant stays contained.
+    for method in ["path.stat", "path.resolve"] {
+        let r = fx.call(method, as_tenant(pref("data", "blocked/x")));
+        assert_eq!(kind(&r), "denied", "{method}: {r}");
+        assert_eq!(data(&r, "rule"), "block_paths", "{method}");
+    }
+
+    // Content, listings and writes under the block stay refused to an admin.
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "blocked/x"}, "max_bytes": 100}),
+    );
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    let r = fx.call("dir.list", pref("data", "blocked"));
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    let mut read_out = aref(&outside.join("y"));
+    read_out["max_bytes"] = json!(100);
+    let r = fx.call("file.read", read_out);
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    let r = fx.write("data", "blocked/z", b"x", json!({"absent": true}));
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    let r = fx.call("dir.create", pref("data", "blocked/d"));
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
 }
 
 /// Inside the roots an admin reads and writes without an allow entry (H4.1;
@@ -503,30 +549,28 @@ fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
 /// `fs.allow_paths` entry covers, as the controller makes them: the
 /// pre-op lookup of the owning dataset (`zfs.resolve_path`, judged as the
 /// request's role) and the change itself. Each succeeds; the same lookup
-/// for a tenant is refused (closed fallthrough), and a block refuses it
-/// for an admin. The tempdir is on no ZFS dataset, so the lookup answers
-/// that there is none to snapshot (the snapshot itself is the `zfs` unit
-/// tests' `an_admin_resolves_and_snapshots_a_path_no_allow_entry_covers`).
+/// for a tenant is refused (closed fallthrough) and by a block, while a
+/// block never refuses it for an admin (a storage identity lookup). The
+/// tempdir is on no ZFS dataset, or (a CI runner on dockerd's ZFS storage
+/// driver) on one of dockerd's own, which an admin's lookup names too; the
+/// snapshot itself is the `zfs` unit tests'
+/// `an_admin_resolves_and_snapshots_a_path_no_allow_entry_covers`.
 #[test]
 fn an_admin_changes_a_path_no_allow_entry_covers() {
     let Some(fx) = Fx::new() else { return };
     let resolve = |rel: &str| json!({"path": {"root": "other", "rel": rel}});
-    // The lookup is not refused for want of an allow entry. Where the
-    // tempdir sits on dockerd's own dataset (a CI runner on the ZFS storage
-    // driver) the owning dataset is refused by the `docker_system` floor,
-    // which binds every caller; that is the only other answer accepted.
-    let answered = |r: &serde_json::Value| {
-        r.get("result").is_some() || (kind(r) == "denied" && data(r, "rule") == "docker_system")
-    };
+    // The lookup is refused neither for want of an allow entry nor by a
+    // block.
+    let answered = |r: &serde_json::Value| r.get("result").is_some();
 
     let r = fx.call("zfs.resolve_path", as_tenant(resolve(".")));
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "allow_paths");
-    let r = fx.call(
-        "zfs.resolve_path",
-        json!({"path": {"root": "data", "rel": "blocked/x"}}),
-    );
+    let blocked = json!({"path": {"root": "data", "rel": "blocked/x"}});
+    let r = fx.call("zfs.resolve_path", as_tenant(blocked.clone()));
     assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    let r = fx.call("zfs.resolve_path", blocked);
+    assert!(answered(&r), "{r}");
 
     // Write.
     let r = fx.call("zfs.resolve_path", resolve("."));
@@ -3498,6 +3542,8 @@ fn the_absolute_form_meets_every_floor_rule_on_the_real_path() {
         assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
         let r = fx.call("path.stat", json!({"path": {"abs": p}}));
         assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
+        let r = fx.call("path.resolve", json!({"path": {"abs": p}}));
+        assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
         let r = fx.call("dir.list", json!({"path": {"abs": p}}));
         assert_eq!(rule(&r), "pseudo_fs", "{p}: {r}");
     }
@@ -3510,6 +3556,10 @@ fn the_absolute_form_meets_every_floor_rule_on_the_real_path() {
     // /run/secrets: refused for every op.
     let r = read(Path::new("/run/secrets/db"));
     assert_eq!(rule(&r), "run_secrets", "{r}");
+    for method in ["path.stat", "path.resolve"] {
+        let r = fx.call(method, json!({"path": {"abs": "/run/secrets/db"}}));
+        assert_eq!(rule(&r), "run_secrets", "{method}: {r}");
+    }
 
     // Snapshot directories: readable, never written.
     mkdir(&o.join(".zfs"), 0o755);

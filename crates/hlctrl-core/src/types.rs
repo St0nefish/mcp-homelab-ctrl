@@ -16,6 +16,12 @@ pub struct WhichResult {
     /// empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedNode>,
+    /// What a reachable node could not answer: its helper failed to say
+    /// whether it defines the project (it is then not counted as defining
+    /// it), or a match's compose path stayed root-relative because the node
+    /// policy could not be read. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// A node a multi-node search stepped over because it was unreachable.
@@ -363,6 +369,7 @@ mod tests {
                 root: None,
             }],
             skipped: Vec::new(),
+            notes: Vec::new(),
         };
         let json = serde_json::to_string(&r).expect("serialize");
         let back: WhichResult = serde_json::from_str(&json).expect("deserialize");

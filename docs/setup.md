@@ -219,6 +219,21 @@ A write under an entry does not ask. `homelab_secret_wire` and the secret tools 
 such question, so they need an entry for an admin too. A tenant never reaches a path
 outside the roots.
 
+`fs.block_paths` and `fs.block_datasets` bind mutations and content reads (`file.read`,
+`dir.list`, a dataset's own reads), for both callers. An admin's storage identity lookup is
+never refused by them: which dataset or subvolume a path is on, its mountpoint, and
+whether it exists, its kind, size and mode (`zfs.resolve_path`, `btrfs.subvolume_show`,
+`path.stat`, `path.resolve`). Those answer what a path is, never what it holds, and a
+refusal there would make the controller report storage wrongly. The floor still binds
+them (`pseudo_fs`, `run_secrets`). A tenant's lookup is held to every block, as any of
+its reads is.
+
+No node policy key applies to `storage.identify`, the helper's policy-free storage
+identity read: `roots`, `fs.allow_paths`, `fs.block_paths` and `fs.block_datasets` never
+change or refuse its answer, for any caller. There is nothing to configure for it on a
+node; which caller may ask about which path is the server's decision (no server path
+calls the op yet).
+
 Node policy holds the node's own facts and the floor every caller shares, nothing per
 caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/schema.rs`):
 
@@ -957,7 +972,10 @@ Notes:
   Configuration): the infra-issue tools need `HOMELAB_MCP_GITEA_URL`,
   `HOMELAB_MCP_GITEA_TOKEN(_FILE)` and `HOMELAB_MCP_INFRA_ISSUE_REPO` (any one missing hides
   them); Loki reads take `loki.url` in `server.yaml` and `LOKI_TOKEN(_FILE)` (a `LOKI_URL`
-  variable is not read, and startup warns that it is ignored); changelog search
+  variable is not read, and startup warns that it is ignored; `LOG_TAIL_MAX` caps a Loki
+  read as it caps `docker.logs`, and is held to 4999 whatever its value, because the
+  controller fetches one extra row to detect truncation and Loki's default per-query
+  entry limit is 5000; the cap is fixed, not a setting); changelog search
   (`homelab_changelog_search`) takes `HOMELAB_MCP_WIKI_URL` and
   `HOMELAB_MCP_WIKI_TOKEN(_FILE)`, both or neither (the tool stays listed and answers
   `wiki_unavailable` until both are set, and a value that is set but invalid stops startup).

@@ -155,9 +155,10 @@ pub trait BtrfsExtras: FsBase {
     async fn list_subvolumes(&self, mount: &str) -> Result<SubvolumeList, FsError>;
 
     /// `btrfs subvolume show <path>` — the key/value block for one
-    /// subvolume.
+    /// subvolume; `Ok(None)` only when the path is not a subvolume.
     ///
-    /// A guard-denied path is skipped (`Ok(None)`), never an error.
+    /// A denied path, or one beneath no policy root, is an error
+    /// ([`FsError::Denied`] or the helper's refusal), never `Ok(None)`.
     async fn subvolume_show(&self, path: &str) -> Result<Option<SubvolumeInfo>, FsError>;
 }
 

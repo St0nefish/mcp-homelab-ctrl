@@ -95,6 +95,35 @@ async fn which_details_a_project_query_by_default_and_a_broad_one_on_request() {
 }
 
 #[tokio::test]
+async fn which_says_so_when_the_storage_lookup_fails() {
+    use hlctrl_priv::proto::error::HelperError;
+    use hlctrl_priv::proto::storage_ops::StorageIdentify;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    // A helper that predates `storage.identify`: the update is named.
+    lab.h
+        .on::<StorageIdentify, _>(|_| Err(HelperError::unsupported_operation("storage.identify")));
+    let Json(out) = server
+        .homelab_which(args(json!({"service": "media"})))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    let p = &out["projects"][0];
+    // Unknown, not a plain directory; the rest of the detail is there.
+    assert_eq!(p["storage"], Value::Null, "{p}");
+    assert_eq!(p["dataset"], Value::Null, "{p}");
+    assert!(
+        p["storage_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("hlctrl privileges --update")),
+        "{p}"
+    );
+    assert!(p["project_dir"].is_string(), "{p}");
+    assert!(!p.to_string().contains("\"directory\""), "{p}");
+}
+
+#[tokio::test]
 async fn which_classifies_a_path_for_the_operator() {
     let Some(lab) = Lab::new() else { return };
     let tmp = tempfile::tempdir().unwrap();
@@ -173,6 +202,70 @@ async fn a_grant_classifies_only_paths_of_its_own_projects() {
     )
     .await;
     assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+}
+
+/// A grant's path query whose projects cannot be enumerated fails: it is
+/// never answered `none` ("outside every project this caller may see").
+#[tokio::test]
+async fn a_grant_path_query_whose_projects_cannot_be_read_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hlctrl_priv::proto::docker_ops::{ComposeDiscover, DiscoverResult};
+    use hlctrl_priv::proto::error::HelperError;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let apps = lab.apps().display().to_string();
+    // The grant's enumeration fails; a later read would find nothing, so an
+    // enumeration failure read as "no projects" would answer `none`.
+    let calls = AtomicUsize::new(0);
+    lab.h.on::<ComposeDiscover, _>(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(HelperError::internal("discover failed (test)"))
+        } else {
+            Ok(DiscoverResult {
+                projects: Vec::new(),
+                skipped: Vec::new(),
+            })
+        }
+    });
+    let Json(out) = principal::scope(
+        media_grant(&["service.which"]),
+        server.homelab_which(args(
+            json!({"service": format!("{apps}/media/data"), "node": "box4"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_some(), "{out}");
+    assert!(out.to_string().contains("discover failed"), "{out}");
+    assert!(out.get("paths").is_none(), "{out}");
+}
+
+/// An operator's path query whose storage lookup fails is the error, never
+/// a kind guessed without it.
+#[tokio::test]
+async fn an_operator_path_query_whose_storage_lookup_fails_is_an_error() {
+    use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+    use hlctrl_priv::proto::storage_ops::StorageIdentify;
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let apps = lab.apps().display().to_string();
+    lab.h.on::<StorageIdentify, _>(|_| {
+        Err(HelperError::new(
+            ErrorKind::Internal,
+            "identify failed (test)",
+        ))
+    });
+    let Json(out) = server
+        .homelab_which(args(
+            json!({"service": format!("{apps}/media/data"), "node": "box4"}),
+        ))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_some(), "{out}");
+    assert!(!out.to_string().contains("\"directory\""), "{out}");
 }
 
 #[tokio::test]

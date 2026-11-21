@@ -608,15 +608,24 @@ pub fn apply_edits_redacted(
                     .any(|p| p.is_at(n.node.region.as_ref(), None))
         })
     {
-        return Err(HlError::denied_by(
+        // Which test fired, in words and as `data.detail`; never the value.
+        let matched = n
+            .why
+            .map(|w| format!(" (matched: {})", w.describe()))
+            .unwrap_or_default();
+        let mut err = HlError::denied_by(
             REDACTED_RULE,
             format!(
-                "the edits would add an inline secret at {}; this file does not accept inline \
-                 secrets — store the value with homelab_secret_set and reference it here with a \
-                 {{{{ … }}}} template",
+                "the edits would add an inline secret at {}{matched}; this file does not accept \
+                 inline secrets — store the value with homelab_secret_set and reference it here \
+                 with a {{{{ … }}}} template",
                 redact::format_path(&n.node.path)
             ),
-        ));
+        );
+        if let (Some(why), HlError::Denied { data, .. }) = (n.why, &mut err) {
+            data.insert("detail".into(), why.token().into());
+        }
+        return Err(err);
     }
     if let Some(a) = analysis
         .aliases()
@@ -1073,6 +1082,74 @@ mod tests {
             InlineSecrets::Allow,
         )
         .expect("allowed under Allow");
+    }
+
+    fn denied_message_and_detail(err: HlError) -> (String, Option<String>) {
+        let HlError::Denied { message, data } = err else {
+            panic!("expected Denied, got {err:?}");
+        };
+        assert_eq!(data.get("rule").and_then(|v| v.as_str()), Some("redacted"));
+        let detail = data
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        (message, detail)
+    }
+
+    #[test]
+    fn redacted_refusal_names_the_entropy_test_and_never_the_value() {
+        let value = "Zx9pQ2rT7vLm4Ks8Wn3Yb6HdCANARY";
+        let err = redacted(
+            &[edit(
+                "log:\n  level: info",
+                &format!("log:\n  level: info\n  note: {value}"),
+            )],
+            InlineSecrets::Deny,
+        )
+        .unwrap_err();
+        let (message, detail) = denied_message_and_detail(err);
+        assert!(message.contains("log.note"), "{message}");
+        assert!(
+            message.contains("(matched: value looks random; the key name is not involved)"),
+            "{message}"
+        );
+        assert!(!message.contains("chars") && !message.contains("bits"));
+        assert!(!message.contains(value) && !message.contains("Zx9pQ2rT7"));
+        assert_eq!(detail.as_deref(), Some("high_entropy"));
+    }
+
+    #[test]
+    fn redacted_refusal_names_the_key_name_test() {
+        let err = redacted(
+            &[edit(
+                "log:\n  level: info",
+                "log:\n  level: info\n  api_token: CANARY-new-token-value",
+            )],
+            InlineSecrets::Deny,
+        )
+        .unwrap_err();
+        let (message, detail) = denied_message_and_detail(err);
+        assert!(
+            message.contains("(matched: the key name marks a secret)"),
+            "{message}"
+        );
+        assert_eq!(detail.as_deref(), Some("key_name"));
+    }
+
+    #[test]
+    fn redacted_deny_accepts_a_subject_and_an_anchored_regex() {
+        // The two false positives of the entropy test: neither is a secret.
+        let out = redacted(
+            &[edit(
+                "log:\n  level: info",
+                "log:\n  level: info\n  subject: oauth2:client:dbm-manager\n  \
+                 path: '^/books/some-long-library-slug/.*(?i)'",
+            )],
+            InlineSecrets::Deny,
+        )
+        .unwrap();
+        assert!(out.contains("oauth2:client:dbm-manager"));
+        assert!(out.contains("^/books/some-long-library-slug/.*(?i)"));
     }
 
     #[test]

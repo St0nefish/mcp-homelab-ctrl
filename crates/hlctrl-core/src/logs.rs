@@ -1979,11 +1979,9 @@ nodes:
             r#"{job="docker",node="nodeA",container="myapp-app-1"}"#
         );
         // Loki is asked for one more than the fetch cap a `grep` read takes,
-        // to tell a full window from a truncated one.
-        assert_eq!(
-            r.params["limit"],
-            (crate::loki::GREP_FETCH_MAX + 1).to_string()
-        );
+        // to tell a full window from a truncated one: 5000, the most a
+        // default Loki answers (a literal, not derived from the constants).
+        assert_eq!(r.params["limit"], "5000");
         assert_eq!(r.params["direction"], "backward");
         // The default window: an hour back from now.
         let start: i128 = r.params["start"].parse().unwrap();

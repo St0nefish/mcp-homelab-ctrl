@@ -345,17 +345,28 @@ fn show_fd(prog: &ResolvedProgram, fd: BorrowedFd<'_>) -> Result<Option<Shown>, 
         .map_err(unreadable)
 }
 
+/// `btrfs subvolume show` on a directory the caller already opened: its
+/// properties, or `None` when it is not a subvolume. The same reading
+/// `btrfs.subvolume_show` makes, for `storage.identify`.
+pub(crate) fn subvolume_info(
+    prog: &ResolvedProgram,
+    dir: BorrowedFd<'_>,
+) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
+    Ok(show_fd(prog, dir)?.map(|s| s.info))
+}
+
 /// The properties of the subvolume at `path`, or `None` when it is not one.
 pub fn subvolume_show(
     rt: &Runtime,
     p: &BtrfsSubvolumeShowParams,
 ) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let (root, target) = match check(rt, &p.path, Operation::Read, &Caller::of(&p.role)) {
+    let (root, target) = match super::check_identity(rt, p) {
         Ok(c) => (c.root, c.target()),
         // A pre-op snapshot lives under `.snapshots`, which the floor refuses
-        // for path ops. Inspecting one is allowed: allow/block and the hard
-        // blocks still apply, and only its properties are read.
+        // a tenant's path ops. Inspecting one is allowed: allow/block and the
+        // hard blocks still apply, and only its properties are read. (An
+        // admin's read is not floored there, so only a tenant gets here.)
         Err(e) if e.data_str("rule") == Some("snapshot_dir") => {
             let root = rt
                 .roots

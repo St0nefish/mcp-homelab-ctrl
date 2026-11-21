@@ -17,7 +17,7 @@
 //! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server ignores it) |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
-//! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
+//! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` (a Loki read is also held to 4999) |
 //! | `SSH_CONNECT_TIMEOUT` | `30` | `ConnectTimeout` (seconds) |
 //! | `SSH_ALIVE_INTERVAL` | `15` | `ServerAliveInterval` (seconds) |
 //! | `SSH_ALIVE_COUNT` | `3` | `ServerAliveCountMax` |

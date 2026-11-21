@@ -46,6 +46,7 @@ use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::sanoid_ops::{
     ConfKey, ConfSection, SanoidChangeResult, SanoidGet, SanoidGetResult, SanoidRemove, SanoidSet,
 };
+use hlctrl_priv::proto::storage_ops::StorageIdentify;
 use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Empty;
@@ -381,6 +382,29 @@ impl Lab {
 
     /// The node on `fs` (see the module docs).
     pub fn with(fs: Filesystem) -> Option<Self> {
+        Self::with_blocks(fs, &[], &[])
+    }
+
+    /// The node on `fs` whose policy also has these `fs.block_paths`
+    /// (relative to `<tmp>/apps`) and `fs.block_datasets` entries.
+    pub fn with_blocks(
+        fs: Filesystem,
+        block_paths: &[&str],
+        block_datasets: &[&str],
+    ) -> Option<Self> {
+        let mut blocks = String::new();
+        if !block_paths.is_empty() {
+            blocks.push_str("  block_paths:\n");
+            for p in block_paths {
+                blocks.push_str(&format!("    - \"{{root}}/apps/{p}\"\n"));
+            }
+        }
+        if !block_datasets.is_empty() {
+            blocks.push_str("  block_datasets:\n");
+            for d in block_datasets {
+                blocks.push_str(&format!("    - \"{d}\"\n"));
+            }
+        }
         let fx = RuntimeFixture::new(
             |t| {
                 let apps = t.join("apps");
@@ -399,9 +423,11 @@ impl Lab {
                 )
                 .unwrap();
             },
-            "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n\
-             fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n  allow_datasets:\n    \
-             - \"tank/apps/**\"\n",
+            &format!(
+                "roots:\n  apps:\n    path: \"{{root}}/apps\"\n    projects: true\n\
+                 fs:\n  allow_paths:\n    - \"{{root}}/apps/**\"\n  allow_datasets:\n    \
+                 - \"tank/apps/**\"\n{blocks}"
+            ),
         )?;
         let apps = fx.path().join("apps").display().to_string();
         let mut st = LabState::default();
@@ -600,6 +626,14 @@ impl Lab {
                     mountpoint: ds.mountpoint.clone(),
                 })
             });
+        }
+        {
+            // `storage.identify` as the helper answers it, from the tempdir
+            // and the state: no policy and no role. The dataset is the one
+            // whose mountpoint holds the path most closely (ZFS), the
+            // subvolume record the one at the path (btrfs).
+            let (state, fs) = (state.clone(), self.fs);
+            h.on::<StorageIdentify, _>(move |p| Ok(identity_of(&state, fs, &p.path.to_string())));
         }
         {
             let state = state.clone();
@@ -1509,6 +1543,71 @@ fn service_networks(yaml: &hlctrl_priv::yaml::Value, service: &str) -> Vec<Strin
                 .map_or(k.clone(), str::to_string)
         })
         .collect()
+}
+
+/// What the lab's `storage.identify` answers for `abs` (see
+/// [`Lab::register`]): `exists: false` when nothing is there, else its kind,
+/// its canonical path, the dataset whose mountpoint holds it on ZFS
+/// (`is_dataset_root` when the path is that mountpoint) and its subvolume
+/// record on btrfs.
+pub fn identity_of(
+    state: &Mutex<LabState>,
+    fs: Filesystem,
+    abs: &str,
+) -> hlctrl_priv::proto::storage_ops::StorageIdentity {
+    use hlctrl_priv::proto::btrfs_ops::BtrfsSubvolumeInfo;
+    use hlctrl_priv::proto::storage_ops::{
+        BtrfsIdentity, StorageIdentity, StorageKind, ZfsIdentity,
+    };
+    let Ok(meta) = std::fs::metadata(abs) else {
+        return StorageIdentity::default();
+    };
+    let kind = if meta.is_dir() {
+        StorageKind::Dir
+    } else if meta.is_file() {
+        StorageKind::File
+    } else {
+        StorageKind::Other
+    };
+    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let zfs = (fs == Filesystem::Zfs)
+        .then(|| st.owner_of(abs))
+        .flatten()
+        .map(|(name, ds)| ZfsIdentity {
+            dataset: hlctrl_priv::proto::zfs_ops::Dataset::parse(name).unwrap(),
+            snapshot: None,
+            mountpoint: ds.mountpoint.clone(),
+            is_dataset_root: ds.mountpoint.as_deref() == Some(abs),
+        });
+    let btrfs = (fs == Filesystem::Btrfs).then(|| {
+        let sub = (kind == StorageKind::Dir)
+            .then(|| st.subvolumes.get(abs))
+            .flatten();
+        BtrfsIdentity {
+            is_subvolume: sub.is_some(),
+            subvolume: sub.map(|(id, uuid)| BtrfsSubvolumeInfo {
+                uuid: uuid.clone(),
+                name: None,
+                parent_uuid: None,
+                received_uuid: None,
+                creation_time: None,
+                subvolume_id: Some(*id),
+                generation: None,
+                parent_id: None,
+                top_level_id: None,
+                flags: None,
+            }),
+        }
+    });
+    StorageIdentity {
+        exists: true,
+        resolved_path: std::fs::canonicalize(abs)
+            .ok()
+            .map(|p| p.display().to_string()),
+        kind: Some(kind),
+        zfs,
+        btrfs,
+    }
 }
 
 /// `<root>/<rel>` of a policy path, absolute.
