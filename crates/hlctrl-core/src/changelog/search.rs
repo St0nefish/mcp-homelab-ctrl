@@ -33,8 +33,8 @@
 //!
 //! `since` is sent as the date string itself, `{"date": {"gte": "YYYY-MM-DD"}}`,
 //! so the wiki must accept a date string as a range bound on the indexed
-//! `date` field (mcp-md-wiki's date-string range support; to be re-checked on
-//! each wiki upgrade). A wiki that takes only numeric bounds answers a `since`
+//! `date` field (mcp-md-wiki 0.3.0 or newer gives it a datetime index). A wiki
+//! that takes only numeric bounds answers a `since`
 //! search `bad_query`, which stays an error: there is no keyword fallback for
 //! it.
 //!

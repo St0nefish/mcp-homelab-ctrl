@@ -9188,10 +9188,10 @@ this project; this is the contract the client relies on):
 - **Date-string range bounds on `date`.** `since` is sent as a range on the
   indexed `date` field whose bound is the date string itself,
   `{"date": {"gte": "YYYY-MM-DD"}}`. The wiki must accept a date string as a
-  range bound (mcp-md-wiki's date-string range support); a wiki that takes
-  only numeric bounds answers a `since` search `wiki` kind `bad_query`, and
-  the search does not fall back for it. Whether a deployed wiki release
-  supports it is to be re-checked on each wiki upgrade.
+  range bound, which needs mcp-md-wiki 0.3.0 or newer (it gives an indexed
+  `date` field a datetime index); an older wiki takes only numeric bounds,
+  answers a `since` search `wiki` kind `bad_query`, and the search does not
+  fall back for it.
 - **Freshness.** The wiki holds its own copy of the repo; an entry is
   searchable after the wiki's webhook (a push to the state repo) has made it
   pull and re-index. A hit for a file the controller's clone does not hold is
