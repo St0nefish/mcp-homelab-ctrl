@@ -722,9 +722,11 @@ labeled; concurrency `pr-<n>`), with these jobs:
   no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
   release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
   (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check, the action pin check
-  (`check-action-pins.sh`: every `uses:` in a workflow is `owner/repo@<full commit sha> # version`,
-  or a local `./` path; a floating tag fails, because a moved tag would run attacker code in the jobs
-  that hold secrets and a PR defines its own workflow; this is about CI actions, not the image policy),
+  (`check-action-pins.sh`: every `uses:` in a workflow is `owner/repo@vX.Y.Z`, an exact release tag,
+  or a local `./` path; a floating major tag or a branch fails, so a bump is a visible edit. An action
+  with no release tags (`dtolnay/rust-toolchain`) is pinned to a full commit SHA with a comment instead.
+  An exact tag can still be moved by its publisher; the owner accepted that for readability. This is
+  about CI actions, not the image policy),
   the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
   (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
   tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the

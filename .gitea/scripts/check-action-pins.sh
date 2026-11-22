@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Fails if a workflow step uses an action that is not pinned to a full commit SHA with a
-# trailing comment saying which release it is (`uses: owner/repo@<40 hex> # vX.Y.Z`; the
-# comment's content is not checked, only that it is there). A floating tag (`@v4`) can move
-# to attacker code in the jobs that hold secrets, and a PR defines its own workflow, so
-# every third-party action is pinned. A local action (`uses: ./path`) is part of the tree
-# and needs no pin. This is about CI supply chain, not the homelab image policy.
+# Fails if a workflow step uses an action by a floating ref. Every third-party action is
+# pinned to an exact release tag (`uses: owner/repo@vX.Y.Z`), so a bump is a visible edit
+# and a floating major tag (`@v4`) or branch (`@main`) cannot pick up new code unnoticed.
+# An action that publishes no release tags (dtolnay/rust-toolchain, which is branch-only) is
+# pinned to a full commit SHA with a trailing comment (`@<40 hex> # why`; the comment's
+# content is not checked, only that it is there). A local action (`uses: ./path`) is part of
+# the tree and needs no pin. This is about CI supply chain, not the homelab image policy.
 # Usage: check-action-pins.sh   (from the repository root)
 set -euo pipefail
 shopt -s inherit_errexit
@@ -18,8 +19,10 @@ fi
 
 # Every `uses:` line (a step key, with or without the list dash), whatever follows.
 uses_re='^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]'
-# The accepted forms: a local path, or owner/repo[/path]@<40 hex> followed by a `# comment`.
+# The accepted forms: a local path; owner/repo[/path]@vX.Y.Z (an optional trailing comment);
+# or owner/repo[/path]@<40 hex> followed by a `# comment`.
 local_re='uses:[[:space:]]+\./[^[:space:]]*[[:space:]]*(#.*)?$'
+tagged_re='uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@v[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*(#.*)?$'
 pinned_re='uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}[[:space:]]+#[[:space:]]*[^[:space:]].*$'
 
 bad=()
@@ -29,14 +32,15 @@ for f in "${files[@]}"; do
     n=$((n + 1))
     [[ "$line" =~ $uses_re ]] || continue
     [[ "$line" =~ $local_re ]] && continue
+    [[ "$line" =~ $tagged_re ]] && continue
     [[ "$line" =~ $pinned_re ]] && continue
     bad+=("${f}:${n}:${line}")
   done <"$f"
 done
 
 if ((${#bad[@]} > 0)); then
-  echo "::error::Action not pinned to a full commit SHA with a version comment (use owner/repo@<40 hex> # vX.Y.Z):"
+  echo "::error::Action not pinned (use owner/repo@vX.Y.Z, or owner/repo@<40 hex> # comment when it has no release tags):"
   printf '%s\n' "${bad[@]}"
   exit 1
 fi
-echo "ok: every action is pinned to a full commit SHA"
+echo "ok: every action is pinned to an exact release tag or a full commit SHA"
