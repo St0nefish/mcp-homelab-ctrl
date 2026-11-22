@@ -8212,12 +8212,20 @@ impl HomelabServer {
         // it still serialises this call's `git fetch` against the webhook's
         // `git pull`, which contend on the repository's ref locks.
         let op_str = op_str(&p.operation);
+        // The entry's body: the project, the services the run was limited to
+        // (as `compose_run` chose them) and each container's outcome.
+        let ran_services = match &narrowed {
+            Some(n) => n.as_slice(),
+            None => auth.services.as_slice(),
+        };
+        let entry_body = hlctrl_compose::outcome::changelog_body(&result, ran_services);
         let changelog_result: Value = hlctrl_core::changelog::log_compose(
             &self.cfg,
             &self.state_git(),
             &self.state_guard,
             &target_node,
             op_str,
+            Some(entry_body),
             p.reason.as_deref(),
             self.entry_mode(
                 PolicyKey {

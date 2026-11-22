@@ -1461,18 +1461,24 @@ fn check_report(
 /// against git: nothing is committed when the record did not change). A
 /// history that could not be committed is a warning on stderr as well, and
 /// `hlctrl state sync-baselines` commits it later.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's targets and results travel beside the changelog's own inputs"
+)]
 async fn record_compose_runs(
     cfg: &Config,
     inv: &Inventory,
     runner: &dyn SshRunner,
     op: ComposeOp,
+    targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
     mode: EntryMode,
 ) {
     let git = GitRepo::new(&cfg.state_root);
     let guard = tokio::sync::RwLock::new(());
-    for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason, mode).await {
+    let attempts = log_compose_runs(cfg, &git, &guard, op, targets, results, reason, mode).await;
+    for (key, outcome) in attempts {
         if let Some(error) = outcome.get("error") {
             eprintln!("warning: changelog entry for {key} not written: {error}");
         }
@@ -1520,11 +1526,20 @@ async fn record_compose_runs(
 /// operation (`hlctrl_core::changelog::ROUTINE_OPS`) without `--changelog`
 /// is the `routine` one. The CLI reads no `server.yaml`, so only the built-in
 /// defaults apply.
+///
+/// Each entry's body is [`hlctrl_compose::outcome::changelog_body`] of its
+/// result, naming the services its target (in `targets`, by key) was limited
+/// to.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's targets and results travel beside the changelog's own inputs"
+)]
 async fn log_compose_runs(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
     op: ComposeOp,
+    targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
     mode: EntryMode,
@@ -1534,12 +1549,19 @@ async fn log_compose_runs(
         return attempts;
     }
     for result in results.iter().filter(|r| r.success) {
+        let services = targets
+            .iter()
+            .find(|t| t.key == result.key)
+            .map(|t| t.services.as_slice())
+            .unwrap_or_default();
+        let body = hlctrl_compose::outcome::changelog_body(result, services);
         let outcome = hlctrl_core::changelog::log_compose(
             cfg,
             git,
             guard,
             &result.node,
             op_name(op),
+            Some(body),
             reason,
             mode,
         )
@@ -1890,6 +1912,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -1921,6 +1944,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -1952,6 +1976,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -5395,7 +5420,17 @@ mod tests {
         ];
 
         for op in [ComposeOp::Pull, ComposeOp::Restart] {
-            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::SUPPRESS).await;
+            record_compose_runs(
+                &cfg,
+                &inv,
+                &h,
+                op,
+                &[],
+                &results,
+                Some("x"),
+                EntryMode::SUPPRESS,
+            )
+            .await;
         }
         assert!(
             s.remote_file("baseline/box4/myapp.json").is_none(),
@@ -5407,6 +5442,7 @@ mod tests {
             &inv,
             &h,
             ComposeOp::Up,
+            &[],
             &results,
             Some("deploy"),
             EntryMode::SUPPRESS,
@@ -5436,6 +5472,7 @@ mod tests {
             &inv,
             &h,
             ComposeOp::Rebuild,
+            &[],
             &results,
             None,
             EntryMode::SUPPRESS,
@@ -5494,6 +5531,7 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Up,
+            &[],
             &results,
             Some("why"),
             EntryMode::DEFAULT,
@@ -5513,6 +5551,7 @@ mod tests {
                 &git,
                 &guard,
                 ComposeOp::Up,
+                &[],
                 &results,
                 reason,
                 EntryMode::DEFAULT,
@@ -5525,6 +5564,7 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Check,
+            &[],
             &results,
             Some("why"),
             EntryMode::DEFAULT,
@@ -5537,6 +5577,7 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Up,
+            &[],
             &results,
             Some("why"),
             EntryMode::SUPPRESS,
@@ -5564,6 +5605,7 @@ mod tests {
                 &git,
                 &guard,
                 op,
+                &[],
                 &results,
                 Some("why"),
                 EntryMode::DEFAULT,
@@ -5582,6 +5624,7 @@ mod tests {
                 &git,
                 &guard,
                 op,
+                &[],
                 &results,
                 Some("why"),
                 EntryMode::RECORD,
@@ -5597,6 +5640,7 @@ mod tests {
                 &git,
                 &guard,
                 op,
+                &[],
                 &results,
                 Some("why"),
                 EntryMode::DEFAULT,

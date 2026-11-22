@@ -542,21 +542,28 @@ pub async fn log_change(
 /// Record a `docker compose` operation `op` (`up`, `pull`, `rm`) on `node` in
 /// the changelog under the tags `docker` and `op`, when a reason was given:
 /// the entry both ingress paths write for a compose call's `reason`. The
-/// summary is the reason; there is no body.
+/// summary is the reason; the body is `body`, which both edges build with
+/// `hlctrl_compose::outcome::changelog_body` (the project, node, services and
+/// each container's outcome).
 ///
 /// Same return shape and guarantee as [`log_change`]: **never fails the
 /// operation it records**. The caller invokes it only after the operation
 /// succeeded.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the entry's parts (node, op, body) travel beside the changelog's own inputs"
+)]
 pub async fn log_compose(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
     node: &str,
     op: &str,
+    body: Option<String>,
     reason: Option<&str>,
     mode: EntryMode,
 ) -> serde_json::Value {
-    record_reason(cfg, git, guard, reason, mode, node, ["docker", op], None).await
+    record_reason(cfg, git, guard, reason, mode, node, ["docker", op], body).await
 }
 
 /// The entry both [`log_change`] and [`log_compose`] write: `reason` as the
@@ -997,6 +1004,7 @@ mod tests {
                 &guard,
                 "box4",
                 "pull",
+                None,
                 reason,
                 EntryMode::DEFAULT,
             )
@@ -1015,13 +1023,14 @@ mod tests {
             &guard,
             "box4",
             "pull",
+            None,
             Some("why"),
             EntryMode::DEFAULT,
         )
         .await;
         assert_eq!(v, serde_json::json!({"logged": false, "reason": "routine"}));
         for (op, mode) in [("pull", EntryMode::RECORD), ("up", EntryMode::DEFAULT)] {
-            let v = log_compose(&cfg, &git, &guard, "box4", op, Some("why"), mode).await;
+            let v = log_compose(&cfg, &git, &guard, "box4", op, None, Some("why"), mode).await;
             assert_eq!(v["logged"], false, "{op}");
             assert!(v.get("error").is_some(), "{op}: {v}");
         }
@@ -1160,7 +1169,17 @@ mod tests {
         let never = EntryMode::RECORD.with_policy(Some(ChangelogPolicy::Never));
         let v = log_change(&cfg, &git, &guard, exec, Some("rotate"), never).await;
         assert_eq!(v, serde_json::json!({"logged": false, "reason": "policy"}));
-        let v = log_compose(&cfg, &git, &guard, "box4", "up", Some("deploy"), never).await;
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("deploy"),
+            never,
+        )
+        .await;
         assert_eq!(v, serde_json::json!({"logged": false, "reason": "policy"}));
         let v = log_change(&cfg, &git, &guard, exec, Some("look"), EntryMode::DEFAULT).await;
         assert_eq!(v, serde_json::json!({"logged": false, "reason": "routine"}));
@@ -1179,6 +1198,7 @@ mod tests {
             &guard,
             "box4",
             "restart",
+            None,
             Some("bounce"),
             record,
         )
@@ -1215,6 +1235,7 @@ mod tests {
                 &guard,
                 "box4",
                 "up",
+                None,
                 reason,
                 EntryMode::SUPPRESS,
             )
@@ -1818,8 +1839,9 @@ nodes:
     }
 
     /// `log_compose` lands an entry whose summary is the reason, tagged
-    /// `docker` and the operation, for the node, with no body. `rmi` is routine,
-    /// so the call asks to record it.
+    /// `docker` and the operation, for the node, with the body it is given (the
+    /// shape `hlctrl_compose::outcome::changelog_body` builds), or none. `rmi`
+    /// is routine, so the call asks to record it.
     #[tokio::test]
     async fn log_compose_lands_an_entry_tagged_docker_and_the_op() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1836,6 +1858,7 @@ nodes:
             &guard,
             "box4",
             "rmi",
+            Some(BODY.to_string()),
             Some("drop old images"),
             EntryMode::RECORD,
         )
@@ -1847,8 +1870,29 @@ nodes:
         assert_eq!(parsed.nodes, vec!["box4"]);
         assert_eq!(parsed.tags, vec!["docker", "rmi"]);
         assert!(parsed.issues.is_empty());
+        assert_eq!(parsed.body.as_deref().map(str::trim), Some(BODY.trim()));
+
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("deploy"),
+            EntryMode::DEFAULT,
+        )
+        .await;
+        assert_eq!(v["logged"], true, "{v}");
+        let parsed = frontmatter::parse(&read_landed(&bare, v["file"].as_str().unwrap())).unwrap();
         assert!(parsed.body.as_deref().is_none_or(|b| b.trim().is_empty()));
     }
+
+    /// A compose entry's body as `hlctrl_compose::outcome::changelog_body`
+    /// writes it.
+    const BODY: &str = "Project `myapp` on `box4`.\n\nServices: `web`.\n\n\
+        | container | service | action | state |\n|---|---|---|---|\n\
+        | `myapp-web-1` | `web` | removed | gone |\n";
 
     /// The regression test for the data-loss bug: uncommitted work in the
     /// checkout that `state_root` points at must survive `changelog_add`
