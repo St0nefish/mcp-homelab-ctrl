@@ -3144,14 +3144,26 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
 
     // ChangelogSearchResult — keyed on `hits`, never on `entries`.
     if let Some(hits) = v.get("hits").and_then(|h| h.as_array()) {
+        if let Some(d) = v.get("degraded").filter(|d| d.is_object()) {
+            let _ = writeln!(
+                out,
+                "keyword fallback ({}): {}",
+                str_field(d, "reason"),
+                str_field(d, "message")
+            );
+        }
         if hits.is_empty() {
             out.push_str("(no matches)\n");
         }
         for h in hits {
-            let score = h.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+            // A keyword (degraded) hit has no score: leave the column blank.
+            let score = match h.get("score").and_then(|s| s.as_f64()) {
+                Some(s) => format!("{s:.2}"),
+                None => "    ".to_string(),
+            };
             let _ = writeln!(
                 out,
-                "{} {}  {score:.2}  {}",
+                "{} {}  {score}  {}",
                 str_field(h, "date"),
                 str_field(h, "file"),
                 str_field(h, "summary")
@@ -5167,6 +5179,44 @@ mod tests {
             {"file": "f.md", "date": "2026-01-01", "summary": "did a thing",
              "nodes": [], "tags": [], "issues": []}]}));
         assert!(list.contains("2026-01-01 — did a thing"), "{list:?}");
+    }
+
+    #[test]
+    fn a_degraded_changelog_search_says_so_and_leaves_the_score_blank() {
+        let v = serde_json::json!({
+            "count": 1,
+            "hits": [{
+                "file": "changes/2026-06-01-traefik.md",
+                "date": "2026-06-01",
+                "summary": "Traefik 443 broke",
+                "nodes": [],
+                "tags": [],
+                "snippet": "port 443 was closed"
+            }],
+            "degraded": {
+                "mode": "keyword",
+                "reason": "embedding_unavailable",
+                "message": "the wiki could not embed the query"
+            }
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.starts_with("keyword fallback (embedding_unavailable): the wiki could not"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("2026-06-01 changes/2026-06-01-traefik.md        Traefik 443 broke"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains("0.00"), "{rendered:?}");
+        // An empty degraded answer still says it was one.
+        let none = format_table_value(&serde_json::json!({
+            "count": 0, "hits": [],
+            "degraded": {"mode": "keyword", "reason": "unreachable", "message": "m"}}));
+        assert!(
+            none.contains("keyword fallback (unreachable)") && none.contains("(no matches)"),
+            "{none:?}"
+        );
     }
 
     #[test]

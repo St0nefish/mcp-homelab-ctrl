@@ -1021,7 +1021,7 @@ Notes:
   entry limit is 5000; the cap is fixed, not a setting); changelog search
   (`homelab_changelog_search`) takes `HOMELAB_MCP_WIKI_URL` and
   `HOMELAB_MCP_WIKI_TOKEN(_FILE)`, both or neither (the tool stays listed and answers
-  `wiki_unavailable` until both are set, and a value that is set but invalid stops startup).
+  from the controller's keyword fallback until both are set, and a value that is set but invalid stops startup).
   The wiki is deployed outside this project and must serve stateless MCP over HTTP at `/mcp`
   with bearer authentication and index the state repo's `changes/` directory, refreshed by a
   push webhook; the `node`, `tag` and `since` filters also need a root `.schema.yaml` in the

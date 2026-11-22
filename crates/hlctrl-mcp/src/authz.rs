@@ -4017,27 +4017,17 @@ pub(crate) const CHANGELOG_SEARCH_OP: &str = "changelog.search";
 /// to this module.
 pub(crate) struct GatedWikiSearch(hlctrl_core::changelog::search::WikiSearch);
 
-/// Whether the wiki is configured: the client, or the variables whose
-/// absence left it off (named in the `wiki_unavailable` error).
+/// Whether the wiki is configured. Without it the search is answered by the
+/// keyword fallback (`not_configured`).
 #[derive(Clone)]
 pub(crate) enum WikiSlot {
     On(Arc<GatedWikiSearch>),
-    Off { missing: Vec<&'static str> },
+    Off,
 }
 
 impl WikiSlot {
     pub(crate) fn on(inner: hlctrl_core::changelog::search::WikiSearch) -> Self {
         Self::On(Arc::new(GatedWikiSearch(inner)))
-    }
-
-    /// Unconfigured, naming both variables.
-    pub(crate) fn unconfigured() -> Self {
-        Self::Off {
-            missing: vec![
-                hlctrl_core::changelog::search::URL_VAR,
-                hlctrl_core::changelog::search::TOKEN_VAR,
-            ],
-        }
     }
 }
 
@@ -4055,13 +4045,14 @@ impl HomelabServer {
         auth.require(CHANGELOG_SEARCH_OP)?;
         let wiki = match &self.wiki {
             WikiSlot::On(w) => w,
-            WikiSlot::Off { missing } => {
-                return Err(HlError::WikiUnavailable {
-                    message: format!(
-                        "the changelog search is not configured: set {}",
-                        missing.join(" and ")
-                    ),
-                });
+            WikiSlot::Off => {
+                // No wiki to ask: the keyword fallback is the whole answer.
+                let _guard = self.state_guard.read().await;
+                return hlctrl_core::changelog::search::keyword_search(
+                    &self.cfg,
+                    filter,
+                    hlctrl_core::types::DegradedReason::NotConfigured,
+                );
             }
         };
         // Every entry, not a page of them: a wiki hit may be any of them.
@@ -4069,7 +4060,22 @@ impl HomelabServer {
             let _guard = self.state_guard.read().await;
             changelog_list(&self.cfg, &ChangelogFilter::default())?
         };
-        wiki.0.search_with_entries(filter, &local.entries).await
+        match wiki.0.search_with_entries(filter, &local.entries).await {
+            Err(e) => match hlctrl_core::changelog::search::degrade_reason(&e) {
+                Some(reason) => {
+                    tracing::warn!(
+                        error = %e,
+                        "changelog search: wiki failed, answering from the keyword fallback"
+                    );
+                    // The wiki call is over: take the read guard again for
+                    // the local entries and their bodies.
+                    let _guard = self.state_guard.read().await;
+                    hlctrl_core::changelog::search::keyword_search(&self.cfg, filter, reason)
+                }
+                None => Err(e),
+            },
+            ok => ok,
+        }
     }
 }
 

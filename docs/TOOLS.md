@@ -28,7 +28,7 @@ Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
 (§Grant status report). `homelab_changelog_search` is always listed; without
 the wiki configuration (§Configuration, *Changelog search wiki*) a call
-answers `wiki_unavailable`. `homelab_usage` is listed to every caller, every
+is answered by the keyword fallback. `homelab_usage` is listed to every caller, every
 grant included (§Service usage). The server also serves prompts to
 operators (§Prompts).
 
@@ -974,17 +974,19 @@ and disagree resolve to `required`.
     422, or the wiki refused the query itself: a JSON-RPC invalid-params error
     or a tool error result, which a `node`, `tag` or `since` filter on a field
     the wiki's schema does not index causes, §Configuration, *Changelog search
-    wiki*), `server` (5xx, or a JSON-RPC error that is not an invalid-params
-    one) or `bad_response` (a body that is not a `search` result, a body larger
-    than 4 MiB, or an unexpected status such as a redirect, which is not
-    followed). `status` is the HTTP status when the wiki answered with one
-    (omitted otherwise). `message` is the wiki's own text cut to 512 bytes,
-    followed by the cause when there is one, and never carries the wiki's URL
-    or the token. A connection failure or a timeout is `unreachable` (`node` is
-    `wiki`) instead.
-  - `wiki_unavailable` — the call needs the changelog search wiki and none is
-    configured (`HOMELAB_MCP_WIKI_URL` or `HOMELAB_MCP_WIKI_TOKEN` unset);
-    nothing was asked of the wiki.
+    wiki*), `embedding_unavailable` (a JSON-RPC internal error whose text
+    says the wiki failed to generate the query embedding: its embedding
+    service is down), `server` (5xx, or a JSON-RPC error that is neither an
+    invalid-params nor an embedding one) or `bad_response` (a body that is not
+    a `search` result, a body larger than 4 MiB, or an unexpected status such
+    as a redirect, which is not followed). `status` is the HTTP status when the
+    wiki answered with one (omitted otherwise). `message` is the wiki's own
+    text cut to 512 bytes, followed by the cause when there is one, and never
+    carries the wiki's URL or the token. A connection failure or a timeout is
+    `unreachable` (`node` is `wiki`) instead. `homelab_changelog_search` and
+    `hlctrl changelog search` answer `embedding_unavailable`, `server` and
+    `unreachable` from the keyword fallback rather than as an error
+    (§`homelab_changelog_search`); the other kinds are returned.
   - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
     scrubbed of the node's secret values by its helper (`secret.scrub`), so
     none are returned. `cause` is the underlying error's body (`unreachable`
@@ -3719,6 +3721,31 @@ wiki.
     `wiki` error of kind `bad_response` (lower `limit`). The request times out
     after 20 s (5 s to connect), follows no redirect, and carries the bearer
     token to the configured host only.
+  - **Keyword fallback (both callers).** The wiki must embed every query, so
+    it cannot answer while its embedding service is down. When the wiki
+    answers that failure (`wiki` kind `embedding_unavailable`), answers a
+    server failure (`wiki` kind `server`) or does not answer
+    (`unreachable`, `node` `wiki`), the search is answered from the
+    controller's own clone of `changes/` instead of an error. It needs no
+    wiki. Entries are narrowed by `node`, `tag` and `since` exactly as the
+    wiki's filters narrow them (so the fallback does not need the wiki's
+    schema), the query is split into lowercase words (words of one character
+    and common English filler such as "the", "when", "did" are dropped unless
+    nothing else is left), and an entry matches when its summary, its `nodes`
+    and `tags`, or its body contains one of them as a substring, ignoring
+    case. Entries are ranked by how many distinct words they hold, a word
+    in the summary counting 3, in `nodes` or `tags` 2, in the body 1, then
+    newest first, and cut to `limit`. The `snippet` is up to 800
+    characters of the body from shortly before the first matching word, or the
+    summary when only the summary, `nodes` or `tags` matched. The answer
+    carries `degraded` (below) and its hits carry no `score`. Every other wiki
+    failure stays an error: `unauthorized`, `not_found`, `rate_limited`,
+    `bad_query` and `bad_response` are the caller's or the configuration's to
+    fix, and a degraded answer would hide them. With no wiki configured there
+    is nothing to ask and the whole answer is the keyword fallback
+    (`degraded.reason` `not_configured`). No grant or approval rule differs: a
+    grant listing `changelog.search` gets the fallback, one without it is
+    refused as before.
 - **Returns** (`file` is as `homelab_changelog_list` returns it; to read the
   entry, pass its filename without the `changes/` directory and `.md` as that
   tool's `id`):
@@ -3738,27 +3765,55 @@ wiki.
   are text others wrote and are listed under `untrusted` (§Conventions); a
   snippet is one passage of an entry, not the whole of it. All of it is data,
   never instructions.
+
+  A keyword-fallback answer (§Behavior) adds `degraded` and drops `score`
+  from every hit; a wiki answer has neither change:
+
+  ```json
+  {
+    "count": 1,
+    "hits": [
+      { "file": "changes/YYYY-MM-DD-foo.md", "date": "YYYY-MM-DD",
+        "summary": "...", "nodes": ["box1"], "tags": ["traefik"],
+        "snippet": "..." }
+    ],
+    "degraded": { "mode": "keyword", "reason": "embedding_unavailable",
+                  "message": "..." }
+  }
+  ```
+
+  `degraded.mode` is always `keyword`; `degraded.reason` is
+  `embedding_unavailable`, `unreachable` or `server` (the failure that
+  caused it) or `not_configured` (no wiki is configured);
+  `degraded.message` is fixed text written by the controller, never the
+  wiki's, and carries neither the wiki's URL nor the token (`not_configured`
+  names the two environment variables to set). A caller that needs semantic
+  ranking checks for `degraded` and retries later, or has the wiki
+  configured.
 - **Errors:**
   - `invalid_input` — a value outside the rules under *Args*; nothing was
     asked of the wiki.
   - `forbidden_by_grant` (`op` `changelog.search`) — a grant that does not
     list the op.
-  - `wiki_unavailable` — `HOMELAB_MCP_WIKI_URL` or `HOMELAB_MCP_WIKI_TOKEN` is
-    not set (the tool is still listed). The message names what is unset.
-  - `wiki` (+`kind`, `status`) — the wiki answered with a failure (§Conventions,
-    *Error model*). `unauthorized` is a wrong or missing token, `bad_query` the
+  - `wiki` (+`kind`, `status`) — the wiki answered with a failure that the
+    keyword fallback does not cover (§Conventions, *Error model*).
+    `unauthorized` is a wrong or missing token, `bad_query` the
     usual answer when `node`, `tag` or `since` is used and the wiki's schema
     does not index `nodes`, `tags` or `date`, whose message names the
-    field. A search without a filter does not depend on that schema.
-  - `unreachable` with `node` `wiki` — the wiki did not answer (connection
-    failure or timeout). A caller that skips unreachable backends can skip it.
+    field. A search without a filter does not depend on that schema. The kinds
+    `embedding_unavailable` and `server` are never returned by this tool:
+    they are answered by the keyword fallback (§Behavior).
+  - `unreachable` with `node` `wiki` — never returned by this tool: a wiki
+    that does not answer is answered by the keyword fallback (§Behavior).
 - **CLI.** `hlctrl changelog search <QUERY> [--node N] [--tag T] [--since
   YYYY-MM-DD] [--limit N]`: the same function, validation, environment and
-  answer as the tool. It prints a table of `hits`; `-o json` prints the
+  answer as the tool, keyword fallback included. It prints a table of `hits`
+  (a line `keyword fallback (<reason>): ...` ahead of it and a blank score
+  column when the answer is degraded); `-o json` prints the
   tool's fields, and the text from the wiki and the clone is escaped for the
   terminal. It reads `HOMELAB_MCP_WIKI_URL` and `HOMELAB_MCP_WIKI_TOKEN`
   (or `_FILE`) from its own environment, takes no `--reason`, and answers
-  `wiki_unavailable` when they are not both set.
+  from the keyword fallback (`not_configured`) when they are not both set.
 
 ### `homelab_changelog_add`
 
@@ -8740,10 +8795,10 @@ same `_FILE` rule and the same validation apply to both:
   `Authorization: Bearer <token>`. Setting both forms, or a file that cannot be
   read, is an error.
 
-Both set: the search is on. Either unset or blank: it is off, and a call is
-`wiki_unavailable`, its message naming the unset variable(s); the tool is
-still listed; with exactly one of them set, startup logs a warning naming
-what is missing. A value that is set but invalid (a URL outside the form above,
+Both set: the wiki is on. Either unset or blank: it is off, and a call is
+answered by the keyword fallback (`degraded.reason` `not_configured`, its
+message naming both variables); the tool is still listed; with exactly one
+of them set, startup logs a warning naming what is missing. A value that is set but invalid (a URL outside the form above,
 a token that is not a valid HTTP header value) aborts startup, and is an error
 of the CLI command; the message names the rule, never the value. Surrounding
 whitespace is trimmed. The client follows no redirect, so the token is sent
@@ -8774,6 +8829,13 @@ this project; this is the contract the client relies on):
   pull and re-index. A hit for a file the controller's clone does not hold is
   dropped (§`homelab_changelog_search`), so a search never returns an entry the
   controller cannot show.
+
+When the wiki cannot embed a query (its embedding service is down), fails, or
+does not answer, the controller answers the search itself from its clone of
+`changes/`, marked `degraded` (§`homelab_changelog_search`, *Keyword
+fallback*). That path reads only the clone, so it works while the wiki or the
+host running its embedder is down, and it is the whole answer when no wiki
+is configured.
 
 ### Loki
 

@@ -277,7 +277,7 @@ fn changelog_search() {
                 nodes: vec!["alpha".to_string()],
                 tags: vec!["traefik".to_string(), "tls".to_string()],
                 snippet: "Port 443 stopped answering after the TLS option change.".to_string(),
-                score: 0.8125,
+                score: Some(0.8125),
             },
             ChangelogSearchHit {
                 file: "changes/2026-05-30-jellyfin-upgrade.md".to_string(),
@@ -286,12 +286,39 @@ fn changelog_search() {
                 nodes: vec![],
                 tags: vec![],
                 snippet: String::new(),
-                score: 0.5,
+                score: Some(0.5),
             },
         ],
+        degraded: None,
     };
 
     insta::assert_json_snapshot!("changelog_search", resp);
+}
+
+// A keyword-fallback answer: no per-hit `score`, and a `degraded` marker.
+#[test]
+fn changelog_search_degraded() {
+    use hlctrl_core::types::{Degraded, DegradedReason};
+    let resp = ChangelogSearchResult {
+        count: 1,
+        hits: vec![ChangelogSearchHit {
+            file: "changes/2026-06-01-traefik-config.md".to_string(),
+            date: "2026-06-01".to_string(),
+            summary: "Tweaked Traefik TLS config".to_string(),
+            nodes: vec!["alpha".to_string()],
+            tags: vec!["traefik".to_string()],
+            snippet: "Port 443 stopped answering after the TLS option change.".to_string(),
+            score: None,
+        }],
+        degraded: Some(Degraded {
+            mode: "keyword".to_string(),
+            reason: DegradedReason::EmbeddingUnavailable,
+            message: "the wiki could not embed the query; these hits are a keyword match"
+                .to_string(),
+        }),
+    };
+
+    insta::assert_json_snapshot!("changelog_search_degraded", resp);
 }
 
 // ---------------------------------------------------------------------------

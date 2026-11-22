@@ -280,8 +280,8 @@ struct HomelabServer {
     /// hides those tools from every caller.
     infra_issues: Option<Arc<authz::GatedInfraIssues>>,
     /// The wiki `homelab_changelog_search` queries (`HOMELAB_MCP_WIKI_URL`
-    /// and `HOMELAB_MCP_WIKI_TOKEN`), or the variables that are missing. The
-    /// tool is always listed; unconfigured it answers `wiki_unavailable`.
+    /// and `HOMELAB_MCP_WIKI_TOKEN`), when configured. The tool is always
+    /// listed; unconfigured it answers from the keyword fallback.
     wiki: authz::WikiSlot,
     /// The Loki instance `homelab_logs` reads container history and host
     /// journals from: the `loki` section of `server.yaml`, following its
@@ -396,7 +396,7 @@ impl HomelabServer {
             store,
             audit: None,
             infra_issues,
-            wiki: authz::WikiSlot::unconfigured(),
+            wiki: authz::WikiSlot::Off,
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
             fleet: fleet::LiveFleet::default(),
@@ -6247,8 +6247,11 @@ impl HomelabServer {
                        Returns up to `limit` hits (1-50, default 10), best first, each with the \
                        entry's `file` (the `id` homelab_changelog_list shows), `date`, \
                        `summary`, `nodes`, `tags`, the matching `snippet` and a `score`. \
-                       `node`, `tag` and `since` (YYYY-MM-DD) narrow the search. Answers \
-                       `wiki_unavailable` when the search is not configured. Read-only."
+                       `node`, `tag` and `since` (YYYY-MM-DD) narrow the search. When the wiki \
+                       cannot embed the query, does not answer or fails, the answer is a \
+                       keyword match over the changelog instead, marked by a `degraded` object, \
+                       its hits without a `score`; the same keyword match answers when no wiki \
+                       is configured. Read-only."
     )]
     async fn homelab_changelog_search(
         &self,
@@ -10136,8 +10139,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // The wiki behind `homelab_changelog_search`: a URL and a token, both or
-    // neither. Unset, the tool answers `wiki_unavailable`; a value that is set
-    // but invalid aborts startup.
+    // neither. Unset, the tool answers from the keyword fallback; a value that
+    // is set but invalid aborts startup.
     let wiki =
         match hlctrl_core::changelog::search::WikiSearch::from_env().map_err(|e| match e {
             hlctrl_core::changelog::search::SetupError::Token(e) => anyhow::Error::new(e),
@@ -10150,15 +10153,16 @@ async fn main() -> anyhow::Result<()> {
                 authz::WikiSlot::on(w)
             }
             hlctrl_core::changelog::search::Setup::Disabled { missing } if missing.len() == 2 => {
-                info!("changelog search disabled: no wiki is configured");
-                authz::WikiSlot::Off { missing }
+                info!("changelog search wiki not configured: answering from the keyword fallback");
+                authz::WikiSlot::Off
             }
             hlctrl_core::changelog::search::Setup::Disabled { missing } => {
                 warn!(
                     missing = ?missing,
-                    "changelog search disabled: its configuration is incomplete"
+                    "changelog search wiki disabled, its configuration is incomplete: \
+                     answering from the keyword fallback"
                 );
-                authz::WikiSlot::Off { missing }
+                authz::WikiSlot::Off
             }
         };
 
@@ -14818,7 +14822,7 @@ mod tests {
             store: None,
             audit: None,
             infra_issues: None,
-            wiki: authz::WikiSlot::unconfigured(),
+            wiki: authz::WikiSlot::Off,
             loki: authz::LiveLoki::fixed(None),
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: hlctrl_core::helper_update::UpdateOpts {
@@ -30594,11 +30598,19 @@ nodes:
             .expect("entry");
         }
 
-        /// Without the wiki configured the tool is listed and answers
-        /// `wiki_unavailable`, naming the variables to set.
+        /// Without the wiki configured the tool is listed and answers from
+        /// the keyword fallback, `not_configured`, whose notice names the
+        /// variables to set; a grant listing the op gets it, one without is
+        /// refused.
         #[tokio::test]
-        async fn changelog_search_is_unavailable_without_a_wiki() {
+        async fn changelog_search_answers_by_keyword_without_a_wiki() {
             let (_d, server, _h) = server_with(vec![]);
+            seed_entry(
+                &server,
+                "2026-06-01-traefik.md",
+                "2026-06-01",
+                "Traefik 443 broke",
+            );
             assert!(
                 server
                     .tools_for(&admin())
@@ -30608,10 +30620,29 @@ nodes:
             let Json(out) = server
                 .homelab_changelog_search(search_params(json!({"query": "traefik"})))
                 .await;
-            assert_eq!(out.0["error"], "wiki_unavailable", "{}", out.0);
-            let message = out.0["message"].as_str().unwrap();
+            assert_eq!(out.0["count"], 1, "{}", out.0);
+            assert_eq!(out.0["hits"][0]["file"], "changes/2026-06-01-traefik.md");
+            assert_eq!(out.0["degraded"]["reason"], "not_configured", "{}", out.0);
+            let message = out.0["degraded"]["message"].as_str().unwrap();
             assert!(message.contains("HOMELAB_MCP_WIKI_URL"), "{message}");
             assert!(message.contains("HOMELAB_MCP_WIKI_TOKEN"), "{message}");
+
+            let with_op = json!({"allow": [{"ops": ["changelog.search"],
+                "target": {"type": "global"}}]});
+            let Json(out) = principal::scope(
+                grant(with_op),
+                server.homelab_changelog_search(search_params(json!({"query": "traefik"}))),
+            )
+            .await;
+            assert_eq!(out.0["degraded"]["reason"], "not_configured", "{}", out.0);
+            let without = json!({"allow": [{"ops": ["changelog.list"],
+                "target": {"type": "global"}}]});
+            let Json(out) = principal::scope(
+                grant(without),
+                server.homelab_changelog_search(search_params(json!({"query": "traefik"}))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
         }
 
         /// With a wiki, hits are resolved against the local changelog; a
@@ -30693,12 +30724,19 @@ nodes:
             assert_eq!(wiki.requests().len(), 2);
         }
 
-        /// A wiki that is down is `unreachable` naming the wiki; one that
-        /// rejects the token is the typed `wiki` error; neither envelope
+        /// A wiki that is down answers from the keyword fallback, marked
+        /// `degraded`, for an operator and for a grant that lists the op; one
+        /// that rejects the token is the typed `wiki` error. No answer
         /// carries the token or the URL.
         #[tokio::test]
         async fn changelog_search_reports_a_failing_wiki_typed() {
             let (_d, server, _h) = server_with(vec![]);
+            seed_entry(
+                &server,
+                "2026-06-01-traefik.md",
+                "2026-06-01",
+                "Traefik 443 broke",
+            );
             let base = wiki_fake::refused_base();
             let server = server.with_wiki(authz::WikiSlot::on(wiki_fake::client(
                 &base,
@@ -30707,8 +30745,13 @@ nodes:
             let Json(out) = server
                 .homelab_changelog_search(search_params(json!({"query": "traefik"})))
                 .await;
-            assert_eq!(out.0["error"], "unreachable", "{}", out.0);
-            assert_eq!(out.0["node"], "wiki", "{}", out.0);
+            assert_eq!(out.0["count"], 1, "{}", out.0);
+            assert_eq!(out.0["degraded"]["mode"], "keyword", "{}", out.0);
+            assert_eq!(out.0["degraded"]["reason"], "unreachable", "{}", out.0);
+            let hit = &out.0["hits"][0];
+            assert_eq!(hit["file"], "changes/2026-06-01-traefik.md");
+            assert_eq!(hit["summary"], "Traefik 443 broke");
+            assert!(hit.get("score").is_none(), "{hit}");
             let text = out.0.to_string();
             assert!(
                 !text.contains("s3cret-token") && !text.contains(&base),
@@ -30730,6 +30773,74 @@ nodes:
                 !text.contains("s3cret-token") && !text.contains(&wiki.base),
                 "{text}"
             );
+        }
+
+        /// A wiki that cannot embed the query answers from the keyword
+        /// fallback: filters apply, the hits carry no score, an operator and
+        /// a grant listing the op both get it, and a grant without the op is
+        /// still refused. A refused query stays an error.
+        #[tokio::test]
+        async fn changelog_search_degrades_when_the_wiki_cannot_embed_the_query() {
+            let (_d, mut server, _h) = server_with(vec![]);
+            seed_entry(
+                &server,
+                "2026-06-01-traefik.md",
+                "2026-06-01",
+                "Traefik 443 broke",
+            );
+            seed_entry(
+                &server,
+                "2026-05-01-backup.md",
+                "2026-05-01",
+                "Backup schedule moved",
+            );
+            let wiki = wiki_fake::FakeWiki::start().await;
+            wiki.set_reply(wiki_fake::Reply::JsonRpcError(
+                -32603,
+                "Failed to generate query embedding".into(),
+            ));
+            server = server.with_wiki(authz::WikiSlot::on(wiki.wiki()));
+            let search = |g: Option<Principal>, v: Value| {
+                let server = server.clone();
+                async move {
+                    let fut = server.homelab_changelog_search(search_params(v));
+                    let Json(out) = match g {
+                        Some(g) => principal::scope(g, fut).await,
+                        None => fut.await,
+                    };
+                    out.0
+                }
+            };
+
+            let out = search(
+                None,
+                json!({"query": "traefik backup", "since": "2026-05-15"}),
+            )
+            .await;
+            assert_eq!(out["count"], 1, "{out}");
+            assert_eq!(out["hits"][0]["file"], "changes/2026-06-01-traefik.md");
+            assert_eq!(out["degraded"]["reason"], "embedding_unavailable", "{out}");
+            assert!(out["hits"][0].get("score").is_none(), "{out}");
+
+            let with_op = json!({"allow": [{"ops": ["changelog.search"],
+                "target": {"type": "global"}}]});
+            let out = search(Some(grant(with_op)), json!({"query": "backup"})).await;
+            assert_eq!(out["count"], 1, "{out}");
+            assert_eq!(out["degraded"]["mode"], "keyword", "{out}");
+
+            let without = json!({"allow": [{"ops": ["changelog.list"],
+                "target": {"type": "global"}}]});
+            let out = search(Some(grant(without)), json!({"query": "backup"})).await;
+            assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+
+            // A query the wiki refuses is the caller's to fix: no fallback.
+            wiki.set_reply(wiki_fake::Reply::JsonRpcError(
+                -32602,
+                "field `date` is not indexed".into(),
+            ));
+            let out = search(None, json!({"query": "backup", "since": "2026-05-15"})).await;
+            assert_eq!(out["error"], "wiki", "{out}");
+            assert_eq!(out["kind"], "bad_query", "{out}");
         }
 
         /// A root rule names a root of the node's policy, as its helper

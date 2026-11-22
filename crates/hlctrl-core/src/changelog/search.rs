@@ -13,9 +13,10 @@
 //! # Configuration
 //!
 //! [`URL_VAR`] and [`TOKEN_VAR`] (or `<TOKEN_VAR>_FILE`) in the environment,
-//! all or nothing: with either unset the search is off ([`Setup::Disabled`],
-//! naming what is missing; the callers answer [`HlError::WikiUnavailable`]).
-//! A value that is set but invalid is an error, never a silent default.
+//! all or nothing: with either unset the wiki is off ([`Setup::Disabled`],
+//! naming what is missing) and the callers answer from the keyword fallback
+//! ([`DegradedReason::NotConfigured`]). A value that is set but invalid is an
+//! error, never a silent default.
 //!
 //! # Values are validated before any request
 //!
@@ -40,6 +41,19 @@
 //! A response body larger than [`MAX_RESPONSE_BYTES`] is refused as
 //! `bad_response`, never parsed in part. The body may be plain JSON or one
 //! server-sent `data:` event holding the JSON-RPC message.
+//!
+//! # The keyword fallback
+//!
+//! The wiki embeds every query, so it cannot answer while the embedding
+//! service is down. A search the wiki fails with
+//! [`WikiKind::EmbeddingUnavailable`] (its JSON-RPC internal error "Failed to
+//! generate query embedding"), [`WikiKind::Server`] or
+//! [`HlError::Unreachable`] is answered by [`keyword_search`] instead: a
+//! term match over the controller's own clone of `changes/`, which needs no
+//! wiki, with the same `node`, `tag` and `since` filters. The result is marked
+//! [`Degraded`] and its hits carry no `score`. [`degrade_reason`] is the one
+//! place that decides which failures degrade; a refused query, a wrong token,
+//! a missing wiki, a rate limit or an unreadable answer stay errors.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -50,7 +64,9 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::error::{HlError, Result, WikiKind, error_chain};
-use crate::types::{ChangelogEntrySummary, ChangelogSearchHit, ChangelogSearchResult};
+use crate::types::{
+    ChangelogEntrySummary, ChangelogSearchHit, ChangelogSearchResult, Degraded, DegradedReason,
+};
 
 use super::{ChangelogFilter, changelog_list};
 
@@ -408,7 +424,16 @@ impl WikiSearch {
     ) -> Result<ChangelogSearchResult> {
         // Every entry, not a page of them: a wiki hit may be any of them.
         let local = changelog_list(cfg, &ChangelogFilter::default())?;
-        self.search_with_entries(filter, &local.entries).await
+        match self.search_with_entries(filter, &local.entries).await {
+            Err(e) => match degrade_reason(&e) {
+                Some(reason) => {
+                    tracing::warn!(error = %e, "changelog search: wiki failed, answering from the keyword fallback");
+                    keyword_search(cfg, filter, reason)
+                }
+                None => Err(e),
+            },
+            ok => ok,
+        }
     }
 
     /// [`Self::search`] against `entries`, the local changelog entries as
@@ -643,6 +668,10 @@ fn parse_response(body: &[u8]) -> Result<Vec<Row>> {
         // unindexed filter field is the usual cause).
         let kind = if code == Some(-32602) {
             WikiKind::BadQuery
+        } else if code == Some(-32603) && message.contains("query embedding") {
+            // The wiki's own text for a query it could not embed ("Failed to
+            // generate query embedding"): the embedding service is down.
+            WikiKind::EmbeddingUnavailable
         } else {
             WikiKind::Server
         };
@@ -749,17 +778,247 @@ fn resolve(
                 nodes: e.nodes.clone(),
                 tags: e.tags.clone(),
                 snippet: snippet(&row.text),
-                score: row.score,
+                score: Some(row.score),
             })
         })
         .collect();
     // Stable: equal scores keep the wiki's order.
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.sort_by(|a, b| {
+        b.score
+            .unwrap_or_default()
+            .total_cmp(&a.score.unwrap_or_default())
+    });
     hits.truncate(limit);
     ChangelogSearchResult {
         count: hits.len(),
         hits,
+        degraded: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The keyword fallback
+// ---------------------------------------------------------------------------
+
+/// Words that carry no meaning in a question about the changelog. Dropped
+/// from a query unless that would leave nothing.
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
+    "in", "is", "it", "of", "on", "or", "the", "to", "was", "were", "what", "when", "where", "why",
+    "with",
+];
+
+/// Weight of a query term found in an entry's summary.
+const WEIGHT_SUMMARY: u32 = 3;
+/// Weight of a query term found in an entry's nodes or tags.
+const WEIGHT_META: u32 = 2;
+/// Weight of a query term found in an entry's body.
+const WEIGHT_BODY: u32 = 1;
+/// Characters of context kept before the first matching term of a snippet.
+const SNIPPET_LEAD: usize = 100;
+
+/// Which failures of the wiki the keyword fallback answers in place of an
+/// error: the wiki could not embed the query, did not answer, or failed on
+/// its side. A refused query, a wrong token, a missing wiki, a rate limit or
+/// an unreadable answer are the caller's or the configuration's to fix, and
+/// a degraded answer would hide them, so they stay errors.
+pub fn degrade_reason(e: &HlError) -> Option<DegradedReason> {
+    match e {
+        HlError::Wiki {
+            kind: WikiKind::EmbeddingUnavailable,
+            ..
+        } => Some(DegradedReason::EmbeddingUnavailable),
+        HlError::Wiki {
+            kind: WikiKind::Server,
+            ..
+        } => Some(DegradedReason::Server),
+        HlError::Unreachable { node, .. } if node == UNREACHABLE_NODE => {
+            Some(DegradedReason::Unreachable)
+        }
+        _ => None,
+    }
+}
+
+/// The fixed notice for `reason`. Never the wiki's own text.
+fn degraded_notice(reason: DegradedReason) -> Degraded {
+    let why = match reason {
+        DegradedReason::EmbeddingUnavailable => "the wiki could not embed the query",
+        DegradedReason::Unreachable => "the wiki did not answer",
+        DegradedReason::Server => "the wiki failed",
+        DegradedReason::NotConfigured => {
+            return Degraded {
+                mode: "keyword".to_string(),
+                reason,
+                message: format!(
+                    "no wiki is configured (set {URL_VAR} and {TOKEN_VAR} for a search ranked by meaning); \
+                     these hits are a keyword match over the controller's changelog"
+                ),
+            };
+        }
+    };
+    Degraded {
+        mode: "keyword".to_string(),
+        reason,
+        message: format!(
+            "{why}; these hits are a keyword match over the controller's changelog, not ranked by meaning"
+        ),
+    }
+}
+
+/// The distinct search terms of `query`: lowercase alphanumeric runs of two
+/// or more characters, without stopwords. A query that leaves nothing that
+/// way keeps every run of any length, on purpose: such a query may be an
+/// exact short token, and an empty answer would be worse than a loose one.
+fn query_terms(query: &str) -> Vec<String> {
+    // Folded like the entry text ([`fold`]), so a term and the text it came
+    // from always compare equal (`str::to_lowercase` would not for a final
+    // sigma or `İ`).
+    let lower: String = fold(query).into_iter().collect();
+    let runs: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    fn distinct<'a>(runs: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        for t in runs {
+            if !terms.iter().any(|x| x == t) {
+                terms.push(t.to_string());
+            }
+        }
+        terms
+    }
+    let kept = distinct(
+        runs.iter()
+            .copied()
+            .filter(|t| t.chars().count() >= 2 && !STOPWORDS.contains(t)),
+    );
+    if kept.is_empty() {
+        distinct(runs.iter().copied())
+    } else {
+        kept
+    }
+}
+
+/// `text` as lowercase characters, one per original character so that an
+/// index into it is an index into the original.
+fn fold(text: &str) -> Vec<char> {
+    text.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
+/// The index of the first occurrence of `needle` in `hay`.
+fn find_chars(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The keyword score of one entry and its snippet, or `None` when no term
+/// matches anywhere.
+fn score_entry(
+    terms: &[Vec<char>],
+    entry: &ChangelogEntrySummary,
+    body: &str,
+) -> Option<(u32, String)> {
+    let summary = fold(&entry.summary);
+    let meta = fold(&format!(
+        "{} {}",
+        entry.nodes.join(" "),
+        entry.tags.join(" ")
+    ));
+    let body_chars: Vec<char> = body.chars().collect();
+    let body_folded = fold(body);
+    let mut score = 0;
+    let mut first_in_body: Option<usize> = None;
+    for t in terms {
+        if find_chars(&summary, t).is_some() {
+            score += WEIGHT_SUMMARY;
+        }
+        if find_chars(&meta, t).is_some() {
+            score += WEIGHT_META;
+        }
+        if let Some(i) = find_chars(&body_folded, t) {
+            score += WEIGHT_BODY;
+            first_in_body = Some(first_in_body.map_or(i, |f| f.min(i)));
+        }
+    }
+    if score == 0 {
+        return None;
+    }
+    let snip = match first_in_body {
+        Some(i) => body_chars
+            .iter()
+            .skip(i.saturating_sub(SNIPPET_LEAD))
+            .take(MAX_SNIPPET_CHARS)
+            .collect(),
+        None => snippet(&entry.summary),
+    };
+    Some((score, snip))
+}
+
+/// The keyword fallback: a search of the controller's own changelog, with no
+/// wiki. Entries are narrowed by `node`, `tag` and `since` exactly as the
+/// wiki's filters would, scored by how many distinct query terms their
+/// summary (x3), nodes and tags (x2) and body (x1) hold, and returned best
+/// first (then newest first), cut to the limit. A hit carries no `score`, and
+/// the result is marked [`Degraded`] with `reason`.
+///
+/// # Errors
+///
+/// An I/O error listing the entries.
+pub fn keyword_search(
+    cfg: &Config,
+    filter: &ChangelogSearchFilter,
+    reason: DegradedReason,
+) -> Result<ChangelogSearchResult> {
+    let listed = changelog_list(
+        cfg,
+        &ChangelogFilter {
+            node: filter.node.clone(),
+            tag: filter.tag.clone(),
+            since: filter.since.clone(),
+            ..ChangelogFilter::default()
+        },
+    )?;
+    let terms: Vec<Vec<char>> = query_terms(&filter.query)
+        .iter()
+        .map(|t| t.chars().collect())
+        .collect();
+    let mut scored: Vec<(u32, ChangelogEntrySummary, String)> = Vec::new();
+    for entry in listed.entries {
+        let name = entry.file.strip_prefix(PATH_PREFIX).unwrap_or(&entry.file);
+        let body = std::fs::read_to_string(cfg.changes_dir().join(name))
+            .ok()
+            .and_then(|c| super::frontmatter::parse(&c).ok())
+            .and_then(|e| e.body)
+            .unwrap_or_default();
+        if let Some((score, snip)) = score_entry(&terms, &entry, &body) {
+            scored.push((score, entry, snip));
+        }
+    }
+    // `changelog_list` is newest first and the sort is stable, so equal
+    // scores stay newest first.
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.truncate(filter.limit);
+    let hits: Vec<ChangelogSearchHit> = scored
+        .into_iter()
+        .map(|(_, e, snip)| ChangelogSearchHit {
+            file: e.file,
+            date: e.date,
+            summary: e.summary,
+            nodes: e.nodes,
+            tags: e.tags,
+            snippet: snip,
+            score: None,
+        })
+        .collect();
+    Ok(ChangelogSearchResult {
+        count: hits.len(),
+        hits,
+        degraded: Some(degraded_notice(reason)),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,7 +1508,7 @@ mod tests {
         assert_eq!(r.count, 2);
         let h = &r.hits[0];
         assert_eq!(h.file, "changes/2026-06-01-traefik.md");
-        assert_eq!(h.score, 0.9);
+        assert_eq!(h.score, Some(0.9));
         assert_eq!(h.snippet, "strong traefik chunk");
         // Everything but the snippet and score is the local entry's.
         assert_eq!(h.date, "2026-06-01");
@@ -1257,7 +1516,7 @@ mod tests {
         assert_eq!(h.nodes, vec!["alpha".to_string()]);
         assert_eq!(h.tags, vec!["traefik".to_string()]);
         assert_eq!(r.hits[1].file, "changes/2026-05-30-jellyfin.md");
-        assert_eq!(r.hits[1].score, 0.4);
+        assert_eq!(r.hits[1].score, Some(0.4));
     }
 
     #[tokio::test]
@@ -1453,6 +1712,29 @@ mod tests {
                 .unwrap_err(),
         );
         assert_eq!(k, WikiKind::Server);
+        // The wiki's own text for a query it could not embed.
+        fake.set_reply(Reply::JsonRpcError(
+            -32603,
+            "Failed to generate query embedding".into(),
+        ));
+        let (k, s, m) = wiki_err(
+            wiki.search_with_entries(&filter("q"), &entries())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!((k, s), (WikiKind::EmbeddingUnavailable, None));
+        assert!(m.contains("query embedding"), "{m}");
+        // The same text under another code is not that failure.
+        fake.set_reply(Reply::JsonRpcError(
+            -32602,
+            "Failed to generate query embedding".into(),
+        ));
+        let (k, ..) = wiki_err(
+            wiki.search_with_entries(&filter("q"), &entries())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(k, WikiKind::BadQuery);
     }
 
     #[tokio::test]
@@ -1630,6 +1912,309 @@ mod tests {
         assert_eq!(fake.requests().len(), 1);
     }
 
+    // ── the keyword fallback ──────────────────────────────────────────────
+
+    /// A state root holding these `(file name, entry)` changelog entries.
+    fn seeded(items: &[(&str, ChangelogEntry)]) -> (tempfile::TempDir, Config) {
+        let tmp = tempfile::tempdir().unwrap();
+        let changes = tmp.path().join("changes");
+        std::fs::create_dir_all(&changes).unwrap();
+        for (name, e) in items {
+            std::fs::write(changes.join(name), super::super::frontmatter::render(e)).unwrap();
+        }
+        let cfg = Config::with_state_root(tmp.path());
+        (tmp, cfg)
+    }
+
+    fn entry(
+        date: &str,
+        summary: &str,
+        nodes: &[&str],
+        tags: &[&str],
+        body: Option<&str>,
+    ) -> ChangelogEntry {
+        ChangelogEntry {
+            date: date.into(),
+            summary: summary.into(),
+            nodes: nodes.iter().map(|s| s.to_string()).collect(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            issues: vec![],
+            body: body.map(str::to_string),
+        }
+    }
+
+    fn corpus() -> (tempfile::TempDir, Config) {
+        seeded(&[
+            (
+                "2026-06-01-traefik.md",
+                entry(
+                    "2026-06-01",
+                    "Traefik 443 stopped answering",
+                    &["alpha"],
+                    &["traefik", "tls"],
+                    Some("The TLS option change broke the websecure entrypoint."),
+                ),
+            ),
+            (
+                "2026-05-30-jellyfin.md",
+                entry(
+                    "2026-05-30",
+                    "Jellyfin upgrade",
+                    &["charlie"],
+                    &["media"],
+                    Some("Upgraded the image; traefik routes were untouched."),
+                ),
+            ),
+            (
+                "2026-04-02-backup.md",
+                entry("2026-04-02", "Nightly backup moved", &["charlie"], &[], None),
+            ),
+        ])
+    }
+
+    fn kw(cfg: &Config, f: &ChangelogSearchFilter) -> ChangelogSearchResult {
+        keyword_search(cfg, f, DegradedReason::EmbeddingUnavailable).unwrap()
+    }
+
+    #[test]
+    fn query_terms_drop_stopwords_and_duplicates() {
+        assert_eq!(
+            query_terms("When did Traefik 443 break on alpha? traefik!"),
+            vec!["traefik", "443", "break", "alpha"]
+        );
+        // Nothing but stopwords or one-letter runs: keep them all.
+        assert_eq!(query_terms("what is the"), vec!["what", "is", "the"]);
+        assert_eq!(query_terms("a"), vec!["a"]);
+        assert!(query_terms("?!").is_empty());
+    }
+
+    #[test]
+    fn keyword_search_ranks_by_weighted_term_coverage() {
+        let (_t, cfg) = corpus();
+        let r = kw(&cfg, &filter("traefik tls"));
+        assert_eq!(r.count, 2);
+        // Summary, tags and body of the first; only the body of the second.
+        assert_eq!(r.hits[0].file, "changes/2026-06-01-traefik.md");
+        assert_eq!(r.hits[1].file, "changes/2026-05-30-jellyfin.md");
+        assert!(r.hits.iter().all(|h| h.score.is_none()));
+        // The summary still names the entry, as the wiki's hits do.
+        assert_eq!(r.hits[0].nodes, vec!["alpha".to_string()]);
+        let d = r.degraded.expect("marked degraded");
+        assert_eq!(d.mode, "keyword");
+        assert_eq!(d.reason, DegradedReason::EmbeddingUnavailable);
+    }
+
+    #[test]
+    fn keyword_search_snippet_is_the_body_around_the_match_or_the_summary() {
+        let (_t, cfg) = corpus();
+        let r = kw(&cfg, &filter("websecure"));
+        assert_eq!(r.count, 1);
+        assert!(r.hits[0].snippet.contains("websecure"), "{:?}", r.hits[0]);
+        // A term found only in the summary: the summary is the snippet.
+        let r = kw(&cfg, &filter("nightly"));
+        assert_eq!(r.hits[0].snippet, "Nightly backup moved");
+    }
+
+    #[test]
+    fn keyword_search_snippet_is_capped_and_keeps_its_whitespace() {
+        let long = format!("needle  \n{}", "x".repeat(MAX_SNIPPET_CHARS * 2));
+        let (_t, cfg) = seeded(&[(
+            "2026-06-01-a.md",
+            entry("2026-06-01", "an entry", &[], &[], Some(&long)),
+        )]);
+        let r = kw(&cfg, &filter("needle"));
+        assert_eq!(r.hits[0].snippet.chars().count(), MAX_SNIPPET_CHARS);
+        assert!(r.hits[0].snippet.starts_with("needle  \n"));
+    }
+
+    #[test]
+    fn keyword_search_applies_node_tag_and_since() {
+        let (_t, cfg) = corpus();
+        let f = |n: Option<&str>, t: Option<&str>, s: Option<&str>| {
+            ChangelogSearchFilter::new(
+                "traefik backup".into(),
+                n.map(str::to_string),
+                t.map(str::to_string),
+                s.map(str::to_string),
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(kw(&cfg, &f(None, None, None)).count, 3);
+        let r = kw(&cfg, &f(Some("charlie"), None, None));
+        assert_eq!(r.count, 2);
+        assert!(r.hits.iter().all(|h| h.nodes == vec!["charlie".to_string()]));
+        let r = kw(&cfg, &f(None, Some("tls"), None));
+        assert_eq!(r.count, 1);
+        let r = kw(&cfg, &f(None, None, Some("2026-05-30")));
+        assert_eq!(r.count, 2);
+        assert!(r.hits.iter().all(|h| h.date.as_str() >= "2026-05-30"));
+    }
+
+    #[test]
+    fn keyword_search_cuts_to_the_limit_newest_first_among_equals() {
+        let items: Vec<(String, ChangelogEntry)> = (1..=5)
+            .map(|d| {
+                (
+                    format!("2026-06-0{d}-e.md"),
+                    entry(&format!("2026-06-0{d}"), "same words", &[], &[], None),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, ChangelogEntry)> =
+            items.iter().map(|(n, e)| (n.as_str(), e.clone())).collect();
+        let (_t, cfg) = seeded(&refs);
+        let f = ChangelogSearchFilter::new("same words".into(), None, None, None, Some(2)).unwrap();
+        let r = kw(&cfg, &f);
+        assert_eq!(r.count, 2);
+        assert_eq!(r.hits[0].date, "2026-06-05");
+        assert_eq!(r.hits[1].date, "2026-06-04");
+    }
+
+    #[test]
+    fn keyword_search_with_no_match_is_empty_but_still_degraded() {
+        let (_t, cfg) = corpus();
+        let r = kw(&cfg, &filter("kubernetes"));
+        assert_eq!((r.count, r.hits.len()), (0, 0));
+        assert!(r.degraded.is_some());
+        // A query with no usable term matches nothing either.
+        assert_eq!(kw(&cfg, &filter("?!")).count, 0);
+    }
+
+    #[test]
+    fn an_unconfigured_wiki_notice_names_the_variables_to_set() {
+        let (_t, cfg) = corpus();
+        let r = keyword_search(&cfg, &filter("traefik"), DegradedReason::NotConfigured).unwrap();
+        let d = r.degraded.expect("degraded");
+        assert_eq!(d.reason, DegradedReason::NotConfigured);
+        assert!(
+            d.message.contains(URL_VAR) && d.message.contains(TOKEN_VAR),
+            "{}",
+            d.message
+        );
+        assert_eq!(r.count, 2);
+        assert_eq!(
+            serde_json::to_value(&d).unwrap()["reason"],
+            "not_configured"
+        );
+    }
+
+    #[test]
+    fn keyword_search_matches_case_insensitively_across_unicode() {
+        let (_t, cfg) = seeded(&[(
+            "2026-06-01-a.md",
+            entry("2026-06-01", "Café ÉTÉ", &[], &[], None),
+        )]);
+        assert_eq!(kw(&cfg, &filter("café")).count, 1);
+        assert_eq!(kw(&cfg, &filter("été")).count, 1);
+        // Characters whose whole-string and per-character lowercase differ:
+        // a final capital sigma and a dotted capital I.
+        let (_t, cfg) = seeded(&[(
+            "2026-06-01-b.md",
+            entry("2026-06-01", "ΟΔΟΣ and İstanbul", &[], &[], None),
+        )]);
+        assert_eq!(kw(&cfg, &filter("ΟΔΟΣ")).count, 1);
+        assert_eq!(kw(&cfg, &filter("İstanbul")).count, 1);
+    }
+
+    #[test]
+    fn degrade_reason_covers_only_wiki_availability_failures() {
+        let wiki = |kind| wiki_error(kind, None, "m", None);
+        assert_eq!(
+            degrade_reason(&wiki(WikiKind::EmbeddingUnavailable)),
+            Some(DegradedReason::EmbeddingUnavailable)
+        );
+        assert_eq!(
+            degrade_reason(&wiki(WikiKind::Server)),
+            Some(DegradedReason::Server)
+        );
+        assert_eq!(
+            degrade_reason(&HlError::unreachable(UNREACHABLE_NODE, "down")),
+            Some(DegradedReason::Unreachable)
+        );
+        for kind in [
+            WikiKind::Unauthorized,
+            WikiKind::NotFound,
+            WikiKind::RateLimited,
+            WikiKind::BadQuery,
+            WikiKind::BadResponse,
+        ] {
+            assert_eq!(degrade_reason(&wiki(kind)), None, "{kind}");
+        }
+        // Another backend being down is not the wiki being down.
+        assert_eq!(degrade_reason(&HlError::unreachable("loki", "down")), None);
+        assert_eq!(
+            degrade_reason(&HlError::InvalidInput {
+                message: "x".into()
+            }),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn search_falls_back_when_the_wiki_cannot_embed_the_query() {
+        let (_t, cfg) = corpus();
+        let fake = FakeWiki::start().await;
+        fake.set_reply(Reply::JsonRpcError(
+            -32603,
+            "Failed to generate query embedding".into(),
+        ));
+        let r = fake.wiki().search(&cfg, &filter("traefik")).await.unwrap();
+        assert_eq!(r.count, 2);
+        let d = r.degraded.expect("degraded");
+        assert_eq!(d.reason, DegradedReason::EmbeddingUnavailable);
+        // The notice is fixed text: nothing of the wiki's message.
+        assert!(!d.message.contains("Failed to generate"), "{}", d.message);
+    }
+
+    #[tokio::test]
+    async fn search_falls_back_on_a_server_failure_and_a_dead_wiki() {
+        let (_t, cfg) = corpus();
+        let fake = FakeWiki::start().await;
+        fake.set_reply(Reply::Status(503));
+        let r = fake.wiki().search(&cfg, &filter("traefik")).await.unwrap();
+        assert_eq!(r.degraded.unwrap().reason, DegradedReason::Server);
+
+        let base = fake::refused_base();
+        let secret = "s3cret-wiki-token";
+        let r = fake::client(&base, secret)
+            .search(&cfg, &filter("traefik"))
+            .await
+            .unwrap();
+        let d = r.degraded.unwrap();
+        assert_eq!(d.reason, DegradedReason::Unreachable);
+        let text = serde_json::to_string(&d).unwrap();
+        assert!(!text.contains(base.trim_start_matches("http://")), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_does_not_fall_back_on_a_caller_or_configuration_fault() {
+        let (_t, cfg) = corpus();
+        let fake = FakeWiki::start().await;
+        let wiki = fake.wiki();
+        for status in [400, 401, 404, 429, 302] {
+            fake.set_reply(Reply::Status(status));
+            let e = wiki.search(&cfg, &filter("traefik")).await.unwrap_err();
+            assert!(matches!(e, HlError::Wiki { .. }), "status {status}: {e:?}");
+        }
+        fake.set_reply(Reply::JsonRpcError(-32602, "field not indexed".into()));
+        let (k, ..) = wiki_err(wiki.search(&cfg, &filter("traefik")).await.unwrap_err());
+        assert_eq!(k, WikiKind::BadQuery);
+    }
+
+    #[tokio::test]
+    async fn a_working_wiki_answer_is_not_marked_degraded() {
+        let (_t, cfg) = corpus();
+        let fake = FakeWiki::start().await;
+        fake.set_reply(fake::rows(&[("changes/2026-06-01-traefik.md", 0.7, "x")]));
+        let r = fake.wiki().search(&cfg, &filter("traefik")).await.unwrap();
+        assert!(r.degraded.is_none());
+        assert_eq!(r.hits[0].score, Some(0.7));
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v.get("degraded").is_none(), "{v}");
+    }
+
     // ── envelopes ─────────────────────────────────────────────────────────
 
     #[test]
@@ -1642,12 +2227,6 @@ mod tests {
         assert_eq!(b["message"], "slow down");
         let e = wiki_error(WikiKind::BadQuery, None, "no", None);
         assert!(crate::error::envelope(&e).get("status").is_none());
-        let e = HlError::WikiUnavailable {
-            message: "set HOMELAB_MCP_WIKI_URL".into(),
-        };
-        let b = crate::error::envelope(&e);
-        assert_eq!(b["error"], "wiki_unavailable");
-        assert_eq!(b["message"], "set HOMELAB_MCP_WIKI_URL");
     }
 
     #[test]
