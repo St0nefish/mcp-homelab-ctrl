@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests check-action-pins.sh on canned workflow files in a throwaway git repository: a
-# floating tag, a short SHA and a SHA without a version comment are refused; a pinned
-# action and a local action are accepted. Run from anywhere; exits 1 if a case fails.
+# floating tag, a short SHA, a branch ref and a SHA without a comment are refused; an exact
+# release tag, a commented full SHA and a local action are accepted. Run from anywhere; exits 1 if a case fails.
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -32,6 +32,9 @@ check floating-tag fail "- uses: actions/checkout@v4"
 check short-sha fail "- uses: actions/checkout@0123456 # v4"
 check no-comment fail "- uses: actions/checkout@${sha}"
 check branch-ref fail "- uses: actions/checkout@main # latest"
+check floating-minor fail "- uses: actions/checkout@v4.4"
+check exact-tag pass "- uses: actions/checkout@v4.4.0"
+check exact-tag-subpath pass "- uses: owner/repo/sub/path@v1.2.3"
 check pinned pass "- uses: actions/checkout@${sha} # v4.4.0"
 check pinned-subpath pass "- uses: owner/repo/sub/path@${sha} # v1.0.0"
 check local-action pass "- uses: ./.gitea/actions/thing"
