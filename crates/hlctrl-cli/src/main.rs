@@ -582,6 +582,13 @@ enum Cmd {
         #[arg(long)]
         preflight: bool,
 
+        /// Record this run in the changelog (with `--reason`) even for a
+        /// routine operation: `pull`, `start`, `stop`, `restart`, `rm` and
+        /// `rmi` are recorded only with it; `up`, `down`, `rebuild` and `kill`
+        /// are recorded whenever `--reason` is given.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
+
         /// Write no changelog entry for this run. Without `--reason` no entry
         /// is written either; the CLI requires no reason.
         #[arg(long)]
@@ -1365,6 +1372,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             force_recreate,
             reason,
             preflight,
+            changelog,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
@@ -1404,7 +1412,10 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 registry,
                 reason.as_deref(),
                 preflight,
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(hlctrl_core::changelog::ChangelogRequest::from_flags(
+                    changelog,
+                    no_changelog,
+                )),
             )
             .await?;
         }
@@ -1505,7 +1516,10 @@ async fn record_compose_runs(
 /// result's node and the operation's name, as the MCP tool writes it. Empty
 /// when no reason was given (no entry is attempted) and for `check`, which
 /// changes nothing. A failed result gets none. Under `--no-changelog`
-/// (`EntryMode::SUPPRESS`) each attempt is the suppressed outcome.
+/// (`EntryMode::SUPPRESS`) each attempt is the suppressed outcome; a routine
+/// operation (`hlctrl_core::changelog::ROUTINE_OPS`) without `--changelog`
+/// is the `routine` one. The CLI reads no `server.yaml`, so only the built-in
+/// defaults apply.
 async fn log_compose_runs(
     cfg: &Config,
     git: &GitRepo,
@@ -5535,6 +5549,63 @@ mod tests {
                 &serde_json::json!({"logged": false, "reason": "suppressed"})
             );
         }
+        // A routine operation (the same built-in set the server uses) is
+        // skipped unless asked for with `--changelog`.
+        for op in [
+            ComposeOp::Pull,
+            ComposeOp::Start,
+            ComposeOp::Stop,
+            ComposeOp::Restart,
+            ComposeOp::Rm,
+            ComposeOp::Rmi,
+        ] {
+            let routine = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &results,
+                Some("why"),
+                EntryMode::DEFAULT,
+            )
+            .await;
+            assert_eq!(routine.len(), 2, "{op:?}");
+            for (_, outcome) in &routine {
+                assert_eq!(
+                    outcome,
+                    &serde_json::json!({"logged": false, "reason": "routine"}),
+                    "{op:?}"
+                );
+            }
+            let asked = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &results,
+                Some("why"),
+                EntryMode::RECORD,
+            )
+            .await;
+            for (_, outcome) in &asked {
+                assert!(outcome.get("error").is_some(), "{op:?}: {outcome}");
+            }
+        }
+        for op in [ComposeOp::Down, ComposeOp::Rebuild, ComposeOp::Kill] {
+            let recorded = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &results,
+                Some("why"),
+                EntryMode::DEFAULT,
+            )
+            .await;
+            for (_, outcome) in &recorded {
+                assert!(outcome.get("error").is_some(), "{op:?}: {outcome}");
+            }
+        }
     }
 
     /// Building and parsing the command tree takes about 1 MiB of stack in a
@@ -5597,6 +5668,35 @@ mod tests {
                 ..
             }
         ));
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "restart",
+            "myapp",
+            "--reason",
+            "x",
+            "--changelog",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.command,
+            Cmd::Compose {
+                changelog: true,
+                no_changelog: false,
+                ..
+            }
+        ));
+        // The two flags conflict.
+        let err = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "restart",
+            "myapp",
+            "--changelog",
+            "--no-changelog",
+        ])
+        .expect_err("conflicting flags");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// #229: `compose kill` takes `--signal` by its plain name only; a kill

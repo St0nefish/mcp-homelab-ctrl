@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
 use hlctrl_core::caller::CallerRole;
-use hlctrl_core::changelog::{ChangeRecord, EntryMode};
+use hlctrl_core::changelog::{ChangeRecord, ChangelogRequest, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
 use hlctrl_core::display_escape::escape_line;
@@ -246,6 +246,13 @@ pub struct ComposeRunArgs {
     /// Why; recorded in the changelog when given.
     #[arg(long)]
     reason: Option<String>,
+    /// Record this run in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
+    /// Write no changelog entry for this run.
+    #[arg(long)]
+    no_changelog: bool,
     /// Accepted for scripts and ignored: the command asks for no
     /// confirmation.
     #[arg(long, short = 'y')]
@@ -1477,8 +1484,9 @@ pub enum RuntimeCmd {
     /// never a substring); stopped containers are not candidates. A non-zero exit is a result (`exit_code`), not an error;
     /// the run is killed at `--timeout-secs` (default 60) or once stdout and
     /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
-    /// command may still be running inside the container. `--reason` is
-    /// recorded in the changelog when given.
+    /// command may still be running inside the container. An exec is
+    /// routine: it is recorded in the changelog only with `--changelog` (and
+    /// `--reason`).
     #[command(name = "docker-exec")]
     DockerExec {
         /// Service name: resolved, exactly, to one running container.
@@ -1499,9 +1507,17 @@ pub enum RuntimeCmd {
         /// 1 to 16777216 (default 1048576).
         #[arg(long)]
         max_output_bytes: Option<u32>,
-        /// Why; recorded in the changelog when given.
+        /// Why; recorded in the changelog with `--changelog`.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this exec in the changelog (with `--reason`): an exec is
+        /// routine, recorded only on request. Pass it for a command that
+        /// changes something.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
+        /// Write no changelog entry for this call (the default for an exec).
+        #[arg(long)]
+        no_changelog: bool,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -3471,6 +3487,8 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             timeout_secs,
             max_output_bytes,
             reason,
+            changelog,
+            no_changelog,
             yes: _,
             argv,
         } => {
@@ -3504,7 +3522,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 node_ops::ExecSite::Container(&m),
                 &argv,
                 reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::DEFAULT,
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::docker_exec(
                     env.runner.as_ref(),
                     env.inv,
@@ -3592,6 +3610,8 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             timeout_secs,
             max_output_bytes,
             reason,
+            changelog,
+            no_changelog,
             yes: _,
             argv,
         }) => {
@@ -3630,7 +3650,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 },
                 &argv,
                 reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::DEFAULT,
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::compose_oneshot(
                     env.runner.as_ref(),
                     env.inv,
@@ -8332,6 +8352,55 @@ mod tests {
             serde_json::json!({"logged": false, "reason": "routine"})
         );
         assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
+    }
+
+    /// `--changelog` asks for an exec's entry (attempted: the test state
+    /// clone does not exist, so it is reported, not raised); `--no-changelog`
+    /// suppresses it, and the two conflict.
+    #[tokio::test]
+    async fn docker_exec_records_only_with_changelog() {
+        let (h, inv) = exec_helper();
+        let run = |flag: &'static str| {
+            let h = &h;
+            let inv = &inv;
+            async move {
+                run_file_cmd(
+                    h,
+                    inv,
+                    &[
+                        "docker-exec",
+                        "myapp",
+                        "--reason",
+                        "rotate",
+                        flag,
+                        "--",
+                        "id",
+                    ],
+                    &never_asked,
+                )
+                .await
+            }
+        };
+        let out = run("--changelog").await.unwrap();
+        assert_eq!(out["changelog"]["logged"], false, "{out}");
+        assert!(out["changelog"].get("error").is_some(), "{out}");
+        let out = run("--no-changelog").await.unwrap();
+        assert_eq!(
+            out["changelog"],
+            serde_json::json!({"logged": false, "reason": "suppressed"})
+        );
+        assert!(
+            Harness::try_parse_from([
+                "hlctrl",
+                "docker-exec",
+                "myapp",
+                "--changelog",
+                "--no-changelog",
+                "--",
+                "id"
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]
