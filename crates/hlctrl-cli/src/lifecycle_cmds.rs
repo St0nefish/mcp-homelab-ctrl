@@ -10,6 +10,7 @@ use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use hlctrl_compose::lifecycle::DispatchCompose;
 use hlctrl_core::caller::CallerRole;
+use hlctrl_core::changelog::{ChangelogRequest, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::error::HlError;
 use hlctrl_core::git::GitRepo;
@@ -122,6 +123,11 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -148,6 +154,11 @@ pub enum LifecycleCmd {
         yes: bool,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -205,6 +216,11 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -276,6 +292,11 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -372,6 +393,11 @@ pub enum LifecycleCmd {
         plan_digest: Option<String>,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -407,6 +433,11 @@ pub enum LifecycleCmd {
         plan_digest: Option<String>,
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         #[arg(long)]
         no_changelog: bool,
     },
@@ -441,9 +472,14 @@ pub enum LifecycleCmd {
         /// network does not make the slug taken).
         #[arg(long)]
         project: Option<String>,
-        /// Why; recorded in the changelog entry the call always writes.
+        /// Why; recorded in the changelog entry the call writes.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry.
         #[arg(long)]
         no_changelog: bool,
@@ -468,15 +504,24 @@ fn invalid(e: impl std::fmt::Display) -> HlError {
     }
 }
 
-/// The journal printed, the changelog written, and whether the call
-/// completed.
+/// The entry mode of a lifecycle command's `--changelog` / `--no-changelog`;
+/// a preflight writes none.
+fn entry_mode(changelog: bool, no_changelog: bool, preflight: bool) -> EntryMode {
+    if preflight {
+        EntryMode::SUPPRESS
+    } else {
+        EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog))
+    }
+}
+
+/// The journal printed, the changelog written under `mode`
+/// ([`entry_mode`]), and whether the call completed.
 async fn finish(
     env: &Env<'_>,
     result: std::result::Result<Journal, HlError>,
     reason: Option<&str>,
-    changelog: bool,
+    mode: EntryMode,
 ) -> Result<bool> {
-    let mode = hlctrl_core::changelog::EntryMode::from_flag(changelog);
     let log = |j: &Journal| {
         let j = j.clone();
         async move {
@@ -601,6 +646,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             fix_references,
             preflight,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::rename::{self as lc, RenameReq};
@@ -615,7 +661,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             } else {
                 lc::rename(&ctx(&reason), req).await
             };
-            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, preflight),
+            )
+            .await
         }
         LifecycleCmd::Teardown {
             project,
@@ -625,6 +677,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             preflight,
             yes,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::teardown::{self as lc, TeardownReq};
@@ -655,7 +708,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             }
             let plan = lc::preflight(&c, req.clone()).await?;
             if preflight {
-                return finish(env, Ok(plan), reason.as_deref(), false).await;
+                return finish(env, Ok(plan), reason.as_deref(), EntryMode::SUPPRESS).await;
             }
             eprint!(
                 "{}",
@@ -677,7 +730,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 }
             }
             let r = lc::teardown(&c, req).await;
-            finish(env, r, reason.as_deref(), !no_changelog).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, false),
+            )
+            .await
         }
         LifecycleCmd::Create {
             project,
@@ -694,6 +753,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             no_health,
             preflight,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::create::{self as lc, CreateReq};
@@ -771,7 +831,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             } else {
                 lc::create(&ctx(&reason), req).await
             };
-            finish(env, r, reason.as_deref(), !no_changelog).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, false),
+            )
+            .await
         }
         LifecycleCmd::ServiceCreate {
             project,
@@ -791,6 +857,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             fragment,
             preflight,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::service as lc;
@@ -841,7 +908,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             } else {
                 lc::create(&c, req).await
             };
-            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, preflight),
+            )
+            .await
         }
         LifecycleCmd::ServiceUpdate {
             project,
@@ -869,6 +942,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             preflight,
             plan_digest,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::service as lc;
@@ -921,7 +995,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             } else {
                 lc_update::update(&c, req).await
             };
-            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, preflight),
+            )
+            .await
         }
         LifecycleCmd::ServiceRemove {
             project,
@@ -931,6 +1011,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             preflight,
             plan_digest,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::service as lc;
@@ -948,7 +1029,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             } else {
                 lc::remove(&c, req).await
             };
-            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, preflight),
+            )
+            .await
         }
         LifecycleCmd::ServiceList { project, node } => {
             let c = ctx(&None);
@@ -983,6 +1070,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             slug,
             project,
             reason,
+            changelog,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::route::{RouteAction, RouteRequest, route};
@@ -1004,7 +1092,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 },
             )
             .await;
-            finish(env, r, reason.as_deref(), !no_changelog).await
+            finish(
+                env,
+                r,
+                reason.as_deref(),
+                entry_mode(changelog, no_changelog, false),
+            )
+            .await
         }
     }
 }
@@ -1418,6 +1512,16 @@ mod tests {
         assert!(parse_service("web=x,publish=80").is_err());
         assert!(parse_service("web").is_err());
         assert!(parse_service("web=x,bogus").is_err());
+    }
+
+    /// The flags map to the tool's tri-state argument; a preflight writes
+    /// no entry whatever was asked.
+    #[test]
+    fn the_changelog_flags_are_the_tools_argument() {
+        assert_eq!(entry_mode(false, false, false), EntryMode::DEFAULT);
+        assert_eq!(entry_mode(true, false, false), EntryMode::RECORD);
+        assert_eq!(entry_mode(false, true, false), EntryMode::SUPPRESS);
+        assert_eq!(entry_mode(true, false, true), EntryMode::SUPPRESS);
     }
 
     /// The lifecycle commands end to end over a lab node: parsed from

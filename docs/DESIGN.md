@@ -402,9 +402,10 @@ What the container holds (the standing credentials of §6.5):
   `loki_unavailable`. The controller calls Loki directly over HTTP
   (typically an internal URL such as `http://loki:3100`), read-only, not
   through the node helper;
-- **policy:** the per-op `require_reason` table (`crates/hlctrl-mcp/src/policy.rs`)
-  defaults to no reason anywhere for an admin (a grant's change always needs
-  one) and is operator-configurable via
+- **policy:** the per-op `require_reason` and `changelog` table
+  (`crates/hlctrl-mcp/src/policy.rs`) defaults to no reason anywhere for an
+  admin (a grant's change always needs one) and to the built-in changelog
+  defaults (§7), and is operator-configurable via
   `server.yaml` in the state clone, with global and per-project
   overrides, validated and swapped at run time on a push (below); the same file
   holds the optional, non-secret `loki` section (Loki's URL), validated with
@@ -493,8 +494,8 @@ memory and reports a failed `server_config` step (`absent`). The built-in
 defaults are in force only when no file was ever loaded, and their absence
 is then no failure. An empty file restores the defaults on purpose. Without a
 state directory there is no copy, so a restart with the file absent starts on
-the defaults. Grants are not in this file: it holds `require_reason`, the
-`approval` section, the `shared` set and `loki`.
+the defaults. Grants are not in this file: it holds `require_reason`,
+`changelog`, the `approval` section, the `shared` set and `loki`.
 
 The server's own reads of the clone (the inventory, `server.yaml`, the changelog)
 happen under that lock; the node syncs run after it is released, since
@@ -630,8 +631,11 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
   `--node <NODE>` (all projects on that node), `--all-nodes` (all enabled nodes
   with a `docker_root`). `--include`/`--exclude` glob filters apply on top.
 - **Changelog:** `--reason` writes one changelog entry per project that
-  succeeded (as `homelab_compose`), after the run in every rendering; a failed
-  entry warns on stderr and never changes the exit status. `check` ignores it.
+  succeeded (as `homelab_compose`, with the same body), after the run in every
+  rendering; the routine `pull`, `start`, `stop`, `restart`, `rm` and `rmi`
+  write one only with `--changelog`, and `--no-changelog` writes none (§7). A
+  failed entry warns on stderr and never changes the exit status. `check`
+  ignores it.
 - **Concurrency:** `--concurrency` (global cap, default 4) and
   `--node-concurrency` (per-node cap, default 2). The scheduler always acquires
   the global semaphore before the per-node one.
@@ -745,8 +749,9 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
   `restart`, `pull`, `rebuild`, `kill`), optionally limited to named services. No
   per-container verbs, no generic passthrough — the enum is the allowlist,
-  args are bounded values. A `reason` given for any
-  operation auto-writes a changelog entry (§7).
+  args are bounded values. A `reason` given for `up`, `rebuild` or `kill`
+  auto-writes a changelog entry; the routine `start`, `stop`, `restart` and
+  `pull` write one only with `changelog: true` (§7).
 - `homelab_compose_remove` — `down`, `rm` (stopped containers) or `rmi`
   (containers, networks and all images of the project's services), split out
   from `homelab_compose` so it can carry the approval flag independently
@@ -835,8 +840,9 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   scrubs known secret values (the project's `secrets/` files, container env
   values the controller names) from the output, best-effort. When the self
   identity is configured, the server's own container is refused for a tenant
-  (`self_target`) and asks an admin's approval (§6.5). Its
-  changelog entry names the container and the program only. Grantable on a
+  (`self_target`) and asks an admin's approval (§6.5). An exec is routine:
+  its changelog entry is written only on request (`changelog: true`, §7) and
+  names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
 - `homelab_docker_copy_in` — one file the call carries (`content` or
   `content_base64`, at most 16 MiB) written into one running container resolved
@@ -856,8 +862,9 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   never`, every flag static), the project resolved through discovery by exact
   name and the service by the helper against the project's own config. The
   service definition passes the bind and capability checks of `up` first;
-  bounded, scrubbed and recorded as `homelab_docker_exec` is, the helper
-  removing a killed run's container. The server's own project is refused for
+  bounded, scrubbed and audited as `homelab_docker_exec` is, the helper
+  removing a killed run's container. Its changelog entry names the project,
+  service and program; unlike an exec it is recorded by default (§7). The server's own project is refused for
   a tenant (`self_target`) and asks an admin's approval (§6.5). Grantable on a
   project or root rule only.
 - `homelab_job_start` — the one-shot's detached form (`compose.job_start`:
@@ -1876,8 +1883,10 @@ node it meant to reach.
   (the wiki is ahead of the clone, or the file is not a changelog entry) is
   dropped, and a search can return fewer hits than asked for. The `node`,
   `tag` and `since` filters are applied by the wiki and need its schema to index
-  `nodes`, `tags` and `date`; a wiki that cannot answer a filter refuses the
-  query (`wiki` kind `bad_query`) rather than the search silently ignoring it.
+  `nodes`, `tags` and `date`, and `since` needs the wiki to take a date string
+  as a range bound (`{"date": {"gte": "YYYY-MM-DD"}}`); a wiki that cannot
+  answer a filter refuses the query (`wiki` kind `bad_query`) rather than the
+  search silently ignoring it.
   Search is a read: it writes nothing to the clone, the wiki or a node, and
   needs no push access. The wiki holds its own copy of the repo, refreshed by
   its own push webhook, so a just-landed entry is searchable after the wiki
@@ -1891,6 +1900,44 @@ node it meant to reach.
   decides which failures degrade is `degrade_reason`). The answer is marked
   `degraded` and its hits carry no `score`; every other wiki failure stays an
   error. Both callers get it, and the grant check is the same.
+- **Which changes write an entry** (`changelog::log_change`, `log_compose`,
+  `log_lifecycle`; both callers, both edges). A tool writes one entry for a
+  call under its `reason`, tagged `[area, op]`, unless the call asks for none
+  (`changelog: false`, `--no-changelog`; a grant may not), the owner's
+  `server.yaml` setting for the op is `never`, the call gave no reason (a
+  lifecycle entry needs none), or the op records only on request and the
+  call did not ask (`changelog: true`, `--changelog`). The routine ops record
+  only on request by default: docker exec and compose `stop`, `restart`,
+  `start`, `pull`, `rm` and `rmi` (`changelog::ROUTINE_OPS`, the one list).
+  Every other op records by default. `server.yaml`'s `changelog` key
+  (`record`, `on_request`, `never`) replaces the default per op and project
+  on the MCP server, for operators and grants alike, since the owner writes
+  it; the CLI reads no `server.yaml` and keeps the built-in defaults. The
+  response's `changelog` names which rule held (`suppressed`, `policy`,
+  `no reason`, `routine`). A grant still gives a reason for every change, and
+  every grant call is in the audit log whether or not it is recorded here;
+  the audit log is kept only with a state directory and is pruned by age and
+  row count, so the changelog is the long-lived record (TOOLS.md
+  §Conventions, *The automatic changelog entry*).
+- **Compose entries carry the run's outcome** as their body
+  (`hlctrl_compose::outcome::changelog_body`, on both edges): the project and
+  node, the services the run was limited to, and each container's closed
+  action value and the state the node reports afterwards; never compose's
+  output or its own words.
+- **Pruning is the admin's, on the CLI only** (`changelog::prune`, `hlctrl
+  changelog prune`). It removes *auto entries* in bulk: tags exactly
+  `[area, op]` for a pair a tool writes (`changelog::AUTO_OPS`) and no issue,
+  so a manual entry tagged any other way, and a lifecycle entry, is never
+  selected (a hand-written entry tagged exactly like an auto entry cannot be
+  told from one). The admin picks them by
+  op, the routine set, summary or body pattern, or date, rescues some by
+  pattern, reviews a dry run (the default) and lands the removal with
+  `--apply` as one commit through `land_tool_commit` (area `changes/`, built
+  on the fetched tip, never forced). It is bulk maintenance of tool-owned
+  data, like `hlctrl state sync-baselines`: there is no MCP tool, so no agent
+  or grant can delete history, and the server never deletes an entry. Git
+  history keeps every removed file (`git revert` restores them); the
+  repository does not shrink.
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
 - The changelog is controller-local: it is written after a helper session
@@ -1943,7 +1990,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |
 | `require_reason` policy | Per-op, config-file-overridable, with a precedence chain of project per-op, project default, global per-op, then global default (`policy.rs`). |
-| Changelog coupling | An optional `reason` on a write auto-logs it. |
+| Changelog coupling | A `reason` on a write auto-logs it, except the routine ops (exec and compose `stop`, `restart`, `start`, `pull`, `rm`, `rmi`), which record only on request; the owner's `server.yaml` `changelog` setting overrides either default per op and project (§7). |
 | Secret resolution | Server-resident 1Password service-account token, `op` CLI run as a subprocess. |
 | Manifest inspect | Runs on the controller (registry client), not the node. |
 | Host-key policy | accept-new (TOFU) by default, `SSH_STRICT_HOST_CHECKING=true` to harden; trust store path overridable via `SSH_KNOWN_HOSTS_FILE` (§6.6). |
@@ -1975,7 +2022,8 @@ The MCP server and the CLI are backed by one git repo, never used directly:
   - **`hlctrl_key.pub`** and **`ansible/inventory/`** — the controller's public
     key and the Ansible inventory of `packaging/` (`packaging/README.md`).
 - **`changes/`** — the changelog, written and read only through the
-  `changelog_*` tools (§7); nothing else writes entries.
+  `changelog_*` tools (§7); nothing else writes entries, and only the admin's
+  `hlctrl changelog prune` removes them (§7).
 - **`baseline/`** — the history of every compose project's baseline record,
   `baseline/<node>/<project>.json` (below). The node's own record
   (`/var/lib/hlctrl-priv/baseline/<project>.json`) stays authoritative for

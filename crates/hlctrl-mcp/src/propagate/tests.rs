@@ -414,6 +414,29 @@ async fn a_push_mixing_tool_and_config_paths_is_applied() {
     assert_eq!(p.last_apply().get(), Some(report));
 }
 
+/// A push that sets a project's `changelog` puts it in force for that
+/// project's calls, and leaves the other projects on the built-in default.
+#[tokio::test]
+async fn a_pushed_changelog_setting_is_in_force_after_the_apply() {
+    use hlctrl_core::changelog::ChangelogPolicy;
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    repo.write(
+        "server.yaml",
+        "projects:\n  scratch:\n    default:\n      changelog: never\n",
+    );
+    repo.commit("quiet the scratch project");
+    let report = p.apply("d-c1").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    let policy = p.policy.current();
+    assert_eq!(
+        policy.for_op("docker.exec", Some("scratch")).changelog,
+        Some(ChangelogPolicy::Never)
+    );
+    assert_eq!(policy.for_op("docker.exec", Some("other")).changelog, None);
+}
+
 /// A push that changed nothing since the last pull (an earlier delivery
 /// pulled it already) is applied as before: checked and the retry set run,
 /// no node synced for a diff that is empty.

@@ -977,6 +977,20 @@ mod tests {
         }
     }
 
+    /// Both snapshot requests tag their changelog entry with an op the
+    /// changelog prune counts as automatic (`changelog::AUTO_OPS`).
+    #[test]
+    fn snapshot_request_ops_are_auto_changelog_ops() {
+        let create =
+            SnapshotCreateRequest::parse(Some("tank/app"), Some("x"), None, None, None).unwrap();
+        let hold =
+            SnapshotCreateRequest::parse(None, None, Some("keep"), None, Some("tank/app@daily"))
+                .unwrap();
+        for r in [create, hold] {
+            assert!(crate::changelog::is_auto_op("zfs", r.op()), "{}", r.op());
+        }
+    }
+
     #[test]
     fn snapshot_create_request_combinations() {
         let r =

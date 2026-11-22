@@ -3587,7 +3587,8 @@ impl HomelabServer {
     }
 
     /// The changelog entry of a sanoid change, with the section before and
-    /// after; none when the request changed nothing.
+    /// after; none when the request changed nothing. `changelog` is the
+    /// call's argument ([`HomelabServer::log_change`]).
     pub(crate) async fn sanoid_changelog(
         &self,
         op: &str,
@@ -3595,13 +3596,22 @@ impl HomelabServer {
         dataset: &Dataset,
         change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
         reason: Option<&str>,
+        changelog: Option<bool>,
     ) -> serde_json::Value {
         if !change.changed {
             return serde_json::json!({"logged": false, "reason": "unchanged"});
         }
         let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
-        self.log_change("zfs", op, &auth.node, &subject, &reason.map(str::to_string))
-            .await
+        self.log_change(
+            crate::PolicyKey::global(op),
+            "zfs",
+            op,
+            &auth.node,
+            &subject,
+            &reason.map(str::to_string),
+            changelog,
+        )
+        .await
     }
 
     pub(crate) async fn dataset_rollback_of(

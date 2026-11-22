@@ -240,3 +240,122 @@ fn an_unreachable_remote_with_an_existing_clone_warns_and_proceeds() {
     // Put it back so the TempDir drop finds its directory.
     std::fs::rename(&gone, o.path()).unwrap();
 }
+
+/// `changelog prune` on the CLI's clone: a dry run reports per-op counts and
+/// writes nothing (not the clone, not the origin), `--list` writes the
+/// selected paths, `-o json` has the report's shape without the path list,
+/// and a manual entry is never selected.
+#[test]
+fn changelog_prune_dry_run_reports_and_writes_nothing() {
+    let o = origin();
+    let entry = |tags: &str, issues: &str, summary: &str| {
+        format!(
+            "---\ndate: \"2026-11-01\"\nsummary: \"{summary}\"\nnodes: [\"alpha\"]\n\
+             tags: [{tags}]\n{issues}---\n\n# {summary}\n\n`c`: sh\n"
+        )
+    };
+    for (name, text) in [
+        (
+            "2026-11-01-a.md",
+            entry("\"docker\",\"exec\"", "", "poll a"),
+        ),
+        (
+            "2026-11-01-b.md",
+            entry("\"docker\",\"exec\"", "", "poll b"),
+        ),
+        ("2026-11-01-up.md", entry("\"docker\",\"up\"", "", "deploy")),
+        (
+            "2026-11-01-m.md",
+            entry("\"docker\",\"exec\"", "issues: [369]\n", "manual"),
+        ),
+        (
+            "2026-11-01-z.md",
+            entry("\"zfs\",\"security\"", "", "zfs note"),
+        ),
+    ] {
+        std::fs::write(o.path().join("changes").join(name), text).unwrap();
+    }
+    git(o.path(), &["add", "."]);
+    git(o.path(), &["commit", "-q", "-m", "entries"]);
+    let head = |dir: &Path| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let origin_head = head(o.path());
+
+    let t = tempfile::tempdir().unwrap();
+    let r = root(t.path());
+    let list = t.path().join("selected.txt");
+    let out = hlctrl(
+        &r,
+        o.path(),
+        &[
+            "changelog",
+            "prune",
+            "--routine-ops",
+            "--title-matches",
+            ".*",
+            "--list",
+            list.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let table = stdout(&out);
+    assert!(table.contains("docker.exec         2         0"), "{table}");
+    assert!(table.contains("docker.up           1         0"), "{table}");
+    assert!(table.contains("3 auto entries selected"), "{table}");
+    assert!(table.contains("Dry run: nothing was removed."), "{table}");
+    assert_eq!(
+        std::fs::read_to_string(&list).unwrap(),
+        "changes/2026-11-01-a.md\nchanges/2026-11-01-b.md\nchanges/2026-11-01-up.md\n"
+    );
+    assert!(r.join("changes/2026-11-01-a.md").exists());
+    assert_eq!(head(o.path()), origin_head, "a dry run pushes nothing");
+    assert_eq!(head(&r), origin_head);
+
+    let out = hlctrl(
+        &r,
+        o.path(),
+        &[
+            "--output",
+            "json",
+            "changelog",
+            "prune",
+            "--op",
+            "docker.exec",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["selected"], 2);
+    assert_eq!(json["kept"], 1);
+    assert_eq!(
+        json["selected_by_op"],
+        serde_json::json!({"docker.exec": 2})
+    );
+    assert_eq!(json["kept_by_op"], serde_json::json!({"docker.up": 1}));
+    // The two manual entries and `first.md`, which has no frontmatter.
+    assert_eq!(json["ineligible"], 3);
+    assert_eq!(json["unparseable"], 1);
+    assert_eq!(json["applied"], serde_json::Value::Null);
+    assert!(json.get("selected_paths").is_none(), "{json}");
+    assert_eq!(json["sample"][0]["summary"], "poll a");
+
+    // A bad selector is refused naming its flag; none at all is refused too.
+    let out = hlctrl(
+        &r,
+        o.path(),
+        &["changelog", "prune", "--title-matches", "("],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--title-matches"), "{}", stderr(&out));
+    let out = hlctrl(&r, o.path(), &["changelog", "prune"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("selector"), "{}", stderr(&out));
+}

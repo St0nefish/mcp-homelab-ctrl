@@ -13,6 +13,7 @@
 //! `hlctrl state` and `hlctrl_core::state`.
 
 mod baseline_history;
+mod changelog_prune;
 mod changelog_search;
 mod compose_ops;
 mod dataset_destroy;
@@ -385,6 +386,8 @@ enum Cmd {
         /// for `--dry-run`) and shown as the lock holder's reason.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: node_cmds::ChangelogFlags,
     },
 
     /// Project lifecycles (`project-route`, ...): the CLI twins of the
@@ -445,6 +448,14 @@ enum Cmd {
         /// it no entry is written.
         #[arg(long, conflicts_with_all = ["check", "status"])]
         reason: Option<String>,
+        /// With `--update`: record each update in the changelog (with
+        /// `--reason`), as it is by default.
+        #[arg(long, conflicts_with_all = ["check", "status", "no_changelog"])]
+        changelog: bool,
+        /// With `--update`: write no changelog entry. Without `--reason` no
+        /// entry is written either.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        no_changelog: bool,
         /// Accepted for scripts and ignored: `--update` asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -566,9 +577,10 @@ enum Cmd {
         force_recreate: bool,
 
         /// Why; recorded in the changelog for every project the operation
-        /// succeeded on (one entry per successful project, naming its node).
-        /// Ignored by `check`,
-        /// which changes nothing.
+        /// succeeded on (one entry per successful project, naming its node);
+        /// for a routine operation (`pull`, `start`, `stop`, `restart`, `rm`,
+        /// `rmi`) only with `--changelog`. Ignored by `check`, which changes
+        /// nothing.
         #[arg(long)]
         reason: Option<String>,
 
@@ -581,6 +593,13 @@ enum Cmd {
         /// the real call would have raised.
         #[arg(long)]
         preflight: bool,
+
+        /// Record this run in the changelog (with `--reason`) even for a
+        /// routine operation: `pull`, `start`, `stop`, `restart`, `rm` and
+        /// `rmi` are recorded only with it; `up`, `down`, `rebuild` and `kill`
+        /// are recorded whenever `--reason` is given.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
 
         /// Write no changelog entry for this run. Without `--reason` no entry
         /// is written either; the CLI requires no reason.
@@ -688,6 +707,57 @@ enum ChangelogCmd {
         /// Override entry date (YYYY-MM-DD; defaults to today).
         #[arg(long)]
         date: Option<String>,
+    },
+
+    /// Bulk-remove auto-written changelog entries (maintenance; dry run by default).
+    ///
+    /// Only auto entries can be removed: those a tool wrote for a call's
+    /// `reason`, tagged exactly `[area, op]` with an op the tools record and no
+    /// issue. Manual entries (`changelog add`, `homelab_changelog_add`) tagged
+    /// any other way are never touched, whatever the selectors; one tagged
+    /// exactly like an auto entry cannot be told from it, so review --list. An
+    /// auto entry is removed when ANY selector matches it (selectors widen,
+    /// they never narrow each other), unless --keep-title or --keep-body
+    /// rescues it; at least one selector is required.
+    ///
+    /// Without --apply nothing is written: the command prints per-op counts and
+    /// a sample, and --list writes every selected path. With --apply it removes
+    /// the selected files from the changelog branch in ONE commit, built on the
+    /// freshly fetched tip (entries landed meanwhile survive) and never forced.
+    /// It deletes them from the tree, not from history: `git revert` of that
+    /// commit restores every entry. Admin-only and CLI-only: there is no MCP
+    /// tool, so no agent or grant can delete changelog history.
+    Prune {
+        /// Select entries of this op, as `<area>.<op>` (`docker.exec`,
+        /// `zfs.snapshot.create`). Repeatable.
+        #[arg(long = "op", value_name = "AREA.OP")]
+        ops: Vec<String>,
+        /// Select entries of the routine ops, the ones recorded only on request
+        /// (docker exec and compose stop, restart, start, pull, rm, rmi).
+        #[arg(long)]
+        routine_ops: bool,
+        /// Select entries whose summary matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        title_matches: Option<String>,
+        /// Select entries whose body matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        body_matches: Option<String>,
+        /// Select entries dated strictly before this day (YYYY-MM-DD).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        before: Option<String>,
+        /// Keep a selected entry whose summary matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        keep_title: Option<String>,
+        /// Keep a selected entry whose body matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        keep_body: Option<String>,
+        /// Write every selected path (`changes/<file>`, one per line) to FILE,
+        /// for review.
+        #[arg(long, value_name = "FILE")]
+        list: Option<std::path::PathBuf>,
+        /// Remove the selected entries (one commit). Without it, a dry run.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -1034,6 +1104,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             yes,
             release_holds,
             reason,
+            log,
         } => {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -1050,6 +1121,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     remediations: dataset_destroy::Remediations { release_holds },
                     json: matches!(out, OutputFormat::Json),
                     reason: reason.as_deref(),
+                    changelog: log.mode(),
                 },
             )
             .await?;
@@ -1120,6 +1192,8 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             version,
             node,
             reason,
+            changelog,
+            no_changelog,
             ..
         } => {
             let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
@@ -1132,7 +1206,17 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &hlctrl_core::helper_update::UpdateOpts::default(),
             )
             .await?;
-            privileges::log_updates(&cfg, &target, reason.as_deref(), &mut reports).await;
+            privileges::log_updates(
+                &cfg,
+                &target,
+                reason.as_deref(),
+                EntryMode::request(hlctrl_core::changelog::ChangelogRequest::from_flags(
+                    changelog,
+                    no_changelog,
+                )),
+                &mut reports,
+            )
+            .await;
             if !reports.iter().any(privileges::UpdateReport::attempted) {
                 eprintln!("privileges --update: no enabled node with a helper to update");
             }
@@ -1344,6 +1428,38 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 let result = changelog_add(&cfg, &inv, &git, params).await?;
                 emit(out, &result);
             }
+
+            ChangelogCmd::Prune {
+                ops,
+                routine_ops,
+                title_matches,
+                body_matches,
+                before,
+                keep_title,
+                keep_body,
+                list,
+                apply,
+            } => {
+                let args = hlctrl_core::changelog::prune::SelectorArgs {
+                    ops,
+                    routine_ops,
+                    title_matches,
+                    body_matches,
+                    before,
+                    keep_title,
+                    keep_body,
+                };
+                let report = changelog_prune::run(&cfg, &args, list.as_deref(), apply).await;
+                match (report, out) {
+                    (Ok(r), OutputFormat::Json) => emit(out, &r),
+                    (Ok(r), OutputFormat::Table) => print!("{}", changelog_prune::render(&r)),
+                    (Err(e), OutputFormat::Json) => {
+                        emit(out, &node_cmds::error_json(&e));
+                        return Err(Failure::body_printed(e));
+                    }
+                    (Err(e), OutputFormat::Table) => return Err(e.into()),
+                }
+            }
         },
 
         Cmd::Compose {
@@ -1365,6 +1481,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             force_recreate,
             reason,
             preflight,
+            changelog,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
@@ -1404,7 +1521,10 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 registry,
                 reason.as_deref(),
                 preflight,
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(hlctrl_core::changelog::ChangelogRequest::from_flags(
+                    changelog,
+                    no_changelog,
+                )),
             )
             .await?;
         }
@@ -1450,18 +1570,24 @@ fn check_report(
 /// against git: nothing is committed when the record did not change). A
 /// history that could not be committed is a warning on stderr as well, and
 /// `hlctrl state sync-baselines` commits it later.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's targets and results travel beside the changelog's own inputs"
+)]
 async fn record_compose_runs(
     cfg: &Config,
     inv: &Inventory,
     runner: &dyn SshRunner,
     op: ComposeOp,
+    targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
     mode: EntryMode,
 ) {
     let git = GitRepo::new(&cfg.state_root);
     let guard = tokio::sync::RwLock::new(());
-    for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason, mode).await {
+    let attempts = log_compose_runs(cfg, &git, &guard, op, targets, results, reason, mode).await;
+    for (key, outcome) in attempts {
         if let Some(error) = outcome.get("error") {
             eprintln!("warning: changelog entry for {key} not written: {error}");
         }
@@ -1505,12 +1631,24 @@ async fn record_compose_runs(
 /// result's node and the operation's name, as the MCP tool writes it. Empty
 /// when no reason was given (no entry is attempted) and for `check`, which
 /// changes nothing. A failed result gets none. Under `--no-changelog`
-/// (`EntryMode::Suppress`) each attempt is the suppressed outcome.
+/// (`EntryMode::SUPPRESS`) each attempt is the suppressed outcome; a routine
+/// operation (`hlctrl_core::changelog::ROUTINE_OPS`) without `--changelog`
+/// is the `routine` one. The CLI reads no `server.yaml`, so only the built-in
+/// defaults apply.
+///
+/// Each entry's body is [`hlctrl_compose::outcome::changelog_body`] of its
+/// result, naming the services its target (in `targets`, by key) was limited
+/// to.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's targets and results travel beside the changelog's own inputs"
+)]
 async fn log_compose_runs(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
     op: ComposeOp,
+    targets: &[hlctrl_compose::model::ComposeTarget],
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
     mode: EntryMode,
@@ -1520,12 +1658,19 @@ async fn log_compose_runs(
         return attempts;
     }
     for result in results.iter().filter(|r| r.success) {
+        let services = targets
+            .iter()
+            .find(|t| t.key == result.key)
+            .map(|t| t.services.as_slice())
+            .unwrap_or_default();
+        let body = hlctrl_compose::outcome::changelog_body(result, services);
         let outcome = hlctrl_core::changelog::log_compose(
             cfg,
             git,
             guard,
             &result.node,
             op_name(op),
+            Some(body),
             reason,
             mode,
         )
@@ -1876,6 +2021,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -1907,6 +2053,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -1938,6 +2085,7 @@ async fn run_compose_cmd(
             inv,
             runner_dyn.as_ref(),
             op,
+            &targets,
             &sched_results,
             reason,
             mode,
@@ -5381,7 +5529,17 @@ mod tests {
         ];
 
         for op in [ComposeOp::Pull, ComposeOp::Restart] {
-            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::Suppress).await;
+            record_compose_runs(
+                &cfg,
+                &inv,
+                &h,
+                op,
+                &[],
+                &results,
+                Some("x"),
+                EntryMode::SUPPRESS,
+            )
+            .await;
         }
         assert!(
             s.remote_file("baseline/box4/myapp.json").is_none(),
@@ -5393,9 +5551,10 @@ mod tests {
             &inv,
             &h,
             ComposeOp::Up,
+            &[],
             &results,
             Some("deploy"),
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert!(
@@ -5422,9 +5581,10 @@ mod tests {
             &inv,
             &h,
             ComposeOp::Rebuild,
+            &[],
             &results,
             None,
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert!(
@@ -5480,9 +5640,10 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Up,
+            &[],
             &results,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
         let keys: Vec<&str> = attempts.iter().map(|(k, _)| k.as_str()).collect();
@@ -5499,9 +5660,10 @@ mod tests {
                 &git,
                 &guard,
                 ComposeOp::Up,
+                &[],
                 &results,
                 reason,
-                EntryMode::Write,
+                EntryMode::DEFAULT,
             )
             .await;
             assert!(none.is_empty(), "{reason:?}");
@@ -5511,9 +5673,10 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Check,
+            &[],
             &results,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
         assert!(check.is_empty(), "check changes nothing");
@@ -5523,9 +5686,10 @@ mod tests {
             &git,
             &guard,
             ComposeOp::Up,
+            &[],
             &results,
             Some("why"),
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert_eq!(suppressed.len(), 2);
@@ -5534,6 +5698,66 @@ mod tests {
                 outcome,
                 &serde_json::json!({"logged": false, "reason": "suppressed"})
             );
+        }
+        // A routine operation (the same built-in set the server uses) is
+        // skipped unless asked for with `--changelog`.
+        for op in [
+            ComposeOp::Pull,
+            ComposeOp::Start,
+            ComposeOp::Stop,
+            ComposeOp::Restart,
+            ComposeOp::Rm,
+            ComposeOp::Rmi,
+        ] {
+            let routine = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &[],
+                &results,
+                Some("why"),
+                EntryMode::DEFAULT,
+            )
+            .await;
+            assert_eq!(routine.len(), 2, "{op:?}");
+            for (_, outcome) in &routine {
+                assert_eq!(
+                    outcome,
+                    &serde_json::json!({"logged": false, "reason": "routine"}),
+                    "{op:?}"
+                );
+            }
+            let asked = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &[],
+                &results,
+                Some("why"),
+                EntryMode::RECORD,
+            )
+            .await;
+            for (_, outcome) in &asked {
+                assert!(outcome.get("error").is_some(), "{op:?}: {outcome}");
+            }
+        }
+        for op in [ComposeOp::Down, ComposeOp::Rebuild, ComposeOp::Kill] {
+            let recorded = log_compose_runs(
+                &cfg,
+                &git,
+                &guard,
+                op,
+                &[],
+                &results,
+                Some("why"),
+                EntryMode::DEFAULT,
+            )
+            .await;
+            for (_, outcome) in &recorded {
+                assert!(outcome.get("error").is_some(), "{op:?}: {outcome}");
+            }
         }
     }
 
@@ -5597,6 +5821,92 @@ mod tests {
                 ..
             }
         ));
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "restart",
+            "myapp",
+            "--reason",
+            "x",
+            "--changelog",
+        ])
+        .expect("parses");
+        assert!(matches!(
+            cli.command,
+            Cmd::Compose {
+                changelog: true,
+                no_changelog: false,
+                ..
+            }
+        ));
+        // The two flags conflict.
+        let err = Cli::try_parse_from([
+            "hlctrl",
+            "compose",
+            "restart",
+            "myapp",
+            "--changelog",
+            "--no-changelog",
+        ])
+        .expect_err("conflicting flags");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// `privileges --update`, `dataset-destroy` and the lifecycle commands
+    /// take `--changelog` and `--no-changelog`, in conflict; `privileges`
+    /// refuses them beside `--check` and `--status`.
+    #[test]
+    fn the_changelog_flags_parse_and_conflict() {
+        let ok: &[&[&str]] = &[
+            &["privileges", "--update", "--reason", "r", "--changelog"],
+            &["privileges", "--update", "--no-changelog"],
+            &["dataset-destroy", "tank/app", "--no-changelog"],
+            &[
+                "project-route",
+                "add",
+                "--node",
+                "n",
+                "--slug",
+                "s",
+                "--changelog",
+            ],
+            &["project-teardown", "media", "--node", "n", "--no-changelog"],
+            &["service-remove", "media", "web", "--changelog"],
+        ];
+        for args in ok {
+            let mut argv = vec!["hlctrl"];
+            argv.extend_from_slice(args);
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{args:?}");
+        }
+        let conflicting: &[&[&str]] = &[
+            &["privileges", "--update"],
+            &["dataset-destroy", "tank/app"],
+            &["project-route", "add", "--node", "n", "--slug", "s"],
+            &["project-create", "media", "--node", "n"],
+            &["project-rename", "media", "--node", "n", "--to", "m"],
+            &["project-teardown", "media", "--node", "n"],
+            &["service-create", "media", "--service", "web=nginx"],
+            &["service-update", "media", "web"],
+            &["service-remove", "media", "web"],
+        ];
+        for args in conflicting {
+            let mut argv = vec!["hlctrl"];
+            argv.extend_from_slice(args);
+            argv.extend(["--changelog", "--no-changelog"]);
+            let err = Cli::try_parse_from(&argv).expect_err("conflicting flags");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+        for flag in ["--changelog", "--no-changelog"] {
+            for mode in ["--check", "--status"] {
+                let err = Cli::try_parse_from(["hlctrl", "privileges", mode, flag])
+                    .expect_err("not with --check or --status");
+                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
+        }
     }
 
     /// #229: `compose kill` takes `--signal` by its plain name only; a kill

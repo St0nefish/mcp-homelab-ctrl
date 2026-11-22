@@ -28,6 +28,7 @@
 
 mod frontmatter;
 pub mod mdfix;
+pub mod prune;
 pub mod search;
 mod slug;
 pub mod validate;
@@ -296,29 +297,254 @@ async fn land_entry(
 // log_change
 // ---------------------------------------------------------------------------
 
-/// Whether a tool's change is written to the changelog: a tool's
-/// `changelog: false` (`--no-changelog` on the CLI) suppresses the entry for
-/// one call, for a change too small to record (a comment, a doc line) or one
-/// the caller records itself in a single summary entry. The `reason` is still
-/// required where the policy requires it, and still names the lock holder and
-/// the audit record.
+/// The changelog operations that are **routine**: recorded only on request.
+///
+/// Each is an `(area, op)` tag pair as the writers tag the entry ([`log_change`],
+/// [`log_compose`]): `docker exec`, and the compose verbs that start, stop or
+/// fetch what a project already defines (`stop`, `restart`, `start`, `pull`,
+/// `rm`, `rmi`). A call to one of them writes an entry only when it asks for
+/// one ([`ChangelogRequest::Record`]: a tool's `changelog: true`, the CLI's
+/// `--changelog`) or the owner's policy says `record` ([`ChangelogPolicy`]).
+/// Every other operation is recorded by default.
+///
+/// This is the one definition: both ingress paths and the changelog prune read
+/// it through [`is_routine`].
+pub const ROUTINE_OPS: &[(&str, &str)] = &[
+    ("docker", "exec"),
+    ("docker", "stop"),
+    ("docker", "restart"),
+    ("docker", "start"),
+    ("docker", "pull"),
+    ("docker", "rm"),
+    ("docker", "rmi"),
+];
+
+/// Whether the entry tagged `[area, op]` is a routine one ([`ROUTINE_OPS`]),
+/// recorded only on request.
+pub fn is_routine(area: &str, op: &str) -> bool {
+    ROUTINE_OPS.iter().any(|&(a, o)| a == area && o == op)
+}
+
+/// Every `(area, op)` tag pair an automatic writer gives an entry: the
+/// entries [`log_change`] and [`log_compose`] write for a tool's `reason`,
+/// on either ingress path. Each writer tags its entry with exactly these two
+/// tags and no issue; an entry that looks like that is an **auto entry**, the
+/// only kind `hlctrl changelog prune` ([`prune`]) may remove. Every other entry
+/// (one written with `homelab_changelog_add` / `hlctrl changelog add`) is a
+/// manual one and never pruned.
+///
+/// A writer that adds an op adds its pair here; the writers' tests check
+/// theirs against [`is_auto_op`] (the compose verbs, the exec sites, the
+/// snapshot requests).
+///
+/// Left out on purpose: the project lifecycle entries ([`log_lifecycle`],
+/// tags `["project", <op>]`). There is one per create, route, rename or
+/// teardown, and its body (the run id and the step table) is the record of
+/// what the run did, so it is meaningful history, not noise.
+pub const AUTO_OPS: &[(&str, &str)] = &[
+    // `log_compose`: the compose verbs that write an entry (not `check` or
+    // `standards`).
+    ("docker", "up"),
+    ("docker", "down"),
+    ("docker", "pull"),
+    ("docker", "start"),
+    ("docker", "restart"),
+    ("docker", "stop"),
+    ("docker", "rebuild"),
+    ("docker", "rm"),
+    ("docker", "rmi"),
+    ("docker", "kill"),
+    // `node_ops`: exec, the compose one-shot, jobs, copy-in.
+    ("docker", "exec"),
+    ("docker", "compose_run"),
+    ("docker", "job"),
+    ("docker", "job_remove"),
+    ("docker", "copy_in"),
+    ("docker", "image.prune"),
+    ("docker", "volume.remove"),
+    // The file and secret tools.
+    ("files", "file.edit"),
+    ("files", "file.write"),
+    ("files", "file.attrs"),
+    ("files", "file.remove"),
+    ("files", "file.rename"),
+    ("files", "dir.create"),
+    ("files", "dir.remove"),
+    ("files", "dir.remove_tree"),
+    ("files", "secret.set"),
+    ("files", "secret.generate"),
+    ("files", "secret.copy"),
+    ("files", "secret.wire"),
+    ("files", "secret.delete"),
+    // A retired op: no writer emits it now, but earlier releases' redacted
+    // file tools did, and their entries are auto entries like the rest.
+    ("files", "file.externalize_secret"),
+    // ZFS datasets, snapshots and sanoid.
+    ("zfs", "dataset.create"),
+    ("zfs", "dataset.destroy"),
+    ("zfs", "dataset.set"),
+    ("zfs", "dataset.inherit"),
+    ("zfs", "dataset.share"),
+    ("zfs", "dataset.rollback"),
+    ("zfs", "snapshot.create"),
+    ("zfs", "snapshot.hold"),
+    ("zfs", "snapshot.release"),
+    ("zfs", "snapshot.destroy"),
+    ("zfs", "sanoid.set"),
+    ("zfs", "sanoid.remove"),
+    // btrfs subvolumes and snapshots.
+    ("btrfs", "dataset.create"),
+    ("btrfs", "dataset.destroy"),
+    ("btrfs", "snapshot.create"),
+    ("btrfs", "snapshot.destroy"),
+    // The helper's self-update and the compose baseline.
+    ("helper", "update"),
+    ("baseline", "set"),
+    ("baseline", "add"),
+    ("baseline", "remove"),
+];
+
+/// Whether `[area, op]` is a tag pair an automatic writer produces
+/// ([`AUTO_OPS`]).
+pub fn is_auto_op(area: &str, op: &str) -> bool {
+    AUTO_OPS.iter().any(|&(a, o)| a == area && o == op)
+}
+
+/// What one call asked of the changelog: a tool's tri-state `changelog`
+/// argument, the CLI's `--changelog` / `--no-changelog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EntryMode {
-    /// Write an entry when a reason was given.
+pub enum ChangelogRequest {
+    /// Nothing asked (the argument omitted, neither flag given): the
+    /// operation's default decides. That is to record, unless the operation is
+    /// [routine](ROUTINE_OPS) or the owner's [`ChangelogPolicy`] says otherwise.
     #[default]
-    Write,
-    /// Write no entry; the outcome is `{"logged": false, "reason": "suppressed"}`.
+    Default,
+    /// `changelog: true` / `--changelog`: record the entry even for a routine
+    /// operation. A reason is still needed, and a `never` policy still wins.
+    Record,
+    /// `changelog: false` / `--no-changelog`: write no entry, for a change too
+    /// small to record (a comment, a doc line) or one the caller records itself
+    /// in a single summary entry. The `reason` is still required where the
+    /// policy requires it, and still names the lock holder and the audit
+    /// record. A grant may not ask for it (the MCP server refuses the call).
     Suppress,
 }
 
-impl EntryMode {
-    /// The mode a tool's `changelog` flag asks for.
-    pub fn from_flag(changelog: bool) -> Self {
-        if changelog {
-            Self::Write
-        } else {
-            Self::Suppress
+impl ChangelogRequest {
+    /// The request of a tool's tri-state `changelog` argument: omitted is
+    /// [`Default`](Self::Default), `true` [`Record`](Self::Record), `false`
+    /// [`Suppress`](Self::Suppress).
+    pub fn from_arg(changelog: Option<bool>) -> Self {
+        match changelog {
+            None => Self::Default,
+            Some(true) => Self::Record,
+            Some(false) => Self::Suppress,
         }
+    }
+
+    /// The request of the CLI's two flags, `--changelog` (`record`) and
+    /// `--no-changelog` (`suppress`), which clap declares in conflict; were
+    /// both set anyway, the suppression wins.
+    pub fn from_flags(record: bool, suppress: bool) -> Self {
+        match (record, suppress) {
+            (_, true) => Self::Suppress,
+            (true, false) => Self::Record,
+            (false, false) => Self::Default,
+        }
+    }
+}
+
+/// The owner's changelog setting for an operation: `server.yaml`'s
+/// `changelog:` key (`hlctrl-mcp`'s `policy`), resolved per operation and
+/// project. It replaces the built-in default ([`ROUTINE_OPS`]) and applies to
+/// every caller of the MCP server; the CLI reads no `server.yaml` and keeps the
+/// built-in defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangelogPolicy {
+    /// Record by default, a routine operation included.
+    Record,
+    /// Record only when the call asks ([`ChangelogRequest::Record`]).
+    OnRequest,
+    /// Record nothing, even when the call asks: the outcome is
+    /// `{"logged": false, "reason": "policy"}`.
+    Never,
+}
+
+/// Whether a call's change is written to the changelog: what the call asked
+/// ([`ChangelogRequest`]) and the owner's setting for the operation, if any
+/// ([`ChangelogPolicy`]; `None` is the built-in default). The writers
+/// ([`log_change`], [`log_compose`], [`log_lifecycle`]) decide from it and the
+/// entry's tags; see [`log_change`] for the outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntryMode {
+    /// What the call asked.
+    pub request: ChangelogRequest,
+    /// The owner's setting for the operation; `None` on the CLI, and on the
+    /// MCP server where `server.yaml` sets none.
+    pub policy: Option<ChangelogPolicy>,
+}
+
+impl EntryMode {
+    /// Nothing asked, no policy: the built-in default.
+    pub const DEFAULT: Self = Self::request(ChangelogRequest::Default);
+    /// Record the entry, routine or not (under no policy).
+    pub const RECORD: Self = Self::request(ChangelogRequest::Record);
+    /// Write no entry.
+    pub const SUPPRESS: Self = Self::request(ChangelogRequest::Suppress);
+
+    /// `request`, under no policy.
+    pub const fn request(request: ChangelogRequest) -> Self {
+        Self {
+            request,
+            policy: None,
+        }
+    }
+
+    /// The mode of a tool's tri-state `changelog` argument
+    /// ([`ChangelogRequest::from_arg`]), under no policy.
+    pub fn from_arg(changelog: Option<bool>) -> Self {
+        Self::request(ChangelogRequest::from_arg(changelog))
+    }
+
+    /// This mode under the owner's `policy` for the operation.
+    pub fn with_policy(self, policy: Option<ChangelogPolicy>) -> Self {
+        Self { policy, ..self }
+    }
+
+    /// Why no entry is written for an entry tagged `[area, op]` with
+    /// `reason`, or `None` when one is. In order: a suppression (`suppressed`),
+    /// a `never` policy (`policy`, which even a request to record does not
+    /// override), no reason (`no reason`), then an operation that records only
+    /// on request (built in for a [routine](ROUTINE_OPS) one, or an
+    /// `on_request` policy) that was not asked to (`routine`). A `record`
+    /// policy makes a routine operation record by default.
+    ///
+    /// `needs_reason` is false for a writer that records without one
+    /// ([`log_lifecycle`]).
+    fn skip(
+        self,
+        area: &str,
+        op: &str,
+        reason: Option<&str>,
+        needs_reason: bool,
+    ) -> Option<&'static str> {
+        if self.request == ChangelogRequest::Suppress {
+            return Some("suppressed");
+        }
+        if self.policy == Some(ChangelogPolicy::Never) {
+            return Some("policy");
+        }
+        if needs_reason && reason.is_none_or(|r| r.trim().is_empty()) {
+            return Some("no reason");
+        }
+        let on_request = match self.policy {
+            Some(ChangelogPolicy::Record) => false,
+            // `Never` returned above.
+            Some(ChangelogPolicy::OnRequest | ChangelogPolicy::Never) => true,
+            None => is_routine(area, op),
+        };
+        (on_request && self.request == ChangelogRequest::Default).then_some("routine")
     }
 }
 
@@ -342,10 +568,18 @@ pub struct ChangeRecord<'a> {
 /// changelog under the `area` and `op` tags, when a reason was given: the
 /// entry both ingress paths write for a tool's `reason`.
 ///
-/// Returns `{"logged": true, "file"}`; `{"logged": false, "reason":
-/// "suppressed"}` when `mode` is [`EntryMode::Suppress`]; `{"logged": false,
-/// "reason": "no reason"}` for a missing or blank reason; `{"logged": false,
-/// "error"}` when the entry could not be written. **Never fails the change it records**: the
+/// Returns `{"logged": true, "file"}`, or `{"logged": false, "reason"}` when
+/// `mode` writes none, the first that applies of:
+///
+/// - `"suppressed"`: the call asked for no entry ([`ChangelogRequest::Suppress`]);
+/// - `"policy"`: the owner's policy for the operation is
+///   [`ChangelogPolicy::Never`], even when the call asked to record;
+/// - `"no reason"`: a missing or blank reason;
+/// - `"routine"`: the operation records only on request (a [routine](ROUTINE_OPS)
+///   one under no policy, or any under [`ChangelogPolicy::OnRequest`]) and the
+///   call did not ask ([`ChangelogRequest::Default`]).
+///
+/// `{"logged": false, "error"}` when the entry could not be written. **Never fails the change it records**: the
 /// change already happened, and reporting a failure would invite a retry that
 /// changes twice.
 ///
@@ -383,25 +617,33 @@ pub async fn log_change(
 /// Record a `docker compose` operation `op` (`up`, `pull`, `rm`) on `node` in
 /// the changelog under the tags `docker` and `op`, when a reason was given:
 /// the entry both ingress paths write for a compose call's `reason`. The
-/// summary is the reason; there is no body.
+/// summary is the reason; the body is `body`, which both edges build with
+/// `hlctrl_compose::outcome::changelog_body` (the project, node, services and
+/// each container's outcome).
 ///
 /// Same return shape and guarantee as [`log_change`]: **never fails the
 /// operation it records**. The caller invokes it only after the operation
 /// succeeded.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the entry's parts (node, op, body) travel beside the changelog's own inputs"
+)]
 pub async fn log_compose(
     cfg: &Config,
     git: &GitRepo,
     guard: &tokio::sync::RwLock<()>,
     node: &str,
     op: &str,
+    body: Option<String>,
     reason: Option<&str>,
     mode: EntryMode,
 ) -> serde_json::Value {
-    record_reason(cfg, git, guard, reason, mode, node, ["docker", op], None).await
+    record_reason(cfg, git, guard, reason, mode, node, ["docker", op], body).await
 }
 
 /// The entry both [`log_change`] and [`log_compose`] write: `reason` as the
-/// summary, one node, the given tags. Nothing under [`EntryMode::Suppress`].
+/// summary, one node, the given tags. Nothing when `mode` skips it
+/// ([`EntryMode`]; the outcomes are [`log_change`]'s).
 #[allow(
     clippy::too_many_arguments,
     reason = "the two entry points pass their parts through unchanged"
@@ -418,10 +660,11 @@ async fn record_reason(
 ) -> serde_json::Value {
     use serde_json::json;
 
-    if mode == EntryMode::Suppress {
-        return json!({"logged": false, "reason": "suppressed"});
+    if let Some(skip) = mode.skip(tags[0], tags[1], reason, true) {
+        return json!({"logged": false, "reason": skip});
     }
-    let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
+    // `skip` answered "no reason" for a missing one already.
+    let Some(reason) = reason else {
         return json!({"logged": false, "reason": "no reason"});
     };
     let _guard = guard.write().await;
@@ -448,11 +691,14 @@ async fn record_reason(
 
 /// The one entry of a project lifecycle call (`homelab_project_*`,
 /// `hlctrl project-*`): written whatever the outcome and even without a
-/// `reason` (a teardown is always recorded), tags `[project, <op>]`, summary
+/// `reason` (a teardown is recorded unless `mode` withholds it), tags `[project, <op>]`, summary
 /// `<op> <project> on <node>: <outcome>` (with the reason when given), and
 /// a body holding the run id, the steps as a table and what is left for the
-/// owner. The sub-steps write none of their own. `EntryMode::Suppress`
-/// writes nothing. Same guarantee as [`log_change`]: never fails the call.
+/// owner. The sub-steps write none of their own. `mode` decides as for
+/// [`log_change`], except that no reason is needed: a suppression
+/// (`suppressed`), a `never` policy (`policy`) and an `on_request` policy the
+/// call did not ask to override (`routine`) write nothing; no lifecycle
+/// operation is routine. Same guarantee as [`log_change`]: never fails the call.
 pub async fn log_lifecycle(
     cfg: &Config,
     git: &GitRepo,
@@ -462,8 +708,8 @@ pub async fn log_lifecycle(
     mode: EntryMode,
 ) -> serde_json::Value {
     use serde_json::json;
-    if mode == EntryMode::Suppress {
-        return json!({"logged": false, "reason": "suppressed"});
+    if let Some(skip) = mode.skip("project", journal.lifecycle.op(), reason, false) {
+        return json!({"logged": false, "reason": skip});
     }
     let _guard = guard.write().await;
     let inv = match Inventory::load(&cfg.inventory_path()) {
@@ -801,7 +1047,7 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::Write).await;
+            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::DEFAULT).await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
@@ -814,7 +1060,7 @@ mod tests {
             &guard,
             EDIT_RECORD,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
         assert_eq!(v["logged"], false);
@@ -827,24 +1073,212 @@ mod tests {
         let git = GitRepo::new(&cfg.state_root);
         let guard = tokio::sync::RwLock::new(());
         for reason in [None, Some(""), Some("  \n")] {
-            let v = log_compose(&cfg, &git, &guard, "box4", "pull", reason, EntryMode::Write).await;
+            let v = log_compose(
+                &cfg,
+                &git,
+                &guard,
+                "box4",
+                "pull",
+                None,
+                reason,
+                EntryMode::DEFAULT,
+            )
+            .await;
             assert_eq!(
                 v,
                 serde_json::json!({"logged": false, "reason": "no reason"})
             );
         }
+        // `pull` is routine: with a reason it is skipped unless asked for,
+        // and attempted (here: reported as an error) when asked for. `up` is
+        // attempted by default.
         let v = log_compose(
             &cfg,
             &git,
             &guard,
             "box4",
             "pull",
+            None,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
-        assert_eq!(v["logged"], false);
-        assert!(v.get("error").is_some(), "{v}");
+        assert_eq!(v, serde_json::json!({"logged": false, "reason": "routine"}));
+        for (op, mode) in [("pull", EntryMode::RECORD), ("up", EntryMode::DEFAULT)] {
+            let v = log_compose(&cfg, &git, &guard, "box4", op, None, Some("why"), mode).await;
+            assert_eq!(v["logged"], false, "{op}");
+            assert!(v.get("error").is_some(), "{op}: {v}");
+        }
+    }
+
+    /// The routine set is the on-request operations, keyed by their tags,
+    /// and nothing else.
+    #[test]
+    fn routine_ops_are_exec_and_the_compose_verbs_that_change_no_definition() {
+        for op in ["exec", "stop", "restart", "start", "pull", "rm", "rmi"] {
+            assert!(is_routine("docker", op), "{op}");
+        }
+        for (area, op) in [
+            ("docker", "up"),
+            ("docker", "down"),
+            ("docker", "rebuild"),
+            ("docker", "kill"),
+            ("docker", "compose_run"),
+            ("docker", "job"),
+            ("docker", "copy_in"),
+            ("files", "file.edit"),
+            ("files", "exec"),
+            ("project", "teardown"),
+        ] {
+            assert!(!is_routine(area, op), "{area} {op}");
+        }
+    }
+
+    /// What decides an entry, in order: a suppression, a `never` policy (over
+    /// a request to record, and before a missing reason), a missing reason,
+    /// then an on-request operation not asked to record.
+    #[test]
+    fn entry_mode_decides_in_order() {
+        use ChangelogPolicy::{Never, OnRequest, Record as PRecord};
+        use ChangelogRequest::{Default as Def, Record, Suppress};
+        let mode = |request, policy| EntryMode { request, policy };
+        let why = Some("why");
+        let cases: &[(EntryMode, &str, Option<&str>, Option<&str>)] = &[
+            // (mode, op, reason, outcome)
+            (mode(Suppress, Some(Never)), "up", None, Some("suppressed")),
+            (
+                mode(Suppress, Some(PRecord)),
+                "exec",
+                why,
+                Some("suppressed"),
+            ),
+            (mode(Record, Some(Never)), "exec", why, Some("policy")),
+            (mode(Def, Some(Never)), "up", None, Some("policy")),
+            (mode(Record, None), "exec", None, Some("no reason")),
+            (mode(Def, None), "exec", Some(" "), Some("no reason")),
+            (mode(Def, None), "exec", why, Some("routine")),
+            (mode(Record, None), "exec", why, None),
+            (mode(Def, Some(PRecord)), "exec", why, None),
+            (mode(Def, Some(OnRequest)), "up", why, Some("routine")),
+            (mode(Record, Some(OnRequest)), "up", why, None),
+            (mode(Def, None), "up", why, None),
+        ];
+        for &(m, op, reason, want) in cases {
+            assert_eq!(
+                m.skip("docker", op, reason, true),
+                want,
+                "{m:?} {op} {reason:?}"
+            );
+        }
+        // A lifecycle entry needs no reason, and no lifecycle op is routine.
+        assert_eq!(
+            EntryMode::DEFAULT.skip("project", "teardown", None, false),
+            None
+        );
+        assert_eq!(
+            EntryMode::DEFAULT
+                .with_policy(Some(OnRequest))
+                .skip("project", "teardown", None, false),
+            Some("routine")
+        );
+    }
+
+    #[test]
+    fn requests_from_the_argument_and_the_flags() {
+        assert_eq!(ChangelogRequest::from_arg(None), ChangelogRequest::Default);
+        assert_eq!(
+            ChangelogRequest::from_arg(Some(true)),
+            ChangelogRequest::Record
+        );
+        assert_eq!(
+            ChangelogRequest::from_arg(Some(false)),
+            ChangelogRequest::Suppress
+        );
+        assert_eq!(
+            ChangelogRequest::from_flags(false, false),
+            ChangelogRequest::Default
+        );
+        assert_eq!(
+            ChangelogRequest::from_flags(true, false),
+            ChangelogRequest::Record
+        );
+        assert_eq!(
+            ChangelogRequest::from_flags(false, true),
+            ChangelogRequest::Suppress
+        );
+        assert_eq!(
+            ChangelogRequest::from_flags(true, true),
+            ChangelogRequest::Suppress
+        );
+        assert_eq!(EntryMode::from_arg(Some(true)), EntryMode::RECORD);
+        let p: ChangelogPolicy = serde_json::from_str("\"on_request\"").unwrap();
+        assert_eq!(p, ChangelogPolicy::OnRequest);
+    }
+
+    /// A routine operation asked to record lands its entry; one a `never`
+    /// policy covers writes nothing even when asked, and a `record` policy
+    /// records a routine operation not asked to.
+    #[tokio::test]
+    async fn a_requested_routine_entry_lands_and_a_never_policy_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        std::fs::create_dir_all(cfg.inventory_path().parent().unwrap()).unwrap();
+        std::fs::write(cfg.inventory_path(), INV_YAML).unwrap();
+        let git = GitRepo::new(&work);
+        let guard = tokio::sync::RwLock::new(());
+        let exec = ChangeRecord {
+            area: "docker",
+            op: "exec",
+            node: "box4",
+            subject: "app-web-1: sh",
+        };
+        let head = || {
+            std::process::Command::new("git")
+                .args(["--git-dir", bare.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let before = head();
+        let never = EntryMode::RECORD.with_policy(Some(ChangelogPolicy::Never));
+        let v = log_change(&cfg, &git, &guard, exec, Some("rotate"), never).await;
+        assert_eq!(v, serde_json::json!({"logged": false, "reason": "policy"}));
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("deploy"),
+            never,
+        )
+        .await;
+        assert_eq!(v, serde_json::json!({"logged": false, "reason": "policy"}));
+        let v = log_change(&cfg, &git, &guard, exec, Some("look"), EntryMode::DEFAULT).await;
+        assert_eq!(v, serde_json::json!({"logged": false, "reason": "routine"}));
+        assert_eq!(head(), before, "nothing pushed");
+
+        let v = log_change(&cfg, &git, &guard, exec, Some("rotate"), EntryMode::RECORD).await;
+        assert_eq!(v["logged"], true, "{v}");
+        let parsed = frontmatter::parse(&read_landed(&bare, v["file"].as_str().unwrap())).unwrap();
+        assert_eq!(parsed.tags, vec!["docker", "exec"]);
+        assert_eq!(parsed.summary, "rotate");
+
+        let record = EntryMode::DEFAULT.with_policy(Some(ChangelogPolicy::Record));
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "restart",
+            None,
+            Some("bounce"),
+            record,
+        )
+        .await;
+        assert_eq!(v["logged"], true, "{v}");
     }
 
     /// A suppressed entry is never attempted, with or without a reason, and
@@ -868,7 +1302,7 @@ mod tests {
         let before = head();
         let want = serde_json::json!({"logged": false, "reason": "suppressed"});
         for reason in [None, Some("comment typo")] {
-            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::Suppress).await;
+            let v = log_change(&cfg, &git, &guard, EDIT_RECORD, reason, EntryMode::SUPPRESS).await;
             assert_eq!(v, want);
             let v = log_compose(
                 &cfg,
@@ -876,15 +1310,14 @@ mod tests {
                 &guard,
                 "box4",
                 "up",
+                None,
                 reason,
-                EntryMode::Suppress,
+                EntryMode::SUPPRESS,
             )
             .await;
             assert_eq!(v, want);
         }
         assert_eq!(head(), before, "nothing pushed");
-        assert_eq!(EntryMode::from_flag(false), EntryMode::Suppress);
-        assert_eq!(EntryMode::from_flag(true), EntryMode::Write);
     }
 
     // ── Inventory fixture ────────────────────────────────────────────────────
@@ -1479,7 +1912,9 @@ nodes:
     }
 
     /// `log_compose` lands an entry whose summary is the reason, tagged
-    /// `docker` and the operation, for the node, with no body.
+    /// `docker` and the operation, for the node, with the body it is given (the
+    /// shape `hlctrl_compose::outcome::changelog_body` builds), or none. `rmi`
+    /// is routine, so the call asks to record it.
     #[tokio::test]
     async fn log_compose_lands_an_entry_tagged_docker_and_the_op() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1496,8 +1931,9 @@ nodes:
             &guard,
             "box4",
             "rmi",
+            Some(BODY.to_string()),
             Some("drop old images"),
-            EntryMode::Write,
+            EntryMode::RECORD,
         )
         .await;
         assert_eq!(v["logged"], true, "{v}");
@@ -1507,8 +1943,29 @@ nodes:
         assert_eq!(parsed.nodes, vec!["box4"]);
         assert_eq!(parsed.tags, vec!["docker", "rmi"]);
         assert!(parsed.issues.is_empty());
+        assert_eq!(parsed.body.as_deref().map(str::trim), Some(BODY.trim()));
+
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("deploy"),
+            EntryMode::DEFAULT,
+        )
+        .await;
+        assert_eq!(v["logged"], true, "{v}");
+        let parsed = frontmatter::parse(&read_landed(&bare, v["file"].as_str().unwrap())).unwrap();
         assert!(parsed.body.as_deref().is_none_or(|b| b.trim().is_empty()));
     }
+
+    /// A compose entry's body as `hlctrl_compose::outcome::changelog_body`
+    /// writes it.
+    const BODY: &str = "Project `myapp` on `box4`.\n\nServices: `web`.\n\n\
+        | container | service | action | state |\n|---|---|---|---|\n\
+        | `myapp-web-1` | `web` | removed | gone |\n";
 
     /// The regression test for the data-loss bug: uncommitted work in the
     /// checkout that `state_root` points at must survive `changelog_add`

@@ -701,9 +701,18 @@ name, judged here.
   longer has the path, `null` when the re-stat itself failed (the removal still
   succeeded). A path that is somehow still there is `verify_failed`, not a
   result. Both callers get the same field, and `hlctrl file-remove` prints it.
-- Pass `reason` where the tool accepts it; it is recorded in the changelog.
-  - **admin:** a reason is optional unless the server's policy asks for one.
-  - **tenant:** every change needs a non-empty `reason` (`reason_required`).
+- Pass `reason` where the tool accepts it; the changelog entry is written under it.
+  An exec (`homelab_docker_exec`) and the compose `stop`, `restart`, `start`, `pull`,
+  `rm` and `rmi` are routine: they are recorded only when you pass `changelog: true`,
+  so pass it for an exec or restart that changes something. The owner's server policy
+  can make an op or a project record by default, only on request, or never; the result's
+  `changelog` says which rule held (`routine`, `policy`, `no reason`, `suppressed`).
+  - **admin:** a reason is optional unless the server's policy asks for one, and
+    without one nothing is recorded. `changelog: false` skips the entry of a change too
+    small to record.
+  - **tenant:** every change needs a non-empty `reason` (`reason_required`). You may
+    pass `changelog: true`; `changelog: false` is refused (`invalid_input`). A call the
+    changelog does not record is still in the server's audit log.
 
 ## compose-operations
 
@@ -1461,7 +1470,7 @@ document that explains it.
 | `verify_failed` | A removal reported success and the state read back from the node afterwards found the target still there. `data` names the target (`path`, `name`, `key` or `snapshot`) and carries `exists: true`. Nothing was retried. The same code covers a copy into a container that did not read back (`data.what` is `upload`): `exists` says whether anything is at the path, and no changelog entry was written. | Re-read the target (`homelab_file_list`, `homelab_secret_list`, the snapshot listing) and report what you found; do not assume the removal happened. The pre-removal snapshot it would have named still stands. For `upload`, read the file in the container (`homelab_docker_exec` with `cat`) before deciding what to send again. | Same. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. | Same. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
-| `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
+| `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one (it is the changelog summary; a routine op is recorded only with `changelog: true`). | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
 | `approval_required` | The call needs the user's approval and is held; nothing ran. `data` has `approval_id` and `summary`. It is also the answer when an approval prompt in your session went unanswered and your session lists `homelab_approve`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
 | `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. A `timeout` or `failed` is final unless your session lists `homelab_approve`: there the call is held instead and the answer is `approval_required`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |

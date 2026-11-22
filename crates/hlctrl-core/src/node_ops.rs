@@ -1042,7 +1042,7 @@ pub fn job_response_body(
 /// failed call that [`job_may_have_run`] is still recorded, its subject
 /// suffixed `(outcome unknown: the call failed)`, and its error returned
 /// unchanged. A started job is recorded and answered with
-/// [`job_response_body`].
+/// [`job_response_body`]. Both entries are written under `mode`.
 ///
 /// # Errors
 ///
@@ -1082,7 +1082,7 @@ pub async fn run_recorded_job(
                         subject: &subject,
                     },
                     reason,
-                    crate::changelog::EntryMode::Write,
+                    mode,
                 )
                 .await;
             }
@@ -2273,11 +2273,17 @@ pub fn exec_response_body(
 /// [`compose_oneshot`]). A failed call that [`exec_may_have_run`] is still
 /// recorded, its subject suffixed `(outcome unknown: the call failed)`, and
 /// its error returned unchanged. A completed call is recorded and answered
-/// with [`exec_response_body`].
+/// with [`exec_response_body`]. Both entries are written under `mode`: an `exec` is
+/// [routine](crate::changelog::ROUTINE_OPS), recorded only on request; a
+/// one-shot (`compose_run`) is recorded by default.
 ///
 /// # Errors
 ///
 /// Whatever `run` returns, as it is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the changelog's own inputs (reason, entry mode) travel beside the call's"
+)]
 pub async fn run_recorded_exec(
     cfg: &crate::config::Config,
     git: &crate::git::GitRepo,
@@ -2285,6 +2291,7 @@ pub async fn run_recorded_exec(
     site: ExecSite<'_>,
     argv: &[String],
     reason: Option<&str>,
+    mode: crate::changelog::EntryMode,
     run: impl std::future::Future<Output = Result<CommandResult>>,
 ) -> Result<serde_json::Value> {
     let subject = exec_changelog_subject(site, argv);
@@ -2301,28 +2308,13 @@ pub async fn run_recorded_exec(
             // failed mid-run): record it, outcome unknown.
             if exec_may_have_run(&e) {
                 let subject = format!("{subject} (outcome unknown: the call failed)");
-                crate::changelog::log_change(
-                    cfg,
-                    git,
-                    guard,
-                    record(&subject),
-                    reason,
-                    crate::changelog::EntryMode::Write,
-                )
-                .await;
+                crate::changelog::log_change(cfg, git, guard, record(&subject), reason, mode).await;
             }
             return Err(e);
         }
     };
-    let changelog = crate::changelog::log_change(
-        cfg,
-        git,
-        guard,
-        record(&subject),
-        reason,
-        crate::changelog::EntryMode::Write,
-    )
-    .await;
+    let changelog =
+        crate::changelog::log_change(cfg, git, guard, record(&subject), reason, mode).await;
     Ok(exec_response_body(site, &out, changelog))
 }
 
@@ -2892,6 +2884,23 @@ mod tests {
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
     }
 
+    /// Every exec site tags its changelog entry with an op the changelog
+    /// prune counts as automatic (`changelog::AUTO_OPS`).
+    #[test]
+    fn exec_site_ops_are_auto_changelog_ops() {
+        let m = matched();
+        for site in [
+            ExecSite::Container(&m),
+            ExecSite::Oneshot {
+                project: &m,
+                service: "migrate",
+            },
+        ] {
+            let op = site.changelog_op();
+            assert!(crate::changelog::is_auto_op("docker", op), "{op}");
+        }
+    }
+
     /// The changelog names the program only; one that would break the
     /// entry's code span is withheld.
     #[test]
@@ -3079,6 +3088,7 @@ mod tests {
             ExecSite::Container(&matched()),
             &argv,
             Some("look around"),
+            crate::changelog::EntryMode::RECORD,
             async { Ok(result(false, true)) },
         )
         .await
@@ -3089,6 +3099,24 @@ mod tests {
         assert_eq!(body["changelog"]["logged"], false);
         assert!(body["changelog"].get("error").is_some(), "{body}");
 
+        // An exec is routine: not asked to record, it writes nothing.
+        let body = run_recorded_exec(
+            &cfg,
+            &git,
+            &guard,
+            ExecSite::Container(&matched()),
+            &argv,
+            Some("look around"),
+            crate::changelog::EntryMode::DEFAULT,
+            async { Ok(result(false, false)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body["changelog"],
+            serde_json::json!({"logged": false, "reason": "routine"})
+        );
+
         let e = run_recorded_exec(
             &cfg,
             &git,
@@ -3096,6 +3124,7 @@ mod tests {
             ExecSite::Container(&matched()),
             &argv,
             None,
+            crate::changelog::EntryMode::RECORD,
             async {
                 Err(HlError::Denied {
                     message: "no".into(),
@@ -4879,7 +4908,7 @@ mod tests {
             &git,
             &guard,
             Some("rotate the token"),
-            crate::changelog::EntryMode::Write,
+            crate::changelog::EntryMode::DEFAULT,
             docker_copy_in(
                 &h,
                 &inv(),
@@ -4930,7 +4959,7 @@ mod tests {
             &git,
             &guard,
             Some("rotate the token"),
-            crate::changelog::EntryMode::Write,
+            crate::changelog::EntryMode::DEFAULT,
             docker_copy_in(
                 &h,
                 &inv(),

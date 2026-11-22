@@ -254,11 +254,13 @@ pub async fn update_nodes(
 /// the entry `homelab_helper_update` writes (area `helper`, op `update`, the
 /// subject of [`NodeUpdate::changelog_subject`]), one node after another.
 /// Without a reason no entry is written (`{"logged": false, "reason": "no
-/// reason"}`); a changelog failure never fails the update.
+/// reason"}`); a changelog failure never fails the update. `mode` is the
+/// command's `--changelog` / `--no-changelog`.
 pub async fn log_updates(
     cfg: &Config,
     target: &HelperVersion,
     reason: Option<&str>,
+    mode: EntryMode,
     reports: &mut [UpdateReport],
 ) {
     let git = GitRepo::new(&cfg.state_root);
@@ -282,7 +284,7 @@ pub async fn log_updates(
                     subject: &subject,
                 },
                 reason,
-                EntryMode::Write,
+                mode,
             )
             .await,
         );
@@ -819,6 +821,7 @@ mod tests {
             &Config::with_state_root(dir.path()),
             &target,
             Some("r"),
+            EntryMode::DEFAULT,
             &mut reports,
         )
         .await;
@@ -889,14 +892,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::with_state_root(dir.path());
         let mut reports = run().await.expect("runs");
-        log_updates(&cfg, &target, None, &mut reports).await;
+        log_updates(&cfg, &target, None, EntryMode::DEFAULT, &mut reports).await;
         assert_eq!(
             reports[0].changelog,
             Some(json!({"logged": false, "reason": "no reason"}))
         );
         fake.with_helper_version("0.1.0");
         let mut reports = run().await.expect("runs");
-        log_updates(&cfg, &target, Some("roll out"), &mut reports).await;
+        log_updates(
+            &cfg,
+            &target,
+            Some("roll out"),
+            EntryMode::DEFAULT,
+            &mut reports,
+        )
+        .await;
         // The state root is not a git checkout, so the entry cannot land;
         // what matters is that it was attempted and is in the body.
         let value = update_json("admin", &target, &reports);

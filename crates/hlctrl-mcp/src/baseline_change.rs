@@ -72,12 +72,13 @@ impl Change {
 
 /// Where a baseline tool's call lands: the name that locates the project
 /// (a project, service or container name, as `homelab_compose_baseline`
-/// takes it), the node when the name exists on more than one, and the
-/// call's reason.
+/// takes it), the node when the name exists on more than one, the call's
+/// reason and its `changelog` argument.
 pub(crate) struct Call<'a> {
     pub locator: &'a str,
     pub node: Option<&'a str>,
     pub reason: Option<&'a str>,
+    pub changelog: Option<bool>,
 }
 
 /// The compose service and item of an add or a remove, from the tool's
@@ -170,7 +171,18 @@ impl HomelabServer {
         };
         let reason = call.reason.map(str::to_string);
         let logged = self
-            .log_change("baseline", change.tag(), &m.node, &subject, &reason)
+            .log_change(
+                crate::PolicyKey {
+                    op,
+                    project: Some(&m.project),
+                },
+                "baseline",
+                change.tag(),
+                &m.node,
+                &subject,
+                &reason,
+                call.changelog,
+            )
             .await;
         let mut out = body(&done, !done.changes.is_empty(), Some(logged));
         // The change is made; its history is best effort (`history` says
