@@ -1,5 +1,6 @@
-//! The server policy, `server.yaml`: the per-operation `require_reason`
-//! policy, the optional `loki` section ([The `loki` section](#the-loki-section))
+//! The server policy, `server.yaml`: the per-operation `require_reason` and
+//! `changelog` policy ([The `changelog` key](#the-changelog-key)), the
+//! optional `loki` section ([The `loki` section](#the-loki-section))
 //! and the `shared` set ([The `shared` section](#the-shared-section)).
 //!
 //! Generalizes the hardcoded compose-only `require_reason` check in
@@ -36,6 +37,9 @@
 //!   hlctrl-mcp:
 //!     default:
 //!       require_reason: true
+//!   scratch:
+//!     default:
+//!       changelog: never
 //! ```
 //!
 //! The server reads it at startup and again after every push whose digest
@@ -61,6 +65,29 @@
 //! file is `PolicyConfig::defaults()`: no op requires a reason. An unrecognized key at any level — including a
 //! stale `auth_policy` or a typo such as `require_resaon` — is a parse error,
 //! so a bad file never replaces the policy in force.
+//!
+//! # The `changelog` key
+//!
+//! Every level that takes `require_reason` also takes `changelog:`, the
+//! owner's setting for whether a call's change is written to the changelog
+//! ([`hlctrl_core::changelog::ChangelogPolicy`]):
+//!
+//! - `record`: record by default, a routine operation included;
+//! - `on_request`: record only when the call passes `changelog: true`;
+//! - `never`: record nothing, even with `changelog: true` (the outcome is
+//!   `{"logged": false, "reason": "policy"}`).
+//!
+//! Unset at every level, the built-in default holds: the routine operations
+//! (`hlctrl_core::changelog::ROUTINE_OPS`: `docker exec` and compose `stop`,
+//! `restart`, `start`, `pull`, `rm`, `rmi`) record on request, every other one
+//! by default. It resolves through the same four levels as `require_reason`
+//! ([Precedence](#precedence)), on the same op key and resolved project.
+//!
+//! It applies to every caller alike, admin (operator) and tenant (grant): the
+//! owner sets it, so a `never` is not a grant hiding its own changes, and the
+//! audit log still records the call. A call's own `changelog: false` stays
+//! operator-only. It is read by this server only: the `hlctrl` CLI reads no
+//! `server.yaml` and keeps the built-in defaults.
 //!
 //! # The `loki` section
 //!
@@ -170,8 +197,8 @@
 //!
 //! # Precedence
 //!
-//! `require_reason` resolution walks a four-level chain and stops at the
-//! first level that sets it:
+//! `require_reason` resolution (and, separately, `changelog` resolution)
+//! walks a four-level chain and stops at the first level that sets it:
 //!
 //! 1. `projects[<project>].ops[<op>]` — per-project, per-op override.
 //! 2. `projects[<project>].default` — per-project default (applies to every
@@ -200,6 +227,8 @@
 //! Every op defaults to `require_reason: false`, for every caller:
 //! `server.yaml` opts an op or a project in. A grant's change needs a
 //! `reason` whatever this policy says (`main.rs` `grant_reason_missing`).
+//! No op has a `changelog` setting by default (the built-in routine set
+//! decides, [The `changelog` key](#the-changelog-key)).
 //! `homelab_changelog_add`'s `reason` is a mandatory schema field of its
 //! own, not gated through this mechanism.
 
@@ -212,6 +241,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use hlctrl_core::changelog::ChangelogPolicy;
 use hlctrl_core::loki::LokiSection;
 use hlctrl_priv::proto::role::AllowanceFields;
 use serde::{Deserialize, Serialize};
@@ -228,10 +258,14 @@ pub const SERVER_CONFIG_PATH: &str = hlctrl_core::config::SERVER_CONFIG_FILE;
 // ---------------------------------------------------------------------------
 
 /// The resolved policy for one operation call: whether a `reason` argument is
-/// required.
+/// required, and the owner's changelog setting for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpPolicy {
     pub require_reason: bool,
+    /// The `changelog:` setting ([The `changelog` key](#the-changelog-key));
+    /// `None` when no level sets one, and the built-in default
+    /// ([`hlctrl_core::changelog::ROUTINE_OPS`]) decides.
+    pub changelog: Option<ChangelogPolicy>,
 }
 
 /// A partial policy override: a field left `None` falls through to the next
@@ -241,6 +275,7 @@ pub struct OpPolicy {
 #[serde(default, deny_unknown_fields)]
 struct OpOverride {
     require_reason: Option<bool>,
+    changelog: Option<ChangelogPolicy>,
 }
 
 impl OpOverride {
@@ -249,6 +284,7 @@ impl OpOverride {
     fn merged_with(self, other: OpOverride) -> OpOverride {
         OpOverride {
             require_reason: other.require_reason.or(self.require_reason),
+            changelog: other.changelog.or(self.changelog),
         }
     }
 }
@@ -828,6 +864,7 @@ impl PolicyConfig {
         PolicyConfig {
             default: OpPolicy {
                 require_reason: false,
+                changelog: None,
             },
             ops: HashMap::new(),
             projects: HashMap::new(),
@@ -880,6 +917,7 @@ impl PolicyConfig {
                 .default
                 .require_reason
                 .unwrap_or(base.default.require_reason),
+            changelog: raw.default.changelog.or(base.default.changelog),
         };
 
         let mut ops = base.ops;
@@ -950,9 +988,11 @@ impl PolicyConfig {
     /// Resolve the effective policy for `op` (see the module doc for the
     /// op-key scheme), optionally scoped to `project`.
     ///
-    /// `require_reason` resolves via the four-level precedence chain
-    /// documented on the module. An unknown `op` key, or `project` with no
-    /// matching entry, simply falls through — this never panics.
+    /// `require_reason` and `changelog` each resolve via the four-level
+    /// precedence chain documented on the module, independently: a level that
+    /// sets one and not the other passes the other on. An unknown `op` key, or
+    /// `project` with no matching entry, simply falls through — this never
+    /// panics.
     pub fn for_op(&self, op: &str, project: Option<&str>) -> OpPolicy {
         let project_policy = project.and_then(|p| self.projects.get(p));
 
@@ -962,8 +1002,17 @@ impl PolicyConfig {
             .or_else(|| project_policy.and_then(|proj| proj.default.require_reason))
             .or_else(|| self.ops.get(op).and_then(|o| o.require_reason))
             .unwrap_or(self.default.require_reason);
+        let changelog = project_policy
+            .and_then(|proj| proj.ops.get(op))
+            .and_then(|o| o.changelog)
+            .or_else(|| project_policy.and_then(|proj| proj.default.changelog))
+            .or_else(|| self.ops.get(op).and_then(|o| o.changelog))
+            .or(self.default.changelog);
 
-        OpPolicy { require_reason }
+        OpPolicy {
+            require_reason,
+            changelog,
+        }
     }
 }
 
@@ -1057,7 +1106,8 @@ mod tests {
         assert_eq!(
             cfg.for_op("file.attrs", None),
             OpPolicy {
-                require_reason: false
+                require_reason: false,
+                changelog: None,
             }
         );
     }
@@ -1248,6 +1298,76 @@ mod tests {
         // compose.up's own require_reason stays true regardless (already
         // true in the global per-op table, untouched by any override here).
         assert!(cfg.for_op("compose.up", None).require_reason);
+    }
+
+    /// `changelog` resolves through the same four levels as
+    /// `require_reason`, independently of it, and a bad value is a parse
+    /// error.
+    #[test]
+    fn changelog_resolution() {
+        use ChangelogPolicy::{Never, OnRequest, Record};
+        let cfg = PolicyConfig::from_yaml(
+            r#"
+            default:
+              changelog: on_request
+            ops:
+              docker.exec:
+                changelog: record
+              file.write:
+                require_reason: true
+            projects:
+              quiet:
+                default:
+                  changelog: never
+                ops:
+                  compose.up:
+                    changelog: record
+              loud:
+                ops:
+                  docker.exec:
+                    require_reason: true
+            "#,
+        )
+        .expect("valid config");
+
+        assert_eq!(cfg.for_op("file.edit", None).changelog, Some(OnRequest));
+        assert_eq!(cfg.for_op("docker.exec", None).changelog, Some(Record));
+        // A level that sets only require_reason passes changelog on.
+        assert_eq!(cfg.for_op("file.write", None).changelog, Some(OnRequest));
+        assert_eq!(
+            cfg.for_op("docker.exec", Some("loud")).changelog,
+            Some(Record)
+        );
+        // The project default beats the global per-op setting; the
+        // project's own per-op setting beats both.
+        assert_eq!(
+            cfg.for_op("docker.exec", Some("quiet")).changelog,
+            Some(Never)
+        );
+        assert_eq!(
+            cfg.for_op("compose.up", Some("quiet")).changelog,
+            Some(Record)
+        );
+        // Nothing set anywhere: the built-in default decides.
+        assert_eq!(
+            PolicyConfig::defaults()
+                .for_op("docker.exec", None)
+                .changelog,
+            None
+        );
+        let cfg = PolicyConfig::from_yaml("ops: {compose.up: {require_reason: true}}").unwrap();
+        assert_eq!(cfg.for_op("compose.up", None).changelog, None);
+
+        for bad in [
+            "default: {changelog: always}",
+            "ops: {docker.exec: {changelog: true}}",
+            "projects: {p: {default: {changelog: on-request}}}",
+        ] {
+            assert!(
+                matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
+                "{bad:?} must not parse"
+            );
+        }
     }
 
     /// Malformed YAML, and a well-formed file whose value has the wrong

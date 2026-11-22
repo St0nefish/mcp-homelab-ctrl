@@ -170,7 +170,17 @@ impl HomelabServer {
         };
         let reason = call.reason.map(str::to_string);
         let logged = self
-            .log_change("baseline", change.tag(), &m.node, &subject, &reason)
+            .log_change(
+                crate::PolicyKey {
+                    op,
+                    project: Some(&m.project),
+                },
+                "baseline",
+                change.tag(),
+                &m.node,
+                &subject,
+                &reason,
+            )
             .await;
         let mut out = body(&done, !done.changes.is_empty(), Some(logged));
         // The change is made; its history is best effort (`history` says

@@ -308,12 +308,13 @@ impl HomelabServer {
 
     /// The one changelog entry of a lifecycle call: written for a journal
     /// that completed or stopped part-way; a refusal before anything ran
-    /// writes none.
+    /// writes none. `mode` is the call's `entry_mode` on the key it was gated
+    /// on.
     pub(crate) async fn log_lifecycle(
         &self,
         journal: &hlctrl_core::lifecycle::Journal,
         reason: Option<&str>,
-        changelog: bool,
+        mode: hlctrl_core::changelog::EntryMode,
     ) -> serde_json::Value {
         hlctrl_core::changelog::log_lifecycle(
             &self.cfg,
@@ -321,7 +322,7 @@ impl HomelabServer {
             &self.state_guard,
             journal,
             reason,
-            hlctrl_core::changelog::EntryMode::from_flag(changelog),
+            mode,
         )
         .await
     }
@@ -332,17 +333,17 @@ impl HomelabServer {
         &self,
         result: Result<hlctrl_core::lifecycle::Journal, HlError>,
         reason: Option<&str>,
-        changelog: bool,
+        mode: hlctrl_core::changelog::EntryMode,
     ) -> rmcp::Json<crate::ToolOutput> {
         match result {
             Ok(mut j) => {
                 if j.outcome != hlctrl_core::lifecycle::Outcome::Planned {
-                    j.changelog = self.log_lifecycle(&j, reason, changelog).await;
+                    j.changelog = self.log_lifecycle(&j, reason, mode).await;
                 }
                 rmcp::Json(crate::ToolOutput::ok(j.to_value()))
             }
             Err(HlError::Lifecycle(mut l)) => {
-                l.journal.changelog = self.log_lifecycle(&l.journal, reason, changelog).await;
+                l.journal.changelog = self.log_lifecycle(&l.journal, reason, mode).await;
                 rmcp::Json(crate::ToolOutput::err(&HlError::Lifecycle(l)))
             }
             Err(e) => rmcp::Json(crate::ToolOutput::err(&e)),

@@ -463,49 +463,68 @@ impl HomelabServer {
     /// and reporting it as a failure would invite a retry that writes twice.
     /// Secret content, and the reference it came from, are never recorded —
     /// only that a secret at a path was set.
+    ///
+    /// `mode` is the call's [`entry_mode`](Self::entry_mode), on the key
+    /// the call was gated on.
     async fn log_file_change(
         &self,
         op: &str,
         node: &str,
         path: &str,
         reason: &Option<String>,
-        changelog: bool,
+        mode: hlctrl_core::changelog::EntryMode,
     ) -> Value {
-        self.log_change_as(
-            "files",
-            op,
-            node,
-            path,
-            reason,
-            hlctrl_core::changelog::EntryMode::from_flag(changelog),
-        )
-        .await
+        self.log_change_as("files", op, node, path, reason, mode)
+            .await
+    }
+
+    /// [`entry_mode`](Self::entry_mode) of a file call on `resolved`: the
+    /// file ops' policy key is their changelog tag `op`, and the project the
+    /// key names is the one the path resolved to (as `file_targets` gates it).
+    fn file_entry_mode(
+        &self,
+        op: &str,
+        resolved: &ResolvedFile,
+        changelog: Option<bool>,
+    ) -> hlctrl_core::changelog::EntryMode {
+        let project = resolved.project.as_ref().map(|p| p.as_str());
+        self.entry_mode(PolicyKey { op, project }, changelog)
     }
 
     /// Record a change to `subject` (a file path, a dataset) in the changelog
-    /// under the `area` and `op` tags when a reason was given. Never fails the
-    /// change it records; see [`log_file_change`](Self::log_file_change).
+    /// under the `area` and `op` tags when a reason was given, for a tool that
+    /// takes no `changelog` argument: the operation's default under the
+    /// owner's setting for `key` ([`entry_mode`](Self::entry_mode)). Never
+    /// fails the change it records; see [`log_file_change`](Self::log_file_change).
     async fn log_change(
         &self,
+        key: PolicyKey<'_>,
         area: &str,
         op: &str,
         node: &str,
         subject: &str,
         reason: &Option<String>,
     ) -> Value {
-        self.log_change_as(
-            area,
-            op,
-            node,
-            subject,
-            reason,
-            hlctrl_core::changelog::EntryMode::DEFAULT,
-        )
-        .await
+        let mode = self.entry_mode(key, None);
+        self.log_change_as(area, op, node, subject, reason, mode)
+            .await
     }
 
-    /// [`log_change`](Self::log_change) under `mode`: a tool's
-    /// `changelog: false` suppresses the entry.
+    /// Whether a call gated on `key` writes its changelog entry: its tri-state
+    /// `changelog` argument ([`hlctrl_core::changelog::ChangelogRequest::from_arg`])
+    /// under server.yaml's `changelog` setting for the key
+    /// ([`policy::OpPolicy::changelog`]), which binds every caller.
+    fn entry_mode(
+        &self,
+        key: PolicyKey<'_>,
+        changelog: Option<bool>,
+    ) -> hlctrl_core::changelog::EntryMode {
+        let policy = self.policy.current().for_op(key.op, key.project).changelog;
+        hlctrl_core::changelog::EntryMode::from_arg(changelog).with_policy(policy)
+    }
+
+    /// [`log_change`](Self::log_change) under `mode`
+    /// ([`entry_mode`](Self::entry_mode)).
     async fn log_change_as(
         &self,
         area: &str,
@@ -581,6 +600,24 @@ impl HomelabServer {
 // ---------------------------------------------------------------------------
 // Error helper
 // ---------------------------------------------------------------------------
+
+/// What server.yaml's per-op settings are looked up by for one call
+/// ([`policy::PolicyConfig::for_op`]): the op key the call was gated on
+/// (`TOOL_OPS`, which may differ from the changelog entry's tags) and the
+/// project it resolved to, if any. The same key as the call's
+/// `enforce_policy`.
+#[derive(Debug, Clone, Copy)]
+struct PolicyKey<'a> {
+    op: &'a str,
+    project: Option<&'a str>,
+}
+
+impl<'a> PolicyKey<'a> {
+    /// A key with no project.
+    fn global(op: &'a str) -> Self {
+        Self { op, project: None }
+    }
+}
 
 /// The body of a completed remove or rename: `node`, the `subject` fields
 /// (`path`, or `from` and `to`), the snapshot taken first, the stat of what
@@ -1097,13 +1134,17 @@ struct FileEditParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1166,13 +1207,17 @@ struct FileWriteParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1204,13 +1249,17 @@ struct FileAttrsParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1297,9 +1346,13 @@ struct ProjectRouteParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// A create's route.
@@ -1349,9 +1402,13 @@ struct ProjectCreateParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1400,9 +1457,13 @@ struct ServiceCreateParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1472,9 +1533,13 @@ struct ServiceUpdateParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1502,9 +1567,13 @@ struct ServiceRemoveParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1542,9 +1611,13 @@ struct ProjectTeardownParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1565,9 +1638,13 @@ struct ProjectRenameParams {
     /// Why — recorded in the changelog entry the call always writes.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry; default `true`.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Omitted: write the entry the call always writes, unless server.yaml's
+    /// `changelog` setting for the operation is `on_request` (then only with
+    /// `true`) or `never`. `true`: write it; a `never` setting still wins
+    /// (`"policy"`). `false`: write none (operators only: a grant's call with
+    /// `false` is refused).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 fn fix_all() -> Vec<String> {
@@ -1627,13 +1704,17 @@ struct SecretSetParams {
     /// Why — recorded in the changelog when supplied. The value never is.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1683,13 +1764,17 @@ struct SecretGenerateParams {
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1722,13 +1807,17 @@ struct SecretWireParams {
     /// Why — recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1759,13 +1848,17 @@ struct SecretDeleteParams {
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1798,13 +1891,17 @@ struct SecretCopyParams {
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// How a generated secret's bytes are written.
@@ -2016,13 +2113,17 @@ struct FileRemoveParams {
     /// preflight never logs.
     #[serde(default)]
     preflight: bool,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2050,13 +2151,17 @@ struct FileRenameParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2409,9 +2514,18 @@ struct DockerExecParams {
     #[serde(default)]
     max_output_bytes: Option<u32>,
     /// Why. Required where server.yaml's require_reason asks for one (for a
-    /// grant, always); recorded in the changelog.
+    /// grant, always); recorded in the changelog when the call is.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this exec is written to the changelog. Omitted: not recorded,
+    /// an exec being a routine operation (the response's `changelog` is
+    /// `{"logged": false, "reason": "routine"}`), unless server.yaml's
+    /// `changelog` setting for `docker.exec` says `record`. `true`: record it
+    /// under `reason` (pass it for a command that changes something). `false`:
+    /// write none; operators only, a grant's call with `false` is refused. An
+    /// owner's `changelog: never` writes none even with `true` (`"policy"`).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// The file one `homelab_docker_copy_in` call writes: `content` or
@@ -2462,13 +2576,16 @@ struct DockerCopyInParams {
     /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the audit record. Operators only: a grant's call with
-    /// `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// Unknown fields are refused, not ignored: a caller passing `env`,
@@ -2511,6 +2628,15 @@ struct ComposeRunParams {
     /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this run is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for `compose.oneshot` says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); operators only, a grant's
+    /// call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// `homelab_job_start`: the same shape as [`ComposeRunParams`] without the
@@ -2547,13 +2673,16 @@ struct JobStartParams {
     /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this job (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the audit record. Operators only: a grant's call with
-    /// `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this job is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// `homelab_job_status`: a read of the project's job containers, so it takes
@@ -2596,11 +2725,16 @@ struct JobRemoveParams {
     /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this removal (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. Operators only: a grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this removal is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 use hlctrl_core::node_ops::exec_cut_argv;
@@ -2772,8 +2906,8 @@ struct ComposeParams {
     /// `up`/`rebuild` only: `--force-recreate` (`force_recreate_for` validated it).
     force_recreate: bool,
     reason: Option<String>,
-    /// Write the changelog entry (`changelog: false` suppresses it).
-    changelog: bool,
+    /// The call's tri-state `changelog` argument (omitted: the operation's default).
+    changelog: Option<bool>,
 }
 
 /// Parameters for the `homelab_compose` write tool.
@@ -2822,13 +2956,18 @@ struct ComposeLifecycleParams {
     /// (for a grant, always).
     #[serde(default)]
     reason: Option<String>,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default under server.yaml's `changelog` setting for it. Built in,
+    /// `up`, `rebuild` and `kill` are recorded when a `reason` is given, and
+    /// the routine `pull`, `start`, `stop` and `restart` are not (the
+    /// response's `changelog` is `{"logged": false, "reason": "routine"}`).
+    /// `true`: record it. `false`: write none (`"suppressed"`); `reason` is
+    /// still required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused. An owner's `changelog: never` writes none even with
+    /// `true` (`"policy"`).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// Parameters for the `homelab_compose_remove` write tool.
@@ -2868,13 +3007,17 @@ struct ComposeRemoveParams {
     /// preflight never logs.
     #[serde(default)]
     preflight: bool,
-    /// `false` writes no changelog entry for this call (the response's
-    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
-    /// `true`. `reason` is still required where the policy requires one, and
-    /// still names the lock holder and the audit record. Operators only: a
-    /// grant's call with `false` is refused.
-    #[serde(default = "default_true")]
-    changelog: bool,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default under server.yaml's `changelog` setting for it. Built in,
+    /// `down` is recorded when a `reason` is given, and the routine `rm` and
+    /// `rmi` are not (the response's `changelog` is `{"logged": false,
+    /// "reason": "routine"}`). `true`: record it. `false`: write none
+    /// (`"suppressed"`); `reason` is still required where the policy requires
+    /// one, and still names the lock holder and the audit record. Operators
+    /// only: a grant's call with `false` is refused. An owner's `changelog:
+    /// never` writes none even with `true` (`"policy"`).
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// The policy key for a compose operation, e.g. `compose.up`.
@@ -3444,7 +3587,14 @@ impl HomelabServer {
                 // The destroy already happened: a changelog failure is
                 // reported in the response, never as a failed destroy.
                 let changelog = self
-                    .log_change("zfs", "dataset.destroy", &node, &out.dataset, &p.reason)
+                    .log_change(
+                        PolicyKey::global(OP),
+                        "zfs",
+                        "dataset.destroy",
+                        &node,
+                        &out.dataset,
+                        &p.reason,
+                    )
                     .await;
                 let mut body = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
                 if let Value::Object(m) = &mut body {
@@ -3790,7 +3940,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("file.edit", &resolved, p.changelog),
             )
             .await;
         let mut body = change.to_edit_value(changelog);
@@ -3917,7 +4067,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("file.write", &resolved, p.changelog),
             )
             .await;
         let mut body = change.to_value(changelog);
@@ -3993,7 +4143,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("file.attrs", &resolved, p.changelog),
             )
             .await;
         Json(ToolOutput::ok(change.to_value(changelog)))
@@ -4094,6 +4244,13 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let mode = self.entry_mode(
+            PolicyKey {
+                op: OP,
+                project: Some(&project.0.project),
+            },
+            p.changelog,
+        );
         let req = SecretWrite {
             name: &p.name,
             key: key.as_ref(),
@@ -4117,7 +4274,7 @@ impl HomelabServer {
                 &written.result.node,
                 &written.changelog_subject(),
                 &p.reason,
-                p.changelog,
+                mode,
             )
             .await;
         Json(ToolOutput::ok(written.to_value(changelog)))
@@ -4198,6 +4355,13 @@ impl HomelabServer {
                 .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let mode = self.entry_mode(
+                PolicyKey {
+                    op: OP,
+                    project: Some(&project.0.project),
+                },
+                p.changelog,
+            );
             let req = GenerateRequest {
                 target,
                 bytes,
@@ -4212,7 +4376,7 @@ impl HomelabServer {
                     &written.result.node,
                     &written.changelog_subject(),
                     &p.reason,
-                    p.changelog,
+                    mode,
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -4275,6 +4439,14 @@ impl HomelabServer {
             for side in [&source, &dest] {
                 self.enforce_policy(OP, Some(&side.0.project), p.reason.as_deref())?;
             }
+            // The entry records the destination's change.
+            let mode = self.entry_mode(
+                PolicyKey {
+                    op: OP,
+                    project: Some(&dest.0.project),
+                },
+                p.changelog,
+            );
             let req = CopyRequest {
                 from,
                 to,
@@ -4288,7 +4460,7 @@ impl HomelabServer {
                     &written.result.node,
                     &written.changelog_subject(),
                     &p.reason,
-                    p.changelog,
+                    mode,
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -4339,6 +4511,13 @@ impl HomelabServer {
                 Ok::<_, HlError>((inv, project))
             })
             .await?;
+            let mode = self.entry_mode(
+                PolicyKey {
+                    op: OP,
+                    project: Some(&project.0.project),
+                },
+                p.changelog,
+            );
             let judge = approval::content::WriteJudge::new(self, &principal, TOOL, OP);
             let shared = self.report_shared(&project.0.node);
             let policy = self.policy.current();
@@ -4365,7 +4544,7 @@ impl HomelabServer {
                         &wired.resolved.node,
                         &wired.changelog_subject(),
                         &p.reason,
-                        p.changelog,
+                        mode,
                     )
                     .await
                 }
@@ -4429,6 +4608,13 @@ impl HomelabServer {
                     Ok((inv, project))
                 })
                 .await?;
+            let mode = self.entry_mode(
+                PolicyKey {
+                    op: OP,
+                    project: Some(&project.0.project),
+                },
+                p.changelog,
+            );
             let req = DeleteRequest {
                 name: &p.name,
                 key: key.as_ref(),
@@ -4441,7 +4627,7 @@ impl HomelabServer {
                     &deleted.result.node,
                     &deleted.changelog_subject(),
                     &p.reason,
-                    p.changelog,
+                    mode,
                 )
                 .await;
             Ok(deleted.to_value(changelog))
@@ -4673,7 +4859,13 @@ impl HomelabServer {
             let holder = write_holder(HolderTool::Mcp, OP, p.reason.as_deref());
             let (change, size) = self.remove_dir_tree_of(&inv, &resolved, holder).await?;
             let changelog = self
-                .log_file_change(OP, &resolved.node, &resolved.path, &p.reason, p.changelog)
+                .log_file_change(
+                    OP,
+                    &resolved.node,
+                    &resolved.path,
+                    &p.reason,
+                    self.file_entry_mode(OP, &resolved, p.changelog),
+                )
                 .await;
             Ok(change_json(
                 &resolved.node,
@@ -4723,7 +4915,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("file.remove", &resolved, p.changelog),
             )
             .await;
         Json(ToolOutput::ok(change_json(
@@ -4779,7 +4971,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("dir.create", &resolved, p.changelog),
             )
             .await
         } else {
@@ -4823,7 +5015,7 @@ impl HomelabServer {
                 &resolved.node,
                 &resolved.path,
                 &p.reason,
-                p.changelog,
+                self.file_entry_mode("dir.remove", &resolved, p.changelog),
             )
             .await;
         Json(ToolOutput::ok(change_json(
@@ -4885,7 +5077,13 @@ impl HomelabServer {
         };
         let subject = format!("{} -> {}", from.path, to.path);
         let changelog = self
-            .log_file_change("file.rename", &from.node, &subject, &p.reason, p.changelog)
+            .log_file_change(
+                "file.rename",
+                &from.node,
+                &subject,
+                &p.reason,
+                self.file_entry_mode("file.rename", &from, p.changelog),
+            )
             .await;
         Json(ToolOutput::ok(change_json(
             &from.node,
@@ -4983,7 +5181,14 @@ impl HomelabServer {
         };
         let name = auth.req.dataset.to_string();
         let changelog = self
-            .log_change("zfs", "dataset.create", &auth.node, &name, &p.reason)
+            .log_change(
+                PolicyKey::global(OP),
+                "zfs",
+                "dataset.create",
+                &auth.node,
+                &name,
+                &p.reason,
+            )
             .await;
         Json(ToolOutput::ok(node_body(&auth.node, &out, Some(changelog))))
     }
@@ -5081,7 +5286,14 @@ impl HomelabServer {
                 }
             };
             let changelog = self
-                .log_change("zfs", op, &auth.node, &subject, &p.reason)
+                .log_change(
+                    PolicyKey::global(op),
+                    "zfs",
+                    op,
+                    &auth.node,
+                    &subject,
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -5113,7 +5325,14 @@ impl HomelabServer {
                 .await?;
             let out = self.dataset_share_of(&auth).await?;
             let changelog = self
-                .log_change("zfs", OP, &auth.node, &auth.name.to_string(), &p.reason)
+                .log_change(
+                    PolicyKey::global(OP),
+                    "zfs",
+                    OP,
+                    &auth.node,
+                    &auth.name.to_string(),
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -5309,7 +5528,14 @@ impl HomelabServer {
                 destroy_later = p.destroy_later, "homelab_dataset_rollback: rolling back");
             let out = self.dataset_rollback_of(&auth, p.destroy_later).await?;
             let changelog = self
-                .log_change("zfs", OP, &auth.node, &auth.snapshot.to_string(), &p.reason)
+                .log_change(
+                    PolicyKey::global(OP),
+                    "zfs",
+                    OP,
+                    &auth.node,
+                    &auth.snapshot.to_string(),
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -5391,7 +5617,14 @@ impl HomelabServer {
                                 return Err(e);
                             };
                             let changelog = self
-                                .log_change("zfs", op, &auth.node, &s.to_string(), &p.reason)
+                                .log_change(
+                                    PolicyKey::global(op),
+                                    "zfs",
+                                    op,
+                                    &auth.node,
+                                    &s.to_string(),
+                                    &p.reason,
+                                )
                                 .await;
                             return Err(zfs_mutate::with_changelog(e, changelog));
                         }
@@ -5401,7 +5634,14 @@ impl HomelabServer {
                         None => out.snapshot.to_string(),
                     };
                     let changelog = self
-                        .log_change("zfs", op, &auth.node, &subject, &p.reason)
+                        .log_change(
+                            PolicyKey::global(op),
+                            "zfs",
+                            op,
+                            &auth.node,
+                            &subject,
+                            &p.reason,
+                        )
                         .await;
                     let mut body = node_body(&auth.node, &out, Some(changelog));
                     if let Some(tag) = &hold {
@@ -5419,6 +5659,7 @@ impl HomelabServer {
                     let held = self.snapshot_hold_of(&auth, &tag).await?;
                     let changelog = self
                         .log_change(
+                            PolicyKey::global(op),
                             "zfs",
                             op,
                             &auth.node,
@@ -5486,6 +5727,7 @@ impl HomelabServer {
                 let released = self.snapshot_release_of(&auth, &tag).await?;
                 let changelog = self
                     .log_change(
+                        PolicyKey::global(op),
                         "zfs",
                         op,
                         &auth.node,
@@ -5503,7 +5745,14 @@ impl HomelabServer {
             }
             let exists = self.snapshot_destroy_of(&auth).await?;
             let changelog = self
-                .log_change("zfs", op, &auth.node, &auth.snapshot.to_string(), &p.reason)
+                .log_change(
+                    PolicyKey::global(op),
+                    "zfs",
+                    op,
+                    &auth.node,
+                    &auth.snapshot.to_string(),
+                    &p.reason,
+                )
                 .await;
             Ok(json!({
                 "node": auth.node,
@@ -5605,7 +5854,14 @@ impl HomelabServer {
                 None => "dangling images".to_string(),
             };
             let changelog = self
-                .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
+                .log_change(
+                    PolicyKey::global(OP),
+                    "docker",
+                    "image.prune",
+                    &p.node,
+                    &subject,
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
         }
@@ -5688,7 +5944,14 @@ impl HomelabServer {
                 None => format!("volume {}", out.name),
             };
             let changelog = self
-                .log_change("docker", "volume.remove", &p.node, &subject, &p.reason)
+                .log_change(
+                    PolicyKey::global(OP),
+                    "docker",
+                    "volume.remove",
+                    &p.node,
+                    &subject,
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
         }
@@ -5755,8 +6018,15 @@ impl HomelabServer {
             // started upgrade is recorded as started, not as finished.
             let changelog = match out.changelog_subject(&target) {
                 Some(subject) => Some(
-                    self.log_change("helper", "update", &p.node, &subject, &p.reason)
-                        .await,
+                    self.log_change(
+                        PolicyKey::global(OP),
+                        "helper",
+                        "update",
+                        &p.node,
+                        &subject,
+                        &p.reason,
+                    )
+                    .await,
                 ),
                 None => None,
             };
@@ -5804,9 +6074,10 @@ impl HomelabServer {
                        through the node helper. `argv` is an array, never a shell string: for \
                        a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is matched exactly \
                        (never a substring) to one compose service, then to its one running \
-                       container; a stopped service is not_found. Unknown arguments are refused. A \
-                       reason is auto-logged as a changelog entry naming the container and \
-                       the program (argv[0]) only. Returns exit_code, stdout, stderr, timed_out, \
+                       container; a stopped service is not_found. Unknown arguments are refused. An \
+                       exec is routine: it is written to the changelog only with `changelog: \
+                       true` (and a reason), as an entry naming the container and the program \
+                       (argv[0]) only; pass it for a command that changes something. Returns exit_code, stdout, stderr, timed_out, \
                        truncated, redactions and duration_ms; a non-zero exit is a result, not \
                        an error. The run is killed at timeout_secs (default 60) or once stdout \
                        and stderr together pass max_output_bytes (default 1 MiB); after a kill \
@@ -5847,7 +6118,13 @@ impl HomelabServer {
                 node_ops::ExecSite::Container(&container.0),
                 &p.argv,
                 p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::DEFAULT,
+                self.entry_mode(
+                    PolicyKey {
+                        op: OP,
+                        project: Some(&container.0.project),
+                    },
+                    p.changelog,
+                ),
                 self.docker_exec_on(&inv, &container, req),
             )
             .await
@@ -5912,7 +6189,13 @@ impl HomelabServer {
                 &self.state_git(),
                 &self.state_guard,
                 p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.entry_mode(
+                    PolicyKey {
+                        op: OP,
+                        project: Some(&container.0.project),
+                    },
+                    p.changelog,
+                ),
                 self.copy_in_on(&inv, &container, req, &bytes),
             )
             .await
@@ -5989,7 +6272,13 @@ impl HomelabServer {
                 },
                 &p.argv,
                 p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::DEFAULT,
+                self.entry_mode(
+                    PolicyKey {
+                        op: OP,
+                        project: Some(&project.0.project),
+                    },
+                    p.changelog,
+                ),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
@@ -6062,7 +6351,13 @@ impl HomelabServer {
                 },
                 &p.argv,
                 p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.entry_mode(
+                    PolicyKey {
+                        op: OP,
+                        project: Some(&project.0.project),
+                    },
+                    p.changelog,
+                ),
                 self.job_start_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
@@ -6158,7 +6453,13 @@ impl HomelabServer {
                 &project.0.project,
                 job_id,
                 p.reason.as_deref(),
-                hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+                self.entry_mode(
+                    PolicyKey {
+                        op: OP,
+                        project: Some(&project.0.project),
+                    },
+                    p.changelog,
+                ),
                 self.job_remove_on(&inv, &project, job_id, p.stop),
             )
             .await?;
@@ -6342,8 +6643,9 @@ impl HomelabServer {
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
                        refused for any other operation. A \
-                       reason given for any operation is auto-logged as a changelog entry on \
-                       success. To bring a service down or remove its \
+                       reason given for `up`, `rebuild` or `kill` is auto-logged as a changelog \
+                       entry on success; the routine `pull`, `start`, `stop` and `restart` are \
+                       logged only with `changelog: true`. To bring a service down or remove its \
                        containers or images, use homelab_compose_remove. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: it may still be \
@@ -6408,8 +6710,9 @@ impl HomelabServer {
                        superset of `down`); named volumes are kept; `services` is not accepted. \
                        Every answer carries `target`: the project it resolved to, how the name \
                        matched (`project`, `service` or `container`) and what `rm` narrowed to. \
-                       Images come back only by a later pull or rebuild. A reason is \
-                       auto-logged as a changelog entry on success. Sends MCP progress \
+                       Images come back only by a later pull or rebuild. A reason given for \
+                       `down` is auto-logged as a changelog entry on success; the routine `rm` \
+                       and `rmi` are logged only with `changelog: true`. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: check \
                        homelab_status before retrying. `preflight: true` reports what the call \
@@ -6621,7 +6924,14 @@ impl HomelabServer {
             .await
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op: OP,
+                project: p.project.as_deref(),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -6716,7 +7026,14 @@ impl HomelabServer {
             }
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -6851,7 +7168,14 @@ impl HomelabServer {
             Ok(journal)
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -6995,7 +7319,14 @@ impl HomelabServer {
             Ok(journal)
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -7147,7 +7478,14 @@ impl HomelabServer {
             svc::run_remove(&ctx, plan).await
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -7226,7 +7564,14 @@ impl HomelabServer {
             }
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -7300,7 +7645,14 @@ impl HomelabServer {
             }
         }
         .await;
-        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+        let mode = self.entry_mode(
+            PolicyKey {
+                op,
+                project: Some(&p.project),
+            },
+            p.changelog,
+        );
+        self.lifecycle_reply(result, p.reason.as_deref(), mode)
             .await
     }
 
@@ -7867,7 +8219,13 @@ impl HomelabServer {
             &target_node,
             op_str,
             p.reason.as_deref(),
-            hlctrl_core::changelog::EntryMode::from_flag(p.changelog),
+            self.entry_mode(
+                PolicyKey {
+                    op,
+                    project: Some(&auth.project.project),
+                },
+                p.changelog,
+            ),
         )
         .await;
 
@@ -8161,10 +8519,11 @@ fn declares_reason(tool: Option<&rmcp::model::Tool>) -> bool {
 
 /// The refusal of a grant principal's call to `tool`, a tool that declares a
 /// `reason` ([`declares_reason`]), when the call gives none that is a
-/// non-empty string: a grant's change is always written to the changelog, and
-/// it is written under the reason the grant gave, so a grant's change without
-/// one is not made. An operator's call is not refused, and a tool without a
-/// `reason` argument (a read) is not either.
+/// non-empty string: a grant's change is written to the changelog under the
+/// reason the grant gave (unless the operation is routine and not asked to be,
+/// or the owner's `changelog` setting withholds it, when the audit log is the
+/// record), so a grant's change without one is not made. An operator's call is
+/// not refused, and a tool without a `reason` argument (a read) is not either.
 fn grant_reason_missing(
     principal: &Principal,
     tool: Option<&rmcp::model::Tool>,
@@ -8180,7 +8539,8 @@ fn grant_reason_missing(
 
 /// The refusal of a grant principal's call carrying `changelog: false` to
 /// `tool`, a tool that declares that argument ([`declares_changelog`]), if
-/// this one is: a grant's changes are always written to the changelog. A
+/// this one is: a grant may not withhold its own change from the changelog.
+/// `changelog: true` (opting in) and an omitted argument are not refused; a
 /// stray `changelog` on a tool without the argument is not this refusal.
 fn grant_changelog_opt_out(
     principal: &Principal,
@@ -8190,8 +8550,8 @@ fn grant_changelog_opt_out(
     let opted_out = arguments.and_then(|a| a.get("changelog")) == Some(&Value::Bool(false));
     (matches!(principal, Principal::Grant(_)) && opted_out && declares_changelog(tool)).then(|| {
         HlError::InvalidInput {
-            message: "`changelog: false` is reserved to operator principals: a grant's changes \
-                  are always written to the changelog"
+            message: "`changelog: false` is reserved to operator principals: a grant may not \
+                  withhold its own change from the changelog"
                 .to_string(),
         }
     })
@@ -8289,7 +8649,14 @@ impl HomelabServer {
             .await?;
         let out = self.btrfs_create_of(&auth).await?;
         let changelog = self
-            .log_change("btrfs", op, &auth.node, &auth.path.to_string(), &p.reason)
+            .log_change(
+                PolicyKey::global(op),
+                "btrfs",
+                op,
+                &auth.node,
+                &auth.path.to_string(),
+                &p.reason,
+            )
             .await;
         Ok(node_body(&auth.node, &out, Some(changelog)))
     }
@@ -8320,7 +8687,14 @@ impl HomelabServer {
             // The delete already happened: a changelog failure is reported in
             // the response, never as a failed destroy.
             let changelog = self
-                .log_change("btrfs", OP, &auth.node, &out.dataset, &p.reason)
+                .log_change(
+                    PolicyKey::global(OP),
+                    "btrfs",
+                    OP,
+                    &auth.node,
+                    &out.dataset,
+                    &p.reason,
+                )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -8355,7 +8729,14 @@ impl HomelabServer {
             .await?;
         let snapshot = self.btrfs_snapshot_create_of(&auth, &slug).await?;
         let changelog = self
-            .log_change("btrfs", OP, &auth.node, &snapshot, &p.reason)
+            .log_change(
+                PolicyKey::global(OP),
+                "btrfs",
+                OP,
+                &auth.node,
+                &snapshot,
+                &p.reason,
+            )
             .await;
         Ok(json!({
             "node": auth.node,
@@ -8382,6 +8763,7 @@ impl HomelabServer {
         let (subvolume_id, exists) = self.btrfs_snapshot_destroy_of(&auth).await?;
         let changelog = self
             .log_change(
+                PolicyKey::global(OP),
                 "btrfs",
                 OP,
                 &auth.node,
@@ -12747,7 +13129,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -12792,7 +13174,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -12828,7 +13210,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "web".to_string(),
                 node: None,
                 operation: op,
@@ -12947,7 +13329,7 @@ mod tests {
                     no_cache: false,
                     force_recreate: false,
                     pull: false,
-                    changelog: true,
+                    changelog: None,
                     service: "web".to_string(),
                     node: None,
                     operation: ComposeLifecycleOperation::Restart,
@@ -12989,7 +13371,7 @@ mod tests {
             no_cache: false,
             force_recreate: false,
             pull: false,
-            changelog: true,
+            changelog: None,
             service: "web".to_string(),
             node: None,
             operation,
@@ -13004,7 +13386,7 @@ mod tests {
         reason: Option<&str>,
     ) -> Parameters<ComposeRemoveParams> {
         Parameters(ComposeRemoveParams {
-            changelog: true,
+            changelog: None,
             service: "web".to_string(),
             node: None,
             operation,
@@ -13326,7 +13708,7 @@ mod tests {
         services: &[&str],
     ) -> Parameters<ComposeRemoveParams> {
         Parameters(ComposeRemoveParams {
-            changelog: true,
+            changelog: None,
             service: service.to_string(),
             node: None,
             operation,
@@ -13492,7 +13874,7 @@ mod tests {
         services: &[&str],
     ) -> Parameters<ComposeRemoveParams> {
         Parameters(ComposeRemoveParams {
-            changelog: true,
+            changelog: None,
             service: service.to_string(),
             node: None,
             operation,
@@ -14010,6 +14392,51 @@ mod tests {
                 check_changelog_attempt(&out.0["changelog"], with_reason, true);
             }
         }
+        // Asked to, a routine operation attempts its entry; the owner's
+        // `never` for the project writes none even then.
+        let mut p = compose_params(ComposeLifecycleOperation::Pull, &[], Some("why"));
+        p.0.changelog = Some(true);
+        let Json(out) = server.homelab_compose(p).await;
+        check_changelog_attempt(&out.0["changelog"], Some("why"), false);
+        let mut p = remove_params(ComposeRemoveOperation::Rmi, &[], Some("why"));
+        p.0.changelog = Some(true);
+        let Json(out) = server.homelab_compose_remove(p).await;
+        check_changelog_attempt(&out.0["changelog"], Some("why"), false);
+    }
+
+    /// The owner's `changelog: never` for a project writes no compose entry,
+    /// even for a call that asks for one; another project is not affected.
+    #[tokio::test]
+    async fn a_never_policy_writes_no_compose_entry() {
+        let (_d, mut server, _h) = compose_server_fixture();
+        server.policy = policy::SharedPolicy::new(
+            policy::PolicyConfig::from_yaml(
+                "projects:\n  myapp:\n    ops:\n      compose.up:\n        changelog: never\n",
+            )
+            .unwrap(),
+        );
+        for changelog in [None, Some(true)] {
+            let mut p = compose_params(ComposeLifecycleOperation::Up, &[], Some("why"));
+            p.0.changelog = changelog;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "policy"}),
+                "{}",
+                out.0
+            );
+        }
+        // `rebuild` is another op key: the project's per-op setting leaves
+        // it on the built-in default.
+        let Json(out) = server
+            .homelab_compose(compose_params(
+                ComposeLifecycleOperation::Rebuild,
+                &[],
+                Some("why"),
+            ))
+            .await;
+        check_changelog_attempt(&out.0["changelog"], Some("why"), false);
     }
 
     /// `routine`: the operation records only on request, and the call did
@@ -14219,7 +14646,7 @@ mod tests {
             services: vec![],
             reason: None,
             preflight: false,
-            changelog: true,
+            changelog: None,
         }
     }
 
@@ -14371,7 +14798,7 @@ mod tests {
             no_cache: false,
             force_recreate: false,
             pull: false,
-            changelog: true,
+            changelog: None,
             service: "mcp".to_string(),
             node: None,
             operation: op,
@@ -14457,7 +14884,7 @@ mod tests {
                 "homelab_compose_remove",
                 &[Answer::Approved, Answer::Approved],
                 server.homelab_compose_remove(Parameters(ComposeRemoveParams {
-                    changelog: true,
+                    changelog: None,
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
@@ -14641,7 +15068,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "mcp".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -14669,7 +15096,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "web".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Start,
@@ -14701,7 +15128,7 @@ mod tests {
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "app".to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -16521,7 +16948,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -16555,7 +16982,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -16585,7 +17012,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_write(Parameters(FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -16637,7 +17064,7 @@ mod tests {
 
         fn write(path: &str) -> FileWriteParams {
             FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: None,
                 root: Some("apps".into()),
                 node: Some("box4".into()),
@@ -16859,7 +17286,7 @@ mod tests {
             };
             let before = mode();
             let attrs = || FileAttrsParams {
-                changelog: false,
+                changelog: Some(false),
                 service: None,
                 root: Some("apps".into()),
                 node: Some("box4".into()),
@@ -16966,7 +17393,7 @@ mod tests {
             let Json(out) = n
                 .server
                 .homelab_file_rename(Parameters(FileRenameParams {
-                    changelog: false,
+                    changelog: Some(false),
                     service: None,
                     root: None,
                     node: Some("box4".into()),
@@ -17150,7 +17577,7 @@ mod tests {
         n.helper.on::<DockerPs, _>(|_| Ok(vec![]));
         let write = |service: &str| {
             Parameters(FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: Some(service.to_string()),
                 root: None,
                 node: None,
@@ -17189,7 +17616,7 @@ mod tests {
         let Json(out) = n
             .server
             .homelab_file_edit(Parameters(FileEditParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -17233,7 +17660,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_file_attrs(Parameters(FileAttrsParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".to_string()),
                 root: None,
                 node: None,
@@ -17277,7 +17704,7 @@ mod tests {
             let s = |v: Option<&str>| v.map(str::to_string);
             let Json(out) = server
                 .homelab_file_attrs(Parameters(FileAttrsParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".to_string()),
                     root: None,
                     node: None,
@@ -17295,7 +17722,7 @@ mod tests {
 
             let Json(out) = server
                 .homelab_file_write(Parameters(FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".to_string()),
                     root: None,
                     node: None,
@@ -17316,7 +17743,7 @@ mod tests {
 
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".to_string()),
                     root: None,
                     node: None,
@@ -17339,7 +17766,7 @@ mod tests {
             if mode.is_none() {
                 let Json(out) = server
                     .homelab_secret_set(Parameters(SecretSetParams {
-                        changelog: true,
+                        changelog: None,
                         service: "myapp".to_string(),
                         node: None,
                         name: "tok".to_string(),
@@ -17375,7 +17802,7 @@ mod tests {
         for (edits, content) in [(None, None), (Some(vec![]), Some("x".to_string()))] {
             let Json(out) = server
                 .homelab_file_edit(Parameters(FileEditParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".to_string()),
                     root: None,
                     node: None,
@@ -17719,7 +18146,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
-                changelog: true,
+                changelog: None,
                 service: "myapp".to_string(),
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
@@ -17755,7 +18182,7 @@ mod tests {
 
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
-                changelog: true,
+                changelog: None,
                 service: "myapp".to_string(),
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
@@ -17978,7 +18405,7 @@ nodes:
 
         fn rm(path: &str, sha: Option<&str>) -> FileRemoveParams {
             FileRemoveParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".into()),
                 root: None,
                 node: Some("box4".into()),
@@ -18000,7 +18427,7 @@ nodes:
 
         fn mv(from: &str, to: &str) -> FileRenameParams {
             FileRenameParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".into()),
                 root: None,
                 node: Some("box4".into()),
@@ -18080,7 +18507,7 @@ nodes:
             });
             let write =
                 |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: service.map(str::to_string),
                     root: root.map(str::to_string),
                     node: Some("box4".into()),
@@ -18120,7 +18547,7 @@ nodes:
                     .await,
                 n.server
                     .homelab_file_edit(Parameters(FileEditParams {
-                        changelog: true,
+                        changelog: None,
                         service: Some("myapp".into()),
                         root: None,
                         node: Some("box4".into()),
@@ -18137,7 +18564,7 @@ nodes:
                     .await,
                 n.server
                     .homelab_file_attrs(Parameters(FileAttrsParams {
-                        changelog: true,
+                        changelog: None,
                         service: None,
                         root: Some("apps".into()),
                         node: Some("box4".into()),
@@ -18159,7 +18586,7 @@ nodes:
                     .await,
                 n.server
                     .homelab_secret_set(Parameters(SecretSetParams {
-                        changelog: true,
+                        changelog: None,
                         service: "myapp".into(),
                         node: Some("box4".into()),
                         name: "tok2".into(),
@@ -18406,7 +18833,7 @@ nodes:
 
         fn mkdir(path: &str, mode: Option<&str>) -> FileWriteParams {
             FileWriteParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".into()),
                 root: None,
                 node: Some("box4".into()),
@@ -21510,7 +21937,7 @@ nodes:
                     no_cache: false,
                     force_recreate: false,
                     pull: false,
-                    changelog: true,
+                    changelog: None,
                     service: "web".into(),
                     node: None,
                     operation: ComposeLifecycleOperation::Restart,
@@ -21547,7 +21974,7 @@ nodes:
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: "web".into(),
                 node: None,
                 operation: ComposeLifecycleOperation::Stop,
@@ -21825,7 +22252,7 @@ nodes:
                 node: None,
                 replace: false,
                 reason: Some("share the key".into()),
-                changelog: true,
+                changelog: None,
             }
         }
 
@@ -21839,7 +22266,7 @@ nodes:
                 alphabet: None,
                 replace: false,
                 reason: Some("new token".into()),
-                changelog: true,
+                changelog: None,
             }
         }
 
@@ -22108,7 +22535,7 @@ nodes:
                 key: key.map(str::to_string),
                 reason: Some("retire it".into()),
                 preflight: false,
-                changelog: true,
+                changelog: None,
             }
         }
 
@@ -22541,7 +22968,7 @@ nodes:
                 file_var: Some("POSTGRES_PASSWORD".into()),
                 name: Some("db_password".into()),
                 reason: Some("deliver the password".into()),
-                changelog: true,
+                changelog: None,
             }
         }
 
@@ -22718,7 +23145,7 @@ nodes:
 
         fn params(name: &str, key: Option<&str>) -> SecretSetParams {
             SecretSetParams {
-                changelog: true,
+                changelog: None,
                 service: "myapp".to_string(),
                 node: Some("box4".to_string()),
                 name: name.to_string(),
@@ -22969,7 +23396,7 @@ nodes:
 
         fn edit_params(n: &FileNode, edits: &[(&str, &str)]) -> FileEditParams {
             FileEditParams {
-                changelog: true,
+                changelog: None,
                 service: Some("myapp".into()),
                 root: None,
                 node: Some("box4".into()),
@@ -23345,7 +23772,7 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_file_write(Parameters(FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".into()),
                     root: None,
                     node: Some("box4".into()),
@@ -23599,7 +24026,7 @@ nodes:
             read_sha256: Option<String>,
         ) -> Parameters<FileWriteParams> {
             Parameters(FileWriteParams {
-                changelog: false,
+                changelog: Some(false),
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -23728,7 +24155,7 @@ nodes:
                 "homelab_file_edit",
                 &[],
                 n.server.homelab_file_edit(Parameters(FileEditParams {
-                    changelog: false,
+                    changelog: Some(false),
                     service: Some("myapp".to_string()),
                     root: None,
                     node: Some("box4".to_string()),
@@ -24306,7 +24733,7 @@ nodes:
 
         fn write_params() -> Parameters<FileWriteParams> {
             Parameters(FileWriteParams {
-                changelog: false,
+                changelog: Some(false),
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -24323,7 +24750,7 @@ nodes:
 
         fn edit_params() -> Parameters<FileEditParams> {
             Parameters(FileEditParams {
-                changelog: false,
+                changelog: Some(false),
                 service: Some("myapp".to_string()),
                 root: None,
                 node: Some("box4".to_string()),
@@ -24420,7 +24847,7 @@ nodes:
                 file_var: Some("POSTGRES_PASSWORD".into()),
                 name: Some("db_password".into()),
                 reason: Some("deliver the password".into()),
-                changelog: false,
+                changelog: Some(false),
             })
         }
 
@@ -24865,7 +25292,7 @@ nodes:
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: service.to_string(),
                 node: None,
                 operation: ComposeLifecycleOperation::Restart,
@@ -24945,7 +25372,7 @@ nodes:
             );
             let mut p = restart("jellyfin");
             p.0.reason = Some("comment-only tweak".into());
-            p.0.changelog = false;
+            p.0.changelog = Some(false);
             let Json(out) = server.homelab_compose(p).await;
             assert_eq!(out.0["ok"], true, "{}", out.0);
             assert_eq!(
@@ -24955,7 +25382,7 @@ nodes:
 
             let mut p = restart("jellyfin");
             p.0.operation = ComposeLifecycleOperation::Up;
-            p.0.changelog = false;
+            p.0.changelog = Some(false);
             let Json(out) = server.homelab_compose(p).await;
             assert_eq!(out.0["error"], "reason_required", "{}", out.0);
             assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
@@ -24981,7 +25408,7 @@ nodes:
             );
 
             let remove = Parameters(ComposeRemoveParams {
-                changelog: true,
+                changelog: None,
                 service: "jellyfin".into(),
                 node: None,
                 operation: ComposeRemoveOperation::Rm,
@@ -25571,7 +25998,7 @@ nodes:
                 "target": {"type": "path", "node": "box4", "path": conf}}]});
             let mv = |from: &str, to: &str| {
                 Parameters(FileRenameParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".into()),
                     root: None,
                     node: Some("box4".into()),
@@ -25622,7 +26049,7 @@ nodes:
             };
             let mkdir = |path: &str, mode: Option<&str>| {
                 Parameters(FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: Some("myapp".into()),
                     root: None,
                     node: Some("box4".into()),
@@ -25868,7 +26295,7 @@ nodes:
                 no_cache: false,
                 force_recreate: false,
                 pull: false,
-                changelog: true,
+                changelog: None,
                 service: service.into(),
                 node: None,
                 operation: op,
@@ -26111,7 +26538,7 @@ nodes:
             });
             let write = || {
                 Parameters(FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: None,
                     root: Some("apps".into()),
                     node: Some("box1".into()),
@@ -26199,7 +26626,7 @@ nodes:
             });
             let write = || {
                 Parameters(FileWriteParams {
-                    changelog: true,
+                    changelog: None,
                     service: None,
                     root: Some("apps".into()),
                     node: Some("box1".into()),
@@ -26901,6 +27328,7 @@ nodes:
                 timeout_secs: None,
                 max_output_bytes: None,
                 reason: Some("debugging".into()),
+                changelog: None,
             })
         }
 
@@ -27385,6 +27813,63 @@ nodes:
             }
         }
 
+        /// An exec is routine: with `changelog` omitted it writes nothing
+        /// (`routine`); `changelog: true` attempts the entry (an error here:
+        /// the test server has no state clone), for an operator and a grant
+        /// alike. The owner's `never` for the project writes nothing even
+        /// then (`policy`), and `record` for `docker.exec` makes the omitted
+        /// one attempt it.
+        #[tokio::test]
+        async fn an_exec_is_recorded_only_on_request() {
+            let (_d, mut server, _h) = exec_server(b"ok", b"", exited(0));
+            let with = |changelog| {
+                let mut p = exec("authelia", &["id"]);
+                p.0.changelog = changelog;
+                p
+            };
+            let attempted = |out: &Value| {
+                assert_eq!(out["changelog"]["logged"], false, "{out}");
+                assert!(out["changelog"].get("error").is_some(), "{out}");
+            };
+            let Json(out) = server.homelab_docker_exec(with(None)).await;
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "routine"}),
+                "{}",
+                out.0
+            );
+            let Json(out) = server.homelab_docker_exec(with(Some(true))).await;
+            attempted(&out.0);
+            let Json(out) = principal::scope(
+                grant(project_rule(&["docker.exec"], "authelia")),
+                server.homelab_docker_exec(with(Some(true))),
+            )
+            .await;
+            attempted(&out.0);
+
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "projects:\n  authelia:\n    default:\n      changelog: never\n",
+                )
+                .unwrap(),
+            );
+            for changelog in [None, Some(true)] {
+                let Json(out) = server.homelab_docker_exec(with(changelog)).await;
+                assert_eq!(
+                    out.0["changelog"],
+                    json!({"logged": false, "reason": "policy"}),
+                    "{}",
+                    out.0
+                );
+            }
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops:\n  docker.exec:\n    changelog: record\n")
+                    .unwrap(),
+            );
+            let Json(out) = server.homelab_docker_exec(with(None)).await;
+            attempted(&out.0);
+        }
+
         /// A grant's wire role carries the allowance resolved from its
         /// witness: the compose fields of the rules covering the project,
         /// whatever ops they list, `exec_privileged` from its exec rule, and
@@ -27615,7 +28100,7 @@ nodes:
             let Json(out) = principal::scope(
                 grant(container_rule(&["compose.restart"], &["authelia"])),
                 server.homelab_compose_remove(Parameters(ComposeRemoveParams {
-                    changelog: true,
+                    changelog: None,
                     service: "authelia".into(),
                     node: None,
                     operation: ComposeRemoveOperation::Down,
@@ -27638,7 +28123,7 @@ nodes:
                 let Json(out) = principal::scope(
                     grant(container_rule(&["compose.restart"], &["authelia"])),
                     server.homelab_compose_remove(Parameters(ComposeRemoveParams {
-                        changelog: true,
+                        changelog: None,
                         service: "authelia".into(),
                         node: None,
                         operation,
@@ -27700,7 +28185,7 @@ nodes:
                             no_cache: false,
                             force_recreate: false,
                             pull: false,
-                            changelog: true,
+                            changelog: None,
                             service: "authelia".into(),
                             node: None,
                             operation: Kill,
@@ -27879,7 +28364,7 @@ nodes:
                 owner: None,
                 overwrite: false,
                 reason: Some("ship it".into()),
-                changelog: true,
+                changelog: None,
             })
         }
 
@@ -28243,6 +28728,7 @@ nodes:
                 timeout_secs: None,
                 max_output_bytes: None,
                 reason: Some("migrating".into()),
+                changelog: None,
             })
         }
 
@@ -28687,7 +29173,7 @@ nodes:
                 user: None,
                 workdir: None,
                 reason: Some("long job".into()),
-                changelog: true,
+                changelog: None,
             })
         }
 
@@ -29158,7 +29644,7 @@ nodes:
                 node: None,
                 stop,
                 reason: Some("clean up".into()),
-                changelog: true,
+                changelog: None,
             })
         }
 
@@ -29941,6 +30427,10 @@ nodes:
             );
             // A tool that did not resolve fails closed: the opt-out is refused.
             assert!(grant_changelog_opt_out(&g, None, off.as_object()).is_some());
+            // An exec takes the argument: a grant may opt in, never out.
+            let exec = router.get("homelab_docker_exec");
+            assert!(grant_changelog_opt_out(&g, exec, off.as_object()).is_some());
+            assert!(grant_changelog_opt_out(&g, exec, on.as_object()).is_none());
             // Exactly the tools whose parameters carry the field declare it.
             let declaring: Vec<String> = router
                 .list_all()
@@ -29957,6 +30447,11 @@ nodes:
                 "homelab_file_remove",
                 "homelab_file_rename",
                 "homelab_secret_set",
+                "homelab_docker_exec",
+                "homelab_docker_copy_in",
+                "homelab_compose_run",
+                "homelab_job_start",
+                "homelab_job_remove",
             ] {
                 assert!(declaring.iter().any(|d| d == t), "{t}: {declaring:?}");
             }

@@ -3600,8 +3600,15 @@ impl HomelabServer {
             return serde_json::json!({"logged": false, "reason": "unchanged"});
         }
         let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
-        self.log_change("zfs", op, &auth.node, &subject, &reason.map(str::to_string))
-            .await
+        self.log_change(
+            crate::PolicyKey::global(op),
+            "zfs",
+            op,
+            &auth.node,
+            &subject,
+            &reason.map(str::to_string),
+        )
+        .await
     }
 
     pub(crate) async fn dataset_rollback_of(
