@@ -123,8 +123,9 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -153,8 +154,9 @@ pub enum LifecycleCmd {
         yes: bool,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -214,8 +216,9 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -289,8 +292,9 @@ pub enum LifecycleCmd {
         preflight: bool,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -389,8 +393,9 @@ pub enum LifecycleCmd {
         plan_digest: Option<String>,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -428,8 +433,9 @@ pub enum LifecycleCmd {
         plan_digest: Option<String>,
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         #[arg(long)]
@@ -469,8 +475,9 @@ pub enum LifecycleCmd {
         /// Why; recorded in the changelog entry the call writes.
         #[arg(long)]
         reason: Option<String>,
-        /// Record this change in the changelog (with `--reason`), as it is by
-        /// default.
+        /// Record this change in the changelog. It is the default and needs no
+        /// `--reason`; for this command the flag only mirrors the MCP tool's
+        /// `changelog: true`.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
         /// Write no changelog entry.

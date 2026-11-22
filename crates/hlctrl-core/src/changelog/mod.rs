@@ -501,17 +501,6 @@ impl EntryMode {
         }
     }
 
-    /// The mode of an on/off opt-out flag whose default is on: `true` (the
-    /// flag left alone) is [`DEFAULT`](Self::DEFAULT), **not**
-    /// [`RECORD`](Self::RECORD), and `false` is [`SUPPRESS`](Self::SUPPRESS).
-    pub fn from_flag(changelog: bool) -> Self {
-        if changelog {
-            Self::DEFAULT
-        } else {
-            Self::SUPPRESS
-        }
-    }
-
     /// The mode of a tool's tri-state `changelog` argument
     /// ([`ChangelogRequest::from_arg`]), under no policy.
     pub fn from_arg(changelog: Option<bool>) -> Self {
@@ -1329,8 +1318,6 @@ mod tests {
             assert_eq!(v, want);
         }
         assert_eq!(head(), before, "nothing pushed");
-        assert_eq!(EntryMode::from_flag(false), EntryMode::SUPPRESS);
-        assert_eq!(EntryMode::from_flag(true), EntryMode::DEFAULT);
     }
 
     // ── Inventory fixture ────────────────────────────────────────────────────
