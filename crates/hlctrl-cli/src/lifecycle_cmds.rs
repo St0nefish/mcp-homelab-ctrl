@@ -441,7 +441,7 @@ pub enum LifecycleCmd {
         /// network does not make the slug taken).
         #[arg(long)]
         project: Option<String>,
-        /// Why; recorded in the changelog entry the call always writes.
+        /// Why; recorded in the changelog entry the call writes.
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry.

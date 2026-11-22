@@ -96,7 +96,7 @@ pub fn render(report: &PruneReport) -> String {
             let _ = writeln!(
                 out,
                 "  {} {} {}",
-                s.date,
+                escape_line(&s.date),
                 escape_line(&s.op),
                 escape_line(&s.summary)
             );

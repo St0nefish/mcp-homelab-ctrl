@@ -702,7 +702,7 @@ async fn record_reason(
 
 /// The one entry of a project lifecycle call (`homelab_project_*`,
 /// `hlctrl project-*`): written whatever the outcome and even without a
-/// `reason` (a teardown is always recorded), tags `[project, <op>]`, summary
+/// `reason` (a teardown is recorded unless `mode` withholds it), tags `[project, <op>]`, summary
 /// `<op> <project> on <node>: <outcome>` (with the reason when given), and
 /// a body holding the run id, the steps as a table and what is left for the
 /// owner. The sub-steps write none of their own. `mode` decides as for

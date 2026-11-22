@@ -232,6 +232,7 @@ and disagree resolve to `required`.
     create of ordinary properties, a strict `sharenfs` included, never asks. The
     compose-content triggers (`new_network`,
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
+
   - **One call, one prompt.** A call gathers every reason it needs (the
     tool's `always` mode, `self_target`, `exec_privileged`,
     `write_unlisted_path`, `write_unlisted_dataset`, `root_itself`,
@@ -245,6 +246,7 @@ and disagree resolve to `required`.
     approval*), and a reason it did not list is asked, never let through.
     Each side of `homelab_secret_copy`, and each path of
     `homelab_file_rename`, is part of the one request.
+
   - **Content approval.** Before an operator's `homelab_file_write`,
     `homelab_file_edit` or `homelab_secret_wire` of one of the project's
     compose files, and before `homelab_compose` `up` and `rebuild` and
@@ -289,6 +291,7 @@ and disagree resolve to `required`.
     allowance field that admits it), and its compose ops are refused the
     same way by the helper's run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
+
   - **Compose standards.** With `server.yaml` `standards.enabled: true`
     (`hlctrl_core::standards`; rules and examples in `homelab_usage` section
     `standards`), the same render is checked against the homelab compose
@@ -341,6 +344,7 @@ and disagree resolve to `required`.
     the node's helper does not report the sources (nothing was checked,
     nothing refused). The checks are off, and `standards` absent, without
     the section.
+
   - **Which gate.** Chosen per session, in this order:
     `approval.gate.clients[<OAuth client_id>]` (the client of the verified
     access token) for an OAuth operator, or `approval.gate.static_token` for
@@ -350,6 +354,7 @@ and disagree resolve to `required`.
     `clientInfo.name` is in `approval.gate.honours_flag` (default
     `[claude-code]`), else `link`. The unauthenticated mode has neither key;
     the static token has no `client_id`, so `clients` never applies to it.
+
   - **Per-call choice.** When `auto` picks `elicitation` for a client
     whose `clientInfo.name` is in `honours_flag` (interactive Claude Code),
     the session can use both `elicitation` and `approve_tool`, and each ask
@@ -368,6 +373,7 @@ and disagree resolve to `required`.
     `static_token` or `default` is never changed per call, and `auto`'s
     elicitation for a client outside `honours_flag` (no `approve_tool` to
     fall back to) stays elicitation.
+
   - **`none`:** no gate, for trusted automation whose approval happens
     upstream, such as agent-sandbox's `dbm`, which mints devbox grants
     (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
@@ -409,6 +415,7 @@ and disagree resolve to `required`.
     reaches the server, so neither `elicitation` nor `approve_tool` can ask
     in a headless session: a headless operator client is trusted automation,
     mapped to `none` by its client id (*`none`*, above), or meets *No usable gate*.
+
   - **`approve_tool`:** the call answers `approval_required` with
     `data.approval_id` and `data.summary` and is held, bound to the caller
     and the MCP session, for `pending_ttl`, used once. `homelab_approve`
@@ -417,9 +424,11 @@ and disagree resolve to `required`.
     byte for byte. A summary that differs is `approval_mismatch` with the
     stored summary in its `data`, and the call stays held for two such
     answers; the third discards it (`approval_stale`).
+
   - **`link`:** this server serves no approval page, so a
     `link` session has no usable gate; nor has a `link` session without an
     OAuth subject (the static token, the unauthenticated mode).
+
   - **No usable gate.** `approval.gate.unavailable` (§Configuration) decides
     a call that needs approval in a session with no usable gate, by why it
     asks: `always` decides a call whose reasons include its tool's `always`
@@ -438,6 +447,7 @@ and disagree resolve to `required`.
     `homelab_grant_create`, `homelab_helper_update` and the rest) is refused
     rather than run unasked. Static-token and unauthenticated operators
     follow the same rule.
+
   - **The flag on `always` tools.** An `always` tool carries
     `requiresUserInteraction`, and the server does not gate it, when the
     session's gate is `approve_tool`, or is `elicitation` chosen by `auto`
@@ -457,6 +467,7 @@ and disagree resolve to `required`.
     so `tools/list` stays what the session's calls do. The tool list therefore differs per
     session; a reload of `server.yaml` that changes `approval` sends every
     operator session `notifications/tools/list_changed`.
+
   - **Summary.** Built by the server from what the call resolved to (an
     `always` tool: its arguments as given; a gated handler: its resolved
     target), never from the agent's prose (its `reason` is shown last, as
@@ -761,13 +772,16 @@ and disagree resolve to `required`.
     counting the distinct rest; each label value has its control and
     invisible format or separator characters escaped and is then cut to 256
     characters), and its message says the same.
+
   - `ambiguous` (+`candidates`) — service matched multiple distinct locations
     (or, for `homelab_logs` and `homelab_inspect`, multiple containers with
     no single one named by the query); re-issue with `node`, or a more specific query.
+
   - `channels_exhausted` (+`node`, `cap`, `waited_secs`) — every relay channel
     to the node (`cap`, `SSH_MAX_CHANNELS_PER_HOST`) stayed in use for
     `waited_secs` (`SSH_CHANNEL_WAIT_SECS`, default 60), so a node-helper call
     was not started. Nothing was sent; retry once the other work finishes.
+
   - `unreachable` (+`node`) — the node was never reached (transport/timeout).
     For a connection failure `message` carries the underlying ssh cause after
     the transport text (e.g. `failed to connect to the remote host: Could not
@@ -778,7 +792,9 @@ and disagree resolve to `required`.
     to the node's helper was lost after the request was sent and before its
     answer: the operation may or may not have taken effect, so re-read the
     target before retrying a mutation.
+
   - `reason_required` — the operation requires `reason` and none was given.
+
   - `verify_failed` (+`data`: `what`, `exists: true`, and the target the call
     named — `path`, `name`, `key` or `snapshot`) — a removal reported success
     and the state read-back found the target still there (§Conventions,
@@ -786,6 +802,7 @@ and disagree resolve to `required`.
     assume the removal happened; re-read the target. The removal itself is not
     retried, and the pre-removal snapshot the result would have named still
     stands. Both callers can get it: it is not a refusal.
+
   - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
     inventory `filesystem` cannot serve the storage `capability` the call
     needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
@@ -798,10 +815,13 @@ and disagree resolve to `required`.
     With `node` and `filesystem` null, no enabled
     node of the inventory serves it at all. Raised before the node's helper
     is asked; nothing ran. Not retryable: only an inventory change alters it.
+
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
     `homelab_changelog_add`).
+
   - `unknown_node` (+`node`) — a node name isn't in the inventory (e.g. a
     changelog entry's `nodes` list).
+
   - `locked` (+`holders`, `data`) — a lock is held by another operation (the
     project lock for `homelab_compose` / `homelab_compose_remove` and the
     file writes; the dataset keys for `homelab_dataset_destroy`). `message` is
@@ -813,6 +833,7 @@ and disagree resolve to `required`.
     `holders_known` (false when the helper could not read the holders, then
     with `holders_error`), and `reason: "keys_grew"` when the keys an op
     needed kept growing while they were being locked.
+
   - `self_target` — the call acts on the MCP server's own compose project
     (*Self identity*): for a tenant, any guarded call on it; for an admin, a
     lifecycle verb touching the server's own service (or any lifecycle verb
@@ -824,12 +845,14 @@ and disagree resolve to `required`.
     `compose.job_start`,
     `secret.generate`, `secret.set`, `secret.copy`, `secret.delete`, `secret.wire` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
+
   - `approval_required` (+`data`: `approval_id`, `summary`, `gate`) — an
     operator's call needs the user's approval and the session's gate is
     `approve_tool`, or an elicitation in a session that also lists
     `homelab_approve` went unanswered (§Conventions, *Approval*). Nothing
     ran; the call is held. Call `homelab_approve` with `data.approval_id`
     and `data.summary` exactly as given.
+
   - `approval_declined` (+`gate`, `answer`) — the user did not approve:
     `answer` is `declined`, `cancelled`, `no_content` (accepted without the
     field) or `not_approved` (the field false). Those are final in every
@@ -837,6 +860,7 @@ and disagree resolve to `required`.
     `pending_ttl`) and `failed` (the request could not be sent) are final
     too, except in a session that lists `homelab_approve`, where the call is
     held instead and the answer is `approval_required`. Nothing ran.
+
   - `approval_mismatch` (+`data` for a differing summary) —
     `homelab_approve` named a held call it may not run: the summary differs
     from the server's by any byte, or the call was held for another caller
@@ -851,13 +875,16 @@ and disagree resolve to `required`.
     nothing new: the owner approves on the `homelab_approve` call's own
     prompt, which shows the summary the agent sent, and the server runs the
     call only when that is the stored text.
+
   - `approval_expired` — no call is held under that `approval_id`: it
     expired (`pending_ttl`), was already run, or the server restarted. Redo
     the call.
+
   - `approval_stale` — the held call, replayed, no longer asks what was
     approved (what it resolves to changed), or `homelab_approve` was given
     a differing summary a third time and the held call was discarded.
     Nothing ran; redo the call.
+
   - `approval_unavailable` (+`reason`, `config`) — the call needs approval
     and could not be asked: `reason` is `link_unavailable` (the session's
     gate is `link`, which this server does not serve) or `no_subject`
@@ -871,6 +898,7 @@ and disagree resolve to `required`.
     in) or `too_many_pending` (64 calls already held for this caller);
     `config` names the `server.yaml` setting that changes the answer.
     Nothing ran.
+
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
     `{"error": "forbidden_by_grant", "op", "message": "the grant does not
@@ -881,27 +909,35 @@ and disagree resolve to `required`.
     grant what exists. Nothing changed. The audit log row keeps the real
     reason and what the call named or resolved to. See §Routes and
     principals. An operator never gets this error.
+
   - `grant_inactive` (+`id`, `status`: `revoked` | `expired`) — an admin
     tool was asked to change a grant that is no longer active
     (`homelab_grant_extend`, `homelab_grant_update`).
+
   - `no_expiry` (+`id`) — `homelab_grant_extend` was asked to extend a grant
     created without an expiry; it lasts until it is revoked, so there is
     nothing to extend. Nothing changed.
+
   - `not_a_grant` — `homelab_report_status` was reached by a caller that is
     not a grant principal. (The tool is not listed to an operator, so this is
     reached only by a call that bypassed the list.)
+
   - `spec_changed` (+`id`, `current_spec_hash`) — `homelab_grant_update`
     named a spec (`expected_spec_hash`) that is no longer the grant's;
     nothing changed. Read the grant again and resubmit against
     `current_spec_hash`.
+
   - `state_unavailable` — an admin tool or `homelab_report_status` ran
     without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
     is reached only by a call that bypassed the list.)
+
   - `state_store_failed` — the state database failed, or a stored grant,
     report or audit row no longer parses; `message` carries the whole cause
     chain.
+
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
+
   - `write_refused` (+`path`, `reason`) — the write guard refused a commit the
     server or the CLI was about to push to the state repo, before the commit
     existed; nothing was pushed. `path` is the first changed path refused;
@@ -910,12 +946,15 @@ and disagree resolve to `required`.
     100644 file), `malformed_path` (absolute, or an empty, `.`, `..` or `.git`
     component) or `malformed_diff` (a record the guard does not understand).
     Retrying the same call fails the same way.
+
   - `config` — malformed or incomplete node/compose configuration (e.g. a compose
     file that fails to parse) —
     surfaced by the file tools and the compose tools.
+
   - `ssh` — a remote command ran and failed (non-zero exit or killed by a
     signal); `message` carries the exit code and stderr. See the
     `unreachable` vs `ssh` split below.
+
   - `denied` (+`rule`, `data` when a rule is known) — the path
     guard refused the target: it is outside the policy root the project lives in, a
     secret path, or something the `fs` mapping of the node's policy
@@ -945,6 +984,7 @@ and disagree resolve to `required`.
     still refuse it. `homelab_secret_wire` and the secret tools ask no such
     approval, so their writes keep the `allow_paths` entry required, for an
     operator too.
+
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
     changed between that check and the write (the helper's compare-and-swap,
@@ -953,25 +993,32 @@ and disagree resolve to `required`.
     `actual` reads `changed` (`present` for one that appeared), never a hash;
     for a file that appeared or disappeared in between they are
     `absent`/the current hash. Re-read and re-issue; nothing was written.
+
   - `validation_failed` — candidate content failed its format check (YAML,
     TOML or JSON parse, `.env` syntax, or `docker compose config` for a
     compose file). The file is unchanged.
+
   - `secret_backend_unavailable` — the 1Password CLI (`op`) is not installed,
     the service-account token is unset, or `op` rejected it. Also returned
     up front, before any node is touched, when
     `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` is unconfigured.
+
   - `secret_backend_timeout` — the `op read` subprocess did not finish within
     `HOMELAB_MCP_OP_TIMEOUT_SECS` (default 15s).
+
   - `secret_backend_failed` — `op` exited non-zero for any reason other than
     the authentication failure classified as `secret_backend_unavailable`.
     `op` exits `1` for every failure and its stderr echoes the reference back,
     so stderr is never forwarded and no finer classification is attempted:
     "vault not granted" and "no such item" both land here, indistinguishably.
+
   - `io` — an underlying filesystem operation failed (e.g. reading the
     changelog directory).
+
   - `compose` — an internal `hlctrl-compose` dependency-graph or image-check
     error. Not returned as a top-level tool error; `homelab_check` carries it
     inside an `errors[*].error` entry (see `homelab_check`).
+
   - `unreadable` (+`node`, `user`, `path`) — a remote command ran and failed
     because the SSH user could not open `path` for reading (`open <path>:
     permission denied`). `message` names the user and file and carries the
@@ -980,6 +1027,7 @@ and disagree resolve to `required`.
     retrying without that change fails the same way. Not returned as a
     top-level tool error; `homelab_check` carries it inside an
     `errors[*].error` entry (see `homelab_check`).
+
   - `fs` — an `hlctrl_core::fs` (ZFS/btrfs backend) error that isn't one of the
     more specific codes above: a parse failure on backend command output, a
     path-guard denial, or (for `homelab_dataset_list`) a live SSH/command
@@ -990,12 +1038,14 @@ and disagree resolve to `required`.
     of one operation failed (snapshot cleanup, multi-dataset rollback),
     `message` is a summary line followed by one indented line per failed item,
     each naming what it concerned and why. Never a count without the detail.
+
   - `invalid_input` — input that was rejected before it could reach a shell
     command or git ref (e.g. a `homelab_changelog_list` `id` argument
     containing a path-traversal segment, or a malformed `op://` reference on
     `homelab_secret_set` — missing scheme, wrong segment count, `..`, a
     control byte, a glob character, or a query string, or an `owner`, `group`
     or `mode` outside the forms in the File tools section).
+
   - `gitea` (+`kind`, `status`) — a Gitea API request of an infra-issue tool
     failed. `kind` is `unreachable` (no answer: connection, TLS or timeout;
     `message` carries the cause chain), `unauthorized` (401/403: the token is
@@ -1005,9 +1055,11 @@ and disagree resolve to `required`.
     success whose body did not parse). `status` is the HTTP status when Gitea
     answered. `message` names the API request (`GET
     /repos/<owner>/<repo>/issues`), never the token.
+
   - `infra_issues_unavailable` — an infra-issue tool ran without the Gitea
     repository configured. (The tools are not listed then, so this is
     reached only by a call that bypassed the list.)
+
   - `loki` (+`kind`, `status`) — Loki answered a `homelab_logs` query with a
     failure. `kind` is `unauthorized` (401/403: the token is missing or
     wrong), `not_found` (404: no query API at the configured URL),
@@ -1019,9 +1071,11 @@ and disagree resolve to `required`.
     answered (omitted otherwise). `message` is Loki's own text cut to 512
     bytes, and never carries Loki's URL or the token. A connection failure or
     a timeout is `unreachable` (`node` is `loki`) instead.
+
   - `loki_unavailable` — the call needs Loki and none is configured (no
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
+
   - `wiki` (+`kind`, `status`) — the changelog search wiki answered a
     `homelab_changelog_search` request with a failure. `kind` is
     `unauthorized` (401/403: the token is missing or wrong), `not_found` (404:
@@ -1042,16 +1096,19 @@ and disagree resolve to `required`.
     `hlctrl changelog search` answer `embedding_unavailable`, `server` and
     `unreachable` from the keyword fallback rather than as an error
     (§`homelab_changelog_search`); the other kinds are returned.
+
   - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
     scrubbed of the node's secret values by its helper (`secret.scrub`), so
     none are returned. `cause` is the underlying error's body (`unreachable`
     for a node that is down, `denied` with rule `tenant_scope` for a grant's
     host-journal read, which would need the node-wide set, `limit_exceeded`
     for a set past 4 MiB or a line past 1 MiB).
+
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
     entry (rule `op`) saying to update the helper (`homelab_helper_update`,
     `hlctrl privileges --update`).
+
   - `helper_schema_mismatch` (+`node`, `op`, `helper_version`,
     `client_version`, `params`, `result`) — the server refused to call helper
     op `op` on `node` because the helper's schema digests for it (reported in
@@ -1059,6 +1116,7 @@ and disagree resolve to `required`.
     params schema differs, `result` when the result schema does. Nothing was
     sent to the node. Other ops on that node are unaffected. Resolved by
     running a helper and a server built from the same schema for that op.
+
   - `helper` (+`node`, `kind`, `code`, `data`) — any other failure reported by
     the node's privileged helper, or of the connection to it, kept whole:
     `kind` and `code` are the helper's error class and JSON-RPC code, `data`
@@ -1105,12 +1163,15 @@ and disagree resolve to `required`.
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
     docker absent on the node), `limit_exceeded` (`data.limit`),
     `command_failed` (`data.program`, `data.exit_code`) and `protocol`.
+
   - `input_stream` (+`node`) — reading the local source of content being
     sent to the node's privileged helper failed; the call was abandoned.
+
   - `node_policy` (+`node`) — the node policy (`/etc/hlctrl/policy.yaml`)
     that `node`'s helper reported does not validate on the controller. The
     policy is where the controller's path guard and the node's roots come
     from, so no path or dataset operation on that node can proceed.
+
   - `unreachable` vs `ssh`: these split on whether the remote command ever ran.
     A transport or timeout failure — the node was not reached, so nothing
     executed — is `unreachable` and always names the `node`. A command that ran
@@ -1119,12 +1180,14 @@ and disagree resolve to `required`.
     host/network"; treat `ssh` as "the operation itself failed". Whichever code
     a connection failure surfaces under, its `message` includes the underlying
     cause chain, not only the transport's outer text.
+
   - **The code follows the cause, not the wrapper.** A filesystem-layer failure
     that names the object it concerned still classifies on the transport error
     underneath it: a `zfs create` that never reached the node comes back as
     `unreachable` (with the dataset named in `message`), not as `fs`. An agent
     branching on `unreachable` to skip a down node therefore does not have to
     know which layer produced the failure, or parse `message` to find out.
+
   - **Refusal hints.** A policy refusal whose rule has a known fix carries,
     beside its own fields (which are unchanged), `hints` and `hints_note`:
 
@@ -1300,6 +1363,7 @@ make before any destructive operation on a path.
   `projects`; the default is `true` when the matches are one project on one
   node and `false` for a broader search, which stays small; a path query is
   always detailed).
+
 - **Returns one match per container.** Querying a project name on a
   multi-service compose project returns every container in it:
 
@@ -1340,6 +1404,7 @@ make before any destructive operation on a path.
   label) distinguishes containers within that project. For a container not
   started by compose, which carries no project label, `project` falls back to
   the same value as `service`.
+
 - `compose_path` is the container's own `com.docker.compose.project.config_files`
   label, so every container of a project reports the same path: the project's
   real files, the only ones any run names. Containers
@@ -1348,6 +1413,7 @@ make before any destructive operation on a path.
   resolve internally from `service` (+`node`). `homelab_compose` takes no
   path; the file tools take an absolute one only in the operator's `node`
   form (§File tools, *Addressing*).
+
 - A project defined on a node's disk (a directory directly under a
   `projects = true` policy root, with or without a compose file) that has no
   container is reported as one match with
@@ -1365,11 +1431,13 @@ make before any destructive operation on a path.
   with that helper's error instead (never an empty result or `not_found`), as
   does every tool that resolves a `service` the same way. `notes` is omitted
   when empty. For both callers.
+
 - Each enabled node with a helper is asked through it (`docker.ps`), whether
   or not it has a `docker_root`. A node marked `helper: false` in the
   inventory (a firewall) is never contacted: it contributes no matches, and
   naming it in `node` returns no matches. A node whose helper reports docker absent contributes no
   matches; one with no helper fails the call `helper_unavailable`.
+
 - A node that cannot be reached does not fail a search over several nodes: it
   is listed in `skipped` (`[{"node": "box5", "error": "..."}]`, omitted when
   empty) and the matches of the other nodes are returned. Only an
@@ -1380,6 +1448,7 @@ make before any destructive operation on a path.
   (the service may be on that node), never `not_found` or an empty result. A
   node outside a grant's scope is never asked and never listed in `skipped`.
   The CLI prints a warning per skipped node on stderr.
+
 - **Detail.** With `detail`, the result also has `"detail": true` and
   `projects`, one per distinct project of `matches` (at most ten; past that
   `detail_truncated: true`, and the rest are in `matches` only):
@@ -1445,6 +1514,7 @@ make before any destructive operation on a path.
   (`{node, project, error}`) and its matches stand. A grant gets the detail
   of a project only when it may see the whole project (a `container` rule
   gets `forbidden_by_grant` in `detail_errors`).
+
 - **Path query.** A `service` starting with `/` is an absolute path, asked
   on `node` or on every node (`..` and wildcards are `invalid_input`). The
   result has `"matches": []` and `paths`, one per node where something is at
@@ -1520,6 +1590,7 @@ make before any destructive operation on a path.
   missing one is not) and data directories (`storage: null`). A node
   whose projects a grant's call cannot enumerate fails the call
   (`unreachable` skips it, as above); it is never answered `none`.
+
 - **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
   same core functions, default rule, argument rules and `-o json` body. The
   table form prints the container rows (none for a path), then each project
@@ -1617,6 +1688,7 @@ whose helper reports docker absent lists no containers.
 - **Args:** `node` (string, optional), `match` (string, optional — keep
   containers whose name contains this text; a grant's call matches whole
   container names only), `all` (bool, default false — include stopped).
+
 - **Returns:**
 
   ```json
@@ -1641,6 +1713,7 @@ whose helper reports docker absent lists no containers.
 Static inventory from `nodes.yaml`. No node access required (pure data).
 
 - **Args:** `node` (string, optional), `enabled_only` (bool, default false).
+
 - **Returns:**
 
   ```json
@@ -1663,12 +1736,15 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
   key, fails the inventory load). `capabilities` is what it
   lets the node do (`docs/decisions/filesystem-capabilities.md`); empty for
   a `directory` node, whose writes have no snapshot to roll back to.
+
 - `ssh_user` is inventory data only: the controller reaches every node as
   `HL_SSH_USER` (default `hlctrl`), whose only command is the node helper's
   relay.
+
 - A node's filesystem policy (allow and block lists, redaction rules) is not
   part of the inventory: it lives on the node, in the helper's
   `/etc/hlctrl/policy.yaml`, and no node row carries it.
+
 - **CLI.** `hlctrl nodes [--node N] [--enabled-only]`: the same function and
   `-o json` body.
 
@@ -3214,17 +3290,20 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
     only: a btrfs node refuses it.
   - At least one of `node`/`pool` is required (`invalid_input` if both are
     omitted); a `parent` names its pool, so it also suffices.
+
 - **Backend dispatch:** the target node's backend is read from inventory
   (`filesystem: zfs | btrfs | directory`). A `directory` node has no storage
   report: naming one is `unsupported`, before its helper is asked.
   `pool` has no meaning on a btrfs-backed node —
   btrfs has no pool concept — so supplying it together with a btrfs `node` is
   `invalid_input` rather than being silently ignored.
+
 - **btrfs's mount limitation:** btrfs has no whole-node "list every
   mountpoint" primitive, so the only mount this tool knows about is the
   node's inventory `docker_root`. A btrfs node **without** a configured
   `docker_root` returns its device-level filesystem list only, with no
   `mount`/subvolume data — not an error, just an absent `mount` key.
+
 - **Returns**, ZFS (`status: "zfs"`):
 
   ```json
@@ -3285,6 +3364,7 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   policy's block lists are never returned by any tool). `hidden_pools` describes the
   node's full pool listing and is **not** rewritten when `pool` narrows the
   result to one entry.
+
 - **Returns**, btrfs (`status: "btrfs"`):
 
   ```json
@@ -3329,6 +3409,7 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   `hidden_subvolumes` counts the subvolumes the node's policy hid from
   `subvolumes`, on the same count-not-identities policy as
   ZFS's `hidden_pools`/`masked_by_policy` above.
+
 - **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, a
   malformed or wildcard `parent` or one outside `pool`, `recursive` together
   with `depth`, or `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
@@ -3337,7 +3418,9 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
   matches two or more nodes), plus `unreachable`, or `helper`/`fs` for a
   failed node-helper op, on the resolved node.
+
 - **Op key:** `dataset.list`.
+
 - **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n> |
   --recursive] [--parent <dataset>]` builds the same per-node report
   (`fs::report::build_storage_report_scoped`); the scope is parsed by the
@@ -3365,6 +3448,7 @@ operation to learn what the path belongs to.
 
 - **Args:** `node` (string), `path` (string, absolute, at or under one of the
   node's policy roots; `..` and wildcards are `invalid_input`).
+
 - **Returns:**
 
   ```json
@@ -3376,13 +3460,16 @@ operation to learn what the path belongs to.
   `dataset` is `null` (and `mountpoint`, `relative_path` too) when the path
   is not on a ZFS dataset. `relative_path` is empty at the mountpoint.
   `snapshot` is `<dataset>@<s>` for a path under `.zfs/snapshot/<s>`.
+
 - **Errors:** `invalid_input` (path), `unknown_node`, `denied` (the path is
   beneath none of the node's roots, or its owning dataset is masked by the
   node policy; the dataset is not named), `unsupported` (+`capability`
   `owning_dataset`) on a btrfs or `directory` node, plus `unreachable` or
   `helper`/`fs` for a failed helper op.
+
 - **Op key:** `node.dataset_for_path` (a `node` target; a grant needs a `node`
   rule, and the helper judges the path as a tenant). Approval mode `never`.
+
 - **CLI.** `hlctrl dataset-for-path <node> <path>` answers with the same JSON.
 
 ### `homelab_dataset_destroy_preflight`
@@ -3416,6 +3503,7 @@ or state rows reach the caller.
     shows the pool among those its node policy lets the caller see (a pool it
     hides counts as absent); any such pool qualifies, not only the node's
     `docker_root` pool. Naming the node skips the search.
+
 - **Returns:**
 
   ```json
@@ -3539,6 +3627,7 @@ or state rows reach the caller.
     counted, in a single `guard_denied` blocker; a mount, dry-run row or holder
     that would name one is left out; a snapshot's `clones` entry or a dataset's
     `origin` that names one reads `(hidden by the guard)`.
+
 - **`blockers`** — everything the destroy would refuse over unless a
   remediation covers it. Each has a `kind`:
 
@@ -3596,6 +3685,7 @@ or state rows reach the caller.
   default; for **every caller**, a `block_datasets` entry or the floor
   (`docker/system`) refuses it. An **admin** needs no `allow_datasets` entry:
   the destroy asks the owner (it is an `always` tool) instead.
+
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled), `unsupported` (a node that is not ZFS, or no enabled ZFS node
   at all), `unknown_node` (`node` is not in the
@@ -3611,13 +3701,16 @@ or state rows reach the caller.
   (+`kind`, `node`) or `fs` for a node-helper op that fails or an answer that
   does not parse; a helper error keeps its kind. A fault is classified exactly
   as `homelab_dataset_destroy` classifies it.
+
 - **Verified on a live ZFS node** with an NFSv4 client
   (`filesystem-privileges.md`): that nfsd's `unlock_filesystem`
   releases a read delegation only once the dataset is unshared.
+
 - **Exercised in the VM suite:** `zfs.create`, `zfs.snapshot`, `zfs.rollback`,
   and the controller's destroy of a dataset with NFS unsharing, through the
   socket-activated helper (`helper_zfs_create_snapshot_rollback_destroy`,
   `helper_zfs_nfs_share_unshare_destroy_under_the_unit`).
+
 - **Unverified against a live node:** the holder, nfsd-client and unlock
   steps through the node helper (the VM suite does not reach them); that NFS
   state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem`
@@ -3625,6 +3718,7 @@ or state rows reach the caller.
   fail; how `mount_covered` behaves (false positives and negatives) on a
   real host mount table; and overlay detection against a real overlay mount
   (its mountinfo options are exercised from fixtures only).
+
 - **CLI:** `hlctrl dataset-destroy <dataset> --dry-run [--node <name>]` prints
   the same preflight, overlays listed with their directories and containers
   (`-o json` emits this shape, `node` included, plus an `unresolved` array) and exits 1 only when blockers remain that the requested
@@ -3650,10 +3744,12 @@ behave, and what each refusal means. The text is
   the authorization and leaves an audit row (`usage.read`, target
   `{"type": "global"}`). No approval flag; needs no state directory or other
   configuration.
+
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
   `standards`, `lifecycle`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
+
 - **Returns:**
 
   ```json
@@ -3674,8 +3770,10 @@ behave, and what each refusal means. The text is
   grant only those that expect a value. A node that could not be read says
   so in the text. The CLI (`hlctrl usage`) adds the same part for the admin
   when its configuration, state clone and inventory can be read.
+
 - **Errors:** `invalid_input` for an unknown section; the message names the
   valid slugs.
+
 - **CLI.** `hlctrl usage [--section <slug>]`: the same core function
   (`hlctrl_core::usage::usage`). It prints `content` as it is; `-o json`
   prints the tool's fields. It loads no configuration, inventory or
@@ -3702,11 +3800,14 @@ Read the changelog: list entries, or with `id` show one.
   `YYYY-MM-DD`; entries dated on or after it), `match` (string; entries whose
   `summary` contains it, ignoring case) and `limit` (int; at most that many
   entries). `id` together with any filter is `invalid_input`.
+
 - **Errors (`id`):** `invalid_input` (an `id` containing a path separator),
   `not_found` (no entry matches, or the `changes/` directory is missing),
   `ambiguous` (+`candidates`, the filenames: a substring matches several
   entries and no entry's stem equals it).
+
 - Without `id` the op is `changelog.list`; with `id` it is `changelog.show`.
+
 - **Returns**, without `id` (entries newest first):
 
   ```json
@@ -3722,6 +3823,7 @@ Read the changelog: list entries, or with `id` show one.
 
 - **Returns**, with `id`: `{ "content": "..." }` — the raw Markdown file content
   (YAML frontmatter and body together, unparsed).
+
 - **CLI:** `hlctrl changelog list [--node] [--tag] [--issue] [--since]
   [--match] [--limit]` and `hlctrl changelog show <slug-or-substring>`, one
   command per op.
@@ -3746,6 +3848,7 @@ wiki.
     `global`), otherwise the call is `forbidden_by_grant` (`op`
     `changelog.search`). A listed grant is refused nothing else and is never
     asked.
+
 - **Args:** `query` (string, required, not blank, at most 4096 characters; its
   whitespace is kept), and the optional filters `node` (entries listing that
   node), `tag` (entries listing that tag), `since` (string `YYYY-MM-DD`, a
@@ -3757,6 +3860,7 @@ wiki.
   included) is refused, not clamped. The three filters are applied by the
   wiki and need its schema to index the fields they use (§Configuration,
   *Changelog search wiki*); a search with none of them does not.
+
 - **Behavior:**
   - One request goes to the wiki, restricted to `changes/`. The wiki is asked
     for more passages than `limit` (three per wanted hit, at most the wiki's
@@ -3805,6 +3909,7 @@ wiki.
     (`degraded.reason` `not_configured`). No grant or approval rule differs: a
     grant listing `changelog.search` gets the fallback, one without it is
     refused as before.
+
 - **Returns** (`file` is as `homelab_changelog_list` returns it; to read the
   entry, pass its filename without the `changes/` directory and `.md` as that
   tool's `id`):
@@ -3849,6 +3954,7 @@ wiki.
   names the two environment variables to set). A caller that needs semantic
   ranking checks for `degraded` and retries later, or has the wiki
   configured.
+
 - **Errors:**
   - `invalid_input` — a value outside the rules under *Args*; nothing was
     asked of the wiki.
@@ -3866,6 +3972,7 @@ wiki.
     they are answered by the keyword fallback (§Behavior).
   - `unreachable` with `node` `wiki` — never returned by this tool: a wiki
     that does not answer is answered by the keyword fallback (§Behavior).
+
 - **CLI.** `hlctrl changelog search <QUERY> [--node N] [--tag T] [--since
   YYYY-MM-DD] [--limit N]`: the same function, validation, environment and
   answer as the tool, keyword fallback included. It prints a table of `hits`
@@ -3888,6 +3995,7 @@ entry here.
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
   `body` (string markdown, optional), `date` (string, optional — default today).
+
 - **Behavior:** validation runs before anything is written, in
   `hlctrl-core`, on these axes:
   1. **Frontmatter schema** (`date` format, `summary` present and single-line,
@@ -3917,6 +4025,7 @@ entry here.
   working-tree file. A landed entry therefore lives on the remote and does not
   appear on disk until that clone next pulls, so a `homelab_changelog_list`
   immediately afterwards will not show it. See DESIGN.md.
+
 - **Returns:**
 
   ```json
@@ -3927,12 +4036,14 @@ entry here.
   `rules_applied` lists the markdown rules that changed the submitted body, and
   is **omitted entirely** when nothing needed fixing. Read it: a non-empty list
   means the stored entry differs from what you sent.
+
 - **Errors:** `schema` — covers an invalid frontmatter field, a body whose
   auto-fix fails to converge, and a **server-side pre-receive hook rejection**
   (distinct from a retryable non-fast-forward) — plus `unknown_node`, and `git`
   (the push failed other than by a pre-receive rejection, or lost the
   non-fast-forward race on all 3 attempts), and `write_refused` (the write
   guard refused the commit; not reached by a well-formed entry).
+
 - **CLI.** `hlctrl changelog add --summary S [--node N]… [--tag T]…
   [--issue N]… [--body B | --body-file FILE] [--date YYYY-MM-DD]`: the same
   `changelog_add` function and answer. It takes no `--reason`, as the tool
@@ -3950,8 +4061,10 @@ the CLI's own state clone (`hlctrl_core::changelog::prune`,
 - **Eligibility.** Only an *auto entry* can be removed: its tags are exactly
   `[area, op]` for a pair a tool writes (`AUTO_OPS` in
   `crates/hlctrl-core/src/changelog/mod.rs`) and it names no issue. A manual
-  entry (`homelab_changelog_add`, `hlctrl changelog add`) and a lifecycle
-  entry (tags `[project, <op>]`) are never selected, whatever the selectors.
+  entry (`homelab_changelog_add`, `hlctrl changelog add`) tagged any other way
+  and a lifecycle entry (tags `[project, <op>]`) are never selected, whatever
+  the selectors. A hand-written entry tagged exactly like an auto entry cannot
+  be told from one and is selected like it: review `--list` before `--apply`.
 - **Selectors** (at least one; an auto entry is selected when **any** matches):
   `--op AREA.OP` (repeatable; the entry's tags joined at the first `.`, as
   `docker.exec`, `files.file.edit` or `zfs.snapshot.create`, not the
@@ -4746,8 +4859,10 @@ digest.
     `reason` is still required where the policy requires it (§Conventions,
     *The automatic changelog entry*). Operator principals only: a grant's call
     with `false` is `invalid_input`.
+
 - **Reason gate:** resolved through the policy engine (§Configuration) before
   the op ever runs; `reason_required` if missing and required.
+
 - **Progress:** when the request carries `_meta.progressToken`, the tool sends
   `notifications/progress` for that token while compose runs: one when the run
   starts (`compose.<op>: started`), one per compose progress record at most
@@ -4762,6 +4877,7 @@ digest.
   ends; without a token none are sent. A client that times out the call has
   not cancelled it: the operation goes on, and may succeed, so check
   `homelab_status` before retrying.
+
 - **Changelog:** after a *successful* op that is recorded (§Conventions, *The
   automatic changelog entry*), the tool calls the same `changelog_add` core
   function `homelab_changelog_add` uses with `summary: reason`, `nodes:
@@ -4774,6 +4890,7 @@ digest.
   not be read). Compose's own output, its messages and `reported` are never
   in it. A changelog failure does **not** fail the op (it already happened) —
   it's reported in the `changelog` field of the result.
+
 - **Returns** (on success — `result.success` true):
 
   ```json
@@ -4886,18 +5003,22 @@ digest.
   project whose containers are already gone) stay ok; `up`, `rebuild`, `pull`,
   `down` and `rmi` are never judged this way. Applies to the operator and to a
   grant alike.
+
 - **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
   op ever runs): `reason_required`.
+
 - **Target-resolution errors** (same envelope, before the op runs):
   `not_found`, `ambiguous` (+`candidates`), `unknown_node`, `unreachable`
   (querying a node to locate the service failed), and — for a malformed
   `service` string (empty, longer than 64 characters, a leading `-`, or a
   character outside `[A-Za-z0-9._-]`) — `invalid_input`.
+
 - **Grants:** the op is `compose.<operation>` (`compose.up`, `compose.start`,
   `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`,
   `compose.kill`); a rule names a `project`, `root` or `node` target, or a
   `container` target when the call names `services` (§Routes and principals,
   *Compose: a project or its services*). The tool carries no approval flag.
+
 - **Content approval.** An operator's `up` and `rebuild` dry-run the project
   first and ask about new out-of-scope items a trigger fires for
   (§Conventions, *Content approval*); declined, nothing runs
@@ -4915,11 +5036,13 @@ digest.
   asked. `stop`, `kill` and `pull` render nothing. A tenant's
   run is judged by the helper alone and never changes the baseline: it reads
   it as the ceiling it may work up to (`homelab_compose_baseline`).
+
 - **Compose standards.** While the standards are on, `up` and `rebuild`
   dry-run the project for the caller's role first (§Conventions, *Compose
   standards*; an operator's content approval reuses that render): a grant
   with an error finding is refused `denied` (rule `standards`) and nothing
   runs; an operator's body (success or compose failure) carries `standards`.
+
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--force-recreate] [--reason <text>] [--changelog | --no-changelog]`. It
@@ -4934,6 +5057,7 @@ digest.
   standards findings to stderr first and are never refused one. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
   the tool's `containers` body.
+
 - **Self-target** — `self_target`, same envelope, raised after discovery and
   before any `compose.run` is sent (see *Self identity*). Tenant: any
   discovered match is the project named by `HLCTRL_MCP_SELF_PROJECT` on
@@ -4943,12 +5067,14 @@ digest.
   service (`HLCTRL_MCP_SELF_SERVICE`; every lifecycle verb while unset);
   `pull`, and lifecycle verbs on its other services, ask for approval
   instead.
+
 - **Self-network** — `self_network` (`data` `{node, project, op, reason,
   networks}`), for every caller, raised after discovery and before any
   `compose.run`: on the server's own node, an `up` or `rebuild` that would
   recreate, or a `down` or `rmi` that would remove, a network the
   server's own container is attached to, or one where that cannot be ruled
   out (`reason: unknown`). See *Self identity*.
+
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
   takes the project's lock itself, before running compose), and split by
   shape:
@@ -4972,6 +5098,7 @@ digest.
     `docker compose config` refuses the project. Compose-command output remains
     redacted to the server log; these are hlctrl's own diagnostics and are
     not.
+
 - **Compose-command failure** (the op ran but `docker compose` exited
   non-zero or was killed): also an `ok: false` tool result, not the standard
   error envelope: `{ "ok": false, "operation", "service", "node", "exit_code",
@@ -4988,6 +5115,7 @@ digest.
   without a separate build. The call-failure shapes above (the standard
   envelope and `lock_acquire_failed`) carry `stage` and the echoed options
   as well.
+
 - **Secret scrub.** The helper replaces every known secret value of the
   project (its set as for `homelab_logs`) by `<redacted>` in compose's stdout
   and stderr as they stream (after its stderr redaction of dotenv parse
@@ -5006,6 +5134,7 @@ digest.
   output. A project whose set cannot be established (an entry directly in a
   `secrets` directory unreadable, more than 16 MiB of values) is refused before
   compose runs. Best-effort against re-encoded output.
+
 - **Limits.** Every compose child the helper runs is killed after a time
   limit and an output cap: `build` (`compose.build`), `up`, `pull` and
   `rebuild` (they may build or pull images) after 2 hours, every other
@@ -5307,10 +5436,12 @@ compose files and runs `docker compose`.
     `invalid_input`).
   - `preflight` (bool, optional, default `false`) — report what the call would do
     and change nothing (**Preflight** below).
+
 - An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that. A
   `preflight` asks nothing: it returns before the call's approvals settle.
+
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
   `compose.rmi`), picked from `operation` before policy and grant are checked;
   a `preflight` is `compose.remove_preflight` instead, so a grant sees what a
@@ -5318,6 +5449,7 @@ compose files and runs `docker compose`.
   whole project, so a grant rule needs a `project`, `root` or `node` target — never a
   `container` target (refused when the grant is created; §Routes and
   principals, *Grant enforcement*).
+
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
   [--services <a,b>] [--reason <text>] [--preflight] [--changelog |
   --no-changelog]` (`--services`
@@ -5334,6 +5466,7 @@ compose files and runs `docker compose`.
   to it, the images, networks and volumes, and the refusal if the call would
   raise one; no TUI starts, nothing is logged, and `--preflight` on an op that
   removes nothing (`up`, `start`, `check`, …) is refused before any node is asked.
+
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested. Every answer that resolved a target —
@@ -5419,10 +5552,13 @@ emitted.
   delegation (observed on one deployment, not covered by a test). No client is ever expired. The helper
   writes a mount point no other mount covers; a filesystem with NFS state all
   of whose mounts are covered is the `mount_covered` blocker.
+
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
   Conventions section and DESIGN.md.
+
 - **Policy:** `dataset.destroy` (§Configuration). `reason_required` before any
   SSH call.
+
 - **Auto-changelog:** if `reason` is supplied and non-blank (and the owner's
   `server.yaml` `changelog` setting for `dataset.destroy` does not withhold
   it, §Conventions), after a
@@ -5432,6 +5568,7 @@ emitted.
   body. A failed destroy writes no entry. A changelog failure does **not** fail
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
+
 - **Guard:** the node policy's `fs` mapping must let the caller name the
   dataset and allow `Destroy` on it and on every descendant. For a **tenant**,
   mutations are default-deny, so a node needs an `allow_datasets` entry
@@ -5448,6 +5585,7 @@ emitted.
   helper's own files are (`/`, `/etc`, `/var/lib`, the helper's state, policy or
   binary directory) is refused by the helper's dry run, unmount and destroy with
   `denied`, `rule: helper_integrity`, for every caller.
+
 - **Sequence** (the order of `steps`; the server logs the request, each step as
   it runs and the outcome at `info` level, a failure at `warn`):
   1. The guard is asked for `Destroy` on the dataset (`denied` if it refuses);
@@ -5509,11 +5647,13 @@ emitted.
       `tree_changed`, for snapshots taken since); a refusal there fails the
       call with nothing destroyed.
   11. Verify the dataset is gone (`verified_gone`).
+
 - **Not transactional.** The steps before the destroy are not undone when a
   later one fails: an unmounted hierarchy stays unmounted, a withdrawn share
   stays withdrawn (`zfs share <dataset>` restores it), a released hold stays
   released, and nfsd state released by the unlock stays dropped. `completed_steps` on the
   error lists what was done.
+
 - **Limits:**
   - A ZFS volume held open — a VM disk, an iSCSI LUN, swap, a filesystem mounted
     from `/dev/zdN` — is not detected: no ZFS mount and no process reference
@@ -5558,6 +5698,7 @@ emitted.
   - A dataset reported orphaned may still be bind-mounted by another compose
     project by absolute path. Compose files are not scanned; check before
     destroying.
+
 - **Returns:**
 
   After the container in the preflight example's `holders` has been stopped, a
@@ -5593,6 +5734,7 @@ emitted.
   `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank
   (or `policy` / `routine` under the owner's `never` / `on_request` setting
   for `dataset.destroy`; the tool takes no `changelog` argument).
+
 - **Errors:** the standard envelope. Two extra keys can accompany it:
   - `completed_steps` — the `steps` objects above for the changes made before
     the failure; omitted when nothing changed.
@@ -5629,6 +5771,7 @@ emitted.
   surfaces as `unreachable` (+`node`, and `outcome_unknown` when the
   connection was lost mid-step), with the full message and `completed_steps`
   kept.
+
 - **CLI:**
 
   ```text
@@ -6141,6 +6284,7 @@ Tier: base.
   - `recursive` (boolean, optional, default `false`) — also list the snapshots
     of the dataset's descendant filesystems. A grant gets only the descendants
     its rules cover for `snapshot.list`; the others are omitted without a trace.
+
 - **Returns:**
 
   ```json
@@ -6163,11 +6307,14 @@ Tier: base.
   snapshot has none (`zfs.holds` is asked only for snapshots with `userrefs`
   above zero, up to 128 per call). `hidden` counts the snapshots the node
   policy hid from the listing.
+
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `unreachable`, `config`/`io`, and `helper` or `fs` for a failed
   node-helper op, all as for `homelab_dataset_destroy_preflight`;
   `forbidden_by_grant` for a grant that does not cover the dataset.
+
 - Policy key `snapshot.list`; grantable, on a `dataset` or `node` rule.
+
 - **CLI.** `hlctrl snapshot-list DATASET [--node N] [--recursive]`; the CLI has
   no grant, so `--recursive` lists every descendant.
 
@@ -6195,12 +6342,14 @@ against a newer one taken now.
   - `node` (string, optional) — as for `homelab_dataset_destroy_preflight`.
   - `limit` (integer, optional, 1 to 10000, default 1000) — the most entries
     returned; outside that range is `invalid_input`.
+
 - **Resolution:** both snapshots are lookup keys against the dataset's own
   snapshot listing (`zfs.snapshots`); a name it does not list is `not_found`,
   `from` and `to` naming the same snapshot is `invalid_input`, and `from` not
   older than `to` (by `createtxg`) is `invalid_input`. The listed names are
   what the helper is sent. The helper checks the same again: both are
   snapshots of `dataset`, listed, and in order.
+
 - **Returns:**
 
   ```json
@@ -6238,6 +6387,7 @@ against a newer one taken now.
   stop (so at most 100 000). Empty `entries` with
   `hidden: 0` and `truncated: false` means nothing changed between the two
   snapshots.
+
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `unreachable`, `config`/`io`, and `helper` or `fs` for a failed
   node-helper op (`command_failed` when `zfs diff` itself fails, e.g. for an
@@ -6245,7 +6395,9 @@ against a newer one taken now.
   in a shape the helper does not know), all as for
   `homelab_dataset_destroy_preflight`; `forbidden_by_grant` for a grant that
   does not cover the dataset.
+
 - Policy key `dataset.diff`; grantable, on a `dataset` or `node` rule.
+
 - **CLI.** `hlctrl dataset-diff <dataset> --from S --to S [--node N]
   [--limit N]`: the same core function (`ZfsManager::dataset_diff`, request
   parsed by `DiffRequest::parse`) with the same refusals. `-o json` prints
@@ -6316,21 +6468,26 @@ destroy, nor `fs-dredge` — until every hold on it is released
   combination (`snapshot` without `hold`, `snapshot` with `dataset`, `slug`
   or `ttl`, a take without `dataset` or `slug`) is `invalid_input`, and
   nothing is asked.
+
 - Carries no approval flag. Tier: write. Policy keys `snapshot.create` and
   `snapshot.hold`; `ttl` needs no key of its own.
+
 - **Returns:** take: `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
   "hold"?, "ttl"?, "changelog" }` (`hold`, the tag, only when one was placed;
   `ttl`, the caller's, only when one was given: without it the response does
   not say which `dredge:ttl` the snapshot got); hold:
   `{ "node", "snapshot", "hold", "changelog" }`. The changelog subject is the
   snapshot, or `<snapshot> hold=<tag>` when a hold was placed.
+
 - **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
   `denied`, `locked`, `unreachable`, and `helper` for a failed node-helper op;
   `forbidden_by_grant` for a grant that does not cover the dataset for the
   call's op.
+
 - Grantable, on a `dataset` or `node` rule. A grant listing only
   `snapshot.create` cannot place a hold on an existing snapshot, and one
   listing only `snapshot.hold` cannot take a snapshot.
+
 - **CLI.** `hlctrl snapshot-create DATASET --slug SLUG [--hold[=TAG]]
   [--ttl TTL] [--node N] [--reason R]`, or
   `hlctrl snapshot-create --snapshot NAME --hold[=TAG] [--node N]
@@ -8402,6 +8559,7 @@ changelog entry*).
   changelog entry is written under), else `reason_required`. Approval (whether the owner is asked before an
   operator's call runs) is not part of this resolution: it is the file's
   separate `approval` section, below (§Conventions, *Approval*).
+
 - **`changelog`** — the owner's setting for whether a call's change is
   written to the changelog. Unset at every level, the built-in default holds
   (routine ops on request, every other op by default). It is taken at every
@@ -8428,6 +8586,7 @@ changelog entry*).
     only on request too;
   - `never`: record nothing, even with `changelog: true` (`{"logged": false,
     "reason": "policy"}`), a lifecycle tool's entry included.
+
 - **`require_reason` is enforced on** every file, dir, secret, compose,
   dataset (except `dataset.list`, `dataset.diff` and
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
@@ -8442,6 +8601,7 @@ changelog entry*).
   `usage.read`) and the
   administration tools never consult the policy: a `server.yaml` entry for
   their keys is accepted and has no effect.
+
 - **`server.yaml`** (at the root of `homelab-state`) is YAML (no
   anchors, aliases, `<<` merge keys or repeated map keys, a key and its quoted
   spelling counting as one; a null for a string value is refused, and a section
@@ -8569,6 +8729,7 @@ changelog entry*).
   previous policy. A listed client that `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`
   (when set) does not admit is logged at startup: its tokens never reach this
   section.
+
 - **`shared`: what every grant may use outside its projects.** Optional:
   `shared.all` for every node and `shared.nodes.<node>` for one, each an
   object of the allowance fields of a grant rule's `compose`
@@ -8595,6 +8756,7 @@ changelog entry*).
   inventory does not have is logged at `warn` at each load and reload, not
   refused. It is reloaded with the rest of the file. An operator (admin)
   call carries no allowance and is not limited by it.
+
 - **`approval`: how an operator's call is approved** (§Conventions,
   *Approval*). Optional; every key has a default, and every level refuses an
   unknown key:
@@ -8661,6 +8823,7 @@ changelog entry*).
   line wider than 76 columns, asks through `approve_tool` (*Per-call
   choice*); `0` sends every such ask there. Change it only when the
   client's dialog changes.
+
 - **`file_rules`: files that must have a given owner, group or mode.**
   Optional; a list, each rule one of these keys, and every level refuses an
   unknown key:
@@ -8692,6 +8855,7 @@ changelog entry*).
   previous policy in force) and is reloaded with it. The CLI reads the same
   section from its state clone and refuses an invalid one. The rules bind the
   tools and the CLI, not a client that calls the node's helper directly.
+
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -8703,14 +8867,17 @@ changelog entry*).
   the operation. A whole project can be raised at once — which is how
   hlctrl-mcp's own project is set to require a reason on every edit, since a
   compose write plus `compose up` can mount any host path.
+
 - `dataset.destroy` gates `homelab_dataset_destroy`, evaluated before any SSH
   call. It has no project, so only the global `ops` overrides apply. A
   successful destroy with a non-blank `reason` writes a changelog entry,
   whether or not the key requires one, unless the key's `changelog` setting
   is `never` or `on_request`. The preflight tool is ungated.
+
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.
+
 - **Unknown field names are parse errors** — every mapping in the file
   (`default`, each `ops` entry, each `projects` entry, the top level) denies
   unknown fields, so a typo such as `require_resaon` fails the load and the
@@ -9288,6 +9455,7 @@ URL, which is this server's `/mcp/grant`.
   `expires_at` is `null` for a grant without an expiry. Every answer carries
   `Cache-Control: no-store`. Only `GET` is served (405 otherwise). A poll is
   not audited; it is logged at `debug`.
+
 - **`POST /mcp/grant/sandbox-agent/log`** — a sandbox sidecar's
   forge-request log, admitted exactly as `/mcp/grant` is (same grant-token
   check, same mounting). Body (JSON, at most 64 KiB, else 413):
@@ -9347,11 +9515,13 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   not found") before anything resolves. The same answer is given to an
   operator calling an administration tool with the static token or
   unauthenticated.
+
 - **By name first.** Before any node is asked, the call is checked against
   the names it gives: a node, a dataset or pool, a service is looked up only
   on the nodes some rule listing the operation names, a mountpoint must lie
   under a path rule (below). A call no rule could cover is refused there,
   and no helper is asked anything.
+
 - **Then the resolved target.** The tool resolves its arguments (discovery,
   the file target resolution with its containment and path-guard checks, the
   dataset's pool and then the dataset itself among those its node lists, the
@@ -9362,6 +9532,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   (`compose.restart` covers no `up`); `homelab_file_rename` checks both
   sides. A write tool's automatic changelog entry is part of that tool's
   authorization and needs no separate `changelog.add` rule.
+
 - **A name acts on everything it denotes.** An action tool (every tool but
   the list tools below) resolves a grant's `service` exactly as an
   operator's, with the same exact-match rules (§Conventions, *Target
@@ -9385,6 +9556,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   `path` rule on the node not tied to a project; never a `project` rule); `homelab_compose` — below. `homelab_docker_exec` and
   `homelab_docker_copy_in` are the exception: only the container the name
   resolves to, and the candidates of an ambiguity, must be in scope (§`homelab_docker_exec`).
+
 - **Host logs: a node.** `homelab_logs` without a `service` reads a node's
   host journal and is the op `logs.host_read`, which only a `node` rule may
   list; it covers every unit of that node (a rule cannot name one).
@@ -9393,6 +9565,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   authorized by its name before the request is checked against the inventory
   or Loki, so a grant learns nothing of a node outside its rules: any other
   node is `forbidden_by_grant`.
+
 - **Compose: a project or its services.** `homelab_compose`
   (`up`/`start`/`stop`/`restart`/`pull`/`rebuild`/`kill`) may be granted on a `project` or `root` rule or on
   `container` rules. A `project` or `root` rule (or a `node` rule) covering the
@@ -9419,6 +9592,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   the name is the project's own) a container of the project covered.
   `homelab_compose_remove` acts on the whole project and needs a `project`, `root` or `node` rule; no `container` rule grants
   them.
+
 - **One refusal.** Every refusal of a grant, by name or after resolution, and
   every failure before authorization that would tell whether something
   exists (not found, unknown node, refused by the node's path guard, and an
@@ -9430,6 +9604,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   witness (`authz::Authorized`), which only the authorization makes; a test
   calls every grantable tool but `homelab_usage` as a grant that may not act
   and checks it gets the one refusal and the node's helper is asked nothing.
+
 - **Which rule covers which target.** A rule covers a target when it lists
   the operation and its target covers the resolved one, every name compared
   exactly:
@@ -9471,6 +9646,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   destructive ones included; a `node` rule grants them on every dataset of
   the node, and is the only way to. A create is checked against the name it
   would create, a snapshot op against the snapshot's dataset.
+
 - **A rule must be able to grant something.** A spec is refused when a rule
   lists an operation no tool performs, or one whose tool acts on what the
   rule's target kind never covers (`compose.down`, `compose.rm` or
@@ -9478,6 +9654,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   `logs.read` on `global`, `logs.host_read` on anything but a `node`,
   `dataset.destroy` on a `path`): `invalid_input`
   from `homelab_grant_create` / `homelab_grant_update`.
+
 - **A grant's dataset create.** Besides the dataset it would create,
   `homelab_dataset_create` by a grant is checked, by name and before any
   node is asked, on:
@@ -9490,6 +9667,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   The same property list limits `homelab_dataset_set` for a grant. An
   operator is limited by neither.
+
 - **Exact names.** A grant's `service` (and `homelab_status`'s `match`) is
   matched exactly: a project label, a service label or a container name, never
   the substring fallback an operator gets (§Conventions, *Target resolution*). A name that
@@ -9499,6 +9677,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   for, so a grant can learn that such a project exists by its name; a
   `project` rule covers it, and a `root` rule when the helper locates it in
   that root; a `container` rule never does.
+
 - **List tools filter per item.** Unlike an action tool, a list tool shows
   a grant the part of what it names that the grant may see; it acts on
   nothing. `homelab_which` and `homelab_status` drop
@@ -9523,6 +9702,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   datasets under the row, all of which the same prefix covers. A
   btrfs node, or a node or pool no rule could cover, is
   `forbidden_by_grant`.
+
 - **Infrastructure issues.** A grant may label an issue (`node`) only with a
   node one of its rules names (a stored node rule that authorizes nothing,
   such as one listing only `docker.exec`, names none); any other, in the
@@ -9922,6 +10102,7 @@ the status code. Any other method gets axum's 405. Body:
   tool-owned (`changes/`, `baseline/`: the server's and the CLI's own
   commits), or `null` before the first. It reloads nothing, contacts no node
   and never changes `status`.
+
 - **`last_apply`** is the outcome of the most recent apply of a push that
   changed any other path (the configuration), or of the
   startup reconcile, whichever ended last, or `null` before the first
@@ -10001,28 +10182,34 @@ the status code. Any other method gets axum's 405. Body:
   The message behind a code is never served here (the route is
   unauthenticated); it is in the audit log (system principal) and the server
   log. A failed apply does not change `status`.
+
 - **`checks.server_config`** is where the policy in force came from: `file`
   (`server.yaml`, as last loaded), `last_good` (the file was absent at
   startup and its last-good copy is in force), or `defaults` (no file was
   ever loaded). See §Per-operation policy.
+
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
   image's runtime stage sets it from a build-arg: the first 7 characters of the
   git **tree** hash the image was built from (`.gitea/scripts/build-image.sh`;
   CI builds a PR merged onto master before that merge commit exists, so a tree,
   not a commit, names the build). Unset, empty, and the Dockerfile's `unknown`
   default all serialize as `null`.
+
 - **`checks.state_repo`** is evaluated per
   request against `HL_STATE_REPO` — a
   filesystem stat only, no subprocess — as `missing` (not a directory),
   `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason
   other than absence, e.g. permission denied or a stale mount), or `ok`. The
   path itself and any error detail are never returned.
+
 - **`checks.secret_backend`** is `configured` iff
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `_FILE`) is set. `absent` is
   informational only — running without a secret backend is a legitimate
   configuration and does not affect `status`.
+
 - **`status`** is `degraded` iff `state_repo != ok` or
   `server_config` is `last_good`.
+
 - The image's Docker `HEALTHCHECK` probes this route at
   `http://127.0.0.1:8080/healthz`; a deployment that changes `MCP_BIND`'s port
   or address must override the healthcheck in its compose file.

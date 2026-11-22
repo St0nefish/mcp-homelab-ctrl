@@ -8,8 +8,10 @@
 //!
 //! **What may be removed.** Only an *auto entry*: one whose tags are exactly
 //! `[area, op]` for a pair an automatic writer produces
-//! ([`AUTO_OPS`](super::AUTO_OPS)) and which names no issue. A manual entry
-//! is never selected, whatever the selectors say.
+//! ([`AUTO_OPS`](super::AUTO_OPS)) and which names no issue. Every other
+//! entry is treated as manual and is never selected, whatever the selectors
+//! say. A hand-written entry tagged exactly like an auto entry cannot be told
+//! from one, so the dry run's list is what the admin reviews.
 //!
 //! **What is removed.** An auto entry is selected when any selector matches
 //! it ([`Selectors`]), unless a keep pattern rescues it. [`plan`] reads the

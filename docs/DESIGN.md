@@ -1927,7 +1927,9 @@ node it meant to reach.
 - **Pruning is the admin's, on the CLI only** (`changelog::prune`, `hlctrl
   changelog prune`). It removes *auto entries* in bulk: tags exactly
   `[area, op]` for a pair a tool writes (`changelog::AUTO_OPS`) and no issue,
-  so a manual or lifecycle entry is never selected. The admin picks them by
+  so a manual entry tagged any other way, and a lifecycle entry, is never
+  selected (a hand-written entry tagged exactly like an auto entry cannot be
+  told from one). The admin picks them by
   op, the routine set, summary or body pattern, or date, rescues some by
   pattern, reviews a dry run (the default) and lands the removal with
   `--apply` as one commit through `land_tool_commit` (area `changes/`, built

@@ -1343,7 +1343,7 @@ struct ProjectRouteParams {
     /// does not make the slug taken (optional).
     #[serde(default)]
     project: Option<String>,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1399,7 +1399,7 @@ struct ProjectCreateParams {
     /// Plan only: return the steps, change nothing.
     #[serde(default)]
     preflight: bool,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1454,7 +1454,7 @@ struct ServiceCreateParams {
     /// Plan only: return the steps and their `plan_digest`, change nothing.
     #[serde(default)]
     preflight: bool,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1530,7 +1530,7 @@ struct ServiceUpdateParams {
     /// (`lifecycle:plan_changed`) when the plan made now differs.
     #[serde(default)]
     plan_digest: Option<String>,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1564,7 +1564,7 @@ struct ServiceRemoveParams {
     /// (`lifecycle:plan_changed`) when the plan made now differs.
     #[serde(default)]
     plan_digest: Option<String>,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1608,7 +1608,7 @@ struct ProjectTeardownParams {
     /// Report only: dependents, blockers and the steps; change nothing.
     #[serde(default)]
     preflight: bool,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's
@@ -1635,7 +1635,7 @@ struct ProjectRenameParams {
     /// Report only: dependents and the steps; change nothing.
     #[serde(default)]
     preflight: bool,
-    /// Why — recorded in the changelog entry the call always writes.
+    /// Why — recorded in the changelog entry the call writes (see `changelog`).
     #[serde(default)]
     reason: Option<String>,
     /// Omitted: write the entry the call always writes, unless server.yaml's

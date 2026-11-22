@@ -703,10 +703,12 @@ enum ChangelogCmd {
     ///
     /// Only auto entries can be removed: those a tool wrote for a call's
     /// `reason`, tagged exactly `[area, op]` with an op the tools record and no
-    /// issue. Manual entries (`changelog add`, `homelab_changelog_add`) are never
-    /// touched, whatever the selectors. An auto entry is removed when any
-    /// selector matches it, unless --keep-title or --keep-body rescues it; at
-    /// least one selector is required.
+    /// issue. Manual entries (`changelog add`, `homelab_changelog_add`) tagged
+    /// any other way are never touched, whatever the selectors; one tagged
+    /// exactly like an auto entry cannot be told from it, so review --list. An
+    /// auto entry is removed when ANY selector matches it (selectors widen,
+    /// they never narrow each other), unless --keep-title or --keep-body
+    /// rescues it; at least one selector is required.
     ///
     /// Without --apply nothing is written: the command prints per-op counts and
     /// a sample, and --list writes every selected path. With --apply it removes
