@@ -388,8 +388,8 @@ What the container holds (the standing credentials of §6.5):
   (`HOMELAB_MCP_WIKI_TOKEN`) for the private mcp-md-wiki instance at
   `HOMELAB_MCP_WIKI_URL` that indexes the state repo's `changes/` directory
   (TOOLS.md §Configuration, Changelog search wiki; `hlctrl changelog search`
-  reads the same variables; the wiki is optional, and without it only that
-  tool answers `wiki_unavailable`; the controller calls it directly over HTTP,
+  reads the same variables; the wiki is optional, and without it that tool
+  answers from the keyword fallback; the controller calls it directly over HTTP,
   read-only, not through the node helper, and sends the token to the
   configured host only, following no redirect),
   and, when `homelab_logs` reads Loki, an optional **Loki bearer token**
@@ -726,7 +726,7 @@ Gated only by base server auth (§6.1). No approval prompt.
   never asks anyone): the best-scoring passage of each matching entry with
   the entry's date, summary, nodes and tags from the controller's clone, and
   optional `node`, `tag` and `since` filters (§7). Always listed; without the
-  wiki's configuration it answers `wiki_unavailable`. A grant must list the
+  wiki's configuration it answers from the keyword fallback. A grant must list the
   op.
 - `homelab_usage` — the service-usage rules (layout, bind mounts, secrets,
   compose, refusals), compiled into the server; served to every grant without
@@ -1883,7 +1883,14 @@ node it meant to reach.
   its own push webhook, so a just-landed entry is searchable after the wiki
   has pulled and re-indexed, and shown after the clone has pulled (TOOLS.md
   §Changelog tools, §Configuration *Changelog search wiki*). Without a
-  configured wiki the tool is still listed and answers `wiki_unavailable`.
+  configured wiki the tool is still listed and answers from the keyword
+  fallback (`not_configured`).
+  The wiki embeds every query, so a configured wiki whose embedding service is
+  down, that fails, or that does not answer is replaced for that call by a
+  term match over the clone itself (`keyword_search`; the one place that
+  decides which failures degrade is `degrade_reason`). The answer is marked
+  `degraded` and its hits carry no `score`; every other wiki failure stays an
+  error. Both callers get it, and the grant check is the same.
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
 - The changelog is controller-local: it is written after a helper session

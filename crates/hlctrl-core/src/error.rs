@@ -19,6 +19,10 @@ pub enum WikiKind {
     BadQuery,
     /// 5xx, or a JSON-RPC error that is not about the query.
     Server,
+    /// The wiki could not embed the query: the embedding service is down or
+    /// unreachable from the wiki. Distinct from `server` so a caller can tell
+    /// it from a fault of the wiki itself.
+    EmbeddingUnavailable,
     /// A body that is not a `search` result, or a status this client does
     /// not expect (a redirect, which it does not follow).
     BadResponse,
@@ -32,6 +36,7 @@ impl WikiKind {
             WikiKind::RateLimited => "rate_limited",
             WikiKind::BadQuery => "bad_query",
             WikiKind::Server => "server",
+            WikiKind::EmbeddingUnavailable => "embedding_unavailable",
             WikiKind::BadResponse => "bad_response",
         }
     }
@@ -317,11 +322,6 @@ pub enum HlError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
-    /// The request needs the changelog search wiki
-    /// ([`crate::changelog::search`]) and none is configured. Nothing was
-    /// asked of it.
-    #[error("wiki_unavailable: {message}")]
-    WikiUnavailable { message: String },
     /// Lines read from Loki could not be scrubbed of the node's secret values
     /// (the helper's `secret.scrub` failed), so none are returned. `source`
     /// is why, kept whole: an unreachable node, a set the helper could not
@@ -1004,10 +1004,6 @@ fn body(e: &HlError) -> Value {
             }
             body
         }
-        HlError::WikiUnavailable { message } => json!({
-            "error": "wiki_unavailable",
-            "message": message,
-        }),
         HlError::ScrubUnavailable {
             node,
             message,

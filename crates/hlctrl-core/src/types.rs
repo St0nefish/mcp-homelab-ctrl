@@ -251,13 +251,43 @@ pub struct ChangelogSearchHit {
     #[serde(default)]
     pub tags: Vec<String>,
     pub snippet: String,
-    pub score: f64,
+    /// The wiki's score for the passage. Absent on a keyword (degraded) hit:
+    /// a keyword rank is not on the wiki's scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+/// Why a search answered from the keyword fallback instead of the wiki.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradedReason {
+    /// The wiki could not embed the query ([`crate::error::WikiKind::EmbeddingUnavailable`]).
+    EmbeddingUnavailable,
+    /// The wiki did not answer (connection failure or timeout).
+    Unreachable,
+    /// The wiki answered a server failure.
+    Server,
+    /// No wiki is configured, so there was nothing to ask.
+    NotConfigured,
+}
+
+/// Marks a search answered by the controller's keyword fallback: the hits
+/// are lower quality than the wiki's. Its text is fixed, never the wiki's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Degraded {
+    /// Always `keyword`.
+    pub mode: String,
+    pub reason: DegradedReason,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangelogSearchResult {
     pub count: usize,
     pub hits: Vec<ChangelogSearchHit>,
+    /// Present only when the keyword fallback answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<Degraded>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

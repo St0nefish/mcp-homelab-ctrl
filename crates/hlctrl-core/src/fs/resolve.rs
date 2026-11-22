@@ -486,7 +486,6 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::Loki { .. }
         | HlError::LokiUnavailable { .. }
         | HlError::Wiki { .. }
-        | HlError::WikiUnavailable { .. }
         | HlError::ScrubUnavailable { .. }
         | HlError::ApprovalRequired { .. }
         | HlError::ApprovalDeclined { .. }

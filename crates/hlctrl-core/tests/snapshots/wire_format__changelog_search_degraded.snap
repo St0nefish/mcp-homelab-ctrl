@@ -1,0 +1,26 @@
+---
+source: crates/hlctrl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "count": 1,
+  "hits": [
+    {
+      "file": "changes/2026-06-01-traefik-config.md",
+      "date": "2026-06-01",
+      "summary": "Tweaked Traefik TLS config",
+      "nodes": [
+        "alpha"
+      ],
+      "tags": [
+        "traefik"
+      ],
+      "snippet": "Port 443 stopped answering after the TLS option change."
+    }
+  ],
+  "degraded": {
+    "mode": "keyword",
+    "reason": "embedding_unavailable",
+    "message": "the wiki could not embed the query; these hits are a keyword match"
+  }
+}

@@ -4,32 +4,24 @@
 //! `hlctrl_core::changelog::search`, shared with the MCP tool; this module
 //! reads the same environment (`HOMELAB_MCP_WIKI_URL`, and
 //! `HOMELAB_MCP_WIKI_TOKEN` or its `_FILE`) and runs the search. Unset, the
-//! command fails as the tool does, with `wiki_unavailable`.
+//! command answers from the keyword fallback as the tool does
+//! (`not_configured`).
 
 use anyhow::Context;
-use hlctrl_core::HlError;
-use hlctrl_core::changelog::search::{ChangelogSearchFilter, Setup, WikiSearch};
+use hlctrl_core::changelog::search::{ChangelogSearchFilter, Setup, WikiSearch, keyword_search};
 use hlctrl_core::config::Config;
-use hlctrl_core::types::ChangelogSearchResult;
+use hlctrl_core::types::{ChangelogSearchResult, DegradedReason};
 
-/// The wiki as the environment configures it: the client, or the variables
-/// whose absence left it off (named in the `wiki_unavailable` error).
+/// The wiki as the environment configures it: the client, or none.
 pub struct WikiEnv {
     pub wiki: Option<WikiSearch>,
-    pub missing: Vec<&'static str>,
 }
 
 impl WikiEnv {
-    /// No wiki, naming both variables.
+    /// No wiki.
     #[cfg(test)]
     pub fn unconfigured() -> Self {
-        Self {
-            wiki: None,
-            missing: vec![
-                hlctrl_core::changelog::search::URL_VAR,
-                hlctrl_core::changelog::search::TOKEN_VAR,
-            ],
-        }
+        Self { wiki: None }
     }
 
     /// Read the configuration from the environment.
@@ -40,16 +32,28 @@ impl WikiEnv {
     pub fn from_env() -> anyhow::Result<Self> {
         Ok(
             match WikiSearch::from_env().context("invalid changelog-search configuration")? {
-                Setup::Enabled(w) => Self {
-                    wiki: Some(w),
-                    missing: Vec::new(),
-                },
-                Setup::Disabled { missing } => Self {
-                    wiki: None,
-                    missing,
-                },
+                Setup::Enabled(w) => Self { wiki: Some(w) },
+                Setup::Disabled { missing } => {
+                    if let Some(w) = half_configured_warning(&missing) {
+                        eprintln!("{w}");
+                    }
+                    Self { wiki: None }
+                }
             },
         )
+    }
+}
+
+/// The stderr warning for a wiki with exactly one of its two variables set
+/// (`missing` is what [`Setup::Disabled`] names), so a typo does not pass as
+/// "no wiki". With both unset there is nothing to warn about.
+fn half_configured_warning(missing: &[&str]) -> Option<String> {
+    match missing {
+        [one] => Some(format!(
+            "warning: the changelog search wiki is half-configured, {one} is not set; \
+             answering from the keyword fallback"
+        )),
+        _ => None,
     }
 }
 
@@ -67,8 +71,8 @@ pub struct SearchArgs {
 ///
 /// # Errors
 ///
-/// The [`HlError`] of a refused value, of an unconfigured wiki
-/// ([`HlError::WikiUnavailable`]) or of the search, kept as the cause.
+/// The [`HlError`] of a refused value or of the search, kept as the cause.
+/// An unconfigured wiki is not an error: the keyword fallback answers.
 pub async fn run(
     cfg: &Config,
     env: &WikiEnv,
@@ -77,13 +81,7 @@ pub async fn run(
     let filter =
         ChangelogSearchFilter::new(args.query, args.node, args.tag, args.since, args.limit)?;
     let Some(wiki) = &env.wiki else {
-        return Err(HlError::WikiUnavailable {
-            message: format!(
-                "the changelog search is not configured: set {}",
-                env.missing.join(" and ")
-            ),
-        }
-        .into());
+        return Ok(keyword_search(cfg, &filter, DegradedReason::NotConfigured)?);
     };
     Ok(wiki.search(cfg, &filter).await?)
 }
@@ -91,6 +89,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hlctrl_core::HlError;
     use hlctrl_core::changelog::search::fake::{self, FakeWiki};
     use hlctrl_core::changelog::search::{TOKEN_VAR, URL_VAR};
 
@@ -121,21 +120,35 @@ mod tests {
         e.downcast_ref::<HlError>().expect("an HlError")
     }
 
+    #[test]
+    fn a_half_configured_wiki_is_warned_about_naming_the_missing_variable() {
+        let w = half_configured_warning(&[TOKEN_VAR]).expect("warns");
+        assert!(w.contains(TOKEN_VAR) && !w.contains(URL_VAR), "{w}");
+        assert!(half_configured_warning(&[URL_VAR, TOKEN_VAR]).is_none());
+        assert!(half_configured_warning(&[]).is_none());
+    }
+
     #[tokio::test]
-    async fn an_unconfigured_wiki_is_wiki_unavailable_naming_the_variables() {
+    async fn an_unconfigured_wiki_is_answered_by_keyword_naming_the_variables() {
         let (_d, cfg) = seeded();
-        let e = run(&cfg, &WikiEnv::unconfigured(), args("traefik"))
+        let out = run(&cfg, &WikiEnv::unconfigured(), args("traefik"))
+            .await
+            .expect("keyword answer");
+        assert_eq!(out.count, 1);
+        assert_eq!(out.hits[0].file, "changes/2026-06-01-traefik.md");
+        assert!(out.hits[0].score.is_none());
+        let d = out.degraded.expect("degraded");
+        assert_eq!(d.reason, DegradedReason::NotConfigured);
+        assert!(
+            d.message.contains(URL_VAR) && d.message.contains(TOKEN_VAR),
+            "{}",
+            d.message
+        );
+        // A refused value is still refused before anything is answered.
+        let e = run(&cfg, &WikiEnv::unconfigured(), args("  "))
             .await
             .unwrap_err();
-        let HlError::WikiUnavailable { message } = hl(&e) else {
-            panic!("{e:?}");
-        };
-        assert!(
-            message.contains(URL_VAR) && message.contains(TOKEN_VAR),
-            "{message}"
-        );
-        let body = crate::node_cmds::error_json(&e);
-        assert_eq!(body["error"], "wiki_unavailable", "{body}");
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
     }
 
     #[tokio::test]
@@ -144,7 +157,6 @@ mod tests {
         let wiki = FakeWiki::start().await;
         let env = WikiEnv {
             wiki: Some(wiki.wiki()),
-            missing: vec![],
         };
         for bad in [
             SearchArgs {
@@ -178,7 +190,6 @@ mod tests {
         ]));
         let env = WikiEnv {
             wiki: Some(wiki.wiki()),
-            missing: vec![],
         };
         let out = run(
             &cfg,
@@ -199,22 +210,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failing_wiki_keeps_its_typed_error() {
+    async fn a_wiki_that_is_down_is_answered_from_the_keyword_fallback() {
         let (_d, cfg) = seeded();
         let env = WikiEnv {
             wiki: Some(fake::client(&fake::refused_base(), "s3cret")),
-            missing: vec![],
         };
-        let e = run(&cfg, &env, args("x")).await.unwrap_err();
-        assert!(
-            matches!(hl(&e), HlError::Unreachable { node, .. } if node == "wiki"),
-            "{e:?}"
-        );
+        let out = run(&cfg, &env, args("traefik")).await.expect("degraded");
+        assert_eq!(out.count, 1);
+        assert_eq!(out.hits[0].file, "changes/2026-06-01-traefik.md");
+        assert!(out.hits[0].score.is_none());
+        let d = out.degraded.expect("marked degraded");
+        assert_eq!(d.reason, hlctrl_core::types::DegradedReason::Unreachable);
+    }
 
+    #[tokio::test]
+    async fn a_failing_wiki_keeps_its_typed_error() {
+        let (_d, cfg) = seeded();
         let wiki = FakeWiki::start().await;
         let env = WikiEnv {
             wiki: Some(fake::client(&wiki.base, "wrong")),
-            missing: vec![],
         };
         let e = run(&cfg, &env, args("x")).await.unwrap_err();
         let body = crate::node_cmds::error_json(&e);

@@ -1301,8 +1301,9 @@ mod tests {
                 nodes: vec![s("box4")],
                 tags: vec![s("net")],
                 snippet: s("the text"),
-                score: 0.5,
+                score: Some(0.5),
             }],
+            degraded: None,
         };
         let v = serde_json::to_value(r).unwrap();
         for p in paths("homelab_changelog_search") {
