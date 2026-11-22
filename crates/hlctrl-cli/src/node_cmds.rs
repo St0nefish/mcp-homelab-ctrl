@@ -209,6 +209,10 @@ pub struct SecretGenerateArgs {
     /// Why; recorded in the changelog (the value never is).
     #[arg(long)]
     reason: Option<String>,
+    /// Record this change in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this change; `--reason` still names
     /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -283,6 +287,10 @@ pub struct JobStartArgs {
     /// Why; recorded in the changelog when given.
     #[arg(long)]
     reason: Option<String>,
+    /// Record this job in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this job; `--reason` still names the
     /// lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -329,6 +337,10 @@ pub struct JobRemoveArgs {
     /// Why; recorded in the changelog when given.
     #[arg(long)]
     reason: Option<String>,
+    /// Record this removal in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this removal; `--reason` still names the
     /// lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -363,6 +375,10 @@ pub struct SecretCopyArgs {
     /// Why; recorded in the changelog (the value never is).
     #[arg(long)]
     reason: Option<String>,
+    /// Record this change in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this change; `--reason` still names
     /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -402,6 +418,10 @@ pub struct SecretWireArgs {
     /// Why; recorded in the changelog.
     #[arg(long)]
     reason: Option<String>,
+    /// Record this change in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this change; `--reason` still names
     /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -436,6 +456,10 @@ pub struct SecretDeleteArgs {
     /// Why; recorded in the changelog (the value never is).
     #[arg(long)]
     reason: Option<String>,
+    /// Record this change in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
     /// Write no changelog entry for this change; `--reason` still names
     /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
@@ -522,6 +546,8 @@ pub enum SanoidCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -545,6 +571,8 @@ pub enum SanoidCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -583,6 +611,36 @@ pub struct BaselineScopeArgs {
     /// Why; recorded in the changelog.
     #[arg(long)]
     reason: Option<String>,
+    #[command(flatten)]
+    log: ChangelogFlags,
+}
+
+/// The `--changelog` / `--no-changelog` pair of a command that records its
+/// change, the MCP tool's tri-state `changelog` argument: neither flag is the
+/// operation's default (recorded when `--reason` is given), `--changelog`
+/// asks for the entry and `--no-changelog` writes none. The CLI reads no
+/// `server.yaml` and requires no reason.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+pub struct ChangelogFlags {
+    /// Record this change in the changelog (with `--reason`), as it is by
+    /// default.
+    #[arg(long, conflicts_with = "no_changelog")]
+    changelog: bool,
+    /// Write no changelog entry for this change. Without `--reason` no entry
+    /// is written either.
+    #[arg(long)]
+    no_changelog: bool,
+}
+
+impl ChangelogFlags {
+    /// The entry mode the flags ask for
+    /// ([`ChangelogRequest::from_flags`]).
+    pub fn mode(self) -> EntryMode {
+        EntryMode::request(ChangelogRequest::from_flags(
+            self.changelog,
+            self.no_changelog,
+        ))
+    }
 }
 
 /// [`BaselineScopeArgs`] and the item `compose-baseline-add|remove` takes.
@@ -686,6 +744,10 @@ pub enum FilesCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -733,6 +795,10 @@ pub enum FilesCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -763,6 +829,10 @@ pub enum FilesCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -801,6 +871,10 @@ pub enum FileTreeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -839,6 +913,10 @@ pub enum FileTreeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -878,6 +956,10 @@ pub enum FileTreeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -906,6 +988,10 @@ pub enum FileTreeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -1024,6 +1110,10 @@ pub enum SecretsCmd {
         /// Why; recorded in the changelog (the reference and value never are).
         #[arg(long)]
         reason: Option<String>,
+        /// Record this change in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this change; `--reason` still names
         /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
@@ -1177,6 +1267,8 @@ pub enum StorageCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
     },
 }
 
@@ -1224,6 +1316,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
     },
 
     /// Set one ZFS property on a dataset (`zfs set`); prints it before and
@@ -1250,6 +1344,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -1272,6 +1368,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -1290,6 +1388,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
     },
 
     /// Roll a ZFS dataset back to any of its snapshots. IRREVERSIBLE:
@@ -1314,6 +1414,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -1344,6 +1446,8 @@ pub enum DatasetCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Skip the typed-name confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -1399,6 +1503,8 @@ pub enum RuntimeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -1468,6 +1574,8 @@ pub enum RuntimeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: ChangelogFlags,
         /// Accepted for scripts and ignored: the command asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -1575,6 +1683,10 @@ pub enum RuntimeCmd {
         /// Why; recorded in the changelog when given.
         #[arg(long)]
         reason: Option<String>,
+        /// Record this copy in the changelog (with `--reason`), as it is by
+        /// default.
+        #[arg(long, conflicts_with = "no_changelog")]
+        changelog: bool,
         /// Write no changelog entry for this call.
         #[arg(long)]
         no_changelog: bool,
@@ -1753,12 +1865,8 @@ impl Env<'_> {
     /// Record a change in the changelog under `reason`
     /// ([`hlctrl_core::changelog::log_change`]): the state clone, with a
     /// guard of its own, because the CLI runs no concurrent pull. The
-    /// outcome (`{"logged": ...}`); never fails the change.
-    async fn log(&self, record: ChangeRecord<'_>, reason: Option<&str>) -> Value {
-        self.log_as(record, reason, EntryMode::DEFAULT).await
-    }
-
-    /// [`log`](Self::log), with the command's `--no-changelog` as `mode`.
+    /// outcome (`{"logged": ...}`); never fails the change. `mode` is the
+    /// command's `--changelog` / `--no-changelog` ([`ChangelogFlags::mode`]).
     async fn log_as(
         &self,
         record: ChangeRecord<'_>,
@@ -1961,6 +2069,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
             group,
             mode,
             reason,
+            changelog,
             no_changelog,
         } => {
             let selector = change::file_selector(path, target.map(FileTarget::from))?;
@@ -2003,7 +2112,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 "file.edit",
                 &resolved,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
             )
             .await;
             Ok(changed.to_edit_value(changelog))
@@ -2020,6 +2129,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
             group,
             mode,
             reason,
+            changelog,
             no_changelog,
         } => {
             let content = text_arg("content", content, content_file)?
@@ -2050,7 +2160,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 "file.write",
                 &resolved,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
             )
             .await;
             Ok(changed.to_value(changelog))
@@ -2064,6 +2174,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
             group,
             mode,
             reason,
+            changelog,
             no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
@@ -2075,7 +2186,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 "file.attrs",
                 &resolved,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
             )
             .await;
             Ok(changed.to_value(changelog))
@@ -2120,6 +2231,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             path,
             read_sha256,
             reason,
+            changelog,
             no_changelog,
             preflight,
             yes: _,
@@ -2151,7 +2263,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 "file.remove",
                 &resolved,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
             )
             .await;
             let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
@@ -2167,6 +2279,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             group,
             mode,
             reason,
+            changelog,
             no_changelog,
         } => {
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), mode.as_deref())?;
@@ -2186,7 +2299,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                     "dir.create",
                     &resolved,
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await
             } else {
@@ -2207,6 +2320,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             path,
             recursive,
             reason,
+            changelog,
             no_changelog,
             preflight,
             yes: _,
@@ -2252,7 +2366,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 op,
                 &resolved,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
             )
             .await;
             let mut body = change_value(&resolved.node, extra, &change);
@@ -2266,6 +2380,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             from,
             to,
             reason,
+            changelog,
             no_changelog,
         } => {
             let address = file_address(&addr, &node)?;
@@ -2295,7 +2410,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &format!("{} -> {}", from.path, to.path),
                     },
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await;
             let mut body = change_value(
@@ -2344,6 +2459,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             compose_service,
             node,
             reason,
+            log,
         }) => {
             let name = compose_service.as_deref().unwrap_or(&service);
             let compose_service = ServiceName::parse(name).map_err(|e| HlError::InvalidInput {
@@ -2354,6 +2470,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 &service,
                 node.as_deref(),
                 reason.as_deref(),
+                log.mode(),
                 BaselineChangeCmd::Set(compose_service),
             )
             .await
@@ -2371,6 +2488,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 &scope.service,
                 scope.node.as_deref(),
                 scope.reason.as_deref(),
+                scope.log.mode(),
                 BaselineChangeCmd::Add(svc, item),
             )
             .await
@@ -2388,6 +2506,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 &scope.service,
                 scope.node.as_deref(),
                 scope.reason.as_deref(),
+                scope.log.mode(),
                 BaselineChangeCmd::Remove(svc, item),
             )
             .await
@@ -2444,6 +2563,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             owner,
             group,
             reason,
+            changelog,
             no_changelog,
             yes: _,
         } => {
@@ -2505,7 +2625,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &written.changelog_subject(),
                     },
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -2520,6 +2640,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             alphabet,
             replace,
             reason,
+            changelog,
             no_changelog,
             yes: _,
         }) => {
@@ -2567,7 +2688,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &written.changelog_subject(),
                     },
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -2582,6 +2703,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             file_var,
             name,
             reason,
+            changelog,
             no_changelog,
             yes: _,
         }) => {
@@ -2632,7 +2754,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                             subject: &wired.changelog_subject(),
                         },
                         reason.as_deref(),
-                        EntryMode::from_flag(!no_changelog),
+                        EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                     )
                     .await
                 }
@@ -2648,6 +2770,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             key,
             preflight,
             reason,
+            changelog,
             no_changelog,
             yes: _,
         }) => {
@@ -2701,7 +2824,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &deleted.changelog_subject(),
                     },
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await;
             Ok(deleted.to_value(changelog))
@@ -2717,6 +2840,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
             to_key,
             replace,
             reason,
+            changelog,
             no_changelog,
             yes: _,
         }) => {
@@ -2775,7 +2899,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &written.changelog_subject(),
                     },
                     reason.as_deref(),
-                    EntryMode::from_flag(!no_changelog),
+                    EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 )
                 .await;
             Ok(written.to_value(changelog))
@@ -2851,6 +2975,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
             snapshot,
             node,
             reason,
+            log,
         } if dataset.as_deref().is_some_and(btrfs_target::is_btrfs_name)
             || snapshot.as_deref().is_some_and(btrfs_target::is_btrfs_name) =>
         {
@@ -2870,7 +2995,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                 btrfs_node_target(env, node.as_deref(), Capability::Snapshots).await?;
             let taken = mgr.create_snapshot(&path, &slug).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "btrfs",
                         op: "snapshot.create",
@@ -2878,6 +3003,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &taken,
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             Ok(json!({
@@ -2897,6 +3023,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
             snapshot,
             node,
             reason,
+            log,
         } => {
             let req = zfs_mutate::SnapshotCreateRequest::parse(
                 dataset.as_deref(),
@@ -2932,7 +3059,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                                 return Err(e.into());
                             };
                             let changelog = env
-                                .log(
+                                .log_as(
                                     ChangeRecord {
                                         area: "zfs",
                                         op,
@@ -2940,6 +3067,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                                         subject: &s.to_string(),
                                     },
                                     reason.as_deref(),
+                                    log.mode(),
                                 )
                                 .await;
                             return Err(zfs_mutate::with_changelog(e, changelog).into());
@@ -2976,7 +3104,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                 }
             };
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op,
@@ -2984,6 +3112,7 @@ async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &subject,
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             body["changelog"] = changelog;
@@ -3008,6 +3137,7 @@ async fn execute_datasets(
             mode,
             props,
             reason,
+            log,
         } if btrfs_target::is_btrfs_name(&dataset) => {
             for (arg, given) in [
                 ("--mountpoint", mountpoint.is_some()),
@@ -3027,7 +3157,7 @@ async fn execute_datasets(
             let (mgr, node) = btrfs_node_target(env, node.as_deref(), Capability::Datasets).await?;
             let out = mgr.create_subvolume(&path).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "btrfs",
                         op: "dataset.create",
@@ -3035,6 +3165,7 @@ async fn execute_datasets(
                         subject: &path.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3051,6 +3182,7 @@ async fn execute_datasets(
             mode,
             props,
             reason,
+            log,
         } => {
             let props = parse_props(&props)?;
             let req = zfs_mutate::CreateRequest::parse(
@@ -3071,7 +3203,7 @@ async fn execute_datasets(
             .await?;
             let out = mgr.create_dataset(&req).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "dataset.create",
@@ -3079,6 +3211,7 @@ async fn execute_datasets(
                         subject: &req.dataset.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3092,6 +3225,7 @@ async fn execute_datasets(
             value,
             node,
             reason,
+            log,
             yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
@@ -3107,7 +3241,7 @@ async fn execute_datasets(
             let out = mgr.set_property(&dataset, prop, parsed).await?;
             // The raw value the caller gave, as the tool records it.
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "dataset.set",
@@ -3115,6 +3249,7 @@ async fn execute_datasets(
                         subject: &format!("{dataset} {}={value}", out.prop),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3127,6 +3262,7 @@ async fn execute_datasets(
             prop,
             node,
             reason,
+            log,
             yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
@@ -3141,7 +3277,7 @@ async fn execute_datasets(
             .await?;
             let out = mgr.inherit_property(&dataset, prop).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "dataset.inherit",
@@ -3149,6 +3285,7 @@ async fn execute_datasets(
                         subject: &format!("{dataset} {}", out.prop),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3160,6 +3297,7 @@ async fn execute_datasets(
             dataset,
             node,
             reason,
+            log,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Share)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
@@ -3172,7 +3310,7 @@ async fn execute_datasets(
             .await?;
             let out = mgr.share_dataset(&dataset).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "dataset.share",
@@ -3180,6 +3318,7 @@ async fn execute_datasets(
                         subject: &dataset.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3192,6 +3331,7 @@ async fn execute_datasets(
             node,
             destroy_later,
             reason,
+            log,
             yes,
         } => {
             zfs_only(env, &snapshot, node.as_deref(), Capability::Rollback)?;
@@ -3206,7 +3346,7 @@ async fn execute_datasets(
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let out = mgr.rollback_to(&snapshot, destroy_later).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "dataset.rollback",
@@ -3214,6 +3354,7 @@ async fn execute_datasets(
                         subject: &snapshot.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3234,6 +3375,7 @@ async fn execute_datasets(
             release_hold: None,
             node,
             reason,
+            log,
             yes,
         } if btrfs_target::is_btrfs_name(&snapshot) => {
             let snapshot = BtrfsSnapshotPath::parse(&snapshot)?;
@@ -3242,7 +3384,7 @@ async fn execute_datasets(
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let (subvolume_id, exists) = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "btrfs",
                         op: "snapshot.destroy",
@@ -3250,6 +3392,7 @@ async fn execute_datasets(
                         subject: &snapshot.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             Ok(json!({
@@ -3268,6 +3411,7 @@ async fn execute_datasets(
             release_hold: Some(tag),
             node,
             reason,
+            log,
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
@@ -3282,7 +3426,7 @@ async fn execute_datasets(
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let released = mgr.release_hold(&snapshot, &tag).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "snapshot.release",
@@ -3290,6 +3434,7 @@ async fn execute_datasets(
                         subject: &zfs_mutate::hold_subject(&released, &tag),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             Ok(json!({
@@ -3306,6 +3451,7 @@ async fn execute_datasets(
             release_hold: None,
             node,
             reason,
+            log,
             yes,
         } => {
             let snapshot = zfs_mutate::parse_snapshot(&snapshot)?;
@@ -3319,7 +3465,7 @@ async fn execute_datasets(
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let exists = mgr.destroy_snapshot_and_verify(&snapshot).await?;
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "zfs",
                         op: "snapshot.destroy",
@@ -3327,6 +3473,7 @@ async fn execute_datasets(
                         subject: &snapshot.to_string(),
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             Ok(json!({
@@ -3365,6 +3512,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             node,
             unused_older_than_hours,
             reason,
+            log,
             yes: _,
         } => {
             let mode = node_ops::prune_mode(unused_older_than_hours)?;
@@ -3381,7 +3529,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 None => "dangling images".to_string(),
             };
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "docker",
                         op: "image.prune",
@@ -3389,6 +3537,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &subject,
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3434,6 +3583,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             name,
             expect_project,
             reason,
+            log,
             preflight,
             yes: _,
         } => {
@@ -3465,7 +3615,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 None => format!("volume {}", out.name),
             };
             let changelog = env
-                .log(
+                .log_as(
                     ChangeRecord {
                         area: "docker",
                         op: "volume.remove",
@@ -3473,6 +3623,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                         subject: &subject,
                     },
                     reason.as_deref(),
+                    log.mode(),
                 )
                 .await;
             let mut body = with_node(&node, &out);
@@ -3549,6 +3700,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             overwrite,
             sha256,
             reason,
+            changelog,
             no_changelog,
         } => {
             // Exactly one source, and its bytes before any session: the same
@@ -3586,7 +3738,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 &GitRepo::new(&env.cfg.state_root),
                 &tokio::sync::RwLock::new(()),
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::docker_copy_in(
                     env.runner.as_ref(),
                     env.inv,
@@ -3674,6 +3826,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             user,
             workdir,
             reason,
+            changelog,
             no_changelog,
             yes: _,
             argv,
@@ -3707,7 +3860,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 },
                 &argv,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::job_start(
                     env.runner.as_ref(),
                     env.inv,
@@ -3761,6 +3914,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             stop,
             node,
             reason,
+            changelog,
             no_changelog,
         }) => {
             let job_id = node_ops::parse_job_id(&job_id)?;
@@ -3786,7 +3940,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 &m.project,
                 job_id,
                 reason.as_deref(),
-                EntryMode::from_flag(!no_changelog),
+                EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::job_remove(
                     env.runner.as_ref(),
                     env.inv,
@@ -4059,6 +4213,7 @@ async fn sanoid_command(cmd: SanoidCmd, env: &Env<'_>) -> Result<Value> {
             process_children_only,
             node,
             reason,
+            log,
             yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
@@ -4080,8 +4235,16 @@ async fn sanoid_command(cmd: SanoidCmd, env: &Env<'_>) -> Result<Value> {
             )
             .await?;
             let out = mgr.sanoid_set(&req).await?;
-            let changelog =
-                sanoid_changelog(env, "sanoid.set", &node, &dataset, &out, reason.as_deref()).await;
+            let changelog = sanoid_changelog(
+                env,
+                "sanoid.set",
+                &node,
+                &dataset,
+                &out,
+                reason.as_deref(),
+                log.mode(),
+            )
+            .await;
             let mut body = with_node(&node, &out);
             body["changelog"] = changelog;
             Ok(body)
@@ -4092,6 +4255,7 @@ async fn sanoid_command(cmd: SanoidCmd, env: &Env<'_>) -> Result<Value> {
             expected_sha256,
             node,
             reason,
+            log,
             yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
@@ -4112,6 +4276,7 @@ async fn sanoid_command(cmd: SanoidCmd, env: &Env<'_>) -> Result<Value> {
                 &dataset,
                 &out,
                 reason.as_deref(),
+                log.mode(),
             )
             .await;
             let mut body = with_node(&node, &out);
@@ -4130,11 +4295,12 @@ async fn sanoid_changelog(
     dataset: &hlctrl_core::priv_client::proto::zfs_ops::Dataset,
     change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
     reason: Option<&str>,
+    mode: EntryMode,
 ) -> Value {
     if !change.changed {
         return json!({"logged": false, "reason": "unchanged"});
     }
-    env.log(
+    env.log_as(
         ChangeRecord {
             area: "zfs",
             op,
@@ -4142,6 +4308,7 @@ async fn sanoid_changelog(
             subject: &sanoid::changelog_subject(dataset, change),
         },
         reason,
+        mode,
     )
     .await
 }
@@ -4266,6 +4433,7 @@ async fn baseline_change(
     service: &str,
     node: Option<&str>,
     reason: Option<&str>,
+    mode: EntryMode,
     cmd: BaselineChangeCmd,
 ) -> Result<Value> {
     use hlctrl_core::compose_baseline::{self, ChangeTarget, Run};
@@ -4332,7 +4500,7 @@ async fn baseline_change(
     body["changed"] = json!(!done.changes.is_empty());
     if !done.changes.is_empty() {
         body["changelog"] = env
-            .log(
+            .log_as(
                 ChangeRecord {
                     area: "baseline",
                     op,
@@ -4340,6 +4508,7 @@ async fn baseline_change(
                     subject: &subject,
                 },
                 reason,
+                mode,
             )
             .await;
         // The record is then copied to the history in git (best effort: a
@@ -4837,10 +5006,76 @@ mod tests {
                 "true",
             ],
             &["sanoid", "remove", "tank/app", "--expected-sha256", "x"],
+            // Every command that records its change takes `--changelog` and
+            // `--no-changelog`, as its tool takes `changelog`.
+            &["dataset-create", "tank/app", "--changelog"],
+            &["dataset-set", "tank/app", "atime", "off", "--no-changelog"],
+            &["dataset-inherit", "tank/app", "atime", "--changelog"],
+            &["dataset-share", "tank/app", "--no-changelog"],
+            &["dataset-rollback", "tank/app@pre-x", "--changelog"],
+            &[
+                "snapshot-create",
+                "tank/app",
+                "--slug",
+                "x",
+                "--no-changelog",
+            ],
+            &["snapshot-destroy", "tank/app@pre-x", "--changelog"],
+            &[
+                "sanoid",
+                "remove",
+                "tank/app",
+                "--expected-sha256",
+                "x",
+                "--no-changelog",
+            ],
+            &["docker-image-prune", "box4", "--changelog"],
+            &["docker-volume-remove", "box4", "v", "--no-changelog"],
+            &["compose-baseline-set", "myapp", "--changelog"],
+            &[
+                "compose-baseline-add",
+                "myapp",
+                "--item",
+                "{}",
+                "--no-changelog",
+            ],
+            &["job-start", "myapp", "migrate", "--changelog", "--", "ls"],
+            &["job-remove", "myapp", "0123456789abcdef", "--changelog"],
+            &["docker-copy-in", "myapp", "--path", "/x", "--changelog"],
+            &[
+                "file-rename",
+                "myapp",
+                "--from",
+                "a",
+                "--to",
+                "b",
+                "--changelog",
+            ],
+            &["secret-delete", "myapp", "--name", "app.env", "--changelog"],
         ] {
             let mut args = vec!["hlctrl"];
             args.extend_from_slice(ok);
             assert!(Harness::try_parse_from(args).is_ok(), "{ok:?}");
+        }
+        // The two flags conflict.
+        for cmd in [
+            &["dataset-share", "tank/app"][..],
+            &["docker-image-prune", "box4"],
+            &["compose-baseline-set", "myapp"],
+            &["job-remove", "myapp", "0123456789abcdef"],
+            &["docker-copy-in", "myapp", "--path", "/x"],
+            &["file-remove", "myapp", "--path", "a"],
+            &["secret-delete", "myapp", "--name", "app.env"],
+        ] {
+            let mut args = vec!["hlctrl"];
+            args.extend_from_slice(cmd);
+            args.extend(["--changelog", "--no-changelog"]);
+            let err = Harness::try_parse_from(args).expect_err("conflicting flags");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{cmd:?}"
+            );
         }
         for bad in [
             &["docker-exec", "myapp", "--reason", "why"][..],
@@ -6090,6 +6325,46 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out["space_reclaimed"], "0B");
+        // `--no-changelog` withholds only the entry: the prune still runs.
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-image-prune",
+                "box4",
+                "--unused-older-than-hours",
+                "24",
+                "--reason",
+                "disk full",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["space_reclaimed"], "0B");
+        assert_eq!(
+            out["changelog"],
+            json!({"logged": false, "reason": "suppressed"})
+        );
+        assert_eq!(h.calls_of(Method::DockerImagePrune).len(), 2);
+        // `--changelog` asks for it (attempted: the test state clone does not
+        // exist, so it is reported, not raised).
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-image-prune",
+                "box4",
+                "--unused-older-than-hours",
+                "24",
+                "--reason",
+                "disk full",
+                "--changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert!(out["changelog"].get("error").is_some(), "{out}");
         let out = run_cmd(
             &h,
             &["lock-status", "box4", "--project", "myapp"],

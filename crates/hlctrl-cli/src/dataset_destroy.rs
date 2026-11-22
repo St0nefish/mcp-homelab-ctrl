@@ -51,6 +51,10 @@ pub struct Request<'a> {
     /// Why; held as the lock holder's reason and, after a destroy, recorded
     /// in the changelog.
     pub reason: Option<&'a str>,
+    /// Whether the destroy's entry is written (`--changelog` /
+    /// `--no-changelog`); the preflight, the lock and the confirmation are
+    /// the same either way.
+    pub changelog: hlctrl_core::changelog::EntryMode,
 }
 
 /// Turn the requested remediations into the options the destroy takes, naming
@@ -326,7 +330,7 @@ pub async fn run(
                     subject: &out.dataset,
                 },
                 req.reason,
-                hlctrl_core::changelog::EntryMode::DEFAULT,
+                req.changelog,
             )
             .await;
             if req.json {
@@ -511,7 +515,7 @@ async fn run_btrfs(
             subject: &out.dataset,
         },
         req.reason,
-        hlctrl_core::changelog::EntryMode::DEFAULT,
+        req.changelog,
     )
     .await;
     if req.json {

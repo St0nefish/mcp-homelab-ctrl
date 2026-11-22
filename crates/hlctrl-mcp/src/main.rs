@@ -492,10 +492,13 @@ impl HomelabServer {
     }
 
     /// Record a change to `subject` (a file path, a dataset) in the changelog
-    /// under the `area` and `op` tags when a reason was given, for a tool that
-    /// takes no `changelog` argument: the operation's default under the
-    /// owner's setting for `key` ([`entry_mode`](Self::entry_mode)). Never
-    /// fails the change it records; see [`log_file_change`](Self::log_file_change).
+    /// under the `area` and `op` tags when a reason was given, as the call's
+    /// `changelog` argument asks under the owner's setting for `key`
+    /// ([`entry_mode`](Self::entry_mode)). Never fails the change it
+    /// records; see [`log_file_change`](Self::log_file_change).
+    // The entry's tags, subject, reason and the call's request are each a
+    // distinct field of the one entry; bundling them would only rename them.
+    #[allow(clippy::too_many_arguments)]
     async fn log_change(
         &self,
         key: PolicyKey<'_>,
@@ -504,8 +507,9 @@ impl HomelabServer {
         node: &str,
         subject: &str,
         reason: &Option<String>,
+        changelog: Option<bool>,
     ) -> Value {
-        let mode = self.entry_mode(key, None);
+        let mode = self.entry_mode(key, changelog);
         self.log_change_as(area, op, node, subject, reason, mode)
             .await
     }
@@ -1063,6 +1067,17 @@ struct DatasetDestroyParams {
     /// Why; required when the `dataset.destroy` policy says so.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the lock
+    /// holder and the audit record. Operators only: a grant's call with
+    /// `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// Which file a `homelab_file_*` call means.
@@ -1296,6 +1311,16 @@ struct ComposeBaselineSetParams {
     /// Why; recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1320,6 +1345,16 @@ struct ComposeBaselineItemParams {
     /// Why; recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// Add or remove a reverse-proxy network.
@@ -2201,6 +2236,16 @@ struct DatasetCreateParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2229,6 +2274,16 @@ struct DatasetSetParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2277,6 +2332,16 @@ struct SanoidSetParams {
     /// Why — recorded in the changelog with the section before and after.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2292,6 +2357,16 @@ struct SanoidRemoveParams {
     /// Why — recorded in the changelog with the section that was removed.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2305,6 +2380,16 @@ struct DatasetShareParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2324,6 +2409,16 @@ struct DatasetRollbackParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2363,6 +2458,16 @@ struct SnapshotCreateParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2381,6 +2486,16 @@ struct SnapshotDestroyParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 /// What `homelab_docker_usage` reports.
@@ -2413,6 +2528,16 @@ struct DockerImagePruneParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2445,13 +2570,24 @@ struct DockerVolumeRemoveParams {
     /// Why — recorded in the changelog; the server may require it.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
     /// `true` reports what the removal would do and changes nothing: no
     /// approval prompt, no `docker.volume_remove`, no changelog entry. It
     /// reads the node's own volume listing — the read the removal resolves
     /// the name from — and answers with the volume's row (`driver`, `size`
     /// when the node gave one, `project`, `compose_volume`, `containers`,
     /// `orphan`), `would`, and any refusal the real call would make in
-    /// `would_refuse`. `reason` has no effect: a preflight never logs.
+    /// `would_refuse`. `reason` and `changelog` have no effect: a preflight
+    /// never logs.
     #[serde(default)]
     preflight: bool,
 }
@@ -2467,6 +2603,16 @@ struct HelperUpdateParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3594,6 +3740,7 @@ impl HomelabServer {
                         &node,
                         &out.dataset,
                         &p.reason,
+                        p.changelog,
                     )
                     .await;
                 let mut body = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
@@ -5188,6 +5335,7 @@ impl HomelabServer {
                 &auth.node,
                 &name,
                 &p.reason,
+                p.changelog,
             )
             .await;
         Json(ToolOutput::ok(node_body(&auth.node, &out, Some(changelog))))
@@ -5293,6 +5441,7 @@ impl HomelabServer {
                     &auth.node,
                     &subject,
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
@@ -5332,6 +5481,7 @@ impl HomelabServer {
                     &auth.node,
                     &auth.name.to_string(),
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
@@ -5442,7 +5592,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_set_of(&auth, &req).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref(), p.changelog)
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -5488,7 +5638,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_remove_of(&auth, &p.expected_sha256).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref(), p.changelog)
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -5535,6 +5685,7 @@ impl HomelabServer {
                     &auth.node,
                     &auth.snapshot.to_string(),
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
@@ -5624,6 +5775,7 @@ impl HomelabServer {
                                     &auth.node,
                                     &s.to_string(),
                                     &p.reason,
+                                    p.changelog,
                                 )
                                 .await;
                             return Err(zfs_mutate::with_changelog(e, changelog));
@@ -5641,6 +5793,7 @@ impl HomelabServer {
                             &auth.node,
                             &subject,
                             &p.reason,
+                            p.changelog,
                         )
                         .await;
                     let mut body = node_body(&auth.node, &out, Some(changelog));
@@ -5665,6 +5818,7 @@ impl HomelabServer {
                             &auth.node,
                             &zfs_mutate::hold_subject(&held, &tag),
                             &p.reason,
+                            p.changelog,
                         )
                         .await;
                     Ok(json!({
@@ -5733,6 +5887,7 @@ impl HomelabServer {
                         &auth.node,
                         &zfs_mutate::hold_subject(&released, &tag),
                         &p.reason,
+                        p.changelog,
                     )
                     .await;
                 return Ok(json!({
@@ -5752,6 +5907,7 @@ impl HomelabServer {
                     &auth.node,
                     &auth.snapshot.to_string(),
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(json!({
@@ -5861,6 +6017,7 @@ impl HomelabServer {
                     &p.node,
                     &subject,
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
@@ -5951,6 +6108,7 @@ impl HomelabServer {
                     &p.node,
                     &subject,
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
@@ -6025,6 +6183,7 @@ impl HomelabServer {
                         &p.node,
                         &subject,
                         &p.reason,
+                        p.changelog,
                     )
                     .await,
                 ),
@@ -7822,6 +7981,7 @@ impl HomelabServer {
                     locator: &p.service,
                     node: p.node.as_deref(),
                     reason: p.reason.as_deref(),
+                    changelog: p.changelog,
                 },
                 baseline_change::Change::Set { service },
             )
@@ -7859,6 +8019,7 @@ impl HomelabServer {
                     locator: &p.service,
                     node: p.node.as_deref(),
                     reason: p.reason.as_deref(),
+                    changelog: p.changelog,
                 },
                 baseline_change::Change::Add { service, item },
             )
@@ -7894,6 +8055,7 @@ impl HomelabServer {
                     locator: &p.service,
                     node: p.node.as_deref(),
                     reason: p.reason.as_deref(),
+                    changelog: p.changelog,
                 },
                 baseline_change::Change::Remove { service, item },
             )
@@ -8665,6 +8827,7 @@ impl HomelabServer {
                 &auth.node,
                 &auth.path.to_string(),
                 &p.reason,
+                p.changelog,
             )
             .await;
         Ok(node_body(&auth.node, &out, Some(changelog)))
@@ -8703,6 +8866,7 @@ impl HomelabServer {
                     &auth.node,
                     &out.dataset,
                     &p.reason,
+                    p.changelog,
                 )
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
@@ -8745,6 +8909,7 @@ impl HomelabServer {
                 &auth.node,
                 &snapshot,
                 &p.reason,
+                p.changelog,
             )
             .await;
         Ok(json!({
@@ -8778,6 +8943,7 @@ impl HomelabServer {
                 &auth.node,
                 &auth.snapshot.to_string(),
                 &p.reason,
+                p.changelog,
             )
             .await;
         Ok(json!({
@@ -16019,6 +16185,7 @@ mod tests {
 
     fn destroy_params(dataset: &str) -> DatasetDestroyParams {
         DatasetDestroyParams {
+            changelog: None,
             dataset: dataset.to_string(),
             node: Some("box4".to_string()),
             release_holds: vec![],
@@ -19641,6 +19808,7 @@ nodes:
 
         fn create_params(dataset: &str, props: &[(&str, &str)]) -> DatasetCreateParams {
             DatasetCreateParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: Some("box4".into()),
                 mountpoint: None,
@@ -19955,6 +20123,7 @@ nodes:
 
         fn set_params(dataset: &str, prop: &str, value: Option<&str>) -> DatasetSetParams {
             DatasetSetParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: None,
                 prop: prop.into(),
@@ -20067,6 +20236,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_dataset_set(Parameters(DatasetSetParams {
+                    changelog: None,
                     dataset: "pool/gone".into(),
                     node: None,
                     prop: "atime".into(),
@@ -20103,6 +20273,7 @@ nodes:
 
         pub(crate) fn sanoid_set_params(dataset: &str) -> SanoidSetParams {
             SanoidSetParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: None,
                 expected_sha256: sanoid_sha('a'),
@@ -20218,6 +20389,7 @@ nodes:
             for (sha, reason) in [("abc", Some("r")), ("abc", None)] {
                 let Json(out) = server
                     .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                        changelog: None,
                         dataset: "pool/app".into(),
                         node: None,
                         expected_sha256: sha.into(),
@@ -20247,6 +20419,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
+                    changelog: None,
                     dataset: "pool/app".into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
@@ -20296,6 +20469,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let remove = |dataset: &str| {
                 Parameters(SanoidRemoveParams {
+                    changelog: None,
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
@@ -20354,6 +20528,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = || DatasetShareParams {
+                changelog: None,
                 dataset: "pool/app".into(),
                 node: None,
                 reason: None,
@@ -20383,6 +20558,7 @@ nodes:
 
         fn rollback_params(snapshot: &str, destroy_later: bool) -> DatasetRollbackParams {
             DatasetRollbackParams {
+                changelog: None,
                 snapshot: snapshot.into(),
                 node: None,
                 destroy_later,
@@ -20652,6 +20828,7 @@ nodes:
 
         fn snapshot_create_params(dataset: &str, slug: &str) -> SnapshotCreateParams {
             SnapshotCreateParams {
+                changelog: None,
                 dataset: Some(dataset.into()),
                 slug: Some(slug.into()),
                 hold: None,
@@ -20667,6 +20844,7 @@ nodes:
             release_hold: Option<&str>,
         ) -> SnapshotDestroyParams {
             SnapshotDestroyParams {
+                changelog: None,
                 snapshot: snapshot.into(),
                 release_hold: release_hold.map(Into::into),
                 node: None,
@@ -20737,6 +20915,7 @@ nodes:
             h.on::<ZfsHold, _>(|_| Ok(Default::default()));
             let (_dir, server) = zfs_server(&h);
             let p = SnapshotCreateParams {
+                changelog: None,
                 dataset: None,
                 slug: None,
                 hold: Some("keep".into()),
@@ -20753,6 +20932,7 @@ nodes:
             assert!(h.calls_of(Method::ZfsSnapshot).is_empty());
 
             let p = SnapshotCreateParams {
+                changelog: None,
                 dataset: None,
                 slug: None,
                 hold: Some("keep".into()),
@@ -20787,6 +20967,7 @@ nodes:
                 (s("pool/app"), s("x"), s("a\nb"), None),
             ] {
                 let p = SnapshotCreateParams {
+                    changelog: None,
                     dataset: dataset.clone(),
                     slug: slug.clone(),
                     hold: hold.clone(),
@@ -21170,6 +21351,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = |hours: Option<u32>| DockerImagePruneParams {
+                changelog: None,
                 node: "box4".into(),
                 unused_older_than_hours: hours,
                 reason: None,
@@ -21204,6 +21386,66 @@ nodes:
                 .homelab_docker_image_prune(Parameters(params(None)))
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+        }
+
+        /// `changelog: false` withholds only the entry of an irreversible
+        /// change: the prune still runs, and the response says the entry was
+        /// suppressed. Omitted, the entry is attempted.
+        #[tokio::test]
+        async fn docker_image_prune_with_changelog_false_prunes_and_writes_no_entry() {
+            let h = FakeHelper::new();
+            h.on::<DockerImagePrune, _>(|_| {
+                Ok(ImagePruneResult {
+                    deleted: vec!["sha256:abc".into()],
+                    untagged: vec![],
+                    space_reclaimed: "1GB".into(),
+                })
+            });
+            let (_dir, mut server) = zfs_server(&h);
+            let params = |changelog: Option<bool>| DockerImagePruneParams {
+                node: "box4".into(),
+                unused_older_than_hours: None,
+                reason: Some("disk full".into()),
+                changelog,
+            };
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(Some(false))))
+                .await;
+            assert_eq!(out.0["space_reclaimed"], "1GB", "{:?}", out.0);
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "suppressed"})
+            );
+            assert_eq!(h.calls_of(Method::DockerImagePrune).len(), 1);
+            // Omitted, the entry is attempted (an error here: the test server
+            // has no state clone).
+            let attempted = |out: &Value| {
+                assert_eq!(out["changelog"]["logged"], false, "{out}");
+                assert!(out["changelog"].get("error").is_some(), "{out}");
+            };
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(None)))
+                .await;
+            attempted(&out.0);
+            assert_eq!(h.calls_of(Method::DockerImagePrune).len(), 2);
+            // Under the owner's `on_request` for the op, only `true` asks for it.
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "ops:\n  docker.image_prune:\n    changelog: on_request\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(None)))
+                .await;
+            assert_eq!(
+                out.0["changelog"],
+                json!({"logged": false, "reason": "routine"})
+            );
+            let Json(out) = server
+                .homelab_docker_image_prune(Parameters(params(Some(true))))
+                .await;
+            attempted(&out.0);
         }
 
         fn volume(
@@ -21250,6 +21492,7 @@ nodes:
 
         fn volume_remove_params(name: &str, expect: Option<&str>) -> DockerVolumeRemoveParams {
             DockerVolumeRemoveParams {
+                changelog: None,
                 node: "box4".into(),
                 name: name.into(),
                 expect_project: expect.map(str::to_string),
@@ -21616,6 +21859,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = |version: Option<&str>| HelperUpdateParams {
+                changelog: None,
                 node: "box4".into(),
                 version: version.map(str::to_string),
                 reason: None,
@@ -21657,6 +21901,7 @@ nodes:
 
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
+                    changelog: None,
                     node: "nope".into(),
                     version: None,
                     reason: None,
@@ -21681,12 +21926,14 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = HelperUpdateParams {
+                changelog: None,
                 node: "box4".into(),
                 version: Some("0.2.0".into()),
                 reason: Some("r".into()),
             };
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
+                    changelog: None,
                     node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: None,
@@ -21736,6 +21983,7 @@ nodes:
             let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
+                    changelog: None,
                     node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: Some("roll out".into()),
@@ -21762,6 +22010,7 @@ nodes:
             let server = test_server(dir.path(), Arc::new(h.clone()));
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
+                    changelog: None,
                     node: "firewall".into(),
                     version: None,
                     reason: Some("r".into()),
@@ -21798,6 +22047,7 @@ nodes:
             });
             let (_dir, server) = zfs_server(&h);
             let params = HelperUpdateParams {
+                changelog: None,
                 node: "box4".into(),
                 version: Some("0.2.0".into()),
                 reason: Some("roll out".into()),
@@ -21819,6 +22069,7 @@ nodes:
             });
             let Json(out) = server
                 .homelab_helper_update(Parameters(HelperUpdateParams {
+                    changelog: None,
                     node: "box4".into(),
                     version: Some("0.2.0".into()),
                     reason: Some("roll out".into()),
@@ -30461,6 +30712,28 @@ nodes:
                 "homelab_compose_run",
                 "homelab_job_start",
                 "homelab_job_remove",
+                "homelab_dataset_create",
+                "homelab_dataset_set",
+                "homelab_dataset_share",
+                "homelab_dataset_rollback",
+                "homelab_dataset_destroy",
+                "homelab_snapshot_create",
+                "homelab_snapshot_destroy",
+                "homelab_sanoid_set",
+                "homelab_sanoid_remove",
+                "homelab_docker_image_prune",
+                "homelab_docker_volume_remove",
+                "homelab_helper_update",
+                "homelab_compose_baseline_set",
+                "homelab_compose_baseline_add",
+                "homelab_compose_baseline_remove",
+                "homelab_project_create",
+                "homelab_project_route",
+                "homelab_project_teardown",
+                "homelab_project_rename",
+                "homelab_service_create",
+                "homelab_service_update",
+                "homelab_service_remove",
             ] {
                 assert!(declaring.iter().any(|d| d == t), "{t}: {declaring:?}");
             }
@@ -30543,6 +30816,19 @@ nodes:
                     declares_reason(tool),
                     "{} is grantable and takes no `reason`: a grant's change would not name \
                      one. Give it one, or list it in WITHOUT_REASON if it changes nothing",
+                    e.tool
+                );
+                // Every tool that records a change takes `changelog`, and a
+                // grant passing `false` to it is refused.
+                assert!(
+                    declares_changelog(tool),
+                    "{} records a change and takes no `changelog` argument",
+                    e.tool
+                );
+                assert!(
+                    grant_changelog_opt_out(&g, tool, args(json!({"changelog": false})).as_ref())
+                        .is_some(),
+                    "{}: a grant may not opt out",
                     e.tool
                 );
                 changing.push(e.tool);
@@ -32158,6 +32444,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let create = |mountpoint: Option<&str>, props: &[(&str, &str)]| {
                 Parameters(DatasetCreateParams {
+                    changelog: None,
                     dataset: "pool3/test/devbox-a/new".into(),
                     node: None,
                     mountpoint: mountpoint.map(str::to_string),
@@ -32241,6 +32528,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let set = |prop: &str, value: &str| {
                 Parameters(DatasetSetParams {
+                    changelog: None,
                     dataset: "pool3/test/devbox-a".into(),
                     node: None,
                     prop: prop.into(),
@@ -32393,6 +32681,7 @@ nodes:
             let g = || grant(devbox_a(&["sanoid.set", "sanoid.remove"]));
             let remove = |dataset: &str| {
                 Parameters(SanoidRemoveParams {
+                    changelog: None,
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: "a".repeat(64),
@@ -32440,6 +32729,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let call = |value: Option<&str>| {
                 Parameters(DatasetSetParams {
+                    changelog: None,
                     dataset: "pool3/test/devbox-a".into(),
                     node: None,
                     prop: "atime".into(),
@@ -33381,6 +33671,7 @@ nodes:
 
         fn set_atime(dataset: &str) -> Parameters<DatasetSetParams> {
             Parameters(DatasetSetParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: None,
                 prop: "atime".into(),
@@ -33459,6 +33750,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let destroy = |dataset: &str| {
                 Parameters(DatasetDestroyParams {
+                    changelog: None,
                     dataset: dataset.into(),
                     node: None,
                     release_holds: vec![],
@@ -33501,6 +33793,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let create = |dataset: &str| {
                 Parameters(DatasetCreateParams {
+                    changelog: None,
                     dataset: dataset.into(),
                     node: None,
                     mountpoint: None,
@@ -33549,6 +33842,7 @@ nodes:
             let (_d, server, h) = devbox_node();
             let destroy = |snapshot: &str| {
                 Parameters(SnapshotDestroyParams {
+                    changelog: None,
                     snapshot: snapshot.into(),
                     release_hold: None,
                     node: None,
@@ -33599,6 +33893,7 @@ nodes:
             h.on::<ZfsReleaseHold, _>(|_| Ok(Default::default()));
             let hold = || {
                 Parameters(SnapshotCreateParams {
+                    changelog: None,
                     dataset: None,
                     slug: None,
                     hold: Some("keep".into()),
@@ -33610,6 +33905,7 @@ nodes:
             };
             let release = || {
                 Parameters(SnapshotDestroyParams {
+                    changelog: None,
                     snapshot: "pool3/test/devbox-a/data@daily".into(),
                     release_hold: Some("keep".into()),
                     node: None,
@@ -33663,6 +33959,7 @@ nodes:
             });
             let create = |dataset: &str| {
                 Parameters(SnapshotCreateParams {
+                    changelog: None,
                     dataset: Some(dataset.into()),
                     slug: Some("x".into()),
                     hold: None,
@@ -36841,6 +37138,7 @@ nodes:
 
         fn create(dataset: &str) -> DatasetCreateParams {
             DatasetCreateParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: None,
                 mountpoint: None,
@@ -36854,6 +37152,7 @@ nodes:
 
         fn destroy(dataset: &str) -> DatasetDestroyParams {
             DatasetDestroyParams {
+                changelog: None,
                 dataset: dataset.into(),
                 node: None,
                 release_holds: vec![],
@@ -36863,6 +37162,7 @@ nodes:
 
         fn snap(dataset: &str, slug: &str) -> SnapshotCreateParams {
             SnapshotCreateParams {
+                changelog: None,
                 dataset: Some(dataset.into()),
                 slug: Some(slug.into()),
                 hold: None,
@@ -36875,6 +37175,7 @@ nodes:
 
         fn snap_destroy(snapshot: &str) -> SnapshotDestroyParams {
             SnapshotDestroyParams {
+                changelog: None,
                 snapshot: snapshot.into(),
                 release_hold: None,
                 node: None,
@@ -37229,6 +37530,7 @@ nodes:
             let (_dir, server) = server(&h);
             let Json(out) = server
                 .homelab_dataset_set(Parameters(DatasetSetParams {
+                    changelog: None,
                     dataset: "/mnt/data/web".into(),
                     node: None,
                     prop: "compression".into(),
@@ -37241,6 +37543,7 @@ nodes:
             assert_eq!(out.0["node"], "desk", "{:?}", out.0);
             let Json(out) = server
                 .homelab_dataset_rollback(Parameters(DatasetRollbackParams {
+                    changelog: None,
                     snapshot: "/mnt/data/web/.snapshots/pre-x-20240101T000000".into(),
                     node: None,
                     destroy_later: false,
@@ -37282,6 +37585,7 @@ nodes:
             );
             let Json(out) = server
                 .homelab_dataset_set(Parameters(DatasetSetParams {
+                    changelog: None,
                     dataset: "/mnt/data/web".into(),
                     node: Some("desk".into()),
                     prop: "compression".into(),

@@ -386,6 +386,8 @@ enum Cmd {
         /// for `--dry-run`) and shown as the lock holder's reason.
         #[arg(long)]
         reason: Option<String>,
+        #[command(flatten)]
+        log: node_cmds::ChangelogFlags,
     },
 
     /// Project lifecycles (`project-route`, ...): the CLI twins of the
@@ -446,6 +448,14 @@ enum Cmd {
         /// it no entry is written.
         #[arg(long, conflicts_with_all = ["check", "status"])]
         reason: Option<String>,
+        /// With `--update`: record each update in the changelog (with
+        /// `--reason`), as it is by default.
+        #[arg(long, conflicts_with_all = ["check", "status", "no_changelog"])]
+        changelog: bool,
+        /// With `--update`: write no changelog entry. Without `--reason` no
+        /// entry is written either.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        no_changelog: bool,
         /// Accepted for scripts and ignored: `--update` asks for no
         /// confirmation.
         #[arg(long, short = 'y')]
@@ -1094,6 +1104,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             yes,
             release_holds,
             reason,
+            log,
         } => {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -1110,6 +1121,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     remediations: dataset_destroy::Remediations { release_holds },
                     json: matches!(out, OutputFormat::Json),
                     reason: reason.as_deref(),
+                    changelog: log.mode(),
                 },
             )
             .await?;
@@ -1180,6 +1192,8 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             version,
             node,
             reason,
+            changelog,
+            no_changelog,
             ..
         } => {
             let target = hlctrl_core::helper_update::parse_target(version.as_deref())?;
@@ -1192,7 +1206,17 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &hlctrl_core::helper_update::UpdateOpts::default(),
             )
             .await?;
-            privileges::log_updates(&cfg, &target, reason.as_deref(), &mut reports).await;
+            privileges::log_updates(
+                &cfg,
+                &target,
+                reason.as_deref(),
+                EntryMode::request(hlctrl_core::changelog::ChangelogRequest::from_flags(
+                    changelog,
+                    no_changelog,
+                )),
+                &mut reports,
+            )
+            .await;
             if !reports.iter().any(privileges::UpdateReport::attempted) {
                 eprintln!("privileges --update: no enabled node with a helper to update");
             }
@@ -5826,6 +5850,63 @@ mod tests {
         ])
         .expect_err("conflicting flags");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    /// `privileges --update`, `dataset-destroy` and the lifecycle commands
+    /// take `--changelog` and `--no-changelog`, in conflict; `privileges`
+    /// refuses them beside `--check` and `--status`.
+    #[test]
+    fn the_changelog_flags_parse_and_conflict() {
+        let ok: &[&[&str]] = &[
+            &["privileges", "--update", "--reason", "r", "--changelog"],
+            &["privileges", "--update", "--no-changelog"],
+            &["dataset-destroy", "tank/app", "--no-changelog"],
+            &[
+                "project-route",
+                "add",
+                "--node",
+                "n",
+                "--slug",
+                "s",
+                "--changelog",
+            ],
+            &["project-teardown", "media", "--node", "n", "--no-changelog"],
+            &["service-remove", "media", "web", "--changelog"],
+        ];
+        for args in ok {
+            let mut argv = vec!["hlctrl"];
+            argv.extend_from_slice(args);
+            assert!(Cli::try_parse_from(&argv).is_ok(), "{args:?}");
+        }
+        let conflicting: &[&[&str]] = &[
+            &["privileges", "--update"],
+            &["dataset-destroy", "tank/app"],
+            &["project-route", "add", "--node", "n", "--slug", "s"],
+            &["project-create", "media", "--node", "n"],
+            &["project-rename", "media", "--node", "n", "--to", "m"],
+            &["project-teardown", "media", "--node", "n"],
+            &["service-create", "media", "--service", "web=nginx"],
+            &["service-update", "media", "web"],
+            &["service-remove", "media", "web"],
+        ];
+        for args in conflicting {
+            let mut argv = vec!["hlctrl"];
+            argv.extend_from_slice(args);
+            argv.extend(["--changelog", "--no-changelog"]);
+            let err = Cli::try_parse_from(&argv).expect_err("conflicting flags");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+        for flag in ["--changelog", "--no-changelog"] {
+            for mode in ["--check", "--status"] {
+                let err = Cli::try_parse_from(["hlctrl", "privileges", mode, flag])
+                    .expect_err("not with --check or --status");
+                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
+        }
     }
 
     /// #229: `compose kill` takes `--signal` by its plain name only; a kill
