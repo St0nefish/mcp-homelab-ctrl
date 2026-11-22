@@ -779,7 +779,10 @@ the same code):
    fail the write: it is reported in `attr_warnings` with its typed error. The
    response's `attrs` reports before, after, and which attributes were applied.
 10. Release the lock, and record a changelog entry — path and diffstat, never
-    secret content — when `reason` is supplied or policy requires one.
+    secret content — when `reason` is supplied or policy requires one, unless
+    the call's `changelog: false` (operators only) or the owner's `server.yaml`
+    `changelog` setting for the op withholds it (TOOLS.md §Conventions, *The
+    automatic changelog entry*).
 
 A secret written by `homelab_secret_set` resolves its `op://` reference first,
 outside any lock, so the lock is never held across a 1Password round trip. It

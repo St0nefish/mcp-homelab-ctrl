@@ -570,7 +570,8 @@ and disagree resolve to `required`.
   `pre-` snapshot on file writes (the snapshot when one can be taken: the
   response's `snapshot` is null otherwise; a compose operation takes the lock
   but no snapshot), that a `reason` passed to a tool is recorded in the
-  changelog so `homelab_changelog_add` is for changes no tool made, that a call
+  changelog (exec and the routine compose verbs need `changelog: true`)
+  so `homelab_changelog_add` is for changes no tool made, that a call
   needing approval asks the user or answers `approval_required` for
   `homelab_approve` (`approval_declined` means nothing ran; a timeout is held
   for `homelab_approve` where that tool is listed), that one
@@ -581,40 +582,94 @@ and disagree resolve to `required`.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
   service that exists on more than one node; it is needed only then.
-- **`changelog` (opt-out of the automatic entry).** The file tools that change
-  something (`homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`,
-  `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`,
-  `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`) and the compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
-  boolean `changelog`, default `true`. `false` writes no changelog entry for the
-  call, whatever its `reason`, and the response's `changelog` is
-  `{"logged": false, "reason": "suppressed"}`: for a change too small to record
-  (a comment, a doc line) or one the caller records itself, once, with
-  `homelab_changelog_add`. It changes nothing else: a `reason` the policy
-  requires (an op `server.yaml` opts in) is still required (`reason_required`), and a given
-  `reason` still names the lock holder and the audit record. `changelog: false`
-  is an operator's alone: a grant principal's call to one of these tools
-  carrying it is refused `invalid_input` before anything runs (and audited as
-  a denial), since a grant cannot be trusted to hide its own changes. Which
-  tools these are is read from each tool's input schema (the tools that
-  declare `changelog`), so a stray `changelog` on any other tool is not this
-  refusal. The CLI twin of each takes
-  `--no-changelog`.
-- **A grant's changes are always recorded, and always carry a `reason`.** Every
-  tool that records a change under its `reason` (the file and secret tools,
-  compose, the dataset, snapshot, sanoid, btrfs, docker image, helper update,
-  `homelab_docker_exec`, `homelab_docker_copy_in` and `homelab_compose_run` tools) writes no entry when
-  an operator gives no `reason` (`{"logged": false, "reason": "no reason"}`). A
-  grant principal's call to one of them without a non-empty `reason` (absent,
-  null, blank or not a string) is refused `reason_required`, as the policy's
-  `require_reason` is, before anything resolves or runs (and audited as a
-  denial); so
-  every change a grant makes is written to the changelog under the reason it
-  gave. Which tools these are is read from each tool's input schema (the tools
-  that declare `reason`), and a test holds every grantable tool to either
-  declaring it or being a read or its own record (`homelab_changelog_add`,
-  `homelab_infra_issue_file`, `homelab_report_status`), so a new tool cannot
-  escape the rule. The `changelog: false` refusal above still applies. An
-  operator's calls are not subject to this rule, and neither is the CLI, which is operator-only.
+- **The automatic changelog entry (both callers).** A tool that changes
+  something writes one changelog entry for the call under its `reason`, after
+  the change succeeded (or, where the tool's section says so, failed after it
+  may have started): the summary is the reason, the tags are `[area, op]`,
+  and the entry names the node and has a body naming what changed, as each
+  tool's section gives it.
+  Whether it is written is decided in this order, and the first rule that
+  applies is the response's `changelog`:
+  - *Suppressed.* `changelog: false` on the call: no entry,
+    `{"logged": false, "reason": "suppressed"}` (operators only, below).
+  - *Policy.* The owner's `server.yaml` `changelog` setting for the op is
+    `never` (§Configuration, *Per-operation policy*): no entry, even with
+    `changelog: true`, `{"logged": false, "reason": "policy"}`.
+  - *No reason.* No `reason`, or a blank one: no entry,
+    `{"logged": false, "reason": "no reason"}`. A lifecycle tool's entry
+    needs no reason (§Project lifecycle tools, *Changelog*).
+  - *Routine.* The op is recorded only on request and the call did not pass
+    `changelog: true`: no entry, `{"logged": false, "reason": "routine"}`.
+    Built in, the **routine** ops are recorded only on request:
+    `homelab_docker_exec` and the compose operations `stop`, `restart`,
+    `start`, `pull` (`homelab_compose`), `rm` and `rmi`
+    (`homelab_compose_remove`); the one list is `ROUTINE_OPS` in
+    `crates/hlctrl-core/src/changelog/mod.rs`, which the CLI reads too. Every
+    other op (compose `up`, `down`, `rebuild`, `kill`, the file and secret
+    tools, `homelab_compose_run`, the job tools, `homelab_docker_copy_in`,
+    the dataset, snapshot, sanoid, btrfs, docker image and volume, helper
+    update and baseline tools, the lifecycle tools) is recorded by default. A
+    `server.yaml` setting of `record` or `on_request` replaces the built-in
+    default for its op.
+  - *Recorded.* Otherwise the entry is written:
+    `{"logged": true, "file": "..."}`, or `{"logged": false, "error": "..."}`
+    when it could not be, which never fails the change (it already happened).
+    A tool's section may add an outcome of its own (`unchanged`, `null`).
+    Because the reason is checked before the routine rule, an operator's exec
+    without a `reason` reports `no reason`; a grant always gives a reason
+    (below), so its exec reports `routine`.
+- **`changelog` (the call's say in its entry).** The tools whose input schema
+  declares `changelog` take it as an optional boolean: the file and secret
+  tools that change something, `homelab_compose`, `homelab_compose_remove`,
+  `homelab_docker_exec`, `homelab_compose_run`, `homelab_docker_copy_in`,
+  `homelab_job_start`, `homelab_job_remove` and the lifecycle tools.
+  - Omitted: the op's default (above).
+  - `true`: record the entry, a routine op included. Any caller may pass it, a
+    grant included. A `reason` is still needed, and an owner's `never` still
+    wins.
+  - `false`: write no entry, for a change too small to record (a comment, a
+    doc line) or one the caller records itself, once, with
+    `homelab_changelog_add`. It changes nothing else: a `reason` the policy
+    requires (an op `server.yaml` opts in) is still required
+    (`reason_required`), and a given `reason` still names the lock holder and
+    the audit record. `changelog: false` is an operator's alone: a grant
+    principal's call carrying it is refused `invalid_input` before anything
+    runs (and audited as a denial), since a grant cannot be trusted to hide
+    its own changes. Which tools these are is read from each tool's input
+    schema, so a stray `changelog` on any other tool is not this refusal.
+  - A tool without the argument (the dataset, snapshot, sanoid, btrfs,
+    docker image and volume, helper update and baseline tools) cannot ask: it
+    records by default, and under an `on_request` setting for its op it
+    records nothing (`routine`).
+  - The CLI twin of each tool takes `--no-changelog`, and `hlctrl
+    docker-exec`, `hlctrl compose-run` and `hlctrl compose` also take
+    `--changelog` (the two conflict; each tool's *CLI* paragraph). The CLI
+    reads no `server.yaml`: it applies the built-in routine defaults only.
+- **A grant's change always carries a `reason`; the changelog records it by
+  default.** Every tool that records a change under its `reason` (the file and
+  secret tools, compose, the dataset, snapshot, sanoid, btrfs, docker image
+  and volume, helper update, job, `homelab_docker_exec`,
+  `homelab_docker_copy_in` and `homelab_compose_run` tools) needs one from a
+  grant: a grant principal's call to one of them without a non-empty `reason`
+  (absent, null, blank or not a string) is refused `reason_required`, as the
+  policy's `require_reason` is, before anything resolves or runs (and audited
+  as a denial). Which tools these are is read from each tool's input schema
+  (the tools that declare `reason`), and a test holds every grantable tool to
+  either declaring it or being a read or its own record
+  (`homelab_changelog_add`, `homelab_infra_issue_file`,
+  `homelab_report_status`), so a new tool cannot escape the rule.
+  - *Tenant (grant):* its change is written to the changelog under the reason
+    it gave, except a routine op it did not pass `changelog: true` for, and an
+    op or project the owner set to `on_request` or `never` in `server.yaml`.
+    It cannot pass `changelog: false`. Every call it makes, recorded or not,
+    is a row of the audit log (§Routes and principals, *Audit log*). That log
+    is the shorter-lived record: it is kept only with `HOMELAB_MCP_STATE_DIR`
+    set, local to the server, and its rows are pruned by age and by count per
+    principal (*Retention* there), while a changelog entry is git history in
+    the state repo.
+  - *Operator (admin):* a `reason` is optional unless `server.yaml`'s
+    `require_reason` asks for one; without one no entry is written. The CLI,
+    which is admin-only, never requires a reason.
 - **Return format:** structured JSON (MCP structured output). Shapes below are
   illustrative.
 - **Post-state:** a removal reads the target back on the node and reports it as
@@ -2174,8 +2229,10 @@ its owner, group and mode.
   exactly one of
   `edits` (array of `{ old, new, replace_all? }`, applied in order) or
   `content` (the complete new file), `read_sha256` (**required**), `owner?`,
-  `group?`, `mode?`, `reason?`, `changelog?` (bool, default `true`; `false`
-  suppresses the changelog entry, operators only, §Conventions). Neither or
+  `group?`, `mode?`, `reason?`, `changelog?` (bool, optional: omitted, the
+  entry is written when a `reason` is given unless the owner's `server.yaml`
+  `changelog` setting says otherwise; `true` records it; `false` suppresses
+  it, operators only; §Conventions, *The automatic changelog entry*). Neither or
   both of `edits`/`content` is `invalid_input`.
 - Each `old` must occur **exactly once** at the point it is applied: zero
   matches and several matches are both errors (`invalid_input`), and there is
@@ -2205,9 +2262,11 @@ its owner, group and mode.
   standards*); a grant's edit with an error finding is refused `denied`
   (rule `standards`).
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
-  "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
-  `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
-  under `changelog: false` (§Conventions) — the same shape `homelab_compose` uses.
+  "error": "..."}`, or `{"logged": false, "reason": ...}` (`suppressed`
+  under `changelog: false`, `policy` under the owner's `never`, `no reason`
+  when `reason` was omitted/blank, `routine` under an `on_request` setting
+  without `changelog: true`; §Conventions, *The automatic changelog entry*)
+  — the same shape `homelab_compose` uses.
 - **Redacted files.** `old` is matched against the **masked** text a read
   returned, never the real one, and the match is mapped back onto the file.
   Every masked value and every alias to one (`*a`, `<<: *a`) is protected:
@@ -3800,7 +3859,9 @@ wiki.
     `unauthorized` is a wrong or missing token, `bad_query` the
     usual answer when `node`, `tag` or `since` is used and the wiki's schema
     does not index `nodes`, `tags` or `date`, whose message names the
-    field. A search without a filter does not depend on that schema. The kinds
+    field, and the answer to a `since` search from a wiki that does not take
+    a date string as a range bound (§Configuration, *Changelog search wiki*).
+    A search without a filter does not depend on either. The kinds
     `embedding_unavailable` and `server` are never returned by this tool:
     they are answered by the keyword fallback (§Behavior).
   - `unreachable` with `node` `wiki` — never returned by this tool: a wiki
@@ -3819,9 +3880,10 @@ wiki.
 
 Validate an entry and land it on the changelog branch. The same underlying
 `changelog_add` function is invoked directly — not through this tool, so no
-separate approval or reason is needed — when `homelab_compose`
-or `homelab_compose_remove` runs with a `reason`, and when a file tool's `reason`
-is supplied (see their sections above).
+separate approval or reason is needed — when a tool records a change under
+its `reason` (§Conventions, *The automatic changelog entry*); for a routine
+op such as an exec, pass that tool `changelog: true` rather than adding an
+entry here.
 
 - **Args:** `summary` (string, required), `nodes` (string[], optional — validated
   against inventory), `tags` (string[], optional), `issues` (int[], optional),
@@ -3875,6 +3937,51 @@ is supplied (see their sections above).
   [--issue N]… [--body B | --body-file FILE] [--date YYYY-MM-DD]`: the same
   `changelog_add` function and answer. It takes no `--reason`, as the tool
   takes none.
+
+### `hlctrl changelog prune` (CLI only)
+
+Remove auto-written changelog entries from the state repo in bulk: the
+owner's (admin's) maintenance of tool-owned data, like `hlctrl state
+sync-baselines`. There is no MCP tool, so no agent session and no grant can
+delete changelog history, and the server never deletes an entry. It runs on
+the CLI's own state clone (`hlctrl_core::changelog::prune`,
+`crates/hlctrl-cli/src/changelog_prune.rs`).
+
+- **Eligibility.** Only an *auto entry* can be removed: its tags are exactly
+  `[area, op]` for a pair a tool writes (`AUTO_OPS` in
+  `crates/hlctrl-core/src/changelog/mod.rs`) and it names no issue. A manual
+  entry (`homelab_changelog_add`, `hlctrl changelog add`) and a lifecycle
+  entry (tags `[project, <op>]`) are never selected, whatever the selectors.
+- **Selectors** (at least one; an auto entry is selected when **any** matches):
+  `--op AREA.OP` (repeatable; the entry's tags joined at the first `.`, as
+  `docker.exec`, `files.file.edit` or `zfs.snapshot.create`, not the
+  `server.yaml` op key; a pair outside `AUTO_OPS` is refused), `--routine-ops`
+  (the routine ops, §Conventions, the same `ROUTINE_OPS` list),
+  `--title-matches REGEX` (the summary), `--body-matches REGEX` (the body; an
+  entry with no body matches none) and `--before YYYY-MM-DD` (dated strictly
+  before that day). Patterns match the text as stored, nothing trimmed.
+- **Keep patterns.** `--keep-title REGEX` and `--keep-body REGEX` rescue a
+  selected entry; on their own they select nothing.
+- **Dry run by default.** Without `--apply` nothing is written: it prints the
+  per-op selected and kept counts, the totals and a sample of selected
+  summaries (escaped for the terminal). `--list FILE` writes every selected
+  path (`changes/<file>`, one per line), on a dry run too.
+- **`--apply`** removes the selected files in **one** commit, `changelog: prune
+  N auto entries`, through `GitRepo::land_tool_commit` (area `changes/` only,
+  built on the freshly fetched tip so entries landed meanwhile survive, never
+  forced; a selected file the tip no longer has is skipped). Nothing is
+  asked: git history keeps every removed file, and `git revert` of the commit
+  restores them. The removal does not shrink the state repo's git history.
+- **`-o json`** prints `dry_run`, `scanned`, `ineligible` (manual entries and
+  unreadable files), `unparseable`, `selected`, `kept`, `rescued`,
+  `selected_by_op`, `kept_by_op`, `sample` (`[{file, date, op, summary}]`) and
+  `applied` (`{removed, skipped, commit}`; `null` on a dry run and when nothing
+  was selected). The path list is never in the JSON; `--list` writes it.
+- **Errors.** No selector, an invalid regular expression (naming the flag),
+  an `--op` outside `AUTO_OPS` and a `--before` that is not a `YYYY-MM-DD`
+  date are refused before anything is read; with `-o json` the refusal is
+  `{"error": "cli", "message": "..."}`, and the command exits non-zero. A
+  landing failure is the changelog's own (`git`, `write_refused`).
 
 ---
 
@@ -4629,13 +4736,16 @@ digest.
     option that was set. The response echoes each that was set, on success and on
     every failure body.
   - `reason` (string, optional unless `server.yaml` sets `require_reason` for
-    the op, and always for a grant; no op requires one by default) — when present
-    and non-blank, auto-writes a changelog entry (below), whatever the
-    operation.
-  - `changelog` (bool, optional, default `true`) — `false` writes no entry for
-    this call; `reason` is still required where the policy requires it
-    (§Conventions). Operator principals only: a grant's call with `false` is
-    `invalid_input`.
+    the op, and always for a grant; no op requires one by default) — the
+    summary of the changelog entry (below).
+  - `changelog` (bool, optional) — omitted, the op's default: `up`, `rebuild`
+    and `kill` are recorded when a `reason` is given, and the routine `start`,
+    `stop`, `restart` and `pull` only with `true`, unless the owner's
+    `server.yaml` `changelog` setting for the op says otherwise. `true` records
+    the entry (an owner's `never` still wins); `false` writes none, and
+    `reason` is still required where the policy requires it (§Conventions,
+    *The automatic changelog entry*). Operator principals only: a grant's call
+    with `false` is `invalid_input`.
 - **Reason gate:** resolved through the policy engine (§Configuration) before
   the op ever runs; `reason_required` if missing and required.
 - **Progress:** when the request carries `_meta.progressToken`, the tool sends
@@ -4652,12 +4762,18 @@ digest.
   ends; without a token none are sent. A client that times out the call has
   not cancelled it: the operation goes on, and may succeed, so check
   `homelab_status` before retrying.
-- **Auto-changelog:** if `reason` is supplied and non-blank, after a
-  *successful* op the tool calls the same `changelog_add` core function
-  `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
-  `tags: ["docker", <operation>]`, and no body. A changelog failure does
-  **not** fail the op (it already happened) — it's reported in the `changelog`
-  field of the result.
+- **Changelog:** after a *successful* op that is recorded (§Conventions, *The
+  automatic changelog entry*), the tool calls the same `changelog_add` core
+  function `homelab_changelog_add` uses with `summary: reason`, `nodes:
+  [node]`, `tags: ["docker", <operation>]`, and a body built from the run's
+  result (`hlctrl_compose::outcome::changelog_body`, the same on both edges):
+  the project and node, the services the run was limited to (when it was),
+  and a table of each container's name, compose service, action (with its
+  completion when the action did not finish) and the state the node reports
+  for it afterwards (`gone` when it no longer exists, `unknown` when it could
+  not be read). Compose's own output, its messages and `reported` are never
+  in it. A changelog failure does **not** fail the op (it already happened) —
+  it's reported in the `changelog` field of the result.
 - **Returns** (on success — `result.success` true):
 
   ```json
@@ -4747,9 +4863,11 @@ digest.
     render it for a terminal.
 
   `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
-  auto-changelog write, `{"logged": false, "error": "..."}` if it failed,
-  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank,
-  or `{"logged": false, "reason": "suppressed"}` under `changelog: false`.
+  changelog write, `{"logged": false, "error": "..."}` if it failed, or
+  `{"logged": false, "reason": ...}` with `suppressed` (`changelog: false`),
+  `policy` (the owner's `never`), `no reason` (`reason` omitted or blank) or
+  `routine` (a routine op without `changelog: true`), the first that applies
+  (§Conventions, *The automatic changelog entry*).
 
   The success body also carries `dropped_lines` (when non-zero),
   `image_status` (`pull`), `stage` (`up`, for a `rebuild` with build options),
@@ -4804,7 +4922,8 @@ digest.
   runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
-  [--force-recreate] [--reason <text>] [--no-changelog]`. It takes the same `operation`,
+  [--force-recreate] [--reason <text>] [--changelog | --no-changelog]`. It
+  takes the same `operation`,
   `services`, `signal`, `no_cache`, `pull` and `force_recreate` rules and refusals as the tool,
   and reports `no_matching_containers` as a failed target with a non-zero exit;
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
@@ -5179,10 +5298,12 @@ compose files and runs `docker compose`.
     node is asked, any lock taken or anything run. The response echoes
     `services` when given.
   - `reason` (string, optional) — required only where `server.yaml` sets
-    `require_reason` for the op, and for a grant. When present and non-blank, auto-writes a changelog entry on success, tagged
-    `["docker", <operation>]`.
-  - `changelog` (bool, optional, default `true`) — as on `homelab_compose`
-    (operator principals only: a grant's call with `false` is
+    `require_reason` for the op, and for a grant. The summary of the
+    changelog entry written on success, tagged `["docker", <operation>]`,
+    with the body `homelab_compose` writes.
+  - `changelog` (bool, optional) — as on `homelab_compose`: omitted, `down`
+    is recorded when a `reason` is given and the routine `rm` and `rmi` only
+    with `true` (operator principals only: a grant's call with `false` is
     `invalid_input`).
   - `preflight` (bool, optional, default `false`) — report what the call would do
     and change nothing (**Preflight** below).
@@ -5198,7 +5319,8 @@ compose files and runs `docker compose`.
   `container` target (refused when the grant is created; §Routes and
   principals, *Grant enforcement*).
 - **CLI.** `hlctrl compose <down|rm|rmi> <service> [--node <name>]
-  [--services <a,b>] [--reason <text>] [--preflight] [--no-changelog]` (`--services`
+  [--services <a,b>] [--reason <text>] [--preflight] [--changelog |
+  --no-changelog]` (`--services`
   for `rm` only), over the same functions and rules as the tool, including the
   `rm` narrowing. Before the run it shows one line saying how the name matched
   and what `rm` narrowed to (`matched service web of project myapp: rm narrowed to web`);
@@ -5301,7 +5423,9 @@ emitted.
   Conventions section and DESIGN.md.
 - **Policy:** `dataset.destroy` (§Configuration). `reason_required` before any
   SSH call.
-- **Auto-changelog:** if `reason` is supplied and non-blank, after a
+- **Auto-changelog:** if `reason` is supplied and non-blank (and the owner's
+  `server.yaml` `changelog` setting for `dataset.destroy` does not withhold
+  it, §Conventions), after a
   *successful* destroy the tool calls the same `changelog_add` core function
   `homelab_changelog_add` uses with `summary: reason`, `nodes: [node]`,
   `tags: ["zfs", "dataset.destroy"]` and the dataset, in backticks, as the
@@ -5466,7 +5590,9 @@ emitted.
   it. `changelog` is the shape `homelab_compose` uses:
   `{"logged": true, "file": "..."}` on success,
   `{"logged": false, "error": "..."}` if the entry failed, or
-  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank.
+  `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank
+  (or `policy` / `routine` under the owner's `never` / `on_request` setting
+  for `dataset.destroy`; the tool takes no `changelog` argument).
 - **Errors:** the standard envelope. Two extra keys can accompany it:
   - `completed_steps` — the `steps` objects above for the changes made before
     the failure; omitted when nothing changed.
@@ -6534,7 +6660,12 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   `timeout_secs?` (1 to 3600; default 60), `max_output_bytes?` (1 to 16777216,
   16 MiB; default 1048576, 1 MiB), `reason?` (required only where
   `server.yaml` sets `require_reason` for `docker.exec`, and for a grant; a
-  blank or missing one is then `reason_required`). A value outside these
+  blank or missing one is then `reason_required`), `changelog?` (an exec is
+  routine: omitted, no entry is written, `{"logged": false, "reason":
+  "routine"}`, unless the owner's `server.yaml` sets `changelog: record` for
+  `docker.exec`; `true` records it under `reason`, so pass it for a command
+  that changes something; an owner's `never` still wins; `false` writes none,
+  operators only, a grant's `false` is `invalid_input`). A value outside these
   rules is `invalid_input`, refused whole (nothing is stripped), before any
   node is asked. An argv element may start with `-`: it runs after the
   container, as the command's own argument, never as a `docker exec` option.
@@ -6719,8 +6850,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   carries `exit_code`, `duration_ms`, `stdout_bytes`, `stderr_bytes`,
   `timed_out` and `truncated`; a run that fails at the helper still records the
   container and argv. An argv that carries a secret therefore puts it in the
-  audit row. The changelog entry (git-tracked, pushed to the state
-  repository) has `reason` as its summary, tags `docker` and `exec`, the node,
+  audit row. The changelog entry, written only on request (`changelog`
+  above; git-tracked, pushed to the state
+  repository), has `reason` as its summary, tags `docker` and `exec`, the node,
   and a body naming only the container and the program, `<container>:
   <argv[0]>`: never an argument, the exit code or the output. An `argv[0]`
   holding a backtick, whitespace or a control character is recorded as
@@ -6734,7 +6866,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   for an operator the approval codes (`approval_required`, `approval_declined`,
   `approval_unavailable`, `approval_stale`).
 - **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
-  [--timeout-secs N] [--max-output-bytes N] [--reason R] [--yes] -- <argv...>`.
+  [--timeout-secs N] [--max-output-bytes N] [--reason R] [--changelog |
+  --no-changelog] [--yes] -- <argv...>`.
   It runs the same core function as the tool (`node_ops::run_recorded_exec`
   over `node_ops::exec_request` and `node_ops::docker_exec`), so the same input
   is refused for the same reason, the service resolves to one running
@@ -6743,14 +6876,19 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   (including the entry for a failed call that may have run) are the tool's. The
   argv is whatever follows `--`, verbatim, and is never a shell string; the
   command has no TTY, stdin, `--privileged`, detach or environment flag.
-  `--reason` is optional; given, it is the changelog summary, and without it
-  no entry is written. Nothing is asked (`--yes` is accepted and ignored). A
+  `--reason` is optional. An exec is routine on the CLI too: an entry is
+  written only with `--changelog` and `--reason` (the reason is its summary);
+  with `--reason` and no `--changelog` the result's `changelog` is `routine`
+  (`no reason` without `--reason`), and
+  `--no-changelog` makes it `suppressed`. Nothing is asked (`--yes` is
+  accepted and ignored). A
   command that exits non-zero is a successful call: the
   JSON carries its `exit_code` (and `redactions`) and the process exits 0. The
   output goes through the same scrub. The self-target refusal
   and the policy engine are the server's; the CLI has neither. The CLI keeps
   no audit log, so a CLI run's full argv is recorded nowhere durable: its
-  changelog entry names the container and the program (argv[0]) only.
+  changelog entry, when it asks for one, names the container and the program
+  (argv[0]) only.
 
 ### `homelab_docker_copy_in`
 
@@ -6778,8 +6916,10 @@ is the CLI counterpart (see *CLI* below).
   resolve one; default: the owner of the file that is already there, or `0:0`
   for a new file), `overwrite?` (default `false`),
   `reason?` (required only where `server.yaml` sets `require_reason` for
-  `docker.copy_in`, and for a grant), `changelog?` (default `true`; `false`
-  writes no entry, and is refused for a grant). A value outside these rules is
+  `docker.copy_in`, and for a grant), `changelog?` (omitted: recorded when a
+  `reason` is given, unless the owner's `server.yaml` `changelog` setting for
+  `docker.copy_in` says otherwise; `true` records it; `false` writes no entry,
+  and is refused for a grant). A value outside these rules is
   `invalid_input`, refused whole, before any node is asked. An argument the
   tool does not take (`encoding`, `append`, `mkdir`, `source`, any other) is
   refused when the call is decoded, never ignored.
@@ -6935,7 +7075,11 @@ node whose helper does not serve it is `unsupported_operation` until it is updat
   `workdir?`, `timeout_secs?`, `max_output_bytes?` as for
   `homelab_docker_exec` (`-u`, `-w` of `docker compose run`), `reason?`
   (required only where `server.yaml` sets `require_reason` for
-  `compose.oneshot`, and for a grant). A value outside these rules is `invalid_input`, refused whole, before
+  `compose.oneshot`, and for a grant), `changelog?` (omitted: recorded when a
+  `reason` is given, unless the owner's `server.yaml` `changelog` setting for
+  `compose.oneshot` says otherwise; `true` records it, an owner's `never`
+  still winning; `false` writes none, operators only, a grant's `false` is
+  `invalid_input`). A value outside these rules is `invalid_input`, refused whole, before
   any node is asked. An argv element may start with `-`: it follows the
   service, as the command's own argument. An argument the tool does not take
   (`env`, `volumes`, `ports`, `entrypoint`, `tty`, `privileged`, any other) is
@@ -7043,12 +7187,14 @@ node whose helper does not serve it is `unsupported_operation` until it is updat
   `bind_denied` + `violations`, `helper_unavailable`, `limit_exceeded`).
 - **CLI.** `hlctrl compose-run <service> <compose_service> [--node N] [--user
   U] [--workdir W] [--timeout-secs N] [--max-output-bytes N] [--reason R]
-  [--yes] -- <argv...>`. It runs the same core function as the tool
+  [--changelog | --no-changelog] [--yes] -- <argv...>`. It runs the same core function as the tool
   (`node_ops::run_recorded_exec` over `node_ops::exec_request`,
   `node_ops::oneshot_service` and `node_ops::compose_oneshot`), resolves the
   project by exact name as the tool does (`discovery::which_with`, `Exact`, then
   `resolve_target`), and prints the tool's fields and writes its changelog
-  entry when `--reason` is given (it is optional). Nothing is asked (`--yes`
+  entry when `--reason` is given (it is optional; the one-shot is not
+  routine, so `--changelog` changes nothing but is accepted for parity, and
+  `--no-changelog` suppresses the entry). Nothing is asked (`--yes`
   is accepted and ignored). The self-target guard and the policy engine are
   the server's; the CLI has neither, and keeps no audit log.
 
@@ -7087,20 +7233,28 @@ changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
 `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`, `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
-`docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
+`docker-image-prune`, `docker-exec`, `docker-copy-in`, `compose-run`,
+`job-start`, `job-remove` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
 subject), only after the change succeeded; the result carries it as
-`changelog`. Without it no entry is written (`changelog` is
-`{"logged": false, "reason": "no reason"}`), `dir-create` of a directory that
-already existed writes none (`changelog` is `null`), and a changelog failure
-never fails the change. The file commands that change something (`file-edit`,
+`changelog`. The CLI never requires a reason: without one no entry is written
+(`changelog` is `{"logged": false, "reason": "no reason"}`), `dir-create` of a
+directory that already existed writes none (`changelog` is `null`), and a
+changelog failure never fails the change. The CLI reads no `server.yaml`, so
+the built-in defaults decide (§Conventions, *The automatic changelog entry*):
+a routine op (`docker-exec`, and `hlctrl compose` `stop`, `restart`, `start`,
+`pull`, `rm` and `rmi`) writes its entry only with `--changelog` (otherwise
+`changelog` is `{"logged": false, "reason": "routine"}`), the tools'
+`changelog: true`; `docker-exec`, `compose-run` and `hlctrl compose` take it.
+The file commands that change something (`file-edit`,
 `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`,
-`file-rename`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`) and `hlctrl compose`
-also take `--no-changelog`,
+`file-rename`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`,
+`secret-wire`), `docker-exec`, `docker-copy-in`, `compose-run`, `job-start`,
+`job-remove` and `hlctrl compose` also take `--no-changelog` (in conflict
+with `--changelog` where both exist),
 the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
-"reason": "suppressed"}`, and `--reason` is still required where the policy
-requires it. The file commands and `dataset-destroy` also hold their
-lock under the reason. `docker-exec` and `compose-run` require `--reason` and always write one.
+"reason": "suppressed"}`. The file commands and `dataset-destroy` also hold their
+lock under the reason.
 The read-only commands, `infra-issue-file` and `infra-issue-search` (Gitea
 only), `hlctrl changelog add`, `hlctrl changelog search`, `state`, `config` and
 `compose check` take none. `snapshot-list` takes `--recursive` and prints every descendant (the
@@ -7173,7 +7327,9 @@ does not serve it is `unsupported_operation` until it is updated
   `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, no wildcard), `node?`, `argv`, `user?`,
   `workdir?` as for `homelab_compose_run` (`-u`, `-w` of `docker compose run`),
   `reason?` (required only where `server.yaml` sets `require_reason` for
-  `compose.job`, and for a grant), `changelog?` (default `true`; `false` writes
+  `compose.job`, and for a grant), `changelog?` (omitted: recorded when a
+  `reason` is given, unless the owner's `server.yaml` `changelog` setting for
+  `compose.job` says otherwise; `true` records it; `false` writes
   no entry for this call — operators only, a grant's `false` is refused). There
   is no `timeout_secs` or `max_output_bytes`: the job is not bounded by the
   call. A value outside these rules is `invalid_input`, refused whole, before
@@ -7340,9 +7496,11 @@ counterpart (see *CLI* below).
   here), `stop?` (default `false`: a job that is still running is refused unless
   this is `true`, and then it is stopped, with the node's own grace, and
   removed), `node?`, `reason?` (required only where `server.yaml` sets
-  `require_reason` for `job.remove`, and for a grant), `changelog?` (default
-  `true`; `false` writes no entry for this call — operators only, a grant's
-  `false` is refused).
+  `require_reason` for `job.remove`, and for a grant), `changelog?` (omitted:
+  recorded when a `reason` is given, unless the owner's `server.yaml`
+  `changelog` setting for `job.remove` says otherwise; `true` records it;
+  `false` writes no entry for this call — operators only, a grant's `false`
+  is refused).
 - **What runs.** The container is the *controller's* answer, never the caller's
   string: the project's jobs are enumerated first (`docker.ps`) and the name
   sent to the helper is the one that enumeration produced, so a name that is
@@ -7429,7 +7587,11 @@ lifecycle tool whose plan fires none runs unasked; an `always` one
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
 <op>]`, with the run id, a step table and what is left; even without a
-`reason`. `changelog: false` suppresses it. The sub-steps write none.
+`reason`. `changelog: false` suppresses it (operators only). The owner's
+`server.yaml` `changelog` setting for the op applies (§Configuration,
+*Per-operation policy*): `never` writes none (`policy`), and `on_request`
+writes one only with `changelog: true` (`routine` otherwise). No lifecycle op
+is routine by default. The sub-steps write none.
 
 **Grants.** The lifecycle ops that reach beyond one project
 (`project.route`, `project.teardown*`, `project.rename*`) are not grantable;
@@ -8232,12 +8394,40 @@ operation-key table of §Routes and principals. Defaults:
 Every op defaults to `require_reason: false`, for every caller: an admin's
 change needs no reason unless `server.yaml` opts its op (or its project) in.
 A grant's change needs a reason whatever this file says (§Conventions, *A
-grant's changes are always recorded*).
+grant's change always carries a `reason`*). No op has a `changelog` setting by
+default: the built-in routine set decides (§Conventions, *The automatic
+changelog entry*).
 
-- **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
-  else `reason_required`. Approval (whether the owner is asked before an
+- **`require_reason`** — when true the op must carry `reason` (which the
+  changelog entry is written under), else `reason_required`. Approval (whether the owner is asked before an
   operator's call runs) is not part of this resolution: it is the file's
   separate `approval` section, below (§Conventions, *Approval*).
+- **`changelog`** — the owner's setting for whether a call's change is
+  written to the changelog. Unset at every level, the built-in default holds
+  (routine ops on request, every other op by default). It is taken at every
+  level `require_reason` is (`default`, `ops.<op>`,
+  `projects.<project>.default`, `projects.<project>.ops.<op>`) and resolves
+  through the same four levels below, independently of it: a level that sets
+  only one of the two passes the other on. Any other value is a parse error.
+  It binds **both callers**, operator (admin) and grant (tenant), alike: the
+  owner writes it, so a `never` is not a grant hiding its own change, and the
+  audit log still records the call. A call's own `changelog: false` stays
+  operator-only (§Conventions). Its keys are the policy's op keys
+  (`docker.exec`, `compose.restart`, `compose.oneshot`, `file.edit`; §Routes
+  and principals), not the changelog entry's tags (`docker` and `restart`),
+  and a project level applies to an op whose call resolves a project (the
+  file, secret, compose, exec, copy-in, one-shot, job, baseline and lifecycle
+  tools); the dataset, snapshot, sanoid, btrfs, docker image and volume and
+  helper tools resolve no project, so only `default` and `ops.<op>` reach
+  them. Only the MCP server reads it: the `hlctrl` CLI reads no `server.yaml`
+  and applies the built-in defaults. The values:
+  - `record`: record by default, a routine op included;
+  - `on_request`: record only when the call passes `changelog: true`; an op
+    whose tool takes no `changelog` argument then records nothing, since it
+    cannot be asked to (`routine`), and a lifecycle tool's entry is written
+    only on request too;
+  - `never`: record nothing, even with `changelog: true` (`{"logged": false,
+    "reason": "policy"}`), a lifecycle tool's entry included.
 - **`require_reason` is enforced on** every file, dir, secret, compose,
   dataset (except `dataset.list`, `dataset.diff` and
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
@@ -8296,6 +8486,9 @@ grant's changes are always recorded*).
     hlctrl-mcp:
       default:
         require_reason: true
+    scratch-test:
+      default:
+        changelog: never
     jellyfin:
       ops:
         compose.restart:
@@ -8513,7 +8706,8 @@ grant's changes are always recorded*).
 - `dataset.destroy` gates `homelab_dataset_destroy`, evaluated before any SSH
   call. It has no project, so only the global `ops` overrides apply. A
   successful destroy with a non-blank `reason` writes a changelog entry,
-  whether or not the key requires one. The preflight tool is ungated.
+  whether or not the key requires one, unless the key's `changelog` setting
+  is `never` or `on_request`. The preflight tool is ungated.
 - `file.attrs` is gated like the other writes: changing a file's owner or mode
   is a mutation, and one that can make a service's config unreadable to the
   container that needs it.
@@ -8824,6 +9018,13 @@ this project; this is the contract the client relies on):
   for the `node`, `tag` and `since` filters, which the wiki can answer only
   for indexed fields; without it such a search is `wiki` with kind
   `bad_query`. A search with no filter works without the schema.
+- **Date-string range bounds on `date`.** `since` is sent as a range on the
+  indexed `date` field whose bound is the date string itself,
+  `{"date": {"gte": "YYYY-MM-DD"}}`. The wiki must accept a date string as a
+  range bound (mcp-md-wiki's date-string range support); a wiki that takes
+  only numeric bounds answers a `since` search `wiki` kind `bad_query`, and
+  the search does not fall back for it. Whether a deployed wiki release
+  supports it is to be re-checked on each wiki upgrade.
 - **Freshness.** The wiki holds its own copy of the repo; an entry is
   searchable after the wiki's webhook (a push to the state repo) has made it
   pull and re-index. A hit for a file the controller's clone does not hold is

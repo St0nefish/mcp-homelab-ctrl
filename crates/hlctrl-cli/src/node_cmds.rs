@@ -1515,7 +1515,8 @@ pub enum RuntimeCmd {
         /// changes something.
         #[arg(long, conflicts_with = "no_changelog")]
         changelog: bool,
-        /// Write no changelog entry for this call (the default for an exec).
+        /// Write no changelog entry for this call (`suppressed`; without
+        /// `--changelog` an exec writes none anyway, `routine`).
         #[arg(long)]
         no_changelog: bool,
         /// Accepted for scripts and ignored: the command asks for no

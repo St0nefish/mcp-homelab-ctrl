@@ -31,6 +31,13 @@
 //! `tags` `any_of`, `date` `gte`); the wiki answers them only for fields its
 //! schema declares `indexed`, and refuses the query as `bad_query` otherwise.
 //!
+//! `since` is sent as the date string itself, `{"date": {"gte": "YYYY-MM-DD"}}`,
+//! so the wiki must accept a date string as a range bound on the indexed
+//! `date` field (mcp-md-wiki's date-string range support; to be re-checked on
+//! each wiki upgrade). A wiki that takes only numeric bounds answers a `since`
+//! search `bad_query`, which stays an error: there is no keyword fallback for
+//! it.
+//!
 //! # Errors
 //!
 //! A failure keeps its structure as [`HlError::Wiki`] (`kind`, HTTP `status`,

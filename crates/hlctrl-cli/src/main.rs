@@ -567,9 +567,10 @@ enum Cmd {
         force_recreate: bool,
 
         /// Why; recorded in the changelog for every project the operation
-        /// succeeded on (one entry per successful project, naming its node).
-        /// Ignored by `check`,
-        /// which changes nothing.
+        /// succeeded on (one entry per successful project, naming its node);
+        /// for a routine operation (`pull`, `start`, `stop`, `restart`, `rm`,
+        /// `rmi`) only with `--changelog`. Ignored by `check`, which changes
+        /// nothing.
         #[arg(long)]
         reason: Option<String>,
 

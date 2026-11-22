@@ -263,7 +263,7 @@ compose allowance (`binds`, `networks`, `privileged`, ...), a grant rule's
 Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
-`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
+`ops` and `projects` (`require_reason` and `changelog` per op or project), `loki` (`url`), `shared`,
 `approval`, `standards` and `file_rules`; every key at every level is optional. A bare section key (`approval:`,
 `shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
 or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
