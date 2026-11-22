@@ -721,7 +721,10 @@ labeled; concurrency `pr-<n>`), with these jobs:
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
   no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
   release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
-  (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check
+  (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check, the action pin check
+  (`check-action-pins.sh`: every `uses:` in a workflow is `owner/repo@<full commit sha> # version`,
+  or a local `./` path; a floating tag fails, because a moved tag would run attacker code in the jobs
+  that hold secrets and a PR defines its own workflow; this is about CI actions, not the image policy),
   the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
   (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
   tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the
