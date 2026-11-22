@@ -993,6 +993,24 @@ pub mod tests {
         }
     }
 
+    /// Every compose verb that writes a changelog entry tags it with an op the
+    /// changelog prune counts as automatic (`changelog::AUTO_OPS`); `check`
+    /// and `standards` write none.
+    #[test]
+    fn compose_verbs_are_auto_changelog_ops() {
+        use clap::ValueEnum;
+        for &op in ComposeOp::value_variants() {
+            if matches!(op, ComposeOp::Check | ComposeOp::Standards) {
+                continue;
+            }
+            assert!(
+                hlctrl_core::changelog::is_auto_op("docker", op_name(op)),
+                "{}",
+                op_name(op)
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // TargetSelection::validate — selector validation
     // -----------------------------------------------------------------------

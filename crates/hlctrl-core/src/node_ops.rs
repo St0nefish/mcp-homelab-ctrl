@@ -2884,6 +2884,23 @@ mod tests {
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
     }
 
+    /// Every exec site tags its changelog entry with an op the changelog
+    /// prune counts as automatic (`changelog::AUTO_OPS`).
+    #[test]
+    fn exec_site_ops_are_auto_changelog_ops() {
+        let m = matched();
+        for site in [
+            ExecSite::Container(&m),
+            ExecSite::Oneshot {
+                project: &m,
+                service: "migrate",
+            },
+        ] {
+            let op = site.changelog_op();
+            assert!(crate::changelog::is_auto_op("docker", op), "{op}");
+        }
+    }
+
     /// The changelog names the program only; one that would break the
     /// entry's code span is withheld.
     #[test]

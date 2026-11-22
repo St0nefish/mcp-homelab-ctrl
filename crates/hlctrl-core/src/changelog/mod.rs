@@ -28,6 +28,7 @@
 
 mod frontmatter;
 pub mod mdfix;
+pub mod prune;
 pub mod search;
 mod slug;
 pub mod validate;
@@ -322,6 +323,91 @@ pub const ROUTINE_OPS: &[(&str, &str)] = &[
 /// recorded only on request.
 pub fn is_routine(area: &str, op: &str) -> bool {
     ROUTINE_OPS.iter().any(|&(a, o)| a == area && o == op)
+}
+
+/// Every `(area, op)` tag pair an automatic writer gives an entry: the
+/// entries [`log_change`] and [`log_compose`] write for a tool's `reason`,
+/// on either ingress path. Each writer tags its entry with exactly these two
+/// tags and no issue; an entry that looks like that is an **auto entry**, the
+/// only kind `hlctrl changelog prune` ([`prune`]) may remove. Every other entry
+/// (one written with `homelab_changelog_add` / `hlctrl changelog add`) is a
+/// manual one and never pruned.
+///
+/// A writer that adds an op adds its pair here; the writers' tests check
+/// theirs against [`is_auto_op`] (the compose verbs, the exec sites, the
+/// snapshot requests).
+///
+/// Left out on purpose: the project lifecycle entries ([`log_lifecycle`],
+/// tags `["project", <op>]`). There is one per create, route, rename or
+/// teardown, and its body (the run id and the step table) is the record of
+/// what the run did, so it is meaningful history, not noise.
+pub const AUTO_OPS: &[(&str, &str)] = &[
+    // `log_compose`: the compose verbs that write an entry (not `check` or
+    // `standards`).
+    ("docker", "up"),
+    ("docker", "down"),
+    ("docker", "pull"),
+    ("docker", "start"),
+    ("docker", "restart"),
+    ("docker", "stop"),
+    ("docker", "rebuild"),
+    ("docker", "rm"),
+    ("docker", "rmi"),
+    ("docker", "kill"),
+    // `node_ops`: exec, the compose one-shot, jobs, copy-in.
+    ("docker", "exec"),
+    ("docker", "compose_run"),
+    ("docker", "job"),
+    ("docker", "job_remove"),
+    ("docker", "copy_in"),
+    ("docker", "image.prune"),
+    ("docker", "volume.remove"),
+    // The file and secret tools.
+    ("files", "file.edit"),
+    ("files", "file.write"),
+    ("files", "file.attrs"),
+    ("files", "file.remove"),
+    ("files", "file.rename"),
+    ("files", "dir.create"),
+    ("files", "dir.remove"),
+    ("files", "dir.remove_tree"),
+    ("files", "secret.set"),
+    ("files", "secret.generate"),
+    ("files", "secret.copy"),
+    ("files", "secret.wire"),
+    ("files", "secret.delete"),
+    // A retired op: no writer emits it now, but earlier releases' redacted
+    // file tools did, and their entries are auto entries like the rest.
+    ("files", "file.externalize_secret"),
+    // ZFS datasets, snapshots and sanoid.
+    ("zfs", "dataset.create"),
+    ("zfs", "dataset.destroy"),
+    ("zfs", "dataset.set"),
+    ("zfs", "dataset.inherit"),
+    ("zfs", "dataset.share"),
+    ("zfs", "dataset.rollback"),
+    ("zfs", "snapshot.create"),
+    ("zfs", "snapshot.hold"),
+    ("zfs", "snapshot.release"),
+    ("zfs", "snapshot.destroy"),
+    ("zfs", "sanoid.set"),
+    ("zfs", "sanoid.remove"),
+    // btrfs subvolumes and snapshots.
+    ("btrfs", "dataset.create"),
+    ("btrfs", "dataset.destroy"),
+    ("btrfs", "snapshot.create"),
+    ("btrfs", "snapshot.destroy"),
+    // The helper's self-update and the compose baseline.
+    ("helper", "update"),
+    ("baseline", "set"),
+    ("baseline", "add"),
+    ("baseline", "remove"),
+];
+
+/// Whether `[area, op]` is a tag pair an automatic writer produces
+/// ([`AUTO_OPS`]).
+pub fn is_auto_op(area: &str, op: &str) -> bool {
+    AUTO_OPS.iter().any(|&(a, o)| a == area && o == op)
 }
 
 /// What one call asked of the changelog: a tool's tri-state `changelog`

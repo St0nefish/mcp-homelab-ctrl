@@ -13,6 +13,7 @@
 //! `hlctrl state` and `hlctrl_core::state`.
 
 mod baseline_history;
+mod changelog_prune;
 mod changelog_search;
 mod compose_ops;
 mod dataset_destroy;
@@ -696,6 +697,55 @@ enum ChangelogCmd {
         #[arg(long)]
         date: Option<String>,
     },
+
+    /// Bulk-remove auto-written changelog entries (maintenance; dry run by default).
+    ///
+    /// Only auto entries can be removed: those a tool wrote for a call's
+    /// `reason`, tagged exactly `[area, op]` with an op the tools record and no
+    /// issue. Manual entries (`changelog add`, `homelab_changelog_add`) are never
+    /// touched, whatever the selectors. An auto entry is removed when any
+    /// selector matches it, unless --keep-title or --keep-body rescues it; at
+    /// least one selector is required.
+    ///
+    /// Without --apply nothing is written: the command prints per-op counts and
+    /// a sample, and --list writes every selected path. With --apply it removes
+    /// the selected files from the changelog branch in ONE commit, built on the
+    /// freshly fetched tip (entries landed meanwhile survive) and never forced.
+    /// It deletes them from the tree, not from history: `git revert` of that
+    /// commit restores every entry. Admin-only and CLI-only: there is no MCP
+    /// tool, so no agent or grant can delete changelog history.
+    Prune {
+        /// Select entries of this op, as `<area>.<op>` (`docker.exec`,
+        /// `zfs.snapshot.create`). Repeatable.
+        #[arg(long = "op", value_name = "AREA.OP")]
+        ops: Vec<String>,
+        /// Select entries of the routine ops, the ones recorded only on request
+        /// (docker exec and compose stop, restart, start, pull, rm, rmi).
+        #[arg(long)]
+        routine_ops: bool,
+        /// Select entries whose summary matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        title_matches: Option<String>,
+        /// Select entries whose body matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        body_matches: Option<String>,
+        /// Select entries dated strictly before this day (YYYY-MM-DD).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        before: Option<String>,
+        /// Keep a selected entry whose summary matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        keep_title: Option<String>,
+        /// Keep a selected entry whose body matches this regular expression.
+        #[arg(long, value_name = "REGEX")]
+        keep_body: Option<String>,
+        /// Write every selected path (`changes/<file>`, one per line) to FILE,
+        /// for review.
+        #[arg(long, value_name = "FILE")]
+        list: Option<std::path::PathBuf>,
+        /// Remove the selected entries (one commit). Without it, a dry run.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1350,6 +1400,38 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
                 let result = changelog_add(&cfg, &inv, &git, params).await?;
                 emit(out, &result);
+            }
+
+            ChangelogCmd::Prune {
+                ops,
+                routine_ops,
+                title_matches,
+                body_matches,
+                before,
+                keep_title,
+                keep_body,
+                list,
+                apply,
+            } => {
+                let args = hlctrl_core::changelog::prune::SelectorArgs {
+                    ops,
+                    routine_ops,
+                    title_matches,
+                    body_matches,
+                    before,
+                    keep_title,
+                    keep_body,
+                };
+                let report = changelog_prune::run(&cfg, &args, list.as_deref(), apply).await;
+                match (report, out) {
+                    (Ok(r), OutputFormat::Json) => emit(out, &r),
+                    (Ok(r), OutputFormat::Table) => print!("{}", changelog_prune::render(&r)),
+                    (Err(e), OutputFormat::Json) => {
+                        emit(out, &node_cmds::error_json(&e));
+                        return Err(Failure::body_printed(e));
+                    }
+                    (Err(e), OutputFormat::Table) => return Err(e.into()),
+                }
             }
         },
 
