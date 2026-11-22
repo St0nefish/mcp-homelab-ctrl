@@ -392,6 +392,10 @@ fn repo(t: &Path) -> (PathBuf, PathBuf) {
     git_ok(t, &["clone", "-q", bare.to_str().unwrap(), "work"]);
     let work = t.join("work");
     git_ok(&work, &["symbolic-ref", "HEAD", "refs/heads/master"]);
+    // The landing under test commits through the clone's own config, so give
+    // the clone an identity (CI has none).
+    git_ok(&work, &["config", "user.email", "test@example.com"]);
+    git_ok(&work, &["config", "user.name", "Test User"]);
     fixture(&work);
     git_ok(&work, &["add", "."]);
     git_ok(&work, &["commit", "-q", "-m", "base"]);
