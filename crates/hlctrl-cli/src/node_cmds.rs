@@ -1738,7 +1738,7 @@ impl Env<'_> {
     /// guard of its own, because the CLI runs no concurrent pull. The
     /// outcome (`{"logged": ...}`); never fails the change.
     async fn log(&self, record: ChangeRecord<'_>, reason: Option<&str>) -> Value {
-        self.log_as(record, reason, EntryMode::Write).await
+        self.log_as(record, reason, EntryMode::DEFAULT).await
     }
 
     /// [`log`](Self::log), with the command's `--no-changelog` as `mode`.
@@ -3504,6 +3504,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 node_ops::ExecSite::Container(&m),
                 &argv,
                 reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::DEFAULT,
                 node_ops::docker_exec(
                     env.runner.as_ref(),
                     env.inv,
@@ -3629,6 +3630,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 },
                 &argv,
                 reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::DEFAULT,
                 node_ops::compose_oneshot(
                     env.runner.as_ref(),
                     env.inv,
@@ -8324,9 +8326,11 @@ mod tests {
         assert_eq!(out["container"], "myapp");
         assert_eq!(out["timed_out"], true);
         assert_eq!(out["note"], node_ops::EXEC_KILLED_NOTE);
-        // The state clone does not exist here: reported, not raised.
-        assert_eq!(out["changelog"]["logged"], false);
-        assert!(out["changelog"].get("error").is_some(), "{out}");
+        // An exec is routine: not asked to record, it writes nothing.
+        assert_eq!(
+            out["changelog"],
+            serde_json::json!({"logged": false, "reason": "routine"})
+        );
         assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
     }
 

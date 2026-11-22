@@ -326,7 +326,7 @@ pub async fn run(
                     subject: &out.dataset,
                 },
                 req.reason,
-                hlctrl_core::changelog::EntryMode::Write,
+                hlctrl_core::changelog::EntryMode::DEFAULT,
             )
             .await;
             if req.json {
@@ -511,7 +511,7 @@ async fn run_btrfs(
             subject: &out.dataset,
         },
         req.reason,
-        hlctrl_core::changelog::EntryMode::Write,
+        hlctrl_core::changelog::EntryMode::DEFAULT,
     )
     .await;
     if req.json {

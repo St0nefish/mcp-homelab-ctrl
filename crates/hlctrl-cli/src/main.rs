@@ -1505,7 +1505,7 @@ async fn record_compose_runs(
 /// result's node and the operation's name, as the MCP tool writes it. Empty
 /// when no reason was given (no entry is attempted) and for `check`, which
 /// changes nothing. A failed result gets none. Under `--no-changelog`
-/// (`EntryMode::Suppress`) each attempt is the suppressed outcome.
+/// (`EntryMode::SUPPRESS`) each attempt is the suppressed outcome.
 async fn log_compose_runs(
     cfg: &Config,
     git: &GitRepo,
@@ -5381,7 +5381,7 @@ mod tests {
         ];
 
         for op in [ComposeOp::Pull, ComposeOp::Restart] {
-            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::Suppress).await;
+            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::SUPPRESS).await;
         }
         assert!(
             s.remote_file("baseline/box4/myapp.json").is_none(),
@@ -5395,7 +5395,7 @@ mod tests {
             ComposeOp::Up,
             &results,
             Some("deploy"),
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert!(
@@ -5424,7 +5424,7 @@ mod tests {
             ComposeOp::Rebuild,
             &results,
             None,
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert!(
@@ -5482,7 +5482,7 @@ mod tests {
             ComposeOp::Up,
             &results,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
         let keys: Vec<&str> = attempts.iter().map(|(k, _)| k.as_str()).collect();
@@ -5501,7 +5501,7 @@ mod tests {
                 ComposeOp::Up,
                 &results,
                 reason,
-                EntryMode::Write,
+                EntryMode::DEFAULT,
             )
             .await;
             assert!(none.is_empty(), "{reason:?}");
@@ -5513,7 +5513,7 @@ mod tests {
             ComposeOp::Check,
             &results,
             Some("why"),
-            EntryMode::Write,
+            EntryMode::DEFAULT,
         )
         .await;
         assert!(check.is_empty(), "check changes nothing");
@@ -5525,7 +5525,7 @@ mod tests {
             ComposeOp::Up,
             &results,
             Some("why"),
-            EntryMode::Suppress,
+            EntryMode::SUPPRESS,
         )
         .await;
         assert_eq!(suppressed.len(), 2);

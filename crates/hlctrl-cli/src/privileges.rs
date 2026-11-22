@@ -282,7 +282,7 @@ pub async fn log_updates(
                     subject: &subject,
                 },
                 reason,
-                EntryMode::Write,
+                EntryMode::DEFAULT,
             )
             .await,
         );

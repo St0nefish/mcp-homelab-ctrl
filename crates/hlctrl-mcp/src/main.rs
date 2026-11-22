@@ -499,7 +499,7 @@ impl HomelabServer {
             node,
             subject,
             reason,
-            hlctrl_core::changelog::EntryMode::Write,
+            hlctrl_core::changelog::EntryMode::DEFAULT,
         )
         .await
     }
@@ -5847,6 +5847,7 @@ impl HomelabServer {
                 node_ops::ExecSite::Container(&container.0),
                 &p.argv,
                 p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::DEFAULT,
                 self.docker_exec_on(&inv, &container, req),
             )
             .await
@@ -5988,6 +5989,7 @@ impl HomelabServer {
                 },
                 &p.argv,
                 p.reason.as_deref(),
+                hlctrl_core::changelog::EntryMode::DEFAULT,
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
@@ -13997,21 +13999,26 @@ mod tests {
                     .homelab_compose(compose_params(op, &[], with_reason))
                     .await;
                 assert_eq!(out.0["ok"], true, "{}", out.0);
-                check_changelog_attempt(&out.0["changelog"], with_reason);
+                let routine = matches!(op, ComposeLifecycleOperation::Pull);
+                check_changelog_attempt(&out.0["changelog"], with_reason, routine);
             }
             for op in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
                 let Json(out) = server
                     .homelab_compose_remove(remove_params(op, &[], with_reason))
                     .await;
                 assert_eq!(out.0["ok"], true, "{}", out.0);
-                check_changelog_attempt(&out.0["changelog"], with_reason);
+                check_changelog_attempt(&out.0["changelog"], with_reason, true);
             }
         }
     }
 
-    fn check_changelog_attempt(changelog: &Value, reason: Option<&str>) {
+    /// `routine`: the operation records only on request, and the call did
+    /// not ask.
+    fn check_changelog_attempt(changelog: &Value, reason: Option<&str>, routine: bool) {
         assert_eq!(changelog["logged"], false, "{changelog}");
-        if reason.is_some_and(|r| !r.trim().is_empty()) {
+        if reason.is_some_and(|r| !r.trim().is_empty()) && routine {
+            assert_eq!(changelog["reason"], "routine", "{changelog}");
+        } else if reason.is_some_and(|r| !r.trim().is_empty()) {
             assert!(changelog.get("error").is_some(), "{changelog}");
         } else {
             assert_eq!(changelog["reason"], "no reason", "{changelog}");
