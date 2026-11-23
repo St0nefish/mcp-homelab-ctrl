@@ -1619,8 +1619,9 @@ controller decides:
     (`ops/scrub.rs`, `Secrets`) covers logs, exec and one-shot output, compose
     run and build output, `compose.config` errors and host paths, the baseline
     view, inspect and file reads, each value also in its JSON-escaped forms.
-    Its values are the content of every file under a project's `secrets/`, the
-    values its dotenv files assign, and a container's own values of the env
+    Its values are the content of every file under a project's `secrets/` and
+    under those of the other projects of its tree (beneath the same top-level
+    directory, which it may deliver from), the values its dotenv files assign, and a container's own values of the env
     names they assign. An op on a project uses that project's set; the admin's
     compose ops add, in full, every env file the compose files name in another
     directory's `secrets/`, a tenant's only what its containers hold of them. An

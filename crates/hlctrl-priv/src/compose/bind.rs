@@ -53,17 +53,22 @@
 //!    `floor:other_project`, `floor:scan_limit`).** The secrets floor stops
 //!    secret values from being returned to the caller through any helper op;
 //!    delivering a secret into a container is a different act, permitted
-//!    from the project's own `secrets/` only, while binding a `secrets/`
-//!    directory is not permitted at all. File names are not judged here: an
-//!    `acme.json` or `*.key` in a bound directory is the application's data.
+//!    from the `secrets/` directories of the project's tree only, while
+//!    binding a directory that holds a `secrets/` directory is not permitted
+//!    at all. File names are not judged here: an `acme.json` or `*.key` in a
+//!    bound directory is the application's data.
 //!    - `env_file`, `secret_file` and `config_file` deliver a file into a
-//!      container, and may name a regular file inside the project's **own**
-//!      `<project dir>/secrets/`, reached with no symlink at all
-//!      (`secrets_delivery`); an optional `env_file` (`required: false`) may
-//!      also be missing there. Any other `secrets/` directory (another
-//!      project's, a nested project's, or one deeper in this project's tree)
-//!      is `floor:foreign_secret`: the scrub set covers the project's own
-//!      `secrets/` only.
+//!      container, and may name a regular file inside a `secrets/` directory
+//!      of the project's **tree**, reached with no symlink at all
+//!      (`secrets_delivery`): its own `<project dir>/secrets/`, or the
+//!      `secrets/` directly in the directory of any other project beneath
+//!      the same top-level directory ([`Scope::tree_dirs`]: a parent, a
+//!      sibling, a nested sub-project). An optional `env_file`
+//!      (`required: false`) may also be missing there. Any other `secrets/`
+//!      directory (another top-level project's, or one nested in a directory
+//!      of the tree that is no project, `./data/secrets/`) is
+//!      `floor:foreign_secret`: the project's scrub set covers exactly the
+//!      `secrets/` directories of its tree (`ops::scrub::Secrets::own`).
 //!    - `include_env_file` and `dotenv` are what compose interpolates from:
 //!      a value they supply can land in any rendered field, a host path
 //!      included. From the project's own `secrets/` they are admitted as
@@ -72,7 +77,10 @@
 //!      output passes through. From any other `secrets/` directory they are
 //!      `secrets_interpolation`, for every caller: those values are not.
 //!    - Nothing else (a `label_file` included: labels are public) may be equal to or inside any
-//!      `<projects root>/<dir>/secrets` (`floor:secret_dir`).
+//!      `<projects root>/<dir>/secrets` (`floor:secret_dir`), nor contain
+//!      another known project's `secrets/` directory that exists
+//!      ([`Scope::secrets_dirs`]: a sibling sub-project with one may not be
+//!      bound whole; one with none may).
 //!    - Another project's directory itself, and its compose files and `.env`
 //!      directly in it, are `floor:other_project`. Anything else beneath
 //!      another project's directory is judged by the rules below.
@@ -191,8 +199,15 @@ pub struct Scope<'a> {
     pub projects_roots: &'a [NormPath],
     /// The `secrets/` directory of every OTHER project the helper knows (a
     /// project can lie inside another one's tree, so a directory of this
-    /// project can contain it). No path may contain one, whatever its depth.
+    /// project can contain it). No path may contain one that exists
+    /// ([`HostFs::has_secrets_dir`]), whatever its depth.
     pub secrets_dirs: &'a [NormPath],
+    /// The directory of every OTHER project of this one's tree (a parent, a
+    /// sibling, a nested sub-project beneath the same top-level directory,
+    /// [`super::project::tree`]), real paths: a delivery may come from the
+    /// `secrets/` directly in one of them, as from the project's own
+    /// ([`in_tree_secrets`]). The project's scrub set reads exactly these.
+    pub tree_dirs: &'a [NormPath],
     /// The real paths of the files compose reads ([`compose_read`] of the
     /// pre-check's paths): no writable mount may cover one (rule 8). Empty
     /// for the pre-check itself, which judges no mounts.
@@ -248,12 +263,33 @@ fn placement(p: &NormPath, scope: &Scope<'_>) -> Placement {
     out
 }
 
+/// Whether `p` is the `secrets/` directory directly in `dir` (named as
+/// [`SECRETS_DIR`] in any case, as the secret scan finds it) or inside it.
+fn in_secrets_of(p: &NormPath, dir: &NormPath) -> bool {
+    strictly_beneath(p, dir) && p.components()[dir.depth()].eq_ignore_ascii_case(SECRETS_DIR)
+}
+
 /// Whether `p` is the project's own `secrets/` directory (the top-level
-/// entry of its directory, named as [`SECRETS_DIR`] in any case, as the
-/// secret scan finds it) or inside it.
+/// entry of its directory) or inside it.
 fn in_own_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
-    strictly_beneath(p, scope.dir)
-        && p.components()[scope.dir.depth()].eq_ignore_ascii_case(SECRETS_DIR)
+    in_secrets_of(p, scope.dir)
+}
+
+/// Whether `p` is in a `secrets/` directory of the project's tree: its own,
+/// or the one directly in another project directory of the same top-level
+/// directory ([`Scope::tree_dirs`]), or that directory itself. These are the
+/// directories the project's scrub set reads strictly
+/// (`ops::scrub::Secrets::own`); a `secrets` directory nested in a directory
+/// that is no project (`./data/secrets`) is not one of them.
+fn in_tree_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
+    in_own_secrets(p, scope) || scope.tree_dirs.iter().any(|d| in_secrets_of(p, d))
+}
+
+/// Whether the `secrets/` directory `sd` (`<project dir>/secrets`) exists,
+/// in any case. One that cannot be inspected counts as existing.
+fn secrets_dir_exists(sd: &NormPath, fs: &dyn HostFs) -> bool {
+    sd.parent()
+        .is_none_or(|dir| fs.has_secrets_dir(&dir).unwrap_or(true))
 }
 
 /// Whether `p` is an entry directly in the project's own top-level
@@ -537,15 +573,19 @@ fn phase_b(
     let interpolation = matches!(kind, K::IncludeEnvFile | K::Dotenv);
     match placement(lex, scope).max(placement(real, scope)) {
         Placement::Secrets if delivery || interpolation => {
-            // Only the project's own `secrets/` is delivered or interpolated
-            // from: it is what the project's scrub set holds, and another
-            // project's secrets are that project's. A value interpolated from
-            // another one would reach the render outside the set.
-            if !both.iter().all(|p| in_own_secrets(p, scope)) {
-                if interpolation {
-                    out.push(Class::of(Fixed::SecretsInterpolation, item()));
-                    return out;
-                }
+            // Only the project's own `secrets/` is interpolated from: a value
+            // interpolated from another one would reach the render outside
+            // the set the project's outputs are scrubbed with. A delivery may
+            // come from any `secrets/` of the project's tree (its own, a
+            // parent's, a sibling's, a sub-project's): the scrub set reads
+            // those too. Another top-level project's secrets are that
+            // project's, and a `secrets` directory nested in a directory
+            // that is no project is not read by the scrub set.
+            if interpolation && !both.iter().all(|p| in_own_secrets(p, scope)) {
+                out.push(Class::of(Fixed::SecretsInterpolation, item()));
+                return out;
+            }
+            if !both.iter().all(|p| in_tree_secrets(p, scope)) {
                 out.push(Class::of(
                     Fixed::ForeignSecret,
                     Item::ForeignSecret {
@@ -608,13 +648,14 @@ fn phase_b(
     // (a project that is also a group): mounting it would carry the secrets
     // along, exactly as a path above a projects root would. Judged against
     // the projects the helper knows, not by walking the tree, so a large
-    // data directory costs nothing.
+    // data directory costs nothing; only a `secrets/` that exists counts (a
+    // sibling with none may be bound).
     if !wide
         && both.iter().any(|p| {
             scope
                 .secrets_dirs
                 .iter()
-                .any(|sd| sd != *p && is_at_or_beneath(sd, p))
+                .any(|sd| sd != *p && is_at_or_beneath(sd, p) && secrets_dir_exists(sd, fs))
         })
     {
         out.push(Class::of(Fixed::SecretDir, item()));

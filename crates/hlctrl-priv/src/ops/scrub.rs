@@ -5,7 +5,11 @@
 //! call scrubs are built here, in one place, from what the helper knows is
 //! secret:
 //!
-//! - the content of every file under a project's `secrets/` trees (whole, per
+//! - the content of every file under a project's `secrets/` trees, and under
+//!   those of every other project of its tree (a parent, a sibling or a
+//!   sub-project beneath the same top-level directory,
+//!   [`crate::compose::project::tree`]: the bind check admits a delivery from
+//!   their `secrets/`, so they are the project's own set too) (whole, per
 //!   line, and the value after `=` of a `*.env` line:
 //!   `secret::secret_candidates`);
 //! - the value of every assignment in a `secrets/` file that parses as
@@ -33,7 +37,8 @@
 //! admin's only.
 //!
 //! A project's own set is strict: when it cannot be established (an entry
-//! directly in a `secrets` directory unreadable, the byte cap passed) the op
+//! directly in a `secrets` directory of any project of its tree unreadable,
+//! the byte cap passed by all of them together) the op
 //! does not answer with output it could not scrub. The node-wide set and
 //! the values delivered from beyond the project are lenient: a project or
 //! an entry that cannot be read is skipped with a logged warning, and the
@@ -207,12 +212,23 @@ impl Secrets {
     }
 
     /// `project`'s own set, `None` when the project does not resolve
-    /// (outside every policy root: no `secrets/` this helper manages).
+    /// (outside every policy root: no `secrets/` this helper manages): the
+    /// `secrets/` trees of its directory and of every other project
+    /// directory of its tree ([`scan_project_secrets`]), which the bind
+    /// check admits a delivery from. Strict over all of them: an entry
+    /// directly in one of those `secrets/` directories that cannot be read,
+    /// or the values of all of them together past [`SCRUB_VALUES_MAX`], is
+    /// the error, never a set that leaves a value out.
     pub(super) fn own(rt: &Runtime, project: &ProjectName) -> Result<Option<Self>, HelperError> {
-        match scan_project_secrets(rt, project)? {
-            Some(scan) => Self::from_scan(scan).map(Some),
-            None => Ok(None),
+        let Some(scans) = scan_project_secrets(rt, project)? else {
+            return Ok(None);
+        };
+        let mut all = Self::empty();
+        for scan in scans {
+            all.merge(Self::from_scan(scan)?);
         }
+        all.check_cap()?;
+        Ok(Some(all))
     }
 
     /// `project`'s set for `caller`. A project outside every policy root

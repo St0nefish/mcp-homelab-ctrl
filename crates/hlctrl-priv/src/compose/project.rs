@@ -956,6 +956,24 @@ pub fn locate_all(
     }
 }
 
+/// The other projects of `own`'s tree: every project of `all` in the same
+/// root and the same top-level directory (its lock unit,
+/// [`Project::dir_name`]), a parent, a sibling or a nested sub-project, each
+/// directory once, `own`'s own directory left out.
+///
+/// The one definition of a project's tree for its `secrets/` directories: the
+/// bind check admits a delivery (`env_file`, `secrets:`, `configs:`) from the
+/// `secrets/` directly in any of these directories (and the project's own),
+/// and the project's scrub set reads exactly those directories, strictly
+/// (`ops::scrub`, through [`crate::ops::project::ProjectResolver::resolve_tree`]).
+pub fn tree<'a>(own: &Project, all: &'a [Project]) -> Vec<&'a Project> {
+    let mut seen = BTreeSet::new();
+    all.iter()
+        .filter(|p| p.root == own.root && p.dir_name == own.dir_name && p.rel != own.rel)
+        .filter(|p| seen.insert(p.rel.as_str().to_string()))
+        .collect()
+}
+
 /// The most `.hlctrl.yaml` search starts a `not_found` names.
 const SEARCHED_SHOWN: usize = 20;
 
@@ -1158,6 +1176,19 @@ impl ComposeProjectResolver {
 impl crate::ops::project::ProjectResolver for ComposeProjectResolver {
     fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError> {
         locate(roots, &self.programs, name).map(|p| p.dir_ref())
+    }
+
+    fn resolve_tree(
+        &self,
+        roots: &Roots,
+        name: &ProjectName,
+    ) -> Result<(PathRef, Vec<RelPath>), HelperError> {
+        let (own, all) = locate_all(roots, &self.programs, name)?;
+        let others = tree(&own, &all)
+            .into_iter()
+            .map(|p| p.rel.clone())
+            .collect();
+        Ok((own.dir_ref(), others))
     }
 }
 

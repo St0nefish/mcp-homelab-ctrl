@@ -24,8 +24,9 @@
 //!   `env_file`), is refused whatever the tenant holds, its baseline
 //!   included: a container that rewrites one changes what compose runs after
 //!   the check judged the file ([`strict_for_tenant`]);
-//! - the baseline never admits a path that reaches another project's
-//!   `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,
+//! - the baseline never admits a path that reaches a `secrets/` the project
+//!   may not deliver from (`floor:secret_dir`, `floor:foreign_secret`: another
+//!   top-level project's, or one nested in no project of its tree;
 //!   `floor:scan_limit`) or a writable mount above another mount's source
 //!   (`writable_contains_mount`); only `secret_mounts`, through the wide
 //!   trail, gets past them ([`strict_for_tenant`]);

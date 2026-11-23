@@ -338,7 +338,12 @@ impl SecretScan {
 }
 
 /// Walk every `secrets` directory (name in any case, as the floor matches it)
-/// of `project`'s directory once, reading each regular file at any depth.
+/// of `project`'s directory once, reading each regular file at any depth,
+/// and then those of every other project directory of its tree
+/// ([`crate::compose::project::tree`]: a parent, a sibling, a nested
+/// sub-project beneath the same top-level directory), each its own scan:
+/// the project's own first. Those are the directories the bind check admits
+/// a delivery from, so they are read as strictly as the project's own.
 ///
 /// `None` when the project does not resolve (it is outside every policy root,
 /// so there is no `secrets` directory this helper manages).
@@ -346,15 +351,17 @@ impl SecretScan {
 /// # Errors
 ///
 /// Resolution failed other than as not found, or a directory that must be
-/// listed (the project directory, a `secrets` directory, a top-level entry's
-/// parent) cannot be, so nothing is known. A `not_found` from the listing is
-/// an error here, not `None`: the project was resolved.
+/// listed (the project directory or a tree project's, a `secrets` directory,
+/// a top-level entry's parent) cannot be, so nothing is known. A `not_found`
+/// from the project's own listing is an error here, not `None`: the project
+/// was resolved. A tree project's directory gone since the enumeration holds
+/// nothing.
 pub(super) fn scan_project_secrets(
     rt: &Runtime,
     project: &ProjectName,
-) -> Result<Option<SecretScan>, HelperError> {
-    let dir = match rt.projects.resolve(&rt.roots, project) {
-        Ok(dir) => dir,
+) -> Result<Option<Vec<SecretScan>>, HelperError> {
+    let (dir, tree) = match rt.projects.resolve_tree(&rt.roots, project) {
+        Ok(found) => found,
         Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
@@ -362,11 +369,23 @@ pub(super) fn scan_project_secrets(
         .roots
         .get(&dir.root)
         .ok_or_else(|| HelperError::internal("a resolved project's root is not in the policy"))?;
-    let target = root
-        .abs(&dir.rel)
-        .map_err(|e| helper_error(e, dir.root.as_str()))?
-        .to_string();
-    scan_dir_secrets(root, &dir.rel, &target).map(Some)
+    let target_of = |rel: &RelPath| {
+        root.abs(rel)
+            .map(|p| p.to_string())
+            .map_err(|e| helper_error(e, dir.root.as_str()))
+    };
+    let mut scans = vec![scan_dir_secrets(root, &dir.rel, &target_of(&dir.rel)?)?];
+    // The other projects of the tree, whose `secrets/` the bind check admits
+    // a delivery from: read as strictly as the project's own. A directory
+    // gone between the enumeration and the scan holds nothing.
+    for rel in &tree {
+        match scan_dir_secrets(root, rel, &target_of(rel)?) {
+            Ok(scan) => scans.push(scan),
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(scans))
 }
 
 /// [`scan_project_secrets`] for the directory `dir_rel` beneath `root`

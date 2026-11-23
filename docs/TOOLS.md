@@ -1872,7 +1872,8 @@ Loki (container history across recreation, and the nodes' host journals).
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
   with the container's set: its compose project's (every file under its
-  `secrets/` trees, the values its dotenv files there assign as compose reads
+  `secrets/` trees and those of the other projects of its tree, beneath the
+  same top-level directory, the values its dotenv files there assign as compose reads
   them, and the container's own values of the env names they assign), and
   what the container gets from another directory's `secrets/` that an admin
   wired in: everything a mount of it reaches (a `secrets:` or `configs:`

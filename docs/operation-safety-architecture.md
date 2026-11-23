@@ -152,9 +152,9 @@ Node policy holds no per-caller rule.
   but not to the image's content (§8.7). Images, environment and commands
   are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
-  always from that project's own `secrets/`, §8.5 rule 3):
+  always from a `secrets/` of that project's tree, §8.5 rule 3):
   it can be revealed through `homelab_docker_exec` (whose output scrub covers the
-  project's `secrets/` files and controller-named env values, best-effort),
+  `secrets/` files of the project's tree and controller-named env values, best-effort),
   `homelab_compose_run` (the same `secrets/` files, and the service's values of
   the variables they assign) or the container's own logs. The
   secrets floor (§7) keeps secret values out of what the helper returns; it does
@@ -1219,7 +1219,11 @@ every value it knows is secret by `<redacted>` in everything it returns, with
 one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
 
 - **Values.** The content of every regular file under a project's `secrets/`
-  trees (whole, per line, and for a `*.env` file the text after each `=`), the
+  trees, and under those of every other project of its tree (a parent, a
+  sibling or a sub-project beneath the same top-level directory,
+  `compose::project::tree`, whose `secrets/` the bind check admits a
+  delivery from; read as strictly as the project's own, and held together
+  to the one byte cap) (whole, per line, and for a `*.env` file the text after each `=`), the
   value of every assignment in a file there that parses as dotenv, as compose
   reads it (`env::assignment_values`: what compose interpolates from
   `secrets/.env` or an `env_file` held there), and, for an op on one
@@ -1600,11 +1604,18 @@ later Strict one:
    change the next render and is the project's own.
 3. **Secrets and other projects.** A path inside a `secrets/` directory is
    in scope only as `env_file`, `secret_file` or `config_file` (secret
-   delivery, `secrets_delivery`), only from the project's own top-level
-   `secrets/` (the one the exec and one-shot scrub covers), and only for a
-   regular file reached with no symlink. Delivery from any other `secrets/`
-   directory, another project's or a nested project's included, is
-   `floor:foreign_secret`. A file compose interpolates from
+   delivery, `secrets_delivery`), only from a `secrets/` directory of the
+   project's tree, and only for a regular file reached with no symlink. The
+   tree is every project beneath the project's top-level directory
+   (`compose::project::tree`): a delivery may come from the project's own
+   top-level `secrets/` or from the `secrets/` directly in any parent,
+   sibling or sub-project directory of the tree, and the project's scrub set
+   reads exactly those directories, strictly (an unreadable entry directly
+   in one, or their values together past the byte cap, fails the set and
+   every op that needs it). Delivery from any other `secrets/` directory
+   (another top-level project's, or one nested in a directory of the tree
+   that is no project) is `floor:foreign_secret`: a tenant is refused it,
+   an admin is admitted it as out of scope. A file compose interpolates from
    (`include[].env_file`, `.env`) is admitted on the same terms, but only
    directly in the project's own `secrets/` (`secrets_source`): the values it
    supplies are in the project's scrub set, which every output passes through
@@ -1612,7 +1623,9 @@ later Strict one:
    `secrets/` directory, or from a subdirectory of the project's own (which the
    scan skips when it cannot read it or passes its depth or file cap), it is
    `secrets_interpolation`, for every caller: those values are not sure to be in
-   that set and could be rendered into a host path, which the helper returns. Any other kind is `floor:secret_dir`. Another project's
+   that set and could be rendered into a host path, which the helper returns. Any other kind is `floor:secret_dir`, and so is a path that contains a
+   known project's `secrets/` directory that exists (binding a whole sibling
+   project that has one; a sibling with none may be bound). Another project's
    directory, its compose files and its `.env` are `floor:other_project`. A
    path at or above a projects root is scanned: `floor:secret_dir` if it
    contains a `secrets/` directory, `floor:scan_limit` if the scan cannot

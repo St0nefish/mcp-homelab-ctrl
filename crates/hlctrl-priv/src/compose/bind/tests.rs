@@ -169,6 +169,7 @@ struct Env {
     files: Vec<NormPath>,
     roots: Vec<NormPath>,
     secrets: Vec<NormPath>,
+    tree: Vec<NormPath>,
     read: Vec<NormPath>,
 }
 
@@ -180,6 +181,7 @@ impl Env {
             files: files.iter().map(|f| np(f)).collect(),
             roots: roots.iter().map(|r| np(r)).collect(),
             secrets: Vec::new(),
+            tree: Vec::new(),
             read: Vec::new(),
         }
     }
@@ -200,6 +202,12 @@ impl Env {
         self
     }
 
+    /// The directories of the other projects of the project's tree.
+    fn tree(mut self, dirs: &[&str]) -> Self {
+        self.tree = dirs.iter().map(|d| np(d)).collect();
+        self
+    }
+
     /// The files the pre-check found compose reading.
     fn read(mut self, files: &[&str]) -> Self {
         self.read = files.iter().map(|d| np(d)).collect();
@@ -213,6 +221,7 @@ impl Env {
             project_files: &self.files,
             projects_roots: &self.roots,
             secrets_dirs: &self.secrets,
+            tree_dirs: &self.tree,
             compose_read: &self.read,
         }
     }
@@ -2438,6 +2447,7 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
         fs.dirs.insert(d);
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/one");
     let env = Env::new("ctl", "/pool1/docker/ctl", &[], &["/pool1/docker"])
         .secrets(&["/pool1/docker/ctl/boxes/one/secrets"]);
     let rows = vec![
@@ -2785,13 +2795,17 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
         "/pool1/docker/ctl/boxes",
         "/pool1/docker/ctl/boxes/one",
         "/pool1/docker/ctl/boxes/two",
+        "/pool1/docker/ctl/boxes/one/secrets",
+        "/pool1/docker/ctl/boxes/two/secrets",
         "/pool1/docker/ctl/plain",
     ] {
         fs.dirs.insert(d);
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
     fs.untrusted.insert("/pool1/docker/ctl/boxes/two/link");
-    // Nominal: neither exists on the filesystem.
+    // Both nested projects hold a `secrets/` directory.
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/one");
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/two");
     let env = Env::new(
         "ctl",
         "/pool1/docker/ctl",
@@ -2966,6 +2980,318 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
         ),
     ];
     run_table(&env, &fs, &held(Mode::Rw, "other"), &elsewhere);
+}
+/// A top-level project `grp` that is also a group: the sub-projects `s1`,
+/// `s2` and `s3` beneath it, `grp`, `s1` and `s2` each with a `secrets/`
+/// directory, `s3` with none, and a `secrets` directory nested in `grp`'s
+/// `data/`, which is no project.
+fn tree_fs() -> FakeFs {
+    let mut fs = fs();
+    for d in [
+        "/pool1/docker/grp",
+        "/pool1/docker/grp/secrets",
+        "/pool1/docker/grp/data",
+        "/pool1/docker/grp/data/secrets",
+        "/pool1/docker/grp/s1",
+        "/pool1/docker/grp/s1/secrets",
+        "/pool1/docker/grp/s1/data",
+        "/pool1/docker/grp/s2",
+        "/pool1/docker/grp/s2/secrets",
+        "/pool1/docker/grp/s3",
+        "/pool1/docker/grp/s3/data",
+    ] {
+        fs.dirs.insert(d);
+    }
+    for f in [
+        "/pool1/docker/grp/compose.yml",
+        "/pool1/docker/grp/secrets/shared.env",
+        "/pool1/docker/grp/secrets/token",
+        "/pool1/docker/grp/data/secrets/x.env",
+        "/pool1/docker/grp/s1/compose.yml",
+        "/pool1/docker/grp/s1/secrets/own.env",
+        "/pool1/docker/grp/s1/secrets/key",
+        "/pool1/docker/grp/s2/compose.yml",
+        "/pool1/docker/grp/s2/secrets/own.env",
+        "/pool1/docker/grp/s2/secrets/key",
+        "/pool1/docker/grp/s3/compose.yml",
+    ] {
+        fs.files.insert(f);
+    }
+    for d in [
+        "/pool1/docker/grp",
+        "/pool1/docker/grp/s1",
+        "/pool1/docker/grp/s2",
+    ] {
+        fs.with_secrets.insert(d);
+    }
+    fs
+}
+
+/// The project `name` of [`tree_fs`]'s tree, at `dir`: the other projects of
+/// the tree, and every other project's `secrets/` as the helper knows them
+/// (the tree's, `s3`'s that does not exist, the other top-level projects').
+fn tree_env(name: &str, dir: &str) -> Env {
+    let tree = [
+        "/pool1/docker/grp",
+        "/pool1/docker/grp/s1",
+        "/pool1/docker/grp/s2",
+        "/pool1/docker/grp/s3",
+    ];
+    let secrets = [
+        "/pool1/docker/grp/secrets",
+        "/pool1/docker/grp/s1/secrets",
+        "/pool1/docker/grp/s2/secrets",
+        "/pool1/docker/grp/s3/secrets",
+        "/pool1/docker/web/secrets",
+        "/pool1/docker/db/secrets",
+    ];
+    let compose = format!("{dir}/compose.yml");
+    let others: Vec<&str> = tree.into_iter().filter(|d| *d != dir).collect();
+    let own = format!("{dir}/secrets");
+    let other_secrets: Vec<&str> = secrets.into_iter().filter(|s| *s != own).collect();
+    Env::new(name, dir, &[compose.as_str()], &["/pool1/docker"])
+        .tree(&others)
+        .secrets(&other_secrets)
+}
+
+/// Every project of a tree (a top-level project and the sub-projects
+/// beneath it) may deliver (`env_file`, `secrets:`, `configs:`) from the
+/// `secrets/` of any project of the tree: the parent's, its own, a
+/// sibling's, a sub-project's. Another top-level project's `secrets/`, and a
+/// `secrets` directory nested in a directory that is no project, stay
+/// `floor:foreign_secret`; interpolation stays the project's own `secrets/`
+/// only (`secrets_interpolation`).
+#[test]
+fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
+    let fs = tree_fs();
+    let none = Allowance::default();
+    let delivered = everyone("ok:secrets_delivery");
+    let foreign = tenants_refused("floor:foreign_secret");
+    for (name, dir, sibling) in [
+        ("s1", "/pool1/docker/grp/s1", "../s2/secrets/key"),
+        ("s2", "/pool1/docker/grp/s2", "../s1/secrets/key"),
+    ] {
+        let env = tree_env(name, dir);
+        let cases = [
+            // The parent's `secrets/`, shared by both siblings.
+            case(
+                "the parent's secrets via env_file",
+                APP,
+                K::EnvFile,
+                "../secrets/shared.env",
+                true,
+                delivered,
+            ),
+            case(
+                "the parent's secrets via compose secrets",
+                None,
+                K::SecretFile,
+                "/pool1/docker/grp/secrets/token",
+                true,
+                delivered,
+            ),
+            case(
+                "the parent's secrets via configs",
+                None,
+                K::ConfigFile,
+                "../secrets/token",
+                true,
+                delivered,
+            ),
+            optional(case(
+                "a missing optional env_file in the parent's secrets",
+                APP,
+                K::EnvFile,
+                "../secrets/absent.env",
+                true,
+                delivered,
+            )),
+            // Its own `secrets/`, beside the parent's.
+            case(
+                "own secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./secrets/own.env",
+                true,
+                delivered,
+            ),
+            case(
+                "own secrets via compose secrets",
+                None,
+                K::SecretFile,
+                "./secrets/key",
+                true,
+                delivered,
+            ),
+            // A sibling's `secrets/` is the tree's too.
+            case(
+                "a sibling's secrets via compose secrets",
+                None,
+                K::SecretFile,
+                sibling,
+                true,
+                delivered,
+            ),
+            // Outside the tree, or in no project of it.
+            case(
+                "another top-level project's secrets",
+                None,
+                K::SecretFile,
+                "/pool1/docker/db/secrets/password",
+                true,
+                foreign,
+            ),
+            case(
+                "a secrets/ nested in a directory that is no project",
+                APP,
+                K::EnvFile,
+                "../data/secrets/x.env",
+                true,
+                foreign,
+            ),
+            // Compose interpolates from the project's own `secrets/` only.
+            case(
+                "the parent's secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "../secrets/shared.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "the parent's secrets as the dotenv",
+                None,
+                K::Dotenv,
+                "../secrets/shared.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "own secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "./secrets/own.env",
+                true,
+                everyone("ok:secrets_source"),
+            ),
+        ];
+        run_table(&env, &fs, &none, &cases);
+    }
+    // The parent delivers from a sub-project's `secrets/`.
+    run_table(
+        &tree_env("grp", "/pool1/docker/grp"),
+        &fs,
+        &none,
+        &[
+            case(
+                "a sub-project's secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./s1/secrets/own.env",
+                true,
+                delivered,
+            ),
+            case(
+                "a sub-project's secrets via configs",
+                None,
+                K::ConfigFile,
+                "/pool1/docker/grp/s2/secrets/key",
+                true,
+                delivered,
+            ),
+            case(
+                "a sub-project's secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "./s1/secrets/own.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "own secrets nested in data",
+                APP,
+                K::EnvFile,
+                "./data/secrets/x.env",
+                true,
+                foreign,
+            ),
+        ],
+    );
+}
+
+/// A bind is judged per mount, by whether its source holds a `secrets/`
+/// directory that exists: binding a whole sub-project that has one is
+/// `floor:secret_dir`, from its parent or its sibling; binding one that has
+/// none is not.
+#[test]
+fn a_bind_of_a_tree_project_is_refused_only_when_it_holds_a_secrets_directory() {
+    let fs = tree_fs();
+    let none = Allowance::default();
+    // The parent: its sub-projects are beneath its own directory.
+    run_table(
+        &tree_env("grp", "/pool1/docker/grp"),
+        &fs,
+        &none,
+        &[
+            case(
+                "a sub-project holding secrets",
+                APP,
+                K::VolumeBind,
+                "./s1",
+                true,
+                tenants_refused("floor:secret_dir"),
+            ),
+            case(
+                "a sub-project with no secrets",
+                APP,
+                K::VolumeBind,
+                "./s3",
+                true,
+                everyone(LOCAL),
+            ),
+            case(
+                "a sub-project's data",
+                APP,
+                K::VolumeBind,
+                "./s1/data",
+                false,
+                everyone(LOCAL),
+            ),
+        ],
+    );
+    // A sibling: outside its own directory, so out of its scope as well.
+    let env = tree_env("s2", "/pool1/docker/grp/s2");
+    let bind = |path: &'static str| case("a sibling", APP, K::VolumeBind, path, true, [""; 3]);
+    let rules = |c: &Case| -> Vec<String> {
+        check_with(&env.scope(), &[host_path(c)], &BTreeMap::new(), &fs)
+            .iter()
+            .flat_map(|j| {
+                j.trail()
+                    .iter()
+                    .filter_map(|c| c.rule().map(ToString::to_string))
+            })
+            .collect()
+    };
+    let holding = bind("../s1");
+    assert!(
+        rules(&holding).contains(&"floor:secret_dir".to_string()),
+        "{:?}",
+        rules(&holding)
+    );
+    assert_eq!(
+        one(&env, &fs, &none, &holding),
+        [ADMIN, "floor:secret_dir", "floor:secret_dir"]
+    );
+    let empty = bind("../s3");
+    assert!(
+        !rules(&empty).iter().any(|r| r.contains("secret")),
+        "{:?}",
+        rules(&empty)
+    );
+    assert_eq!(
+        one(&env, &fs, &none, &empty),
+        [ADMIN, "not_allowed", "not_allowed"]
+    );
 }
 
 /// `secret_mounts` widens only the mounts its own entry's `binds` admit:

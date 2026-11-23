@@ -61,6 +61,17 @@ impl crate::ops::project::ProjectResolver for FxResolver {
             _ => self.inner.resolve(roots, name),
         }
     }
+
+    fn resolve_tree(
+        &self,
+        roots: &Roots,
+        name: &ProjectName,
+    ) -> Result<(PathRef, Vec<RelPath>), HelperError> {
+        match std::fs::read_to_string(&self.mode).as_deref() {
+            Ok("missing" | "vanished") => self.resolve(roots, name).map(|d| (d, Vec::new())),
+            _ => self.inner.resolve_tree(roots, name),
+        }
+    }
 }
 
 const SCRIPT: &str = r#"#!/bin/sh
@@ -7285,6 +7296,144 @@ fn secret_scrub_fails_closed_for_a_project_and_flags_the_node_set() {
     std::fs::remove_file(fx.path("apps/web/secrets/plain")).unwrap();
     let r = fx.call("secret.scrub", json!({"lines": lines}));
     assert!(ok(&r).get("scrub_incomplete").is_none(), "{r}");
+}
+/// A tree of projects: `grp` (a top-level project that is also a group)
+/// with the sub-projects `s1` and `s2`, each with its own `secrets/`.
+fn put_tree(fx: &Fx) {
+    put(fx, "grp/.hlctrl.yaml", "discover: {}\n");
+    put(fx, "grp/compose.yml", "services: {}\n");
+    put(fx, "grp/s1/compose.yml", "services: {}\n");
+    put(fx, "grp/s2/compose.yml", "services: {}\n");
+    put(fx, "grp/secrets/shared.env", "SHARED=parent-shared-1\n");
+    put(fx, "grp/s1/secrets/token", "s1-token-abcdef\n");
+    put(fx, "grp/s2/secrets/token", "s2-token-abcdef\n");
+}
+
+/// The bind check admits a delivery from any `secrets/` of the project's
+/// tree (its own, the parent's, a sibling's, a sub-project's), so the
+/// project's own scrub set holds the values of every one of them; another
+/// top-level project's are not in it.
+#[test]
+fn a_projects_scrub_set_holds_every_secrets_directory_of_its_tree() {
+    let Some(fx) = Fx::new() else { return };
+    put_tree(&fx);
+    put_scrub_secrets(&fx);
+    let lines = json!([
+        "a parent-shared-1 b",
+        "c s1-token-abcdef d",
+        "e s2-token-abcdef f",
+        "g tok-abcdef-123456 h",
+    ]);
+    for project in ["grp", "s1", "s2"] {
+        let r = fx.call("secret.scrub", json!({"project": project, "lines": lines}));
+        assert_eq!(
+            ok(&r)["lines"],
+            json!([
+                "a <redacted> b",
+                "c <redacted> d",
+                "e <redacted> f",
+                "g tok-abcdef-123456 h",
+            ]),
+            "{project}: {r}"
+        );
+        assert!(ok(&r).get("scrub_incomplete").is_none(), "{project}: {r}");
+    }
+    // Another top-level project's set holds none of the tree's.
+    let r = fx.call("secret.scrub", json!({"project": "web", "lines": lines}));
+    assert_eq!(
+        ok(&r)["lines"],
+        json!([
+            "a parent-shared-1 b",
+            "c s1-token-abcdef d",
+            "e s2-token-abcdef f",
+            "g <redacted> h",
+        ]),
+        "{r}"
+    );
+}
+
+/// An entry directly in a tree project's `secrets/` that cannot be read (a
+/// symlink, an unreadable file) fails every sibling's set closed, as one of
+/// its own would: an error, never unscrubbed lines.
+#[test]
+fn an_unreadable_entry_in_a_tree_secrets_directory_fails_the_set_closed() {
+    let Some(fx) = Fx::new() else { return };
+    put_tree(&fx);
+    let lines = json!(["c s1-token-abcdef d"]);
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/grp/secrets/link")).unwrap();
+    for project in ["grp", "s1", "s2"] {
+        let r = fx.call("secret.scrub", json!({"project": project, "lines": lines}));
+        assert!(r.get("error").is_some(), "{project}: {r}");
+        assert!(r.get("result").is_none(), "{project}: {r}");
+    }
+    std::fs::remove_file(fx.path("apps/grp/secrets/link")).unwrap();
+    let unreadable = fx.path("apps/grp/s2/secrets/sealed");
+    std::fs::write(&unreadable, "sealed-value-1\n").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = fx.call("secret.scrub", json!({"project": "s1", "lines": lines}));
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(r.get("result").is_none(), "{r}");
+    std::fs::remove_file(&unreadable).unwrap();
+    let r = fx.call("secret.scrub", json!({"project": "s1", "lines": lines}));
+    assert_eq!(ok(&r)["lines"], json!(["c <redacted> d"]), "{r}");
+}
+
+/// Each `secrets/` directory is walked with its own budget; the values of
+/// the whole tree together are held to the one byte cap, and past it the set
+/// is refused (`limit_exceeded`), never left incomplete.
+#[test]
+fn the_byte_cap_holds_across_the_tree_secrets_directories() {
+    let Some(fx) = Fx::new() else { return };
+    put_tree(&fx);
+    let blobs = |dir: &str, base: u8| {
+        std::fs::create_dir_all(fx.path(&format!("apps/{dir}/secrets/sub"))).unwrap();
+        for i in 0..9u8 {
+            let body = vec![base + i; 1 << 20];
+            std::fs::write(fx.path(&format!("apps/{dir}/secrets/sub/blob{i}")), body).unwrap();
+        }
+    };
+    let lines = json!(["c s1-token-abcdef d"]);
+    // Nine MiB in one directory fits.
+    blobs("grp", b'a');
+    let r = fx.call("secret.scrub", json!({"project": "s1", "lines": lines}));
+    assert_eq!(ok(&r)["lines"], json!(["c <redacted> d"]), "{r}");
+    // Nine more in another, each within its own walk's budget, do not.
+    blobs("grp/s2", b'A');
+    for project in ["grp", "s1", "s2"] {
+        let r = fx.call("secret.scrub", json!({"project": project, "lines": lines}));
+        assert_eq!(err_kind(&r), "limit_exceeded", "{project}: {r}");
+    }
+    // The second directory alone fits again.
+    std::fs::remove_dir_all(fx.path("apps/grp/secrets/sub")).unwrap();
+    let r = fx.call("secret.scrub", json!({"project": "s1", "lines": lines}));
+    assert_eq!(ok(&r)["lines"], json!(["c <redacted> d"]), "{r}");
+}
+
+/// An op on a container scrubs with its project's set, the tree's
+/// `secrets/` included: a value in a sub-project's `secrets/` is scrubbed
+/// from `docker.exec` output, and an entry there that cannot be read refuses
+/// the exec.
+#[test]
+fn docker_exec_scrubs_the_tree_secrets_and_fails_closed_on_them() {
+    let Some(fx) = Fx::new() else { return };
+    put(&fx, "web/.hlctrl.yaml", "discover: {}\n");
+    put(&fx, "web/sub/compose.yml", "services: {}\n");
+    put(&fx, "web/sub/secrets/token", "sub-token-abcdef\n");
+    std::fs::write(fx.path("fx/leak.out"), "t sub-token-abcdef\n").unwrap();
+    let exec = || {
+        fx.call_in(
+            "docker.exec",
+            json!({"container": "web-1", "argv": ["leak"]}),
+            None,
+        )
+    };
+    let (out, _, r) = exec();
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/sub/secrets/link")).unwrap();
+    let (out, _, r) = exec();
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(!String::from_utf8_lossy(&out).contains("sub-token-abcdef"));
 }
 
 /// The node-wide set skips a project that would take it past the byte cap
