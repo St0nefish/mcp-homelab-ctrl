@@ -510,6 +510,7 @@ async fn new_items_are_asked_about_and_a_tenants_refusal_refuses() {
         item: None,
         written: None,
         detail: None,
+        lift: None,
     }];
     let e = service::create(
         &t.ctx_as(CallerRole::Tenant(TenantAllowance::none())),

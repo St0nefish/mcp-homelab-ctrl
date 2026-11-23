@@ -256,7 +256,17 @@ On every managed node:
   at the CLI renderer and the MCP error envelope. The envelope adds a policy
   refusal's fixes (`hints`, from `hlctrl_core::hints`, keyed on the `denied`
   rule or each `bind_denied` violation's rule) beside its fields, never in
-  place of them.
+  place of them. A **tenant**'s content refusal (`bind_denied`, or `denied`
+  rule `standards`) is annotated where the refusal is raised, with the
+  caller's role in hand (`hlctrl_core::consulted::annotate`: the file-write
+  gate, the lifecycle tools, the compose dispatch, the MCP standards check):
+  `data.allowance` holds the shape of the allowance the call carried for the
+  project (entries, per entry its service count and field names with value
+  counts, never a value), its text ends the message, and `hints` gains one
+  `allowance` entry. Each violation's `lift` (`floor`, `allowance:<field>`,
+  `baseline`, `listed`) is computed by the helper's tenant decider
+  (`hlctrl_priv::compose::decide`), which alone knows the trail. An admin's
+  errors are never annotated.
 - **Unreachable vs. helper unavailable.** A failure to reach the node or open a
   channel is an SSH error and classifies `unreachable` (a caller may skip the
   node). A channel that ends before the first response byte is
@@ -1509,6 +1519,7 @@ controller decides:
 - **Who may call.** Only `peer_uid` and root pass the peer check; the `hlctrl`
   key reaches the socket only through the relay, and only from the `from=`
   ranges.
+
 - **What a call may touch.** Every op is checked against the node policy
   (path and dataset allow minus block) and the compiled-in floor (§2.2). An
   admin's absolute path form (`node` alone) also reads outside the roots
@@ -1532,6 +1543,7 @@ controller decides:
   consult no node policy for storage; the admin's project directories come
   from the containers' compose labels. The policy-bound identity ops above
   stay for the write paths (the lifecycles, the file tools' snapshots).
+
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
@@ -1806,6 +1818,7 @@ node it meant to reach.
 - Entries live in `homelab-state/changes/` (§11): **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
+
 - `changelog_add` validates and normalises the entry before writing (logic lives
   in `hlctrl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
   the changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only
@@ -1816,6 +1829,7 @@ node it meant to reach.
   rejection surfaces to the caller as a schema
   error (distinguished from a retryable non-fast-forward). The landing passes
   the write guard of §11 and may add a file under `changes/` and nothing else.
+
 - **Validation has two axes, handled differently on purpose** (`changelog::validate`
   and `changelog::mdfix`):
   - **Frontmatter schema** — date format, summary presence, node names against
@@ -1832,6 +1846,7 @@ node it meant to reach.
   summary without complaint. It can only repair markdown structure. Conversely
   the schema validator has no opinion on formatting. Neither tool can cover the
   other's axis.
+
 - Auto-fix is applied **before** the filename's content hash is computed, so the
   stored name always derives from the bytes actually written, and the fixed
   content is re-parsed and compared field-by-field before landing: auto-fix may
@@ -1840,9 +1855,11 @@ node it meant to reach.
   kept as insurance — enabling it would reorder frontmatter keys away from the
   fixed order `date, summary, nodes, tags, issues`, which every stored entry uses. The `rumdl` dependency is pinned to an exact version for the
   same reason: its fix behaviour defines the bytes we store.
+
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
   entry differs from what it sent.
+
 - **Landing is an out-of-tree direct push to `master`.** Entries are
   file-per-entry and purely additive, so concurrent writers never conflict on
   content. The commit is assembled from git objects and a scratch index and
@@ -1863,11 +1880,13 @@ node it meant to reach.
   pre-receive hook rejection is permanent and surfaces as a schema error; there
   is nothing local to roll back, and the unreferenced objects are reaped by
   `git gc`.
+
 - **User-visible consequence: a landed entry is on the remote, not in the local
   checkout.** It appears there when that clone next pulls — via the push-webhook
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
+
 - **Search ranks in a wiki and reads the entry from the clone**
   (`changelog::search`, `homelab_changelog_search`, `hlctrl changelog search`).
   Substring matching on `summary` is what `changelog_list` offers; a topic
@@ -1901,6 +1920,7 @@ node it meant to reach.
   decides which failures degrade is `degrade_reason`). The answer is marked
   `degraded` and its hits carry no `score`; every other wiki failure stays an
   error. Both callers get it, and the grant check is the same.
+
 - **Which changes write an entry** (`changelog::log_change`, `log_compose`,
   `log_lifecycle`; both callers, both edges). A tool writes one entry for a
   call under its `reason`, tagged `[area, op]`, unless the call asks for none
@@ -1920,11 +1940,13 @@ node it meant to reach.
   the audit log is kept only with a state directory and is pruned by age and
   row count, so the changelog is the long-lived record (TOOLS.md
   §Conventions, *The automatic changelog entry*).
+
 - **Compose entries carry the run's outcome** as their body
   (`hlctrl_compose::outcome::changelog_body`, on both edges): the project and
   node, the services the run was limited to, and each container's closed
   action value and the state the node reports afterwards; never compose's
   output or its own words.
+
 - **Pruning is the admin's, on the CLI only** (`changelog::prune`, `hlctrl
   changelog prune`). It removes *auto entries* in bulk: tags exactly
   `[area, op]` for a pair a tool writes (`changelog::AUTO_OPS`) and no issue,
@@ -1939,8 +1961,10 @@ node it meant to reach.
   or grant can delete history, and the server never deletes an entry. Git
   history keeps every removed file (`git revert` restores them); the
   repository does not shrink.
+
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
+
 - The changelog is controller-local: it is written after a helper session
   closes and never touches a node. A search likewise asks no node; its one
   outbound request goes to the wiki.

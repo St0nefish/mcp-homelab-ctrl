@@ -11169,6 +11169,12 @@
                     }
                   ]
                 },
+                "lift": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "path": {
                   "type": "string"
                 },

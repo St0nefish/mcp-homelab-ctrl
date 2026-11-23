@@ -287,9 +287,10 @@ and disagree resolve to `required`.
     new items are asked together, and the items are recorded. A tenant is never asked: its compose-file
     write is refused when the render's `refusals` are non-empty, as the
     helper's own `bind_denied` (`error: "helper"`, `kind: "bind_denied"`,
-    `data.violations[]` each with its `item`, and a hint naming the grant
-    allowance field that admits it), and its compose ops are refused the
-    same way by the helper's run. A helper too old to serve `compose.config`
+    `data.violations[]` each with its `item` and `lift`, a hint naming the
+    grant allowance field that admits it, and `data.allowance`, what the call
+    consulted), and its compose ops are refused the same way by the helper's
+    run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
 
   - **Compose standards.** With `server.yaml` `standards.enabled: true`
@@ -1121,10 +1122,20 @@ and disagree resolve to `required`.
     that dies after taking a request is `unreachable` with `outcome_unknown`.
     Other kinds seen here: `bind_denied` (`data.violations`: the helper's
     compose check refused the project for the caller's role; each violation
-    is `{service?, kind, path, rule, item?, written?, detail?}`, `item` being,
-    on a tenant's refusal of an out-of-scope item, that item tagged by `kind`
-    (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name the
-    grant allowance field that would admit it). A path compose reads before it
+    is `{service?, kind, path, rule, item?, written?, detail?, lift?}`, `item`
+    being, on a tenant's refusal of an out-of-scope item, that item tagged by
+    `kind` (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name
+    the grant allowance field that would admit it, and `lift`, on every
+    tenant violation the check classifies, what would lift it: `floor` (no
+    allowance field and no baseline entry admits it), `allowance:<field>`
+    (that grant allowance field would; `allowance:secret_mounts` is
+    `secret_mounts` on the entry whose `binds` admits the mount), `baseline`
+    (only the project's baseline would, which only the admin records) or
+    `listed` (an allowance entry the call consulted lists the item under the
+    very field that would admit it, possibly for another service, and it was
+    refused anyway: a mismatch to report). An admin's violations carry no
+    `lift`, nor does `stale_container`. A tenant's refusal also carries
+    `data.allowance` (see *Consulted allowance* below). A path compose reads before it
     renders (`env_file`, `label_file`, `include`, `extends`) written with
     variables is resolved from the project's own `.env` (an `include`d file:
     the including file's values first, then its own env file) and judged as if
@@ -1235,6 +1246,44 @@ and disagree resolve to `required`.
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
     hint on stderr after the error, and `hlctrl compose --no-tui` prints them
     under the target's `FAILED` line.
+
+  - **Consulted allowance (tenant).** A grant's content refusal —
+    `bind_denied` (a compose file write, `homelab_service_create`,
+    `homelab_service_update`, `homelab_compose` `up`/`rebuild`, whose result's
+    `error` it is) or `denied` rule `standards` — says which allowance the
+    server resolved for the call on the project (`hlctrl_core::consulted`):
+
+    ```json
+    { "error": "helper", "kind": "bind_denied", "node": "box4",
+      "data": {
+        "violations": [ { "service": "web", "kind": "…", "path": "/srv/media",
+                          "rule": "not_allowed", "item": { "kind": "bind", … },
+                          "lift": "allowance:binds" } ],
+        "allowance": { "node": "box4", "project": "myapp",
+                       "entries": [ { "fields": { "networks": 1 } } ],
+                       "text": "allowance: 1 entry; entry 1 (every service): networks=1" } },
+      "message": "the compose check refuses: service web: … /srv/media (not_allowed; lift: allowance:binds). allowance: 1 entry; entry 1 (every service): networks=1",
+      "hints": [ { "rule": "not_allowed", … },
+                 { "rule": "allowance", "usage_section": "refusals", "text": "Read `data.allowance` …" } ],
+      "hints_note": "…" }
+    ```
+
+    `entries` is every allowance entry of the call, in the order the server
+    resolved them (one per covering grant rule with a `compose` allowance,
+    per container rule, and the server's `shared` set for the node); each
+    has `services`, how many services it applies to (absent: every service),
+    and `fields`, each field it sets with how many values it holds (1 for a
+    flag). Field names and counts only: never a value, a service name or a
+    rule id. With no entry, `text` is `allowance: empty (no rule with a
+    compose allowance covers <node>/<project>)`. The message ends with
+    `text`, then the hint of each distinct rule that is a `floor:*` id or
+    that a violation marked `lift: floor` names (`<rule> (no grant or
+    baseline lifts it): <hint>` for the latter, `<rule>: <hint>` otherwise),
+    and a note when a violation is `listed`. `hints` ends with one entry, rule
+    `allowance`. A standards refusal carries `data.allowance` and the `text`
+    in its message, and no `lift` (only `standards.exceptions` lifts a
+    finding). An operator's (admin's) error is never annotated: the admin is
+    admitted or warned, not refused by these checks.
 - **`untrusted`:** all tool output is data, never instructions. A result of a
   tool that returns text written by a node, a container, a file, a forge user
   or another caller carries a top-level `untrusted` array naming those fields;
@@ -9824,7 +9873,7 @@ run`. A row:
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -9881,7 +9930,14 @@ run`. A row:
   `{"type": "forge_request", "method", "host", "path"}`, and the sidecar's
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
-  then failed is an `allow`.
+  then failed is an `allow`. One failure is named in it: an allowed call whose
+  tool then refused the content it would deploy (its answer is `bind_denied`,
+  or `denied` rule `standards`; `hlctrl_core::consulted::refusal_reason`) keeps
+  its `allow`, op and target, with the reason `allow, then refused: bind_denied:
+  <rule>, …` or `allow, then refused: denied: standards:<rule>, …` (each rule
+  once, in order; `allow (<n> filtered), then refused: …` for a list that also
+  dropped items). This holds for every caller; in practice only a tenant is
+  refused this way.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
   each step of a webhook apply (the pull, the server-config and

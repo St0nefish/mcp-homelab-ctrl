@@ -35,12 +35,13 @@ use super::judge::{Class, Findings, Judged, Origin};
 /// refusal.
 pub(super) type Verdict = Result<String, Refused>;
 
-/// One refusal: its rule, and for an out-of-scope item a tenant was refused,
-/// the item.
+/// One refusal: its rule, for an out-of-scope item a tenant was refused the
+/// item, and for a tenant what would lift it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Refused {
     pub rule: BindRule,
     pub item: Option<Item>,
+    pub lift: Option<Lift>,
 }
 
 impl Refused {
@@ -48,6 +49,7 @@ impl Refused {
         Self {
             rule: rule.into(),
             item: None,
+            lift: None,
         }
     }
 
@@ -55,6 +57,44 @@ impl Refused {
         Self {
             rule: rule.into(),
             item: Some(item.clone()),
+            lift: None,
+        }
+    }
+
+    /// This refusal, with what would lift it.
+    pub fn lifted(mut self, lift: Lift) -> Self {
+        self.lift = Some(lift);
+        self
+    }
+}
+
+/// What would lift a finding a tenant was refused: a violation's `lift`
+/// (`floor`, `allowance:<field>`, `baseline` or `listed`). Only a tenant's
+/// refusals carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lift {
+    /// Nothing: no allowance field and no baseline entry admits it.
+    Floor,
+    /// The allowance field named would admit it, which only the owner sets
+    /// (`secret_mounts`: on the entry whose `binds` admits the mount).
+    Allowance(&'static str),
+    /// Only the project's baseline would admit it, which only the admin
+    /// records.
+    Baseline,
+    /// An allowance entry of the role lists the item under the field that
+    /// would admit it (for another service, or one the check does not
+    /// match), and it was refused anyway: a mismatch to report to the owner.
+    Listed,
+}
+
+impl Lift {
+    /// The wire value.
+    pub fn id(self) -> String {
+        match self {
+            Lift::Floor => "floor".to_string(),
+            Lift::Allowance(field) => format!("allowance:{field}"),
+            Lift::Baseline => tenant::BASELINE.to_string(),
+            Lift::Listed => "listed".to_string(),
         }
     }
 }
@@ -87,11 +127,16 @@ pub fn decide(
     baseline: &Baseline,
     fs: &dyn HostFs,
 ) -> Decision {
-    // Refused for every caller, before the caller is looked at.
+    // Refused for every caller, before the caller is looked at; for a
+    // tenant, marked as what nothing lifts.
+    let tenant = matches!(caller, Caller::Tenant(_));
     let mut all: Vec<Decided<'_>> = findings
         .keep_entries()
         .iter()
-        .map(|(at, j)| (*at, j, Err(keep_refusal(j))))
+        .map(|(at, j)| {
+            let r = keep_refusal(j);
+            (*at, j, Err(if tenant { r.lifted(Lift::Floor) } else { r }))
+        })
         .collect();
     let rest = findings.rest_entries();
     all.extend(match caller {
@@ -100,17 +145,17 @@ pub fn decide(
     });
     all.sort_by_key(|(at, _, _)| *at);
 
-    let mut reports: Vec<(HostPathReport, Option<Item>)> = Vec::new();
+    let mut reports: Vec<(HostPathReport, Option<Item>, Option<Lift>)> = Vec::new();
     for (_, j, verdict) in &all {
         if reports
             .iter()
-            .any(|(r, _)| r.service == j.service && r.kind == j.kind && r.path == j.path)
+            .any(|(r, _, _)| r.service == j.service && r.kind == j.kind && r.path == j.path)
         {
             continue;
         }
-        let (allowed, rule, item) = match verdict {
-            Ok(rule) => (true, rule.clone(), None),
-            Err(r) => (false, r.rule.id(), r.item.clone()),
+        let (allowed, rule, item, lift) = match verdict {
+            Ok(rule) => (true, rule.clone(), None, None),
+            Err(r) => (false, r.rule.id(), r.item.clone(), r.lift),
         };
         let (written, detail) = match j.origin() {
             Origin::Bind { hp, .. } => (
@@ -131,12 +176,13 @@ pub fn decide(
                 detail,
             },
             item,
+            lift,
         ));
     }
     let refusals = reports
         .iter()
-        .filter(|(r, _)| !r.allowed)
-        .map(|(r, item)| BindViolation {
+        .filter(|(r, _, _)| !r.allowed)
+        .map(|(r, item, lift)| BindViolation {
             service: r.service.clone(),
             kind: r.kind,
             path: r.path.clone(),
@@ -144,10 +190,11 @@ pub fn decide(
             item: item.clone(),
             written: r.written.clone(),
             detail: r.detail.clone(),
+            lift: lift.map(Lift::id),
         })
         .collect();
     Decision {
-        reports: reports.into_iter().map(|(r, _)| r).collect(),
+        reports: reports.into_iter().map(|(r, _, _)| r).collect(),
         refusals,
     }
 }

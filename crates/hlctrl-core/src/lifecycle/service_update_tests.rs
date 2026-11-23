@@ -1189,6 +1189,7 @@ async fn the_candidate_render_judges_each_caller() {
             item: None,
             written: None,
             detail: None,
+            lift: None,
         });
     let before = t.compose_text("photos");
     let e = service_update::update(

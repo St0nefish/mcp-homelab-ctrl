@@ -20,7 +20,7 @@ use hlctrl_priv::yaml::Value as Yaml;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::approval_gate::bind_denied;
+use crate::approval_gate::bind_denied_of;
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
 use crate::files::yaml_edit::{
@@ -1129,7 +1129,7 @@ pub async fn plan_update(
             ))
         })?;
         if ctx.caller.kind() == CallerKind::Tenant && !candidate.refusals.is_empty() {
-            return Err(bind_denied(&node, candidate.refusals.clone()));
+            return Err(bind_denied_of(&file.resolved, candidate.refusals.clone()));
         }
         let gate = ctx
             .judge

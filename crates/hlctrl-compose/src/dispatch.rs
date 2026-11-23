@@ -356,14 +356,14 @@ pub async fn run_compose_streaming(
         let mut s = match open_build_session(&client, target, &params.project).await {
             Ok(s) => s,
             Err(e) => {
-                return Ok(failed(target, start, &e, Some(ComposeStage::Build), &tails));
+                return Ok(failed(target, start, e, Some(ComposeStage::Build), &tails));
             }
         };
         let built =
             stream_op::<ComposeBuild>(&mut Conn::Session(&mut s), bp, key, &tx, None, &mut tails)
                 .await;
         match built {
-            Err(e) => return Ok(failed(target, start, &e, Some(ComposeStage::Build), &tails)),
+            Err(e) => return Ok(failed(target, start, e, Some(ComposeStage::Build), &tails)),
             Ok(exit) if exit.exit_code != 0 => {
                 return Ok(finished(
                     target,
@@ -392,13 +392,13 @@ pub async fn run_compose_streaming(
     drop(session);
     let exit = match ran {
         Ok(exit) => exit,
-        Err(e) => return Ok(failed(target, start, &e, stage, &tails)),
+        Err(e) => return Ok(failed(target, start, e, stage, &tails)),
     };
     let mut containers = fold.finish();
     if exit.exit_code == 0
         && let Err(e) = require_matching_containers(runner, target, cmd, &containers).await
     {
-        return Ok(failed(target, start, &e, stage, &tails));
+        return Ok(failed(target, start, e, stage, &tails));
     }
     attach_state(runner, target, &mut containers).await;
     // A pull changes images, not containers: say which containers `up -d`
@@ -459,19 +459,21 @@ async fn open_build_session(
 /// The result of a run whose helper call failed: the typed error in
 /// `error`, and what was streamed before it kept in `stdout` and
 /// `dropped_lines` (`stderr` stays hlctrl's own diagnostic, never compose
-/// output).
+/// output). A tenant's content refusal (`bind_denied`) says what the call
+/// consulted ([`hlctrl_core::consulted::annotate`]).
 fn failed(
     target: &ComposeTarget,
     start: Instant,
-    e: &HlError,
+    mut e: HlError,
     stage: Option<ComposeStage>,
     tails: &Tails,
 ) -> ComposeResult {
+    hlctrl_core::consulted::annotate(&mut e, &target.caller, &target.node, &target.project);
     ComposeResult {
         stdout: tails.stdout.text(),
         duration_ms: start.elapsed().as_millis() as u64,
         dropped_lines: tails.stdout.dropped + tails.stderr.dropped,
-        ..call_failure(target, e, stage)
+        ..call_failure(target, &e, stage)
     }
 }
 
@@ -1068,6 +1070,45 @@ mod tests {
         let e = r.error.expect("the call's error");
         assert_eq!(e["error"], "locked", "{e}");
         assert!(e["message"].as_str().unwrap().contains("held"), "{e}");
+    }
+
+    /// A tenant's run the helper refuses (`bind_denied`) says what its call
+    /// consulted (`data.allowance`); an admin's refusal does not.
+    #[tokio::test]
+    async fn a_tenant_bind_denied_run_says_what_it_consulted() {
+        let refusing = || {
+            let h = FakeHelper::new();
+            h.on::<ComposeRun, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::BindDenied, "the compose check refuses: x").with(
+                        "violations",
+                        serde_json::json!([
+                        {"kind": "bind", "path": "/x", "rule": "not_allowed",
+                         "lift": "allowance:binds"}]),
+                    ),
+                )
+            });
+            h
+        };
+        let h = refusing();
+        let mut target = make_target();
+        target.caller =
+            hlctrl_core::caller::CallerRole::Tenant(hlctrl_core::caller::TenantAllowance::none());
+        let (tx, _rx) = mpsc::channel(64);
+        let r = run_compose_streaming(&h, &target, ComposeCmd::Up, tx)
+            .await
+            .expect("a call failure is a result");
+        let e = r.error.expect("the call's error");
+        assert_eq!(e["kind"], "bind_denied", "{e}");
+        assert_eq!(
+            e["data"]["allowance"]["text"],
+            "allowance: empty (no rule with a compose allowance covers box4/myapp)",
+            "{e}"
+        );
+        let h = refusing();
+        let (r, _) = run(&h, ComposeCmd::Up).await;
+        let e = r.unwrap().error.expect("the call's error");
+        assert!(e["data"].get("allowance").is_none(), "{e}");
     }
 
     /// A two-step run on a busy project fails as `locked` when the session

@@ -859,9 +859,12 @@ that nothing established yet, read from the helper's dry run (§8.8):
   covers the call, its new items included.
 - **Tenants** are never asked. A tenant's compose-file write is refused when
   the dry run's `refusals` are non-empty (`ContentGate::Tenant`, the helper's
-  `bind_denied` shape with each `item`, so the hint names the allowance
-  field); its compose ops are refused by the helper's run, which judges the
-  same way.
+  `bind_denied` shape with each `item` and `lift`, so the hint names the
+  allowance field and the caller can tell a floor from a liftable item); its
+  compose ops are refused by the helper's run, which judges the same way. A
+  tenant's refusal also says which allowance entries the call consulted, by
+  field names and counts only (`data.allowance`,
+  `hlctrl_core::consulted`).
 
 | Tool | Why |
 |---|---|
@@ -2165,7 +2168,8 @@ environment.
   findings refused); the baseline only sets its items' statuses.
 - **What it reports.** `host_paths` (every entry's verdict); `refusals`, what a
   run by this role would refuse, as `bind_denied` carries them (each tenant
-  refusal with its `item`); `baseline`: `recorded`, `seeded` or `none` (the
+  refusal with its `item` and its `lift`: `floor`, `allowance:<field>`,
+  `baseline` or `listed`); `baseline`: `recorded`, `seeded` or `none` (the
   pre-check refused before a render); and `items`, every out-of-scope item of
   the render once per service, each with `elevated` (the one compiled-in
   definition, `baseline::item::elevated`), the rule that names it and its

@@ -9316,7 +9316,7 @@ impl rmcp::ServerHandler for HomelabServer {
             }
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let (result, notes) = audit::collect(approval::scope(
+        let (result, mut notes) = audit::collect(approval::scope(
             Arc::clone(&call_ctx),
             principal::scope_client_limit(
                 limit,
@@ -9351,6 +9351,14 @@ impl rmcp::ServerHandler for HomelabServer {
             },
             cancel.is_cancelled(),
         );
+        // A call let through whose tool then refused the content it would
+        // deploy (`bind_denied`, the compose standards) records why, beside
+        // the grant's own decision.
+        if let Ok(Complete(r)) = &result
+            && let Some(answer) = &r.structured_content
+        {
+            audit::note_answer(&mut notes, answer);
+        }
         if let Some(audit) = &audit {
             audit
                 .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
@@ -24692,6 +24700,7 @@ nodes:
                     }),
                     written: None,
                     detail: None,
+                    lift: Some("allowance:networks".into()),
                 }],
                 ..ConfigReport::default()
             });
@@ -24721,6 +24730,88 @@ nodes:
                 "services: {}\n"
             );
             assert!(n.helper.calls_of(Method::ComposeBaselineAdd).is_empty());
+            // The tenant is told no rule with a compose allowance covers it.
+            assert_eq!(
+                out.0["data"]["allowance"]["text"],
+                "allowance: empty (no rule with a compose allowance covers box4/myapp)",
+                "{}",
+                out.0
+            );
+            assert_eq!(out.0["data"]["violations"][0]["lift"], "allowance:networks");
+        }
+
+        /// #394: a tenant's refused write says which allowance its call
+        /// consulted, by field names and counts only (never a value), and
+        /// its audit row keeps the grant's `allow` with the refusal's reason.
+        #[tokio::test]
+        async fn a_tenant_refusal_says_what_it_consulted_and_audits_why() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                refusals: vec![BindViolation {
+                    service: Some("web".into()),
+                    kind: HostPathKind::VolumeBind,
+                    path: "/srv/media".into(),
+                    rule: "not_allowed".into(),
+                    item: Some(Item::Bind {
+                        source: "/srv/media".into(),
+                        rw: false,
+                    }),
+                    written: None,
+                    detail: None,
+                    lift: Some("allowance:binds".into()),
+                }],
+                ..ConfigReport::default()
+            });
+            let ((Json(out), asked), mut notes) = audit::collect(in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.write"])),
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            ))
+            .await;
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
+            let consulted = &out.0["data"]["allowance"];
+            assert_eq!(
+                consulted["text"], "allowance: 1 entry; entry 1 (every service): networks=1",
+                "{}",
+                out.0
+            );
+            assert_eq!(consulted["entries"][0]["fields"], json!({"networks": 1}));
+            assert!(
+                !consulted.to_string().contains("net-ext"),
+                "a value leaked: {consulted}"
+            );
+            let message = out.0["message"].as_str().unwrap();
+            assert!(
+                message.contains("(not_allowed; lift: allowance:binds)"),
+                "{message}"
+            );
+            assert!(message.contains("allowance: 1 entry"), "{message}");
+            let rules: Vec<&str> = out.0["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["rule"].as_str().unwrap())
+                .collect();
+            assert_eq!(rules, ["not_allowed", "allowance"], "{}", out.0);
+            // The row: the grant let the write through, the check refused it.
+            audit::note_answer(&mut notes, &out.0);
+            let me = tenant_with_networks(json!(["file.write"]));
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_write", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow, "{notes:?}");
+            assert_eq!(
+                row.reason.as_deref(),
+                Some("allow, then refused: bind_denied: not_allowed"),
+                "{notes:?}"
+            );
+            assert!(row.op.as_deref().is_some_and(|o| o.contains("file.write")));
         }
 
         /// An `up` whose render adds a network asks; approved, it runs and

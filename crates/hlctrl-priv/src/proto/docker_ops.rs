@@ -2131,12 +2131,23 @@ pub struct BindViolation {
     /// As [`HostPathReport::detail`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// For a tenant's refusal: what would lift it. `floor` (no allowance
+    /// field and no baseline entry admits it), `allowance:<field>` (that
+    /// grant allowance field would, which only the owner sets), `baseline`
+    /// (only the project's baseline would, which only the admin records) or
+    /// `listed` (an allowance entry the call consulted lists the item under
+    /// the field that would admit it, possibly for another service, and it
+    /// was refused anyway: a mismatch to report). Absent for an admin's
+    /// refusal and for one the check does not classify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift: Option<String>,
 }
 
 /// One line of a `bind_denied` message: `[service <s>: ]<kind> <path>
 /// (<rule>)`, the path as written first when it was resolved
-/// (`env_file ${BASE}/x.env -> /p/x.env (floor:other_project)`), and why it
-/// was not beside the rule (`(interpolated: BASE unset)`).
+/// (`env_file ${BASE}/x.env -> /p/x.env (floor:other_project)`), why it
+/// was not beside the rule (`(interpolated: BASE unset)`), and for a
+/// tenant what would lift it (`(not_allowed; lift: allowance:binds)`).
 impl fmt::Display for BindViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(s) = &self.service {
@@ -2149,6 +2160,9 @@ impl fmt::Display for BindViolation {
         write!(f, "{} ({}", self.path, self.rule)?;
         if let Some(d) = &self.detail {
             write!(f, ": {d}")?;
+        }
+        if let Some(l) = &self.lift {
+            write!(f, "; lift: {l}")?;
         }
         f.write_str(")")
     }

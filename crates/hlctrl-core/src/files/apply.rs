@@ -568,10 +568,13 @@ pub async fn write_file_gated(
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     if let Some(check) = validate_compose_in(&mut session, resolved, after, shared).await? {
-        content_gate
-            .as_ref()
-            .unwrap_or(&crate::approval_gate::ContentGate::Admin)
-            .check(&resolved.node, &check)?;
+        crate::approval_gate::annotated(
+            resolved,
+            content_gate
+                .as_ref()
+                .unwrap_or(&crate::approval_gate::ContentGate::Admin)
+                .check(&resolved.node, &check),
+        )?;
         // The in-lock render is judged again, so what is written passed.
         gate.standards(runner, resolved, entry.lan_ip, &check)
             .await?;

@@ -1446,12 +1446,13 @@ fn refusals_and_the_denied_error_name_everything() {
     assert_eq!(e.kind, crate::proto::error::ErrorKind::BindDenied);
     assert!(
         e.message
-            .contains("service app: volume_bind /etc (not_allowed)"),
+            .contains("service app: volume_bind /etc (not_allowed; lift: allowance:binds)"),
         "{}",
         e.message
     );
     assert_eq!(e.data["violations"][0]["rule"], "not_allowed");
     assert_eq!(e.data["violations"][0]["kind"], "volume_bind");
+    assert_eq!(e.data["violations"][0]["lift"], "allowance:binds");
     // An admin is refused nothing of this.
     assert!(!decided(&f, &admin(), &fs).refused());
 }
@@ -3883,7 +3884,7 @@ fn a_refused_resolved_path_names_both_forms() {
     assert!(
         e.message.contains(
             "service app: env_file ${PROJECT_BASE_PATH}/.env -> /pool1/docker/db/.env \
-             (floor:other_project)"
+             (floor:other_project; lift: allowance:binds)"
         ),
         "{}",
         e.message

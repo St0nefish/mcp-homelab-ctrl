@@ -773,6 +773,7 @@ fn refuse_stale(
                 item: None,
                 written: r.written,
                 detail: r.detail,
+                lift: None,
             })
             .collect();
     if v.is_empty() {

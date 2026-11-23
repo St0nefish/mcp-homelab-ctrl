@@ -331,6 +331,7 @@ mod tests {
             item: Some(Item::Privileged),
             written: None,
             detail: None,
+            lift: Some("allowance:privileged".into()),
         };
         h.with_config_report(ConfigReport {
             ok: true,

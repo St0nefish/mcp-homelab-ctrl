@@ -6,7 +6,10 @@
 //! A rule this module does not know has no hint: an unknown rule is left to
 //! its message rather than given a guess. [`hints_for`] collects them for an
 //! error; [`crate::error::envelope`] adds them to the error body as `hints`
-//! with [`POLICY_NOTE`] once beside them, and the CLI prints the same.
+//! with [`POLICY_NOTE`] once beside them, and the CLI prints the same. A
+//! tenant's content refusal that carries `data.allowance`
+//! ([`crate::consulted`]) gets one more hint after its rules', rule
+//! `allowance` ([`ALLOWANCE_TEXT`]).
 
 use serde::Serialize;
 use serde_json::Value;
@@ -472,6 +475,29 @@ fn denied_hint(rule: &str) -> Option<Hint> {
 /// a `denied` error's `rule`, or each `bind_denied` violation's. Empty for
 /// any other error and for rules without a hint.
 pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
+    let mut out = rule_hints(e);
+    // A tenant's content refusal that says what its call consulted.
+    let consulted = match e {
+        HlError::Helper { error, .. } => error.data.contains_key(crate::consulted::DATA_KEY),
+        HlError::Denied { data, .. } => data.contains_key(crate::consulted::DATA_KEY),
+        _ => false,
+    };
+    if consulted {
+        out.push(RuleHint {
+            rule: crate::consulted::DATA_KEY.to_string(),
+            usage_section: "refusals",
+            text: ALLOWANCE_TEXT,
+        });
+    }
+    out
+}
+
+/// The hint beside a tenant's content refusal that carries `data.allowance`.
+pub const ALLOWANCE_TEXT: &str = "Read `data.allowance` for the grant entries consulted and \
+     each violation's `lift`; only the owner widens a grant, and `listed` is a mismatch.";
+
+/// [`hints_for`] without the consulted-allowance hint.
+fn rule_hints(e: &HlError) -> Vec<RuleHint> {
     match e {
         // A tenant refused by the compose standards: one hint per rule of
         // its findings.
@@ -514,7 +540,7 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             }
             out
         }
-        HlError::Destroy(d) => d.helper_cause().map(hints_for).unwrap_or_default(),
+        HlError::Destroy(d) => d.helper_cause().map(rule_hints).unwrap_or_default(),
         // A node whose declared filesystem has no datasets (a project
         // create on a node without ZFS, a dataset tool on a `directory`
         // node).
@@ -891,6 +917,40 @@ mod tests {
         assert!(hints[0].text.contains("update-binary.sh"));
         assert!(hints[0].text.len() <= 160 && hints[0].text.ends_with('.'));
         assert!(crate::usage::usage(Some(hints[0].usage_section)).is_ok());
+    }
+
+    /// A tenant's content refusal that carries `data.allowance` gets one more
+    /// hint, after its rules', pointing at it; one short sentence.
+    #[test]
+    fn a_consulted_allowance_gets_its_hint_after_the_rules() {
+        let mut e = crate::approval_gate::bind_denied(
+            "box4",
+            vec![hlctrl_priv::proto::docker_ops::BindViolation {
+                service: Some("web".into()),
+                kind: hlctrl_priv::proto::docker_ops::HostPathKind::VolumeBind,
+                path: "/srv/media".into(),
+                rule: "not_allowed".into(),
+                item: None,
+                written: None,
+                detail: None,
+                lift: Some("allowance:binds".into()),
+            }],
+        );
+        assert_eq!(hints_for(&e).len(), 1);
+        crate::consulted::annotate(
+            &mut e,
+            &crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+            "box4",
+            "app",
+        );
+        let hints = hints_for(&e);
+        let rules: Vec<&str> = hints.iter().map(|h| h.rule.as_str()).collect();
+        assert_eq!(rules, ["not_allowed", "allowance"]);
+        let h = &hints[1];
+        assert_eq!(h.text, ALLOWANCE_TEXT);
+        assert!(h.text.len() <= 160 && h.text.ends_with('.'), "{}", h.text);
+        assert_eq!(h.text.matches(". ").count(), 0);
+        assert!(crate::usage::usage(Some(h.usage_section)).is_ok());
     }
 
     #[test]
