@@ -213,6 +213,12 @@ pub(crate) trait Subject {
         None
     }
 
+    /// Take the caller [`HomelabServer::authorize`] resolved for this
+    /// subject (a grant's allowance for the projects it concerns), for a
+    /// subject that carries a role of its own and judges content with it.
+    /// The default carries none.
+    fn adopt_caller(&mut self, _caller: &CallerRole) {}
+
     /// The containers the subject resolved, with their compose services:
     /// what a grant's container rule allowance is resolved against
     /// (`crate::role`). None for a subject that names no container.
@@ -449,6 +455,13 @@ impl Subject for ResolvedFile {
             rel_in_root: self.path_ref.as_root().map(|r| r.rel.to_string()),
         }]
     }
+
+    /// A resolver builds the file with the principal's bare role (a
+    /// grant's empty allowance); the content checks of a compose write
+    /// read it, so it carries the allowance the witness resolved.
+    fn adopt_caller(&mut self, caller: &CallerRole) {
+        self.caller = caller.clone();
+    }
 }
 
 impl Subject for Node {
@@ -635,7 +648,7 @@ impl HomelabServer {
         &self,
         principal: &Principal,
         op: &'static str,
-        subject: T,
+        mut subject: T,
     ) -> Result<Authorized<T>, HlError> {
         let targets = subject.targets();
         if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
@@ -665,6 +678,7 @@ impl HomelabServer {
             &subject.containers(),
             &self.policy.current(),
         );
+        subject.adopt_caller(&caller);
         Ok(Authorized {
             op,
             subject,

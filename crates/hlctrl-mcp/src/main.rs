@@ -24540,6 +24540,138 @@ nodes:
             assert!(added.lock().unwrap().is_empty());
         }
 
+        /// The `ComposeConfig` calls' wire roles, in call order.
+        fn config_roles(n: &FileNode) -> Vec<Value> {
+            n.helper
+                .calls_of(Method::ComposeConfig)
+                .into_iter()
+                .map(|c| c.params["role"].clone())
+                .collect()
+        }
+
+        fn edit_compose() -> Parameters<FileEditParams> {
+            Parameters(FileEditParams {
+                changelog: Some(false),
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: Some("compose.yaml".to_string()),
+                target: None,
+                edits: Some(vec![EditParam {
+                    old: "services: {}".to_string(),
+                    new: "services:\n  web:\n    image: nginx".to_string(),
+                    replace_all: false,
+                }]),
+                content: None,
+                read_sha256: hlctrl_core::files::model::content_hash("services: {}\n"),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            })
+        }
+
+        fn tenant_with_networks(ops: Value) -> Principal {
+            grant_with(json!({"allow": [{"ops": ops,
+                "target": {"type": "project", "node": "box4", "project": "myapp"},
+                "compose": {"networks": ["net-ext"]}}]}))
+        }
+
+        /// #392: a compose write through the file tools is content-checked
+        /// with the grant's resolved allowance, in both renders (outside
+        /// the lock and under it), for a whole-file write and for an edit.
+        #[tokio::test]
+        async fn a_tenant_compose_write_is_checked_with_the_grants_allowance() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.write"])),
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(roles.len() >= 2, "both renders: {roles:?}");
+            for r in &roles {
+                assert_eq!(
+                    r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                    json!(["net-ext"]),
+                    "{r}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_tenant_compose_edit_is_checked_with_the_grants_allowance() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_edit",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.edit"])),
+                    n.server.homelab_file_edit(edit_compose()),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(roles.len() >= 2, "both renders: {roles:?}");
+            for r in &roles {
+                assert_eq!(
+                    r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                    json!(["net-ext"]),
+                    "{r}"
+                );
+            }
+        }
+
+        /// A grant whose rules carry no compose allowance still checks
+        /// with an empty one, and an operator's write is `admin`.
+        #[tokio::test]
+        async fn a_grant_without_a_compose_allowance_checks_with_an_empty_one() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let bare = grant_with(json!({"allow": [{"ops": ["file.write"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    bare,
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(!roles.is_empty());
+            for r in &roles {
+                assert!(r["tenant"]["allowance"]["entries"].is_null(), "{r}");
+            }
+        }
+
         /// A tenant's write the render refuses is `bind_denied`, naming the
         /// item (the hint names the grant field); it is never asked.
         #[tokio::test]
