@@ -437,7 +437,6 @@ fn the_summary_matches_byte_for_byte_through_json() {
             .hold(Hold {
                 request: rmcp::model::CallToolRequestParams::new("homelab_file_edit"),
                 caller: me.clone(),
-                session: Some("s1".into()),
                 digest: r.digest(),
                 summary: summary.clone(),
                 tool: r.tool.clone(),
@@ -454,7 +453,7 @@ fn the_summary_matches_byte_for_byte_through_json() {
         summary.replacen("  ", " ", 1),
     ] {
         let id = held(&store);
-        match store.take(&id, &me, Some("s1"), &altered).0 {
+        match store.take(&id, &me, &altered).0 {
             Err(TakeError::SummaryMismatch { stored, .. }) => assert_eq!(stored, summary),
             other => panic!("{other:?}"),
         }
@@ -463,7 +462,7 @@ fn the_summary_matches_byte_for_byte_through_json() {
     let wire = serde_json::to_string(&json!({"data": {"summary": summary}})).unwrap();
     let back: serde_json::Value = serde_json::from_str(&wire).unwrap();
     let given = back["data"]["summary"].as_str().unwrap();
-    assert!(store.take(&id, &me, Some("s1"), given).0.is_ok());
+    assert!(store.take(&id, &me, given).0.is_ok());
     // The replay builds the same text again.
     let mut again = example("file-edit-compose-new-items");
     fit(&mut again).unwrap();

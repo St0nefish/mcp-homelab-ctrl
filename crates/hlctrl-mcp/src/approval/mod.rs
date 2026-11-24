@@ -504,8 +504,6 @@ struct CallState {
 pub struct CallCtx {
     /// Asks the session's human (elicitation).
     pub asker: Arc<dyn elicit::Asker>,
-    /// The `Mcp-Session-Id`.
-    pub session: Option<String>,
     pub view: SessionView,
     /// The call as received, held by `approve_tool`.
     pub request: CallToolRequestParams,
@@ -519,14 +517,12 @@ pub struct CallCtx {
 impl CallCtx {
     pub fn new(
         asker: Arc<dyn elicit::Asker>,
-        session: Option<String>,
         view: SessionView,
         request: CallToolRequestParams,
         pre_approved: Option<PreApproved>,
     ) -> Self {
         Self {
             asker,
-            session,
             view,
             request,
             pre_approved,
@@ -866,7 +862,7 @@ impl crate::HomelabServer {
     /// to answer with: the `approve_tool` gate's own hold, which an
     /// elicitation that went unanswered falls back to in a session that
     /// lists the tool. The held record is the same either way: bound to this
-    /// caller and MCP session, used once, expiring after `ttl`.
+    /// caller, used once, expiring after `ttl`.
     async fn hold_for_approve_tool(
         &self,
         principal: &Principal,
@@ -877,7 +873,6 @@ impl crate::HomelabServer {
         let (held, expired) = self.pending.hold(pending::Hold {
             request: ctx.request.clone(),
             caller: caller_key(principal),
-            session: ctx.session.clone(),
             digest: ask.digest.to_string(),
             summary: ask.summary.clone(),
             tool: req.tool.clone(),
@@ -1930,12 +1925,11 @@ impl crate::HomelabServer {
     }
 
     /// `homelab_approve`: take the held call its arguments name, for this
-    /// caller and session; the call to replay and the approval it runs
-    /// under, or the envelope to answer.
+    /// caller; the call to replay and the approval it runs under, or the
+    /// envelope to answer.
     pub(crate) async fn take_approved(
         &self,
         principal: &Principal,
-        session: Option<&str>,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<(CallToolRequestParams, PreApproved), HlError> {
         let arg = |k: &str| {
@@ -1958,9 +1952,7 @@ impl crate::HomelabServer {
                 message: format!("homelab_approve takes no argument {extra:?}"),
             });
         }
-        let (taken, expired) = self
-            .pending
-            .take(&id, &caller_key(principal), session, &summary);
+        let (taken, expired) = self.pending.take(&id, &caller_key(principal), &summary);
         self.audit_expired(principal, expired).await;
         let gone = || HlError::ApprovalExpired {
             message: "no call is held under this approval_id: it expired, was already run, or \
@@ -2009,7 +2001,7 @@ impl crate::HomelabServer {
                 Err(HlError::ApprovalMismatch {
                     message: format!(
                         "{why}; pass data.approval_id and data.summary of the approval_required \
-                         answer exactly, from the session that made the call"
+                         answer exactly, as the caller that made the call"
                     ),
                     retry: None,
                 })

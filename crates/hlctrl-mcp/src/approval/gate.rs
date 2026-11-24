@@ -31,7 +31,9 @@ use rmcp::service::RequestContext;
 use super::config::{GateKind, GateSection, GateSetting};
 use crate::principal::{OperatorCredential, Principal};
 
-/// What a session declared at `initialize` that selection reads.
+/// What a client declared that selection reads: in its request's `_meta`
+/// (2026-07-28 and later, which have no `initialize`) or in the
+/// `initialize` of its MCP session (before that).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionView {
     /// `clientInfo.name`, self-declared.
@@ -41,14 +43,47 @@ pub struct SessionView {
     pub form_elicitation: bool,
 }
 
+/// Whether `ctx` is a 2026-07-28 (or later) request: it declares its
+/// protocol version in its own `_meta`, carries no session, and is answered
+/// by returning results (an `InputRequiredResult` to ask), never by a
+/// request to the client. Only the request's `_meta` decides: rmcp's
+/// fallback to the session's handshake would read the stand-in `peer_info`
+/// of a stateless older request.
+pub fn is_mrtr(ctx: &RequestContext<RoleServer>) -> bool {
+    ctx.meta
+        .protocol_version()
+        .is_some_and(|v| !v.has_initialize())
+}
+
+/// Whether `caps` declares form elicitation: a `form` entry, or the empty
+/// `elicitation: {}` of before 2025-11-25.
+fn declares_form(caps: &rmcp::model::ClientCapabilities) -> bool {
+    caps.elicitation
+        .as_ref()
+        .is_some_and(|e| e.form.is_some() || e.url.is_none())
+}
+
 impl SessionView {
-    /// The view of the `initialize` of the MCP session `ctx` came on; the
-    /// default (no name, no elicitation) for a request outside a session
-    /// (no `Mcp-Session-Id`, as on the stateless transport). rmcp gives such
-    /// a request a stand-in `peer_info` whose `clientInfo` is rmcp's own
-    /// build identity (`rmcp`) with no capabilities: nothing a client
-    /// declared, so it is never read.
+    /// What the client of `ctx` declared.
+    ///
+    /// A 2026-07-28 request ([`is_mrtr`]) declares it in its `_meta`
+    /// (`clientInfo`, `clientCapabilities`); a client that sent none has
+    /// declared nothing. An older request is read from the `initialize` of
+    /// the MCP session it came on, and is the default (no name, no
+    /// elicitation) outside a session (no `Mcp-Session-Id`, as on the
+    /// stateless transport): rmcp gives such a request a stand-in
+    /// `peer_info` whose `clientInfo` is rmcp's own build identity (`rmcp`)
+    /// with no capabilities, nothing a client declared, so it is never read.
     pub fn of(ctx: &RequestContext<RoleServer>) -> Self {
+        if is_mrtr(ctx) {
+            return Self {
+                client_name: ctx.meta.client_info().map(|i| i.name),
+                form_elicitation: ctx
+                    .meta
+                    .client_capabilities()
+                    .is_some_and(|c| declares_form(&c)),
+            };
+        }
         if crate::sessions::session_id(ctx).is_none() {
             return Self::default();
         }
@@ -662,18 +697,25 @@ mod transport_tests {
         assert_no_identity(&answer(&message));
     }
 
-    /// A 2026-07-28 request (per-request `_meta`, no session) declares a
-    /// name and form elicitation in its `_meta`; it is still no session,
-    /// so nothing is read.
-    #[tokio::test]
-    async fn a_2026_request_has_no_client_identity() {
+    /// A 2026-07-28 request (per-request `_meta`, no session) as `viewer`
+    /// answers it, declaring `capabilities` and, when `name` is `Some`, a
+    /// client name.
+    async fn as_2026(name: Option<&str>, capabilities: Option<Value>) -> Value {
+        answer(&raw_2026(name, capabilities).await)
+    }
+
+    /// The JSON-RPC message answering [`as_2026`]'s request.
+    async fn raw_2026(name: Option<&str>, capabilities: Option<Value>) -> Value {
         let url = serve(true).await;
         let mut body = call();
-        body["params"]["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"},
-            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
-        });
+        let mut meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+        if let Some(name) = name {
+            meta["io.modelcontextprotocol/clientInfo"] = json!({"name": name, "version": "1"});
+        }
+        if let Some(caps) = capabilities {
+            meta["io.modelcontextprotocol/clientCapabilities"] = caps;
+        }
+        body["params"]["_meta"] = meta;
         let headers = [
             ("MCP-Protocol-Version", "2026-07-28"),
             ("Mcp-Method", "tools/call"),
@@ -681,7 +723,53 @@ mod transport_tests {
         ];
         let (session, message) = post(&url, &headers, body).await;
         assert_eq!(session, None);
-        assert_no_identity(&answer(&message));
+        message
+    }
+
+    /// A 2026-07-28 request declares its client name and form elicitation
+    /// in its own `_meta`: they are read, with no session.
+    #[tokio::test]
+    async fn a_2026_request_is_read_from_its_meta() {
+        let got = as_2026(
+            Some("claude-code"),
+            Some(json!({"elicitation": {"form": {}}})),
+        )
+        .await;
+        assert_eq!(got["name"], "claude-code", "{got}");
+        assert_eq!(got["form"], true, "{got}");
+        assert_eq!(got["gate"], "Elicitation", "{got}");
+    }
+
+    /// The empty `elicitation: {}` of before 2025-11-25 counts as form; a
+    /// url-only client cannot show the form, and one that declares no
+    /// elicitation has declared none: the gate is `approve_tool` for a name
+    /// that honours the flag, else `link`.
+    #[tokio::test]
+    async fn a_2026_request_reads_the_form_capability_as_a_session_does() {
+        let legacy = as_2026(Some("claude-code"), Some(json!({"elicitation": {}}))).await;
+        assert_eq!(legacy["form"], true, "{legacy}");
+        let url_only = as_2026(
+            Some("claude-code"),
+            Some(json!({"elicitation": {"url": {}}})),
+        )
+        .await;
+        assert_eq!(url_only["form"], false, "{url_only}");
+        assert_eq!(url_only["gate"], "ApproveTool", "{url_only}");
+        let none = as_2026(Some("someone"), Some(json!({}))).await;
+        assert_eq!(none["name"], "someone", "{none}");
+        assert_eq!(none["form"], false, "{none}");
+        assert_eq!(none["gate"], "Link", "{none}");
+    }
+
+    /// rmcp refuses a 2026-07-28 request whose `_meta` omits the client
+    /// identity or capabilities, so a handler never sees one: nothing is
+    /// read from a stand-in.
+    #[tokio::test]
+    async fn a_2026_request_without_its_client_meta_is_refused() {
+        for (name, caps) in [(None, None), (Some("claude-code"), None)] {
+            let message = raw_2026(name, caps).await;
+            assert_eq!(message["error"]["code"], -32602, "{message}");
+        }
     }
 
     /// In a session the client's own `initialize` is read: its name and

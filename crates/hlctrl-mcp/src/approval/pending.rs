@@ -1,10 +1,13 @@
 //! The calls the `approve_tool` gate holds until `homelab_approve` runs
-//! them: in memory, each under a random 128-bit id, for the `pending_ttl` in
-//! force when it was held, bound to the caller and the MCP session it came
-//! from, and taken once. A restart loses them; the call is then redone.
+//! them, and the asks an elicitation answers by retry (a 2026-07-28
+//! `InputRequiredResult`, whose `requestState` is the id): in memory, each
+//! under a random 128-bit id, for the `pending_ttl` in force when it was
+//! held, bound to the caller (the OAuth subject and client, never an MCP
+//! session: 2026-07-28 has none), and taken once. A restart loses them; the
+//! call is then redone.
 //!
-//! A `homelab_approve` whose summary differs, from the caller and session
-//! the call was held for, leaves the call held for [`MAX_MISMATCHES`] such
+//! A `homelab_approve` whose summary differs, from the caller the call was
+//! held for, leaves the call held for [`MAX_MISMATCHES`] such
 //! answers (each told the stored summary, to retry with verbatim); the next
 //! one discards it. An altered summary is never accepted.
 //!
@@ -38,8 +41,6 @@ pub struct Pending {
     /// The call as received, replayed by `homelab_approve`.
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
-    /// The `Mcp-Session-Id` it came on; `None` without one.
-    pub session: Option<String>,
     /// [`super::ApprovalRequest::digest`] of what it asked.
     pub digest: String,
     pub summary: String,
@@ -61,7 +62,6 @@ impl Pending {
 pub struct Hold {
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
-    pub session: Option<String>,
     pub digest: String,
     pub summary: String,
     pub tool: String,
@@ -76,9 +76,9 @@ pub enum TakeError {
     Unknown,
     /// Held, and its time ran out (removed).
     Expired(Box<Pending>),
-    /// Held for another caller or session (kept, and nothing of it told).
+    /// Held for another caller (kept, and nothing of it told).
     Mismatch(&'static str),
-    /// The right caller and session, another summary: kept, with `left`
+    /// The right caller, another summary: kept, with `left`
     /// more mismatches to go; `stored` is the summary the server built.
     SummaryMismatch { stored: String, left: u32 },
     /// A summary mismatch past [`MAX_MISMATCHES`]: the call was discarded.
@@ -132,7 +132,6 @@ impl PendingStore {
             id: new_id(),
             request: h.request,
             caller: h.caller,
-            session: h.session,
             digest: h.digest,
             summary: h.summary,
             tool: h.tool,
@@ -145,26 +144,24 @@ impl PendingStore {
         (Ok(p), expired)
     }
 
-    /// Take the call held under `id`, for `caller` on `session`, approved
-    /// with `summary`; and the entries the sweep removed as expired. A
-    /// caller or session mismatch leaves the entry held and untouched: a
-    /// caller cannot use up another's. A summary mismatch counts against
-    /// the entry, which past [`MAX_MISMATCHES`] is discarded.
+    /// Take the call held under `id`, for `caller`, approved with
+    /// `summary`; and the entries the sweep removed as expired. A caller
+    /// mismatch leaves the entry held and untouched: a caller cannot use up
+    /// another's. A summary mismatch counts against the entry, which past
+    /// [`MAX_MISMATCHES`] is discarded.
     pub fn take(
         &self,
         id: &str,
         caller: &CallerKey,
-        session: Option<&str>,
         summary: &str,
     ) -> (Result<Pending, TakeError>, Vec<Pending>) {
-        self.take_at(id, caller, session, summary, Instant::now())
+        self.take_at(id, caller, summary, Instant::now())
     }
 
     fn take_at(
         &self,
         id: &str,
         caller: &CallerKey,
-        session: Option<&str>,
         summary: &str,
         now: Instant,
     ) -> (Result<Pending, TakeError>, Vec<Pending>) {
@@ -179,10 +176,6 @@ impl PendingStore {
         };
         if &p.caller != caller {
             let why = "the call was held for another caller";
-            return (Err(TakeError::Mismatch(why)), expired);
-        }
-        if p.session.as_deref() != session {
-            let why = "the call was held in another MCP session";
             return (Err(TakeError::Mismatch(why)), expired);
         }
         if p.summary != summary {
@@ -222,7 +215,6 @@ mod tests {
         Hold {
             request: CallToolRequestParams::new("homelab_dataset_destroy"),
             caller,
-            session: Some("s1".into()),
             digest: "d".into(),
             summary: "the summary".into(),
             tool: "homelab_dataset_destroy".into(),
@@ -240,9 +232,9 @@ mod tests {
         assert_ne!(a.id, b.unwrap().id);
         assert_eq!(a.id.len(), 32);
         assert!(a.id.bytes().all(|c| c.is_ascii_hexdigit()));
-        let (got, _) = s.take(&a.id, &me(), Some("s1"), "the summary");
+        let (got, _) = s.take(&a.id, &me(), "the summary");
         assert_eq!(got.unwrap().id, a.id);
-        let (again, _) = s.take(&a.id, &me(), Some("s1"), "the summary");
+        let (again, _) = s.take(&a.id, &me(), "the summary");
         assert!(matches!(again, Err(TakeError::Unknown)));
     }
 
@@ -259,24 +251,19 @@ mod tests {
             client_id: Some("x".into()),
             ..me()
         };
-        // Another caller or session, any number of times: kept, untold.
+        // Another caller, any number of times: kept, untold.
         for _ in 0..=MAX_MISMATCHES {
-            for (caller, session, why) in [
-                (&other, Some("s1"), "another caller"),
-                (&other_client, Some("s1"), "another caller"),
-                (&me(), Some("s2"), "another MCP session"),
-                (&me(), None, "another MCP session"),
-            ] {
-                let (r, _) = s.take(&id, caller, session, "the summary");
+            for caller in [&other, &other_client] {
+                let (r, _) = s.take(&id, caller, "the summary");
                 match r {
-                    Err(TakeError::Mismatch(w)) => assert!(w.contains(why), "{w}"),
+                    Err(TakeError::Mismatch(w)) => assert!(w.contains("another caller"), "{w}"),
                     other => panic!("{other:?}"),
                 }
             }
         }
         // A differing summary: told the stored one, kept.
         for (summary, left) in [("the summary ", 1), ("The summary", 0)] {
-            let (r, _) = s.take(&id, &me(), Some("s1"), summary);
+            let (r, _) = s.take(&id, &me(), summary);
             match r {
                 Err(TakeError::SummaryMismatch { stored, left: l }) => {
                     assert_eq!((stored.as_str(), l), ("the summary", left));
@@ -285,7 +272,7 @@ mod tests {
             }
         }
         assert_eq!(s.len(), 1);
-        assert!(s.take(&id, &me(), Some("s1"), "the summary").0.is_ok());
+        assert!(s.take(&id, &me(), "the summary").0.is_ok());
     }
 
     #[test]
@@ -294,13 +281,13 @@ mod tests {
         let (p, _) = s.hold(hold(me(), Duration::from_secs(60)));
         let id = p.unwrap().id;
         for _ in 0..MAX_MISMATCHES {
-            let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+            let (r, _) = s.take(&id, &me(), "x");
             assert!(matches!(r, Err(TakeError::SummaryMismatch { .. })), "{r:?}");
         }
-        let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+        let (r, _) = s.take(&id, &me(), "x");
         assert!(matches!(r, Err(TakeError::Discarded(p)) if p.id == id));
         assert_eq!(s.len(), 0);
-        let (r, _) = s.take(&id, &me(), Some("s1"), "the summary");
+        let (r, _) = s.take(&id, &me(), "the summary");
         assert!(
             matches!(r, Err(TakeError::Unknown)),
             "even with the right text"
@@ -315,14 +302,10 @@ mod tests {
         let (long, _) = s.hold_at(hold(me(), Duration::from_secs(300)), t0);
         let (short, long) = (short.unwrap(), long.unwrap());
         let later = t0 + Duration::from_secs(31);
-        let (r, swept) = s.take_at(&short.id, &me(), Some("s1"), "the summary", later);
+        let (r, swept) = s.take_at(&short.id, &me(), "the summary", later);
         assert!(matches!(r, Err(TakeError::Expired(p)) if p.id == short.id));
         assert!(swept.is_empty(), "the taken one is reported as the error");
-        assert!(
-            s.take_at(&long.id, &me(), Some("s1"), "the summary", later)
-                .0
-                .is_ok()
-        );
+        assert!(s.take_at(&long.id, &me(), "the summary", later).0.is_ok());
         // The sweep reports the expired entries it removed.
         let (old, _) = s.hold_at(hold(me(), Duration::from_secs(30)), t0);
         let (_, swept) = s.hold_at(hold(me(), Duration::from_secs(30)), later);

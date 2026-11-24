@@ -9178,20 +9178,6 @@ impl rmcp::ServerHandler for HomelabServer {
         .with_instructions(self.descriptions.instructions(SERVER_INSTRUCTIONS))
     }
 
-    /// The revisions with an `initialize` handshake only. The approval gate,
-    /// the pending-call store, the session registries and the keep-alive all
-    /// rest on an MCP session and on server-to-client requests, which
-    /// 2026-07-28 removed; refusing it makes a client's `server/discover`
-    /// probe fail with "unsupported protocol version" and the client fall
-    /// back to `initialize`.
-    fn supported_protocol_versions(
-        &self,
-    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(rmcp::model::ProtocolVersion::known_up_to(
-            &rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
-        ))
-    }
-
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -9227,7 +9213,7 @@ impl rmcp::ServerHandler for HomelabServer {
                 return Err(rmcp::ErrorData::invalid_params("tool not found", None));
             }
             match self
-                .take_approved(&principal, session.as_deref(), request.arguments.as_ref())
+                .take_approved(&principal, request.arguments.as_ref())
                 .await
             {
                 Ok((held, pre)) => {
@@ -9289,7 +9275,6 @@ impl rmcp::ServerHandler for HomelabServer {
         let cancel = context.ct.clone();
         let call_ctx = Arc::new(approval::CallCtx::new(
             Arc::new(approval::elicit::PeerAsker(context.peer.clone())),
-            session,
             view,
             request.clone(),
             pre_approved,
@@ -14674,7 +14659,6 @@ mod tests {
         let asker = Arc::new(approval::elicit::testing::FakeAsker::answering(answers));
         let ctx = Arc::new(approval::CallCtx::new(
             asker.clone(),
-            Some("session-1".into()),
             approval::gate::SessionView {
                 client_name: Some("other".into()),
                 form_elicitation: true,
@@ -36438,9 +36422,12 @@ nodes:
                 client.cancel().await.unwrap();
             }
 
-            /// Another session of the same caller cannot run the held call.
+            /// A held call is bound to its caller (the OAuth subject and
+            /// client), not to an MCP session: another caller cannot run it,
+            /// another session of the same caller can (2026-07-28 has no
+            /// session to bind it to).
             #[tokio::test]
-            async fn a_held_call_is_bound_to_its_session() {
+            async fn a_held_call_is_bound_to_its_caller_not_its_session() {
                 let (_d, server, h) = privileged_exec_server().await;
                 let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
                 let held = call(&client, "homelab_docker_exec", exec_args()).await;
@@ -36448,28 +36435,32 @@ nodes:
                     held["data"]["approval_id"].clone(),
                     held["data"]["summary"].clone(),
                 );
-                let (sio, cio) = tokio::io::duplex(1 << 20);
-                let other = AsPrincipal {
-                    server: server.clone(),
-                    principal: oauth("me"),
-                    session: "session-2",
+                let join = |principal: Principal, session: &'static str| {
+                    let (sio, cio) = tokio::io::duplex(1 << 20);
+                    let other = AsPrincipal {
+                        server: server.clone(),
+                        principal,
+                        session,
+                    };
+                    tokio::spawn(async move {
+                        if let Ok(r) = other.serve(sio).await {
+                            let _ = r.waiting().await;
+                        }
+                    });
+                    Client::new("claude-code", false).serve(cio)
                 };
-                tokio::spawn(async move {
-                    if let Ok(r) = other.serve(sio).await {
-                        let _ = r.waiting().await;
-                    }
-                });
-                let second = Client::new("claude-code", false).serve(cio).await.unwrap();
+                let stranger = join(oauth("other"), "session-2").await.unwrap();
                 let out = call(
-                    &second,
+                    &stranger,
                     approval::APPROVE_TOOL,
                     json!({"approval_id": id, "summary": summary}),
                 )
                 .await;
                 assert_eq!(out["error"], "approval_mismatch", "{out}");
                 assert!(execs(&h).is_empty());
+                let second = join(oauth("me"), "session-3").await.unwrap();
                 let out = call(
-                    &client,
+                    &second,
                     approval::APPROVE_TOOL,
                     json!({"approval_id": id, "summary": summary}),
                 )
@@ -36533,7 +36524,6 @@ nodes:
                 let asker = Arc::new(FakeAsker::answering(&[Answer::Approved]));
                 let ctx = Arc::new(approval::CallCtx::new(
                     asker.clone(),
-                    Some("s1".into()),
                     view.clone(),
                     CallToolRequestParams::new(req.tool.clone()),
                     None,
@@ -36683,7 +36673,6 @@ nodes:
                 let asker = Arc::new(FakeAsker::answering(answers));
                 let ctx = Arc::new(approval::CallCtx::new(
                     asker.clone(),
-                    Some(SESSION.into()),
                     approval::gate::SessionView {
                         client_name: Some("claude-code".into()),
                         form_elicitation: true,
@@ -37305,7 +37294,6 @@ nodes:
                 let asker = Arc::new(FakeAsker::answering(&[Answer::Declined]));
                 let ctx = Arc::new(approval::CallCtx::new(
                     asker.clone(),
-                    Some(SESSION.into()),
                     approval::gate::SessionView {
                         client_name: Some("x".into()),
                         form_elicitation: true,
@@ -37328,7 +37316,6 @@ nodes:
                 let ctx = |digest: String| {
                     Arc::new(approval::CallCtx::new(
                         asker.clone(),
-                        None,
                         approval::gate::SessionView::default(),
                         CallToolRequestParams::new("homelab_dataset_destroy"),
                         Some(approval::PreApproved {
@@ -38131,18 +38118,20 @@ nodes:
         }
     }
 
-    /// The MCP protocol pin (`HomelabServer::supported_protocol_versions`):
-    /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
-    /// `server/discover` probe is refused and the client falls back to a
-    /// session, where approvals live.
     mod baseline_edge;
     mod explore_edge;
     mod file_write_edge;
     mod lifecycle_edge;
     mod service_edge;
 
-    mod protocol_pin {
+    /// The MCP protocol revisions the server serves
+    /// (`rmcp::ServerHandler::supported_protocol_versions`, not overridden):
+    /// every revision up to 2026-07-28. A 2026-07-28 request has no session
+    /// and is served on its own; an older client keeps its `initialize`
+    /// session.
+    mod protocol_versions {
         use super::*;
+        use crate::principal::OperatorCredential;
         use rmcp::ServerHandler;
         use rmcp::model::ProtocolVersion;
         use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -38157,7 +38146,8 @@ nodes:
             (dir, server)
         }
 
-        /// Serve `server` the way production does: sessions on.
+        /// Serve `server` the way production does: sessions on for the
+        /// versions that have them, every request an unauthenticated operator.
         async fn serve(server: HomelabServer) -> String {
             let service = StreamableHttpService::new(
                 move || Ok(server.clone()),
@@ -38168,7 +38158,19 @@ nodes:
                 .await
                 .expect("bind");
             let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
-            let app = axum::Router::new().fallback_service(service);
+            let app =
+                axum::Router::new()
+                    .fallback_service(service)
+                    .layer(axum::middleware::from_fn(
+                        |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                            req.extensions_mut().insert(Principal::Operator {
+                                credential: OperatorCredential::Unauthenticated,
+                                sub: None,
+                                client_id: None,
+                            });
+                            next.run(req).await
+                        },
+                    ));
             tokio::spawn(async move { axum::serve(listener, app).await });
             url
         }
@@ -38210,35 +38212,18 @@ nodes:
             })
         }
 
-        /// The `-32022` refusal, whose `supported` list holds no revision
-        /// without a handshake.
-        fn assert_unsupported(message: &Value) {
-            assert_eq!(message["error"]["code"], -32022, "{message}");
-            let supported = message["error"]["data"]["supported"]
-                .as_array()
-                .unwrap_or_else(|| panic!("a supported list: {message}"));
-            assert!(supported.iter().any(|v| v == "2025-11-25"), "{message}");
-            assert!(
-                supported.iter().all(|v| v.as_str() < Some("2026-07-28")),
-                "{message}"
-            );
-        }
-
         #[test]
-        fn only_versions_with_initialize_are_supported() {
+        fn every_revision_up_to_the_latest_is_supported() {
             let (_dir, server) = server();
             let versions = server.supported_protocol_versions();
             assert!(versions.contains(&ProtocolVersion::V_2025_11_25));
-            assert!(
-                versions.iter().all(ProtocolVersion::has_initialize),
-                "{versions:?}"
-            );
+            assert!(versions.contains(&ProtocolVersion::V_2026_07_28));
+            assert!(versions.contains(&ProtocolVersion::LATEST));
         }
 
-        /// A 2026-07-28 client's discover probe is refused, so it falls
-        /// back to `initialize`.
+        /// A 2026-07-28 client's discover probe is answered, with no session.
         #[tokio::test]
-        async fn a_discover_probe_is_refused() {
+        async fn a_discover_probe_is_answered() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let discover = json!({"jsonrpc": "2.0", "id": "probe", "method": "server/discover",
@@ -38249,12 +38234,13 @@ nodes:
             ];
             let (session, message) = post(&url, &headers, discover).await;
             assert_eq!(session, None);
-            assert_unsupported(&message);
+            assert!(message.get("error").is_none(), "{message}");
+            assert!(message["result"].is_object(), "{message}");
         }
 
-        /// A 2026-07-28 request reaches no handler.
+        /// A 2026-07-28 request reaches its handler on no session.
         #[tokio::test]
-        async fn a_2026_request_is_refused() {
+        async fn a_2026_request_is_served_without_a_session() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -38265,16 +38251,18 @@ nodes:
             ];
             let (session, message) = post(&url, &headers, list).await;
             assert_eq!(session, None);
-            assert_unsupported(&message);
+            assert!(message.get("error").is_none(), "{message}");
+            let tools = message["result"]["tools"].as_array().expect("a tool list");
+            assert!(!tools.is_empty(), "{message}");
         }
 
-        /// `initialize` asking for 2026-07-28 gets 2025-11-25 and a session.
+        /// An older client still initializes a session, at its own revision.
         #[tokio::test]
-        async fn initialize_negotiates_the_newest_handshake_revision() {
+        async fn an_older_client_still_gets_a_session() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": {"protocolVersion": "2026-07-28", "capabilities": {},
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                            "clientInfo": {"name": "claude-code", "version": "1"}}});
             let (session, message) = post(&url, &[], init).await;
             assert!(session.is_some(), "a session id");
