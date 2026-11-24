@@ -2474,16 +2474,20 @@ Write a file in full, creating it if needed; or create a directory.
   exists, before anything is created) and right before the file. Each
   created directory takes its parent's owner and group and the helper's
   default directory mode; `owner`, `group` and `mode` apply to the file
-  only. The response lists them in `created_dirs`. A grant (tenant) needs
-  `file.write` on the file's path and on every directory the write creates:
+  only. The response lists them in `created_dirs`. For a grant (tenant) or
+  an OAuth client restricted by `principals`, every directory the write
+  creates must lie within its rules' `file.write` coverage, like the file:
   before anything is created, the outermost missing directory is authorized
-  as a `path` target too, so a grant whose coverage is only the file itself,
-  or a directory below the missing ones, is refused `forbidden_by_grant` and
-  nothing is created; a project grant covers its project's directories. An
-  operator (admin) has no scope limit and is asked nothing more. The path checks bind both callers: a file under `secrets/` is
-  refused before anything is asked of the node, and the helper checks every
-  directory it creates against the policy and the floor (`.zfs`/`.snapshots`
-  and the other floor paths). If the write fails after
+  as a `path` target too, so rules covering only the file itself, or a
+  directory below the missing ones, are refused `forbidden_by_grant` and
+  nothing is created; a project rule covers its project's directories. An
+  unrestricted operator (admin) is not scoped and is asked nothing more. The
+  path checks bind every caller: a file under `secrets/` is refused before
+  anything is asked of the node, and the helper checks every directory it
+  creates against the policy and the floor (`.zfs`/`.snapshots` and the
+  other floor paths). Only this tool and `hlctrl file-write` create missing
+  parents; every other write (an edit, the lifecycle and secret tools) is
+  `not_found` naming the missing parent. If the write fails after
   directories were created, they are left in place, empty, and the error's
   `data.created_dirs` names them where the error carries `data` (`not_found`,
   `denied`, `helper`). A missing parent is never itself a grant refusal; a

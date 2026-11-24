@@ -224,3 +224,80 @@ async fn a_grant_covering_the_missing_directories_creates_them() {
     );
     assert!(n.app("conf/a/b/x.yml").exists());
 }
+
+/// An OAuth operator restricted by `principals`.
+fn restricted_operator() -> Principal {
+    Principal::Operator {
+        credential: principal::OperatorCredential::OAuth,
+        sub: Some("me".into()),
+        client_id: Some("dbm".into()),
+    }
+}
+
+/// A client limit whose one rule allows `file.write` on `path`.
+fn path_rules(path: &str) -> Option<principal::ClientLimit> {
+    let spec: grants::GrantSpec = serde_json::from_value(json!({"allow": [{
+        "ops": ["file.write"],
+        "target": {"type": "path", "node": "box4", "path": path}}]}))
+    .unwrap();
+    Some(principal::ClientLimit::Rules(Arc::new(spec)))
+}
+
+/// An OAuth client restricted by `principals` is held to its rules'
+/// coverage as a grant is: a rule on the file alone cannot create the
+/// file's missing parents.
+#[tokio::test]
+async fn a_restricted_operator_covering_only_the_file_cannot_create_its_parents() {
+    let Some(n) = FileNode::writable(layout, "") else {
+        return;
+    };
+    let file = n.app("data/x.yml").display().to_string();
+    let (Json(out), notes) = audit::collect(principal::scope_client_limit(
+        path_rules(&file),
+        principal::scope(
+            restricted_operator(),
+            n.server.homelab_file_write(Parameters(write("data/x.yml"))),
+        ),
+    ))
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+    assert!(!n.app("data").exists());
+    let denied: Vec<_> = notes
+        .iter()
+        .filter(|n| matches!(n.outcome, audit::Outcome::Denied { .. }))
+        .collect();
+    assert_eq!(denied.len(), 1, "{notes:?}");
+    assert_eq!(denied[0].target["type"], "path", "{denied:?}");
+    assert_eq!(
+        denied[0].target["path"],
+        n.app("data").display().to_string(),
+        "{denied:?}"
+    );
+}
+
+/// The restricted client's rule on a directory above the missing ones
+/// covers them, and the write creates them.
+#[tokio::test]
+async fn a_restricted_operator_covering_the_missing_directories_creates_them() {
+    let Some(n) = FileNode::writable(layout, "") else {
+        return;
+    };
+    let conf = n.app("conf").display().to_string();
+    let Json(out) = principal::scope_client_limit(
+        path_rules(&conf),
+        principal::scope(
+            restricted_operator(),
+            n.server
+                .homelab_file_write(Parameters(write("conf/a/b/x.yml"))),
+        ),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{:?}", out.0);
+    assert_eq!(
+        out.0["created_dirs"],
+        json!([
+            n.app("conf/a").display().to_string(),
+            n.app("conf/a/b").display().to_string()
+        ])
+    );
+}

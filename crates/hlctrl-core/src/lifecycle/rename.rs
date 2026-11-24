@@ -894,6 +894,7 @@ async fn rewrite_one(
             .write_gate()
             .with_standards(ctx.standards)
             .with_file_rules(ctx.file_rules),
+        crate::files::apply::MissingParents::Refuse,
     )
     .await?;
     Ok(n)
@@ -960,6 +961,7 @@ async fn rewrite_env(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
             .write_gate()
             .with_standards(ctx.standards)
             .with_file_rules(ctx.file_rules),
+        crate::files::apply::MissingParents::Refuse,
     )
     .await?;
     Ok(StepEnd::Done(

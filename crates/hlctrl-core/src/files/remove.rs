@@ -615,18 +615,9 @@ pub async fn create_dir(
     attrs: &AttrRequest,
     holder: Holder,
 ) -> Result<(Change, bool)> {
+    // One level per call.
     if resolved.parent_missing {
-        let parent = std::path::Path::new(&resolved.path)
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        return Err(HlError::NotFound {
-            message: format!(
-                "parent directory {parent} does not exist; a directory is created one level \
-                 per call"
-            ),
-            data: serde_json::Map::from_iter([("target".to_string(), parent.into())]),
-        });
+        return Err(resolved.missing_parent_error());
     }
     let attrs = attrs.to_proto()?;
     let mut session = resolved

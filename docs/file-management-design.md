@@ -602,14 +602,17 @@ Create a file, or replace an existing file wholesale.
   directory's dataset and before the file. The path resolves for the write
   (`path.resolve`'s `not_found` for the missing parent is kept apart from
   every other `not_found` by its `data.target` being the requested path), so
-  a grant (tenant) is judged on the file's path like any write, and the
-  outermost directory the write creates is authorized for `file.write` too
-  before anything is created, so every created directory lies within the
-  grant's coverage; an admin
-  has no scope limit; the secret area and the floor bind both. A read or a
-  listing of such a path stays `not_found`, and so does a directory create
-  (one level per call). Directories created before a failed write stay,
-  empty.
+  a grant (tenant) or an OAuth client restricted by `principals` is judged
+  on the file's path like any write, and the outermost directory the write
+  creates is authorized for `file.write` too before anything is created, so
+  every created directory lies within its rules' coverage; an unrestricted
+  admin is not scoped; the secret area and the floor bind every caller. A
+  read or a listing of such a path stays `not_found`, and so does a
+  directory create (one level per call). Creating parents is an explicit
+  choice of the caller (`hlctrl_core::files::apply::MissingParents`): only
+  `homelab_file_write` and `hlctrl file-write` make it; an edit and every
+  lifecycle or secret write refuse the missing parent as `not_found`.
+  Directories created before a failed write stay, empty.
 - **Returns:** as `homelab_file_edit`, without `replacements`, plus
   `created_dirs` when the write created directories.
 - A redacted file (§3.5) is refused as `denied`; use `homelab_file_edit`.

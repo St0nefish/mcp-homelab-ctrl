@@ -393,6 +393,20 @@ impl ResolvedFile {
         })
     }
 
+    /// The `not_found` of a change refused because this path's parent
+    /// directory does not exist ([`parent_missing`](Self::parent_missing)):
+    /// it names the parent, which `data.target` carries.
+    pub fn missing_parent_error(&self) -> HlError {
+        let parent = std::path::Path::new(&self.path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        HlError::NotFound {
+            message: format!("parent directory {parent} does not exist"),
+            data: serde_json::Map::from_iter([("target".to_string(), parent.into())]),
+        }
+    }
+
     /// The deepest ancestor of this file's path that exists, asked of the
     /// helper on `session` from the parent upward: what a missing parent's
     /// directories are created on, so the dataset a pre-write snapshot of
@@ -1815,6 +1829,7 @@ mod tests {
             "hello\n",
             &crate::files::attrs::AttrRequest::default(),
             holder,
+            crate::files::apply::MissingParents::Refuse,
         )
         .await
         .expect("written");
@@ -1962,6 +1977,7 @@ mod tests {
             "y\n",
             &crate::files::attrs::AttrRequest::default(),
             holder,
+            crate::files::apply::MissingParents::Refuse,
         )
         .await
         .expect("written");

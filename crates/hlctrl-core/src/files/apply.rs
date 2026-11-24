@@ -503,6 +503,7 @@ pub async fn write_file(
     after: &str,
     request: &AttrRequest,
     holder: Holder,
+    parents: MissingParents,
 ) -> Result<WriteOutcome> {
     write_file_gated(
         runner,
@@ -513,8 +514,26 @@ pub async fn write_file(
         request,
         holder,
         crate::approval_gate::ADMIN,
+        parents,
     )
     .await
+}
+
+/// What a write does when the file's parent directory does not exist
+/// ([`ResolvedFile::parent_missing`]). Every caller says which: creating
+/// directories is opted into, never inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingParents {
+    /// Refuse with the parent's `not_found`
+    /// ([`ResolvedFile::missing_parent_error`]) before anything is locked,
+    /// snapshotted or written.
+    Refuse,
+    /// Create the missing directories in the write's session, after the
+    /// snapshot and before the file. Only the whole-file write tools
+    /// (`homelab_file_write`, `hlctrl file-write`) pass it; the MCP edge
+    /// holds a restricted principal's created directories to its coverage
+    /// first.
+    Create,
 }
 
 /// [`write_file`], with the compose render of a compose file gated by
@@ -527,7 +546,9 @@ pub async fn write_file(
 ///
 /// # Errors
 ///
-/// As [`write_file`]; the gate's refusal (`approval_*`, `bind_denied`).
+/// As [`write_file`]; the gate's refusal (`approval_*`, `bind_denied`);
+/// [`HlError::NotFound`] naming the parent for a missing parent under
+/// [`MissingParents::Refuse`], before anything is locked.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_file_gated(
     runner: &dyn SshRunner,
@@ -538,7 +559,11 @@ pub async fn write_file_gated(
     request: &AttrRequest,
     holder: Holder,
     gate: crate::approval_gate::WriteGate<'_>,
+    parents: MissingParents,
 ) -> Result<WriteOutcome> {
+    if resolved.parent_missing && parents == MissingParents::Refuse {
+        return Err(resolved.missing_parent_error());
+    }
     check_size(&resolved.node, after)?;
     let shared = gate.report_shared();
     let change = crate::approval_gate::WriteChange {
@@ -754,7 +779,17 @@ mod tests {
             .get("box4")
             .unwrap()
             .clone();
-        write_file(h, &entry, r, expect, after, request, holder()).await
+        write_file(
+            h,
+            &entry,
+            r,
+            expect,
+            after,
+            request,
+            holder(),
+            MissingParents::Create,
+        )
+        .await
     }
 
     // ---- the edit, against the real op ----------------------------------
@@ -986,6 +1021,50 @@ mod tests {
             error.data["created_dirs"],
             serde_json::json!([format!("{}/myapp/new", testing::CANNED_ROOT)])
         );
+    }
+
+    /// A caller that does not opt into creating parents gets the parent's
+    /// `not_found` before anything is locked, snapshotted, made or written.
+    #[tokio::test]
+    async fn a_missing_parent_is_refused_unless_creating_was_asked_for() {
+        let h = testing::canned_helper();
+        canned_write(&h);
+        h.on::<hlctrl_priv::proto::fs_ops::DirCreate, _>(|_| panic!("dir.create ran"));
+        let mut r = testing::resolve_canned(
+            &h,
+            &FileSelector::Relative("new/x.txt".into()),
+            Operation::Mutate,
+        )
+        .await
+        .unwrap();
+        r.exists = false;
+        r.parent_missing = true;
+        let before = h.calls().len();
+        let entry = testing::inventory("/unused", None)
+            .get("box4")
+            .unwrap()
+            .clone();
+        let e = write_file(
+            &h,
+            &entry,
+            &r,
+            Precondition::Absent,
+            "x\n",
+            &AttrRequest::default(),
+            holder(),
+            MissingParents::Refuse,
+        )
+        .await
+        .unwrap_err();
+        let HlError::NotFound { data, .. } = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(
+            data["target"],
+            format!("{}/myapp/new", testing::CANNED_ROOT)
+        );
+        assert_eq!(h.calls().len(), before, "{:?}", h.calls());
+        assert!(h.sessions().is_empty());
     }
 
     /// The directories are made in the write's session, before the file, and

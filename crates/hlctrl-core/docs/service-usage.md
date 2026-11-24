@@ -597,8 +597,11 @@ name, judged here.
   parent's owner and group), inside the same lock and after the `pre-` snapshot, and
   lists them in `created_dirs`; `owner`, `group` and `mode` apply to the file only. A
   `kind: dir` write still creates one level per call (a missing parent is `not_found`).
-  If the file write then fails, the created directories stay, empty.
-  - **admin:** no scope limit; the floor and the secret area still refuse.
+  If the file write then fails, the created directories stay, empty. Only
+  `homelab_file_write` (and `hlctrl file-write`) creates parents; an edit and the other
+  write tools answer `not_found` naming the missing parent.
+  - **admin:** an unrestricted operator is not scoped; the floor and the secret area still
+    refuse. An OAuth client restricted by `principals` is held to its rules as a tenant is.
   - **tenant:** every directory the write creates must lie within the grant's `file.write`
     coverage, like the file: a grant that covers only the file itself cannot create its
     missing parents (`forbidden_by_grant`, nothing created). A project grant covers them.

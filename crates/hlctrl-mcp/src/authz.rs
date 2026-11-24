@@ -607,6 +607,18 @@ impl Drop for ListGate {
     }
 }
 
+/// Whether [`permits`] scopes `principal` by rules: a grant, or an OAuth
+/// operator with a `principals` client limit. An unrestricted operator is
+/// not.
+fn is_restricted(principal: &Principal) -> bool {
+    match principal {
+        Principal::Grant(_) => true,
+        Principal::Operator { .. } => {
+            principal.is_oauth_operator() && principal::client_limit().is_some()
+        }
+    }
+}
+
 /// Whether `principal` may perform `op` on `target`: an operator always
 /// (but for a restricted OAuth client, which only what its `principals` rules
 /// cover: [`principal::client_limit`]), a grant when one of its rules covers
@@ -2078,22 +2090,23 @@ impl HomelabServer {
             .map(|_| ())
     }
 
-    /// For a grant, a write whose parent directory is missing
-    /// (`ResolvedFile::parent_missing`) creates directories as well as the
-    /// file: the outermost of them (the child of the deepest directory that
-    /// exists, on the way to the parent) is authorized for `op` too, so every
-    /// directory the write creates lies within the grant's coverage. Run
-    /// before the write, so a refusal creates nothing; refused as any path
-    /// outside the grant (`forbidden_by_grant` on a `path` target). An
-    /// operator is asked nothing more: the file's own authorization covers
-    /// the write.
+    /// For a principal `authz::permits` restricts (a grant, or an OAuth
+    /// operator with a `principals` client limit), a write whose parent
+    /// directory is missing (`ResolvedFile::parent_missing`) creates
+    /// directories as well as the file: the outermost of them (the child of
+    /// the deepest directory that exists, on the way to the parent) is
+    /// authorized for `op` too, so every directory the write creates lies
+    /// within its rules' coverage. Run before the write, so a refusal creates
+    /// nothing; refused as any path outside the rules (`forbidden_by_grant` on
+    /// a `path` target). An unrestricted operator is asked nothing more: the
+    /// file's own authorization covers the write.
     pub(crate) async fn authorize_created_parents(
         &self,
         principal: &Principal,
         op: &'static str,
         written: &Authorized<ResolvedFile>,
     ) -> Result<(), HlError> {
-        if !written.parent_missing || !matches!(principal, Principal::Grant(_)) {
+        if !written.parent_missing || !is_restricted(principal) {
             return Ok(());
         }
         let file = ResolvedFile::clone(written);
@@ -2103,10 +2116,10 @@ impl HomelabServer {
         );
         let walked = file.nearest_existing_ancestor(&mut conn).await;
         let (Some(anchor), Some(parent)) = (
-            self.conceal_from_grant(op, &named, walked)?,
+            self.conceal(principal, op, &named, walked)?,
             file.parent_ref(),
         ) else {
-            // A grant never addresses a path outside the roots.
+            // A restricted principal's rules name no path outside the roots.
             return Err(self.refuse(op, named, "a path outside every root"));
         };
         let depth = if anchor.rel.is_root() {
@@ -3124,6 +3137,7 @@ impl HomelabServer {
             attrs,
             holder,
             gate,
+            hlctrl_core::files::apply::MissingParents::Create,
         )
         .await
     }

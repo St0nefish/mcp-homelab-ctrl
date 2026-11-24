@@ -2151,6 +2151,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 hlctrl_core::approval_gate::ADMIN
                     .with_standards(standards.as_ref())
                     .with_file_rules(file_rules.as_ref()),
+                hlctrl_core::files::apply::MissingParents::Create,
             )
             .await?;
             warn_standards(&resolved.path, changed.standards.as_ref());
