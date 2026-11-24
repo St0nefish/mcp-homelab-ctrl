@@ -104,9 +104,10 @@ pub struct DriftReq {
     pub nodes: Vec<String>,
     /// Empty: every check.
     pub checks: Vec<DriftCheck>,
-    /// A tenant's projects: only these are read, and the node-wide checks
-    /// are skipped. `None` for the admin.
-    pub projects: Option<BTreeSet<String>>,
+    /// A tenant's projects, each as `(node, project)`: only these are read (a
+    /// project of the same name on another node is not), and the node-wide
+    /// checks are skipped. `None` for the admin.
+    pub projects: Option<BTreeSet<(String, String)>>,
     /// The caller each project is read for, keyed by node and project: a
     /// tenant's allowance is the one its grant gives that project, never
     /// another project's. A project not listed is read for `ctx.caller`.
@@ -163,7 +164,7 @@ async fn node_drift(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     checks: &[DriftCheck],
-    scope: Option<&BTreeSet<String>>,
+    scope: Option<&BTreeSet<(String, String)>>,
     callers: &BTreeMap<(String, String), CallerRole>,
 ) -> Value {
     let mut found = serde_json::Map::new();
@@ -181,7 +182,7 @@ async fn node_drift(
         };
     let projects: Vec<ProjectName> = roots
         .keys()
-        .filter(|p| scope.is_none_or(|s| s.contains(*p)))
+        .filter(|p| scope.is_none_or(|s| s.contains(&(node.to_string(), (*p).clone()))))
         .filter_map(|p| ProjectName::parse(p).ok())
         .collect();
     for &c in checks {

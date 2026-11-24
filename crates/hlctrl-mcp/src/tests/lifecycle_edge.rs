@@ -747,3 +747,141 @@ async fn a_grants_drift_reads_each_project_with_that_projects_allowance() {
         }
     }
 }
+
+/// The listing form of `homelab_compose_standards` reads each project a
+/// grant keeps for the allowance its grant gives that project, as the
+/// single-project form does: the allowance reaches the helper.
+#[tokio::test]
+async fn a_grants_standards_listing_reads_each_project_with_that_projects_allowance() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let tenant = grant_with(json!({"allow": [
+        {"ops": ["compose.standards"],
+         "target": {"type": "project", "node": "box4", "project": "media"},
+         "compose": {"networks": ["net-ext"]}},
+        {"ops": ["compose.standards"],
+         "target": {"type": "project", "node": "box4", "project": "traefik"}}]}));
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_compose_standards(args(json!({"node": "box4"}))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    let media = roles_for(&lab, Method::ComposeConfig, "media");
+    assert!(!media.is_empty(), "media is read");
+    for r in &media {
+        assert_eq!(
+            r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+            json!(["net-ext"]),
+            "{r}"
+        );
+    }
+    let traefik = roles_for(&lab, Method::ComposeConfig, "traefik");
+    assert!(!traefik.is_empty(), "traefik is read");
+    for r in &traefik {
+        assert!(
+            r["tenant"]["allowance"]["entries"]
+                .as_array()
+                .is_none_or(|e| e.is_empty()),
+            "{r}"
+        );
+    }
+}
+
+/// An OAuth operator as a restricted `principals` entry sees it.
+fn restricted_operator() -> Principal {
+    Principal::Operator {
+        credential: principal::OperatorCredential::OAuth,
+        sub: Some("me".into()),
+        client_id: Some("dbm".into()),
+    }
+}
+
+/// An OAuth client restricted by `principals` gets the drift of the
+/// projects its rules cover, as a grant does, and the node-wide checks are
+/// skipped; the client is not read as the unrestricted admin.
+#[tokio::test]
+async fn a_restricted_operators_drift_reads_only_its_rules_projects() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().stale = ["media-web".to_string(), "traefik-proxy".to_string()].into();
+    let spec: grants::GrantSpec = serde_json::from_value(json!({"allow": [{
+        "ops": ["drift.read"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}))
+    .unwrap();
+    let Json(out) = principal::scope_client_limit(
+        Some(principal::ClientLimit::Rules(Arc::new(spec))),
+        principal::scope(
+            restricted_operator(),
+            server.homelab_drift(args(json!({"node": "box4"}))),
+        ),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    let text = out.to_string();
+    assert!(!text.contains("traefik-proxy"), "{text}");
+    assert!(text.contains("media-web"), "{text}");
+    assert!(
+        out["nodes"][0]["skipped"]
+            .to_string()
+            .contains("tenant_scope"),
+        "{out}"
+    );
+    // A node its rules do not list is refused before anything is read.
+    let elsewhere: grants::GrantSpec = serde_json::from_value(json!({"allow": [{
+        "ops": ["drift.read"],
+        "target": {"type": "project", "node": "nodeZ", "project": "media"}}]}))
+    .unwrap();
+    let Json(out) = principal::scope_client_limit(
+        Some(principal::ClientLimit::Rules(Arc::new(elsewhere))),
+        principal::scope(
+            restricted_operator(),
+            server.homelab_drift(args(json!({"node": "box4"}))),
+        ),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+}
+
+/// A client removed by a reload after it was admitted reads nothing.
+#[tokio::test]
+async fn an_unlisted_clients_drift_is_refused() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let Json(out) = principal::scope_client_limit(
+        Some(principal::ClientLimit::Nothing),
+        principal::scope(
+            restricted_operator(),
+            server.homelab_drift(args(json!({"node": "box4"}))),
+        ),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+}
+
+/// An operator with no limit still reads every project and gets the
+/// node-wide checks.
+#[tokio::test]
+async fn an_unrestricted_operators_drift_is_unchanged() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().stale = ["media-web".to_string(), "traefik-proxy".to_string()].into();
+    let Json(out) = principal::scope(
+        restricted_operator(),
+        server.homelab_drift(args(json!({"node": "box4"}))),
+    )
+    .await;
+    let text = out.0.to_string();
+    assert!(out.0.get("error").is_none(), "{text}");
+    assert!(text.contains("traefik-proxy"), "{text}");
+    assert!(text.contains("media-web"), "{text}");
+    assert!(
+        out.0["nodes"][0]["skipped"].as_array().unwrap().is_empty(),
+        "{text}"
+    );
+}

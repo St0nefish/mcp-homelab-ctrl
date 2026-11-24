@@ -5415,7 +5415,11 @@ Checks compose projects against the homelab compose standards (§Conventions,
   for `homelab_compose_baseline`), `node?`. With `service`: that one project
   (`node` only to pick among nodes). Without: every compose project on
   `node`, or on every helper node; for a grant, only the projects its
-  `compose.standards` rules cover, on the nodes they name.
+  `compose.standards` rules cover, on the nodes they name, each judged with
+  the compose allowance the grant gives that project alone, as the
+  single-project form is. An OAuth operator restricted by `principals` is
+  limited to the nodes and projects its rules cover; an unrestricted
+  operator is not limited.
 - Each project is dry-run by its node's helper (`compose.config`, every
   profile enabled) with the caller's role, then checked
   (`hlctrl_core::standards::project_report`).
@@ -8637,10 +8641,15 @@ one whose directory could not be listed is in `unreadable`. No `file_rules`
 section, or none naming the node, lists nothing. An
 unreachable node, or a check that could not be read, is in `skipped`.
 
-**Grants:** `container_config` and `standards` for the grant's own
-projects, each read with the compose allowance the grant gives that project
-alone (and its trusted mode); the node-wide checks are skipped (`why:
-tenant_scope`).
+**Grants and restricted clients:** a grant, and an OAuth operator restricted
+by a grant-shaped `allow` in `server.yaml` `principals`, get `container_config`
+and `standards` for the projects its rules cover, each read with the compose
+allowance the grant gives that project alone (and its trusted mode); the
+node-wide checks are skipped (`why: tenant_scope`). The scope is by node and
+project: a rule for `app` on one node does not read a project named `app` on
+another. A `node` its rules do not list, or a client no longer listed, is
+`forbidden_by_grant`. An unrestricted operator and the CLI (the admin) read
+every project and every check.
 
 **CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
 check names with dashes, e.g. `orphan-containers`, `file-rules`; the CLI reads

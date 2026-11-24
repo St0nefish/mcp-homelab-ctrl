@@ -898,7 +898,7 @@ async fn a_tenants_drift_reads_only_its_projects_and_skips_the_node_wide_checks(
         super::drift::DriftReq {
             nodes: vec!["box4".into()],
             checks: vec![],
-            projects: Some(["media".to_string()].into()),
+            projects: Some([("box4".to_string(), "media".to_string())].into()),
             callers: Default::default(),
         },
     )
@@ -944,6 +944,35 @@ async fn a_tenants_drift_reads_only_its_projects_and_skips_the_node_wide_checks(
         "{all}"
     );
     let _: Value = all;
+}
+
+#[tokio::test]
+async fn a_tenants_drift_scope_is_keyed_by_node_and_project() {
+    let Some(t) = T::new() else { return };
+    t.lab.st().stale = ["media-web".to_string()].into();
+    let read = |node: &'static str| {
+        let ctx = t.ctx_as(tenant());
+        async move {
+            super::drift::drift(
+                &ctx,
+                super::drift::DriftReq {
+                    nodes: vec!["box4".into()],
+                    checks: vec![super::drift::DriftCheck::ContainerConfig],
+                    projects: Some([(node.to_string(), "media".to_string())].into()),
+                    callers: Default::default(),
+                },
+            )
+            .await
+            .unwrap()
+            .to_string()
+        }
+    };
+    // A rule for a same-named project on another node reads nothing here.
+    let elsewhere = read("elsewhere").await;
+    assert!(!elsewhere.contains("media-web"), "{elsewhere}");
+    // A rule for this node's project reads it.
+    let here = read("box4").await;
+    assert!(here.contains("media-web"), "{here}");
 }
 
 fn ctr(name: &str, project: &str, service: &str, running: bool) -> super::lab::Ctr {
@@ -1056,7 +1085,7 @@ async fn a_tenant_does_not_get_the_orphan_containers_check() {
         super::drift::DriftReq {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::OrphanContainers],
-            projects: Some(["media".to_string()].into()),
+            projects: Some([("box4".to_string(), "media".to_string())].into()),
             callers: Default::default(),
         },
     )
@@ -1804,7 +1833,7 @@ async fn the_file_rules_check_lists_files_that_break_a_rule() {
         super::drift::DriftReq {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::FileRules],
-            projects: Some(["media".to_string()].into()),
+            projects: Some([("box4".to_string(), "media".to_string())].into()),
             callers: Default::default(),
         },
     )

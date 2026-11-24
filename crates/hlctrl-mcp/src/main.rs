@@ -7846,7 +7846,8 @@ impl HomelabServer {
                        (files under the project directories that break a `file_rules` rule's \
                        owner, group or mode: `violations`, `truncated`, `unreadable`). \
                        `checks` limits \
-                       them. An unreachable node is in `skipped`. A grant gets \
+                       them. An unreachable node is in `skipped`. A grant, or an OAuth client \
+                       restricted by `principals`, gets \
                        `container_config` and `standards` for its own projects; the node-wide \
                        checks are skipped (`tenant_scope`). Read-only."
     )]
