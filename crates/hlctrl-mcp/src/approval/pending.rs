@@ -194,6 +194,41 @@ impl PendingStore {
         (Ok(p), expired)
     }
 
+    /// Take the ask held under `id` for `caller`, as the retry of an
+    /// elicitation answers it; and the entries the sweep removed as
+    /// expired. The retry carries no summary (the human answered the form
+    /// that showed it), so none is compared: the call it re-sends is. A
+    /// caller mismatch leaves the entry held and untouched.
+    pub fn take_answered(
+        &self,
+        id: &str,
+        caller: &CallerKey,
+    ) -> (Result<Pending, TakeError>, Vec<Pending>) {
+        self.take_answered_at(id, caller, Instant::now())
+    }
+
+    fn take_answered_at(
+        &self,
+        id: &str,
+        caller: &CallerKey,
+        now: Instant,
+    ) -> (Result<Pending, TakeError>, Vec<Pending>) {
+        let mut map = self.lock();
+        let mut expired = Self::sweep(&mut map, now);
+        if let Some(i) = expired.iter().position(|p| p.id == id) {
+            let p = expired.remove(i);
+            return (Err(TakeError::Expired(Box::new(p))), expired);
+        }
+        match map.get(id) {
+            None => (Err(TakeError::Unknown), expired),
+            Some(p) if &p.caller != caller => {
+                let why = "the call was held for another caller";
+                (Err(TakeError::Mismatch(why)), expired)
+            }
+            Some(_) => (Ok(map.remove(id).expect("present")), expired),
+        }
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.lock().len()
@@ -273,6 +308,41 @@ mod tests {
         }
         assert_eq!(s.len(), 1);
         assert!(s.take(&id, &me(), "the summary").0.is_ok());
+    }
+
+    #[test]
+    fn an_answered_ask_is_taken_once_by_its_caller() {
+        let s = PendingStore::default();
+        let (p, _) = s.hold(hold(me(), Duration::from_secs(60)));
+        let id = p.unwrap().id;
+        let other = CallerKey {
+            audit_name: "oauth:other".into(),
+            ..me()
+        };
+        // Another caller cannot use it up, however often it tries.
+        for _ in 0..=MAX_MISMATCHES {
+            assert!(matches!(
+                s.take_answered(&id, &other).0,
+                Err(TakeError::Mismatch(_))
+            ));
+        }
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.take_answered(&id, &me()).0.unwrap().id, id);
+        assert!(matches!(
+            s.take_answered(&id, &me()).0,
+            Err(TakeError::Unknown)
+        ));
+    }
+
+    #[test]
+    fn an_answered_ask_expires_after_its_ttl() {
+        let s = PendingStore::default();
+        let t0 = Instant::now();
+        let (p, _) = s.hold_at(hold(me(), Duration::from_secs(30)), t0);
+        let id = p.unwrap().id;
+        let (r, swept) = s.take_answered_at(&id, &me(), t0 + Duration::from_secs(31));
+        assert!(matches!(r, Err(TakeError::Expired(p)) if p.id == id));
+        assert!(swept.is_empty());
     }
 
     #[test]

@@ -9203,6 +9203,20 @@ impl rmcp::ServerHandler for HomelabServer {
         // replaces it, under the approval it was given.
         let mut request = request;
         let mut pre_approved = None;
+        // A 2026-07-28 request has no peer to ask: a gate that asks returns
+        // the ask in place of the result, and the client retries the call
+        // with the human's answer (`requestState` the held call's id).
+        let mrtr = approval::gate::is_mrtr(&context);
+        if mrtr && request.request_state.is_some() && request.name != approval::APPROVE_TOOL {
+            match self.take_answered(&principal, &request).await {
+                Ok(pre) => pre_approved = Some(pre),
+                Err(e) => {
+                    return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                        Json(ToolOutput::err(&e)),
+                    );
+                }
+            }
+        }
         if request.name == approval::APPROVE_TOOL {
             if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
                 if let Some(audit) = &audit {
@@ -9270,15 +9284,19 @@ impl rmcp::ServerHandler for HomelabServer {
         // The session ends after `keepalive::SESSION_IDLE` without traffic,
         // and most tools send none while they run (or wait on the human's
         // answer): ping for as long as this call lasts, or a slow one loses
-        // its response.
-        let _in_flight = keepalive::InFlight::start(context.peer.clone());
+        // its response. A 2026-07-28 request has no session to keep, and
+        // refuses the ping.
+        let _in_flight = (!mrtr).then(|| keepalive::InFlight::start(context.peer.clone()));
         let cancel = context.ct.clone();
-        let call_ctx = Arc::new(approval::CallCtx::new(
-            Arc::new(approval::elicit::PeerAsker(context.peer.clone())),
-            view,
-            request.clone(),
-            pre_approved,
-        ));
+        let call_ctx = Arc::new(
+            approval::CallCtx::new(
+                Arc::new(approval::elicit::PeerAsker(context.peer.clone())),
+                view,
+                request.clone(),
+                pre_approved,
+            )
+            .with_mrtr(mrtr),
+        );
         // An `always` tool asks before it runs, whatever it would resolve to.
         if !approval::HANDLER_GATED.contains(&tool.as_str()) {
             let mut req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
@@ -9308,6 +9326,12 @@ impl rmcp::ServerHandler for HomelabServer {
             )
             .await;
             if let Err(e) = gated {
+                // The gate held the call and returned its ask: not a
+                // refusal, and nothing ran. The client retries.
+                if let Some(ask) = call_ctx.take_input_required() {
+                    completion.finish(true, cancel.is_cancelled());
+                    return Ok(ask.into());
+                }
                 completion.finish(false, cancel.is_cancelled());
                 if let Some(audit) = &audit {
                     audit
@@ -9335,6 +9359,13 @@ impl rmcp::ServerHandler for HomelabServer {
             ),
         ))
         .await;
+        // A handler's gate held the call and returned its ask (it settles
+        // before it acts, so nothing ran): answer with the ask. The client
+        // retries the call with the human's answer.
+        if let Some(ask) = call_ctx.take_input_required() {
+            completion.finish(true, cancel.is_cancelled());
+            return Ok(ask.into());
+        }
         // A handler settles before it acts; a reason gathered and never
         // asked is a handler that does not.
         let unsettled = call_ctx.unsettled();
@@ -36044,7 +36075,7 @@ nodes:
                 Implementation,
             };
             use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
-            use rmcp::{ClientHandler, ServerHandler, ServiceExt};
+            use rmcp::{ClientHandler, ClientServiceExt, ServerHandler, ServiceExt};
             use std::sync::Mutex;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36059,13 +36090,15 @@ nodes:
 
             impl AsPrincipal {
                 fn parts(&self) -> axum::http::request::Parts {
-                    let mut req = axum::http::Request::builder()
-                        .header(
+                    // No session id for a 2026-07-28 client: it has none.
+                    let mut req = axum::http::Request::builder();
+                    if !self.session.is_empty() {
+                        req = req.header(
                             rmcp::transport::common::http_header::HEADER_SESSION_ID,
                             self.session,
-                        )
-                        .body(())
-                        .unwrap();
+                        );
+                    }
+                    let mut req = req.body(()).unwrap();
                     req.extensions_mut().insert(self.principal.clone());
                     req.into_parts().0
                 }
@@ -36102,6 +36135,9 @@ nodes:
             struct Client {
                 name: &'static str,
                 elicitation: bool,
+                /// Speaks 2026-07-28: no session, each request declares the
+                /// client in its `_meta`, an ask comes back as a result.
+                mrtr: bool,
                 answers: Arc<Mutex<Vec<ElicitResult>>>,
                 shown: Arc<Mutex<Vec<String>>>,
                 list_changed: Arc<AtomicUsize>,
@@ -36112,10 +36148,17 @@ nodes:
                     Self {
                         name,
                         elicitation,
+                        mrtr: false,
                         answers: Arc::default(),
                         shown: Arc::default(),
                         list_changed: Arc::default(),
                     }
+                }
+
+                /// The same client on 2026-07-28.
+                fn latest(mut self) -> Self {
+                    self.mrtr = true;
+                    self
                 }
 
                 fn answering(self, answers: Vec<ElicitResult>) -> Self {
@@ -36133,7 +36176,12 @@ nodes:
                                 .with_form(FormElicitationCapability::default()),
                         );
                     }
-                    ClientConfig::new(caps, Implementation::new(self.name, "1"))
+                    let config = ClientConfig::new(caps, Implementation::new(self.name, "1"));
+                    if self.mrtr {
+                        config.with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
+                    } else {
+                        config
+                    }
                 }
 
                 async fn create_elicitation(
@@ -36176,14 +36224,30 @@ nodes:
                 let wrapped = AsPrincipal {
                     server: server.clone(),
                     principal,
-                    session: SESSION,
+                    session: if client.mrtr { "" } else { SESSION },
                 };
                 tokio::spawn(async move {
                     if let Ok(running) = wrapped.serve(server_io).await {
                         let _ = running.waiting().await;
                     }
                 });
-                client.serve(client_io).await.expect("client connects")
+                if client.mrtr {
+                    // 2026-07-28 has no `initialize`: the client discovers
+                    // the server and sends its identity with every request.
+                    client
+                        .serve_with_lifecycle(
+                            client_io,
+                            rmcp::ClientLifecycleMode::Discover {
+                                preferred_versions: vec![
+                                    rmcp::model::ProtocolVersion::V_2026_07_28,
+                                ],
+                            },
+                        )
+                        .await
+                        .expect("client connects")
+                } else {
+                    client.serve(client_io).await.expect("client connects")
+                }
             }
 
             async fn call(
@@ -36466,6 +36530,225 @@ nodes:
                 )
                 .await;
                 assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+            }
+
+            // ---- 2026-07-28: the ask comes back as a result ----------------
+
+            fn approve_answer() -> ElicitResult {
+                answer(ElicitationAction::Accept, Some(json!({"approve": true})))
+            }
+
+            fn exec_params() -> CallToolRequestParams {
+                CallToolRequestParams::new("homelab_docker_exec")
+                    .with_arguments(exec_args().as_object().unwrap().clone())
+            }
+
+            /// `exec_params` as the retry that answers the ask held under
+            /// `state` with `answer`.
+            fn retry(state: &str, answer: ElicitResult) -> CallToolRequestParams {
+                exec_params()
+                    .with_request_state(state)
+                    .with_input_responses(
+                        [("approve".to_string(), serde_json::to_value(answer).unwrap())].into(),
+                    )
+            }
+
+            /// The body a response carries, whether it completed or not.
+            fn body_of(out: rmcp::model::CallToolResponse) -> Value {
+                let rmcp::model::CallToolResponse::Complete(out) = out else {
+                    panic!("a completed call, got {out:?}");
+                };
+                if let Some(v) = out.structured_content {
+                    return v;
+                }
+                serde_json::from_str(&out.content[0].as_text().expect("text").text)
+                    .expect("tool body is JSON")
+            }
+
+            /// The first round of the exec call, not retried: the ask it
+            /// returned, with the call held and nothing run.
+            async fn ask_of(
+                client: &RunningService<RoleClient, Client>,
+                h: &FakeHelper,
+            ) -> rmcp::model::InputRequiredResult {
+                let out = client
+                    .call_tool_once(exec_params())
+                    .await
+                    .expect("tools/call");
+                let rmcp::model::CallToolResponse::InputRequired(ask) = out else {
+                    panic!("an ask, got {out:?}");
+                };
+                assert!(execs(h).is_empty(), "nothing ran before the answer");
+                ask
+            }
+
+            /// An accepted ask runs the call once, and the client was shown
+            /// the summary once: the SDK retries the call with the answer.
+            #[tokio::test]
+            async fn a_2026_ask_is_answered_by_the_retry_and_runs_once() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let me = Client::new("desktop", true)
+                    .latest()
+                    .answering(vec![approve_answer()]);
+                let shown = Arc::clone(&me.shown);
+                let client = connect(&server, oauth("me"), me).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+                assert_eq!(shown.lock().unwrap().len(), 1);
+                let rows = approval_rows(&server).await;
+                assert!(
+                    rows.iter().any(|r| r.2 == "approved by elicitation"),
+                    "{rows:?}"
+                );
+                client.cancel().await.unwrap();
+            }
+
+            /// A decline, a cancel and an accept that does not approve are
+            /// final, as in a session.
+            #[tokio::test]
+            async fn a_2026_decline_is_final() {
+                for no in [
+                    answer(ElicitationAction::Decline, None),
+                    answer(ElicitationAction::Cancel, None),
+                    answer(ElicitationAction::Accept, Some(json!({"approve": false}))),
+                ] {
+                    let (_d, server, h) = privileged_exec_server().await;
+                    let me = Client::new("desktop", true).latest().answering(vec![no]);
+                    let client = connect(&server, oauth("me"), me).await;
+                    let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                    assert_eq!(out["error"], "approval_declined", "{out}");
+                    assert!(execs(&h).is_empty());
+                    client.cancel().await.unwrap();
+                }
+            }
+
+            /// The ask names the form and the held call; the answer runs the
+            /// call once, and the same `requestState` runs nothing again.
+            #[tokio::test]
+            async fn a_2026_request_state_is_used_once() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client =
+                    connect(&server, oauth("me"), Client::new("desktop", true).latest()).await;
+                let ask = ask_of(&client, &h).await;
+                assert!(ask.input_requests.as_ref().unwrap().contains_key("approve"));
+                let state = ask.request_state.expect("a requestState");
+                let ran = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert!(body_of(ran).get("error").is_none());
+                assert_eq!(execs(&h).len(), 1);
+                let again = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(again)["error"], "approval_expired");
+                assert_eq!(execs(&h).len(), 1, "a replay runs nothing");
+                client.cancel().await.unwrap();
+            }
+
+            /// Another caller's `requestState` runs nothing and does not use
+            /// up the ask: the caller that was asked can still answer it.
+            #[tokio::test]
+            async fn a_2026_request_state_is_bound_to_its_caller() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let me = connect(&server, oauth("me"), Client::new("desktop", true).latest()).await;
+                let other = connect(
+                    &server,
+                    oauth("other"),
+                    Client::new("desktop", true).latest(),
+                )
+                .await;
+                let state = ask_of(&me, &h).await.request_state.unwrap();
+                let out = other
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_mismatch");
+                assert!(execs(&h).is_empty());
+                let out = me
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert!(body_of(out).get("error").is_none());
+                assert_eq!(execs(&h).len(), 1);
+            }
+
+            /// The human approved the call that was asked about: a retry
+            /// that names other arguments runs nothing, and uses the ask up.
+            #[tokio::test]
+            async fn a_2026_retry_must_be_the_call_that_was_asked() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client =
+                    connect(&server, oauth("me"), Client::new("desktop", true).latest()).await;
+                let state = ask_of(&client, &h).await.request_state.unwrap();
+                let other = CallToolRequestParams::new("homelab_docker_exec")
+                    .with_arguments(
+                        json!({"service": "authelia", "argv": ["rm", "-rf", "/"], "reason": "x"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .with_request_state(state.clone())
+                    .with_input_responses(
+                        [(
+                            "approve".to_string(),
+                            serde_json::to_value(approve_answer()).unwrap(),
+                        )]
+                        .into(),
+                    );
+                let out = client.call_tool_once(other).await.unwrap();
+                assert_eq!(body_of(out)["error"], "approval_mismatch");
+                assert!(execs(&h).is_empty());
+                let out = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_expired");
+                assert!(execs(&h).is_empty());
+            }
+
+            /// A retry with a `requestState` and no answer approves nothing.
+            #[tokio::test]
+            async fn a_2026_retry_without_an_answer_is_not_an_approval() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client =
+                    connect(&server, oauth("me"), Client::new("desktop", true).latest()).await;
+                let state = ask_of(&client, &h).await.request_state.unwrap();
+                let out = client
+                    .call_tool_once(exec_params().with_request_state(state))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_declined");
+                assert!(execs(&h).is_empty());
+            }
+
+            /// A 2026-07-28 client that declares no elicitation but honours
+            /// the flag is held for `homelab_approve`, with no session to
+            /// bind the hold to.
+            #[tokio::test]
+            async fn a_2026_client_without_elicitation_uses_homelab_approve() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(
+                    &server,
+                    oauth("me"),
+                    Client::new("claude-code", false).latest(),
+                )
+                .await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                assert_eq!(held["data"]["gate"], "approve_tool", "{held}");
+                assert!(execs(&h).is_empty());
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"],
+                           "summary": held["data"]["summary"]}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
                 assert_eq!(execs(&h).len(), 1);
             }
 
@@ -37321,6 +37604,7 @@ nodes:
                         Some(approval::PreApproved {
                             approval_id: "id".into(),
                             digest,
+                            gate: approval::config::GateKind::ApproveTool,
                         }),
                     ))
                 };

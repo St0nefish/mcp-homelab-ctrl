@@ -1,20 +1,30 @@
-//! The elicitation gate: one form elicitation, sent from inside the tool
-//! call, with the server's summary as its message and one required boolean
-//! field. Only `accept` with `approve: true` approves; `decline`, `cancel`,
-//! an `accept` without `content` (or without a boolean `approve`, or with
-//! `false`), no answer within `pending_ttl` and a transport failure all
-//! refuse. A decline, a cancel and an accept that does not approve are
-//! final: no other gate is tried. A timeout or a failure is not the human's
-//! refusal: where the session lists `homelab_approve` the call is held for
-//! it instead, and where it does not the refusal is final. The in-flight
-//! keep-alive (`keepalive::InFlight`) pings the session while the call waits.
+//! The elicitation gate: one form elicitation with the server's summary as
+//! its message and one required boolean field. Only `accept` with
+//! `approve: true` approves; `decline`, `cancel`, an `accept` without
+//! `content` (or without a boolean `approve`, or with `false`), no answer
+//! within `pending_ttl` and a transport failure all refuse. A decline, a
+//! cancel and an accept that does not approve are final: no other gate is
+//! tried.
+//!
+//! The form reaches the human two ways. In an MCP session (before
+//! 2026-07-28) it is sent from inside the tool call ([`PeerAsker`]); a
+//! timeout or a failure is not the human's refusal: where the session lists
+//! `homelab_approve` the call is held for it instead, and where it does not
+//! the refusal is final. The in-flight keep-alive (`keepalive::InFlight`)
+//! pings the session while the call waits. On 2026-07-28 and later, which
+//! have no server-to-client request, the call returns the form as an
+//! `InputRequiredResult` ([`input_required`]) and the client retries it with
+//! the answer ([`answer_of`]); nothing waits on the server.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 use rmcp::RoleServer;
-use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema};
+use rmcp::model::{
+    ElicitRequest, ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationSchema,
+    InputRequest, InputRequests, InputRequiredResult, InputResponses,
+};
 use rmcp::service::Peer;
 
 /// The form's one field.
@@ -84,6 +94,37 @@ fn schema() -> ElicitationSchema {
                 .description("Run the call described above")
         })
         .build_unchecked()
+}
+
+/// The key of the form in an `InputRequiredResult`'s `inputRequests`, and of
+/// its answer in the retry's `inputResponses`.
+pub const INPUT_KEY: &str = "approve";
+
+/// The ask of a 2026-07-28 call that needs the human: the same form a
+/// session is sent, returned in place of the call's result. `approval_id` is
+/// the `requestState` the retry echoes (the id of the held call, see
+/// [`super::pending`]).
+pub fn input_required(summary: &str, approval_id: &str) -> InputRequiredResult {
+    let form = ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: summary.to_string(),
+        requested_schema: schema(),
+    });
+    let mut requests = InputRequests::new();
+    requests.insert(INPUT_KEY.to_string(), InputRequest::Elicitation(form));
+    InputRequiredResult::new(Some(requests), Some(approval_id.to_string()))
+}
+
+/// The human's answer a retry carries: [`Answer::NoContent`] when the retry
+/// has none for the form, or one that is not an elicitation result.
+pub fn answer_of(responses: Option<&InputResponses>) -> Answer {
+    let Some(raw) = responses.and_then(|r| r.get(INPUT_KEY)) else {
+        return Answer::NoContent;
+    };
+    match serde_json::from_value::<ElicitResult>(raw.clone()) {
+        Ok(r) => judge(r.action, r.content.as_ref()),
+        Err(_) => Answer::NoContent,
+    }
 }
 
 /// The session's peer, asked by `elicitation/create`.
