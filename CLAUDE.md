@@ -89,6 +89,16 @@ project without supervision.
   `admin` for operator sessions and the CLI, `tenant` with the grant's allowance
   for grant tokens. Anything that judges per caller judges on that role, never
   on node policy.
+- **Trusted (dev/test) mode is project-level, owner-set and tenant-only.** The
+  owner lists a project in the controller's `server.yaml` `trusted_projects`
+  (node, project, a required `reason`, an optional `until`); no tool writes it
+  and no grant can set it. A grant token's role then carries `trusted`, and the
+  helper's tenant decider admits a host path of the project's own tree that
+  only its place there kept out. Every floor stays on: the secret checks,
+  `floor:project_file`, `writable_contains_compose_file`,
+  `writable_contains_mount`, `floor:docker_system`, `floor:run_secrets`,
+  unlisted paths outside the project, and every item that names no path. The
+  admin is unaffected.
 
 When a change adds a refusal, say in the PR which caller it applies to and why
 the owner needs neither a config edit nor ssh to get past it.

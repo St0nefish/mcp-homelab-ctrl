@@ -637,3 +637,113 @@ async fn drift_orphan_containers_names_a_removed_services_container_for_the_oper
         out.0
     );
 }
+
+/// The wire roles of `lab`'s `m` calls for `project`, in call order.
+fn roles_for(lab: &Lab, m: Method, project: &str) -> Vec<Value> {
+    lab.h
+        .calls_of(m)
+        .into_iter()
+        .filter(|c| c.params["project"] == project)
+        .map(|c| c.params["role"].clone())
+        .collect()
+}
+
+/// A grant's create renders the scaffold for the caller its witness
+/// resolved: the root rule's compose allowance, and the owner's trusted
+/// mode for the new project's name, reach the helper.
+#[tokio::test]
+async fn a_grants_create_renders_its_scaffold_with_the_grants_allowance() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = lab_server(&lab, tmp.path());
+    server.policy = policy::SharedPolicy::new(
+        policy::PolicyConfig::from_yaml(&format!(
+            "{}trusted_projects:\n  - {{node: box4, project: photos, reason: dev}}\n",
+            Lab::STANDARDS_YAML
+        ))
+        .unwrap(),
+    );
+    let rooted = grant_with(json!({"allow": [{
+        "ops": ["project.create"],
+        "target": {"type": "root", "node": "box4", "root": "apps"},
+        "compose": {"networks": ["net-ext"]}}]}));
+    let svc = json!([{"name": "web", "image": "nginx:latest",
+                      "healthcheck": "wget -qO- http://127.0.0.1/ || exit 1"}]);
+    let Json(out) = principal::scope(
+        rooted,
+        server.homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": svc}}))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    let roles = roles_for(&lab, Method::ComposeConfig, "photos");
+    assert!(!roles.is_empty(), "the scaffold is rendered");
+    for r in &roles {
+        let allowance = &r["tenant"]["allowance"];
+        assert_eq!(
+            allowance["entries"][0]["fields"]["networks"],
+            json!(["net-ext"]),
+            "{r}"
+        );
+        assert_eq!(allowance["trusted"], json!(true), "{r}");
+    }
+}
+
+/// A grant's drift reads each project for the allowance its grant gives
+/// that project alone: one project's compose allowance, and one project's
+/// trusted mode, never judges another's.
+#[tokio::test]
+async fn a_grants_drift_reads_each_project_with_that_projects_allowance() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = lab_server(&lab, tmp.path());
+    server.policy = policy::SharedPolicy::new(
+        policy::PolicyConfig::from_yaml(&format!(
+            "{}trusted_projects:\n  - {{node: box4, project: media, reason: dev}}\n",
+            Lab::STANDARDS_YAML
+        ))
+        .unwrap(),
+    );
+    let tenant = grant_with(json!({"allow": [
+        {"ops": ["drift.read"],
+         "target": {"type": "project", "node": "box4", "project": "media"},
+         "compose": {"networks": ["net-ext"]}},
+        {"ops": ["drift.read"],
+         "target": {"type": "project", "node": "box4", "project": "traefik"}}]}));
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_drift(args(
+            json!({"node": "box4", "checks": ["container_config", "standards"]}),
+        )),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    for m in [Method::ComposeDrift, Method::ComposeConfig] {
+        let media = roles_for(&lab, m, "media");
+        assert!(!media.is_empty(), "{m:?} of media");
+        for r in &media {
+            assert_eq!(
+                r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                json!(["net-ext"]),
+                "{m:?}: {r}"
+            );
+            assert_eq!(
+                r["tenant"]["allowance"]["trusted"],
+                json!(true),
+                "{m:?}: {r}"
+            );
+        }
+        let traefik = roles_for(&lab, m, "traefik");
+        assert!(!traefik.is_empty(), "{m:?} of traefik");
+        for r in &traefik {
+            assert!(
+                r["tenant"]["allowance"]["entries"]
+                    .as_array()
+                    .is_none_or(|e| e.is_empty()),
+                "{m:?}: {r}"
+            );
+            assert!(r["tenant"]["allowance"]["trusted"].is_null(), "{m:?}: {r}");
+        }
+    }
+}

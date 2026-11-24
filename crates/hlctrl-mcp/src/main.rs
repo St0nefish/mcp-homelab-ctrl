@@ -7136,22 +7136,26 @@ impl HomelabServer {
             let principal = Self::caller()?;
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
-            let compose = self.lifecycle_compose(&principal, &inv);
+            let mut compose = self.lifecycle_compose(&principal, &inv);
             let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
-            let ctx = self.lifecycle_ctx(
-                &principal,
-                &inv,
-                &compose,
-                &judge,
-                &policy,
-                p.reason.clone(),
-            );
             // A grant: a root rule, or a project rule naming the new project.
+            // The caller its witness resolves (the grant's allowance for the
+            // new project) is what the call's helper requests carry.
             if matches!(principal, Principal::Grant(_)) || principal::client_limit().is_some() {
                 // A node that cannot say is no root a rule can name: refused
                 // as any call outside the grant's scope.
-                let root = lc_create::projects_root(&ctx, &p.node).await.ok();
-                self.authorize(
+                let root = {
+                    let ctx = self.lifecycle_ctx(
+                        &principal,
+                        &inv,
+                        &compose,
+                        &judge,
+                        &policy,
+                        p.reason.clone(),
+                    );
+                    lc_create::projects_root(&ctx, &p.node).await.ok()
+                };
+                let auth = self.authorize(
                     &principal,
                     op,
                     authz::Project(hlctrl_core::types::ServiceMatch {
@@ -7167,7 +7171,17 @@ impl HomelabServer {
                         root,
                     }),
                 )?;
+                compose.caller = auth.caller();
             }
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                &policy,
+                p.reason.clone(),
+            );
+            ctx.caller = compose.caller.clone();
             let req = CreateReq {
                 node: p.node.clone(),
                 project: p.project.clone(),
@@ -7848,18 +7862,21 @@ impl HomelabServer {
             let compose = self.lifecycle_compose(&principal, &inv);
             let judge = lifecycle::McpJudge::new(self, &principal, "homelab_drift", &inv);
             let ctx = self.lifecycle_ctx(&principal, &inv, &compose, &judge, &policy, None);
-            drift(
-                &ctx,
-                DriftReq {
-                    nodes: match &scope {
-                        Some((_, nodes)) => nodes.clone(),
-                        None => p.node.clone().into_iter().collect(),
-                    },
+            let req = match scope {
+                Some(s) => DriftReq {
+                    nodes: s.nodes,
                     checks: p.checks.clone(),
-                    projects: scope.map(|(p, _)| p),
+                    projects: Some(s.projects),
+                    callers: s.callers,
                 },
-            )
-            .await
+                None => DriftReq {
+                    nodes: p.node.clone().into_iter().collect(),
+                    checks: p.checks.clone(),
+                    projects: None,
+                    callers: Default::default(),
+                },
+            };
+            drift(&ctx, req).await
         }
         .await;
         reply(result)
@@ -8555,7 +8572,8 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_show",
         description = "Show one grant by id, whatever its status, with its last 20 status \
-                       reports. Never returns token material. Requires an operator signed in with OAuth."
+                       reports and the server.yaml trusted_projects its rules cover. Never \
+                       returns token material. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_show(
         &self,
@@ -9316,7 +9334,7 @@ impl rmcp::ServerHandler for HomelabServer {
             }
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let (result, notes) = audit::collect(approval::scope(
+        let (result, mut notes) = audit::collect(approval::scope(
             Arc::clone(&call_ctx),
             principal::scope_client_limit(
                 limit,
@@ -9351,6 +9369,14 @@ impl rmcp::ServerHandler for HomelabServer {
             },
             cancel.is_cancelled(),
         );
+        // A call let through whose tool then refused the content it would
+        // deploy (`bind_denied`, the compose standards) records why, beside
+        // the grant's own decision.
+        if let Ok(Complete(r)) = &result
+            && let Some(answer) = &r.structured_content
+        {
+            audit::note_answer(&mut notes, answer);
+        }
         if let Some(audit) = &audit {
             audit
                 .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
@@ -10762,7 +10788,7 @@ async fn main() -> anyhow::Result<()> {
     // every apply below.
     server.fleet.refresh(&server.cfg.inventory_path());
     if let Ok(inv) = Inventory::load(&server.cfg.inventory_path()) {
-        policy::warn_unknown_shared_nodes(&server.policy.current(), &inv);
+        policy::warn_unknown_nodes(&server.policy.current(), &inv);
     }
     if let Some(resolved) = &oauth_config {
         policy::warn_principals(&server.policy.current(), &resolved.allowed_client_ids);
@@ -19639,6 +19665,72 @@ nodes:
             assert!(path("to").ends_with("conf/b.yml"), "{target}");
         }
 
+        /// #392: a compose file renamed from one project into another is
+        /// refused before anything renders
+        /// (`hlctrl_core::files::remove::rename_file`), so no compose check
+        /// of the destination runs at all: nothing is rendered, locked or
+        /// moved, and both files are untouched. The role the destination's
+        /// check would carry is covered by
+        /// `a_renamed_compose_file_is_checked_for_the_destinations_caller`
+        /// in that module.
+        #[tokio::test]
+        async fn a_compose_file_renamed_into_another_project_is_refused_unrendered() {
+            let Some(n) = FileNode::writable(
+                |app| {
+                    let other = app.parent().unwrap().join("other");
+                    std::fs::create_dir(&other).unwrap();
+                    std::fs::write(other.join("docker-compose.yml"), "services: {}\n").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            n.helper
+                .with_config_report(hlctrl_priv::proto::docker_ops::ConfigReport {
+                    ok: true,
+                    ..hlctrl_priv::proto::docker_ops::ConfigReport::default()
+                });
+            // A root address needs a rule on the root; each project's own
+            // rule gives it its allowance.
+            let tenant = grant_with(json!({"allow": [
+                {"ops": ["file.rename"],
+                 "target": {"type": "root", "node": "box4", "root": "apps"}},
+                {"ops": ["file.rename"],
+                 "target": {"type": "project", "node": "box4", "project": "myapp"},
+                 "compose": {"networks": ["net-from"]}},
+                {"ops": ["file.rename"],
+                 "target": {"type": "project", "node": "box4", "project": "other"},
+                 "compose": {"networks": ["net-to"]}}]}));
+            let other = n.app("../other/compose.yaml");
+            let Json(out) = principal::scope(
+                tenant,
+                n.server.homelab_file_rename(Parameters(FileRenameParams {
+                    changelog: None,
+                    service: None,
+                    root: Some("apps".into()),
+                    node: Some("box4".into()),
+                    from: "myapp/compose.yaml".into(),
+                    to: "other/compose.yaml".into(),
+                    reason: None,
+                })),
+            )
+            .await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("not in the same project directory"),
+                "{}",
+                out.0
+            );
+            assert!(n.helper.calls_of(Method::ComposeConfig).is_empty());
+            assert!(n.helper.calls_of(Method::FileRename).is_empty());
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("compose.yaml").exists());
+            assert!(!other.exists());
+        }
+
         #[tokio::test]
         async fn file_rename_moves_the_file_and_never_replaces() {
             let Some(n) = FileNode::writable(layout, "") else {
@@ -24540,6 +24632,194 @@ nodes:
             assert!(added.lock().unwrap().is_empty());
         }
 
+        /// The `ComposeConfig` calls' wire roles, in call order.
+        fn config_roles(n: &FileNode) -> Vec<Value> {
+            n.helper
+                .calls_of(Method::ComposeConfig)
+                .into_iter()
+                .map(|c| c.params["role"].clone())
+                .collect()
+        }
+
+        fn edit_compose() -> Parameters<FileEditParams> {
+            Parameters(FileEditParams {
+                changelog: Some(false),
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: Some("compose.yaml".to_string()),
+                target: None,
+                edits: Some(vec![EditParam {
+                    old: "services: {}".to_string(),
+                    new: "services:\n  web:\n    image: nginx".to_string(),
+                    replace_all: false,
+                }]),
+                content: None,
+                read_sha256: hlctrl_core::files::model::content_hash("services: {}\n"),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            })
+        }
+
+        fn tenant_with_networks(ops: Value) -> Principal {
+            grant_with(json!({"allow": [{"ops": ops,
+                "target": {"type": "project", "node": "box4", "project": "myapp"},
+                "compose": {"networks": ["net-ext"]}}]}))
+        }
+
+        /// #392: a compose write through the file tools is content-checked
+        /// with the grant's resolved allowance, in both renders (outside
+        /// the lock and under it), for a whole-file write and for an edit.
+        #[tokio::test]
+        async fn a_tenant_compose_write_is_checked_with_the_grants_allowance() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.write"])),
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(roles.len() >= 2, "both renders: {roles:?}");
+            for r in &roles {
+                assert_eq!(
+                    r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                    json!(["net-ext"]),
+                    "{r}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_tenant_compose_edit_is_checked_with_the_grants_allowance() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_edit",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.edit"])),
+                    n.server.homelab_file_edit(edit_compose()),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(roles.len() >= 2, "both renders: {roles:?}");
+            for r in &roles {
+                assert_eq!(
+                    r["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                    json!(["net-ext"]),
+                    "{r}"
+                );
+            }
+        }
+
+        /// #395: a compose write to a project the owner lists in
+        /// `trusted_projects` is content-checked with `allowance.trusted`
+        /// in both renders; one to an unlisted project is not, nor one
+        /// whose entry has expired.
+        #[tokio::test]
+        async fn a_trusted_projects_compose_write_carries_the_trusted_flag() {
+            for (entry, trusted) in [
+                (
+                    "{node: box4, project: myapp, reason: dev, until: 2999-01-01T00:00:00Z}",
+                    true,
+                ),
+                ("{node: box4, project: myapp, reason: dev}", true),
+                ("{node: box4, project: other, reason: dev}", false),
+                ("{node: box9, project: myapp, reason: dev}", false),
+                (
+                    "{node: box4, project: myapp, reason: dev, until: 2000-01-01T00:00:00Z}",
+                    false,
+                ),
+            ] {
+                let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                    return;
+                };
+                n.helper.with_config_report(ConfigReport {
+                    ok: true,
+                    ..ConfigReport::default()
+                });
+                n.server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(&format!("trusted_projects:\n  - {entry}\n"))
+                        .unwrap(),
+                );
+                let tenant = grant_with(json!({"allow": [{"ops": ["file.write"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+                let (Json(out), _) = in_asking_session(
+                    "homelab_file_write",
+                    &[],
+                    principal::scope(
+                        tenant,
+                        n.server
+                            .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                    ),
+                )
+                .await;
+                assert!(out.0.get("error").is_none(), "{entry}: {}", out.0);
+                let roles = config_roles(&n);
+                assert!(roles.len() >= 2, "{entry}: both renders: {roles:?}");
+                for r in &roles {
+                    let flag = &r["tenant"]["allowance"]["trusted"];
+                    if trusted {
+                        assert_eq!(flag, &json!(true), "{entry}: {r}");
+                    } else {
+                        assert!(flag.is_null(), "{entry}: {r}");
+                    }
+                }
+            }
+        }
+
+        /// A grant whose rules carry no compose allowance still checks
+        /// with an empty one, and an operator's write is `admin`.
+        #[tokio::test]
+        async fn a_grant_without_a_compose_allowance_checks_with_an_empty_one() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            });
+            let bare = grant_with(json!({"allow": [{"ops": ["file.write"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let (Json(out), _) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    bare,
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let roles = config_roles(&n);
+            assert!(!roles.is_empty());
+            for r in &roles {
+                assert!(r["tenant"]["allowance"]["entries"].is_null(), "{r}");
+            }
+        }
+
         /// A tenant's write the render refuses is `bind_denied`, naming the
         /// item (the hint names the grant field); it is never asked.
         #[tokio::test]
@@ -24560,6 +24840,7 @@ nodes:
                     }),
                     written: None,
                     detail: None,
+                    lift: Some("allowance:networks".into()),
                 }],
                 ..ConfigReport::default()
             });
@@ -24589,6 +24870,88 @@ nodes:
                 "services: {}\n"
             );
             assert!(n.helper.calls_of(Method::ComposeBaselineAdd).is_empty());
+            // The tenant is told no rule with a compose allowance covers it.
+            assert_eq!(
+                out.0["data"]["allowance"]["text"],
+                "allowance: empty (no rule with a compose allowance covers box4/myapp)",
+                "{}",
+                out.0
+            );
+            assert_eq!(out.0["data"]["violations"][0]["lift"], "allowance:networks");
+        }
+
+        /// #394: a tenant's refused write says which allowance its call
+        /// consulted, by field names and counts only (never a value), and
+        /// its audit row keeps the grant's `allow` with the refusal's reason.
+        #[tokio::test]
+        async fn a_tenant_refusal_says_what_it_consulted_and_audits_why() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                refusals: vec![BindViolation {
+                    service: Some("web".into()),
+                    kind: HostPathKind::VolumeBind,
+                    path: "/srv/media".into(),
+                    rule: "not_allowed".into(),
+                    item: Some(Item::Bind {
+                        source: "/srv/media".into(),
+                        rw: false,
+                    }),
+                    written: None,
+                    detail: None,
+                    lift: Some("allowance:binds".into()),
+                }],
+                ..ConfigReport::default()
+            });
+            let ((Json(out), asked), mut notes) = audit::collect(in_asking_session(
+                "homelab_file_write",
+                &[],
+                principal::scope(
+                    tenant_with_networks(json!(["file.write"])),
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            ))
+            .await;
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
+            let consulted = &out.0["data"]["allowance"];
+            assert_eq!(
+                consulted["text"], "allowance: 1 entry; entry 1 (every service): networks=1",
+                "{}",
+                out.0
+            );
+            assert_eq!(consulted["entries"][0]["fields"], json!({"networks": 1}));
+            assert!(
+                !consulted.to_string().contains("net-ext"),
+                "a value leaked: {consulted}"
+            );
+            let message = out.0["message"].as_str().unwrap();
+            assert!(
+                message.contains("(not_allowed; lift: allowance:binds)"),
+                "{message}"
+            );
+            assert!(message.contains("allowance: 1 entry"), "{message}");
+            let rules: Vec<&str> = out.0["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["rule"].as_str().unwrap())
+                .collect();
+            assert_eq!(rules, ["not_allowed", "allowance"], "{}", out.0);
+            // The row: the grant let the write through, the check refused it.
+            audit::note_answer(&mut notes, &out.0);
+            let me = tenant_with_networks(json!(["file.write"]));
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_write", &notes);
+            assert_eq!(row.decision, audit::AuditDecision::Allow, "{notes:?}");
+            assert_eq!(
+                row.reason.as_deref(),
+                Some("allow, then refused: bind_denied: not_allowed"),
+                "{notes:?}"
+            );
+            assert!(row.op.as_deref().is_some_and(|o| o.contains("file.write")));
         }
 
         /// An `up` whose render adds a network asks; approved, it runs and
@@ -31891,6 +32254,28 @@ nodes:
             let shown =
                 as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
             assert_eq!(shown["grant"]["label"], "devbox");
+            assert_eq!(shown["grant"]["trusted_projects"], json!([]));
+            // The owner's trusted projects a rule of the grant covers are
+            // shown, active or not (its node rule covers every project of
+            // nodeA); another node's entry is not.
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "trusted_projects:\n  - {node: nodeA, project: jellyfin, reason: lan test, until: 2000-01-01T00:00:00Z}\n  - {node: nodeA, project: other, reason: x}\n  - {node: nodeB, project: jellyfin, reason: y}\n",
+                )
+                .unwrap(),
+            );
+            let trusted =
+                as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
+            assert_eq!(
+                trusted["grant"]["trusted_projects"],
+                json!([
+                    {"node": "nodeA", "project": "jellyfin", "reason": "lan test",
+                     "until": "2000-01-01T00:00:00Z", "active": false},
+                    {"node": "nodeA", "project": "other", "reason": "x",
+                     "until": null, "active": true},
+                ])
+            );
+            server.policy = policy::SharedPolicy::new(policy::PolicyConfig::defaults());
             for out in [&listed, &shown] {
                 assert!(!out.to_string().contains(hex), "token material in {out}");
             }
@@ -37074,6 +37459,96 @@ nodes:
                 assert_eq!(
                     policy::PolicyConfig::defaults().approval(),
                     &approval::config::ApprovalSection::default()
+                );
+            }
+
+            /// #394 end to end: a tenant's compose write the grant lets
+            /// through and the compose check refuses is one audit row,
+            /// recorded by `call_tool` from the tool's structured answer: the
+            /// grant's `allow`, with the refusal as its reason.
+            #[tokio::test]
+            async fn a_tenants_refused_compose_write_is_audited_allow_then_refused() {
+                use hlctrl_priv::baseline::item::Item;
+                use hlctrl_priv::proto::docker_ops::{BindViolation, ConfigReport, HostPathKind};
+                let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                    return;
+                };
+                let state = Arc::new(
+                    store::Store::open(&n.data.path().join("state"))
+                        .await
+                        .expect("store"),
+                );
+                n.server.store = Some(Arc::clone(&state));
+                n.helper.with_config_report(ConfigReport {
+                    ok: true,
+                    refusals: vec![BindViolation {
+                        service: Some("web".into()),
+                        kind: HostPathKind::VolumeBind,
+                        path: "/srv/media".into(),
+                        rule: "not_allowed".into(),
+                        item: Some(Item::Bind {
+                            source: "/srv/media".into(),
+                            rw: false,
+                        }),
+                        written: None,
+                        detail: None,
+                        lift: Some("allowance:binds".into()),
+                    }],
+                    ..ConfigReport::default()
+                });
+                // A stored grant: its audit rows reference it.
+                let minted = grants::GrantStore::new(state)
+                    .create(grants::NewGrant {
+                        label: grants::GrantLabel::parse("tenant").unwrap(),
+                        spec: serde_json::from_value(json!({"allow": [{"ops": ["file.write"],
+                            "target": {"type": "project", "node": "box4", "project": "myapp"},
+                            "compose": {"networks": ["net-ext"]}}]}))
+                        .unwrap(),
+                        expires_at: None,
+                        created_by: "oauth:op".into(),
+                    })
+                    .await
+                    .unwrap();
+                let tenant = Principal::Grant(Arc::new(minted.grant));
+                let client = connect(&n.server, tenant, Client::new("claude-code", true)).await;
+                let out = call(
+                    &client,
+                    "homelab_file_write",
+                    json!({"service": "myapp", "node": "box4", "path": "compose.yaml",
+                           "kind": "file",
+                           "content": "services:\n  web:\n    image: nginx\n",
+                           "read_sha256":
+                               hlctrl_core::files::model::content_hash("services: {}\n"),
+                           "reason": "add web"}),
+                )
+                .await;
+                assert_eq!(out["kind"], "bind_denied", "{out}");
+                assert_eq!(
+                    std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                    "services: {}\n"
+                );
+                let page = n
+                    .server
+                    .audit_log()
+                    .unwrap()
+                    .list(audit::AuditQuery {
+                        limit: 100,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let rows: Vec<_> = page
+                    .entries
+                    .iter()
+                    .filter(|e| e.record.tool == "homelab_file_write")
+                    .collect();
+                assert_eq!(rows.len(), 1, "{:?}", page.entries);
+                let row = &rows[0].record;
+                assert_eq!(row.decision, audit::AuditDecision::Allow, "{row:?}");
+                assert_eq!(
+                    row.reason.as_deref(),
+                    Some("allow, then refused: bind_denied: not_allowed"),
+                    "{row:?}"
                 );
             }
         }

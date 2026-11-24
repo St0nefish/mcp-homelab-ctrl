@@ -2030,8 +2030,8 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         None => p.check.clone(),
     };
     if ctx.caller.kind() == CallerKind::Tenant && !candidate.refusals.is_empty() {
-        return Err(crate::approval_gate::bind_denied(
-            &p.node,
+        return Err(crate::approval_gate::bind_denied_of(
+            &p.resolved,
             candidate.refusals.clone(),
         ));
     }
@@ -3726,8 +3726,8 @@ pub async fn plan_remove(
             && tenant
             && !candidate.refusals.is_empty()
         {
-            return Err(crate::approval_gate::bind_denied(
-                &node,
+            return Err(crate::approval_gate::bind_denied_of(
+                &p.resolved,
                 candidate.refusals.clone(),
             ));
         }

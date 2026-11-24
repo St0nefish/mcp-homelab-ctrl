@@ -699,7 +699,12 @@ pub async fn create(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal> {
             )
             .await?;
             if ctx.caller.kind() == CallerKind::Tenant && !check.refusals.is_empty() {
-                return Err(crate::approval_gate::bind_denied(node, check.refusals));
+                return Err(crate::approval_gate::bind_denied_for(
+                    &ctx.caller,
+                    node,
+                    p.project.as_str(),
+                    check.refusals,
+                ));
             }
             Ok(end)
         })

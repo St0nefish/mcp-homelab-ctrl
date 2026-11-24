@@ -31,6 +31,17 @@ binds. There are two callers:
 A tenant's allowance is resolved by the server from the grant's own fields and the
 server's `shared` set (`server.yaml`); the owner changes both.
 
+**Trusted mode (tenant only).** The owner can put a dev/test project in trusted mode
+(`server.yaml` `trusted_projects`, optionally until a time); a grant cannot. A refusal on
+such a project says `trusted mode: on` in `data.allowance.text`. It admits one more thing
+inside the project's own tree: a mount of the project directory itself, when the project
+has no `secrets/` (rule `trusted`; read-only, since a writable one covers the compose
+files). Everything else is as without it: every path inside the project's directory that
+is not a `secrets/` is already the project's own, and every floor and secret check, every
+path outside the project and every item that names no path (`privileged`, capabilities,
+devices, groups, host namespaces, `security_opt`, networks, volumes) still needs the
+grant's allowance or the baseline. An admin is not affected.
+
 ## principles
 
 - A **service** is a compose project name. `homelab_which` resolves it to a node and a
@@ -148,8 +159,9 @@ In scope for every caller (the report's `rule` names it):
   `project_local`.
 - A **read-only** mount of the project's compose file or `.env` (`./compose.yaml:/x:ro`):
   it cannot change the next render.
-- An `env_file`, `secrets:` or `configs:` file in the project's own `secrets/`:
-  `secrets_delivery` (see **secrets**).
+- An `env_file`, `secrets:` or `configs:` file in the project's own `secrets/` or in the
+  `secrets/` directly in an ancestor project's directory (a project whose directory holds
+  this one, under the same top-level directory): `secrets_delivery` (see **secrets**).
 Everything else is **out of the project's scope**:
 - **Admin:** admitted, reported as rule `admin`. Nothing needs to be declared anywhere.
   Only the rules marked *every caller* below refuse an admin.
@@ -177,12 +189,12 @@ Everything else is **out of the project's scope**:
 
 | You wrote | Rule | Admin | Tenant |
 |---|---|---|---|
-| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). |
+| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). In a trusted project, the directory itself is admitted read-only when the project has no `secrets/` (`trusted`). |
 | `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and neither an allowance nor the baseline lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
-| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
+| A host pool or parent directory that contains any project's `secrets/` (a sibling or sub-project directory that has one included; one that has none may be mounted) | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. The check runs at each `up` and judges the `secrets/` that exist then: a directory admitted because it held none stays mounted in the running container, so a `secrets/` created in it later is readable through that mount until the container is recreated or stopped (the next `up` is refused). Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
 | Another project's directory | `floor:other_project` | admitted | Refused: projects are isolated from each other. A `binds` entry admits it. |
-| An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
+| An `env_file`, `secrets:` or `configs:` file in a sibling's, a sub-project's or another top-level project's `secrets/`, or in a `secrets/` nested in a directory that is no project (`./data/secrets/x.env`) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's own `secrets/` (`homelab_secret_copy`), or into an ancestor project's when several sub-projects share it. This project's own `secrets/` and the one directly in each ancestor project's directory are delivered from freely. |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other host path outside the project | `not_allowed` | admitted | Refused unless `binds` covers it (a device node: `devices`, or the `gpu` class; a read-only metrics or log path: `bind_classes`). |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a socket proxy (it has another host mount, or something widens it) | `not_allowed` | admitted | Refused unless `binds` names the socket. Mount the socket in a separate socket-proxy service instead. |
@@ -378,8 +390,15 @@ name, judged here.
   3. `env_file: ./secrets/secrets.env` when the image has no file support. This still
      exposes the value as a container environment variable.
 - Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`,
-  only the project's own top-level `secrets/` (another project's is `floor:foreign_secret`),
-  and only as a regular file with no symlink. A directory or special file there is refused as
+  only the project's own `secrets/` or an ancestor project's, and only as a regular file
+  with no symlink. An ancestor project is a project whose directory holds this one's,
+  under the same top-level directory: a service may deliver from its own project's
+  `secrets/` and from the one directly in each ancestor project's directory (in
+  `parent/{secrets/, a/secrets/, b/secrets/}`, `a` and `b` may both use `parent/secrets/`
+  beside their own). A sibling's `secrets/` (`a` naming `b/secrets/`), a sub-project's,
+  another top-level project's, and a `secrets/` nested in a directory that is no project
+  are `floor:foreign_secret` for a tenant. Binding a directory that holds a `secrets/` (a
+  whole sibling project that has one) stays `floor:secret_dir` (see **bind-mounts**). A directory or special file there is refused as
   `not_regular_file` (a symlink as `symlink`); an optional `env_file` that does not exist is
   skipped.
 - The host's `/run/secrets` (where Docker mounts a container's secrets) is refused to every
@@ -390,7 +409,8 @@ name, judged here.
   ports, UIDs, feature flags. Never put a secret in `.env`. A project may interpolate
   from an env file directly in its own `secrets/` (an `include` `env_file` or
   `--env-file` there, rule `secrets_source`), admin and tenant alike: every output scrubs
-  the values it supplies. Interpolating from another directory's `secrets/`, or from a
+  the values it supplies. Interpolating from another directory's `secrets/` (an ancestor
+  project's included), or from a
   subdirectory of the project's own (`secrets/sub/x.env`, which the scrub reads only
   best-effort), is refused for every caller (`secrets_interpolation`): those values are not
   sure to be in the project's scrub set.
@@ -401,7 +421,8 @@ name, judged here.
   `homelab_logs` (Loki history included), `homelab_inspect` (env values, health output,
   labels, mount sources), compose output and errors, `homelab_docker_exec` and
   `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
-  `redactions`. The values are every file under the project's `secrets/`, the values its
+  `redactions`. The values are every file under the project's own `secrets/` and those of
+  its ancestor projects (which it may deliver from), the values its
   dotenv files there assign (as compose reads them), a container's own values of the
   env names they assign, and what a container gets from another project's `secrets/` that
   the admin wired in (a mount, a `secrets:` or `configs:` `file:`, an `env_file`). Each
@@ -435,12 +456,14 @@ name, judged here.
   `level` or `stream` to see further.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values, and one
-  it cannot read makes every scrubbed tool fail for the project (logs, compose operations,
+  it cannot read makes every scrubbed tool fail for the project, and for every project
+  beneath it (logs, compose operations,
   exec, file reads in the project; `homelab_inspect` then withholds every env value, probe
   output, label value and mount source). Subdirectories are read too (to depth 16, 4096
   files and directories in all), but an unreadable entry in one (a symlink, a special file,
   a file over 1 MiB) is skipped for scrubbing instead. The values the node scrubs may total
-  16 MiB; a project whose `secrets/` holds more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
+  16 MiB across a project's own `secrets/` and its ancestor projects'; a project whose
+  `secrets/` and ancestors' hold more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
@@ -1268,7 +1291,9 @@ than by hand: each is one call that plans every step first and then runs them in
   `command` and healthcheck values are literal to compose (each `$` is written `$$`);
   images run `latest`, and a
   key service such as a database on a major tag needs its `pin_reason` (the comment on its
-  `image:` line); and `publish` ports (they go on the node's `lan_ip`). The first
+  `image:` line); and `publish` ports (they go on the node's `lan_ip`). A grant's
+  scaffold is judged with the compose allowance its rules give the new project, and with
+  trusted mode when the owner lists the project. The first
   `up` is yours (**compose-operations**).
 - **Adding a service** is `homelab_project_create` for a new project, then
   `homelab_service_create` for each service (`hlctrl service-create`): one call that
@@ -1447,14 +1472,30 @@ A `denied` or `bind_denied` refusal whose rule has a known fix, and every
 `unsupported_operation`, also carries `hints`: the fix and the section of this
 document that explains it.
 
+A **tenant**'s content refusal (`bind_denied`, or `denied` rule `standards`, from
+a compose file write, a service create or update, or `up`/`rebuild`) also says
+which grant allowance the call consulted for the project, in `data.allowance` and
+at the end of `message`: `entries`, each with how many `services` it applies to
+(absent: every service) and the `fields` it sets with how many values each holds,
+and `text`, the same as one line (`allowance: 1 entry; entry 1 (every service):
+binds=1, devices=9`). It names field names and counts only, never a value.
+`allowance: empty (no rule with a compose allowance covers <node>/<project>)`
+means no rule of the grant gives this project a compose allowance, so nothing
+outside the project can be admitted until the owner adds one. The `hints` then end
+with one entry, rule `allowance`, pointing at it. An admin is never refused for
+want of an allowance and its errors are never annotated: they carry neither
+`data.allowance` nor `lift`. An admin can still be refused `bind_denied` by the floor,
+for example `invalid_path`, `io`, `secrets_interpolation`, or `capability:host_network`
+for a `network_mode: service:` chain that names no service or loops.
+
 | Code | Meaning | Admin | Tenant |
 |---|---|---|---|
-| `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
+| `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. A tenant's violation also carries `lift`, and a tenant's refusal carries `data.allowance` (see below). | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. An admin's violations carry no `lift` and its refusal no `data.allowance`. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. Read each violation's `lift`: `floor` (no grant or baseline lifts it: change the file; the message gives the fix), `allowance:<field>` (that grant field would admit it, which only the owner sets; `allowance:secret_mounts` means `secret_mounts` on the same entry whose `binds` admits the mount), `baseline` (only the admin's baseline would) or `listed` (an allowance entry this call consulted lists the item under the field that would admit it, possibly for another service, and it was refused anyway: report the mismatch to the owner rather than retrying). |
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` bind an admin too, and so does `allow_paths` for `homelab_secret_wire` and the secret tools: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; an admin's file-tool write needs no `allow_paths` entry, in a root or outside them (it asks `write_unlisted_path` instead), and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, copy-in, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
-| `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
+| `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. A tenant's refusal also carries `data.allowance` (see below); its findings carry no `lift`, as no grant field lifts a standards finding. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
 | `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |

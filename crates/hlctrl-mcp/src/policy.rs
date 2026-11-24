@@ -147,6 +147,35 @@
 //! ([`PolicyConfig::unknown_shared_nodes`]), not refused. It is reloaded with
 //! the rest of the file.
 //!
+//! # The `trusted_projects` section
+//!
+//! The projects the owner puts in trusted (dev/test) mode, for grant-token
+//! tenants only:
+//!
+//! ```yaml
+//! trusted_projects:
+//!   - node: node6
+//!     project: media-curator-test
+//!     reason: LAN-only test setup; every secret in it is the test's own
+//!     until: 2026-12-31T23:59:59Z
+//! ```
+//!
+//! Each entry names a node and a compose project (keyed together), a
+//! `reason` (required, non-empty) and an optional `until` (an RFC 3339
+//! timestamp); no other key. A node and project listed twice, an invalid
+//! project name or timestamp, or an empty reason refuses the file. An entry
+//! whose `until` has passed is ignored from that moment, judged per call
+//! (no reload needed). For a grant call on a listed project (every project
+//! of the call listed: a call spanning two projects is trusted only when
+//! both are), the tenant role's allowance carries `trusted`
+//! (`crate::role`), and the helper's compose decider admits a host path of
+//! the project's own tree that only its place there kept out; every floor,
+//! secret check and item that names no path still holds, and the compose
+//! standards are unaffected. An operator (admin) is never affected. No tool
+//! writes it, and a grant cannot set it. A node name the inventory does not
+//! have is warned about at each load
+//! ([`PolicyConfig::unknown_trusted_nodes`]), not refused.
+//!
 //! # Operation key scheme
 //!
 //! Keys are `"<category>.<action>"`, category-first for readability; one
@@ -244,6 +273,7 @@ use std::{
 use hlctrl_core::changelog::ChangelogPolicy;
 use hlctrl_core::loki::LokiSection;
 use hlctrl_priv::proto::role::AllowanceFields;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::config::ApprovalSection;
@@ -325,6 +355,79 @@ struct RawPolicyConfig {
     principals: PrincipalsSection,
     standards: Option<StandardsConfig>,
     file_rules: Option<FileRules>,
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    trusted_projects: Vec<RawTrustedProject>,
+}
+
+/// One `trusted_projects` entry as written.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrustedProject {
+    node: String,
+    project: String,
+    reason: String,
+    #[serde(default)]
+    until: Option<String>,
+}
+
+/// One project in trusted (dev/test) mode
+/// ([The `trusted_projects` section](#the-trusted_projects-section)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedProject {
+    pub node: String,
+    pub project: String,
+    /// Why the owner trusts it; never empty.
+    pub reason: String,
+    /// When the mode ends; `None`: it does not.
+    pub until: Option<Timestamp>,
+}
+
+impl TrustedProject {
+    /// Whether the mode is in force at `now`: it has no end, or `now` is
+    /// before it.
+    pub fn active(&self, now: Timestamp) -> bool {
+        self.until.is_none_or(|u| now < u)
+    }
+}
+
+/// The validated `trusted_projects` entries, in file order: each names a
+/// node and a project (a compose project name), a non-empty `reason` and
+/// an optional RFC 3339 `until`; a node and project listed twice is
+/// refused.
+fn trusted_projects(raw: Vec<RawTrustedProject>) -> Result<Vec<TrustedProject>, String> {
+    let mut out: Vec<TrustedProject> = Vec::new();
+    for (i, e) in raw.into_iter().enumerate() {
+        let at = format!("trusted_projects[{i}]");
+        if e.node.is_empty() || e.node.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!("{at}: node {:?} is not a node name", e.node));
+        }
+        hlctrl_priv::proto::types::ProjectName::parse(&e.project)
+            .map_err(|why| format!("{at}: project {:?}: {why}", e.project))?;
+        if e.reason.trim().is_empty() {
+            return Err(format!("{at}: reason must say why"));
+        }
+        let until = e
+            .until
+            .as_deref()
+            .map(|u| {
+                u.parse::<Timestamp>()
+                    .map_err(|why| format!("{at}: until {u:?} is not an RFC 3339 timestamp: {why}"))
+            })
+            .transpose()?;
+        if out
+            .iter()
+            .any(|t| t.node == e.node && t.project == e.project)
+        {
+            return Err(format!("{at}: {}/{} is listed twice", e.node, e.project));
+        }
+        out.push(TrustedProject {
+            node: e.node,
+            project: e.project,
+            reason: e.reason,
+            until,
+        });
+    }
+    Ok(out)
 }
 
 /// The `shared` section ([The `shared` section](#the-shared-section)):
@@ -377,6 +480,9 @@ pub struct PolicyConfig {
     /// The `file_rules` section (`hlctrl_core::file_rules`): `None` when the
     /// file has none (no rules).
     file_rules: Option<FileRules>,
+    /// The `trusted_projects` section, expired entries included: expiry is
+    /// judged per call ([`Self::trusted`]).
+    trusted_projects: Vec<TrustedProject>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -395,6 +501,8 @@ pub enum ParseCause {
     /// A `principals` value the section's own checks refuse
     /// ([`PrincipalsSection::checked`]).
     Principals(String),
+    /// A `trusted_projects` entry that does not validate.
+    TrustedProjects(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -408,7 +516,9 @@ impl fmt::Display for ParseCause {
                 "shared.{at} is refused: the shared set widens every tenant, so it may not \
                  hold an elevated item (grant it to the one grant that needs it instead)"
             ),
-            ParseCause::Approval(why) | ParseCause::Principals(why) => f.write_str(why),
+            ParseCause::Approval(why)
+            | ParseCause::Principals(why)
+            | ParseCause::TrustedProjects(why) => f.write_str(why),
         }
     }
 }
@@ -421,7 +531,8 @@ impl std::error::Error for ParseCause {
             | ParseCause::DuplicateKey(_)
             | ParseCause::Shared(_)
             | ParseCause::Approval(_)
-            | ParseCause::Principals(_) => None,
+            | ParseCause::Principals(_)
+            | ParseCause::TrustedProjects(_) => None,
         }
     }
 }
@@ -815,14 +926,21 @@ impl std::error::Error for PolicyError {
     }
 }
 
-/// Warn about each node `policy`'s `shared.nodes` names that `inv` does
-/// not have: its entry applies to nothing, which is likely a typo. Called
-/// after each load.
-pub fn warn_unknown_shared_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
+/// Warn about each node `policy`'s `shared.nodes` and `trusted_projects`
+/// name that `inv` does not have: the entry applies to nothing, which is
+/// likely a typo. It is still accepted. Called after each load.
+pub fn warn_unknown_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
     for node in policy.unknown_shared_nodes(|n| inv.get(n).is_some()) {
         tracing::warn!(
             node,
             "server.yaml shared.nodes names a node the inventory does not have"
+        );
+    }
+    for (node, project) in policy.unknown_trusted_nodes(|n| inv.get(n).is_some()) {
+        tracing::warn!(
+            node,
+            project,
+            "server.yaml trusted_projects names a node the inventory does not have"
         );
     }
 }
@@ -874,6 +992,7 @@ impl PolicyConfig {
             principals: PrincipalsSection::default(),
             standards: None,
             file_rules: None,
+            trusted_projects: Vec::new(),
         }
     }
 
@@ -906,7 +1025,11 @@ impl PolicyConfig {
         raw.principals = std::mem::take(&mut raw.principals)
             .checked()
             .map_err(|why| PolicyError::Parse(ParseCause::Principals(why)))?;
-        Ok(Self::from_raw(raw))
+        let trusted = trusted_projects(std::mem::take(&mut raw.trusted_projects))
+            .map_err(|why| PolicyError::Parse(ParseCause::TrustedProjects(why)))?;
+        let mut policy = Self::from_raw(raw);
+        policy.trusted_projects = trusted;
+        Ok(policy)
     }
 
     /// Merge a parsed file onto [`Self::defaults`].
@@ -937,7 +1060,22 @@ impl PolicyConfig {
             principals: raw.principals,
             standards: raw.standards,
             file_rules: raw.file_rules,
+            trusted_projects: Vec::new(),
         }
+    }
+
+    /// The `trusted_projects` entry of `project` on `node` in force at
+    /// `now`; `None` when there is none or it has expired.
+    pub fn trusted(&self, node: &str, project: &str, now: Timestamp) -> Option<&TrustedProject> {
+        self.trusted_projects
+            .iter()
+            .find(|t| t.node == node && t.project == project)
+            .filter(|t| t.active(now))
+    }
+
+    /// Every `trusted_projects` entry, expired ones included.
+    pub fn trusted_projects(&self) -> &[TrustedProject] {
+        &self.trusted_projects
     }
 
     /// The `standards` section, when the file has one.
@@ -977,6 +1115,17 @@ impl PolicyConfig {
             .keys()
             .map(String::as_str)
             .filter(|n| !known(n))
+            .collect()
+    }
+
+    /// The `trusted_projects` entries (node, project) whose node `known`
+    /// does not have, in file order: warned about at each load, never an
+    /// error.
+    pub fn unknown_trusted_nodes(&self, known: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
+        self.trusted_projects
+            .iter()
+            .filter(|t| !known(&t.node))
+            .map(|t| (t.node.as_str(), t.project.as_str()))
             .collect()
     }
 
@@ -1403,6 +1552,107 @@ mod tests {
                 "{bad:?} must not parse"
             );
         }
+    }
+
+    /// `trusted_projects` is keyed by node and project, needs a reason, and
+    /// an entry whose `until` has passed is ignored, judged at each call.
+    #[test]
+    fn trusted_projects_parse_and_expire() {
+        let p = PolicyConfig::from_yaml(
+            "trusted_projects:\n  - {node: node6, project: curator-test, reason: lan test}\n  - node: box4\n    project: app\n    reason: dev\n    until: 2026-12-01T00:00:00Z\n",
+        )
+        .unwrap();
+        let ts = |s: &str| s.parse::<Timestamp>().unwrap();
+        let before = ts("2026-11-30T23:59:59Z");
+        let after = ts("2026-12-01T00:00:00Z");
+        let t = p.trusted("node6", "curator-test", after).unwrap();
+        assert_eq!(t.reason, "lan test");
+        assert_eq!(t.until, None);
+        assert_eq!(
+            p.trusted("box4", "app", before).unwrap().until,
+            Some(ts("2026-12-01T00:00:00Z"))
+        );
+        // Expired: ignored, though still listed.
+        assert!(p.trusted("box4", "app", after).is_none());
+        assert_eq!(p.trusted_projects().len(), 2);
+        // Keyed by node and project together.
+        assert!(p.trusted("box4", "curator-test", before).is_none());
+        assert!(p.trusted("node6", "app", before).is_none());
+        // A node the inventory does not have is accepted, and named for the
+        // load's warning.
+        assert_eq!(
+            p.unknown_trusted_nodes(|n| n == "box4"),
+            [("node6", "curator-test")]
+        );
+        assert!(p.unknown_trusted_nodes(|_| true).is_empty());
+        assert!(PolicyConfig::defaults().trusted_projects().is_empty());
+        assert!(
+            PolicyConfig::from_yaml("trusted_projects:\n")
+                .unwrap()
+                .trusted_projects()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_bad_trusted_projects_entry_refuses_the_file() {
+        for (bad, says) in [
+            (
+                "trusted_projects:\n  - {node: node6, project: app}\n",
+                "reason",
+            ),
+            (
+                "trusted_projects:\n  - {node: node6, project: app, reason: '  '}\n",
+                "reason must say why",
+            ),
+            (
+                "trusted_projects:\n  - {node: node6, project: app, reason: r, bogus: 1}\n",
+                "bogus",
+            ),
+            ("trusted_projects:\n  - {project: app, reason: r}\n", "node"),
+            (
+                "trusted_projects:\n  - {node: node6, project: 'Not A Project', reason: r}\n",
+                "project",
+            ),
+            (
+                "trusted_projects:\n  - {node: node6, project: app, reason: r, until: tomorrow}\n",
+                "RFC 3339",
+            ),
+            (
+                "trusted_projects:\n  - {node: node6, project: app, reason: r}\n  - {node: node6, project: app, reason: s}\n",
+                "listed twice",
+            ),
+            ("trusted_projects: {node: node6}\n", ""),
+        ] {
+            let e = PolicyConfig::from_yaml(bad).unwrap_err();
+            assert!(matches!(e, PolicyError::Parse(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(says), "{bad:?}: {e}");
+        }
+    }
+
+    /// A bad `trusted_projects` edit keeps the running policy.
+    #[test]
+    fn a_bad_trusted_projects_edit_keeps_the_running_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.yaml");
+        std::fs::write(
+            &path,
+            "trusted_projects:\n  - {node: node6, project: app, reason: r}\n",
+        )
+        .unwrap();
+        let shared = SharedPolicy::load(&path, None).unwrap();
+        std::fs::write(
+            &path,
+            "trusted_projects:\n  - {node: node6, project: app}\n",
+        )
+        .unwrap();
+        assert!(shared.reload_if_changed(&path).is_err());
+        assert!(
+            shared
+                .current()
+                .trusted("node6", "app", Timestamp::now())
+                .is_some()
+        );
     }
 
     /// `shared` parses into allowance fields per node and for all nodes,

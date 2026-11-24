@@ -1,9 +1,11 @@
 //! The caller role an authorized action runs for, built from the
 //! authorization decision and nothing else.
 //!
-//! [`caller_for`] is called by `HomelabServer::authorize` alone, with the
-//! subject the witness ([`crate::authz::Authorized`]) is made for, so a
-//! helper request carries the role of the call that was authorized:
+//! [`caller_for`] is called by `HomelabServer::authorize`, with the subject
+//! the witness ([`crate::authz::Authorized`]) is made for, and by
+//! `HomelabServer::drift_scope`, for each project a list gate keeps (one
+//! project at a time), so a helper request carries the role of the call
+//! that was authorized:
 //!
 //! - an operator is the owner: [`CallerRole::Admin`];
 //! - a grant is a tenant whose allowance is resolved here
@@ -14,7 +16,10 @@
 //!   service), with `server.yaml` `shared` for the node an entry for every
 //!   service. Entries are never merged: the helper judges each alone. Its
 //!   `exec_privileged` is set when a covering rule listing `docker.exec`,
-//!   `docker.copy_in`, `compose.oneshot` or `compose.job` sets it.
+//!   `docker.copy_in`, `compose.oneshot` or `compose.job` sets it. Its
+//!   `trusted` is set when the owner lists every project of the call in
+//!   `server.yaml` `trusted_projects`, unexpired; the server keeps that
+//!   entry's end beside it for the refusal summary.
 //!
 //! The projects of the wire role are the call's own, set where each
 //! helper request is built (`hlctrl_core::caller::CallerRole::role_for`).
@@ -31,6 +36,7 @@ use hlctrl_core::op_target::OpTarget;
 use hlctrl_core::types::ServiceMatch;
 use hlctrl_priv::proto::role::{Allowance, AllowanceEntry, AllowanceFields};
 use hlctrl_priv::proto::types::ServiceName;
+use jiff::Timestamp;
 
 use crate::grants::{GrantSpec, Target};
 use crate::policy::PolicyConfig;
@@ -105,14 +111,41 @@ pub(crate) fn caller_for(
         Principal::Operator { .. } => CallerRole::Admin,
         Principal::Grant(g) => {
             let keys = project_keys(targets);
-            let allowance = resolve_allowance(&g.spec, &keys, containers, policy);
+            let now = Timestamp::now();
+            let allowance = resolve_allowance(&g.spec, &keys, containers, policy, now);
             if allowance.is_empty() {
                 CallerRole::Tenant(TenantAllowance::none())
             } else {
-                CallerRole::Tenant(TenantAllowance::new(allowance))
+                let until = trusted_for(&keys, policy, now)
+                    .flatten()
+                    .map(|u| u.to_string());
+                CallerRole::Tenant(TenantAllowance::new(allowance).trusted_until(until))
             }
         }
     }
+}
+
+/// Whether every project of `keys` (at least one) is in trusted mode at
+/// `now` (`server.yaml` `trusted_projects`, keyed by node and project):
+/// `Some` with the earliest end among their entries (`None` inside: none
+/// ends), else `None`. One bool reaches the helper for the whole call, so a
+/// call spanning a trusted and an untrusted project is not trusted.
+fn trusted_for(
+    keys: &BTreeSet<ProjectKey>,
+    policy: &PolicyConfig,
+    now: Timestamp,
+) -> Option<Option<Timestamp>> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut end: Option<Timestamp> = None;
+    for k in keys {
+        let t = policy.trusted(&k.node, &k.project, now)?;
+        if let Some(u) = t.until {
+            end = Some(end.map_or(u, |e| e.min(u)));
+        }
+    }
+    Some(end)
 }
 
 /// The helper's service name for a grant's, or for a container's compose
@@ -147,7 +180,10 @@ fn push(out: &mut Allowance, services: Vec<ServiceName>, fields: &AllowanceField
 ///   container's compose service;
 /// - `shared` for each node of `keys` gives an entry for every service;
 /// - `exec_privileged` is set when one of those rules lists an exec op and
-///   sets it.
+///   sets it;
+/// - `trusted` is set when every project of `keys` is in trusted mode at
+///   `now` (`server.yaml` `trusted_projects`, [`PolicyConfig::trusted`]):
+///   the owner's setting, which no grant field reaches.
 ///
 /// A rule only counts when at least one of its ops takes effect (a stored
 /// node rule whose every op refuses one counts for nothing). No project:
@@ -158,11 +194,13 @@ pub(crate) fn resolve_allowance(
     keys: &BTreeSet<ProjectKey>,
     containers: &[&ServiceMatch],
     policy: &PolicyConfig,
+    now: Timestamp,
 ) -> Allowance {
     let mut out = Allowance::default();
     if keys.is_empty() {
         return out;
     }
+    out.trusted = trusted_for(keys, policy, now).is_some();
     let live = || spec.rules().iter().filter(|r| r.takes_effect_somewhere());
     for rule in live().filter(|r| !matches!(r.target, Target::Container { .. })) {
         let covers = keys.iter().any(|key| {
@@ -251,7 +289,7 @@ mod tests {
     }
 
     fn resolve(spec: &GrantSpec, keys: &BTreeSet<ProjectKey>) -> Value {
-        let a = resolve_allowance(spec, keys, &[], &PolicyConfig::defaults());
+        let a = resolve_allowance(spec, keys, &[], &PolicyConfig::defaults(), Timestamp::now());
         serde_json::to_value(a).unwrap()
     }
 
@@ -339,6 +377,7 @@ mod tests {
             &key("app", Some("docker")),
             &[&web, &other],
             &PolicyConfig::defaults(),
+            Timestamp::now(),
         );
         assert_eq!(
             serde_json::to_value(a).unwrap(),
@@ -351,6 +390,7 @@ mod tests {
             &key("app", Some("docker")),
             &[&other],
             &PolicyConfig::defaults(),
+            Timestamp::now(),
         );
         assert!(a.is_empty(), "{a:?}");
     }
@@ -366,7 +406,7 @@ mod tests {
             {"ops": ["compose.up"], "target": project("app"),
              "compose": {"networks": ["net-a"]}},
         ]}));
-        let a = resolve_allowance(&s, &key("app", None), &[], &policy);
+        let a = resolve_allowance(&s, &key("app", None), &[], &policy, Timestamp::now());
         assert_eq!(
             serde_json::to_value(a).unwrap(),
             json!({"entries": [
@@ -377,12 +417,14 @@ mod tests {
         // A grant with no allowance of its own still gets the shared set
         // for a project call, and nothing for a call in no project.
         let plain = spec(json!({"allow": [{"ops": ["compose.up"], "target": project("app")}]}));
-        let a = resolve_allowance(&plain, &key("app", None), &[], &policy);
+        let a = resolve_allowance(&plain, &key("app", None), &[], &policy, Timestamp::now());
         assert_eq!(
             serde_json::to_value(a).unwrap(),
             json!({"entries": [{"fields": {"networks": ["net-traefik"], "log_drivers": ["local"]}}]})
         );
-        assert!(resolve_allowance(&plain, &BTreeSet::new(), &[], &policy).is_empty());
+        assert!(
+            resolve_allowance(&plain, &BTreeSet::new(), &[], &policy, Timestamp::now()).is_empty()
+        );
     }
 
     /// `exec_privileged` comes only from a covering rule listing an exec
@@ -433,7 +475,13 @@ mod tests {
              "compose": {"binds": [{"source": "/srv/other", "mode": "ro"}],
                          "cap_add": ["NET_ADMIN"]}},
         ]}));
-        let a = resolve_allowance(&s, &key("app", None), &[], &PolicyConfig::defaults());
+        let a = resolve_allowance(
+            &s,
+            &key("app", None),
+            &[],
+            &PolicyConfig::defaults(),
+            Timestamp::now(),
+        );
         assert_eq!(a.entries.len(), 2, "{a:?}");
         let caller = Caller::of(&Role::Tenant(Box::new(TenantRole::new(
             ProjectSet::one(ProjectName::parse("app").unwrap()),
@@ -466,6 +514,7 @@ mod tests {
                         interp: None,
                     },
                     resolved: Some((p.clone(), p)),
+                    own_tree: false,
                 },
             )
         };
@@ -551,6 +600,114 @@ mod tests {
                 root: Some("docker".into()),
             }]
         );
+    }
+
+    fn trusted_policy() -> PolicyConfig {
+        PolicyConfig::from_yaml(
+            "trusted_projects:\n  - {node: box4, project: app, reason: dev, until: 2026-12-01T00:00:00Z}\n  - {node: box4, project: lab, reason: lab}\n",
+        )
+        .unwrap()
+    }
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    /// `trusted` is set for a listed, unexpired node and project only: not
+    /// for another project, the same project on another node, an expired
+    /// entry, a call in no project, or a call spanning an untrusted
+    /// project. No grant field sets it.
+    #[test]
+    fn trusted_is_set_only_for_a_listed_unexpired_project() {
+        let policy = trusted_policy();
+        let plain = spec(json!({"allow": [{"ops": ["compose.up"], "target": project("app")}]}));
+        let before = ts("2026-11-30T00:00:00Z");
+        let after = ts("2026-12-01T00:00:01Z");
+        let on = |keys: &BTreeSet<ProjectKey>, now| {
+            resolve_allowance(&plain, keys, &[], &policy, now).trusted
+        };
+        assert!(on(&key("app", None), before));
+        assert!(!on(&key("app", None), after), "expired");
+        assert!(on(&key("lab", None), after), "no end");
+        assert!(!on(&key("other", None), before));
+        let elsewhere = BTreeSet::from([ProjectKey {
+            node: "box9".into(),
+            project: "app".into(),
+            root: None,
+        }]);
+        assert!(!on(&elsewhere, before));
+        assert!(!on(&BTreeSet::new(), before));
+        let mut both = key("app", None);
+        both.extend(key("other", None));
+        assert!(!on(&both, before), "one untrusted project");
+        let mut two = key("app", None);
+        two.extend(key("lab", None));
+        assert!(on(&two, before));
+        assert_eq!(
+            trusted_for(&two, &policy, before),
+            Some(Some(ts("2026-12-01T00:00:00Z")))
+        );
+        assert_eq!(trusted_for(&key("lab", None), &policy, before), Some(None));
+        // No grant field names it.
+        assert!(
+            serde_json::from_value::<GrantSpec>(json!({"allow": [
+                {"ops": ["compose.up"], "target": project("app"), "trusted": true}]}))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GrantSpec>(json!({"allow": [
+                {"ops": ["compose.up"], "target": project("app"),
+                 "compose": {"trusted": true}}]}))
+            .is_err()
+        );
+    }
+
+    /// A grant whose only allowance is the trusted flag keeps it: the role
+    /// is not collapsed to an empty allowance. An operator stays admin.
+    #[test]
+    fn caller_for_keeps_the_trusted_flag_alone() {
+        let policy = PolicyConfig::from_yaml(
+            "trusted_projects:\n  - {node: box4, project: app, reason: dev, until: 2999-01-01T00:00:00Z}\n",
+        )
+        .unwrap();
+        let now = Timestamp::now();
+        let grant = Principal::Grant(std::sync::Arc::new(crate::grants::Grant {
+            id: crate::grants::GrantId::parse("grt_00000000000000aa").unwrap(),
+            label: crate::grants::GrantLabel::parse("dev").unwrap(),
+            spec: spec(json!({"allow": [
+                {"ops": ["compose.up"], "target": project("app")}]})),
+            spec_hash: String::new(),
+            created_at: now,
+            created_by: "oauth:op".into(),
+            expires_at: None,
+            revoked: None,
+        }));
+        let targets = [OpTarget::Project {
+            node: "box4".into(),
+            project: "app".into(),
+            root: None,
+        }];
+        let CallerRole::Tenant(t) = caller_for(&grant, &targets, &[], &policy) else {
+            panic!("a grant is a tenant")
+        };
+        assert!(t.allowance().trusted);
+        assert!(t.allowance().entries.is_empty());
+        assert_eq!(t.trusted_end(), Some("2999-01-01T00:00:00Z"));
+        let other = [OpTarget::Project {
+            node: "box4".into(),
+            project: "other".into(),
+            root: None,
+        }];
+        assert_eq!(
+            caller_for(&grant, &other, &[], &policy),
+            CallerRole::Tenant(TenantAllowance::none())
+        );
+        let op = Principal::Operator {
+            credential: crate::principal::OperatorCredential::StaticToken,
+            sub: None,
+            client_id: None,
+        };
+        assert_eq!(caller_for(&op, &targets, &[], &policy), CallerRole::Admin);
     }
 
     #[test]

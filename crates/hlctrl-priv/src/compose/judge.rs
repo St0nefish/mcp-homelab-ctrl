@@ -176,6 +176,12 @@ pub enum Origin {
     Bind {
         hp: HostPath,
         resolved: Option<(NormPath, NormPath)>,
+        /// The path lies in the project's own directory tree, as a trusted
+        /// project's tenant is admitted it (`super::decide`'s trusted lift):
+        /// its lexical and real path both strictly beneath the project
+        /// directory, or both the directory itself when that holds no
+        /// `secrets/` directory. Never set for a path that did not resolve.
+        own_tree: bool,
     },
     Content,
     Fixed,

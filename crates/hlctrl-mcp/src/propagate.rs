@@ -871,7 +871,7 @@ impl Propagator {
         let inventory = Inventory::load(&self.cfg.inventory_path());
         match &inventory {
             Err(e) => steps.push(StepReport::from_error("inventory", None, e)),
-            Ok(inv) => crate::policy::warn_unknown_shared_nodes(&self.policy.current(), inv),
+            Ok(inv) => crate::policy::warn_unknown_nodes(&self.policy.current(), inv),
         }
         let done = |steps, syncs, reconcile| Routed {
             old_head: Some(old.clone()),

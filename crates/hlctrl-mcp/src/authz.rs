@@ -50,7 +50,7 @@
 //! errors reach the grant as they are. An operator's calls behave exactly as
 //! without grants: every check here passes, and every error is the original.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -212,6 +212,12 @@ pub(crate) trait Subject {
     fn audit(&self) -> Option<Value> {
         None
     }
+
+    /// Take the caller [`HomelabServer::authorize`] resolved for this
+    /// subject (a grant's allowance for the projects it concerns), for a
+    /// subject that carries a role of its own and judges content with it.
+    /// The default carries none.
+    fn adopt_caller(&mut self, _caller: &CallerRole) {}
 
     /// The containers the subject resolved, with their compose services:
     /// what a grant's container rule allowance is resolved against
@@ -449,6 +455,13 @@ impl Subject for ResolvedFile {
             rel_in_root: self.path_ref.as_root().map(|r| r.rel.to_string()),
         }]
     }
+
+    /// A resolver builds the file with the principal's bare role (a
+    /// grant's empty allowance); the content checks of a compose write
+    /// read it, so it carries the allowance the witness resolved.
+    fn adopt_caller(&mut self, caller: &CallerRole) {
+        self.caller = caller.clone();
+    }
 }
 
 impl Subject for Node {
@@ -519,6 +532,17 @@ pub(crate) struct ListGate {
     shown: AtomicUsize,
     filtered: AtomicUsize,
     filtered_kinds: Mutex<BTreeSet<&'static str>>,
+}
+
+/// What a grant's `homelab_drift` reads ([`HomelabServer::drift_scope`]).
+#[derive(Debug, Default)]
+pub(crate) struct DriftScope {
+    /// The projects the gate keeps.
+    pub projects: BTreeSet<String>,
+    /// The nodes they are on, in inventory order.
+    pub nodes: Vec<String>,
+    /// The caller each project (by node and name) is read for.
+    pub callers: BTreeMap<(String, String), CallerRole>,
 }
 
 fn kind_name(t: &OpTarget) -> &'static str {
@@ -635,7 +659,7 @@ impl HomelabServer {
         &self,
         principal: &Principal,
         op: &'static str,
-        subject: T,
+        mut subject: T,
     ) -> Result<Authorized<T>, HlError> {
         let targets = subject.targets();
         if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
@@ -665,6 +689,7 @@ impl HomelabServer {
             &subject.containers(),
             &self.policy.current(),
         );
+        subject.adopt_caller(&caller);
         Ok(Authorized {
             op,
             subject,
@@ -5013,25 +5038,25 @@ impl HomelabServer {
         }
     }
 
-    /// The nodes a grant's list call may ask: those its rules list the op
-    /// on; a `node` outside them refuses the call before anything is asked.
-    /// `None` (every node) for an operator.
-    /// The projects a grant's `homelab_drift` reads, and the nodes they are
-    /// on (`None`: the admin, every project): those the gate keeps on the nodes its rules list. A
-    /// grant whose rules keep none is refused like any call outside its
-    /// scope.
+    /// The projects a grant's `homelab_drift` reads, the nodes they are on
+    /// and the caller each is read for (`None`: the admin, every project):
+    /// those the gate keeps on the nodes its rules list. Each project's
+    /// caller is resolved for that project alone
+    /// ([`crate::role::caller_for`]), so one project's allowance never
+    /// judges another's. A grant whose rules keep none is refused like any
+    /// call outside its scope.
     pub(crate) async fn drift_scope(
         &self,
         gate: &ListGate,
         inv: &Inventory,
         node: Option<&str>,
-    ) -> Result<Option<(BTreeSet<String>, Vec<String>)>, HlError> {
+    ) -> Result<Option<DriftScope>, HlError> {
         let named = json!({"type": "node", "node": node});
         let Some(nodes) = self.list_scope(gate, node, &named)? else {
             return Ok(None);
         };
-        let mut seen = Vec::new();
-        let mut keep = BTreeSet::new();
+        let policy = self.policy.current();
+        let mut scope = DriftScope::default();
         for (name, _) in inv.helper_nodes() {
             if !nodes.contains(name) || node.is_some_and(|n| n != name) {
                 continue;
@@ -5046,19 +5071,31 @@ impl HomelabServer {
                     root: Some(root),
                 };
                 if gate.keep(&t) {
-                    keep.insert(project);
-                    if !seen.iter().any(|n| n == name) {
-                        seen.push(name.to_string());
+                    let caller = crate::role::caller_for(
+                        gate.principal(),
+                        std::slice::from_ref(&t),
+                        &[],
+                        &policy,
+                    );
+                    scope
+                        .callers
+                        .insert((name.to_string(), project.clone()), caller);
+                    scope.projects.insert(project);
+                    if !scope.nodes.iter().any(|n| n == name) {
+                        scope.nodes.push(name.to_string());
                     }
                 }
             }
         }
-        if keep.is_empty() {
+        if scope.projects.is_empty() {
             return Err(self.refuse(gate.op, named, "no rule keeps a project there"));
         }
-        Ok(Some((keep, seen)))
+        Ok(Some(scope))
     }
 
+    /// The nodes a grant's list call may ask: those its rules list the op
+    /// on; a `node` outside them refuses the call before anything is asked.
+    /// `None` (every node) for an operator.
     fn list_scope(
         &self,
         gate: &ListGate,

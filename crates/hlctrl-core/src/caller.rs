@@ -38,8 +38,16 @@ pub enum CallerRole {
 
 /// What a tenant may use outside its projects, as the server resolved it
 /// for one call. Cheap to clone: the value is shared.
+///
+/// Beside the wire allowance it carries, for the server's own use only,
+/// when the project's trusted mode (the allowance's `trusted`) ends: the
+/// helper is sent the flag alone, and a refusal's summary names the end
+/// ([`crate::consulted`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TenantAllowance(Arc<Allowance>);
+pub struct TenantAllowance {
+    allowance: Arc<Allowance>,
+    trusted_until: Option<Arc<str>>,
+}
 
 impl TenantAllowance {
     /// Nothing allowed outside the call's projects.
@@ -49,11 +57,30 @@ impl TenantAllowance {
 
     /// The allowance `allowance`, as resolved for the call.
     pub fn new(allowance: Allowance) -> Self {
-        Self(Arc::new(allowance))
+        Self {
+            allowance: Arc::new(allowance),
+            trusted_until: None,
+        }
+    }
+
+    /// This allowance, its trusted mode ending at `until` (an RFC 3339
+    /// timestamp; `None`: no end). Meaningful only when the allowance's
+    /// `trusted` is set.
+    pub fn trusted_until(mut self, until: Option<String>) -> Self {
+        self.trusted_until = until.map(Arc::from);
+        self
     }
 
     pub fn allowance(&self) -> &Allowance {
-        &self.0
+        &self.allowance
+    }
+
+    /// When the trusted mode ends, if it is on and has an end.
+    pub fn trusted_end(&self) -> Option<&str> {
+        self.allowance
+            .trusted
+            .then_some(self.trusted_until.as_deref())
+            .flatten()
     }
 }
 

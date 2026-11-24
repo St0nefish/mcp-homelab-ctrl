@@ -89,6 +89,9 @@ pub struct Opened<'r> {
     pub projects_roots: Vec<NormPath>,
     /// The `secrets/` directory of every other project the helper knows.
     pub secrets_dirs: Vec<NormPath>,
+    /// The directory of every ancestor project of this one
+    /// ([`project::ancestors`]), real paths.
+    pub ancestor_dirs: Vec<NormPath>,
 }
 
 impl Opened<'_> {
@@ -99,6 +102,7 @@ impl Opened<'_> {
             project_files: &self.project_files,
             projects_roots: &self.projects_roots,
             secrets_dirs: &self.secrets_dirs,
+            ancestor_dirs: &self.ancestor_dirs,
             compose_read: &[],
         }
     }
@@ -151,6 +155,10 @@ pub fn open<'r>(
         .filter(|p| p.abs_dir != project.abs_dir)
         .filter_map(|p| join(&p.abs_dir, crate::floor::SECRETS_DIR).ok())
         .collect();
+    let ancestor_dirs = project::ancestors(&project, &all)
+        .into_iter()
+        .map(|p| p.abs_dir.clone())
+        .collect();
     Ok(Opened {
         project,
         root,
@@ -158,6 +166,7 @@ pub fn open<'r>(
         project_files,
         projects_roots,
         secrets_dirs,
+        ancestor_dirs,
     })
 }
 

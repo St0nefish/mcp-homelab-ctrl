@@ -621,6 +621,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                     nodes: node.into_iter().collect(),
                     checks,
                     projects: None,
+                    callers: Default::default(),
                 },
             )
             .await?;

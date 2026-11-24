@@ -7,7 +7,7 @@
 
 use crate::fsops::resolve::Roots;
 use crate::proto::error::HelperError;
-use crate::proto::types::{PathRef, ProjectName};
+use crate::proto::types::{PathRef, ProjectName, RelPath};
 
 /// The compose file names a project directory is recognised by, in
 /// precedence order (`crates/hlctrl-compose/src/discovery.rs`).
@@ -22,4 +22,13 @@ pub const COMPOSE_FILENAMES: &[&str] = &[
 pub trait ProjectResolver: Send + Sync {
     /// The project's directory as a `PathRef`, or `not_found`.
     fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError>;
+
+    /// [`Self::resolve`], and the directories of its ancestor projects beneath
+    /// the same root ([`crate::compose::project::ancestors`]): whose
+    /// `secrets/` directories a project's scrub set reads besides its own.
+    fn resolve_ancestors(
+        &self,
+        roots: &Roots,
+        name: &ProjectName,
+    ) -> Result<(PathRef, Vec<RelPath>), HelperError>;
 }

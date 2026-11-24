@@ -456,15 +456,21 @@ impl crate::HomelabServer {
             )
             .await;
         }
-        let report = hlctrl_core::standards::judge(
-            policy.standards(),
-            caller.kind(),
-            hlctrl_core::standards::Target {
-                node: &m.node,
-                project: &m.project,
-                lan_ip: entry.lan_ip,
-            },
-            &check,
+        // A tenant's refusal says what its call consulted.
+        let report = hlctrl_core::consulted::annotated(
+            hlctrl_core::standards::judge(
+                policy.standards(),
+                caller.kind(),
+                hlctrl_core::standards::Target {
+                    node: &m.node,
+                    project: &m.project,
+                    lan_ip: entry.lan_ip,
+                },
+                &check,
+            ),
+            caller,
+            &m.node,
+            &m.project,
         )?;
         Ok(report.map(|r| (r, check)))
     }

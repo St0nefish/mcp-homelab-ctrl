@@ -25,6 +25,7 @@ pub mod caller;
 pub mod changelog;
 pub mod compose_baseline;
 pub mod compose_read;
+pub mod consulted;
 pub mod discovery;
 pub mod explore;
 pub mod file_rules;

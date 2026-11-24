@@ -1202,6 +1202,69 @@ mod tests {
         );
     }
 
+    /// The destination's compose check, outside the lock and under it, is
+    /// judged for the destination's caller, never the source's. A defensive
+    /// test of `rename_file`: the server resolves one caller per project and
+    /// refuses a rename across projects, so in a real call both sides carry
+    /// the same caller; the final `FileRename` role is the source's.
+    #[tokio::test]
+    async fn a_renamed_compose_file_is_checked_for_the_destinations_caller() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        use crate::files::testing::{APPS, fixture, resolve};
+        use hlctrl_priv::proto::docker_ops::ConfigReport;
+        use hlctrl_priv::proto::role::Allowance;
+        let Some(fx) = fixture(|t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::write(app.join("conf/next.yaml"), "services: {}\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        h.with_config_report(ConfigReport {
+            ok: true,
+            ..ConfigReport::default()
+        });
+        let tenant = |network: &str| {
+            let allowance: Allowance = serde_json::from_value(serde_json::json!(
+                {"entries": [{"fields": {"networks": [network]}}]}
+            ))
+            .unwrap();
+            CallerRole::Tenant(TenantAllowance::new(allowance))
+        };
+        let at = |rel: &'static str| {
+            let h = &h;
+            let fx = &fx;
+            async move {
+                resolve(
+                    h,
+                    fx,
+                    &FileSelector::Relative(rel.into()),
+                    Operation::Mutate,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let mut from = at("conf/next.yaml").await;
+        from.caller = tenant("net-from");
+        let mut to = at("compose.yaml").await;
+        to.caller = tenant("net-to");
+        let entry = inventory("/unused", None).get("box4").unwrap().clone();
+        // The destination exists, so the helper refuses the move itself;
+        // both checks ran before it.
+        let _ = rename_file(&h, &entry, &from, &to, holder()).await;
+        let checks = h.calls_of(Method::ComposeConfig);
+        assert_eq!(checks.len(), 2, "outside the lock and under it");
+        for c in &checks {
+            assert_eq!(
+                c.params["role"]["tenant"]["allowance"]["entries"][0]["fields"]["networks"],
+                serde_json::json!(["net-to"]),
+                "{}",
+                c.params
+            );
+        }
+    }
+
     /// Moving the project's compose file away is allowed, and said.
     #[tokio::test]
     async fn rename_of_the_compose_file_away_is_reported() {

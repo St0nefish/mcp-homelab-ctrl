@@ -32,6 +32,7 @@ use hlctrl_priv::proto::docker_ops::{BindViolation, RenderItem};
 use hlctrl_priv::proto::error::{ErrorKind, HelperError};
 use hlctrl_priv::proto::role::AllowanceFields;
 
+use crate::caller::CallerRole;
 use crate::error::{HlError, Result};
 use crate::file_rules::FileRules;
 use crate::files::target::ResolvedFile;
@@ -109,6 +110,37 @@ pub fn bind_denied(node: &str, violations: Vec<BindViolation>) -> HlError {
             )
             .with("violations", value),
         ),
+    }
+}
+
+/// [`bind_denied`] for `caller` on `node`'s `project`: a tenant's says what
+/// its call consulted ([`crate::consulted::annotate`]).
+pub fn bind_denied_for(
+    caller: &CallerRole,
+    node: &str,
+    project: &str,
+    violations: Vec<BindViolation>,
+) -> HlError {
+    let mut e = bind_denied(node, violations);
+    crate::consulted::annotate(&mut e, caller, node, project);
+    e
+}
+
+/// [`bind_denied`] of a render of `resolved`'s project, said as
+/// [`bind_denied_for`] says it for `resolved`'s caller.
+pub fn bind_denied_of(resolved: &ResolvedFile, violations: Vec<BindViolation>) -> HlError {
+    let e = bind_denied(&resolved.node, violations);
+    annotated::<()>(resolved, Err(e)).unwrap_err()
+}
+
+/// `r`, a gate's verdict on `resolved`, with a tenant's content refusal
+/// saying what its call consulted ([`crate::consulted::annotate`]).
+pub fn annotated<T>(resolved: &ResolvedFile, r: Result<T>) -> Result<T> {
+    match resolved.project.as_ref() {
+        Some(project) => {
+            crate::consulted::annotated(r, &resolved.caller, &resolved.node, project.as_str())
+        }
+        None => r,
     }
 }
 
@@ -267,15 +299,18 @@ impl<'a> WriteGate<'a> {
             &mut check,
         )
         .await;
-        let mut report = crate::standards::judge(
-            Some(cfg),
-            resolved.caller.kind(),
-            crate::standards::Target {
-                node: &resolved.node,
-                project: project.as_str(),
-                lan_ip,
-            },
-            &check,
+        let mut report = annotated(
+            resolved,
+            crate::standards::judge(
+                Some(cfg),
+                resolved.caller.kind(),
+                crate::standards::Target {
+                    node: &resolved.node,
+                    project: project.as_str(),
+                    lan_ip,
+                },
+                &check,
+            ),
         )?;
         // A redacted file's lines may hold masked values: no quotes.
         if resolved.redaction.is_some()
@@ -304,7 +339,7 @@ impl<'a> WriteGate<'a> {
             GateKind::Fixed(g) => g.clone(),
             GateKind::Judged { judge, .. } => judge.judge(resolved, change, check).await?,
         };
-        gate.check(&resolved.node, check)?;
+        annotated(resolved, gate.check(&resolved.node, check))?;
         Ok(gate)
     }
 
@@ -389,6 +424,7 @@ mod tests {
             }),
             written: None,
             detail: None,
+            lift: Some("allowance:networks".into()),
         };
         let mut c = check(vec![]);
         ContentGate::Tenant.check("n", &c).unwrap();
@@ -401,5 +437,27 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::BindDenied);
         assert_eq!(error.data["violations"][0]["item"]["name"], "net-x");
         assert_eq!(error.data["violations"][0]["rule"], "network:external");
+        assert_eq!(error.data["violations"][0]["lift"], "allowance:networks");
+        assert!(
+            error
+                .message
+                .contains("(network:external; lift: allowance:networks)"),
+            "{}",
+            error.message
+        );
+        // For a tenant, it says what the call consulted; for the admin, not.
+        let tenant = CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let e = bind_denied_for(&tenant, "n", "app", c.refusals.clone());
+        let body = crate::error::envelope(&e);
+        assert_eq!(
+            body["data"]["allowance"]["text"],
+            "allowance: empty (no rule with a compose allowance covers n/app)"
+        );
+        let admin = bind_denied_for(&CallerRole::Admin, "n", "app", c.refusals);
+        assert!(
+            crate::error::envelope(&admin)["data"]
+                .get("allowance")
+                .is_none()
+        );
     }
 }

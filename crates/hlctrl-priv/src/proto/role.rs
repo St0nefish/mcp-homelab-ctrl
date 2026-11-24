@@ -183,6 +183,14 @@ pub struct Allowance {
     /// Exec into (and a one-shot of) a privileged container.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exec_privileged: bool,
+    /// The project's trusted (dev/test) mode, set by the owner in the
+    /// controller's `server.yaml` (`trusted_projects`), never by a grant: a
+    /// host path of the project's own directory tree that only its place in
+    /// the tree kept out is admitted without an allowance entry or a
+    /// baseline item (the compose decider's trusted lift). It lifts no
+    /// floor, and nothing that names no path.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted: bool,
 }
 
 impl Allowance {
@@ -191,6 +199,7 @@ impl Allowance {
         Self {
             entries: vec![AllowanceEntry::all(fields)],
             exec_privileged: false,
+            trusted: false,
         }
     }
 
@@ -212,12 +221,13 @@ impl Allowance {
         Self {
             entries,
             exec_privileged: false,
+            trusted: false,
         }
     }
 
-    /// Nothing allowed.
+    /// Nothing allowed: no entry allows anything and neither flag is set.
     pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(|e| e.fields.is_empty()) && !self.exec_privileged
+        self.entries.iter().all(|e| e.fields.is_empty()) && !self.exec_privileged && !self.trusted
     }
 
     /// The fields of every entry that applies to `service`, in order. Each
@@ -813,6 +823,7 @@ mod tests {
             },
         ));
         allowance.exec_privileged = true;
+        allowance.trusted = true;
         let r = Role::Tenant(Box::new(TenantRole::new(
             ProjectSet::try_from(vec![p("app"), p("db")]).unwrap(),
             allowance,
@@ -836,10 +847,35 @@ mod tests {
                         {"services": ["web"], "fields": {"oom": true}},
                     ],
                     "exec_privileged": true,
+                    "trusted": true,
                 },
             }})
         );
         assert_eq!(role(wire).unwrap(), r);
+    }
+
+    /// The trusted flag alone is an allowance: not empty, so it is sent;
+    /// unset, it is omitted and decodes as off.
+    #[test]
+    fn the_trusted_flag_alone_is_sent_and_off_by_default() {
+        let a = Allowance {
+            trusted: true,
+            ..Allowance::default()
+        };
+        assert!(!a.is_empty());
+        let r = Role::Tenant(Box::new(TenantRole::new(ProjectSet::one(p("app")), a)));
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            wire,
+            json!({"tenant": {"projects": ["app"], "allowance": {"trusted": true}}})
+        );
+        assert_eq!(role(wire).unwrap(), r);
+        let Role::Tenant(off) =
+            role(json!({"tenant": {"projects": ["app"], "allowance": {}}})).unwrap()
+        else {
+            panic!("not a tenant")
+        };
+        assert!(!off.allowance().trusted);
     }
 
     #[test]

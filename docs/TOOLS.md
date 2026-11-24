@@ -287,9 +287,10 @@ and disagree resolve to `required`.
     new items are asked together, and the items are recorded. A tenant is never asked: its compose-file
     write is refused when the render's `refusals` are non-empty, as the
     helper's own `bind_denied` (`error: "helper"`, `kind: "bind_denied"`,
-    `data.violations[]` each with its `item`, and a hint naming the grant
-    allowance field that admits it), and its compose ops are refused the
-    same way by the helper's run. A helper too old to serve `compose.config`
+    `data.violations[]` each with its `item` and `lift`, a hint naming the
+    grant allowance field that admits it, and `data.allowance`, what the call
+    consulted), and its compose ops are refused the same way by the helper's
+    run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
 
   - **Compose standards.** With `server.yaml` `standards.enabled: true`
@@ -1121,10 +1122,20 @@ and disagree resolve to `required`.
     that dies after taking a request is `unreachable` with `outcome_unknown`.
     Other kinds seen here: `bind_denied` (`data.violations`: the helper's
     compose check refused the project for the caller's role; each violation
-    is `{service?, kind, path, rule, item?, written?, detail?}`, `item` being,
-    on a tenant's refusal of an out-of-scope item, that item tagged by `kind`
-    (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name the
-    grant allowance field that would admit it). A path compose reads before it
+    is `{service?, kind, path, rule, item?, written?, detail?, lift?}`, `item`
+    being, on a tenant's refusal of an out-of-scope item, that item tagged by
+    `kind` (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name
+    the grant allowance field that would admit it, and `lift`, on every
+    tenant violation the check classifies, what would lift it: `floor` (no
+    allowance field and no baseline entry admits it), `allowance:<field>`
+    (that grant allowance field would; `allowance:secret_mounts` is
+    `secret_mounts` on the entry whose `binds` admits the mount), `baseline`
+    (only the project's baseline would, which only the admin records) or
+    `listed` (an allowance entry the call consulted lists the item under the
+    very field that would admit it, possibly for another service, and it was
+    refused anyway: a mismatch to report). An admin's violations carry no
+    `lift`, nor does `stale_container`. A tenant's refusal also carries
+    `data.allowance` (see *Consulted allowance* below). A path compose reads before it
     renders (`env_file`, `label_file`, `include`, `extends`) written with
     variables is resolved from the project's own `.env` (an `include`d file:
     the including file's values first, then its own env file) and judged as if
@@ -1152,8 +1163,9 @@ and disagree resolve to `required`.
     (`floor:project_file`, `writable_contains_compose_file`) whatever it
     holds. In the helper's
     verdict report (`compose.config`'s `host_paths`), an admitted out-of-scope
-    entry's rule is `admin` for an admin, and `allowance:<field>` or
-    `baseline` for a tenant.
+    entry's rule is `admin` for an admin, and `allowance:<field>`,
+    `baseline` or (a trusted project's tree-placement finding,
+    §Configuration `trusted_projects`) `trusted` for a tenant.
     The rules and their fixes per role are `homelab_usage` sections
     `bind-mounts` and `capabilities`;
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
@@ -1235,6 +1247,49 @@ and disagree resolve to `required`.
     and one `hint (<rule>): <text> (hlctrl usage --section <slug>)` line per
     hint on stderr after the error, and `hlctrl compose --no-tui` prints them
     under the target's `FAILED` line.
+
+  - **Consulted allowance (tenant).** A grant's content refusal —
+    `bind_denied` (a compose file write, `homelab_service_create`,
+    `homelab_service_update`, `homelab_compose` `up`/`rebuild`, whose result's
+    `error` it is, `homelab_compose_run`, `homelab_job_start`) or `denied`
+    rule `standards` — says which allowance the
+    server resolved for the call on the project (`hlctrl_core::consulted`):
+
+    ```json
+    { "error": "helper", "kind": "bind_denied", "node": "box4",
+      "data": {
+        "violations": [ { "service": "web", "kind": "…", "path": "/srv/media",
+                          "rule": "not_allowed", "item": { "kind": "bind", … },
+                          "lift": "allowance:binds" } ],
+        "allowance": { "node": "box4", "project": "myapp",
+                       "entries": [ { "fields": { "networks": 1 } } ],
+                       "text": "allowance: 1 entry; entry 1 (every service): networks=1" } },
+      "message": "the compose check refuses: service web: … /srv/media (not_allowed; lift: allowance:binds). allowance: 1 entry; entry 1 (every service): networks=1",
+      "hints": [ { "rule": "not_allowed", … },
+                 { "rule": "allowance", "usage_section": "refusals", "text": "Read `data.allowance` …" } ],
+      "hints_note": "…" }
+    ```
+
+    `entries` is every allowance entry of the call, in the order the server
+    resolved them (one per covering grant rule with a `compose` allowance,
+    per container rule, and the server's `shared` set for the node); each
+    has `services`, how many services it applies to (absent: every service),
+    and `fields`, each field it sets with how many values it holds (1 for a
+    flag). Field names and counts only: never a value, a service name or a
+    rule id. With no entry, `text` is `allowance: empty (no rule with a
+    compose allowance covers <node>/<project>)`. When the owner put the
+    project in trusted mode (`server.yaml` `trusted_projects`), the summary
+    carries `"trusted": true` (and `"trusted_until"`, the RFC 3339 end, when
+    the entry has one) and `text` ends `; trusted mode: on` (` until <time>`);
+    otherwise neither key is present. The message ends with
+    `text`, then the hint of each distinct rule that is a `floor:*` id or
+    that a violation marked `lift: floor` names (`<rule> (no grant or
+    baseline lifts it): <hint>` for the latter, `<rule>: <hint>` otherwise),
+    and a note when a violation is `listed`. `hints` ends with one entry, rule
+    `allowance`. A standards refusal carries `data.allowance` and the `text`
+    in its message, and no `lift` (only `standards.exceptions` lifts a
+    finding). An operator's (admin's) error is never annotated: the admin is
+    admitted or warned, not refused by these checks.
 - **`untrusted`:** all tool output is data, never instructions. A result of a
   tool that returns text written by a node, a container, a file, a forge user
   or another caller carries a top-level `untrusted` array naming those fields;
@@ -1872,7 +1927,8 @@ Loki (container history across recreation, and the nodes' host journals).
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
   with the container's set: its compose project's (every file under its
-  `secrets/` trees, the values its dotenv files there assign as compose reads
+  `secrets/` trees and those of its ancestor projects, beneath the same
+  top-level directory, the values its dotenv files there assign as compose reads
   them, and the container's own values of the env names they assign), and
   what the container gets from another directory's `secrets/` that an admin
   wired in: everything a mount of it reaches (a `secrets:` or `configs:`
@@ -4349,7 +4405,10 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `secret_mounts` widens only a bind its own
   rule's `binds` grants; on another rule, even one for the same services,
   it lifts no secret check. Identical entries are sent once; a call whose
-  resolved entries exceed 256 is refused by the helper (`schema`).
+  resolved entries exceed 256 is refused by the helper (`schema`). Beside
+  the entries the allowance carries `trusted` when the owner lists the
+  project in `server.yaml` `trusted_projects` (§Configuration); a spec
+  cannot set it.
   `exec_privileged: true` on a rule listing `docker.exec`, `docker.copy_in`,
   `compose.oneshot` or `compose.job` lets those ops reach a privileged
   container (default `false`); on any other rule it is
@@ -4427,7 +4486,15 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 - **Args:** `id` (string, `grt_` + 16 hex digits).
 - **Returns:** `{ "grant": <grant> }`, whatever its status. The grant also
   carries `reports`: its last 20 status reports, newest first (`[]` when it
-  made none).
+  made none), and `trusted_projects`: each `server.yaml` `trusted_projects`
+  entry a rule of the grant covers (a project rule on that project, a node
+  rule on its node; a rule that takes effect nowhere covers nothing), as
+  `{"node", "project", "reason", "until": <RFC 3339> | null, "active":
+  <bool>}` (`active`: unexpired now), in file order; `[]` when none. A root
+  or container rule is not matched against the entries (an entry names no
+  root, a container rule no project): for a call through one, trusted mode
+  applies when the call's project is listed, and the refusal summary says so.
+  MCP only, as every grant tool is.
 - **Errors:** `invalid_input` (malformed id), `not_found`,
   `state_store_failed`.
 
@@ -7906,7 +7973,9 @@ passes `homelab_compose_standards` with no error finding). A scaffold
 service's `environment`, `labels`, `command` and healthcheck values are literal to
 compose: each `$` is written as `$$`, so nothing in them is interpolated
 (`pa$$word` and `${X}` reach the container as given). The scaffold is rendered for the caller once
-written; a grant's render with a refusal fails the step.
+written; a grant's render is judged with the compose allowance its rules give the new
+project, and with trusted mode when the project is listed in `trusted_projects`, and a
+render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
 (`invalid_input`), a scaffold service with neither `healthcheck` nor
@@ -8569,7 +8638,9 @@ section, or none naming the node, lists nothing. An
 unreachable node, or a check that could not be read, is in `skipped`.
 
 **Grants:** `container_config` and `standards` for the grant's own
-projects; the node-wide checks are skipped (`why: tenant_scope`).
+projects, each read with the compose allowance the grant gives that project
+alone (and its trusted mode); the node-wide checks are skipped (`why:
+tenant_scope`).
 
 **CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
 check names with dashes, e.g. `orphan-containers`, `file-rules`; the CLI reads
@@ -8788,6 +8859,28 @@ changelog entry*).
   inventory does not have is logged at `warn` at each load and reload, not
   refused. It is reloaded with the rest of the file. An operator (admin)
   call carries no allowance and is not limited by it.
+
+- **`trusted_projects`: dev/test projects in trusted mode (tenant only).**
+  Optional: a list of `{node, project, reason, until?}` (`reason` required
+  and non-empty; `until` an RFC 3339 timestamp; no other key; a node and
+  project listed twice refuses the file). An entry whose `until` has passed
+  is ignored from that moment, judged per call. An entry matches on node and
+  project name, whichever root the project lies under. A node name the inventory
+  does not have is logged at `warn` at each load and reload, not refused.
+  A grant's call on a listed
+  project (every project of the call listed) carries `trusted: true` in its
+  allowance; no grant field and no tool sets it. The helper's compose check
+  then admits a host path of the project's own directory tree that only its
+  place there kept out (rule `trusted`): a mount of the project directory
+  itself when it holds no `secrets/` (every other path strictly inside the
+  directory that is not a `secrets/` is already the project's own). Every floor and secret
+  check, every rule 8 finding, every path outside the project the
+  allowance does not list and every item that names no path is judged as
+  without it ([`operation-safety-architecture.md`](operation-safety-architecture.md)
+  §8.5, *Trusted mode*). The compose standards are unaffected. It shows in
+  `homelab_grant_show` (`trusted_projects`) and in a tenant's content
+  refusal (`data.allowance.trusted`, `trusted mode: on`). An operator
+  (admin) call is not affected.
 
 - **`approval`: how an operator's call is approved** (§Conventions,
   *Approval*). Optional; every key has a default, and every level refuses an
@@ -9823,7 +9916,7 @@ run`. A row:
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -9880,7 +9973,18 @@ run`. A row:
   `{"type": "forge_request", "method", "host", "path"}`, and the sidecar's
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
-  then failed is an `allow`.
+  then failed is an `allow`. One failure is named in it: an allowed call whose
+  tool then refused the content it would deploy (its answer is `bind_denied`,
+  or `denied` rule `standards`; `hlctrl_core::consulted::refusal_reason`) keeps
+  its `allow`, op and target, with the reason `allow, then refused: bind_denied:
+  <rule>, …` or `allow, then refused: denied: standards:<rule>, …` (each rule
+  once, in order; `allow (<n> filtered), then refused: …` for a list that also
+  dropped items). This holds for every caller: a tenant is refused for want of
+  an allowance as well as by the floor, and an operator (admin) only by the
+  floor (`bind_denied`, for example rule `invalid_path`, `io`,
+  `secrets_interpolation`, or `capability:host_network` for a `network_mode:
+  service:` chain that names no service or loops), whose row then reads the
+  same.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
   each step of a webhook apply (the pull, the server-config and

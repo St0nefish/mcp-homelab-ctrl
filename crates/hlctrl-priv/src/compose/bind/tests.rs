@@ -169,6 +169,7 @@ struct Env {
     files: Vec<NormPath>,
     roots: Vec<NormPath>,
     secrets: Vec<NormPath>,
+    ancestors: Vec<NormPath>,
     read: Vec<NormPath>,
 }
 
@@ -180,6 +181,7 @@ impl Env {
             files: files.iter().map(|f| np(f)).collect(),
             roots: roots.iter().map(|r| np(r)).collect(),
             secrets: Vec::new(),
+            ancestors: Vec::new(),
             read: Vec::new(),
         }
     }
@@ -200,6 +202,12 @@ impl Env {
         self
     }
 
+    /// The directories of the project's ancestor projects.
+    fn ancestors(mut self, dirs: &[&str]) -> Self {
+        self.ancestors = dirs.iter().map(|d| np(d)).collect();
+        self
+    }
+
     /// The files the pre-check found compose reading.
     fn read(mut self, files: &[&str]) -> Self {
         self.read = files.iter().map(|d| np(d)).collect();
@@ -213,6 +221,7 @@ impl Env {
             project_files: &self.files,
             projects_roots: &self.roots,
             secrets_dirs: &self.secrets,
+            ancestor_dirs: &self.ancestors,
             compose_read: &self.read,
         }
     }
@@ -1437,12 +1446,13 @@ fn refusals_and_the_denied_error_name_everything() {
     assert_eq!(e.kind, crate::proto::error::ErrorKind::BindDenied);
     assert!(
         e.message
-            .contains("service app: volume_bind /etc (not_allowed)"),
+            .contains("service app: volume_bind /etc (not_allowed; lift: allowance:binds)"),
         "{}",
         e.message
     );
     assert_eq!(e.data["violations"][0]["rule"], "not_allowed");
     assert_eq!(e.data["violations"][0]["kind"], "volume_bind");
+    assert_eq!(e.data["violations"][0]["lift"], "allowance:binds");
     // An admin is refused nothing of this.
     assert!(!decided(&f, &admin(), &fs).refused());
 }
@@ -2438,6 +2448,7 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
         fs.dirs.insert(d);
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/one");
     let env = Env::new("ctl", "/pool1/docker/ctl", &[], &["/pool1/docker"])
         .secrets(&["/pool1/docker/ctl/boxes/one/secrets"]);
     let rows = vec![
@@ -2785,13 +2796,17 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
         "/pool1/docker/ctl/boxes",
         "/pool1/docker/ctl/boxes/one",
         "/pool1/docker/ctl/boxes/two",
+        "/pool1/docker/ctl/boxes/one/secrets",
+        "/pool1/docker/ctl/boxes/two/secrets",
         "/pool1/docker/ctl/plain",
     ] {
         fs.dirs.insert(d);
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
     fs.untrusted.insert("/pool1/docker/ctl/boxes/two/link");
-    // Nominal: neither exists on the filesystem.
+    // Both nested projects hold a `secrets/` directory.
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/one");
+    fs.with_secrets.insert("/pool1/docker/ctl/boxes/two");
     let env = Env::new(
         "ctl",
         "/pool1/docker/ctl",
@@ -2966,6 +2981,346 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
         ),
     ];
     run_table(&env, &fs, &held(Mode::Rw, "other"), &elsewhere);
+}
+
+/// A top-level project `grp` that is also a group: the sub-projects `s1`,
+/// `s2` and `s3` beneath it, `grp`, `s1` and `s2` each with a `secrets/`
+/// directory, `s3` with none, and a `secrets` directory nested in `grp`'s
+/// `data/`, which is no project.
+fn group_fs() -> FakeFs {
+    let mut fs = fs();
+    for d in [
+        "/pool1/docker/grp",
+        "/pool1/docker/grp/secrets",
+        "/pool1/docker/grp/data",
+        "/pool1/docker/grp/data/secrets",
+        "/pool1/docker/grp/s1",
+        "/pool1/docker/grp/s1/secrets",
+        "/pool1/docker/grp/s1/data",
+        "/pool1/docker/grp/s2",
+        "/pool1/docker/grp/s2/secrets",
+        "/pool1/docker/grp/s3",
+        "/pool1/docker/grp/s3/data",
+    ] {
+        fs.dirs.insert(d);
+    }
+    for f in [
+        "/pool1/docker/grp/compose.yml",
+        "/pool1/docker/grp/secrets/shared.env",
+        "/pool1/docker/grp/secrets/token",
+        "/pool1/docker/grp/data/secrets/x.env",
+        "/pool1/docker/grp/s1/compose.yml",
+        "/pool1/docker/grp/s1/secrets/own.env",
+        "/pool1/docker/grp/s1/secrets/key",
+        "/pool1/docker/grp/s2/compose.yml",
+        "/pool1/docker/grp/s2/secrets/own.env",
+        "/pool1/docker/grp/s2/secrets/key",
+        "/pool1/docker/grp/s3/compose.yml",
+    ] {
+        fs.files.insert(f);
+    }
+    for d in [
+        "/pool1/docker/grp",
+        "/pool1/docker/grp/s1",
+        "/pool1/docker/grp/s2",
+    ] {
+        fs.with_secrets.insert(d);
+    }
+    fs
+}
+
+/// The project `name` of [`group_fs`]'s group, at `dir`: its ancestor
+/// projects (`grp` for a sub-project, none for `grp`), and every other
+/// project's `secrets/` as the helper knows them (the group's, `s3`'s that
+/// does not exist, the other top-level projects').
+fn group_env(name: &str, dir: &str) -> Env {
+    let secrets = [
+        "/pool1/docker/grp/secrets",
+        "/pool1/docker/grp/s1/secrets",
+        "/pool1/docker/grp/s2/secrets",
+        "/pool1/docker/grp/s3/secrets",
+        "/pool1/docker/web/secrets",
+        "/pool1/docker/db/secrets",
+    ];
+    let compose = format!("{dir}/compose.yml");
+    let ancestors: &[&str] = if dir == "/pool1/docker/grp" {
+        &[]
+    } else {
+        &["/pool1/docker/grp"]
+    };
+    let own = format!("{dir}/secrets");
+    let other_secrets: Vec<&str> = secrets.into_iter().filter(|s| *s != own).collect();
+    Env::new(name, dir, &[compose.as_str()], &["/pool1/docker"])
+        .ancestors(ancestors)
+        .secrets(&other_secrets)
+}
+
+/// A sub-project may deliver (`env_file`, `secrets:`, `configs:`) from its
+/// own `secrets/` and from its ancestor project's (the parent's). A
+/// sibling's `secrets/`, another top-level project's, and a `secrets`
+/// directory nested in a directory that is no project are
+/// `floor:foreign_secret`; interpolation stays the project's own `secrets/`
+/// only (`secrets_interpolation`).
+#[test]
+fn a_sub_project_delivers_from_its_own_and_its_ancestors_secrets() {
+    let fs = group_fs();
+    let none = Allowance::default();
+    let delivered = everyone("ok:secrets_delivery");
+    let foreign = tenants_refused("floor:foreign_secret");
+    for (name, dir, sibling) in [
+        ("s1", "/pool1/docker/grp/s1", "../s2/secrets/key"),
+        ("s2", "/pool1/docker/grp/s2", "../s1/secrets/key"),
+    ] {
+        let env = group_env(name, dir);
+        let cases = [
+            // The parent's `secrets/`, shared by both siblings.
+            case(
+                "the parent's secrets via env_file",
+                APP,
+                K::EnvFile,
+                "../secrets/shared.env",
+                true,
+                delivered,
+            ),
+            case(
+                "the parent's secrets via compose secrets",
+                None,
+                K::SecretFile,
+                "/pool1/docker/grp/secrets/token",
+                true,
+                delivered,
+            ),
+            case(
+                "the parent's secrets via configs",
+                None,
+                K::ConfigFile,
+                "../secrets/token",
+                true,
+                delivered,
+            ),
+            optional(case(
+                "a missing optional env_file in the parent's secrets",
+                APP,
+                K::EnvFile,
+                "../secrets/absent.env",
+                true,
+                delivered,
+            )),
+            // Its own `secrets/`, beside the parent's.
+            case(
+                "own secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./secrets/own.env",
+                true,
+                delivered,
+            ),
+            case(
+                "own secrets via compose secrets",
+                None,
+                K::SecretFile,
+                "./secrets/key",
+                true,
+                delivered,
+            ),
+            // A sibling's `secrets/` is the sibling's.
+            case(
+                "a sibling's secrets via compose secrets",
+                None,
+                K::SecretFile,
+                sibling,
+                true,
+                foreign,
+            ),
+            case(
+                "a sibling's secrets via env_file",
+                APP,
+                K::EnvFile,
+                if name == "s1" {
+                    "../s2/secrets/own.env"
+                } else {
+                    "../s1/secrets/own.env"
+                },
+                true,
+                foreign,
+            ),
+            // Outside the group, or in no project of it.
+            case(
+                "another top-level project's secrets",
+                None,
+                K::SecretFile,
+                "/pool1/docker/db/secrets/password",
+                true,
+                foreign,
+            ),
+            case(
+                "a secrets/ nested in a directory that is no project",
+                APP,
+                K::EnvFile,
+                "../data/secrets/x.env",
+                true,
+                foreign,
+            ),
+            // Compose interpolates from the project's own `secrets/` only.
+            case(
+                "the parent's secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "../secrets/shared.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "the parent's secrets as the dotenv",
+                None,
+                K::Dotenv,
+                "../secrets/shared.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "own secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "./secrets/own.env",
+                true,
+                everyone("ok:secrets_source"),
+            ),
+        ];
+        run_table(&env, &fs, &none, &cases);
+    }
+}
+
+/// The parent may deliver from its own `secrets/` only: a sub-project's
+/// `secrets/` (a descendant's) is `floor:foreign_secret`, as is a `secrets`
+/// directory nested in its own `data/`.
+#[test]
+fn a_parent_project_does_not_deliver_from_a_sub_projects_secrets() {
+    let fs = group_fs();
+    let none = Allowance::default();
+    let foreign = tenants_refused("floor:foreign_secret");
+    run_table(
+        &group_env("grp", "/pool1/docker/grp"),
+        &fs,
+        &none,
+        &[
+            case(
+                "own secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./secrets/shared.env",
+                true,
+                everyone("ok:secrets_delivery"),
+            ),
+            case(
+                "a sub-project's secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./s1/secrets/own.env",
+                true,
+                foreign,
+            ),
+            case(
+                "a sub-project's secrets via configs",
+                None,
+                K::ConfigFile,
+                "/pool1/docker/grp/s2/secrets/key",
+                true,
+                foreign,
+            ),
+            case(
+                "a sub-project's secrets via include env_file",
+                None,
+                K::IncludeEnvFile,
+                "./s1/secrets/own.env",
+                true,
+                everyone("secrets_interpolation"),
+            ),
+            case(
+                "own secrets nested in data",
+                APP,
+                K::EnvFile,
+                "./data/secrets/x.env",
+                true,
+                foreign,
+            ),
+        ],
+    );
+}
+
+/// A bind is judged per mount, by whether its source holds a `secrets/`
+/// directory that exists: binding a whole sub-project that has one is
+/// `floor:secret_dir`, from its parent or its sibling; binding one that has
+/// none is not.
+#[test]
+fn a_bind_of_a_sub_project_is_refused_only_when_it_holds_a_secrets_directory() {
+    let fs = group_fs();
+    let none = Allowance::default();
+    // The parent: its sub-projects are beneath its own directory.
+    run_table(
+        &group_env("grp", "/pool1/docker/grp"),
+        &fs,
+        &none,
+        &[
+            case(
+                "a sub-project holding secrets",
+                APP,
+                K::VolumeBind,
+                "./s1",
+                true,
+                tenants_refused("floor:secret_dir"),
+            ),
+            case(
+                "a sub-project with no secrets",
+                APP,
+                K::VolumeBind,
+                "./s3",
+                true,
+                everyone(LOCAL),
+            ),
+            case(
+                "a sub-project's data",
+                APP,
+                K::VolumeBind,
+                "./s1/data",
+                false,
+                everyone(LOCAL),
+            ),
+        ],
+    );
+    // A sibling: outside its own directory, so out of its scope as well.
+    let env = group_env("s2", "/pool1/docker/grp/s2");
+    let bind = |path: &'static str| case("a sibling", APP, K::VolumeBind, path, true, [""; 3]);
+    let rules = |c: &Case| -> Vec<String> {
+        check_with(&env.scope(), &[host_path(c)], &BTreeMap::new(), &fs)
+            .iter()
+            .flat_map(|j| {
+                j.trail()
+                    .iter()
+                    .filter_map(|c| c.rule().map(ToString::to_string))
+            })
+            .collect()
+    };
+    let holding = bind("../s1");
+    assert!(
+        rules(&holding).contains(&"floor:secret_dir".to_string()),
+        "{:?}",
+        rules(&holding)
+    );
+    assert_eq!(
+        one(&env, &fs, &none, &holding),
+        [ADMIN, "floor:secret_dir", "floor:secret_dir"]
+    );
+    let empty = bind("../s3");
+    assert!(
+        !rules(&empty).iter().any(|r| r.contains("secret")),
+        "{:?}",
+        rules(&empty)
+    );
+    assert_eq!(
+        one(&env, &fs, &none, &empty),
+        [ADMIN, "not_allowed", "not_allowed"]
+    );
 }
 
 /// `secret_mounts` widens only the mounts its own entry's `binds` admit:
@@ -3557,7 +3912,7 @@ fn a_refused_resolved_path_names_both_forms() {
     assert!(
         e.message.contains(
             "service app: env_file ${PROJECT_BASE_PATH}/.env -> /pool1/docker/db/.env \
-             (floor:other_project)"
+             (floor:other_project; lift: allowance:binds)"
         ),
         "{}",
         e.message
@@ -3693,5 +4048,292 @@ fn an_included_file_s_paths_resolve_to_the_including_project() {
                 Some("${PROJECT_BASE_PATH}/child/x.env")
             ),
         ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Trusted mode
+// ---------------------------------------------------------------------------
+
+/// A tenant of a trusted project: `allowance` with the owner's `trusted`
+/// flag set.
+fn trusted(allowance: Allowance) -> Caller {
+    tenant(Allowance {
+        trusted: true,
+        ..allowance
+    })
+}
+
+/// The project `web` at `/pool1/docker/nosec`: no `secrets/` of its own,
+/// and a nested sub-project `sub` with none either.
+fn nosec() -> (Env, FakeFs) {
+    let mut fs = fs();
+    fs.dirs.insert("/pool1/docker/nosec/sub");
+    fs.dirs.insert("/pool1/docker/nosec/data/x");
+    fs.dirs.insert("/pool1/docker/nosec/src");
+    fs.files.insert("/pool1/docker/nosec/compose.yml");
+    let env = Env::new(
+        "web",
+        "/pool1/docker/nosec",
+        &[
+            "/pool1/docker/nosec/compose.yml",
+            "/pool1/docker/nosec/.env",
+        ],
+        &["/pool1/docker", "/pool3/apps", "/pool4/apps"],
+    )
+    .secrets(&[
+        "/pool1/docker/web/secrets",
+        "/pool1/docker/db/secrets",
+        "/pool1/docker/nosec/sub/secrets",
+        "/pool4/apps/vault/secrets",
+    ]);
+    (env, fs)
+}
+
+/// [`nosec`], its sub-project `sub` holding a `secrets/`.
+fn nosec_with_sub_secrets() -> (Env, FakeFs) {
+    let (env, mut fs) = nosec();
+    fs.dirs.insert("/pool1/docker/nosec/sub/secrets");
+    fs.with_secrets.insert("/pool1/docker/nosec/sub");
+    (env, fs)
+}
+
+/// `(verdict, lift)` of each report of `paths` judged in one check and
+/// decided for `caller`: `ok:<rule>` (no lift), or the refused rule and its
+/// lift.
+fn verdict_and_lift(
+    env: &Env,
+    fs: &FakeFs,
+    paths: &[HostPath],
+    caller: &Caller,
+) -> Vec<(String, Option<String>)> {
+    let f = env.findings(fs, paths, &BTreeMap::new());
+    let d = decided(&f, caller, fs);
+    d.reports
+        .iter()
+        .map(|r| {
+            if r.allowed {
+                (format!("ok:{}", r.rule), None)
+            } else {
+                let lift = d
+                    .refusals
+                    .iter()
+                    .find(|v| v.path == r.path && v.service == r.service && v.kind == r.kind)
+                    .and_then(|v| v.lift.clone());
+                (r.rule.clone(), lift)
+            }
+        })
+        .collect()
+}
+
+/// The trusted mode admits a read-only mount of the project directory
+/// itself when it holds no `secrets/` (`ok:trusted`), where a bare tenant
+/// is refused `floor:project_dir`; every other path of the tree a bare
+/// tenant is already admitted (`project_local`), writable binds, build
+/// contexts and a nested sub-project directory included. Off by default,
+/// and an admin is unaffected.
+#[test]
+fn trusted_mode_admits_the_projects_own_tree() {
+    let (env, fs) = nosec();
+    let bare = tenant(Allowance::default());
+    let on = trusted(Allowance::default());
+    let one = |hp: HostPath| {
+        (
+            verdict_and_lift(&env, &fs, std::slice::from_ref(&hp), &bare),
+            verdict_and_lift(&env, &fs, &[hp], &on),
+        )
+    };
+    let ok = |r: &str| vec![(r.to_string(), None)];
+    let dir = HostPath::new(APP, K::VolumeBind, ".", true);
+    let (b, t) = one(dir.clone());
+    assert_eq!(
+        b,
+        [(
+            "floor:project_dir".to_string(),
+            Some("baseline".to_string())
+        )]
+    );
+    assert_eq!(t, ok("ok:trusted"));
+    for hp in [
+        HostPath::new(APP, K::VolumeBind, "./data", false),
+        HostPath::new(APP, K::VolumeBind, "./sub", false),
+        HostPath::new(APP, K::BuildContext, ".", true),
+        HostPath::new(APP, K::BuildContext, "./src", true),
+        HostPath::new(APP, K::AdditionalContext, "./data", true),
+    ] {
+        let (b, t) = one(hp.clone());
+        assert_eq!(b, ok(LOCAL), "{hp:?}");
+        assert_eq!(t, ok(LOCAL), "{hp:?}");
+    }
+    // The directory of a project holding its own `secrets/` is not lifted.
+    let web = Env::web();
+    let wfs = self::fs();
+    assert_eq!(
+        verdict_and_lift(&web, &wfs, std::slice::from_ref(&dir), &on),
+        [(
+            "floor:project_dir".to_string(),
+            Some("baseline".to_string())
+        )]
+    );
+    let f = env.findings(&fs, &[dir], &BTreeMap::new());
+    assert_eq!(render(&decided(&f, &admin(), &fs)), [ADMIN]);
+}
+
+/// The directory itself is lifted of where it lies only: what a mount of it
+/// carries is judged as ever. Read-write it covers compose's files
+/// (`writable_contains_compose_file`); with a sub-project holding a
+/// `secrets/` it contains that directory (`floor:secret_dir`). A bare
+/// tenant is refused it earlier, at `floor:project_dir`.
+#[test]
+fn trusted_mode_judges_what_a_mount_of_the_directory_carries() {
+    let on = trusted(Allowance::default());
+    let refused = |rule: &str, lift: &str| vec![(rule.to_string(), Some(lift.to_string()))];
+    let (env, fs) = nosec();
+    assert_eq!(
+        verdict_and_lift(
+            &env,
+            &fs,
+            &[HostPath::new(APP, K::VolumeBind, ".", false)],
+            &on
+        ),
+        refused(COMPOSE_FILE, "floor")
+    );
+    let (env, fs) = nosec_with_sub_secrets();
+    let dir = [HostPath::new(APP, K::VolumeBind, ".", true)];
+    assert_eq!(
+        verdict_and_lift(&env, &fs, &dir, &on),
+        refused("floor:secret_dir", "allowance:secret_mounts")
+    );
+    assert_eq!(
+        verdict_and_lift(&env, &fs, &dir, &tenant(Allowance::default())),
+        refused("floor:project_dir", "baseline")
+    );
+}
+
+/// Every floor holds in trusted mode, with the lift it has for a bare
+/// tenant: the mode changes no refusal it does not admit.
+#[test]
+fn trusted_mode_keeps_every_floor() {
+    let (env, mut fs) = nosec_with_sub_secrets();
+    fs.untrusted.insert("/pool1/docker/nosec/link");
+    /// A case: its name, its paths and each report's `(verdict, lift)`
+    /// (`""`: none).
+    type FloorCase = (
+        &'static str,
+        Vec<HostPath>,
+        Vec<(&'static str, &'static str)>,
+    );
+    let cases: Vec<FloorCase> = vec![
+        (
+            "another project's directory",
+            vec![HostPath::new(APP, K::VolumeBind, "../web", true)],
+            vec![("floor:other_project", "allowance:binds")],
+        ),
+        (
+            "inside another project's directory",
+            vec![HostPath::new(APP, K::VolumeBind, "../db/data", true)],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "another project's secrets/",
+            vec![HostPath::new(
+                APP,
+                K::EnvFile,
+                "../db/secrets/creds.env",
+                true,
+            )],
+            vec![("floor:foreign_secret", "floor")],
+        ),
+        (
+            "a nested sub-project holding a secrets/",
+            vec![HostPath::new(APP, K::VolumeBind, "./sub", true)],
+            vec![("floor:secret_dir", "allowance:secret_mounts")],
+        ),
+        (
+            "a sub-project's secrets/ bound whole",
+            vec![HostPath::new(APP, K::VolumeBind, "./sub/secrets", true)],
+            vec![("floor:secret_dir", "floor")],
+        ),
+        (
+            "a writable mount of the project's compose file",
+            vec![HostPath::new(APP, K::VolumeBind, "./compose.yml", false)],
+            vec![("floor:project_file", "floor")],
+        ),
+        (
+            "a writable mount above another mount's source",
+            vec![
+                HostPath::new(APP, K::VolumeBind, "./data", false),
+                HostPath::new(Some("db"), K::VolumeBind, "./data/x", true),
+            ],
+            vec![
+                ("writable_contains_mount", "allowance:secret_mounts"),
+                (LOCAL, ""),
+            ],
+        ),
+        (
+            "a symlink in the tree",
+            vec![HostPath::new(APP, K::VolumeBind, "./link", true)],
+            vec![("symlink", "floor")],
+        ),
+        (
+            "a host path the allowance does not list",
+            vec![HostPath::new(APP, K::VolumeBind, "/etc", true)],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "the host secret store",
+            vec![HostPath::new(APP, K::VolumeBind, "/run/secrets", true)],
+            vec![("floor:run_secrets", "baseline")],
+        ),
+        (
+            "the docker socket",
+            vec![HostPath::new(
+                APP,
+                K::VolumeBind,
+                "/var/run/docker.sock",
+                false,
+            )],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "the projects root above the tree",
+            vec![HostPath::new(APP, K::VolumeBind, "/pool1/docker", true)],
+            vec![("floor:project_dir", "allowance:secret_mounts")],
+        ),
+    ];
+    let bare = tenant(Allowance::default());
+    let on = trusted(Allowance::default());
+    for (name, paths, want) in cases {
+        let want: Vec<(String, Option<String>)> = want
+            .iter()
+            .map(|(r, l)| ((*r).to_string(), (!l.is_empty()).then(|| (*l).to_string())))
+            .collect();
+        let b = verdict_and_lift(&env, &fs, &paths, &bare);
+        let t = verdict_and_lift(&env, &fs, &paths, &on);
+        assert_eq!(t, want, "{name}");
+        assert_eq!(t, b, "{name}: trusted differs from bare");
+    }
+}
+
+/// A path the allowance lists outside the project works exactly as without
+/// the flag, and the flag never stands in for a missing entry.
+#[test]
+fn trusted_mode_leaves_the_allowance_as_it_is() {
+    let (env, fs) = nosec();
+    let paths = [
+        HostPath::new(APP, K::VolumeBind, "/pool1/media", true),
+        HostPath::new(APP, K::VolumeBind, "/srv", true),
+    ];
+    let a = allowance(binds(vec![ro("/pool1/media")]), vec![]);
+    let with = verdict_and_lift(&env, &fs, &paths, &tenant(a.clone()));
+    let on = verdict_and_lift(&env, &fs, &paths, &trusted(a));
+    assert_eq!(with, on);
+    assert_eq!(on[0], (BINDS.to_string(), None));
+    assert_eq!(
+        on[1],
+        (
+            "not_allowed".to_string(),
+            Some("allowance:binds".to_string())
+        )
     );
 }

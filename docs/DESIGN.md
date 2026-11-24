@@ -256,7 +256,17 @@ On every managed node:
   at the CLI renderer and the MCP error envelope. The envelope adds a policy
   refusal's fixes (`hints`, from `hlctrl_core::hints`, keyed on the `denied`
   rule or each `bind_denied` violation's rule) beside its fields, never in
-  place of them.
+  place of them. A **tenant**'s content refusal (`bind_denied`, or `denied`
+  rule `standards`) is annotated where the refusal is raised, with the
+  caller's role in hand (`hlctrl_core::consulted::annotate`: the file-write
+  gate, the lifecycle tools, the compose dispatch, the MCP standards check):
+  `data.allowance` holds the shape of the allowance the call carried for the
+  project (entries, per entry its service count and field names with value
+  counts, never a value), its text ends the message, and `hints` gains one
+  `allowance` entry. Each violation's `lift` (`floor`, `allowance:<field>`,
+  `baseline`, `listed`) is computed by the helper's tenant decider
+  (`hlctrl_priv::compose::decide`), which alone knows the trail. An admin's
+  errors are never annotated.
 - **Unreachable vs. helper unavailable.** A failure to reach the node or open a
   channel is an SSH error and classifies `unreachable` (a caller may skip the
   node). A channel that ends before the first response byte is
@@ -423,7 +433,8 @@ What the container holds (the standing credentials of §6.5):
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Its `approval` section decides how an admin's call is approved (§6.2), and
   its `shared` section is the set of items every tenant may use outside its
-  projects (§6.1); `require_reason` is enforced separately.
+  projects (§6.1), and its `trusted_projects` section the projects in
+  trusted mode for tenants (§6.1); `require_reason` is enforced separately.
 - **descriptions:** the server instructions and the tool and parameter
   descriptions have shipped text (`SERVER_INSTRUCTIONS`, the `#[tool]`
   attributes and parameter doc comments in `crates/hlctrl-mcp/src/main.rs`)
@@ -1230,7 +1241,17 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   services whatever image they run (CLAUDE.md, "Image Tags"). A grant's
   `compose` bind at or above a projects root is refused when the grant is
   written unless that rule sets `secret_mounts` (`secret_mounts_required`).
-  Nothing else in `hlctrl-mcp` puts an allowance into a role.
+  The allowance also carries `trusted` when the owner lists every project of
+  the call in `server.yaml` `trusted_projects` (unexpired): the project's
+  trusted (dev/test) mode, in which the helper's tenant decider admits a
+  host path of the project's own tree that only its place there kept out,
+  and nothing else (operation-safety-architecture.md §8.5, *Trusted mode*).
+  No grant field sets it; `caller_for` keeps a role whose only allowance is
+  the flag, and keeps the entry's end beside it for the refusal summary.
+  Only `role::caller_for` puts an allowance into a role: `authorize` calls it
+  for its witness, and `drift_scope` calls it once for each project a list
+  gate keeps, because a drift call has no single witness and one project's
+  allowance must not judge another's.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same
@@ -1619,8 +1640,9 @@ controller decides:
     (`ops/scrub.rs`, `Secrets`) covers logs, exec and one-shot output, compose
     run and build output, `compose.config` errors and host paths, the baseline
     view, inspect and file reads, each value also in its JSON-escaped forms.
-    Its values are the content of every file under a project's `secrets/`, the
-    values its dotenv files assign, and a container's own values of the env
+    Its values are the content of every file under a project's `secrets/` and
+    under those of its ancestor projects (beneath the same top-level
+    directory, which it may deliver from), the values its dotenv files assign, and a container's own values of the env
     names they assign. An op on a project uses that project's set; the admin's
     compose ops add, in full, every env file the compose files name in another
     directory's `secrets/`, a tenant's only what its containers hold of them. An

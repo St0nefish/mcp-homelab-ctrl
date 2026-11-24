@@ -956,6 +956,31 @@ pub fn locate_all(
     }
 }
 
+/// The ancestor projects of `own`: every project of `all` in the same root
+/// and the same top-level directory (its lock unit, [`Project::dir_name`])
+/// whose directory is a strict ancestor of `own`'s (the top-level directory
+/// itself when it is a project), each directory once. A sibling, a nested
+/// sub-project and another top-level project are none of them.
+///
+/// The one definition of the `secrets/` directories a project may deliver
+/// from besides its own: the bind check admits a delivery (`env_file`,
+/// `secrets:`, `configs:`) from the `secrets/` directly in any of these
+/// directories, and the project's scrub set reads exactly those directories
+/// and its own, strictly (`ops::scrub`, through
+/// [`crate::ops::project::ProjectResolver::resolve_ancestors`]).
+pub fn ancestors<'a>(own: &Project, all: &'a [Project]) -> Vec<&'a Project> {
+    let own_rel: Vec<&str> = own.rel.components().collect();
+    let mut seen = BTreeSet::new();
+    all.iter()
+        .filter(|p| p.root == own.root && p.dir_name == own.dir_name)
+        .filter(|p| {
+            let rel: Vec<&str> = p.rel.components().collect();
+            rel.len() < own_rel.len() && own_rel.starts_with(&rel)
+        })
+        .filter(|p| seen.insert(p.rel.as_str().to_string()))
+        .collect()
+}
+
 /// The most `.hlctrl.yaml` search starts a `not_found` names.
 const SEARCHED_SHOWN: usize = 20;
 
@@ -1159,6 +1184,19 @@ impl crate::ops::project::ProjectResolver for ComposeProjectResolver {
     fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError> {
         locate(roots, &self.programs, name).map(|p| p.dir_ref())
     }
+
+    fn resolve_ancestors(
+        &self,
+        roots: &Roots,
+        name: &ProjectName,
+    ) -> Result<(PathRef, Vec<RelPath>), HelperError> {
+        let (own, all) = locate_all(roots, &self.programs, name)?;
+        let found = ancestors(&own, &all)
+            .into_iter()
+            .map(|p| p.rel.clone())
+            .collect();
+        Ok((own.dir_ref(), found))
+    }
 }
 
 #[cfg(test)]
@@ -1229,6 +1267,53 @@ mod tests {
             from: ProjectSource::Label,
             live: false,
         }
+    }
+
+    fn project_at(root: &str, rel: &str) -> Project {
+        let name = rel.rsplit('/').next().unwrap();
+        Project {
+            name: ProjectName::parse(name).unwrap(),
+            root: RootName::parse(root).unwrap(),
+            dir_name: LockName::parse(rel.split('/').next().unwrap()).unwrap(),
+            rel: RelPath::parse(rel).unwrap(),
+            abs_dir: NormPath::parse(&format!("/{root}/{rel}")).unwrap(),
+            files: vec![RelPath::parse("compose.yml").unwrap()],
+            from: ProjectSource::Probe,
+            live: false,
+        }
+    }
+
+    /// A project's ancestors are the known projects whose directory is a
+    /// strict ancestor of its own, beneath the same root and top-level
+    /// directory, the top-level project included: never itself, a sibling,
+    /// a sub-project, a project that only shares a name prefix, another
+    /// top-level project or the same path in another root.
+    #[test]
+    fn ancestors_are_the_projects_strictly_above_in_the_same_top_level_directory() {
+        let all = vec![
+            project_at("apps", "grp"),
+            project_at("apps", "grp/mid"),
+            project_at("apps", "grp/mid/leaf"),
+            project_at("apps", "grp/mid/leaf2"),
+            project_at("apps", "grp/mid/leaf/deeper"),
+            project_at("apps", "grp/midx"),
+            project_at("apps", "grp/other"),
+            project_at("apps", "web"),
+            project_at("data", "grp"),
+            // A second claim of the same directory counts once.
+            project_at("apps", "grp"),
+        ];
+        let rels = |own: &str| -> Vec<String> {
+            ancestors(&project_at("apps", own), &all)
+                .into_iter()
+                .map(|p| p.rel.as_str().to_string())
+                .collect()
+        };
+        assert_eq!(rels("grp/mid/leaf"), ["grp", "grp/mid"]);
+        assert_eq!(rels("grp/mid"), ["grp"]);
+        assert_eq!(rels("grp/midx"), ["grp"]);
+        assert!(rels("grp").is_empty());
+        assert!(rels("web").is_empty());
     }
 
     fn claim(running: bool, created: i64, files: &[&str]) -> Claim {

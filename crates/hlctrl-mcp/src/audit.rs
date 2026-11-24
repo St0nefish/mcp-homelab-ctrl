@@ -78,6 +78,26 @@ pub enum Outcome {
     /// A list decided per item: `shown` items let through, `filtered`
     /// dropped.
     Listed { shown: usize, filtered: usize },
+    /// The call was let through and its tool then refused the content it
+    /// would deploy (`bind_denied`, or `denied` rule `standards`): `reason`
+    /// names the refusal and its rules. Not an authorization decision: it
+    /// concerns no op or target of its own ([`note_answer`]).
+    ContentRefused { reason: String },
+}
+
+/// Add to `notes` what the call's `answer` (its tool output) says beyond
+/// the authorization decisions: a content refusal
+/// ([`hlctrl_core::consulted::refusal_reason`]: `bind_denied: <rule>, ...`
+/// or `denied: standards:<rule>, ...`) becomes an [`Outcome::ContentRefused`]
+/// note. `call_tool` calls it once the tool has answered.
+pub fn note_answer(notes: &mut Vec<Noted>, answer: &Value) {
+    if let Some(reason) = hlctrl_core::consulted::refusal_reason(answer) {
+        notes.push(Noted {
+            op: String::new(),
+            target: Value::Null,
+            outcome: Outcome::ContentRefused { reason },
+        });
+    }
 }
 
 tokio::task_local! {
@@ -227,7 +247,8 @@ pub struct AuditRecord {
     pub target: Option<Value>,
     pub decision: AuditDecision,
     /// Why the call was refused; for an allowed list that dropped items,
-    /// `allow (<n> filtered)`; otherwise `None`.
+    /// `allow (<n> filtered)`; for an allowed call whose tool then refused
+    /// its content, `allow, then refused: <refusal>`; otherwise `None`.
     pub reason: Option<String>,
 }
 
@@ -321,9 +342,11 @@ impl AuditRecord {
     /// refused decision makes the row a denial, of that op on that target,
     /// with its real reason. Otherwise the row allows the ops noted, on the
     /// last target noted; when a list dropped items the reason says how
-    /// many (`allow (3 filtered)`). A call that noted nothing (one that
-    /// failed before anything was decided) carries the tool's ops and no
-    /// target.
+    /// many (`allow (3 filtered)`), and when the tool then refused the
+    /// content the call would deploy ([`Outcome::ContentRefused`]) it says
+    /// so (`allow, then refused: bind_denied: not_allowed`): the grant's
+    /// decision stays `allow`. A call that noted nothing (one that failed
+    /// before anything was decided) carries the tool's ops and no target.
     pub fn for_call(principal: &Principal, tool: &str, notes: &[Noted]) -> Self {
         let base = Self::base(principal, tool);
         if let Some((denied, reason)) = notes.iter().find_map(|n| match &n.outcome {
@@ -338,26 +361,43 @@ impl AuditRecord {
                 ..base
             };
         }
-        let Some(last) = notes.last() else {
-            return base;
+        let refused = notes.iter().find_map(|n| match &n.outcome {
+            Outcome::ContentRefused { reason } => Some(reason.as_str()),
+            _ => None,
+        });
+        let decided: Vec<&Noted> = notes
+            .iter()
+            .filter(|n| !matches!(n.outcome, Outcome::ContentRefused { .. }))
+            .collect();
+        let refused_reason = |prefix: &str| refused.map(|r| format!("{prefix}, then refused: {r}"));
+        let Some(last) = decided.last() else {
+            return Self {
+                reason: refused_reason("allow"),
+                ..base
+            };
         };
         let mut ops: Vec<&str> = Vec::new();
-        for n in notes {
+        for n in &decided {
             if !ops.contains(&n.op.as_str()) {
                 ops.push(&n.op);
             }
         }
-        let filtered: usize = notes
+        let filtered: usize = decided
             .iter()
             .map(|n| match n.outcome {
                 Outcome::Listed { filtered, .. } => filtered,
                 _ => 0,
             })
             .sum();
+        let allow = if filtered > 0 {
+            format!("allow ({filtered} filtered)")
+        } else {
+            "allow".to_string()
+        };
         Self {
             op: Some(ops.join(",")),
             target: Some(last.target.clone()),
-            reason: (filtered > 0).then(|| format!("allow ({filtered} filtered)")),
+            reason: refused_reason(&allow).or((filtered > 0).then_some(allow)),
             ..base
         }
     }
@@ -1461,6 +1501,53 @@ mod tests {
         assert_eq!(r.target, Some(json!({"type": "list"})));
         let r = AuditRecord::for_call(&g, "homelab_which", &[listed(2, 0)]);
         assert_eq!(r.reason, None);
+    }
+
+    /// A call let through whose tool then refused its content keeps the
+    /// grant's `allow`, its op and target, and says what refused it; any
+    /// other answer adds no note.
+    #[test]
+    fn a_content_refusal_after_an_allow_is_its_rows_reason() {
+        let g = grant();
+        let t = json!({"type": "path", "node": "box4", "path": "/srv/app/compose.yaml"});
+        let mut notes = vec![Noted {
+            op: "file.edit".into(),
+            target: t.clone(),
+            outcome: Outcome::Allowed,
+        }];
+        note_answer(&mut notes, &json!({"ok": true}));
+        assert_eq!(notes.len(), 1);
+        let refusal = json!({
+            "error": "helper",
+            "kind": "bind_denied",
+            "data": {"violations": [
+                {"kind": "bind", "path": "/x", "rule": "not_allowed"},
+                {"kind": "bind", "path": "/y", "rule": "floor:foreign_secret"},
+            ]},
+        });
+        note_answer(&mut notes, &refusal);
+        let r = AuditRecord::for_call(&g, "homelab_file_edit", &notes);
+        assert_eq!(r.decision, AuditDecision::Allow);
+        assert_eq!(r.op.as_deref(), Some("file.edit"));
+        assert_eq!(r.target, Some(t));
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("allow, then refused: bind_denied: not_allowed, floor:foreign_secret")
+        );
+        // A grant denial still wins.
+        notes.insert(
+            0,
+            Noted {
+                op: "file.edit".into(),
+                target: json!({}),
+                outcome: Outcome::Denied {
+                    reason: "forbidden_by_grant".into(),
+                },
+            },
+        );
+        let r = AuditRecord::for_call(&g, "homelab_file_edit", &notes);
+        assert_eq!(r.decision, AuditDecision::Deny);
+        assert_eq!(r.reason.as_deref(), Some("forbidden_by_grant"));
     }
 
     #[test]

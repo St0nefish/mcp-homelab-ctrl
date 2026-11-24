@@ -1586,6 +1586,36 @@ mod tests {
         assert_eq!(body["hints_note"], crate::hints::POLICY_NOTE);
     }
 
+    /// A tenant's `bind_denied`, annotated with what its call consulted,
+    /// keeps each violation's `lift`, carries `data.allowance` and ends its
+    /// hints with the one that points at it.
+    #[test]
+    fn a_tenant_bind_denied_envelope_carries_lift_and_allowance() {
+        let mut e = bind_denied(&["floor:foreign_secret", "not_allowed"]);
+        if let HlError::Helper { error, .. } = &mut e {
+            error.data["violations"][0]["lift"] = json!("floor");
+            error.data["violations"][1]["lift"] = json!("allowance:binds");
+        }
+        crate::consulted::annotate(
+            &mut e,
+            &crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+            "box4",
+            "app",
+        );
+        let body = envelope(&e);
+        assert_eq!(body["data"]["violations"][0]["lift"], "floor");
+        assert_eq!(body["data"]["violations"][1]["lift"], "allowance:binds");
+        assert_eq!(body["data"]["allowance"]["entries"], json!([]));
+        let rules: Vec<&str> = body["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["rule"].as_str().unwrap())
+            .collect();
+        assert_eq!(rules, ["floor:foreign_secret", "not_allowed", "allowance"]);
+        assert_eq!(body["hints_note"], crate::hints::POLICY_NOTE);
+    }
+
     #[test]
     fn denied_secret_dir_carries_its_hint_beside_its_rule_and_data() {
         let mut data = ErrorData::new();

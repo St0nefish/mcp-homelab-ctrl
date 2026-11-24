@@ -309,6 +309,7 @@ fn secret_mounts_widen_only_their_own_entrys_binds() {
             Origin::Bind {
                 hp,
                 resolved: Some((p.clone(), p)),
+                own_tree: false,
             },
         )
     };
@@ -480,5 +481,434 @@ fn a_baseline_bind_admits_a_narrower_mount() {
     assert_eq!(
         verdicts_with(&f(true), &t, &web_baseline(&[bind(false)])),
         ["/srv/media:not_allowed"]
+    );
+}
+
+/// A host-path entry of service `web` (resolved to `path` both ways), with
+/// `trail` and the wide trail `wide`.
+fn mount(
+    kind: HostPathKind,
+    path: &str,
+    read_only: bool,
+    trail: Vec<Class>,
+    wide: Option<Vec<Class>>,
+) -> Judged {
+    mount_in(kind, path, read_only, trail, wide, false)
+}
+
+/// [`mount`], `own_tree` saying whether the judge placed it in the
+/// project's own tree.
+fn mount_in(
+    kind: HostPathKind,
+    path: &str,
+    read_only: bool,
+    trail: Vec<Class>,
+    wide: Option<Vec<Class>>,
+    own_tree: bool,
+) -> Judged {
+    use crate::compose::extract::HostPath;
+    use crate::path::NormPath;
+    let hp = HostPath {
+        service: Some("web".into()),
+        kind,
+        path: path.into(),
+        base: None,
+        read_only,
+        raw: false,
+        optional: false,
+        interp: None,
+    };
+    let p = NormPath::parse(path).unwrap();
+    Judged::with_trail(
+        Some("web".into()),
+        kind,
+        path.into(),
+        read_only,
+        trail,
+        wide,
+        Origin::Bind {
+            hp,
+            resolved: Some((p.clone(), p)),
+            own_tree,
+        },
+    )
+}
+
+/// A trusted tenant ([`Allowance::trusted`]) holding `all`.
+fn trusted(all: AllowanceFields) -> Caller {
+    tenant_with(Allowance {
+        trusted: true,
+        ..Allowance::from_parts(all, [])
+    })
+}
+
+/// The trusted mode lifts the tree-placement rules on a host path the
+/// judge placed in the project's own tree (`ok:trusted`), and nothing else:
+/// not the same rules on a path outside it, not a secret check, a rule 8
+/// finding, another project's directory or a `Strict` one on an in-tree
+/// path, and no item that names no path. Each refusal keeps the lift it has without the flag.
+#[test]
+fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
+    let bind = |rw| Item::Bind {
+        source: "/srv/app".into(),
+        rw,
+    };
+    // Each entry its own path: reports keep one per (service, kind, path).
+    let own = |path: &str, trail: Vec<Class>| {
+        mount_in(HostPathKind::VolumeBind, path, true, trail, None, true)
+    };
+    let findings = Findings::new(vec![
+        // A mount of the directory itself: what the flag lifts.
+        own(
+            "/srv/app",
+            vec![
+                Class::out_of_scope(bind(false), Fixed::ProjectDir),
+                Class::out_of_scope(bind(false), Fixed::NotAllowed),
+            ],
+        ),
+        // The same rules on a path outside the tree.
+        mount(
+            HostPathKind::VolumeBind,
+            "/etc",
+            true,
+            vec![Class::out_of_scope(
+                Item::Bind {
+                    source: "/etc".into(),
+                    rw: false,
+                },
+                Fixed::NotAllowed,
+            )],
+            None,
+        ),
+        // In the tree, but what else it carries is a floor.
+        own(
+            "/srv/app/a",
+            vec![
+                Class::out_of_scope(bind(false), Fixed::ProjectDir),
+                Class::out_of_scope(bind(false), Fixed::SecretDir),
+            ],
+        ),
+        own(
+            "/srv/app/b",
+            vec![
+                Class::out_of_scope(bind(true), Fixed::ProjectDir),
+                Class::out_of_scope(bind(true), Fixed::WritableContainsComposeFile),
+            ],
+        ),
+        own("/srv/app/link", vec![Class::Strict(Fixed::Symlink.into())]),
+        own(
+            "/srv/app/run",
+            vec![Class::out_of_scope(
+                bind(false),
+                BindRule::Floor(crate::floor::FloorRule::RunSecrets),
+            )],
+        ),
+        // Another project's directory, wherever the judge places it.
+        own(
+            "/srv/app/other",
+            vec![Class::out_of_scope(bind(false), Fixed::OtherProject)],
+        ),
+        // Items that name no path.
+        entry(
+            "privileged",
+            vec![Class::out_of_scope(Item::Privileged, Fixed::CapPrivileged)],
+        ),
+        entry(
+            "cap_add:SYS_ADMIN",
+            vec![Class::out_of_scope(
+                Item::Cap {
+                    name: "SYS_ADMIN".into(),
+                },
+                Fixed::CapAdd,
+            )],
+        ),
+        entry("network:lan", vec![net("lan")]),
+    ]);
+    let on = trusted(AllowanceFields::default());
+    let off = tenant(AllowanceFields::default());
+    let got = |c: &Caller| -> Vec<String> {
+        verdicts(&findings, c).into_iter().map(|(_, v)| v).collect()
+    };
+    assert_eq!(
+        got(&on),
+        [
+            "ok:trusted",
+            "not_allowed",
+            "floor:secret_dir",
+            "writable_contains_compose_file",
+            "symlink",
+            "floor:run_secrets",
+            "floor:other_project",
+            "capability:privileged",
+            "capability:cap_add",
+            "unowned_network",
+        ]
+    );
+    // Off by default: the first is refused, the rest as with the flag.
+    let mut want_off = got(&on);
+    want_off[0] = "floor:project_dir".into();
+    // The directory's second mount is refused at its first rule without
+    // the flag.
+    want_off[2] = "floor:project_dir".into();
+    want_off[3] = "floor:project_dir".into();
+    assert_eq!(got(&off), want_off);
+    // Every refusal the flag leaves standing keeps its lift; the floors say
+    // `floor`.
+    let l = lifts(&findings, &on);
+    assert_eq!(
+        l,
+        lifted(&[
+            ("not_allowed", "allowance:binds"),
+            ("floor:secret_dir", "floor"),
+            ("writable_contains_compose_file", "floor"),
+            ("symlink", "floor"),
+            ("floor:run_secrets", "baseline"),
+            ("floor:other_project", "allowance:binds"),
+            ("capability:privileged", "allowance:privileged"),
+            ("capability:cap_add", "allowance:cap_add"),
+            ("unowned_network", "allowance:networks"),
+        ])
+    );
+    // A field the allowance holds still admits under its own name.
+    let with_net = trusted(AllowanceFields {
+        networks: vec![NetworkName::parse("lan").unwrap()],
+        ..AllowanceFields::default()
+    });
+    assert_eq!(
+        verdicts(&findings, &with_net).last().unwrap().1,
+        "ok:allowance:networks"
+    );
+    // An admin is admitted every one of them, with or without the flag.
+    assert!(
+        verdicts(&findings, &admin())
+            .iter()
+            .all(|(_, v)| v == "ok:admin")
+    );
+}
+
+/// The rule and `lift` of each refusal of `findings` decided for `caller`,
+/// with no baseline.
+fn lifts(findings: &Findings, caller: &Caller) -> Vec<(String, Option<String>)> {
+    decide(findings, caller, &Baseline::empty(), &RealHostFs)
+        .refusals
+        .into_iter()
+        .map(|v| (v.rule, v.lift))
+        .collect()
+}
+
+fn lifted(pairs: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    pairs
+        .iter()
+        .map(|(r, l)| ((*r).to_string(), Some((*l).to_string())))
+        .collect()
+}
+
+/// A tenant's refusal says what would lift it: `floor` for a Keep or Strict
+/// finding, `allowance:<field>` for an item a field names, whatever the
+/// allowance lists. An admin's refusal carries none.
+#[test]
+fn a_tenant_refusal_is_floor_or_names_the_allowance_field() {
+    assert_eq!(
+        lifts(&mixed(), &tenant(AllowanceFields::default())),
+        lifted(&[
+            ("io", "floor"),
+            ("symlink", "floor"),
+            ("unowned_network", "allowance:networks"),
+            ("capability:privileged", "allowance:privileged"),
+        ])
+    );
+    assert_eq!(lifts(&mixed(), &admin()), [("io".to_string(), None)]);
+}
+
+/// A host path: a bind is `allowance:binds`, a device `allowance:devices`,
+/// a read-only mount of docker's image state `allowance:bind_classes`; the
+/// host's `/run/secrets` only the baseline lifts; a writable mount of the
+/// project's compose file nothing does.
+#[test]
+fn a_host_path_refusal_names_what_would_lift_it() {
+    use crate::floor::FloorRule;
+    let bind = |p: &str, rw| Item::Bind {
+        source: p.into(),
+        rw,
+    };
+    let media = "/srv/media";
+    let state = "/var/lib/docker/system/image/x";
+    let f = Findings::new(vec![
+        mount(
+            HostPathKind::VolumeBind,
+            media,
+            true,
+            vec![Class::out_of_scope(bind(media, false), Fixed::NotAllowed)],
+            None,
+        ),
+        mount(
+            HostPathKind::Device,
+            "/dev/dri",
+            false,
+            vec![Class::out_of_scope(
+                bind("/dev/dri", true),
+                Fixed::NotAllowed,
+            )],
+            None,
+        ),
+        mount(
+            HostPathKind::VolumeBind,
+            state,
+            true,
+            vec![Class::out_of_scope(
+                bind(state, false),
+                BindRule::Floor(FloorRule::DockerSystem),
+            )],
+            None,
+        ),
+        mount(
+            HostPathKind::VolumeBind,
+            "/run/secrets",
+            true,
+            vec![Class::out_of_scope(
+                bind("/run/secrets", false),
+                BindRule::Floor(FloorRule::RunSecrets),
+            )],
+            None,
+        ),
+        mount(
+            HostPathKind::VolumeBind,
+            "/srv/app/compose.yaml",
+            false,
+            vec![Class::out_of_scope(
+                bind("/srv/app/compose.yaml", true),
+                Fixed::ProjectFile,
+            )],
+            None,
+        ),
+    ]);
+    assert_eq!(
+        lifts(&f, &tenant(AllowanceFields::default())),
+        lifted(&[
+            ("not_allowed", "allowance:binds"),
+            ("not_allowed", "allowance:devices"),
+            ("floor:docker_system", "allowance:bind_classes"),
+            ("floor:run_secrets", "baseline"),
+            ("floor:project_file", "floor"),
+        ])
+    );
+}
+
+/// A secret check on a mount with a wide trail is lifted by `secret_mounts`
+/// on the entry whose `binds` admits it, whether or not `binds` already
+/// lists the path; an entry of another service granting both says
+/// `listed`; with no wide trail it is `floor`.
+#[test]
+fn a_secret_check_is_secret_mounts_listed_or_floor() {
+    use crate::proto::role::{AbsPath, BindGrant};
+    let pool = "/srv/pool";
+    let bind = || Item::Bind {
+        source: pool.into(),
+        rw: false,
+    };
+    let secret = |wide| {
+        Findings::new(vec![mount(
+            HostPathKind::VolumeBind,
+            pool,
+            true,
+            vec![Class::out_of_scope(bind(), Fixed::SecretDir)],
+            wide,
+        )])
+    };
+    let wide = || Some(vec![Class::out_of_scope(bind(), Fixed::NotAllowed)]);
+    let none = tenant(AllowanceFields::default());
+    assert_eq!(
+        lifts(&secret(wide()), &none),
+        lifted(&[("floor:secret_dir", "allowance:secret_mounts")])
+    );
+    let binds = || {
+        vec![BindGrant {
+            source: AbsPath::parse(pool).unwrap(),
+            mode: Mode::Ro,
+        }]
+    };
+    let listing = tenant(AllowanceFields {
+        binds: binds(),
+        ..AllowanceFields::default()
+    });
+    assert_eq!(
+        lifts(&secret(wide()), &listing),
+        lifted(&[("floor:secret_dir", "allowance:secret_mounts")])
+    );
+    let for_db = tenant_with(Allowance::from_parts(
+        AllowanceFields::default(),
+        BTreeMap::from([(
+            ServiceName::parse("db").unwrap(),
+            AllowanceFields {
+                binds: binds(),
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+        )]),
+    ));
+    assert_eq!(
+        lifts(&secret(wide()), &for_db),
+        lifted(&[("floor:secret_dir", "listed")])
+    );
+    assert_eq!(
+        lifts(&secret(None), &none),
+        lifted(&[("floor:secret_dir", "floor")])
+    );
+}
+
+/// An item an entry of the role lists under the field that would admit it,
+/// for another service, is `listed`; the same item listed nowhere names the
+/// field.
+#[test]
+fn an_item_listed_for_another_service_is_listed() {
+    let lan = || Findings::new(vec![entry("network:lan", vec![net("lan")])]);
+    let for_db = tenant_with(Allowance::from_parts(
+        AllowanceFields::default(),
+        BTreeMap::from([(
+            ServiceName::parse("db").unwrap(),
+            AllowanceFields {
+                networks: vec![NetworkName::parse("lan").unwrap()],
+                ..AllowanceFields::default()
+            },
+        )]),
+    ));
+    assert_eq!(
+        lifts(&lan(), &for_db),
+        lifted(&[("unowned_network", "listed")])
+    );
+    assert_eq!(
+        lifts(&lan(), &tenant(AllowanceFields::default())),
+        lifted(&[("unowned_network", "allowance:networks")])
+    );
+}
+
+/// An item no allowance field names (an unknown key, another container's
+/// mounts) only the baseline lifts.
+#[test]
+fn an_item_no_field_names_is_lifted_by_the_baseline_only() {
+    let f = Findings::new(vec![
+        entry(
+            "x-key",
+            vec![Class::out_of_scope(
+                Item::UnknownKey {
+                    path: "x-key".into(),
+                    value: "1".into(),
+                },
+                Fixed::UnjudgedKey,
+            )],
+        ),
+        entry(
+            "container:other",
+            vec![Class::out_of_scope(
+                Item::ContainerRef {
+                    name: "other".into(),
+                },
+                Fixed::ContainerRef,
+            )],
+        ),
+    ]);
+    assert_eq!(
+        lifts(&f, &tenant(AllowanceFields::default())),
+        lifted(&[("unjudged_key", "baseline"), ("container_ref", "baseline")])
     );
 }

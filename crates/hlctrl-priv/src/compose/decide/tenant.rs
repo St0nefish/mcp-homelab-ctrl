@@ -24,9 +24,9 @@
 //!   `env_file`), is refused whatever the tenant holds, its baseline
 //!   included: a container that rewrites one changes what compose runs after
 //!   the check judged the file ([`strict_for_tenant`]);
-//! - the baseline never admits a path that reaches another project's
-//!   `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,
-//!   `floor:scan_limit`) or a writable mount above another mount's source
+//! - the baseline never admits a path that reaches a `secrets/` the project
+//!   may not deliver from (`floor:secret_dir`, `floor:foreign_secret`: any
+//!   but its own and its ancestor projects'; `floor:scan_limit`) or a writable mount above another mount's source
 //!   (`writable_contains_mount`); only `secret_mounts`, through the wide
 //!   trail, gets past them ([`strict_for_tenant`]);
 //! - nor is the host's `/run/secrets` (`floor:run_secrets`): only the
@@ -38,8 +38,19 @@
 //!   items whatever image the service runs: no rule here reads the image
 //!   (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
+//! - a trusted project's tenant (the allowance's `trusted`, which only the
+//!   owner sets, in the controller's `server.yaml`) is also admitted a host
+//!   path of the project's own directory tree that only its place kept out
+//!   ([`trusted_rule`]; the tree is [`Origin::Bind`]'s `own_tree`). Nothing
+//!   else changes for it: every floor and secret check above holds, and an
+//!   item that names no path (a capability, a device, a network) still needs
+//!   its allowance field.
+//!
 //! What the allowance admits reports `allowance:<field>`; what the baseline
-//! admits, `baseline`.
+//! admits, `baseline`; what the trusted mode admits, `trusted`.
+//!
+//! A refused finding carries its [`Lift`]: what, if anything, would lift
+//! it for this tenant (the `lift` of its `bind_denied` violation).
 
 use crate::baseline::Baseline;
 use crate::baseline::item::Item;
@@ -57,10 +68,25 @@ use super::super::bind::entry_matches;
 use super::super::extract::HostPath;
 use super::super::hostfs::HostFs;
 use super::super::judge::{Class, Judged, Origin};
-use super::{Decided, Refused, Verdict};
+use super::{Decided, Lift, Refused, Verdict};
 
 /// The rule a baseline item reports.
 pub const BASELINE: &str = "baseline";
+
+/// The rule a path the trusted mode admits reports.
+pub const TRUSTED: &str = "trusted";
+
+/// The rules the trusted mode lifts on a host path of the project's own
+/// tree: those that refuse it for where it lies alone. That is a mount of
+/// the project directory itself (`floor:project_dir`, and the `not_allowed`
+/// rule 7 ends it at, as it is not strictly beneath the directory). Every
+/// other rule holds: another project's directory or file
+/// (`floor:other_project`), the secret checks, a writable mount over a file
+/// compose reads or above another mount's source, the floor paths, `Strict`
+/// and `Keep` findings.
+fn trusted_rule(rule: &BindRule) -> bool {
+    matches!(rule, BindRule::Fixed(Fixed::ProjectDir | Fixed::NotAllowed))
+}
 
 /// Every entry decided for `t`. `rest` holds no entry a `Keep` finding
 /// stands on.
@@ -81,6 +107,18 @@ pub(super) fn decide<'f>(
 /// What lifts one out-of-scope finding of an entry: the allowance field
 /// that admits its item, given the rule that names it.
 type Admit<'a> = Box<dyn Fn(&BindRule, &Item) -> Option<&'static str> + 'a>;
+
+/// What would lift one refused finding of an entry ([`Lift`]), given the
+/// rule that names it and its item.
+type Lifts<'a> = Box<dyn Fn(&BindRule, &Item) -> Lift + 'a>;
+
+/// How one entry is walked: its trail, what lifts each out-of-scope finding
+/// on it, and what would lift a refused one.
+struct Admitter<'a> {
+    trail: &'a [Class],
+    admit: Admit<'a>,
+    lifts: Lifts<'a>,
+}
 
 /// The allowance field of `t` that admits `item` (named by `rule`) on entry
 /// `j`, as the tenant decider lifts it, without the baseline; `None` when none does. What a report's item status reads.
@@ -174,11 +212,24 @@ impl Tenant<'_> {
         fields_of(self.role, service)
     }
 
+    /// Every allowance entry of the role, whatever services it applies to:
+    /// what a refusal's `listed` is judged against.
+    fn all(&self) -> Fields<'_> {
+        Fields(
+            self.role
+                .allowance()
+                .entries
+                .iter()
+                .map(|e| &e.fields)
+                .collect(),
+        )
+    }
+
     /// Walked with every allowance entry that applies to the service.
     fn verdict(&self, j: &Judged) -> Verdict {
         let fields = self.fields(j.service.as_deref());
-        let (trail, admit) = self.admitter(j, &fields);
-        self.walk(j, trail, admit)
+        let a = self.admitter(j, &fields);
+        self.walk(j, &a)
     }
 
     /// The allowance field that admits `item` (named by `rule`) on entry
@@ -186,18 +237,32 @@ impl Tenant<'_> {
     /// For the report's item statuses: the baseline is not consulted.
     fn field_for(&self, j: &Judged, rule: &BindRule, item: &Item) -> Option<&'static str> {
         let fields = self.fields(j.service.as_deref());
-        let (_, admit) = self.admitter(j, &fields);
-        admit(rule, item)
+        (self.admitter(j, &fields).admit)(rule, item)
     }
 
     /// The trail `j` is walked by and what lifts each out-of-scope finding
     /// on it: for a host path, the wide trail for a mount one entry admits
     /// by its own `binds` with `secret_mounts` set, and what admits the path;
     /// for anything else, its trail and the field that admits the item.
-    fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> (&'s [Class], Admit<'s>) {
+    fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> Admitter<'s> {
         match j.origin() {
-            Origin::Bind { hp, resolved } => self.bind(j, fields, hp, resolved.as_ref()),
-            Origin::Content | Origin::Fixed => (j.trail(), Box::new(|_, item| fields.admits(item))),
+            Origin::Bind { hp, resolved, .. } => self.bind(j, fields, hp, resolved.as_ref()),
+            Origin::Content | Origin::Fixed => Admitter {
+                trail: j.trail(),
+                admit: Box::new(|_, item| fields.admits(item)),
+                lifts: Box::new(|rule, item| {
+                    if strict_for_tenant(rule) {
+                        return Lift::Floor;
+                    }
+                    match field_named(item) {
+                        // The field an entry of the role lists it under, for
+                        // another service or none.
+                        Some(f) if self.all().admits(item) == Some(f) => Lift::Listed,
+                        Some(f) => Lift::Allowance(f),
+                        None => Lift::Baseline,
+                    }
+                }),
+            },
         }
     }
 
@@ -210,10 +275,21 @@ impl Tenant<'_> {
         fields: &'s Fields<'s>,
         hp: &'s HostPath,
         resolved: Option<&'s (NormPath, NormPath)>,
-    ) -> (&'s [Class], Admit<'s>) {
+    ) -> Admitter<'s> {
         let Some((lex, real)) = resolved else {
-            // Phase A ended the path: nothing resolved to admit.
-            return (j.trail(), Box::new(|_, _| None));
+            // Phase A ended the path: nothing resolved to admit, and no
+            // field to name that would.
+            return Admitter {
+                trail: j.trail(),
+                admit: Box::new(|_, _| None),
+                lifts: Box::new(|rule, _| {
+                    if strict_for_tenant(rule) {
+                        Lift::Floor
+                    } else {
+                        Lift::Baseline
+                    }
+                }),
+            };
         };
         let path = fields.admits_path(hp, lex, real, self.fs);
         let mount = hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.service.is_some();
@@ -224,11 +300,61 @@ impl Tenant<'_> {
             (true, Some(wide)) => wide,
             _ => j.trail(),
         };
-        let state = mount
-            && hp.read_only
-            && is_docker_state_path(lex)
-            && is_docker_state_path(real)
-            && fields.has_class(BindClassName::DockerState);
+        // A read-only mount of docker's image or container state: what the
+        // docker-state class admits, whether or not an entry holds it.
+        let state_path =
+            mount && hp.read_only && is_docker_state_path(lex) && is_docker_state_path(real);
+        let state = state_path && fields.has_class(BindClassName::DockerState);
+        // A secret-mount candidate's wide trail: a rule refused on the trail
+        // and absent from the wide one is what `binds` with `secret_mounts`,
+        // in one entry, gets past.
+        let wide = if mount { j.wide() } else { None };
+        let fs = self.fs;
+        let lifts: Lifts<'s> = Box::new(move |rule, item| {
+            let field = if let Some(wide) = wide
+                && !wide.iter().any(|c| class_rule(c) == Some(rule))
+            {
+                "secret_mounts"
+            } else if strict_for_tenant(rule) {
+                return Lift::Floor;
+            } else {
+                match (rule, item) {
+                    (BindRule::Floor(FloorRule::DockerSystem), Item::Bind { .. }) if state_path => {
+                        "bind_classes"
+                    }
+                    (r, _) if never_by_item(r) => return Lift::Baseline,
+                    (
+                        _,
+                        Item::ContainerRef { .. }
+                        | Item::ForeignSecret { .. }
+                        | Item::Include { .. }
+                        | Item::SocketProxy { .. },
+                    ) => return Lift::Baseline,
+                    (_, Item::Bind { .. }) if hp.kind == HostPathKind::Device => "devices",
+                    (_, Item::Bind { .. }) => "binds",
+                    (_, other) => match field_named(other) {
+                        Some(f) => f,
+                        None => return Lift::Baseline,
+                    },
+                }
+            };
+            // An entry of the role lists the item under that very field,
+            // for another service or none: a mismatch, not a missing grant.
+            let all = self.all();
+            let listed = match field {
+                "secret_mounts" => all.secret_bind(hp, lex, real, fs),
+                "bind_classes" if state_path => all.has_class(BindClassName::DockerState),
+                "binds" | "devices" | "bind_classes" => {
+                    all.admits_path(hp, lex, real, fs) == Some(field)
+                }
+                f => all.admits(item) == Some(f),
+            };
+            if listed {
+                Lift::Listed
+            } else {
+                Lift::Allowance(field)
+            }
+        });
         let admit: Admit<'s> = Box::new(move |rule, item| match (rule, item) {
             (BindRule::Floor(FloorRule::DockerSystem), Item::Bind { .. }) => {
                 state.then_some("bind_classes")
@@ -248,40 +374,58 @@ impl Tenant<'_> {
             (_, Item::Bind { .. }) if state => Some("bind_classes"),
             _ => path,
         });
-        (trail, admit)
+        Admitter {
+            trail,
+            admit,
+            lifts,
+        }
     }
 
-    /// Walk `trail`: `Keep` and `Strict` refuse, and so does an `OutOfScope`
-    /// finding [`strict_for_tenant`] names; any other is lifted by the
-    /// baseline, or by `admit` (the allowance field that admits
-    /// its item), else refused; the verdict is the first allowance field
-    /// used, else the baseline, else the last `InScope` rule.
-    fn walk(
-        &self,
-        j: &Judged,
-        trail: &[Class],
-        admit: impl Fn(&BindRule, &Item) -> Option<&'static str>,
-    ) -> Verdict {
+    /// Whether the trusted mode lifts `rule` on `j`: the role carries the
+    /// flag, `j` is a host path of the project's own tree
+    /// ([`Origin::Bind`]'s `own_tree`) and `rule` is one [`trusted_rule`]
+    /// names.
+    fn trusted_lifts(&self, j: &Judged, rule: &BindRule) -> bool {
+        self.role.allowance().trusted
+            && matches!(j.origin(), Origin::Bind { own_tree: true, .. })
+            && trusted_rule(rule)
+    }
+
+    /// Walk the admitter's trail: `Keep` and `Strict` refuse, and so does an
+    /// `OutOfScope` finding [`strict_for_tenant`] names; any other is lifted
+    /// by the baseline, or by `admit` (the allowance field that admits its
+    /// item), or by the trusted mode ([`Self::trusted_lifts`]), else
+    /// refused; the verdict is the first allowance field used, else the
+    /// baseline, else [`TRUSTED`], else the last `InScope` rule. A refusal
+    /// carries what would lift it (`lifts`; `floor` for `Keep` and
+    /// `Strict`).
+    fn walk(&self, j: &Judged, a: &Admitter<'_>) -> Verdict {
         let mut by_allowance: Option<&'static str> = None;
         let mut by_baseline = false;
+        let mut by_trusted = false;
         let mut in_scope: Option<String> = None;
-        for c in trail {
+        for c in a.trail {
             match c {
-                Class::Keep(r) | Class::Strict(r) => return Err(Refused::rule(r.clone())),
+                Class::Keep(r) | Class::Strict(r) => {
+                    return Err(Refused::rule(r.clone()).lifted(Lift::Floor));
+                }
                 Class::InScope(r) => in_scope = Some(r.clone()),
                 Class::OutOfScope { item, rule } => {
+                    let refused =
+                        || Refused::item(rule.clone(), item).lifted((a.lifts)(rule, item));
                     if strict_for_tenant(rule) {
-                        return Err(Refused::item(rule.clone(), item));
+                        return Err(refused());
                     }
                     if self.baseline.admits(j.service.as_deref(), item) {
                         by_baseline = true;
                         continue;
                     }
-                    match admit(rule, item) {
+                    match (a.admit)(rule, item) {
                         Some(field) => {
                             by_allowance.get_or_insert(field);
                         }
-                        None => return Err(Refused::item(rule.clone(), item)),
+                        None if self.trusted_lifts(j, rule) => by_trusted = true,
+                        None => return Err(refused()),
                     }
                 }
             }
@@ -291,6 +435,9 @@ impl Tenant<'_> {
         }
         if by_baseline {
             return Ok(BASELINE.to_string());
+        }
+        if by_trusted {
+            return Ok(TRUSTED.to_string());
         }
         Ok(in_scope.unwrap_or_else(|| Fixed::NotAllowed.id().to_string()))
     }
@@ -431,6 +578,58 @@ impl Fields<'_> {
             | Item::Include { .. }
             | Item::TopLevel { .. } => None,
         }
+    }
+}
+
+/// The allowance field that names items of `item`'s kind, whatever any
+/// allowance lists: what the owner would add to admit it. `None` for an
+/// item no field names (only the baseline holds those). A host path's field
+/// is [`Tenant::bind`]'s to say.
+fn field_named(item: &Item) -> Option<&'static str> {
+    Some(match item {
+        Item::Network { .. } => "networks",
+        Item::Volume { .. } => "volumes",
+        Item::Privileged => "privileged",
+        Item::Cap { .. } => "cap_add",
+        Item::GroupAdd { .. } => "group_add",
+        Item::HostNetwork { .. } => "host_network",
+        Item::Namespace { .. } => "host_namespaces",
+        Item::SecurityOpt { .. } => "security_opt",
+        Item::DeviceCgroupRule { .. } => "device_cgroup_rules",
+        Item::Gpu { .. } => "gpu",
+        Item::Device { .. } => "devices",
+        Item::Annotation { .. } => "annotations",
+        Item::LogDriver { .. } => "log_drivers",
+        Item::Oom { .. } => "oom",
+        Item::VolumeDef {
+            driver, fs_type, ..
+        } => {
+            let local = driver.as_deref().is_none_or(|d| d == "local");
+            let kind = fs_type.as_deref().and_then(volume_driver);
+            return (local && kind.is_some()).then_some("volume_drivers");
+        }
+        Item::NetworkDef { driver, .. } => {
+            return driver
+                .as_deref()
+                .and_then(network_driver)
+                .map(|_| "network_drivers");
+        }
+        Item::Bind { .. }
+        | Item::BuildContext { .. }
+        | Item::ContainerRef { .. }
+        | Item::ForeignSecret { .. }
+        | Item::SocketProxy { .. }
+        | Item::UnknownKey { .. }
+        | Item::Include { .. }
+        | Item::TopLevel { .. } => return None,
+    })
+}
+
+/// The rule a finding names; `None` for an `InScope` one.
+fn class_rule(c: &Class) -> Option<&BindRule> {
+    match c {
+        Class::Keep(r) | Class::Strict(r) | Class::OutOfScope { rule: r, .. } => Some(r),
+        Class::InScope(_) => None,
     }
 }
 
