@@ -226,10 +226,12 @@ smoke_mcp() {
     --data "$discover"
   [[ "$code" == "200" ]] ||
     fail "POST /mcp server/discover with the token returned ${code}, expected 200: $(head -c 500 "$body")"
-  grep -q '"result"' "$body" ||
-    fail "POST /mcp server/discover carried no result: $(head -c 500 "$body")"
-  ! grep -q '"error"' "$body" ||
-    fail "POST /mcp server/discover returned an error: $(head -c 500 "$body")"
+  # The answer is a JSON body or one SSE `data:` event.
+  local message
+  message=$(sed -n 's/^data: *//p' "$body" | tail -n 1)
+  [[ -n "$message" ]] || message=$(<"$body")
+  jq -e '(.result | type == "object") and (has("error") | not)' <<<"$message" >/dev/null ||
+    fail "POST /mcp server/discover carried no result, or an error: $(head -c 500 "$body")"
   echo "ok: POST /mcp server/discover (2026-07-28) with the token -> 200, a result"
 }
 

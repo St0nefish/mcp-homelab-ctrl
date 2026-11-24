@@ -56,9 +56,10 @@ enum Target {
 
 impl Target {
     /// Whether it is a session's peer. Only a peer is forgotten for a
-    /// notification it could not take or to make room: a sink stays valid
-    /// until its `listen` request ends, which its [`Registration`] records,
-    /// and a client that cannot be told stays subscribed.
+    /// notification it could not take: a sink stays valid until its `listen`
+    /// request ends, which its [`Registration`] records, and a client that
+    /// cannot be told stays subscribed. To make room the oldest peer goes
+    /// first, and the oldest sink only when every entry is one.
     fn is_peer(&self) -> bool {
         matches!(self, Target::Peer(_))
     }

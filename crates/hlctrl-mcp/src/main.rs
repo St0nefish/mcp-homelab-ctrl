@@ -9208,6 +9208,12 @@ impl rmcp::ServerHandler for HomelabServer {
                 None,
             ));
         };
+        // A subscription that asked for no tool-list changes has nothing to
+        // be told: it holds no slot.
+        if context.sink().accepted().tools_list_changed != Some(true) {
+            context.cancelled().await;
+            return Ok(());
+        }
         let _registered = match principal {
             Principal::Grant(g) => self.sessions.subscribe(&g.id, context.sink()),
             Principal::Operator { .. } => self.operator_sessions.subscribe(context.sink()),
