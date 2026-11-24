@@ -445,7 +445,7 @@ impl Propagator {
             let notified = sessions.notify_all_tools_changed().await;
             info!(
                 sent = notified.sent,
-                pruned = notified.pruned,
+                failed = notified.failed,
                 "fleet storage capabilities changed; grant sessions notified"
             );
         }
@@ -473,7 +473,7 @@ impl Propagator {
             let notified = sessions.notify_tools_changed().await;
             info!(
                 sent = notified.sent,
-                pruned = notified.pruned,
+                failed = notified.failed,
                 "server.yaml approval or principals section changed; operator sessions notified"
             );
         });

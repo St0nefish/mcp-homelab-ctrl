@@ -20,8 +20,9 @@
 //! preview shares.
 //!
 //! Once `homelab_grant_update` or `homelab_grant_revoke` has committed, the
-//! grant's live MCP sessions are sent `notifications/tools/list_changed`
-//! (`sessions.rs`); the answer says how many took it (`sessions_notified`).
+//! grant's open `subscriptions/listen` requests are sent
+//! `notifications/tools/list_changed` (`sessions.rs`); the answer says how
+//! many took it (`sessions_notified`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -15,10 +15,10 @@
 //!   proxy, the devbox sidecar, the client) closes it;
 //! - `error`: the body failed while being produced.
 //!
-//! Matched on `session` against the `tool call completed` line of the same
-//! call, a `peer_dropped` that follows `completed` means the answer existed and
-//! the connection was cut before or while it was sent; no `completed` at all
-//! means the handler never returned.
+//! A `peer_dropped` that follows the `tool call completed` line of the same
+//! call (matched by time and path: a request carries no session) means the
+//! answer existed and the connection was cut before or while it was sent; no
+//! `completed` at all means the handler never returned.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -30,8 +30,6 @@ use axum::middleware::Next;
 use axum::response::Response;
 use http_body::Frame;
 use tracing::info;
-
-use crate::session_gone::session_of;
 
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,12 +132,7 @@ pub async fn trace(req: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
-    let request_session = session_of(req.headers());
     let response = next.run(req).await;
-    // `initialize` names no session; its answer carries the new one.
-    let session = request_session
-        .or_else(|| session_of(response.headers()))
-        .unwrap_or_else(|| "-".to_owned());
     let status = response.status().as_u16();
     let to_headers_ms = started.elapsed().as_millis() as u64;
     let (parts, body) = response.into_parts();
@@ -147,7 +140,6 @@ pub async fn trace(req: Request, next: Next) -> Response {
         info!(
             %method,
             path = %path,
-            session = %session,
             status,
             to_headers_ms,
             elapsed_ms = started.elapsed().as_millis() as u64,

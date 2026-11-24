@@ -1,10 +1,10 @@
 //! The calls the `approve_tool` gate holds until `homelab_approve` runs
-//! them, and the asks an elicitation answers by retry (a 2026-07-28
+//! them, and the asks an elicitation answers by retry (an
 //! `InputRequiredResult`, whose `requestState` is the id): in memory, each
 //! under a random 128-bit id, for the `pending_ttl` in force when it was
-//! held, bound to the caller (the OAuth subject and client, never an MCP
-//! session: 2026-07-28 has none), and taken once. A restart loses them; the
-//! call is then redone.
+//! held, bound to the caller (the OAuth subject and client: the server holds
+//! no MCP session) and to the gate that made it, and taken once. A restart
+//! loses them; the call is then redone.
 //!
 //! A `homelab_approve` whose summary differs, from the caller the call was
 //! held for, leaves the call held for [`MAX_MISMATCHES`] such

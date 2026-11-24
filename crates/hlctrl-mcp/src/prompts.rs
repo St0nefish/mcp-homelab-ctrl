@@ -274,9 +274,9 @@ impl HomelabServer {
              new whole spec with the `sandbox_plan` prompt. \
              `homelab_grant_schema` describes every target type, op and limit. The change \
              applies to the grant's next request, and \
-             each live MCP session of the grant (up to {} recorded) is sent \
+             each open `subscriptions/listen` request of the grant (up to {} recorded) is sent \
              `notifications/tools/list_changed` so the agent re-lists its tools.\n\
-             - `homelab_grant_revoke` ends a grant (optional `reason`). Its live sessions are \
+             - `homelab_grant_revoke` ends a grant (optional `reason`). Its subscriptions are \
              notified, and every later request with its token is refused. Destroying a devbox \
              does not revoke its grant; revoke it here.\n\
              - `homelab_audit_list` reads the audit log: filter by `principal` (a grant's label \

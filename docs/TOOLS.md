@@ -936,8 +936,8 @@ and disagree resolve to `required`.
     and an elevated one would be left out: split the change);
     `too_large_to_show` (the summary, its diff aside, would pass 6 KiB: a
     target, command or grant rule set too large to show whole; split the
-    change); `no_session` (no MCP session to ask
-    in) or `too_many_pending` (64 calls already held for this caller);
+    change); `no_call` (made outside an MCP tool call, so there is no one to
+    ask) or `too_many_pending` (64 calls already held for this caller);
     `config` names the `server.yaml` setting that changes the answer.
     Nothing ran.
 
@@ -9228,7 +9228,7 @@ An admin's approval follows the tool's mode: a tool set to `never` in
 `approval.tools` runs unasked, and `approval.triggers.self_target: never`
 lets every guarded admin call run unasked (the carve-out and the two-role
 refusals stay). Made outside an MCP tool call (nobody to ask) the call is `approval_unavailable`
-(`no_session`), never run; in a session with no usable gate,
+(`no_call`), never run; in a session with no usable gate,
 `approval.gate.unavailable.dynamic` decides (`.always` for an `always` tool) (§Conventions, *Approval*). The `hlctrl` CLI is not guarded: it is not
 the server.
 

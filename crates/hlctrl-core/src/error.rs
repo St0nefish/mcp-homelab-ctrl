@@ -500,7 +500,7 @@ pub enum HlError {
     },
     /// The call needs approval and this session has no gate that can ask
     /// for it. `reason` is a code (`link_unavailable`, `no_subject`,
-    /// `no_session`, `too_many_pending`, `too_many_items`: the summary cannot
+    /// `no_call`, `too_many_pending`, `too_many_items`: the summary cannot
     /// show an elevated new item); `config` names the setting that
     /// changes the answer, when one does. Nothing ran.
     #[error("approval_unavailable: {reason}: {message}")]

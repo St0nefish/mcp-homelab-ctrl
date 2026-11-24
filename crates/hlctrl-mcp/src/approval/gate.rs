@@ -5,15 +5,15 @@
 //! (for an OAuth operator, keyed by the verified token's client) or
 //! `approval.gate.static_token` (for the static token), then
 //! `approval.gate.default` unless it is `auto`, then `auto`, which picks
-//! elicitation when the client declared form elicitation (at `initialize`,
-//! or in the `_meta` of a 2026-07-28 request),
+//! elicitation when the client declared form elicitation (in the `_meta` of
+//! the request),
 //! else `approve_tool` when its self-declared `clientInfo.name` is in
 //! `honours_flag`, else `link`. The self-declared name only chooses among
 //! gates; it never skips one, and never selects `none` (D19), which only
 //! those two authenticated keys can name ([`select_for`]). Selection is
 //! computed per call from what the client declared ([`SessionView::of`]:
-//! the request's own `_meta` on 2026-07-28, the session's `initialize` before
-//! it) and the policy in force, so nothing is kept per session.
+//! the request's own `_meta`) and the policy in force, so nothing is kept
+//! per client.
 //!
 //! **Per-call choice (D20).** When `auto` picks elicitation for a client
 //! whose name is in `honours_flag`, the session can use both gates, and
@@ -33,32 +33,19 @@ use rmcp::service::RequestContext;
 use super::config::{GateKind, GateSection, GateSetting};
 use crate::principal::{OperatorCredential, Principal};
 
-/// What a client declared that selection reads: in its request's `_meta`
-/// (2026-07-28 and later, which have no `initialize`) or in the
-/// `initialize` of its MCP session (before that).
+/// What a client declared that selection reads: in its request's `_meta`.
+/// The server holds no session, so a request declares itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionView {
     /// `clientInfo.name`, self-declared.
     pub client_name: Option<String>,
     /// The client declared form elicitation (an empty `elicitation: {}`
-    /// from before 2025-11-25 counts as form).
+    /// counts as form).
     pub form_elicitation: bool,
 }
 
-/// Whether `ctx` is a 2026-07-28 (or later) request: it declares its
-/// protocol version in its own `_meta`, carries no session, and is answered
-/// by returning results (an `InputRequiredResult` to ask), never by a
-/// request to the client. Only the request's `_meta` decides: rmcp's
-/// fallback to the session's handshake would read the stand-in `peer_info`
-/// of a stateless older request.
-pub fn is_mrtr(ctx: &RequestContext<RoleServer>) -> bool {
-    ctx.meta
-        .protocol_version()
-        .is_some_and(|v| !v.has_initialize())
-}
-
 /// Whether `caps` declares form elicitation: a `form` entry, or the empty
-/// `elicitation: {}` of before 2025-11-25.
+/// `elicitation: {}`.
 fn declares_form(caps: &rmcp::model::ClientCapabilities) -> bool {
     caps.elicitation
         .as_ref()
@@ -66,38 +53,19 @@ fn declares_form(caps: &rmcp::model::ClientCapabilities) -> bool {
 }
 
 impl SessionView {
-    /// What the client of `ctx` declared.
-    ///
-    /// A 2026-07-28 request ([`is_mrtr`]) declares it in its `_meta`
+    /// What the client of `ctx` declared in the `_meta` of the request
     /// (`clientInfo`, `clientCapabilities`); a client that sent none has
-    /// declared nothing. An older request is read from the `initialize` of
-    /// the MCP session it came on, and is the default (no name, no
-    /// elicitation) outside a session (no `Mcp-Session-Id`, as on the
-    /// stateless transport): rmcp gives such a request a stand-in
-    /// `peer_info` whose `clientInfo` is rmcp's own build identity (`rmcp`)
-    /// with no capabilities, nothing a client declared, so it is never read.
+    /// declared nothing. Only the request's `_meta` is read: rmcp's fallback
+    /// to a session's handshake would give a request with no `_meta` the
+    /// stand-in `peer_info` (`clientInfo` rmcp's own build identity), which
+    /// no client declared.
     pub fn of(ctx: &RequestContext<RoleServer>) -> Self {
-        if is_mrtr(ctx) {
-            return Self {
-                client_name: ctx.meta.client_info().map(|i| i.name),
-                form_elicitation: ctx
-                    .meta
-                    .client_capabilities()
-                    .is_some_and(|c| declares_form(&c)),
-            };
-        }
-        if crate::sessions::session_id(ctx).is_none() {
-            return Self::default();
-        }
-        let peer = &ctx.peer;
-        let Some(info) = peer.peer_info() else {
-            return Self::default();
-        };
         Self {
-            client_name: Some(info.client_info.name.clone()),
-            form_elicitation: peer
-                .supported_elicitation_modes()
-                .contains(&rmcp::service::ElicitationMode::Form),
+            client_name: ctx.meta.client_info().map(|i| i.name),
+            form_elicitation: ctx
+                .meta
+                .client_capabilities()
+                .is_some_and(|c| declares_form(&c)),
         }
     }
 }
@@ -578,7 +546,7 @@ mod transport_tests {
     use std::sync::Arc;
 
     use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
-    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
     use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
     use serde_json::{Value, json};
 
@@ -622,14 +590,14 @@ mod transport_tests {
         }
     }
 
-    /// Serve [`Viewer`]; `sessions` is rmcp's legacy session mode.
-    async fn serve(sessions: bool) -> String {
+    /// Serve [`Viewer`] statelessly, as the server does.
+    async fn serve() -> String {
         let service = StreamableHttpService::new(
             || Ok(Viewer),
-            Arc::new(LocalSessionManager::default()),
+            Arc::new(NeverSessionManager::default()),
             StreamableHttpServerConfig::default()
                 .disable_allowed_hosts()
-                .with_legacy_session_mode(sessions),
+                .with_legacy_session_mode(false),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -682,24 +650,7 @@ mod transport_tests {
                "params": {"name": "view", "arguments": {}}})
     }
 
-    /// No session: neither the stand-in name nor the auto gate it would
-    /// pick, and `none` only by the verified client id, which is `cc`.
-    fn assert_no_identity(got: &Value) {
-        assert_eq!(got["name"], Value::Null, "{got}");
-        assert_eq!(got["form"], false, "{got}");
-        assert_eq!(got["gate"], "Link", "{got}");
-    }
-
-    #[tokio::test]
-    async fn a_stateless_request_has_no_client_identity() {
-        let url = serve(false).await;
-        let (session, message) =
-            post(&url, &[("MCP-Protocol-Version", "2025-11-25")], call()).await;
-        assert_eq!(session, None);
-        assert_no_identity(&answer(&message));
-    }
-
-    /// A 2026-07-28 request (per-request `_meta`, no session) as `viewer`
+    /// A request with per-request `_meta`, as `viewer`
     /// answers it, declaring `capabilities` and, when `name` is `Some`, a
     /// client name.
     async fn as_2026(name: Option<&str>, capabilities: Option<Value>) -> Value {
@@ -708,7 +659,7 @@ mod transport_tests {
 
     /// The JSON-RPC message answering [`as_2026`]'s request.
     async fn raw_2026(name: Option<&str>, capabilities: Option<Value>) -> Value {
-        let url = serve(true).await;
+        let url = serve().await;
         let mut body = call();
         let mut meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
         if let Some(name) = name {
@@ -772,33 +723,5 @@ mod transport_tests {
             let message = raw_2026(name, caps).await;
             assert_eq!(message["error"]["code"], -32602, "{message}");
         }
-    }
-
-    /// In a session the client's own `initialize` is read: its name and
-    /// form elicitation pick elicitation (the stand-in never shows).
-    #[tokio::test]
-    async fn a_session_reads_its_initialize() {
-        let url = serve(true).await;
-        let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": {"protocolVersion": "2025-11-25",
-                       "capabilities": {"elicitation": {"form": {}}},
-                       "clientInfo": {"name": "claude-code", "version": "1"}}});
-        let (session, _) = post(&url, &[], init).await;
-        let session = session.expect("a session id");
-        let sid = [("Mcp-Session-Id", session.as_str())];
-        reqwest::Client::new()
-            .post(&url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
-            .header("Mcp-Session-Id", session.as_str())
-            .body(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string())
-            .send()
-            .await
-            .expect("initialized");
-        let (_, message) = post(&url, &sid, call()).await;
-        let got = answer(&message);
-        assert_eq!(got["name"], "claude-code", "{got}");
-        assert_eq!(got["form"], true, "{got}");
-        assert_eq!(got["gate"], "Elicitation", "{got}");
     }
 }
