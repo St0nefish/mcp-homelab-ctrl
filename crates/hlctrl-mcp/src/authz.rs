@@ -2078,6 +2078,68 @@ impl HomelabServer {
             .map(|_| ())
     }
 
+    /// For a grant, a write whose parent directory is missing
+    /// (`ResolvedFile::parent_missing`) creates directories as well as the
+    /// file: the outermost of them (the child of the deepest directory that
+    /// exists, on the way to the parent) is authorized for `op` too, so every
+    /// directory the write creates lies within the grant's coverage. Run
+    /// before the write, so a refusal creates nothing; refused as any path
+    /// outside the grant (`forbidden_by_grant` on a `path` target). An
+    /// operator is asked nothing more: the file's own authorization covers
+    /// the write.
+    pub(crate) async fn authorize_created_parents(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        written: &Authorized<ResolvedFile>,
+    ) -> Result<(), HlError> {
+        if !written.parent_missing || !matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        let file = ResolvedFile::clone(written);
+        let named = json!({"type": "path", "node": file.node, "path": file.path});
+        let mut conn = hlctrl_core::priv_client::WriteConn::Calls(
+            self.runner.priv_client(&file.host, &file.user),
+        );
+        let walked = file.nearest_existing_ancestor(&mut conn).await;
+        let (Some(anchor), Some(parent)) = (
+            self.conceal_from_grant(op, &named, walked)?,
+            file.parent_ref(),
+        ) else {
+            // A grant never addresses a path outside the roots.
+            return Err(self.refuse(op, named, "a path outside every root"));
+        };
+        let depth = if anchor.rel.is_root() {
+            0
+        } else {
+            anchor.rel.as_str().split('/').count()
+        };
+        let outermost: Vec<&str> = parent.rel.as_str().split('/').take(depth + 1).collect();
+        let rel = hlctrl_priv::proto::types::RelPath::parse(&outermost.join("/")).map_err(|e| {
+            HlError::InvalidInput {
+                message: e.to_string(),
+            }
+        })?;
+        let dir_ref = hlctrl_priv::proto::types::PathRef {
+            root: parent.root,
+            rel,
+        };
+        let path = file
+            .policy
+            .abs_path(&dir_ref)
+            .ok_or_else(|| HlError::InvalidInput {
+                message: format!("{} names a root the node's policy lacks", file.path),
+            })?;
+        let dir = ResolvedFile {
+            path,
+            path_ref: dir_ref.into(),
+            exists: false,
+            parent_missing: false,
+            ..file
+        };
+        self.authorize(principal, op, dir).map(|_| ())
+    }
+
     // ---- datasets ----------------------------------------------------------
 
     /// The node `pool` is on. An operator's (`candidates` `None`) is resolved

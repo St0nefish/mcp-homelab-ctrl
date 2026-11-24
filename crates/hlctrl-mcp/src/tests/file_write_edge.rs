@@ -166,3 +166,61 @@ async fn an_operator_writes_under_a_missing_parent() {
     assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
     assert!(!n.app("x").exists());
 }
+
+/// A grant whose coverage is only the file itself cannot create the file's
+/// missing parents: the outermost directory the write would create is
+/// authorized too, and refused, before anything is created.
+#[tokio::test]
+async fn a_grant_covering_only_the_file_cannot_create_its_parents() {
+    let Some(n) = FileNode::writable(layout, "") else {
+        return;
+    };
+    let file = n.app("data/x.yml").display().to_string();
+    let spec = json!({"allow": [{"ops": ["file.write"],
+        "target": {"type": "path", "node": "box4", "path": file}}]});
+    let (Json(out), notes) = audit::collect(principal::scope(
+        grant_with(spec),
+        n.server.homelab_file_write(Parameters(write("data/x.yml"))),
+    ))
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+    assert!(!n.app("data").exists());
+    let denied: Vec<_> = notes
+        .iter()
+        .filter(|n| matches!(n.outcome, audit::Outcome::Denied { .. }))
+        .collect();
+    assert_eq!(denied.len(), 1, "{notes:?}");
+    assert_eq!(denied[0].target["type"], "path", "{denied:?}");
+    assert_eq!(
+        denied[0].target["path"],
+        n.app("data").display().to_string(),
+        "{denied:?}"
+    );
+}
+
+/// A grant on a directory above the missing ones creates them: every
+/// directory the write makes lies within its coverage.
+#[tokio::test]
+async fn a_grant_covering_the_missing_directories_creates_them() {
+    let Some(n) = FileNode::writable(layout, "") else {
+        return;
+    };
+    let conf = n.app("conf").display().to_string();
+    let spec = json!({"allow": [{"ops": ["file.write"],
+        "target": {"type": "path", "node": "box4", "path": conf}}]});
+    let Json(out) = principal::scope(
+        grant_with(spec),
+        n.server
+            .homelab_file_write(Parameters(write("conf/a/b/x.yml"))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{:?}", out.0);
+    assert_eq!(
+        out.0["created_dirs"],
+        json!([
+            n.app("conf/a").display().to_string(),
+            n.app("conf/a/b").display().to_string()
+        ])
+    );
+    assert!(n.app("conf/a/b/x.yml").exists());
+}

@@ -1067,12 +1067,13 @@ operator whose client is not listed (or that names none) sees no tools, and a
 listed client is either `owner` (full operator access) or restricted to a
 grant-shaped `allow` rule list, enforced at the tool-visibility check
 (`tool_visibility_in`) and at `authz::permits`, which every handler passes.
-A list tool that scopes by node and project (`homelab_drift`, the listing of
+It binds OAuth operators only, never a grant, the static token, the
+unauthenticated mode or the CLI, and it is read from the live policy on every
+call, so a reload changes it without a restart. A list tool that scopes by
+node and project (`homelab_drift`, the listing of
 `homelab_compose_standards`) takes a restricted client's nodes from the same
 rules, as it takes a grant's, so a restricted client's drift reads only the
-projects its rules cover and skips the node-wide checks. It binds OAuth operators only, never a grant, the static token, the
-unauthenticated mode or the CLI, and it is read from the live policy on every
-call, so a reload changes it without a restart.
+projects its rules cover and skips the node-wide checks.
 
 **Principals and the grant route.** Every MCP request carries a principal
 (`crates/hlctrl-mcp/src/principal.rs`). On `/mcp` it is the **operator**: an

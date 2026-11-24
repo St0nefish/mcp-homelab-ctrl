@@ -2474,11 +2474,13 @@ Write a file in full, creating it if needed; or create a directory.
   exists, before anything is created) and right before the file. Each
   created directory takes its parent's owner and group and the helper's
   default directory mode; `owner`, `group` and `mode` apply to the file
-  only. The response lists them in `created_dirs`. The path is judged as any
-  file path is: a grant (tenant) needs nothing beyond `file.write` on the
-  file's path, and its path coverage bounds where directories can appear
-  (outside it the call is `forbidden_by_grant`); an operator (admin) has no
-  scope limit. The path checks bind both callers: a file under `secrets/` is
+  only. The response lists them in `created_dirs`. A grant (tenant) needs
+  `file.write` on the file's path and on every directory the write creates:
+  before anything is created, the outermost missing directory is authorized
+  as a `path` target too, so a grant whose coverage is only the file itself,
+  or a directory below the missing ones, is refused `forbidden_by_grant` and
+  nothing is created; a project grant covers its project's directories. An
+  operator (admin) has no scope limit and is asked nothing more. The path checks bind both callers: a file under `secrets/` is
   refused before anything is asked of the node, and the helper checks every
   directory it creates against the policy and the floor (`.zfs`/`.snapshots`
   and the other floor paths). If the write fails after

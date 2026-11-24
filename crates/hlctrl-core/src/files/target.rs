@@ -419,7 +419,15 @@ impl ResolvedFile {
             if at.rel.is_root() {
                 return Ok(Some(at));
             }
-            let lexical = self.policy.abs_path(&at).unwrap_or_default();
+            let lexical = self
+                .policy
+                .abs_path(&at)
+                .ok_or_else(|| HlError::InvalidInput {
+                    message: format!(
+                        "{} is in root {}, which the node's policy does not list",
+                        self.path, at.root
+                    ),
+                })?;
             match session
                 .call::<PathResolve>(&PathResolveParams {
                     role: self.role(),

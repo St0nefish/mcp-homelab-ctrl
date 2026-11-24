@@ -599,9 +599,10 @@ name, judged here.
   `kind: dir` write still creates one level per call (a missing parent is `not_found`).
   If the file write then fails, the created directories stay, empty.
   - **admin:** no scope limit; the floor and the secret area still refuse.
-  - **tenant:** `file.write` on the file's path is all it needs: the directories must lie
-    within the grant's path coverage like the file (outside it, `forbidden_by_grant`), and
-    the floor and the secret area still refuse.
+  - **tenant:** every directory the write creates must lie within the grant's `file.write`
+    coverage, like the file: a grant that covers only the file itself cannot create its
+    missing parents (`forbidden_by_grant`, nothing created). A project grant covers them.
+    The floor and the secret area still refuse.
 - A file can be under the owner's `file_rules` (`server.yaml`): a path pattern that fixes
   its owner, group or mode (a `.kbackup.toml` that must be root's, say). A write or edit of a
   covered file gives a new file the rule's values in place of its directory's and sets an

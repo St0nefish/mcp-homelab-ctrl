@@ -646,8 +646,7 @@ async fn create_parents(
             parents: true,
         })
         .await?;
-    Ok(made
-        .created
+    made.created
         .into_iter()
         .map(|rel| match &parent {
             FsPathRef::Root(p) => resolved
@@ -656,10 +655,16 @@ async fn create_parents(
                     root: p.root.clone(),
                     rel: rel.clone(),
                 })
-                .unwrap_or_else(|| rel.to_string()),
-            FsPathRef::Abs(_) => format!("/{rel}"),
+                .ok_or_else(|| HlError::InvalidInput {
+                    message: format!(
+                        "created directory {rel} is in root {}, which the node's policy \
+                         does not list",
+                        p.root
+                    ),
+                }),
+            FsPathRef::Abs(_) => Ok(format!("/{rel}")),
         })
-        .collect())
+        .collect()
 }
 
 /// `e`, a write's failure after `created` directories were made for it, with

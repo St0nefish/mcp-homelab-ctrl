@@ -602,8 +602,10 @@ Create a file, or replace an existing file wholesale.
   directory's dataset and before the file. The path resolves for the write
   (`path.resolve`'s `not_found` for the missing parent is kept apart from
   every other `not_found` by its `data.target` being the requested path), so
-  a grant (tenant) is judged on the file's path like any write, bounded by
-  its path coverage and needing no allowance beyond `file.write`; an admin
+  a grant (tenant) is judged on the file's path like any write, and the
+  outermost directory the write creates is authorized for `file.write` too
+  before anything is created, so every created directory lies within the
+  grant's coverage; an admin
   has no scope limit; the secret area and the floor bind both. A read or a
   listing of such a path stays `not_found`, and so does a directory create
   (one level per call). Directories created before a failed write stay,
