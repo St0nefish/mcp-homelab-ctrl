@@ -811,8 +811,8 @@ Tools record your `reason` in the changelog (exec and routine compose verbs need
 `changelog: true`); homelab_changelog_add is for changes no tool made.
 
 A call needing approval asks the user, or answers approval_required: call homelab_approve \
-to run it once approved. approval_declined means nothing ran; a timeout is held for \
-homelab_approve where listed. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (e.g. homelab_dataset_destroy_preflight).";
+to run it once approved. approval_declined means nothing ran. \
+Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (e.g. homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs

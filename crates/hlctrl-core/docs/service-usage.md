@@ -87,9 +87,10 @@ grant's allowance or the baseline. An admin is not affected.
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
   create with a property a tenant could not set or of a dataset no `allow_datasets` entry
   covers. The owner's `server.yaml` can change any
-  of these. The client shows the question, or the call answers `approval_required`: then
-  call `homelab_approve` (listed only in a session whose approval gate is `approve_tool`;
-  in any other session the user answers the client's prompt and there is no such tool) with its `data.approval_id` and `data.summary` exactly as given
+  of these. The client shows the question and retries the call with the user's answer (that
+  is the client's work, not a step of yours), or the call answers `approval_required`: then
+  call `homelab_approve` (listed only for a client whose approval gate is `approve_tool`;
+  for any other client the user answers the client's prompt and there is no such tool) with its `data.approval_id` and `data.summary` exactly as given
   (the summary is several lines of plain text, a diff among them: pass every line and
   every space unchanged), and the user approves that call. If `homelab_approve` answers
   `approval_mismatch` with a `data.summary`, your copy differed: call `homelab_approve`
@@ -98,10 +99,10 @@ grant's allowance or the baseline. An admin is not affected.
   (`approval_stale`): redo the original call. A call asks at most once, its question listing every
   reason it needs. A decline is final: do not retry the call to ask again unless the user
   says so. A result with `approval_warning` ran without asking the user, because no
-  approval gate can ask in this session (`approval.gate.unavailable.dynamic: allow`, or
+  approval gate can ask for this client (`approval.gate.unavailable.dynamic: allow`, or
   `.always` for an `always` tool): tell the user what ran. By default an `always` tool
   (dataset destroy or rollback, snapshot destroy, grant create, helper update, ...) is
-  refused `approval_unavailable` in such a session instead.
+  refused `approval_unavailable` for such a client instead.
 - **Trusted automation** is an authenticated operator client (an OAuth client of the
   client-credentials kind, or the static token) whose approval gate the owner set to
   `none`. It is an admin that is asked nothing: every call that would ask runs, the audit
@@ -769,9 +770,8 @@ name, judged here.
     image tag, a port or a bind inside the project asks nothing, on a service with an
     elevated item or a `build:` section too: an item the baseline holds stays
     established for you whatever else the service's definition changes. A decline is final and
-    nothing runs or is written (`approval_declined`); a prompt that went unanswered is held for
-    `homelab_approve` when your session lists it (`approval_required`), and final when it does
-    not. A write to the root `.env`, an
+    nothing runs or is written (`approval_declined`); a prompt that goes unanswered expires
+    (`approval_expired` on the retry), and the call is redone to be asked again. A write to the root `.env`, an
     `env_file`, an `include` or `extends` source is not checked when written: the next
     `up` asks about what it changed.
   - **tenant:** never asked. The same items are refused (`bind_denied`, with each item),
@@ -1526,11 +1526,11 @@ for a `network_mode: service:` chain that names no service or loops.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
 | `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one (it is the changelog summary; a routine op is recorded only with `changelog: true`). | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
-| `approval_required` | The call needs the user's approval and is held; nothing ran. `data` has `approval_id` and `summary`. It is also the answer when an approval prompt in your session went unanswered and your session lists `homelab_approve`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
-| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content`, `not_approved`, `timeout` (nobody answered the prompt in time) or `failed`. A `timeout` or `failed` is final unless your session lists `homelab_approve`: there the call is held instead and the answer is `approval_required`. | Stop, and tell the user, naming the answer (a `timeout` means the prompt went unanswered, not that the user refused); do not ask again on your own. | Never returned. |
-| `approval_mismatch` | `homelab_approve` was given another summary, or the id of a call another caller made. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, as the caller that made the call (any session of it). Without `data`, the call was held for another caller. | Never returned. |
-| `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
-| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
+| `approval_required` | The call needs the user's approval and is held; nothing ran. `data` has `approval_id` and `summary`. Only a client whose approval gate is `approve_tool` gets it. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
+| `approval_declined` | The user did not approve; nothing ran. `answer` says how: `declined`, `cancelled`, `no_content` or `not_approved`. It is final. | Stop, and tell the user, naming the answer; do not ask again on your own. | Never returned. |
+| `approval_mismatch` | `homelab_approve` was given another summary, or the id of a call another caller made; or a retry of an asked call was not that call. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, as the caller that made the call. Without `data`, the call was held for another caller. | Never returned. |
+| `approval_expired`, `approval_stale` | The held call is gone (it expired, was already used, was held by the other approval gate, or the server restarted), what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
+| `approval_unavailable` | No gate can ask the user for this client and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the client's gate is `link`, which this server does not serve), `no_subject`, `no_call` (the call was made outside an MCP tool call, so there is nobody to ask) or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper has no self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits

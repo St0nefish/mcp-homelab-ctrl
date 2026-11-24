@@ -229,9 +229,9 @@ An image-based safety check is never the answer to a security finding. Contain t
   `allow`); it binds OAuth operators only (`principals`, `authz::permits`).
   An operator's (admin's) calls are approved as the server decides
   (`approval`: gate per client or per call, per-tool modes, content triggers).
-  The server serves every MCP revision up to 2026-07-28: a 2026-07-28 client has
-  no session, declares itself in each request's `_meta` and answers an approval
-  by retrying the call; older clients keep their `initialize` session.
+  The server serves only the MCP revisions without an `initialize`, 2026-07-28 and
+  later, and holds no session: each request declares itself in its `_meta`, and an
+  approval by elicitation is answered by retrying the call.
   An operator client or the static token whose gate is `none` in `server.yaml`
   (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
   automation: asked nothing, every would-be ask audited `approved_upstream`. A

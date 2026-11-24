@@ -329,7 +329,7 @@ baseline. The compose standards are unaffected. `homelab_grant_show` lists the e
 grant's rules cover, and a tenant's content refusal says `trusted mode: on`. The admin
 (operator sessions and the CLI) is not affected by it.
 
-`approval` (admin only) decides how an operator session's calls are approved
+`approval` (admin only) decides how an operator's calls are approved
 ([`TOOLS.md`](TOOLS.md), Conventions, *Approval*). A tenant is never asked. The defaults, which
 an absent section gives (`ApprovalSection` in `crates/hlctrl-mcp/src/approval/config.rs`):
 
@@ -352,7 +352,7 @@ approval:
              root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
 ```
 
-`static_token` unset means the static token's sessions are chosen like an OAuth client that
+`static_token` unset means the static token's calls are asked like an OAuth client that
 `clients` does not list. `pending_ttl` and `link_ttl` are `<n>s`, `<n>m` or `<n>h`, from 30s
 to 1h.
 
@@ -399,16 +399,15 @@ admits them.
 The gate of a request is chosen in this order: `clients.<client_id>` (the verified OAuth
 client of the token) or, for the static token, `static_token`; then `default` unless it is
 `auto`; then `auto`, which picks `elicitation` when the client declared form elicitation
-(at `initialize`, or, on MCP 2026-07-28, which has no `initialize`, in the request's own
-`_meta`), else `approve_tool` when its self-declared `clientInfo.name` is in
-`honours_flag`, else `link`. The self-declared name only chooses among gates; it never
-selects `none`. This is the admin's path only: a grant is never asked. On 2026-07-28 the
-elicitation gate cannot send a request to the client, so a call that needs approval returns
-the form as its result and the client retries it with the answer (TOOLS.md, *Approval*);
-nothing in the setup changes for it.
+(in the request's own `_meta`), else `approve_tool` when its self-declared
+`clientInfo.name` is in `honours_flag`, else `link`. The self-declared name only chooses
+among gates; it never selects `none`. This is the admin's path only: a grant is never
+asked. The server holds no MCP session and cannot send the client a request, so the
+elicitation gate returns the form as the call's result and the client retries the call
+with the answer (TOOLS.md, *Approval*); nothing in the setup changes for it.
 
 Under `auto`, interactive Claude Code (the admin's usual client) gets form elicitation (a
-dialog in the session) and keeps the approval flag on the `always` tools. Its dialog shows
+dialog) and keeps the approval flag on the `always` tools. Its dialog shows
 only the first three lines of a message, each cut at the terminal width (observed against a
 current Claude Code; re-check on upgrades), so each ask chooses
 its gate: a summary that fits `elicitation_max_lines` lines (default 3) of at most 76 columns
@@ -426,7 +425,7 @@ client. Do not map a headless client to `approve_tool`. Give headless admin use 
 client id and map it to `link`, so `gate.unavailable` below decides its asks (under the
 defaults a trigger-only ask runs and is audited, an `always` tool is refused); or, when its
 approval truly happens upstream, treat it as trusted automation (`none`, below); or keep such
-sessions off the approval-gated tools. A headless agent that needs no admin powers should hold
+runs off the approval-gated tools. A headless agent that needs no admin powers should hold
 a grant (Stage 5) instead.
 
 ```yaml
@@ -436,13 +435,13 @@ approval:
 ```
 
 A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
-which the server does not serve, so no gate can ask in its sessions; nor can one in a
-`link` session of the static token or the unauthenticated mode. `gate.unavailable` decides
+which the server does not serve, so no gate can ask for it; nor can one for a
+`link` call of the static token or the unauthenticated mode. `gate.unavailable` decides
 those calls, `dynamic` for a call only a trigger made ask and `always` for a call of an
 `always` tool: `allow` runs it unasked, writes an audit row `no_gate_available` listing
 what it would have asked about, and adds an `approval_warning` to the result naming the
 key; `refuse` answers `approval_unavailable` naming the gate setting to change. The
-defaults are `dynamic: allow` and `always: refuse`, so in such a session dataset destroy
+defaults are `dynamic: allow` and `always: refuse`, so for such a client dataset destroy
 and rollback, snapshot destroy, grant create, helper update and every other `always` tool
 are refused until the client is mapped to a gate that asks. `unavailable` is always the
 map `{dynamic, always}`; a scalar `unavailable: allow` or `unavailable: refuse` refuses the
@@ -453,12 +452,12 @@ no tool, a retired tool name (the error names the tool that replaced it) or `hom
 `default: none`. Held approvals live in memory; a restart drops them.
 
 **Trusted automation** whose approval happens upstream gets the `none` gate: nothing is
-asked in its sessions, every call that would have asked runs, and each writes an audit row
+asked for its calls, every call that would have asked runs, and each writes an audit row
 `approved_upstream` naming the client; new compose items it ran with join the project's
-baseline as approved. A `none` session lists no `homelab_approve` and no tool flagged.
+baseline as approved. A `none` client lists no `homelab_approve` and no tool flagged.
 agent-sandbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
 `clients.<client_id>` and `static_token`: `gate.default: none` refuses the whole file (it
-would run every unnamed session's calls unasked), a grant never has it, and the self-declared
+would run every unnamed client's calls unasked), a grant never has it, and the self-declared
 `clientInfo.name` never selects it. `static_token: none` exists, but the static token reaches
 no administration tool, so automation that mints grants needs an OAuth client.
 
@@ -1102,16 +1101,18 @@ Notes:
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
 - A tool response is a `text/event-stream` held open for as long as the call runs (minutes
-  for a compose pull), with an SSE comment every 10 s and an MCP `ping` every 15 s (fixed in
-  the server, as is the 300 s a session may sit idle). The proxy must not buffer or compress
-  that stream, and its response and idle timeouts must be longer than the slowest call. A
+  for a compose pull), with an SSE comment every 10 s (fixed in the server). The server
+  holds no MCP session, so nothing else keeps a call alive and no idle limit applies to a
+  client. The proxy must not buffer or compress that stream, and its response and idle
+  timeouts must be longer than the slowest call. A
   proxy that cuts the stream would leave the operation running and the client without its
-  response (Claude Code reports `transport dropped mid-call`). To trace one report, take
-  the call's `session` from `docker logs` and compare three records: `tool call completed`
-  (the handler returned, `elapsed_ms`), `mcp response ended` for the same session (how the
+  response (Claude Code reports `transport dropped mid-call`). To trace one report, compare
+  three records from `docker logs`: `tool call completed`
+  (the handler returned, `elapsed_ms`), `mcp response ended` for the same request (how the
   call's response stream ended: `ending=peer_dropped` means whatever holds the other end of
   the connection closed it first, the proxy or the client's own relay) and the proxy's
-  access log for the same request. A `completed` with no matching `mcp response ended` means
+  access log for the same request. A request carries no session id, so match the records by
+  time and path. A `completed` with no matching `mcp response ended` means
   the response stream is still open, or the server stopped before it ended.
 
 Gate:
@@ -1244,7 +1245,8 @@ claude mcp add --transport http controller https://hlctrl.example.org/mcp \
 ```
 
 The server also accepts the token in an `X-Homelab-Token` header. Other MCP clients that
-support streamable HTTP and custom headers work the same way. A static-token session is the
+support streamable HTTP, custom headers and MCP 2026-07-28 or later work the same way (the
+server refuses a client that speaks only an earlier revision). A static-token caller is the
 admin for every tool except the administration tools (grants, audit log), which need an
 OAuth sign-in; its gate is `approval.gate.static_token`, else chosen as for an unlisted OAuth
 client.
@@ -1300,7 +1302,7 @@ claude mcp add --transport http --client-id <client id> --callback-port <port> \
 
 Which gate this session gets: none of `clients`, `static_token` or a fixed `default` names
 interactive Claude Code, so `auto` decides. Claude Code declares form elicitation and its
-`clientInfo.name` is `claude-code` (in `honours_flag`), so the session can use both
+`clientInfo.name` is `claude-code` (in `honours_flag`), so it can use both
 elicitation and `homelab_approve`, and each ask picks one by its summary's length (Stage 1,
 `approval`); under the defaults every ask goes through `homelab_approve`. Leave this client out
 of `approval.gate.clients`: mapping it would fix one gate for every call.
@@ -1474,6 +1476,6 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
 | Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, a retired `HL_CONFIG_*` or `HL_STATE_WEBHOOK_BRANCH` variable set, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
-| An admin call answers `approval_unavailable` | The session has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
+| An admin call answers `approval_unavailable` | The client has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
 | Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |

@@ -904,13 +904,13 @@ file writes, edits, attribute changes and renames, compose and its one-shots, ex
 dataset create and the secret generate, copy, delete and wire, which ask when a trigger
 fires) or `never` (the reads, `homelab_secret_list` and `homelab_secret_check`
 among them). The gate that asks (form elicitation, `homelab_approve`, or none)
-is chosen per session and, for a client that honours the flag, per ask
+is chosen per request and, for a client that honours the flag, per ask
 (`docs/TOOLS.md` Conventions, *Approval*).
 
 - **The flag.** An `always` tool that has no trigger of its own (the dataset,
   snapshot and sanoid changes, image prune, helper update and the grant tools)
   carries `_meta["anthropic/requiresUserInteraction"]: true`, and is not gated by
-  the server, in a session whose client asks on it (interactive Claude Code);
+  the server, for a client that asks on it (interactive Claude Code);
   elsewhere the server asks itself, by form elicitation or by
   `approval_required` and `homelab_approve`. A tool whose call can find a reason
   of its own (`homelab_file_remove` and `homelab_secret_set` among them) never
@@ -960,7 +960,7 @@ is chosen per session and, for a client that honours the flag, per ask
   grant's change always does, checked before anything else runs,
   independently of approval.
 - **No one-time codes.** An `approve_tool` approval is a random id the server
-  holds for a short time, bound to the caller and the session, and used once;
+  holds for a short time, bound to the caller and to the gate that made it, and used once;
   the user approves the summary the server built, never a code.
 
 ---
