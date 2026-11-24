@@ -869,6 +869,7 @@ pub async fn secret_wire_matched(
         holder,
         None,
         gate,
+        crate::files::apply::MissingParents::Refuse,
     )
     .await?;
     Ok(Wired {

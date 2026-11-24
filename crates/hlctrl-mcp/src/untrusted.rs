@@ -1526,6 +1526,7 @@ mod tests {
             change_warnings: vec![],
             replacements: Some(1),
             standards: None,
+            created_dirs: vec![],
         };
         // After an approval whose `compose.baseline_add` failed, the
         // handler adds `baseline: {error: <envelope>}`; after one that

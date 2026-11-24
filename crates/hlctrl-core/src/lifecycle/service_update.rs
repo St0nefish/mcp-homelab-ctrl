@@ -1295,6 +1295,7 @@ pub async fn run_update(ctx: &LifecycleCtx<'_>, plan: ServiceUpdatePlan) -> Resu
                 .write_gate()
                 .with_standards(ctx.standards)
                 .with_file_rules(ctx.file_rules),
+            crate::files::apply::MissingParents::Refuse,
         )
         .await?;
         wrote = true;

@@ -534,11 +534,13 @@ pub(crate) struct ListGate {
     filtered_kinds: Mutex<BTreeSet<&'static str>>,
 }
 
-/// What a grant's `homelab_drift` reads ([`HomelabServer::drift_scope`]).
+/// What a scoped caller's `homelab_drift` reads ([`HomelabServer::drift_scope`]):
+/// a grant, or an OAuth operator restricted by `principals`.
 #[derive(Debug, Default)]
 pub(crate) struct DriftScope {
-    /// The projects the gate keeps.
-    pub projects: BTreeSet<String>,
+    /// The projects the gate keeps, each as `(node, project)`: a project of
+    /// the same name on another node is not in scope.
+    pub projects: BTreeSet<(String, String)>,
     /// The nodes they are on, in inventory order.
     pub nodes: Vec<String>,
     /// The caller each project (by node and name) is read for.
@@ -602,6 +604,18 @@ impl Drop for ListGate {
             shown,
             filtered,
         );
+    }
+}
+
+/// Whether [`permits`] scopes `principal` by rules: a grant, or an OAuth
+/// operator with a `principals` client limit. An unrestricted operator is
+/// not.
+fn is_restricted(principal: &Principal) -> bool {
+    match principal {
+        Principal::Grant(_) => true,
+        Principal::Operator { .. } => {
+            principal.is_oauth_operator() && principal::client_limit().is_some()
+        }
     }
 }
 
@@ -2076,6 +2090,69 @@ impl HomelabServer {
             .map(|_| ())
     }
 
+    /// For a principal `authz::permits` restricts (a grant, or an OAuth
+    /// operator with a `principals` client limit), a write whose parent
+    /// directory is missing (`ResolvedFile::parent_missing`) creates
+    /// directories as well as the file: the outermost of them (the child of
+    /// the deepest directory that exists, on the way to the parent) is
+    /// authorized for `op` too, so every directory the write creates lies
+    /// within its rules' coverage. Run before the write, so a refusal creates
+    /// nothing; refused as any path outside the rules (`forbidden_by_grant` on
+    /// a `path` target). An unrestricted operator is asked nothing more: the
+    /// file's own authorization covers the write.
+    pub(crate) async fn authorize_created_parents(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        written: &Authorized<ResolvedFile>,
+    ) -> Result<(), HlError> {
+        if !written.parent_missing || !is_restricted(principal) {
+            return Ok(());
+        }
+        let file = ResolvedFile::clone(written);
+        let named = json!({"type": "path", "node": file.node, "path": file.path});
+        let mut conn = hlctrl_core::priv_client::WriteConn::Calls(
+            self.runner.priv_client(&file.host, &file.user),
+        );
+        let walked = file.nearest_existing_ancestor(&mut conn).await;
+        let (Some(anchor), Some(parent)) = (
+            self.conceal(principal, op, &named, walked)?,
+            file.parent_ref(),
+        ) else {
+            // A restricted principal's rules name no path outside the roots.
+            return Err(self.refuse(op, named, "a path outside every root"));
+        };
+        let depth = if anchor.rel.is_root() {
+            0
+        } else {
+            anchor.rel.as_str().split('/').count()
+        };
+        let outermost: Vec<&str> = parent.rel.as_str().split('/').take(depth + 1).collect();
+        let rel = hlctrl_priv::proto::types::RelPath::parse(&outermost.join("/")).map_err(|e| {
+            HlError::InvalidInput {
+                message: e.to_string(),
+            }
+        })?;
+        let dir_ref = hlctrl_priv::proto::types::PathRef {
+            root: parent.root,
+            rel,
+        };
+        let path = file
+            .policy
+            .abs_path(&dir_ref)
+            .ok_or_else(|| HlError::InvalidInput {
+                message: format!("{} names a root the node's policy lacks", file.path),
+            })?;
+        let dir = ResolvedFile {
+            path,
+            path_ref: dir_ref.into(),
+            exists: false,
+            parent_missing: false,
+            ..file
+        };
+        self.authorize(principal, op, dir).map(|_| ())
+    }
+
     // ---- datasets ----------------------------------------------------------
 
     /// The node `pool` is on. An operator's (`candidates` `None`) is resolved
@@ -3060,6 +3137,7 @@ impl HomelabServer {
             attrs,
             holder,
             gate,
+            hlctrl_core::files::apply::MissingParents::Create,
         )
         .await
     }
@@ -3224,8 +3302,10 @@ impl HomelabServer {
 
     /// `homelab_compose_standards` without a service: every compose project
     /// on `node` (every helper node when `None`) the gate keeps, each with
-    /// its report, and the nodes or projects that could not be read. A
-    /// grant that keeps none is refused like any call outside its scope.
+    /// its report, and the nodes or projects that could not be read. Each
+    /// project is read for the caller [`crate::role::caller_for`] resolves
+    /// for that project alone (a grant's own allowance there). A grant that
+    /// keeps none is refused like any call outside its scope.
     pub(crate) async fn standards_listed(
         &self,
         gate: &ListGate,
@@ -3243,7 +3323,6 @@ impl HomelabServer {
             });
         }
         let policy = self.policy.current();
-        let caller = principal.caller_role();
         let runner: &dyn SshRunner = self.runner.as_ref();
         let mut projects = Vec::new();
         let mut errors = Vec::new();
@@ -3272,6 +3351,10 @@ impl HomelabServer {
                 else {
                     continue;
                 };
+                // Each project is judged with its own allowance, as the
+                // single-project call is: never an empty one.
+                let caller =
+                    crate::role::caller_for(principal, std::slice::from_ref(&target), &[], &policy);
                 match hlctrl_core::standards::project_report(
                     runner,
                     policy.standards(),
@@ -5038,12 +5121,13 @@ impl HomelabServer {
         }
     }
 
-    /// The projects a grant's `homelab_drift` reads, the nodes they are on
-    /// and the caller each is read for (`None`: the admin, every project):
-    /// those the gate keeps on the nodes its rules list. Each project's
-    /// caller is resolved for that project alone
-    /// ([`crate::role::caller_for`]), so one project's allowance never
-    /// judges another's. A grant whose rules keep none is refused like any
+    /// The projects a scoped caller's `homelab_drift` reads (by node and
+    /// name), the nodes they are on and the caller each is read for (`None`:
+    /// the admin, every project): those the gate keeps on the nodes the
+    /// rules list. The caller is a grant or an OAuth operator restricted by
+    /// `principals`. Each project's caller is resolved for that project
+    /// alone ([`crate::role::caller_for`]), so one project's allowance never
+    /// judges another's. A caller whose rules keep none is refused like any
     /// call outside its scope.
     pub(crate) async fn drift_scope(
         &self,
@@ -5080,7 +5164,7 @@ impl HomelabServer {
                     scope
                         .callers
                         .insert((name.to_string(), project.clone()), caller);
-                    scope.projects.insert(project);
+                    scope.projects.insert((name.to_string(), project));
                     if !scope.nodes.iter().any(|n| n == name) {
                         scope.nodes.push(name.to_string());
                     }
@@ -5093,24 +5177,38 @@ impl HomelabServer {
         Ok(Some(scope))
     }
 
-    /// The nodes a grant's list call may ask: those its rules list the op
-    /// on; a `node` outside them refuses the call before anything is asked.
-    /// `None` (every node) for an operator.
+    /// The nodes a scoped caller's list call may ask: those the rules of its
+    /// grant, or of its `principals` entry when it is an OAuth operator
+    /// restricted by one ([`principal::client_limit`]), list the op on (none
+    /// at all for a client that is no longer listed); a `node` outside them
+    /// refuses the call before anything is asked. `None` (every node) for
+    /// every other operator.
     fn list_scope(
         &self,
         gate: &ListGate,
         node: Option<&str>,
         named: &Value,
     ) -> Result<Option<BTreeSet<String>>, HlError> {
-        let Some(g) = gate.grant() else {
+        let nodes: BTreeSet<String> = if let Some(g) = gate.grant() {
+            g.spec
+                .nodes_for(gate.op)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else if gate.principal().is_oauth_operator()
+            && let Some(limit) = principal::client_limit()
+        {
+            match limit {
+                principal::ClientLimit::Rules(spec) => spec
+                    .nodes_for(gate.op)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                principal::ClientLimit::Nothing => BTreeSet::new(),
+            }
+        } else {
             return Ok(None);
         };
-        let nodes: BTreeSet<String> = g
-            .spec
-            .nodes_for(gate.op)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
         if node.is_some_and(|n| !nodes.contains(n)) {
             return Err(self.refuse(gate.op, named.clone(), "no rule lists the op on that node"));
         }

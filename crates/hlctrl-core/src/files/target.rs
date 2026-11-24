@@ -34,7 +34,7 @@ use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::{
     ComposeDiscover, ComposeLocate, DiscoverParams, DiscoveredProject, ProjectParams,
 };
-use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
+use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams, PathResolveResult};
 use hlctrl_priv::proto::ops::{Holder, LockKey, LockKind, LockMode};
 use hlctrl_priv::proto::types::{
     FsAbsPath, FsPathRef, Kind, LockName, PathRef, ProjectName, RelPath, RootName,
@@ -49,7 +49,7 @@ use crate::fs::guard::{Decision, Operation, PathGuard, Target};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
 use crate::node_policy::NodePolicy;
-use crate::priv_client::WriteConn;
+use crate::priv_client::{HelperCall, WriteConn};
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 
@@ -185,13 +185,22 @@ pub struct ResolvedFile {
     pub projects_root: bool,
     /// The project's compose files, relative to its directory, in `-f` order.
     pub compose_files: Vec<RelPath>,
-    /// The file itself. For a file that does not exist yet, its parent
-    /// exists and this is the parent plus the requested name.
+    /// The file itself. For a file that does not exist yet, this is the
+    /// parent plus the requested name; the parent exists unless
+    /// [`parent_missing`](Self::parent_missing) is set.
     pub path: String,
     /// [`path`](Self::path) as the helper names it: by its root, or (a
     /// path outside every root, an admin's) absolute.
     pub path_ref: FsPathRef,
     pub exists: bool,
+    /// Set only for a mutation of a path whose parent directory does not
+    /// exist (the helper's `path.resolve` answered `not_found` for that
+    /// path's parent): [`path`](Self::path) is then the lexical path the
+    /// policy and floor checks cleared, [`exists`](Self::exists) is false,
+    /// and a whole-file write creates the missing directories first
+    /// ([`crate::files::apply::write_file_gated`]). A read or a listing of
+    /// such a path is `not_found` instead.
+    pub parent_missing: bool,
     /// The node's policy: its guard evaluates further paths (a listing
     /// filters its entries through it), and its roots name them.
     pub policy: Arc<NodePolicy>,
@@ -355,9 +364,11 @@ impl ResolvedFile {
     }
 
     /// Where a pre-write snapshot is resolved from: the file itself when it
-    /// exists, otherwise its parent (which [`resolve_file`] found to exist).
-    /// `None` outside every root: no dataset the node policy knows holds the
-    /// path, so nothing is snapshotted.
+    /// exists, otherwise its parent (which [`resolve_file`] found to exist
+    /// unless [`parent_missing`](Self::parent_missing) is set; a write then
+    /// anchors on [`nearest_existing_ancestor`](Self::nearest_existing_ancestor)
+    /// instead). `None` outside every root: no dataset the node policy knows
+    /// holds the path, so nothing is snapshotted.
     pub fn snapshot_anchor(&self) -> Option<PathRef> {
         let (path_ref, dir_ref) = (self.path_ref.as_root()?, self.dir_ref.as_ref()?);
         if self.exists {
@@ -370,6 +381,133 @@ impl ResolvedFile {
             },
             None => dir_ref.clone(),
         })
+    }
+
+    /// The parent of this file's path, when it lies in a root: the directory
+    /// a write creates when [`parent_missing`](Self::parent_missing) is set.
+    pub fn parent_ref(&self) -> Option<PathRef> {
+        let path_ref = self.path_ref.as_root()?;
+        Some(PathRef {
+            root: path_ref.root.clone(),
+            rel: path_ref.rel.parent().unwrap_or_else(RelPath::root),
+        })
+    }
+
+    /// The `not_found` of a change refused because this path's parent
+    /// directory does not exist ([`parent_missing`](Self::parent_missing)):
+    /// it names the parent, which `data.target` carries.
+    pub fn missing_parent_error(&self) -> HlError {
+        let parent = std::path::Path::new(&self.path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        HlError::NotFound {
+            message: format!("parent directory {parent} does not exist"),
+            data: serde_json::Map::from_iter([("target".to_string(), parent.into())]),
+        }
+    }
+
+    /// The deepest ancestor of this file's path that exists, asked of the
+    /// helper on `session` from the parent upward: what a missing parent's
+    /// directories are created on, so the dataset a pre-write snapshot of
+    /// them must be taken of. The file's own parent when it exists; the root
+    /// at the top. `None` outside every root.
+    ///
+    /// # Errors
+    ///
+    /// The helper's refusal or failure of a `path.resolve` other than the
+    /// missing-parent `not_found` that moves the walk up.
+    pub async fn nearest_existing_ancestor(
+        &self,
+        session: &mut impl HelperCall,
+    ) -> Result<Option<PathRef>> {
+        let Some(mut at) = self.parent_ref() else {
+            return Ok(None);
+        };
+        let up = |r: &PathRef| PathRef {
+            root: r.root.clone(),
+            rel: r.rel.parent().unwrap_or_else(RelPath::root),
+        };
+        loop {
+            // The root exists: the helper opened it at start.
+            if at.rel.is_root() {
+                return Ok(Some(at));
+            }
+            let lexical = self
+                .policy
+                .abs_path(&at)
+                .ok_or_else(|| HlError::InvalidInput {
+                    message: format!(
+                        "{} is in root {}, which the node's policy does not list",
+                        self.path, at.root
+                    ),
+                })?;
+            match session
+                .call::<PathResolve>(&PathResolveParams {
+                    role: self.role(),
+                    path: at.clone().into(),
+                })
+                .await
+            {
+                // Created since the write resolved its path: it is there now.
+                Ok(r) if r.exists => return Ok(Some(at)),
+                // Absent with its parent present: the parent is the anchor.
+                Ok(_) => return Ok(Some(up(&at))),
+                Err(e) if is_missing_parent(&e, &lexical) => at = up(&at),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Whether `e`, a `path.resolve` answer for the lexical absolute path
+/// `lexical`, is the helper's `not_found` for that path's parent directory.
+///
+/// `path.resolve` answers a missing target with `exists: false`, so its
+/// `not_found` is one of two: a root the node's policy does not name, whose
+/// `data.target` is the root's name; or a parent directory that does not
+/// exist, whose `data.target` is the requested path itself. The second is
+/// told by that structured field, compared as normalized paths.
+fn is_missing_parent(e: &HlError, lexical: &str) -> bool {
+    let HlError::NotFound { data, .. } = e else {
+        return false;
+    };
+    let Some(target) = data.get("target").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    match (NormPath::parse(target), NormPath::parse(lexical)) {
+        (Ok(t), Ok(l)) => t == l,
+        _ => false,
+    }
+}
+
+/// `path.resolve` of `params.path`, whose lexical absolute path is
+/// `lexical`. When `parent_may_be_missing` (a mutation outside the secret
+/// area), a path whose parent directory does not exist resolves as absent
+/// with its parent missing (the second value): the helper ran its policy and
+/// floor checks on the path before it looked for the parent, and the
+/// caller's [`check`] cleared the same lexical path. Otherwise the helper's
+/// `not_found` stands.
+async fn resolve_for(
+    client: &crate::priv_client::PrivClient,
+    params: &PathResolveParams,
+    lexical: &str,
+    parent_may_be_missing: bool,
+) -> Result<(PathResolveResult, bool)> {
+    match client.call::<PathResolve>(params).await {
+        Ok(r) => Ok((r, false)),
+        Err(e) if parent_may_be_missing && is_missing_parent(&e, lexical) => {
+            let abs_path = NormPath::parse(lexical).map_err(invalid)?.to_string();
+            Ok((
+                PathResolveResult {
+                    exists: false,
+                    kind: None,
+                    abs_path,
+                },
+                true,
+            ))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -521,12 +659,18 @@ pub(crate) async fn resolve_matched(
         in_secret_area,
     )?;
     let path_ref = policy.path_ref_str(&requested)?;
-    let resolved = client
-        .call::<PathResolve>(&PathResolveParams {
+    let (resolved, parent_missing) = resolve_for(
+        &client,
+        &PathResolveParams {
             role: caller.role_for([&project]),
             path: path_ref.clone().into(),
-        })
-        .await?;
+        },
+        &requested,
+        // The secret area keeps its `not_found`: its tools never create
+        // directories.
+        op == Operation::Mutate && !in_secret_area,
+    )
+    .await?;
     if resolved.kind == Some(Kind::Symlink) {
         return Err(HlError::denied_by(
             "symlink",
@@ -572,6 +716,7 @@ pub(crate) async fn resolve_matched(
         path,
         path_ref: path_ref.into(),
         exists: resolved.exists,
+        parent_missing,
         policy,
         project_root,
         redaction,
@@ -699,12 +844,16 @@ pub async fn resolve_absolute_file(
         .await;
     }
     check_outside_roots(&policy, &requested, op)?;
-    let resolved = client
-        .call::<PathResolve>(&PathResolveParams {
+    let (resolved, parent_missing) = resolve_for(
+        &client,
+        &PathResolveParams {
             role: caller.role_outside_projects(),
             path: FsPathRef::Abs(abs.clone()),
-        })
-        .await?;
+        },
+        &requested,
+        op == Operation::Mutate,
+    )
+    .await?;
     if resolved.kind == Some(Kind::Symlink) {
         return Err(HlError::denied_by(
             "symlink",
@@ -743,6 +892,7 @@ pub async fn resolve_absolute_file(
         path,
         path_ref: FsPathRef::Abs(abs),
         exists: resolved.exists,
+        parent_missing,
         policy,
         project_root: "/".to_string(),
         redaction,
@@ -977,13 +1127,17 @@ pub async fn resolve_root_file(
             message: format!("{requested} is not in root {root_name}"),
         });
     }
-    let resolved = client
+    let (resolved, parent_missing) = resolve_for(
+        &client,
         // The enclosing project is not known yet: a tenant is confined to none.
-        .call::<PathResolve>(&PathResolveParams {
+        &PathResolveParams {
             role: caller.role_outside_projects(),
             path: path_ref.clone().into(),
-        })
-        .await?;
+        },
+        &requested,
+        op == Operation::Mutate,
+    )
+    .await?;
     if resolved.kind == Some(Kind::Symlink) {
         return Err(HlError::denied_by(
             "symlink",
@@ -1068,6 +1222,7 @@ pub async fn resolve_root_file(
         path,
         path_ref: path_ref.into(),
         exists: resolved.exists,
+        parent_missing,
         policy,
         project_root: root_path,
         redaction,
@@ -1423,6 +1578,79 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+        let err = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("nope/sub".into()),
+            Operation::Enumerate,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
+    }
+
+    /// A mutation under a missing parent resolves, against the real
+    /// `path.resolve`: absent, its parent missing, at the lexical path; the
+    /// walk for its snapshot anchor stops at the deepest directory there is.
+    #[tokio::test]
+    async fn a_mutation_under_a_missing_parent_resolves_with_the_parent_missing() {
+        let Some(fx) = fixture(|_| {}) else { return };
+        let h = fx.helper();
+        let r = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("conf/a/b/x.yml".into()),
+            Operation::Mutate,
+        )
+        .await
+        .expect("resolves");
+        let dir = format!("{}/{APPS}/myapp", fx.path().display());
+        assert!(!r.exists && r.parent_missing);
+        assert_eq!(r.path, format!("{dir}/conf/a/b/x.yml"));
+        assert_eq!(r.parent_ref().unwrap().rel.as_str(), "myapp/conf/a/b");
+        let holder = crate::files::apply::write_holder(
+            crate::files::apply::HolderTool::Mcp,
+            "file.write",
+            None,
+        );
+        let mut session = r.write_conn(&h, 1_000, holder).await.unwrap();
+        let anchor = r.nearest_existing_ancestor(&mut session).await.unwrap();
+        assert_eq!(anchor.unwrap().rel.as_str(), "myapp/conf");
+
+        // An existing parent is not missing.
+        let r = testing::resolve(
+            &h,
+            &fx,
+            &FileSelector::Relative("conf/new.yml".into()),
+            Operation::Mutate,
+        )
+        .await
+        .unwrap();
+        assert!(!r.exists && !r.parent_missing);
+    }
+
+    /// Only the missing parent's `not_found` resolves: one whose target is
+    /// another path (a root the policy does not name) stays an error.
+    #[test]
+    fn only_the_requested_paths_not_found_is_a_missing_parent() {
+        let nf = |target: &str| HlError::NotFound {
+            message: "m".into(),
+            data: serde_json::Map::from_iter([("target".to_string(), target.into())]),
+        };
+        assert!(is_missing_parent(&nf("/srv/apps/x/y"), "/srv/apps/x/y"));
+        assert!(!is_missing_parent(&nf("apps"), "/srv/apps/x/y"));
+        assert!(!is_missing_parent(&nf("/srv/apps/x"), "/srv/apps/x/y"));
+        assert!(!is_missing_parent(
+            &HlError::NotFound {
+                message: "m".into(),
+                data: Default::default(),
+            },
+            "/srv/apps/x/y"
+        ));
+        assert!(!is_missing_parent(
+            &HlError::denied_by("r", "m"),
+            "/srv/apps/x/y"
+        ));
     }
 
     /// A secret path is refused before the node is asked about it.
@@ -1601,6 +1829,7 @@ mod tests {
             "hello\n",
             &crate::files::attrs::AttrRequest::default(),
             holder,
+            crate::files::apply::MissingParents::Refuse,
         )
         .await
         .expect("written");
@@ -1748,6 +1977,7 @@ mod tests {
             "y\n",
             &crate::files::attrs::AttrRequest::default(),
             holder,
+            crate::files::apply::MissingParents::Refuse,
         )
         .await
         .expect("written");

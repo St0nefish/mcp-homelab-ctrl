@@ -420,6 +420,7 @@ pub async fn run_steps(ctx: &LifecycleCtx<'_>, plan: &RoutePlan, run: &mut Run) 
             ctx.holder(Lifecycle::Route.op()),
             None,
             ctx.judge.write_gate().with_standards(ctx.standards).with_file_rules(ctx.file_rules),
+            crate::files::apply::MissingParents::Refuse,
         )
         .await?;
         Ok(StepEnd::Done(json!({"path": plan.resolved.path, "diff": change.to_value(serde_json::Value::Null)["diff"]})))

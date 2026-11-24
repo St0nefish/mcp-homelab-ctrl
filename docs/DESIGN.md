@@ -1069,7 +1069,11 @@ grant-shaped `allow` rule list, enforced at the tool-visibility check
 (`tool_visibility_in`) and at `authz::permits`, which every handler passes.
 It binds OAuth operators only, never a grant, the static token, the
 unauthenticated mode or the CLI, and it is read from the live policy on every
-call, so a reload changes it without a restart.
+call, so a reload changes it without a restart. A list tool that scopes by
+node and project (`homelab_drift`, the listing of
+`homelab_compose_standards`) takes a restricted client's nodes from the same
+rules, as it takes a grant's, so a restricted client's drift reads only the
+projects its rules cover and skips the node-wide checks.
 
 **Principals and the grant route.** Every MCP request carries a principal
 (`crates/hlctrl-mcp/src/principal.rs`). On `/mcp` it is the **operator**: an
@@ -1249,9 +1253,12 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   No grant field sets it; `caller_for` keeps a role whose only allowance is
   the flag, and keeps the entry's end beside it for the refusal summary.
   Only `role::caller_for` puts an allowance into a role: `authorize` calls it
-  for its witness, and `drift_scope` calls it once for each project a list
-  gate keeps, because a drift call has no single witness and one project's
-  allowance must not judge another's.
+  for its witness, and `drift_scope` and the listing form of
+  `homelab_compose_standards` (`standards_listed`) call it once for each
+  project a list gate keeps, because such a call has no single witness and
+  one project's allowance must not judge another's. The drift scope is keyed
+  by node and project, so a rule for a project on one node never reads a
+  same-named project on another.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same

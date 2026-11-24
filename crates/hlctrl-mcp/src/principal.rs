@@ -91,7 +91,11 @@ impl Principal {
     /// resolves an allowance: an operator is the owner (`admin`); a grant is
     /// a tenant with nothing allowed outside the call's projects, never
     /// admin. An authorized action carries the role its witness resolved
-    /// instead (`crate::role`), which adds the grant's allowance.
+    /// instead (`crate::role`), which adds the grant's allowance; so does a
+    /// list tool that reads one project at a time (`homelab_drift`, the
+    /// listing of `homelab_compose_standards`), through `role::caller_for`.
+    /// Never use this role to judge a grant's project: its allowance is
+    /// empty.
     pub fn caller_role(&self) -> CallerRole {
         match self {
             Principal::Operator { .. } => CallerRole::Admin,

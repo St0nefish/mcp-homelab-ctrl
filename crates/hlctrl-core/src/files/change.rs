@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use crate::error::{HlError, Result, envelope};
 use crate::file_rules::RuleNotice;
 use crate::files::apply::{
-    FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file_gated,
+    FileEdit, MissingParents, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs,
+    write_file_gated,
 };
 use crate::files::attrs::{AttrRequest, AttrWarning, Attrs};
 use crate::files::edit::{Edit, unified_diff};
@@ -125,6 +126,9 @@ pub struct FileChange {
     /// The compose standards verdict on a compose file's write (an admin's
     /// warnings; a tenant's write with an error finding was refused).
     pub standards: Option<crate::standards::StandardsReport>,
+    /// The missing parent directories the write created before the file, as
+    /// absolute paths, outermost first; empty when its parent existed.
+    pub created_dirs: Vec<String>,
 }
 
 impl FileChange {
@@ -148,6 +152,9 @@ impl FileChange {
         }
         if !self.rule_notices.is_empty() {
             body["file_rule_notices"] = json!(self.rule_notices);
+        }
+        if !self.created_dirs.is_empty() {
+            body["created_dirs"] = json!(self.created_dirs);
         }
         if let Some(s) = &self.standards {
             body["standards"] = s.to_value();
@@ -214,6 +221,7 @@ pub(crate) async fn write_validated(
     holder: Holder,
     replacements: Option<usize>,
     gate: WriteGate<'_>,
+    parents: MissingParents,
 ) -> Result<FileChange> {
     // A parser's or `docker compose config`'s message can quote the content
     // it choked on, so for a redacted file only the fact of the failure is
@@ -252,9 +260,12 @@ pub(crate) async fn write_validated(
         snapshot,
         commit,
         standards,
-    } = write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
-        .await
-        .map_err(withhold)?;
+        created_dirs,
+    } = write_file_gated(
+        runner, entry, resolved, expect, after, attrs, holder, gate, parents,
+    )
+    .await
+    .map_err(withhold)?;
 
     let diff = shown_diff(resolved, before, after);
 
@@ -272,6 +283,7 @@ pub(crate) async fn write_validated(
         change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
         standards,
+        created_dirs,
     })
 }
 
@@ -305,6 +317,8 @@ pub async fn edit_file(
         holder,
         prepared.replacements,
         gate,
+        // An edit reads the file first: it never creates one, nor its parents.
+        MissingParents::Refuse,
     )
     .await
 }
@@ -331,6 +345,7 @@ pub async fn write_whole(
     attrs: &AttrRequest,
     holder: Holder,
     gate: WriteGate<'_>,
+    parents: MissingParents,
 ) -> Result<FileChange> {
     if resolved.redaction.is_some() {
         return Err(HlError::denied_by(
@@ -365,7 +380,7 @@ pub async fn write_whole(
         String::new()
     };
     write_validated(
-        runner, entry, resolved, &before, content, attrs, holder, None, gate,
+        runner, entry, resolved, &before, content, attrs, holder, None, gate, parents,
     )
     .await
 }
@@ -536,6 +551,7 @@ mod tests {
             &no_attrs(),
             holder("file.write"),
             crate::approval_gate::ADMIN,
+            MissingParents::Create,
         )
         .await
         .unwrap_err();
@@ -549,6 +565,7 @@ mod tests {
             &no_attrs(),
             holder("file.write"),
             crate::approval_gate::ADMIN,
+            MissingParents::Create,
         )
         .await
         .unwrap();
@@ -566,6 +583,7 @@ mod tests {
             &no_attrs(),
             holder("file.write"),
             crate::approval_gate::ADMIN,
+            MissingParents::Create,
         )
         .await
         .unwrap_err();
@@ -682,6 +700,7 @@ mod tests {
             &no_attrs(),
             holder("file.write"),
             crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+            MissingParents::Create,
         )
         .await
         .unwrap();
@@ -732,6 +751,7 @@ mod tests {
             &want,
             holder("file.write"),
             crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+            MissingParents::Create,
         )
         .await
         .unwrap();
@@ -760,6 +780,7 @@ mod tests {
             &want,
             holder("file.write"),
             crate::approval_gate::TENANT.with_file_rules(Some(&rules)),
+            MissingParents::Create,
         )
         .await
         .unwrap_err();
@@ -783,6 +804,7 @@ mod tests {
             &no_attrs(),
             holder("file.write"),
             crate::approval_gate::ADMIN.with_file_rules(Some(&rules)),
+            MissingParents::Create,
         )
         .await
         .unwrap();
@@ -810,6 +832,7 @@ mod tests {
             change_warnings: vec![],
             replacements: Some(2),
             standards: None,
+            created_dirs: vec![],
         };
         let log = json!({"logged": false});
         assert!(change.to_value(log.clone()).get("replacements").is_none());
@@ -840,6 +863,7 @@ mod tests {
             }],
             replacements: None,
             standards: None,
+            created_dirs: vec![],
         };
         let body = change.to_value(json!({"logged": false}));
         assert_eq!(body["snapshot"], Value::Null);

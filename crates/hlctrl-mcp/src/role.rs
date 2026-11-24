@@ -3,9 +3,9 @@
 //!
 //! [`caller_for`] is called by `HomelabServer::authorize`, with the subject
 //! the witness ([`crate::authz::Authorized`]) is made for, and by
-//! `HomelabServer::drift_scope`, for each project a list gate keeps (one
-//! project at a time), so a helper request carries the role of the call
-//! that was authorized:
+//! `HomelabServer::drift_scope` and `HomelabServer::standards_listed`, for
+//! each project a list gate keeps (one project at a time), so a helper
+//! request carries the role of the call that was authorized:
 //!
 //! - an operator is the owner: [`CallerRole::Admin`];
 //! - a grant is a tenant whose allowance is resolved here

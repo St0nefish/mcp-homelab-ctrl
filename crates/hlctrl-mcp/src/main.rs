@@ -4104,8 +4104,10 @@ impl HomelabServer {
                        new directory; for a change to part of a file use homelab_file_edit. \
                        kind `file` (default, op file.write): `content` is required; requires the \
                        sha256 from your last read when the file exists, and refuses it when \
-                       creating. Existing files are rewritten in place, keeping owner, group \
-                       and mode unless owner/group/mode are given. A file covered by an \
+                       creating. A new file's missing parent directories are created first \
+                       (listed in `created_dirs`). Existing files are rewritten in place, \
+                       keeping owner, group and mode unless owner/group/mode are given. A \
+                       file covered by an \
                        enforcing `file_rules` rule (server.yaml) gets the rule's owner, group \
                        and mode, a new file instead of its parent's; an explicit value that \
                        differs from the rule wins for an operator, with `file_rule_notices` \
@@ -4175,6 +4177,8 @@ impl HomelabServer {
                 )
                 .await?;
             self.authorize_attrs(&principal, &resolved, &attrs)?;
+            self.authorize_created_parents(&principal, "file.write", &resolved)
+                .await?;
             Ok::<_, HlError>((inv, resolved))
         })
         .await
@@ -7846,7 +7850,8 @@ impl HomelabServer {
                        (files under the project directories that break a `file_rules` rule's \
                        owner, group or mode: `violations`, `truncated`, `unreadable`). \
                        `checks` limits \
-                       them. An unreachable node is in `skipped`. A grant gets \
+                       them. An unreachable node is in `skipped`. A grant, or an OAuth client \
+                       restricted by `principals`, gets \
                        `container_config` and `standards` for its own projects; the node-wide \
                        checks are skipped (`tenant_scope`). Read-only."
     )]
@@ -38130,6 +38135,7 @@ nodes:
     /// session, where approvals live.
     mod baseline_edge;
     mod explore_edge;
+    mod file_write_edge;
     mod lifecycle_edge;
     mod service_edge;
 

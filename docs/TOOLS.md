@@ -2467,6 +2467,32 @@ Write a file in full, creating it if needed; or create a directory.
   parent's permission bits without execute (a `0755` directory gives `0644`);
   an enforcing `file_rules` rule that covers the path supplies the attributes
   it names in place of the parent's (**File rules** above).
+- **Missing parents are created.** When the file's parent directory does not
+  exist, the write creates every missing directory on the way (the helper's
+  `dir.create` with `parents`), inside the same session and lock, after the
+  `pre-` snapshot (taken of the dataset of the deepest directory that
+  exists, before anything is created) and right before the file. Each
+  created directory takes its parent's owner and group and the helper's
+  default directory mode; `owner`, `group` and `mode` apply to the file
+  only. The response lists them in `created_dirs`. For a grant (tenant) or
+  an OAuth client restricted by `principals`, every directory the write
+  creates must lie within its rules' `file.write` coverage, like the file:
+  before anything is created, the outermost missing directory is authorized
+  as a `path` target too, so rules covering only the file itself, or a
+  directory below the missing ones, are refused `forbidden_by_grant` and
+  nothing is created; a project rule covers its project's directories. An
+  unrestricted operator (admin) is not scoped and is asked nothing more. The
+  path checks bind every caller: a file under `secrets/` is refused before
+  anything is asked of the node, and the helper checks every directory it
+  creates against the policy and the floor (`.zfs`/`.snapshots` and the
+  other floor paths). Only this tool and `hlctrl file-write` create missing
+  parents; every other write (an edit, the lifecycle and secret tools) is
+  `not_found` naming the missing parent. If the write fails after
+  directories were created, they are left in place, empty, and the error's
+  `data.created_dirs` names them where the error carries `data` (`not_found`,
+  `denied`, `helper`). A missing parent is never itself a grant refusal; a
+  directory the helper will not create is refused with the helper's own
+  answer (`denied` or `helper`).
 - A path under the project's `secrets/` is refused: secrets are written with
   `homelab_secret_set`.
 - A grant that gives `owner`, `group` or `mode` must also be allowed
@@ -2493,14 +2519,17 @@ Write a file in full, creating it if needed; or create a directory.
   "max_bytes"`, `max`, `value`. The same holds for an edit whose result is
   over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
-  `true` for a new file. `file_rule_notices` is present when non-empty.
+  `true` for a new file. `file_rule_notices` is present when non-empty;
+  `created_dirs` (the directories created for a missing parent, absolute,
+  outermost first) when the write created any.
 
 **Creating a directory** (kind `dir`, op `dir.create`):
 
 - `path`'s parent must exist. Omitted `owner`, `group` and `mode` come from
   the parent directory (its owner and group; its mode per the helper's
   `dir.create`). There is no `parents` form: one level per call, and a
-  missing parent is `not_found`.
+  missing parent is `not_found`, refused before anything is locked (a kind
+  `file` write creates its missing parents; see above).
 - A grant that gives `owner`, `group` or `mode` must also be allowed
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`.
 - A directory that already exists is left untouched (no chown, no chmod) and
@@ -5415,7 +5444,11 @@ Checks compose projects against the homelab compose standards (§Conventions,
   for `homelab_compose_baseline`), `node?`. With `service`: that one project
   (`node` only to pick among nodes). Without: every compose project on
   `node`, or on every helper node; for a grant, only the projects its
-  `compose.standards` rules cover, on the nodes they name.
+  `compose.standards` rules cover, on the nodes they name, each judged with
+  the compose allowance the grant gives that project alone, as the
+  single-project form is. An OAuth operator restricted by `principals` is
+  limited to the nodes and projects its rules cover; an unrestricted
+  operator is not limited.
 - Each project is dry-run by its node's helper (`compose.config`, every
   profile enabled) with the caller's role, then checked
   (`hlctrl_core::standards::project_report`).
@@ -8637,10 +8670,15 @@ one whose directory could not be listed is in `unreadable`. No `file_rules`
 section, or none naming the node, lists nothing. An
 unreachable node, or a check that could not be read, is in `skipped`.
 
-**Grants:** `container_config` and `standards` for the grant's own
-projects, each read with the compose allowance the grant gives that project
-alone (and its trusted mode); the node-wide checks are skipped (`why:
-tenant_scope`).
+**Grants and restricted clients:** a grant, and an OAuth operator restricted
+by a grant-shaped `allow` in `server.yaml` `principals`, get `container_config`
+and `standards` for the projects its rules cover, each read with the compose
+allowance the grant gives that project alone (and its trusted mode); the
+node-wide checks are skipped (`why: tenant_scope`). The scope is by node and
+project: a rule for `app` on one node does not read a project named `app` on
+another. A `node` its rules do not list, or a client no longer listed, is
+`forbidden_by_grant`. An unrestricted operator and the CLI (the admin) read
+every project and every check.
 
 **CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
 check names with dashes, e.g. `orphan-containers`, `file-rules`; the CLI reads

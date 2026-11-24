@@ -526,6 +526,7 @@ async fn write_once(
             .write_gate()
             .with_standards(ctx.standards)
             .with_file_rules(ctx.file_rules),
+        crate::files::apply::MissingParents::Refuse,
     )
     .await?;
     Ok(StepEnd::Done(json!({"path": resolved.path})))

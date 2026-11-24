@@ -2151,6 +2151,7 @@ async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
                 hlctrl_core::approval_gate::ADMIN
                     .with_standards(standards.as_ref())
                     .with_file_rules(file_rules.as_ref()),
+                hlctrl_core::files::apply::MissingParents::Create,
             )
             .await?;
             warn_standards(&resolved.path, changed.standards.as_ref());
@@ -7560,6 +7561,146 @@ mod tests {
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
         assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    /// An admin's absolute path outside the roots: a missing parent is made
+    /// by `dir.create` on the absolute parent, and reported absolute.
+    #[tokio::test]
+    async fn file_write_by_absolute_path_creates_a_missing_parent() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirCreate, DirCreateResult, PathResolve, PathResolveResult,
+        };
+        use hlctrl_core::priv_client::proto::types::{FsPathRef, RelPath};
+        let (h, inv, writes) = content_helper("", false);
+        h.on::<PathResolve, _>(|p| {
+            let abs = p.path.to_string();
+            if abs.starts_with("/etc/app/") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "parent directory does not exist",
+                )
+                .with("target", abs.as_str()));
+            }
+            Ok(PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: abs,
+            })
+        });
+        h.on::<DirCreate, _>(|p| {
+            assert!(p.parents);
+            assert!(matches!(&p.path, FsPathRef::Abs(a) if a.to_string() == "/etc/app/d"));
+            Ok(DirCreateResult {
+                created: vec![
+                    RelPath::parse("etc/app").unwrap(),
+                    RelPath::parse("etc/app/d").unwrap(),
+                ],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--node",
+                "box4",
+                "--path",
+                "/etc/app/d/x.conf",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true, "{out}");
+        assert_eq!(out["created_dirs"], json!(["/etc/app", "/etc/app/d"]));
+        assert_eq!(writes.lock().unwrap()[0].1, "x\n");
+        assert_eq!(h.calls_of(Method::DirCreate).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn file_write_creates_a_missing_parent_and_reports_it() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirCreate, DirCreateResult, PathResolve, PathResolveResult,
+        };
+        let (h, inv, writes) = content_helper("", false);
+        // The helper's `path.resolve`: `not_found` naming the path itself
+        // while its parent is missing, as `locate` answers.
+        h.on::<PathResolve, _>(|p| {
+            let abs = format!("/srv/apps/{}", p.path.rel());
+            if p.path.rel().as_str().starts_with("myapp/new/") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "parent directory does not exist",
+                )
+                .with("target", abs.as_str()));
+            }
+            Ok(PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: abs,
+            })
+        });
+        h.on::<DirCreate, _>(|p| {
+            assert!(p.parents);
+            assert_eq!(p.path.rel().as_str(), "myapp/new/deep");
+            Ok(DirCreateResult {
+                created: vec![
+                    hlctrl_core::priv_client::proto::types::RelPath::parse("myapp/new").unwrap(),
+                    hlctrl_core::priv_client::proto::types::RelPath::parse("myapp/new/deep")
+                        .unwrap(),
+                ],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new/deep/x.txt",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/new/deep/x.txt");
+        assert_eq!(
+            out["created_dirs"],
+            json!(["/srv/apps/myapp/new", "/srv/apps/myapp/new/deep"])
+        );
+        assert_eq!(writes.lock().unwrap()[0].1, "x\n");
+        let order: Vec<_> = h
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c.method, Method::DirCreate | Method::FileWrite))
+            .map(|c| (c.method, c.in_session))
+            .collect();
+        assert_eq!(
+            order,
+            [(Method::DirCreate, true), (Method::FileWrite, true)]
+        );
+
+        // A directory is still one level per call.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-create", "myapp", "--path", "new/deep/sub"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::DirCreate).len(), 1);
     }
 
     #[tokio::test]

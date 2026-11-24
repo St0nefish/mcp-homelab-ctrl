@@ -597,15 +597,17 @@ pub async fn preflight(
 ///
 /// Returns the change and whether a directory was created: a directory that
 /// already exists is left untouched (no chown, no chmod) and reported with
-/// `false`, its stat as `before`. `parents` is never sent, so a missing
-/// parent is the helper's own refusal.
+/// `false`, its stat as `before`. One level per call: `parents` is never
+/// sent, and a missing parent is refused before anything is locked.
 ///
 /// # Errors
 ///
-/// [`HlError::InvalidInput`] for an owner, group or mode the helper's rules
-/// refuse; as [`remove_file`] otherwise, without the not-found check: the
-/// helper refuses an existing path that is not a directory, a secret path and
-/// anything outside the node's policy.
+/// [`HlError::NotFound`] naming the parent when it does not exist
+/// ([`ResolvedFile::parent_missing`]); [`HlError::InvalidInput`] for an
+/// owner, group or mode the helper's rules refuse; as [`remove_file`]
+/// otherwise, without the not-found check: the helper refuses an existing
+/// path that is not a directory, a secret path and anything outside the
+/// node's policy.
 pub async fn create_dir(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -613,6 +615,10 @@ pub async fn create_dir(
     attrs: &AttrRequest,
     holder: Holder,
 ) -> Result<(Change, bool)> {
+    // One level per call.
+    if resolved.parent_missing {
+        return Err(resolved.missing_parent_error());
+    }
     let attrs = attrs.to_proto()?;
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
@@ -700,7 +706,9 @@ pub async fn validate_destination(
 ///
 /// # Errors
 ///
-/// As [`remove_file`]; [`validate_destination`]'s refusal, and
+/// As [`remove_file`]; [`HlError::NotFound`] naming the destination's parent
+/// when it does not exist ([`ResolvedFile::parent_missing`]), before anything
+/// is locked; [`validate_destination`]'s refusal, and
 /// [`HlError::StaleRead`] when the content changed while it was validated;
 /// the helper refuses a destination that exists (`conflict`, `exists`) and a
 /// move to another filesystem (`cross_device`).
@@ -712,6 +720,11 @@ pub async fn rename_file(
     holder: Holder,
 ) -> Result<Change> {
     require_exists(from)?;
+    // A rename never creates directories: a missing destination parent is
+    // refused before the lock and the snapshot.
+    if to.parent_missing {
+        return Err(to.missing_parent_error());
+    }
     // One directory, so one lock covers both sides: the same project, or
     // outside any project the same top-level directory or root.
     if from.project != to.project || from.dir_ref != to.dir_ref || from.node != to.node {
@@ -1121,6 +1134,30 @@ mod tests {
             serde_json::json!([{"warning": "no_snapshot_backend", "filesystem": "directory"}])
         );
         assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// A rename into a directory that does not exist is `not_found` naming
+    /// that directory, before any lock, snapshot or helper call.
+    #[tokio::test]
+    async fn a_rename_into_a_missing_directory_is_refused_before_the_lock() {
+        let h = canned_helper();
+        let from = at(&h, "conf/a.yml").await;
+        let mut to = at(&h, "nodir/b.yml").await;
+        to.exists = false;
+        to.parent_missing = true;
+        let e = rename_file(&h, &entry(), &from, &to, holder())
+            .await
+            .unwrap_err();
+        let HlError::NotFound { data, .. } = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(
+            data["target"],
+            format!("{CANNED_ROOT}/myapp/nodir"),
+            "{e:?}"
+        );
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::FileRename).is_empty());
     }
 
     /// On a node that takes snapshots, there is no `no_snapshot_backend`

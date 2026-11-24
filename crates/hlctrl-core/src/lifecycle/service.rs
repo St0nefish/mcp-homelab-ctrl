@@ -2323,6 +2323,7 @@ async fn seed(ctx: &LifecycleCtx<'_>, plan: &ServiceCreatePlan, d: &DataPlan) ->
                 .write_gate()
                 .with_standards(ctx.standards)
                 .with_file_rules(ctx.file_rules),
+            crate::files::apply::MissingParents::Refuse,
         )
         .await?;
         written.push(resolved.path);
@@ -2362,6 +2363,7 @@ async fn write_fragment(
             .write_gate()
             .with_standards(ctx.standards)
             .with_file_rules(ctx.file_rules),
+        crate::files::apply::MissingParents::Refuse,
     )
     .await?;
     let v = change.to_value(Value::Null);
@@ -2444,6 +2446,7 @@ pub async fn run(ctx: &LifecycleCtx<'_>, plan: ServiceCreatePlan) -> Result<Jour
                 .write_gate()
                 .with_standards(ctx.standards)
                 .with_file_rules(ctx.file_rules),
+            crate::files::apply::MissingParents::Refuse,
         )
         .await?;
         let v = change.to_value(Value::Null);
@@ -4306,6 +4309,7 @@ async fn write_compose(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> Resu
                 .write_gate()
                 .with_standards(ctx.standards)
                 .with_file_rules(ctx.file_rules),
+            crate::files::apply::MissingParents::Refuse,
         )
         .await?;
         let v = change.to_value(Value::Null);
@@ -4487,6 +4491,7 @@ async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Service
                     .write_gate()
                     .with_standards(ctx.standards)
                     .with_file_rules(ctx.file_rules),
+                crate::files::apply::MissingParents::Refuse,
             )
             .await?;
             let v = change.to_value(Value::Null);
