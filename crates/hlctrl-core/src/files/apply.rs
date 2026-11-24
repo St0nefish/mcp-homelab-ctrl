@@ -23,11 +23,13 @@
 //! written the commit has succeeded: an attribute step after it that fails is
 //! an [`AttrWarning`] on the outcome, not an error.
 
-use hlctrl_priv::proto::fs_ops::{FileAttrs, FileAttrsParams, FileWrite, FileWriteParams};
+use hlctrl_priv::proto::fs_ops::{
+    DirCreate, DirCreateParams, FileAttrs, FileAttrsParams, FileWrite, FileWriteParams,
+};
 use hlctrl_priv::proto::ops::Holder;
 pub use hlctrl_priv::proto::ops::HolderTool;
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
-use hlctrl_priv::proto::types::{Expect, Stat};
+use hlctrl_priv::proto::types::{Expect, FsAbsPath, FsPathRef, PathRef, Stat};
 use serde::Serialize;
 
 use crate::error::{HlError, Result};
@@ -35,7 +37,7 @@ use crate::files::attrs::{AttrName, AttrRequest, AttrWarning, Attrs, ProtoAttrs}
 use crate::files::edit::{Edit, apply_edits_counted, apply_edits_redacted};
 use crate::files::model::{self, MAX_FILE_BYTES};
 use crate::files::read::{ensure_fresh_served, read_write_base, served_digest};
-use crate::files::snapshot::capture_pre_write;
+use crate::files::snapshot::{capture_pre_write, capture_pre_write_at};
 use crate::files::target::ResolvedFile;
 use crate::files::validate::{validate_compose_in, validate_compose_shared};
 use crate::inventory::NodeEntry;
@@ -451,6 +453,9 @@ pub struct WriteOutcome {
     /// ([`crate::approval_gate::WriteGate::standards`]): `None` when the
     /// standards are off or nothing was rendered.
     pub standards: Option<crate::standards::StandardsReport>,
+    /// The missing parent directories the write created before the file,
+    /// as absolute paths, outermost first; empty when the parent existed.
+    pub created_dirs: Vec<String>,
 }
 
 /// Who holds a write's lock, for `lock.status`: the surface, the operation,
@@ -566,7 +571,15 @@ pub async fn write_file_gated(
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
-    let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
+    // A missing parent's directories are created on its nearest existing
+    // ancestor, so the snapshot is of that ancestor's dataset, taken before
+    // anything is created: a failed snapshot still leaves the node as it was.
+    let snapshot = if resolved.parent_missing {
+        let anchor = resolved.nearest_existing_ancestor(&mut session).await?;
+        capture_pre_write_at(&mut session, entry, resolved, anchor).await?
+    } else {
+        capture_pre_write(&mut session, entry, resolved).await?
+    };
     if let Some(check) = validate_compose_in(&mut session, resolved, after, shared).await? {
         crate::approval_gate::annotated(
             resolved,
@@ -579,14 +592,101 @@ pub async fn write_file_gated(
         gate.standards(runner, resolved, entry.lan_ip, &check)
             .await?;
     }
-    let commit = commit(&mut session, resolved, expect, after, request).await?;
+    let created_dirs = if resolved.parent_missing {
+        create_parents(&mut session, resolved).await?
+    } else {
+        Vec::new()
+    };
+    let commit = commit(&mut session, resolved, expect, after, request)
+        .await
+        .map_err(|e| left_behind(e, &created_dirs))?;
     drop(session);
 
     Ok(WriteOutcome {
         snapshot,
         commit,
         standards,
+        created_dirs,
     })
+}
+
+/// Create `resolved`'s missing parent directories (`dir.create` with
+/// `parents`) inside `session`, and return the ones created as absolute
+/// paths, outermost first. The helper judges every component it creates by
+/// the request's role, policy and floor; each created directory takes its
+/// parent's owner, group and default mode.
+///
+/// # Errors
+///
+/// As the helper's `dir.create`.
+async fn create_parents(
+    session: &mut impl HelperCall,
+    resolved: &ResolvedFile,
+) -> Result<Vec<String>> {
+    // The parent as the helper names it: in its root, or (an admin's path
+    // outside every root) absolute, beneath the host root.
+    let parent = match &resolved.path_ref {
+        FsPathRef::Root(_) => resolved.parent_ref().map(FsPathRef::Root),
+        FsPathRef::Abs(a) => a
+            .rel()
+            .parent()
+            .and_then(|rel| FsAbsPath::parse(&format!("/{rel}")).ok())
+            .map(FsPathRef::Abs),
+    }
+    .ok_or_else(|| HlError::InvalidInput {
+        message: format!("{} has no parent directory to create", resolved.path),
+    })?;
+    let made = session
+        .call::<DirCreate>(&DirCreateParams {
+            role: resolved.role(),
+            path: parent.clone(),
+            owner: None,
+            group: None,
+            mode: None,
+            parents: true,
+        })
+        .await?;
+    Ok(made
+        .created
+        .into_iter()
+        .map(|rel| match &parent {
+            FsPathRef::Root(p) => resolved
+                .policy
+                .abs_path(&PathRef {
+                    root: p.root.clone(),
+                    rel: rel.clone(),
+                })
+                .unwrap_or_else(|| rel.to_string()),
+            FsPathRef::Abs(_) => format!("/{rel}"),
+        })
+        .collect())
+}
+
+/// `e`, a write's failure after `created` directories were made for it, with
+/// those directories named where the error carries data (`created_dirs`):
+/// they are left in place, empty, and a retry finds them there.
+fn left_behind(e: HlError, created: &[String]) -> HlError {
+    if created.is_empty() {
+        return e;
+    }
+    let note = |data: &mut crate::error::ErrorData| {
+        data.insert("created_dirs".to_string(), serde_json::json!(created));
+    };
+    match e {
+        HlError::NotFound { message, mut data } => {
+            note(&mut data);
+            HlError::NotFound { message, data }
+        }
+        HlError::Denied { message, mut data } => {
+            note(&mut data);
+            HlError::Denied { message, data }
+        }
+        HlError::Helper { node, mut error } => {
+            note(&mut error.data);
+            HlError::Helper { node, error }
+        }
+        e => e,
+    }
 }
 
 #[cfg(test)]
@@ -818,6 +918,120 @@ mod tests {
         assert_eq!(out.commit.attrs.before, None);
         assert_eq!(out.commit.attrs.after.as_ref().unwrap().mode, "0640");
         assert_eq!(on_disk(&fx, "conf/new.yml").unwrap(), "n: 1\n");
+        // Its parent existed: nothing else was created.
+        assert!(out.created_dirs.is_empty());
+    }
+
+    /// A create under missing directories makes them, against the real ops,
+    /// and reports them; the requested attrs go to the file only.
+    #[tokio::test]
+    async fn a_create_under_a_missing_parent_makes_the_directories() {
+        let Some(fx) = fx() else { return };
+        let h = fx.helper();
+        let r = at(&h, &fx, "conf/a/b/new.yml").await;
+        assert!(r.parent_missing);
+        let req = AttrRequest::parse(None, None, Some("0640")).unwrap();
+        let out = write(&h, &r, Precondition::Absent, "n: 1\n", &req)
+            .await
+            .unwrap();
+        assert!(out.commit.created);
+        assert_eq!(on_disk(&fx, "conf/a/b/new.yml").unwrap(), "n: 1\n");
+        let dir = format!("{}/{APPS}/myapp/conf", fx.path().display());
+        assert_eq!(out.created_dirs, [format!("{dir}/a"), format!("{dir}/a/b")]);
+        let mode = |p: &str| {
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(fx.path().join(APPS).join("myapp").join(p))
+                    .unwrap()
+                    .permissions(),
+            ) & 0o7777
+        };
+        assert_eq!(mode("conf/a/b/new.yml"), 0o640);
+    }
+
+    /// A write that fails after its directories were made names them on the
+    /// error: they are left in place, empty.
+    #[tokio::test]
+    async fn a_write_failing_after_its_directories_names_them() {
+        let h = testing::canned_helper();
+        h.on::<hlctrl_priv::proto::fs_ops::DirCreate, _>(|p| {
+            let rel = p.path.rel().clone();
+            Ok(hlctrl_priv::proto::fs_ops::DirCreateResult {
+                created: vec![rel],
+                before: None,
+                after: None,
+            })
+        });
+        h.on::<FileWrite, _>(|_| Err(HelperError::new(ErrorKind::Io, "disk full")));
+        let mut r = testing::resolve_canned(
+            &h,
+            &FileSelector::Relative("new/x.txt".into()),
+            Operation::Mutate,
+        )
+        .await
+        .unwrap();
+        r.exists = false;
+        r.parent_missing = true;
+        let e = write(&h, &r, Precondition::Absent, "x\n", &AttrRequest::default())
+            .await
+            .unwrap_err();
+        let HlError::Helper { error, .. } = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(
+            error.data["created_dirs"],
+            serde_json::json!([format!("{}/myapp/new", testing::CANNED_ROOT)])
+        );
+    }
+
+    /// The directories are made in the write's session, before the file, and
+    /// only when the parent is missing.
+    #[tokio::test]
+    async fn the_directories_are_made_in_the_session_before_the_file() {
+        for missing in [true, false] {
+            let h = testing::canned_helper();
+            canned_write(&h);
+            h.on::<hlctrl_priv::proto::fs_ops::DirCreate, _>(|p| {
+                Ok(hlctrl_priv::proto::fs_ops::DirCreateResult {
+                    created: vec![p.path.rel().clone()],
+                    before: None,
+                    after: None,
+                })
+            });
+            let mut r = testing::resolve_canned(
+                &h,
+                &FileSelector::Relative("new/x.txt".into()),
+                Operation::Mutate,
+            )
+            .await
+            .unwrap();
+            r.exists = false;
+            r.parent_missing = missing;
+            let out = write(&h, &r, Precondition::Absent, "x\n", &AttrRequest::default())
+                .await
+                .unwrap();
+            let calls: Vec<(Method, bool)> = h
+                .calls()
+                .into_iter()
+                .filter(|c| matches!(c.method, Method::DirCreate | Method::FileWrite))
+                .map(|c| (c.method, c.in_session))
+                .collect();
+            if missing {
+                assert_eq!(
+                    calls,
+                    [(Method::DirCreate, true), (Method::FileWrite, true)]
+                );
+                let d = &h.calls_of(Method::DirCreate)[0];
+                assert_eq!(d.params["parents"], true);
+                assert_eq!(d.params["path"]["rel"], "myapp/new");
+                assert_eq!(
+                    out.created_dirs,
+                    [format!("{}/myapp/new", testing::CANNED_ROOT)]
+                );
+            } else {
+                assert_eq!(calls, [(Method::FileWrite, true)]);
+                assert!(out.created_dirs.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

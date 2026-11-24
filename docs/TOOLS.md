@@ -2467,6 +2467,25 @@ Write a file in full, creating it if needed; or create a directory.
   parent's permission bits without execute (a `0755` directory gives `0644`);
   an enforcing `file_rules` rule that covers the path supplies the attributes
   it names in place of the parent's (**File rules** above).
+- **Missing parents are created.** When the file's parent directory does not
+  exist, the write creates every missing directory on the way (the helper's
+  `dir.create` with `parents`), inside the same session and lock, after the
+  `pre-` snapshot (taken of the dataset of the deepest directory that
+  exists, before anything is created) and right before the file. Each
+  created directory takes its parent's owner and group and the helper's
+  default directory mode; `owner`, `group` and `mode` apply to the file
+  only. The response lists them in `created_dirs`. The path is judged as any
+  file path is: a grant (tenant) needs nothing beyond `file.write` on the
+  file's path, and its path coverage bounds where directories can appear
+  (outside it the call is `forbidden_by_grant`); an operator (admin) has no
+  scope limit. The path checks bind both callers: a file under `secrets/` is
+  refused before anything is asked of the node, and the helper checks every
+  directory it creates against the policy and the floor (`.zfs`/`.snapshots`
+  and the other floor paths). If the write fails after
+  directories were created, they are left in place, empty, and the error's
+  `data.created_dirs` names them where the error carries `data`. A missing
+  parent is never a grant refusal: a path the write cannot reach is
+  `not_found` naming the directory.
 - A path under the project's `secrets/` is refused: secrets are written with
   `homelab_secret_set`.
 - A grant that gives `owner`, `group` or `mode` must also be allowed
@@ -2493,14 +2512,17 @@ Write a file in full, creating it if needed; or create a directory.
   "max_bytes"`, `max`, `value`. The same holds for an edit whose result is
   over it.
 - **Returns:** as `homelab_file_edit`, without `replacements`; `created` is
-  `true` for a new file. `file_rule_notices` is present when non-empty.
+  `true` for a new file. `file_rule_notices` is present when non-empty;
+  `created_dirs` (the directories created for a missing parent, absolute,
+  outermost first) when the write created any.
 
 **Creating a directory** (kind `dir`, op `dir.create`):
 
 - `path`'s parent must exist. Omitted `owner`, `group` and `mode` come from
   the parent directory (its owner and group; its mode per the helper's
   `dir.create`). There is no `parents` form: one level per call, and a
-  missing parent is `not_found`.
+  missing parent is `not_found`, refused before anything is locked (a kind
+  `file` write creates its missing parents; see above).
 - A grant that gives `owner`, `group` or `mode` must also be allowed
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`.
 - A directory that already exists is left untouched (no chown, no chmod) and

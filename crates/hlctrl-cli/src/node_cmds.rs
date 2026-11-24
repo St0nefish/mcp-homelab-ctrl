@@ -7563,6 +7563,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_write_creates_a_missing_parent_and_reports_it() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirCreate, DirCreateResult, PathResolve, PathResolveResult,
+        };
+        let (h, inv, writes) = content_helper("", false);
+        // The helper's `path.resolve`: `not_found` naming the path itself
+        // while its parent is missing, as `locate` answers.
+        h.on::<PathResolve, _>(|p| {
+            let abs = format!("/srv/apps/{}", p.path.rel());
+            if p.path.rel().as_str().starts_with("myapp/new/") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "parent directory does not exist",
+                )
+                .with("target", abs.as_str()));
+            }
+            Ok(PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: abs,
+            })
+        });
+        h.on::<DirCreate, _>(|p| {
+            assert!(p.parents);
+            assert_eq!(p.path.rel().as_str(), "myapp/new/deep");
+            Ok(DirCreateResult {
+                created: vec![
+                    hlctrl_core::priv_client::proto::types::RelPath::parse("myapp/new").unwrap(),
+                    hlctrl_core::priv_client::proto::types::RelPath::parse("myapp/new/deep")
+                        .unwrap(),
+                ],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "myapp",
+                "--path",
+                "new/deep/x.txt",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true);
+        assert_eq!(out["path"], "/srv/apps/myapp/new/deep/x.txt");
+        assert_eq!(
+            out["created_dirs"],
+            json!(["/srv/apps/myapp/new", "/srv/apps/myapp/new/deep"])
+        );
+        assert_eq!(writes.lock().unwrap()[0].1, "x\n");
+        let order: Vec<_> = h
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c.method, Method::DirCreate | Method::FileWrite))
+            .map(|c| (c.method, c.in_session))
+            .collect();
+        assert_eq!(
+            order,
+            [(Method::DirCreate, true), (Method::FileWrite, true)]
+        );
+
+        // A directory is still one level per call.
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-create", "myapp", "--path", "new/deep/sub"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::DirCreate).len(), 1);
+    }
+
+    #[tokio::test]
     async fn file_write_creates_and_overwrites_under_the_hash_rule() {
         // Creating: no hash, the write expects the file absent.
         let (h, inv, writes) = content_helper("", false);

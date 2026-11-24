@@ -597,15 +597,17 @@ pub async fn preflight(
 ///
 /// Returns the change and whether a directory was created: a directory that
 /// already exists is left untouched (no chown, no chmod) and reported with
-/// `false`, its stat as `before`. `parents` is never sent, so a missing
-/// parent is the helper's own refusal.
+/// `false`, its stat as `before`. One level per call: `parents` is never
+/// sent, and a missing parent is refused before anything is locked.
 ///
 /// # Errors
 ///
-/// [`HlError::InvalidInput`] for an owner, group or mode the helper's rules
-/// refuse; as [`remove_file`] otherwise, without the not-found check: the
-/// helper refuses an existing path that is not a directory, a secret path and
-/// anything outside the node's policy.
+/// [`HlError::NotFound`] naming the parent when it does not exist
+/// ([`ResolvedFile::parent_missing`]); [`HlError::InvalidInput`] for an
+/// owner, group or mode the helper's rules refuse; as [`remove_file`]
+/// otherwise, without the not-found check: the helper refuses an existing
+/// path that is not a directory, a secret path and anything outside the
+/// node's policy.
 pub async fn create_dir(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -613,6 +615,19 @@ pub async fn create_dir(
     attrs: &AttrRequest,
     holder: Holder,
 ) -> Result<(Change, bool)> {
+    if resolved.parent_missing {
+        let parent = std::path::Path::new(&resolved.path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        return Err(HlError::NotFound {
+            message: format!(
+                "parent directory {parent} does not exist; a directory is created one level \
+                 per call"
+            ),
+            data: serde_json::Map::from_iter([("target".to_string(), parent.into())]),
+        });
+    }
     let attrs = attrs.to_proto()?;
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)

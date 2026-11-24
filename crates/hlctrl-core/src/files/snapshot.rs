@@ -81,10 +81,26 @@ pub async fn capture_pre_write(
     entry: &NodeEntry,
     resolved: &ResolvedFile,
 ) -> Result<Option<Vec<String>>> {
+    capture_pre_write_at(session, entry, resolved, resolved.snapshot_anchor()).await
+}
+
+/// [`capture_pre_write`] resolved from `anchor` (an existing path in
+/// `resolved`'s root) rather than [`ResolvedFile::snapshot_anchor`]: for a
+/// write whose parent directories are missing, the nearest existing
+/// ancestor ([`ResolvedFile::nearest_existing_ancestor`]).
+///
+/// # Errors
+///
+/// As [`capture_pre_write`].
+pub async fn capture_pre_write_at(
+    session: &mut impl HelperCall,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    anchor: Option<PathRef>,
+) -> Result<Option<Vec<String>>> {
     // Outside every root no dataset the policy knows holds the path: there is
     // nothing to snapshot, and the write proceeds with `snapshot: null`.
-    let (Some(anchor), Some(dir_ref)) = (resolved.snapshot_anchor(), resolved.dir_ref.as_ref())
-    else {
+    let (Some(anchor), Some(dir_ref)) = (anchor, resolved.dir_ref.as_ref()) else {
         return Ok(None);
     };
     capture(

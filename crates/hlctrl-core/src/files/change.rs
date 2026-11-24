@@ -125,6 +125,9 @@ pub struct FileChange {
     /// The compose standards verdict on a compose file's write (an admin's
     /// warnings; a tenant's write with an error finding was refused).
     pub standards: Option<crate::standards::StandardsReport>,
+    /// The missing parent directories the write created before the file, as
+    /// absolute paths, outermost first; empty when its parent existed.
+    pub created_dirs: Vec<String>,
 }
 
 impl FileChange {
@@ -148,6 +151,9 @@ impl FileChange {
         }
         if !self.rule_notices.is_empty() {
             body["file_rule_notices"] = json!(self.rule_notices);
+        }
+        if !self.created_dirs.is_empty() {
+            body["created_dirs"] = json!(self.created_dirs);
         }
         if let Some(s) = &self.standards {
             body["standards"] = s.to_value();
@@ -252,6 +258,7 @@ pub(crate) async fn write_validated(
         snapshot,
         commit,
         standards,
+        created_dirs,
     } = write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
         .await
         .map_err(withhold)?;
@@ -272,6 +279,7 @@ pub(crate) async fn write_validated(
         change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
         standards,
+        created_dirs,
     })
 }
 
@@ -810,6 +818,7 @@ mod tests {
             change_warnings: vec![],
             replacements: Some(2),
             standards: None,
+            created_dirs: vec![],
         };
         let log = json!({"logged": false});
         assert!(change.to_value(log.clone()).get("replacements").is_none());
@@ -840,6 +849,7 @@ mod tests {
             }],
             replacements: None,
             standards: None,
+            created_dirs: vec![],
         };
         let body = change.to_value(json!({"logged": false}));
         assert_eq!(body["snapshot"], Value::Null);
