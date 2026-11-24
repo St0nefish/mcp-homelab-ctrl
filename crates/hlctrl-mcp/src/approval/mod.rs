@@ -1088,58 +1088,59 @@ impl crate::HomelabServer {
                     .to_string(),
             });
         }
-        let gate_kind = match selected.usable(principal.client_id(), has_sub(principal)) {
-            Ok(g) => g,
-            Err(u) => {
-                let (setting, key) = cfg
-                    .gate
-                    .unavailable
-                    .for_call(req.reasons.contains(&Reason::AlwaysTool));
-                let allow = setting == config::UnavailableGate::Allow;
-                self.audit_approval(
-                    principal,
-                    &req.tool,
-                    audit_target(
-                        None,
-                        Some(selected.kind),
+        let gate_kind =
+            match selected.usable_by(principal.client_id(), has_sub(principal), &ctx.view) {
+                Ok(g) => g,
+                Err(u) => {
+                    let (setting, key) = cfg
+                        .gate
+                        .unavailable
+                        .for_call(req.reasons.contains(&Reason::AlwaysTool));
+                    let allow = setting == config::UnavailableGate::Allow;
+                    self.audit_approval(
+                        principal,
                         &req.tool,
-                        &req.op,
-                        &digest,
-                        &kinds,
-                    ),
-                    allow,
-                    if allow {
-                        format!("no_gate_available ({})", u.reason)
-                    } else {
-                        format!("unavailable ({})", u.reason)
-                    },
-                )
-                .await;
-                if !allow {
-                    return Err(HlError::ApprovalUnavailable {
-                        reason: u.reason,
-                        message: format!(
-                            "{}; or set {key} to allow, to run such calls unasked",
-                            u.message
+                        audit_target(
+                            None,
+                            Some(selected.kind),
+                            &req.tool,
+                            &req.op,
+                            &digest,
+                            &kinds,
                         ),
-                        config: u.config,
-                    });
-                }
-                let mut st = ctx.state();
-                let unasked = st.unasked.get_or_insert(Unasked {
-                    why: u.reason,
-                    key,
-                    reasons: Vec::new(),
-                });
-                for k in &kinds {
-                    if !unasked.reasons.contains(k) {
-                        unasked.reasons.push(k);
+                        allow,
+                        if allow {
+                            format!("no_gate_available ({})", u.reason)
+                        } else {
+                            format!("unavailable ({})", u.reason)
+                        },
+                    )
+                    .await;
+                    if !allow {
+                        return Err(HlError::ApprovalUnavailable {
+                            reason: u.reason,
+                            message: format!(
+                                "{}; or set {key} to allow, to run such calls unasked",
+                                u.message
+                            ),
+                            config: u.config,
+                        });
                     }
+                    let mut st = ctx.state();
+                    let unasked = st.unasked.get_or_insert(Unasked {
+                        why: u.reason,
+                        key,
+                        reasons: Vec::new(),
+                    });
+                    for k in &kinds {
+                        if !unasked.reasons.contains(k) {
+                            unasked.reasons.push(k);
+                        }
+                    }
+                    st.covered.extend(req.reasons);
+                    return Ok(());
                 }
-                st.covered.extend(req.reasons);
-                return Ok(());
-            }
-        };
+            };
         let summary = summary::build(&req);
         // D20: a session that can use both gates asks a summary the
         // elicitation dialog cannot show whole through approve_tool.
@@ -1963,7 +1964,7 @@ impl crate::HomelabServer {
         for p in expired {
             let target = audit_target(
                 Some(&p.id),
-                Some(GateKind::ApproveTool),
+                Some(p.gate),
                 &p.tool,
                 "",
                 &p.digest,

@@ -217,6 +217,35 @@ impl Selected {
         }
     }
 
+    /// [`Self::usable`] for a client that declared `view`: a forced
+    /// elicitation gate ([`GateSource`] other than `auto`, which picks
+    /// elicitation only for a client that declared it) is unavailable to a
+    /// client that declared no form elicitation, since the form it would be
+    /// returned could not be answered.
+    pub fn usable_by(
+        &self,
+        client_id: Option<&str>,
+        has_sub: bool,
+        view: &SessionView,
+    ) -> Result<GateKind, Unavailable> {
+        if self.kind == GateKind::Elicitation && !view.form_elicitation {
+            let config = match (self.source, client_id) {
+                (GateSource::StaticToken, _) => "approval.gate.static_token".to_string(),
+                (GateSource::Client, Some(c)) => format!("approval.gate.clients.{c}"),
+                _ => "approval.gate.default".to_string(),
+            };
+            return Err(Unavailable {
+                reason: "no_form_elicitation",
+                message: "this client's gate is `elicitation`, and the client declared no form \
+                          elicitation, so the form could not be answered; set the gate to \
+                          approve_tool or use a client that declares form elicitation"
+                    .to_string(),
+                config: Some(config),
+            });
+        }
+        self.usable(client_id, has_sub)
+    }
+
     /// The gate, when it can ask (`none` asks nothing, so it always can).
     /// `link` cannot in this version (the approval page is not served), and
     /// never without an OAuth subject (`has_sub`), which is what a link

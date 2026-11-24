@@ -910,8 +910,9 @@ and disagree resolve to `required`.
 
   - `approval_unavailable` (+`reason`, `config`) — the call needs approval
     and could not be asked: `reason` is `link_unavailable` (the client's
-    gate is `link`, which this server does not serve) or `no_subject`
-    (`link` without an OAuth subject), both only where the
+    gate is `link`, which this server does not serve), `no_form_elicitation` (the gate is
+    forced to `elicitation` and the client declared no form elicitation) or `no_subject`
+    (`link` without an OAuth subject), each only where the
     `approval.gate.unavailable` key for the call is `refuse` (`always` by
     default); `too_many_items` (the summary cannot show every new compose item
     and an elevated one would be left out: split the change);

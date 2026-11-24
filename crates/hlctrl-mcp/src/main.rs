@@ -780,7 +780,7 @@ fn settle(r: Result<Value, Value>) -> Json<ToolOutput> {
     Json(ToolOutput(r.unwrap_or_else(|e| e)))
 }
 
-/// The server instructions sent in `initialize`: the only text always in an
+/// The server instructions sent in `server/discover`: the only text always in an
 /// agent's context, so it carries the model of the tools rather than any one
 /// tool's detail. A deployment can replace or extend it
 /// (`HOMELAB_MCP_DESCRIPTIONS_FILE`, `descriptions.rs`). It is the same for
@@ -7268,9 +7268,15 @@ impl HomelabServer {
         let result = async {
             self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
             let principal = Self::caller()?;
-            let (inv, auth) = self
-                .project_target(&principal, op, &p.project, p.node.as_deref())
-                .await?;
+            // Resolved gathering: an `always` tool's one prompt is the
+            // lifecycle plan's, asked once it is made, not at the target.
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
             let m = auth.project().clone();
             let own = self.is_own_project(&m);
             if own && matches!(principal, Principal::Grant(_)) {
@@ -7411,9 +7417,15 @@ impl HomelabServer {
         let result = async {
             self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
             let principal = Self::caller()?;
-            let (inv, auth) = self
-                .project_target(&principal, op, &p.project, p.node.as_deref())
-                .await?;
+            // Resolved gathering: an `always` tool's one prompt is the
+            // lifecycle plan's, asked once it is made, not at the target.
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
             let m = auth.project().clone();
             let own = self.is_own_project(&m);
             if own && matches!(principal, Principal::Grant(_)) {
@@ -37005,6 +37017,79 @@ nodes:
                     ]
                 );
                 client.cancel().await.unwrap();
+            }
+
+            /// A tool set to `always` whose handler makes a plan asks once, for
+            /// the plan, however it is answered: the target resolution gathers
+            /// instead of asking, so the retry of the one ask covers the call
+            /// (a second ask would be `approval_stale` for ever).
+            #[tokio::test]
+            async fn an_always_lifecycle_tool_asks_once_and_its_retry_runs() {
+                use hlctrl_core::lifecycle::lab::Lab;
+                let Some(lab) = Lab::new() else { return };
+                let tmp = tempfile::tempdir().unwrap();
+                let state = lab.state_repo(tmp.path());
+                let mut server = test_server(&state, Arc::new(lab.h.clone()));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(&format!(
+                        "{}approval:\n  tools: {{homelab_service_create: always}}\n",
+                        Lab::STANDARDS_YAML
+                    ))
+                    .unwrap(),
+                );
+                server.store = Some(Arc::new(
+                    store::Store::open(&tmp.path().join("store"))
+                        .await
+                        .expect("store"),
+                ));
+                let client = Client::new("other", true).answering(vec![answer(
+                    ElicitationAction::Accept,
+                    Some(json!({"approve": true})),
+                )]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let made = call(
+                    &client,
+                    "homelab_service_create",
+                    json!({"node": "box4", "project": "media", "reason": "r",
+                           "service": {"name": "api", "image": "nginx:latest",
+                                       "healthcheck": "true"}}),
+                )
+                .await;
+                assert!(made.get("error").is_none(), "{made}");
+                assert_eq!(shown.lock().unwrap().len(), 1, "one prompt, for the plan");
+            }
+
+            /// A gate forced to `elicitation` cannot ask a client that
+            /// declared no form elicitation: the form could not be answered,
+            /// so the call is `approval_unavailable` at once instead of being
+            /// held until it expires. A client that declared it is asked.
+            #[tokio::test]
+            async fn a_forced_elicitation_gate_needs_a_client_that_can_show_the_form() {
+                let (_d, mut server, h) = privileged_exec_server().await;
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {gate: {default: elicitation}, tools: {homelab_docker_exec: always}}",
+                    )
+                    .unwrap(),
+                );
+                let mute = connect(&server, oauth("me"), Client::new("other", false)).await;
+                let out = call(&mute, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(out["error"], "approval_unavailable", "{out}");
+                assert_eq!(out["reason"], "no_form_elicitation", "{out}");
+                assert_eq!(server.pending.len(), 0, "nothing was held");
+                assert!(execs(&h).is_empty());
+
+                let client = Client::new("other", true).answering(vec![answer(
+                    ElicitationAction::Accept,
+                    Some(json!({"approve": true})),
+                )]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(shown.lock().unwrap().len(), 1);
+                assert_eq!(execs(&h).len(), 1);
             }
 
             /// A container that is not privileged asks nothing under the
