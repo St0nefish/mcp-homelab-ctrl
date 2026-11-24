@@ -706,7 +706,9 @@ pub async fn validate_destination(
 ///
 /// # Errors
 ///
-/// As [`remove_file`]; [`validate_destination`]'s refusal, and
+/// As [`remove_file`]; [`HlError::NotFound`] naming the destination's parent
+/// when it does not exist ([`ResolvedFile::parent_missing`]), before anything
+/// is locked; [`validate_destination`]'s refusal, and
 /// [`HlError::StaleRead`] when the content changed while it was validated;
 /// the helper refuses a destination that exists (`conflict`, `exists`) and a
 /// move to another filesystem (`cross_device`).
@@ -718,6 +720,11 @@ pub async fn rename_file(
     holder: Holder,
 ) -> Result<Change> {
     require_exists(from)?;
+    // A rename never creates directories: a missing destination parent is
+    // refused before the lock and the snapshot.
+    if to.parent_missing {
+        return Err(to.missing_parent_error());
+    }
     // One directory, so one lock covers both sides: the same project, or
     // outside any project the same top-level directory or root.
     if from.project != to.project || from.dir_ref != to.dir_ref || from.node != to.node {
@@ -1127,6 +1134,30 @@ mod tests {
             serde_json::json!([{"warning": "no_snapshot_backend", "filesystem": "directory"}])
         );
         assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// A rename into a directory that does not exist is `not_found` naming
+    /// that directory, before any lock, snapshot or helper call.
+    #[tokio::test]
+    async fn a_rename_into_a_missing_directory_is_refused_before_the_lock() {
+        let h = canned_helper();
+        let from = at(&h, "conf/a.yml").await;
+        let mut to = at(&h, "nodir/b.yml").await;
+        to.exists = false;
+        to.parent_missing = true;
+        let e = rename_file(&h, &entry(), &from, &to, holder())
+            .await
+            .unwrap_err();
+        let HlError::NotFound { data, .. } = &e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(
+            data["target"],
+            format!("{CANNED_ROOT}/myapp/nodir"),
+            "{e:?}"
+        );
+        assert!(h.sessions().is_empty());
+        assert!(h.calls_of(Method::FileRename).is_empty());
     }
 
     /// On a node that takes snapshots, there is no `no_snapshot_backend`
