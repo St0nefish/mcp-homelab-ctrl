@@ -464,7 +464,10 @@ and disagree resolve to `required`.
     byte for byte. A summary that differs is `approval_mismatch` with the
     stored summary in its `data`, and the call stays held for two such
     answers; the third discards it (`approval_stale`). Any session of the
-    same caller may answer.
+    same caller may answer. A hold is taken only through the gate that made
+    it: a 2026-07-28 retry that names an `approve_tool` hold as its
+    `requestState` is `approval_expired` and leaves the hold in place, and
+    `homelab_approve` cannot run an elicitation's ask.
 
   - **`link`:** this server serves no approval page, so a
     `link` session has no usable gate; nor has a `link` session without an

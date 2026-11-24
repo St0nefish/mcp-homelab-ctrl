@@ -62,13 +62,16 @@ project without supervision.
   access control and the grant definition (ops × targets, approval, and any
   allowance for networks, paths or capabilities a grant needs). That's where the
   owner can give or change them in one place, and where the caller kind is known.
+
 - **Node policy is hard to edit and blind to the caller.** The helper's
   `nodes/<host>/policy.yaml` can't tell the owner from a grant. It holds only the
   node's own facts and the floor every caller shares: the filesystem layout
   (datasets, roots), where projects may live, and the update settings.
+
 - **Don't put per-project or per-caller allowlists in node policy.** Anything
   there applies to the owner as a refusal, and an onerous one gets opened wide to
   keep it out of the way, which leaves it protecting nothing.
+
 - **A hard refusal for every caller is only for host-safety floors.** The floor
   covers:
   - writes that escape the filesystem through links;
@@ -82,6 +85,7 @@ project without supervision.
   The list and its reasons are in `docs/decisions/two-caller-roles.md`.
   Everything else is either grant-scope containment, which never applies to
   the operator, or an approval prompt.
+
 - **Each helper request carries the caller's role** (`hlctrl_priv::proto::Role`,
   threaded as `hlctrl_core::caller::CallerRole`, with no default). The helper's
   judging by role is being built on `feature/two-caller-model`. Check the code
@@ -89,6 +93,7 @@ project without supervision.
   `admin` for operator sessions and the CLI, `tenant` with the grant's allowance
   for grant tokens. Anything that judges per caller judges on that role, never
   on node policy.
+
 - **Trusted (dev/test) mode is project-level, owner-set and tenant-only.** The
   owner lists a project in the controller's `server.yaml` `trusted_projects`
   (node, project, a required `reason`, an optional `until`); no tool writes it
@@ -223,7 +228,10 @@ An image-based safety check is never the answer to a security finding. Contain t
   operator's client must be listed (`owner`, or restricted to a grant-shaped
   `allow`); it binds OAuth operators only (`principals`, `authz::permits`).
   An operator's (admin's) calls are approved as the server decides
-  (`approval`: gate per session or per call, per-tool modes, content triggers).
+  (`approval`: gate per client or per call, per-tool modes, content triggers).
+  The server serves every MCP revision up to 2026-07-28: a 2026-07-28 client has
+  no session, declares itself in each request's `_meta` and answers an approval
+  by retrying the call; older clients keep their `initialize` session.
   An operator client or the static token whose gate is `none` in `server.yaml`
   (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
   automation: asked nothing, every would-be ask audited `approved_upstream`. A

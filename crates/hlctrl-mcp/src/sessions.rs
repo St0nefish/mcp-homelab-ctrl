@@ -55,6 +55,14 @@ enum Target {
 }
 
 impl Target {
+    /// Whether it is a session's peer. Only a peer is forgotten for a
+    /// notification it could not take or to make room: a sink stays valid
+    /// until its `listen` request ends, which its [`Registration`] records,
+    /// and a client that cannot be told stays subscribed.
+    fn is_peer(&self) -> bool {
+        matches!(self, Target::Peer(_))
+    }
+
     /// Whether its transport is known to be closed. A sink is recorded only
     /// while its `listen` request is open ([`Registration`] removes it), so it
     /// is never known closed here.
@@ -188,7 +196,8 @@ impl GrantSessions {
         let entries = map.entry(grant.clone()).or_default();
         entries.retain(|e| e.session != session);
         if entries.len() >= MAX_SESSIONS_PER_GRANT {
-            let dropped = entries.remove(0);
+            let at = entries.iter().position(|e| e.target.is_peer()).unwrap_or(0);
+            let dropped = entries.remove(at);
             debug!(grant = %grant, session = %dropped.session,
                    "grant session registry full; dropped the oldest session");
         }
@@ -246,7 +255,7 @@ impl GrantSessions {
         if !failed.is_empty() {
             let mut map = self.lock();
             if let Some(entries) = map.get_mut(grant) {
-                entries.retain(|e| !failed.contains(&e.session));
+                entries.retain(|e| !e.target.is_peer() || !failed.contains(&e.session));
                 if entries.is_empty() {
                     map.remove(grant);
                 }
@@ -319,7 +328,8 @@ impl OperatorSessions {
         let mut entries = self.lock();
         entries.retain(|e| !e.target.closed() && e.session != session);
         if entries.len() >= MAX_OPERATOR_SESSIONS {
-            entries.remove(0);
+            let at = entries.iter().position(|e| e.target.is_peer()).unwrap_or(0);
+            entries.remove(at);
         }
         entries.push(Entry {
             session: session.to_string(),
@@ -352,7 +362,8 @@ impl OperatorSessions {
         }
         result.pruned = failed.len();
         if !failed.is_empty() {
-            self.lock().retain(|e| !failed.contains(&e.session));
+            self.lock()
+                .retain(|e| !e.target.is_peer() || !failed.contains(&e.session));
         }
         result
     }

@@ -9245,16 +9245,6 @@ impl rmcp::ServerHandler for HomelabServer {
         // the ask in place of the result, and the client retries the call
         // with the human's answer (`requestState` the held call's id).
         let mrtr = approval::gate::is_mrtr(&context);
-        if mrtr && request.request_state.is_some() && request.name != approval::APPROVE_TOOL {
-            match self.take_answered(&principal, &request).await {
-                Ok(pre) => pre_approved = Some(pre),
-                Err(e) => {
-                    return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
-                        Json(ToolOutput::err(&e)),
-                    );
-                }
-            }
-        }
         if request.name == approval::APPROVE_TOOL {
             if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
                 if let Some(audit) = &audit {
@@ -9288,6 +9278,19 @@ impl rmcp::ServerHandler for HomelabServer {
                     .await;
             }
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+        }
+        // The retry of a call that returned its ask: its answer is taken
+        // only once the tool is known to be the caller's, so a tool hidden
+        // since the ask does not spend the approval.
+        if mrtr && request.request_state.is_some() && request.name != approval::APPROVE_TOOL {
+            match self.take_answered(&principal, &request).await {
+                Ok(pre) => pre_approved = Some(pre),
+                Err(e) => {
+                    return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                        Json(ToolOutput::err(&e)),
+                    );
+                }
+            }
         }
         // The limit is fixed here, with the check that admitted the call: a
         // reload that removes the client while the call waits to be approved
@@ -36884,6 +36887,39 @@ nodes:
                 .await;
                 assert!(ran.get("error").is_none(), "{ran}");
                 assert_eq!(execs(&h).len(), 1);
+            }
+
+            /// A call held for `homelab_approve` is released by the human's
+            /// answer to that tool's flagged prompt, never by a retry that
+            /// forges the elicitation answer with the held id as its
+            /// `requestState`: the hold is not that gate's, so it is as if
+            /// unheld, and stays held for its own.
+            #[tokio::test]
+            async fn a_forged_answer_cannot_release_an_approve_tool_hold() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(
+                    &server,
+                    oauth("me"),
+                    Client::new("claude-code", false).latest(),
+                )
+                .await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["data"]["gate"], "approve_tool", "{held}");
+                let id = held["data"]["approval_id"].as_str().unwrap().to_string();
+                let out = client
+                    .call_tool_once(retry(&id, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_expired");
+                assert!(execs(&h).is_empty(), "the forged answer ran the call");
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": held["data"]["summary"]}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(execs(&h).len(), 1, "still held for homelab_approve");
             }
 
             /// D20: a mismatch from another caller or session tells nothing

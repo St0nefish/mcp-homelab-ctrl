@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolRequestParams;
 
+use super::config::GateKind;
+
 /// Most calls held for one caller at once.
 pub const MAX_PER_CALLER: usize = 64;
 
@@ -41,6 +43,10 @@ pub struct Pending {
     /// The call as received, replayed by `homelab_approve`.
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
+    /// The gate that asked: `approve_tool` holds are run by `homelab_approve`,
+    /// `elicitation` holds by the retry that answers the ask. Neither path
+    /// takes the other's.
+    pub gate: GateKind,
     /// [`super::ApprovalRequest::digest`] of what it asked.
     pub digest: String,
     pub summary: String,
@@ -62,6 +68,8 @@ impl Pending {
 pub struct Hold {
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
+    /// The gate that asked: only its own path takes the hold.
+    pub gate: GateKind,
     pub digest: String,
     pub summary: String,
     pub tool: String,
@@ -132,6 +140,7 @@ impl PendingStore {
             id: new_id(),
             request: h.request,
             caller: h.caller,
+            gate: h.gate,
             digest: h.digest,
             summary: h.summary,
             tool: h.tool,
@@ -171,7 +180,9 @@ impl PendingStore {
             let p = expired.remove(i);
             return (Err(TakeError::Expired(Box::new(p))), expired);
         }
-        let Some(p) = map.get_mut(id) else {
+        // A hold another gate made is not this path's to take: as if unheld,
+        // and left for its own.
+        let Some(p) = map.get_mut(id).filter(|p| p.gate == GateKind::ApproveTool) else {
             return (Err(TakeError::Unknown), expired);
         };
         if &p.caller != caller {
@@ -220,7 +231,12 @@ impl PendingStore {
             return (Err(TakeError::Expired(Box::new(p))), expired);
         }
         match map.get(id) {
+            // A hold another gate made is not this path's to take: as if
+            // unheld, and left for its own. Otherwise an `approve_tool` hold,
+            // whose only guard is the client's prompt on `homelab_approve`,
+            // could be released by a retry that forges the answer.
             None => (Err(TakeError::Unknown), expired),
+            Some(p) if p.gate != GateKind::Elicitation => (Err(TakeError::Unknown), expired),
             Some(p) if &p.caller != caller => {
                 let why = "the call was held for another caller";
                 (Err(TakeError::Mismatch(why)), expired)
@@ -250,12 +266,46 @@ mod tests {
         Hold {
             request: CallToolRequestParams::new("homelab_dataset_destroy"),
             caller,
+            gate: GateKind::ApproveTool,
             digest: "d".into(),
             summary: "the summary".into(),
             tool: "homelab_dataset_destroy".into(),
             reasons: vec!["always_tool"],
             ttl,
         }
+    }
+
+    /// A hold of the elicitation gate: answered by a retry, not by
+    /// `homelab_approve`.
+    fn ask(caller: CallerKey, ttl: Duration) -> Hold {
+        Hold {
+            gate: GateKind::Elicitation,
+            ..hold(caller, ttl)
+        }
+    }
+
+    /// Neither path takes the other gate's hold, and a refused take leaves
+    /// it held for its own: a retry that forges an answer cannot release an
+    /// `approve_tool` hold (whose guard is the client's prompt on
+    /// `homelab_approve`), and `homelab_approve` cannot run an ask.
+    #[test]
+    fn a_hold_is_taken_only_by_its_own_gates_path() {
+        let s = PendingStore::default();
+        let approve = s.hold(hold(me(), Duration::from_secs(60))).0.unwrap().id;
+        let elicit = s.hold(ask(me(), Duration::from_secs(60))).0.unwrap().id;
+        for _ in 0..=MAX_MISMATCHES {
+            assert!(matches!(
+                s.take_answered(&approve, &me()).0,
+                Err(TakeError::Unknown)
+            ));
+            assert!(matches!(
+                s.take(&elicit, &me(), "the summary").0,
+                Err(TakeError::Unknown)
+            ));
+        }
+        assert_eq!(s.len(), 2, "nothing was used up");
+        assert!(s.take(&approve, &me(), "the summary").0.is_ok());
+        assert!(s.take_answered(&elicit, &me()).0.is_ok());
     }
 
     #[test]
@@ -313,7 +363,7 @@ mod tests {
     #[test]
     fn an_answered_ask_is_taken_once_by_its_caller() {
         let s = PendingStore::default();
-        let (p, _) = s.hold(hold(me(), Duration::from_secs(60)));
+        let (p, _) = s.hold(ask(me(), Duration::from_secs(60)));
         let id = p.unwrap().id;
         let other = CallerKey {
             audit_name: "oauth:other".into(),
@@ -338,7 +388,7 @@ mod tests {
     fn an_answered_ask_expires_after_its_ttl() {
         let s = PendingStore::default();
         let t0 = Instant::now();
-        let (p, _) = s.hold_at(hold(me(), Duration::from_secs(30)), t0);
+        let (p, _) = s.hold_at(ask(me(), Duration::from_secs(30)), t0);
         let id = p.unwrap().id;
         let (r, swept) = s.take_answered_at(&id, &me(), t0 + Duration::from_secs(31));
         assert!(matches!(r, Err(TakeError::Expired(p)) if p.id == id));

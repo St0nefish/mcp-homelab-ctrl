@@ -904,6 +904,7 @@ impl crate::HomelabServer {
         let (held, expired) = self.pending.hold(pending::Hold {
             request: ctx.request.clone(),
             caller: caller_key(principal),
+            gate: ask.gate,
             digest: ask.digest.to_string(),
             summary: ask.summary.clone(),
             tool: req.tool.clone(),
@@ -958,7 +959,7 @@ impl crate::HomelabServer {
                     reason: "too_many_pending",
                     message: format!(
                         "this caller already holds {} calls waiting for approval; \
-                         approve them or let them expire",
+                         answer them or let them expire (they last pending_ttl)",
                         pending::MAX_PER_CALLER
                     ),
                     config: None,

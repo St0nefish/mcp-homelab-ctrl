@@ -437,6 +437,7 @@ fn the_summary_matches_byte_for_byte_through_json() {
             .hold(Hold {
                 request: rmcp::model::CallToolRequestParams::new("homelab_file_edit"),
                 caller: me.clone(),
+                gate: crate::approval::config::GateKind::ApproveTool,
                 digest: r.digest(),
                 summary: summary.clone(),
                 tool: r.tool.clone(),
