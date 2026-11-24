@@ -19666,12 +19666,11 @@ nodes:
         }
 
         /// #392: a compose file renamed from one project into another is
-        /// never checked with the source project's allowance. Both sides are
-        /// authorized each with its own project's allowance, and a rename
-        /// across project directories is refused before anything renders
+        /// refused before anything renders
         /// (`hlctrl_core::files::remove::rename_file`), so no compose check
-        /// of the destination runs at all. That the destination's check
-        /// carries the destination's caller is
+        /// of the destination runs at all: nothing is rendered, locked or
+        /// moved, and both files are untouched. The role the destination's
+        /// check would carry is covered by
         /// `a_renamed_compose_file_is_checked_for_the_destinations_caller`
         /// in that module.
         #[tokio::test]

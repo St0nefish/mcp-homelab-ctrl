@@ -1203,8 +1203,10 @@ mod tests {
     }
 
     /// The destination's compose check, outside the lock and under it, is
-    /// judged for the destination's caller, never the source's: each side
-    /// carries the caller its own authorization resolved.
+    /// judged for the destination's caller, never the source's. A defensive
+    /// test of `rename_file`: the server resolves one caller per project and
+    /// refuses a rename across projects, so in a real call both sides carry
+    /// the same caller; the final `FileRename` role is the source's.
     #[tokio::test]
     async fn a_renamed_compose_file_is_checked_for_the_destinations_caller() {
         use crate::caller::{CallerRole, TenantAllowance};

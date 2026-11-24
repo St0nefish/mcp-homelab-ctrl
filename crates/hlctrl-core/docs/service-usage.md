@@ -1291,7 +1291,9 @@ than by hand: each is one call that plans every step first and then runs them in
   `command` and healthcheck values are literal to compose (each `$` is written `$$`);
   images run `latest`, and a
   key service such as a database on a major tag needs its `pin_reason` (the comment on its
-  `image:` line); and `publish` ports (they go on the node's `lan_ip`). The first
+  `image:` line); and `publish` ports (they go on the node's `lan_ip`). A grant's
+  scaffold is judged with the compose allowance its rules give the new project, and with
+  trusted mode when the owner lists the project. The first
   `up` is yours (**compose-operations**).
 - **Adding a service** is `homelab_project_create` for a new project, then
   `homelab_service_create` for each service (`hlctrl service-create`): one call that

@@ -1248,7 +1248,10 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   and nothing else (operation-safety-architecture.md §8.5, *Trusted mode*).
   No grant field sets it; `caller_for` keeps a role whose only allowance is
   the flag, and keeps the entry's end beside it for the refusal summary.
-  Nothing else in `hlctrl-mcp` puts an allowance into a role.
+  Only `role::caller_for` puts an allowance into a role: `authorize` calls it
+  for its witness, and `drift_scope` calls it once for each project a list
+  gate keeps, because a drift call has no single witness and one project's
+  allowance must not judge another's.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same

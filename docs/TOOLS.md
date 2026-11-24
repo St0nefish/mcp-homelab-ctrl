@@ -7973,7 +7973,9 @@ passes `homelab_compose_standards` with no error finding). A scaffold
 service's `environment`, `labels`, `command` and healthcheck values are literal to
 compose: each `$` is written as `$$`, so nothing in them is interpolated
 (`pa$$word` and `${X}` reach the container as given). The scaffold is rendered for the caller once
-written; a grant's render with a refusal fails the step.
+written; a grant's render is judged with the compose allowance its rules give the new
+project, and with trusted mode when the project is listed in `trusted_projects`, and a
+render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
 (`invalid_input`), a scaffold service with neither `healthcheck` nor
@@ -8862,7 +8864,8 @@ changelog entry*).
   Optional: a list of `{node, project, reason, until?}` (`reason` required
   and non-empty; `until` an RFC 3339 timestamp; no other key; a node and
   project listed twice refuses the file). An entry whose `until` has passed
-  is ignored from that moment, judged per call. A node name the inventory
+  is ignored from that moment, judged per call. An entry matches on node and
+  project name, whichever root the project lies under. A node name the inventory
   does not have is logged at `warn` at each load and reload, not refused.
   A grant's call on a listed
   project (every project of the call listed) carries `trusted: true` in its
