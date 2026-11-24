@@ -152,9 +152,9 @@ Node policy holds no per-caller rule.
   but not to the image's content (§8.7). Images, environment and commands
   are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
-  always from a `secrets/` of that project's tree, §8.5 rule 3):
-  it can be revealed through `homelab_docker_exec` (whose output scrub covers the
-  `secrets/` files of the project's tree and controller-named env values, best-effort),
+  always from that project's own `secrets/` or an ancestor project's, §8.5 rule 3):
+  it can be revealed through `homelab_docker_exec` (whose output scrub covers those
+  `secrets/` files and controller-named env values, best-effort),
   `homelab_compose_run` (the same `secrets/` files, and the service's values of
   the variables they assign) or the container's own logs. The
   secrets floor (§7) keeps secret values out of what the helper returns; it does
@@ -1222,11 +1222,11 @@ every value it knows is secret by `<redacted>` in everything it returns, with
 one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
 
 - **Values.** The content of every regular file under a project's `secrets/`
-  trees, and under those of every other project of its tree (a parent, a
-  sibling or a sub-project beneath the same top-level directory,
-  `compose::project::tree`, whose `secrets/` the bind check admits a
-  delivery from; read as strictly as the project's own, and held together
-  to the one byte cap) (whole, per line, and for a `*.env` file the text after each `=`), the
+  trees, and under those of its ancestor projects (a known project whose
+  directory is a strict ancestor of its own beneath the same top-level
+  directory, `compose::project::ancestors`, whose `secrets/` the bind check
+  admits a delivery from; read as strictly as the project's own, and held
+  together to the one byte cap) (whole, per line, and for a `*.env` file the text after each `=`), the
   value of every assignment in a file there that parses as dotenv, as compose
   reads it (`env::assignment_values`: what compose interpolates from
   `secrets/.env` or an `env_file` held there), and, for an op on one
@@ -1570,7 +1570,7 @@ the request's `role` names:
 |---|---|---|---|
 | Keep | `invalid_path`, `io`, `secrets_interpolation` (from another directory's `secrets/`), a `network_mode: service:` chain that names no service or loops (§8.6) | refused | refused |
 | Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file` | admitted (`admin`) | refused, whatever the allowance holds |
-| OutOfScope | every other bind, capability, volume, network, network-driver, unjudged-key and volume-driver rule | admitted (`admin`) | refused unless the project's baseline holds the item (`baseline`, §8.7), the grant's allowance admits it (`allowance:<field>`), or, in a trusted project, it is a tree-placement rule on a path of the project's own tree (`trusted`, §10.3 *Trusted mode*) |
+| OutOfScope | every other bind, capability, volume, network, network-driver, unjudged-key and volume-driver rule | admitted (`admin`) | refused unless the project's baseline holds the item (`baseline`, §8.7), the grant's allowance admits it (`allowance:<field>`), or, in a trusted project, it is a tree-placement rule on a path of the project's own tree (`trusted`, §8.5 *Trusted mode*) |
 | InScope | `project_local`, `secrets_delivery` | admitted (its own rule) | admitted (its own rule) |
 
 Keep is the floor: what the helper cannot judge at all. Strict is what the
@@ -1607,18 +1607,20 @@ later Strict one:
    change the next render and is the project's own.
 3. **Secrets and other projects.** A path inside a `secrets/` directory is
    in scope only as `env_file`, `secret_file` or `config_file` (secret
-   delivery, `secrets_delivery`), only from a `secrets/` directory of the
-   project's tree, and only for a regular file reached with no symlink. The
-   tree is every project beneath the project's top-level directory
-   (`compose::project::tree`): a delivery may come from the project's own
-   top-level `secrets/` or from the `secrets/` directly in any parent,
-   sibling or sub-project directory of the tree, and the project's scrub set
-   reads exactly those directories, strictly (an unreadable entry directly
-   in one, or their values together past the byte cap, fails the set and
-   every op that needs it). Delivery from any other `secrets/` directory
-   (another top-level project's, or one nested in a directory of the tree
-   that is no project) is `floor:foreign_secret`: a tenant is refused it,
-   an admin is admitted it as out of scope. A file compose interpolates from
+   delivery, `secrets_delivery`), only from the project's own `secrets/` or
+   an ancestor project's, and only for a regular file reached with no
+   symlink. An ancestor project is a known project whose directory is a
+   strict ancestor of the project's own beneath the same top-level directory
+   (`compose::project::ancestors`; the top-level directory itself when it is
+   a project): a delivery may come from the project's own top-level
+   `secrets/` or from the `secrets/` directly in an ancestor project's
+   directory, and the project's scrub set reads exactly those directories,
+   strictly (an unreadable entry directly in one, or their values together
+   past the byte cap, fails the set and every op that needs it). Delivery
+   from any other `secrets/` directory (a sibling's, a sub-project's,
+   another top-level project's, or one nested in a directory that is no
+   project) is `floor:foreign_secret`: a tenant is refused it, an admin is
+   admitted it as out of scope. A file compose interpolates from
    (`include[].env_file`, `.env`) is admitted on the same terms, but only
    directly in the project's own `secrets/` (`secrets_source`): the values it
    supplies are in the project's scrub set, which every output passes through
@@ -1628,7 +1630,12 @@ later Strict one:
    `secrets_interpolation`, for every caller: those values are not sure to be in
    that set and could be rendered into a host path, which the helper returns. Any other kind is `floor:secret_dir`, and so is a path that contains a
    known project's `secrets/` directory that exists (binding a whole sibling
-   project that has one; a sibling with none may be bound). Another project's
+   project that has one; a sibling with none may be bound). For a tenant the
+   existence is judged per mount at each check (every `up`): a directory
+   bound while it held no `secrets/` stays mounted in the running
+   container, so a `secrets/` created in it later is readable through that
+   mount until the container is recreated or stopped (the next check
+   refuses the run). Another project's
    directory, its compose files and its `.env` are `floor:other_project`. A
    path at or above a projects root is scanned: `floor:secret_dir` if it
    contains a `secrets/` directory, `floor:scan_limit` if the scan cannot
@@ -2586,7 +2593,7 @@ describes what the code does.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Caller roles | Done. Every helper request that judges or touches content carries a `role` (`hlctrl_priv::proto::role::Role`: `admin`, or `tenant` with its projects and `Allowance`), asserted by the controller (`hlctrl_core::caller::CallerRole`, no default): `admin` for operator sessions and the CLI, `tenant` with the grant's resolved allowance for grant tokens. The helper trusts it. The floor is one table of rule, direction and role (`hlctrl_priv::floor::refuses`); compose findings are classed and decided per role (§8.5); the baseline is per project on the node (§8.7). Node policy holds no per-role rule. |
-| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`; in a project the owner lists in `server.yaml` `trusted_projects`, a tenant is also admitted a tree-placement finding on a path of the project's own tree (`trusted`, §10.3 *Trusted mode*; unit tests in `compose::bind` and `compose::decide`, not run against a live node). A socket proxy (any image) is the elevated `socket_proxy` item at either tier (`compose::proxy`); no image is pulled, pinned or vetted. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition alone, judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
+| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`; in a project the owner lists in `server.yaml` `trusted_projects`, a tenant is also admitted a tree-placement finding on a path of the project's own tree (`trusted`, §8.5 *Trusted mode*; unit tests in `compose::bind` and `compose::decide`, not run against a live node). A socket proxy (any image) is the elevated `socket_proxy` item at either tier (`compose::proxy`); no image is pulled, pinned or vetted. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition alone, judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
 | Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, whatever image the service runs. A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose standards (§8.9) | Done in code. `hlctrl_core::standards` (`config`, `yaml` on `saphyr-parser`, `rules`) over the `compose.config` report's additive `standards` sources; `server.yaml` `standards` (MCP and CLI read the same section); a tenant refused on compose-file writes, `homelab_secret_wire` and `up`/`rebuild`, the admin warned; `homelab_compose_standards` and `hlctrl compose standards`, which add `drift` findings (a running container's live `GwPriority`, from `docker.container_detail`); the live per-node `gw_priority` table in `homelab_usage` and `hlctrl usage` (`docker.networks`, read as the admin); further rules (published ports against the inventory's `lan_ip`, `no-new-privileges`, `cap_add` reasons, `privileged` named, a healthcheck of each service's own with the image's HEALTHCHECK as the suggestion, a comment on every non-`latest` tag), the healthcheck opt-out (`healthcheck_disabled`, a warning, a real check suggested from the image's files: the helper reads the image's overlay2 layers with `fsops::layers`, existence only, no symlink followed, whiteouts and opaque directories honoured; any other store gives no suggestion), image mounts admitted and their sources held to the image tag rules, and health drift (an `unhealthy` container, or one with no health that is not a commented opt-out), line comments read from the raw file through anchors and merge keys. Golden unit tests per rule, the role verdicts on each edge against canned helpers; no VM test exercises it. Partly checked: `extends` from a file outside the project and anchors are judged from the render but located only at the nearest raw key; an IPv6 subnet is not range-checked; an external network that does not exist and has no configured owner gets no `gw_priority` check; a cross-project network's single owner is checked only as "no project declares a reserved name". |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |

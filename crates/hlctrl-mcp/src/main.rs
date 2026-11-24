@@ -10771,7 +10771,7 @@ async fn main() -> anyhow::Result<()> {
     // every apply below.
     server.fleet.refresh(&server.cfg.inventory_path());
     if let Ok(inv) = Inventory::load(&server.cfg.inventory_path()) {
-        policy::warn_unknown_shared_nodes(&server.policy.current(), &inv);
+        policy::warn_unknown_nodes(&server.policy.current(), &inv);
     }
     if let Some(resolved) = &oauth_config {
         policy::warn_principals(&server.policy.current(), &resolved.allowed_client_ids);

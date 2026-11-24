@@ -118,8 +118,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::ForeignSecret) => h(
             "secrets",
-            "Deliver only from `secrets/` of a project in this project's top-level tree; copy \
-             the secret there instead of naming another top-level project's.",
+            "Deliver only from this project's own `secrets/` or an enclosing project's; copy \
+             the secret there instead of naming a sibling's or another project's.",
         ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",

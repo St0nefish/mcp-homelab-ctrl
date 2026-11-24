@@ -764,7 +764,9 @@ pub async fn docker_exec(
 /// [`HlError::UnknownNode`]; the helper's errors (`not_found` for a project
 /// or service it does not have, `bind_denied` for a service definition the
 /// bind or capability checks refuse, `denied` for `exec_into_privileged`,
-/// `locked`, `unreachable`, `helper_unavailable`, ...) as they are. A run
+/// `locked`, `unreachable`, `helper_unavailable`, ...) as they are, a
+/// tenant's content refusal annotated with what the call consulted
+/// ([`crate::consulted::annotate`]). A run
 /// killed at its timeout or output cap is not an error: see
 /// [`CommandResult::timed_out`], [`CommandResult::truncated`] and
 /// [`CommandResult::container_left`].
@@ -783,6 +785,7 @@ pub async fn compose_oneshot(
     req: ExecRequest,
 ) -> Result<CommandResult> {
     let client = node_client(runner, inv, user, node)?;
+    let name = project.as_str().to_string();
     let params = OneshotParams {
         role: caller.role_for([&project]),
         project,
@@ -795,9 +798,14 @@ pub async fn compose_oneshot(
     };
     let mut out = StreamBuffers::default();
     let started = Instant::now();
-    let r = client
-        .call_streaming::<ComposeOneshot>(&params, None, &mut out)
-        .await?;
+    let r = crate::consulted::annotated(
+        client
+            .call_streaming::<ComposeOneshot>(&params, None, &mut out)
+            .await,
+        &caller,
+        node,
+        &name,
+    )?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(CommandResult {
         exit_code: r.exit_code,
@@ -909,7 +917,9 @@ pub fn job_request(
 /// bind or capability checks refuse, `denied` for `exec_into_privileged`,
 /// `conflict` with `reason: too_many_jobs` when the project already holds
 /// [`hlctrl_priv::proto::docker_ops::JOB_MAX`] job containers, `locked`,
-/// `unreachable`, `helper_unavailable`, ...) as they are.
+/// `unreachable`, `helper_unavailable`, ...) as they are, a tenant's content
+/// refusal annotated with what the call consulted
+/// ([`crate::consulted::annotate`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "the caller's role is one of the call's own inputs, beside the rest"
@@ -925,6 +935,7 @@ pub async fn job_start(
     req: JobRequest,
 ) -> Result<JobStartResult> {
     let client = node_client(runner, inv, user, node)?;
+    let name = project.as_str().to_string();
     let params = ComposeJobStartParams {
         role: caller.role_for([&project]),
         project,
@@ -933,7 +944,12 @@ pub async fn job_start(
         user: req.user,
         workdir: req.workdir,
     };
-    client.compose_job_start(&params).await
+    crate::consulted::annotated(
+        client.compose_job_start(&params).await,
+        &caller,
+        node,
+        &name,
+    )
 }
 
 /// Where a [`job_start`] ran: the compose project discovery resolved, and the
@@ -3508,6 +3524,57 @@ mod tests {
             "{e:?}"
         );
         assert!(!exec_may_have_run(&e));
+    }
+
+    /// A tenant's `bind_denied` from `compose.oneshot` and
+    /// `compose.job_start` says what the call consulted (`data.allowance`),
+    /// as every other content refusal does; the admin's carries none.
+    #[tokio::test]
+    async fn oneshot_and_job_start_annotate_a_tenants_bind_denied() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        let h = FakeHelper::new();
+        let refuse = || HelperError::new(ErrorKind::BindDenied, "the bind policy refuses");
+        h.on::<ComposeOneshot, _>(move |_| Err(refuse()));
+        h.on::<ComposeJobStart, _>(move |_| Err(refuse()));
+        let tenant = CallerRole::Tenant(TenantAllowance::none());
+        let want = "allowance: empty (no rule with a compose allowance covers box4/app)";
+        for caller in [tenant, CallerRole::Admin] {
+            let oneshot = compose_oneshot(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                caller.clone(),
+                project(),
+                oneshot_service("web").unwrap(),
+                exec_req(&["id"]),
+            )
+            .await
+            .unwrap_err();
+            let job = job_start(
+                &h,
+                &inv(),
+                "hlctrl",
+                "box4",
+                caller.clone(),
+                project(),
+                oneshot_service("migrate").unwrap(),
+                job_req(&["id"]),
+            )
+            .await
+            .unwrap_err();
+            for e in [oneshot, job] {
+                assert!(
+                    matches!(&e, HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied),
+                    "{e:?}"
+                );
+                let allowance = crate::error::envelope(&e)["data"].get("allowance").cloned();
+                match caller {
+                    CallerRole::Admin => assert!(allowance.is_none(), "{e:?}"),
+                    _ => assert_eq!(allowance.unwrap()["text"], want, "{e:?}"),
+                }
+            }
+        }
     }
 
     fn job_req(argv: &[&str]) -> JobRequest {

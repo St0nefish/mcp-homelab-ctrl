@@ -310,6 +310,7 @@ Each entry is keyed by `node` and `project` together; `reason` is required and n
 no other key is accepted. A node and project listed twice, an invalid project name or
 timestamp, or an empty `reason` refuses the file (at a reload, the previous policy stays in
 force). An entry whose `until` has passed is ignored from that moment, without a reload.
+A node name not in the inventory is logged at `warn` at each load, not refused.
 For a grant call on the project (on every project of the call, for one that spans two),
 the tenant's compose check admits a host path of the project's own directory tree that
 only its place there kept out: a mount of the project directory itself, when the project

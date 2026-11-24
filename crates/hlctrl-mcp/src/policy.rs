@@ -172,7 +172,9 @@
 //! the project's own tree that only its place there kept out; every floor,
 //! secret check and item that names no path still holds, and the compose
 //! standards are unaffected. An operator (admin) is never affected. No tool
-//! writes it, and a grant cannot set it.
+//! writes it, and a grant cannot set it. A node name the inventory does not
+//! have is warned about at each load
+//! ([`PolicyConfig::unknown_trusted_nodes`]), not refused.
 //!
 //! # Operation key scheme
 //!
@@ -924,14 +926,21 @@ impl std::error::Error for PolicyError {
     }
 }
 
-/// Warn about each node `policy`'s `shared.nodes` names that `inv` does
-/// not have: its entry applies to nothing, which is likely a typo. Called
-/// after each load.
-pub fn warn_unknown_shared_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
+/// Warn about each node `policy`'s `shared.nodes` and `trusted_projects`
+/// name that `inv` does not have: the entry applies to nothing, which is
+/// likely a typo. It is still accepted. Called after each load.
+pub fn warn_unknown_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
     for node in policy.unknown_shared_nodes(|n| inv.get(n).is_some()) {
         tracing::warn!(
             node,
             "server.yaml shared.nodes names a node the inventory does not have"
+        );
+    }
+    for (node, project) in policy.unknown_trusted_nodes(|n| inv.get(n).is_some()) {
+        tracing::warn!(
+            node,
+            project,
+            "server.yaml trusted_projects names a node the inventory does not have"
         );
     }
 }
@@ -1106,6 +1115,17 @@ impl PolicyConfig {
             .keys()
             .map(String::as_str)
             .filter(|n| !known(n))
+            .collect()
+    }
+
+    /// The `trusted_projects` entries (node, project) whose node `known`
+    /// does not have, in file order: warned about at each load, never an
+    /// error.
+    pub fn unknown_trusted_nodes(&self, known: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
+        self.trusted_projects
+            .iter()
+            .filter(|t| !known(&t.node))
+            .map(|t| (t.node.as_str(), t.project.as_str()))
             .collect()
     }
 
@@ -1558,6 +1578,13 @@ mod tests {
         // Keyed by node and project together.
         assert!(p.trusted("box4", "curator-test", before).is_none());
         assert!(p.trusted("node6", "app", before).is_none());
+        // A node the inventory does not have is accepted, and named for the
+        // load's warning.
+        assert_eq!(
+            p.unknown_trusted_nodes(|n| n == "box4"),
+            [("node6", "curator-test")]
+        );
+        assert!(p.unknown_trusted_nodes(|_| true).is_empty());
         assert!(PolicyConfig::defaults().trusted_projects().is_empty());
         assert!(
             PolicyConfig::from_yaml("trusted_projects:\n")

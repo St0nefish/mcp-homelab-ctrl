@@ -1251,7 +1251,8 @@ and disagree resolve to `required`.
   - **Consulted allowance (tenant).** A grant's content refusal —
     `bind_denied` (a compose file write, `homelab_service_create`,
     `homelab_service_update`, `homelab_compose` `up`/`rebuild`, whose result's
-    `error` it is) or `denied` rule `standards` — says which allowance the
+    `error` it is, `homelab_compose_run`, `homelab_job_start`) or `denied`
+    rule `standards` — says which allowance the
     server resolved for the call on the project (`hlctrl_core::consulted`):
 
     ```json
@@ -1926,8 +1927,8 @@ Loki (container history across recreation, and the nodes' host journals).
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
   with the container's set: its compose project's (every file under its
-  `secrets/` trees and those of the other projects of its tree, beneath the
-  same top-level directory, the values its dotenv files there assign as compose reads
+  `secrets/` trees and those of its ancestor projects, beneath the same
+  top-level directory, the values its dotenv files there assign as compose reads
   them, and the container's own values of the env names they assign), and
   what the container gets from another directory's `secrets/` that an admin
   wired in: everything a mount of it reaches (a `secrets:` or `configs:`
@@ -8859,7 +8860,9 @@ changelog entry*).
   Optional: a list of `{node, project, reason, until?}` (`reason` required
   and non-empty; `until` an RFC 3339 timestamp; no other key; a node and
   project listed twice refuses the file). An entry whose `until` has passed
-  is ignored from that moment, judged per call. A grant's call on a listed
+  is ignored from that moment, judged per call. A node name the inventory
+  does not have is logged at `warn` at each load and reload, not refused.
+  A grant's call on a listed
   project (every project of the call listed) carries `trusted: true` in its
   allowance; no grant field and no tool sets it. The helper's compose check
   then admits a host path of the project's own directory tree that only its
@@ -8869,7 +8872,7 @@ changelog entry*).
   check, every rule 8 finding, every path outside the project the
   allowance does not list and every item that names no path is judged as
   without it ([`operation-safety-architecture.md`](operation-safety-architecture.md)
-  §10.3). The compose standards are unaffected. It shows in
+  §8.5, *Trusted mode*). The compose standards are unaffected. It shows in
   `homelab_grant_show` (`trusted_projects`) and in a tenant's content
   refusal (`data.allowance.trusted`, `trusted mode: on`). An operator
   (admin) call is not affected.

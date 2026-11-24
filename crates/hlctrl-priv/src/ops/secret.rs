@@ -339,10 +339,10 @@ impl SecretScan {
 
 /// Walk every `secrets` directory (name in any case, as the floor matches it)
 /// of `project`'s directory once, reading each regular file at any depth,
-/// and then those of every other project directory of its tree
-/// ([`crate::compose::project::tree`]: a parent, a sibling, a nested
-/// sub-project beneath the same top-level directory), each its own scan:
-/// the project's own first. Those are the directories the bind check admits
+/// and then those of every ancestor project's directory
+/// ([`crate::compose::project::ancestors`]: a known project whose directory
+/// is a strict ancestor of its own beneath the same top-level directory),
+/// each its own scan: the project's own first. Those are the directories the bind check admits
 /// a delivery from, so they are read as strictly as the project's own.
 ///
 /// `None` when the project does not resolve (it is outside every policy root,
@@ -351,16 +351,16 @@ impl SecretScan {
 /// # Errors
 ///
 /// Resolution failed other than as not found, or a directory that must be
-/// listed (the project directory or a tree project's, a `secrets` directory,
-/// a top-level entry's parent) cannot be, so nothing is known. A `not_found`
-/// from the project's own listing is an error here, not `None`: the project
-/// was resolved. A tree project's directory gone since the enumeration holds
-/// nothing.
+/// listed (the project directory or an ancestor project's, a `secrets`
+/// directory, a top-level entry's parent) cannot be, so nothing is known. A
+/// `not_found` from the project's own listing is an error here, not `None`:
+/// the project was resolved. An ancestor project's directory gone since the
+/// enumeration holds nothing.
 pub(super) fn scan_project_secrets(
     rt: &Runtime,
     project: &ProjectName,
 ) -> Result<Option<Vec<SecretScan>>, HelperError> {
-    let (dir, tree) = match rt.projects.resolve_tree(&rt.roots, project) {
+    let (dir, ancestors) = match rt.projects.resolve_ancestors(&rt.roots, project) {
         Ok(found) => found,
         Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -375,10 +375,10 @@ pub(super) fn scan_project_secrets(
             .map_err(|e| helper_error(e, dir.root.as_str()))
     };
     let mut scans = vec![scan_dir_secrets(root, &dir.rel, &target_of(&dir.rel)?)?];
-    // The other projects of the tree, whose `secrets/` the bind check admits
-    // a delivery from: read as strictly as the project's own. A directory
-    // gone between the enumeration and the scan holds nothing.
-    for rel in &tree {
+    // The ancestor projects, whose `secrets/` the bind check admits a
+    // delivery from: read as strictly as the project's own. A directory gone
+    // between the enumeration and the scan holds nothing.
+    for rel in &ancestors {
         match scan_dir_secrets(root, rel, &target_of(rel)?) {
             Ok(scan) => scans.push(scan),
             Err(e) if e.kind == ErrorKind::NotFound => {}

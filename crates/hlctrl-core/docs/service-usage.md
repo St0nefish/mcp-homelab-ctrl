@@ -159,9 +159,9 @@ In scope for every caller (the report's `rule` names it):
   `project_local`.
 - A **read-only** mount of the project's compose file or `.env` (`./compose.yaml:/x:ro`):
   it cannot change the next render.
-- An `env_file`, `secrets:` or `configs:` file in a `secrets/` of the project's tree (its
-  own, or the one directly in a parent, sibling or sub-project directory under the same
-  top-level directory): `secrets_delivery` (see **secrets**).
+- An `env_file`, `secrets:` or `configs:` file in the project's own `secrets/` or in the
+  `secrets/` directly in an ancestor project's directory (a project whose directory holds
+  this one, under the same top-level directory): `secrets_delivery` (see **secrets**).
 Everything else is **out of the project's scope**:
 - **Admin:** admitted, reported as rule `admin`. Nothing needs to be declared anywhere.
   Only the rules marked *every caller* below refuse an admin.
@@ -192,9 +192,9 @@ Everything else is **out of the project's scope**:
 | `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). In a trusted project, the directory itself is admitted read-only when the project has no `secrets/` (`trusted`). |
 | `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and neither an allowance nor the baseline lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
-| A host pool or parent directory that contains any project's `secrets/` (a sibling or sub-project directory that has one included; one that has none may be mounted) | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
+| A host pool or parent directory that contains any project's `secrets/` (a sibling or sub-project directory that has one included; one that has none may be mounted) | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. The check runs at each `up` and judges the `secrets/` that exist then: a directory admitted because it held none stays mounted in the running container, so a `secrets/` created in it later is readable through that mount until the container is recreated or stopped (the next `up` is refused). Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
 | Another project's directory | `floor:other_project` | admitted | Refused: projects are isolated from each other. A `binds` entry admits it. |
-| An `env_file`, `secrets:` or `configs:` file in another top-level project's `secrets/`, or in a `secrets/` nested in a directory that is no project (`./data/secrets/x.env`) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into a `secrets/` of this project's tree (`homelab_secret_copy`). The tree's own `secrets/` directories (this project's, and the one directly in each parent, sibling or sub-project directory under the same top-level directory) are delivered from freely. |
+| An `env_file`, `secrets:` or `configs:` file in a sibling's, a sub-project's or another top-level project's `secrets/`, or in a `secrets/` nested in a directory that is no project (`./data/secrets/x.env`) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's own `secrets/` (`homelab_secret_copy`), or into an ancestor project's when several sub-projects share it. This project's own `secrets/` and the one directly in each ancestor project's directory are delivered from freely. |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other host path outside the project | `not_allowed` | admitted | Refused unless `binds` covers it (a device node: `devices`, or the `gpu` class; a read-only metrics or log path: `bind_classes`). |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a socket proxy (it has another host mount, or something widens it) | `not_allowed` | admitted | Refused unless `binds` names the socket. Mount the socket in a separate socket-proxy service instead. |
@@ -390,14 +390,15 @@ name, judged here.
   3. `env_file: ./secrets/secrets.env` when the image has no file support. This still
      exposes the value as a container environment variable.
 - Only `env_file`, `secrets:` `file:` and `configs:` `file:` may reference `secrets/`,
-  only a `secrets/` of the project's tree, and only as a regular file with no symlink. The
-  tree is the project's top-level directory and every project beneath it: a service may
-  deliver from its own project's `secrets/` and from the one directly in any parent,
-  sibling or sub-project directory of the same tree (in `parent/{secrets/, a/secrets/,
-  b/secrets/}`, `a` and `b` may both use `parent/secrets/` beside their own). Another
-  top-level project's `secrets/`, and a `secrets/` nested in a directory that is no
-  project, are `floor:foreign_secret` for a tenant. Binding a directory that holds a
-  `secrets/` (a whole sibling project that has one) stays `floor:secret_dir`. A directory or special file there is refused as
+  only the project's own `secrets/` or an ancestor project's, and only as a regular file
+  with no symlink. An ancestor project is a project whose directory holds this one's,
+  under the same top-level directory: a service may deliver from its own project's
+  `secrets/` and from the one directly in each ancestor project's directory (in
+  `parent/{secrets/, a/secrets/, b/secrets/}`, `a` and `b` may both use `parent/secrets/`
+  beside their own). A sibling's `secrets/` (`a` naming `b/secrets/`), a sub-project's,
+  another top-level project's, and a `secrets/` nested in a directory that is no project
+  are `floor:foreign_secret` for a tenant. Binding a directory that holds a `secrets/` (a
+  whole sibling project that has one) stays `floor:secret_dir` (see **bind-mounts**). A directory or special file there is refused as
   `not_regular_file` (a symlink as `symlink`); an optional `env_file` that does not exist is
   skipped.
 - The host's `/run/secrets` (where Docker mounts a container's secrets) is refused to every
@@ -408,8 +409,8 @@ name, judged here.
   ports, UIDs, feature flags. Never put a secret in `.env`. A project may interpolate
   from an env file directly in its own `secrets/` (an `include` `env_file` or
   `--env-file` there, rule `secrets_source`), admin and tenant alike: every output scrubs
-  the values it supplies. Interpolating from another directory's `secrets/` (a parent's,
-  sibling's or sub-project's in the same tree included), or from a
+  the values it supplies. Interpolating from another directory's `secrets/` (an ancestor
+  project's included), or from a
   subdirectory of the project's own (`secrets/sub/x.env`, which the scrub reads only
   best-effort), is refused for every caller (`secrets_interpolation`): those values are not
   sure to be in the project's scrub set.
@@ -420,9 +421,8 @@ name, judged here.
   `homelab_logs` (Loki history included), `homelab_inspect` (env values, health output,
   labels, mount sources), compose output and errors, `homelab_docker_exec` and
   `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
-  `redactions`. The values are every file under the `secrets/` of each project of the
-  project's tree (its own, and those of its parent, siblings and sub-projects under the
-  same top-level directory, which it may deliver from), the values its
+  `redactions`. The values are every file under the project's own `secrets/` and those of
+  its ancestor projects (which it may deliver from), the values its
   dotenv files there assign (as compose reads them), a container's own values of the
   env names they assign, and what a container gets from another project's `secrets/` that
   the admin wired in (a mount, a `secrets:` or `configs:` `file:`, an `env_file`). Each
@@ -456,14 +456,14 @@ name, judged here.
   `level` or `stream` to see further.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values, and one
-  it cannot read makes every scrubbed tool fail for the project, and for every other
-  project of its tree (logs, compose operations,
+  it cannot read makes every scrubbed tool fail for the project, and for every project
+  beneath it (logs, compose operations,
   exec, file reads in the project; `homelab_inspect` then withholds every env value, probe
   output, label value and mount source). Subdirectories are read too (to depth 16, 4096
   files and directories in all), but an unreadable entry in one (a symlink, a special file,
   a file over 1 MiB) is skipped for scrubbing instead. The values the node scrubs may total
-  16 MiB across all the `secrets/` directories of a project's tree; a tree whose
-  `secrets/` hold more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
+  16 MiB across a project's own `secrets/` and its ancestor projects'; a project whose
+  `secrets/` and ancestors' hold more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.

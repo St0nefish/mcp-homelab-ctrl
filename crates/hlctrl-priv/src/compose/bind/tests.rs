@@ -169,7 +169,7 @@ struct Env {
     files: Vec<NormPath>,
     roots: Vec<NormPath>,
     secrets: Vec<NormPath>,
-    tree: Vec<NormPath>,
+    ancestors: Vec<NormPath>,
     read: Vec<NormPath>,
 }
 
@@ -181,7 +181,7 @@ impl Env {
             files: files.iter().map(|f| np(f)).collect(),
             roots: roots.iter().map(|r| np(r)).collect(),
             secrets: Vec::new(),
-            tree: Vec::new(),
+            ancestors: Vec::new(),
             read: Vec::new(),
         }
     }
@@ -202,9 +202,9 @@ impl Env {
         self
     }
 
-    /// The directories of the other projects of the project's tree.
-    fn tree(mut self, dirs: &[&str]) -> Self {
-        self.tree = dirs.iter().map(|d| np(d)).collect();
+    /// The directories of the project's ancestor projects.
+    fn ancestors(mut self, dirs: &[&str]) -> Self {
+        self.ancestors = dirs.iter().map(|d| np(d)).collect();
         self
     }
 
@@ -221,7 +221,7 @@ impl Env {
             project_files: &self.files,
             projects_roots: &self.roots,
             secrets_dirs: &self.secrets,
-            tree_dirs: &self.tree,
+            ancestor_dirs: &self.ancestors,
             compose_read: &self.read,
         }
     }
@@ -2982,11 +2982,12 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
     ];
     run_table(&env, &fs, &held(Mode::Rw, "other"), &elsewhere);
 }
+
 /// A top-level project `grp` that is also a group: the sub-projects `s1`,
 /// `s2` and `s3` beneath it, `grp`, `s1` and `s2` each with a `secrets/`
 /// directory, `s3` with none, and a `secrets` directory nested in `grp`'s
 /// `data/`, which is no project.
-fn tree_fs() -> FakeFs {
+fn group_fs() -> FakeFs {
     let mut fs = fs();
     for d in [
         "/pool1/docker/grp",
@@ -3028,16 +3029,11 @@ fn tree_fs() -> FakeFs {
     fs
 }
 
-/// The project `name` of [`tree_fs`]'s tree, at `dir`: the other projects of
-/// the tree, and every other project's `secrets/` as the helper knows them
-/// (the tree's, `s3`'s that does not exist, the other top-level projects').
-fn tree_env(name: &str, dir: &str) -> Env {
-    let tree = [
-        "/pool1/docker/grp",
-        "/pool1/docker/grp/s1",
-        "/pool1/docker/grp/s2",
-        "/pool1/docker/grp/s3",
-    ];
+/// The project `name` of [`group_fs`]'s group, at `dir`: its ancestor
+/// projects (`grp` for a sub-project, none for `grp`), and every other
+/// project's `secrets/` as the helper knows them (the group's, `s3`'s that
+/// does not exist, the other top-level projects').
+fn group_env(name: &str, dir: &str) -> Env {
     let secrets = [
         "/pool1/docker/grp/secrets",
         "/pool1/docker/grp/s1/secrets",
@@ -3047,24 +3043,27 @@ fn tree_env(name: &str, dir: &str) -> Env {
         "/pool1/docker/db/secrets",
     ];
     let compose = format!("{dir}/compose.yml");
-    let others: Vec<&str> = tree.into_iter().filter(|d| *d != dir).collect();
+    let ancestors: &[&str] = if dir == "/pool1/docker/grp" {
+        &[]
+    } else {
+        &["/pool1/docker/grp"]
+    };
     let own = format!("{dir}/secrets");
     let other_secrets: Vec<&str> = secrets.into_iter().filter(|s| *s != own).collect();
     Env::new(name, dir, &[compose.as_str()], &["/pool1/docker"])
-        .tree(&others)
+        .ancestors(ancestors)
         .secrets(&other_secrets)
 }
 
-/// Every project of a tree (a top-level project and the sub-projects
-/// beneath it) may deliver (`env_file`, `secrets:`, `configs:`) from the
-/// `secrets/` of any project of the tree: the parent's, its own, a
-/// sibling's, a sub-project's. Another top-level project's `secrets/`, and a
-/// `secrets` directory nested in a directory that is no project, stay
+/// A sub-project may deliver (`env_file`, `secrets:`, `configs:`) from its
+/// own `secrets/` and from its ancestor project's (the parent's). A
+/// sibling's `secrets/`, another top-level project's, and a `secrets`
+/// directory nested in a directory that is no project are
 /// `floor:foreign_secret`; interpolation stays the project's own `secrets/`
 /// only (`secrets_interpolation`).
 #[test]
-fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
-    let fs = tree_fs();
+fn a_sub_project_delivers_from_its_own_and_its_ancestors_secrets() {
+    let fs = group_fs();
     let none = Allowance::default();
     let delivered = everyone("ok:secrets_delivery");
     let foreign = tenants_refused("floor:foreign_secret");
@@ -3072,7 +3071,7 @@ fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
         ("s1", "/pool1/docker/grp/s1", "../s2/secrets/key"),
         ("s2", "/pool1/docker/grp/s2", "../s1/secrets/key"),
     ] {
-        let env = tree_env(name, dir);
+        let env = group_env(name, dir);
         let cases = [
             // The parent's `secrets/`, shared by both siblings.
             case(
@@ -3124,16 +3123,28 @@ fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
                 true,
                 delivered,
             ),
-            // A sibling's `secrets/` is the tree's too.
+            // A sibling's `secrets/` is the sibling's.
             case(
                 "a sibling's secrets via compose secrets",
                 None,
                 K::SecretFile,
                 sibling,
                 true,
-                delivered,
+                foreign,
             ),
-            // Outside the tree, or in no project of it.
+            case(
+                "a sibling's secrets via env_file",
+                APP,
+                K::EnvFile,
+                if name == "s1" {
+                    "../s2/secrets/own.env"
+                } else {
+                    "../s1/secrets/own.env"
+                },
+                true,
+                foreign,
+            ),
+            // Outside the group, or in no project of it.
             case(
                 "another top-level project's secrets",
                 None,
@@ -3178,19 +3189,36 @@ fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
         ];
         run_table(&env, &fs, &none, &cases);
     }
-    // The parent delivers from a sub-project's `secrets/`.
+}
+
+/// The parent may deliver from its own `secrets/` only: a sub-project's
+/// `secrets/` (a descendant's) is `floor:foreign_secret`, as is a `secrets`
+/// directory nested in its own `data/`.
+#[test]
+fn a_parent_project_does_not_deliver_from_a_sub_projects_secrets() {
+    let fs = group_fs();
+    let none = Allowance::default();
+    let foreign = tenants_refused("floor:foreign_secret");
     run_table(
-        &tree_env("grp", "/pool1/docker/grp"),
+        &group_env("grp", "/pool1/docker/grp"),
         &fs,
         &none,
         &[
+            case(
+                "own secrets via env_file",
+                APP,
+                K::EnvFile,
+                "./secrets/shared.env",
+                true,
+                everyone("ok:secrets_delivery"),
+            ),
             case(
                 "a sub-project's secrets via env_file",
                 APP,
                 K::EnvFile,
                 "./s1/secrets/own.env",
                 true,
-                delivered,
+                foreign,
             ),
             case(
                 "a sub-project's secrets via configs",
@@ -3198,7 +3226,7 @@ fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
                 K::ConfigFile,
                 "/pool1/docker/grp/s2/secrets/key",
                 true,
-                delivered,
+                foreign,
             ),
             case(
                 "a sub-project's secrets via include env_file",
@@ -3225,12 +3253,12 @@ fn a_tree_of_projects_delivers_from_every_secrets_directory_of_the_tree() {
 /// `floor:secret_dir`, from its parent or its sibling; binding one that has
 /// none is not.
 #[test]
-fn a_bind_of_a_tree_project_is_refused_only_when_it_holds_a_secrets_directory() {
-    let fs = tree_fs();
+fn a_bind_of_a_sub_project_is_refused_only_when_it_holds_a_secrets_directory() {
+    let fs = group_fs();
     let none = Allowance::default();
     // The parent: its sub-projects are beneath its own directory.
     run_table(
-        &tree_env("grp", "/pool1/docker/grp"),
+        &group_env("grp", "/pool1/docker/grp"),
         &fs,
         &none,
         &[
@@ -3261,7 +3289,7 @@ fn a_bind_of_a_tree_project_is_refused_only_when_it_holds_a_secrets_directory() 
         ],
     );
     // A sibling: outside its own directory, so out of its scope as well.
-    let env = tree_env("s2", "/pool1/docker/grp/s2");
+    let env = group_env("s2", "/pool1/docker/grp/s2");
     let bind = |path: &'static str| case("a sibling", APP, K::VolumeBind, path, true, [""; 3]);
     let rules = |c: &Case| -> Vec<String> {
         check_with(&env.scope(), &[host_path(c)], &BTreeMap::new(), &fs)

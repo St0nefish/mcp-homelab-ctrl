@@ -1245,7 +1245,7 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   the call in `server.yaml` `trusted_projects` (unexpired): the project's
   trusted (dev/test) mode, in which the helper's tenant decider admits a
   host path of the project's own tree that only its place there kept out,
-  and nothing else (operation-safety-architecture.md §10.3, *Trusted mode*).
+  and nothing else (operation-safety-architecture.md §8.5, *Trusted mode*).
   No grant field sets it; `caller_for` keeps a role whose only allowance is
   the flag, and keeps the entry's end beside it for the refusal summary.
   Nothing else in `hlctrl-mcp` puts an allowance into a role.
@@ -1508,6 +1508,7 @@ protects against nothing outside that one client:
 - A different MCP client that doesn't read `_meta["anthropic/…"]` at all.
 - A direct HTTP request carrying the bearer token, bypassing any MCP client.
 - A Claude Code older than the minimum above.
+
 The server cannot detect or enforce a caller's client version, so none of
 these are distinguishable from a legitimate, approved call. MCP's own
 `readOnlyHint` / `destructiveHint` annotations buy nothing here either —
@@ -1549,7 +1550,6 @@ controller decides:
   consult no node policy for storage; the admin's project directories come
   from the containers' compose labels. The policy-bound identity ops above
   stay for the write paths (the lifecycles, the file tools' snapshots).
-
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
@@ -1638,7 +1638,7 @@ controller decides:
     run and build output, `compose.config` errors and host paths, the baseline
     view, inspect and file reads, each value also in its JSON-escaped forms.
     Its values are the content of every file under a project's `secrets/` and
-    under those of the other projects of its tree (beneath the same top-level
+    under those of its ancestor projects (beneath the same top-level
     directory, which it may deliver from), the values its dotenv files assign, and a container's own values of the env
     names they assign. An op on a project uses that project's set; the admin's
     compose ops add, in full, every env file the compose files name in another
@@ -1816,13 +1816,14 @@ node it meant to reach.
   own `/etc/ssh/ssh_host_ed25519_key.pub`, or a pin already held elsewhere).
   `ssh -o StrictHostKeyChecking=yes` from inside the container refuses to
   TOFU, so a successful connection proves the pin was already trusted.
+
 ---
+
 ## 7. Changelog subsystem
 
 - Entries live in `homelab-state/changes/` (§11): **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
-
 - `changelog_add` validates and normalises the entry before writing (logic lives
   in `hlctrl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
   the changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only
@@ -1843,6 +1844,7 @@ node it meant to reach.
     `rumdl` as a library with the same rule set the state repo lints with
     (standard flavor, `MD013` disabled, mirrored in `.rumdl.toml`). Formatting
     is mechanically recoverable, so a malformed body simply cannot be written.
+
   The split follows a hard constraint: `rumdl` has **no frontmatter-schema
   awareness** — it accepts an invalid date, an unknown node, or a missing
   summary without complaint. It can only repair markdown structure. Conversely
@@ -1879,7 +1881,6 @@ node it meant to reach.
   pre-receive hook rejection is permanent and surfaces as a schema error; there
   is nothing local to roll back, and the unreferenced objects are reaped by
   `git gc`.
-
 - **User-visible consequence: a landed entry is on the remote, not in the local
   checkout.** It appears there when that clone next pulls — via the push-webhook
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
@@ -1958,7 +1959,6 @@ node it meant to reach.
   repository does not shrink.
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
-
 - The changelog is controller-local: it is written after a helper session
   closes and never touches a node. A search likewise asks no node; its one
   outbound request goes to the wiki.

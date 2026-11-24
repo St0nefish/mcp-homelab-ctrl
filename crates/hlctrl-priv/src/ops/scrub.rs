@@ -6,10 +6,10 @@
 //! secret:
 //!
 //! - the content of every file under a project's `secrets/` trees, and under
-//!   those of every other project of its tree (a parent, a sibling or a
-//!   sub-project beneath the same top-level directory,
-//!   [`crate::compose::project::tree`]: the bind check admits a delivery from
-//!   their `secrets/`, so they are the project's own set too) (whole, per
+//!   those of its ancestor projects (a known project whose directory is a
+//!   strict ancestor of its own beneath the same top-level directory,
+//!   [`crate::compose::project::ancestors`]: the bind check admits a delivery
+//!   from their `secrets/`, so they are the project's own set too) (whole, per
 //!   line, and the value after `=` of a `*.env` line:
 //!   `secret::secret_candidates`);
 //! - the value of every assignment in a `secrets/` file that parses as
@@ -37,8 +37,8 @@
 //! admin's only.
 //!
 //! A project's own set is strict: when it cannot be established (an entry
-//! directly in a `secrets` directory of any project of its tree unreadable,
-//! the byte cap passed by all of them together) the op
+//! directly in a `secrets` directory of it or of an ancestor project
+//! unreadable, the byte cap passed by all of them together) the op
 //! does not answer with output it could not scrub. The node-wide set and
 //! the values delivered from beyond the project are lenient: a project or
 //! an entry that cannot be read is skipped with a logged warning, and the
@@ -213,9 +213,9 @@ impl Secrets {
 
     /// `project`'s own set, `None` when the project does not resolve
     /// (outside every policy root: no `secrets/` this helper manages): the
-    /// `secrets/` trees of its directory and of every other project
-    /// directory of its tree ([`scan_project_secrets`]), which the bind
-    /// check admits a delivery from. Strict over all of them: an entry
+    /// `secrets/` trees of its directory and of every ancestor project's
+    /// directory ([`scan_project_secrets`]), which the bind check admits a
+    /// delivery from. Strict over all of them: an entry
     /// directly in one of those `secrets/` directories that cannot be read,
     /// or the values of all of them together past [`SCRUB_VALUES_MAX`], is
     /// the error, never a set that leaves a value out.

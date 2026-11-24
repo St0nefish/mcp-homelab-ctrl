@@ -23,10 +23,10 @@ pub trait ProjectResolver: Send + Sync {
     /// The project's directory as a `PathRef`, or `not_found`.
     fn resolve(&self, roots: &Roots, name: &ProjectName) -> Result<PathRef, HelperError>;
 
-    /// [`Self::resolve`], and the directories of the other projects of its
-    /// tree beneath the same root ([`crate::compose::project::tree`]): the
+    /// [`Self::resolve`], and the directories of its ancestor projects beneath
+    /// the same root ([`crate::compose::project::ancestors`]): whose
     /// `secrets/` directories a project's scrub set reads besides its own.
-    fn resolve_tree(
+    fn resolve_ancestors(
         &self,
         roots: &Roots,
         name: &ProjectName,
