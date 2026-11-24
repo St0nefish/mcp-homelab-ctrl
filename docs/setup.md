@@ -396,12 +396,16 @@ compose reads besides the compose files (the root `.env`, an `env_file`, an `inc
 never asked; the same items are refused for them unless their allowance or the baseline
 admits them.
 
-The gate of a session is chosen in this order: `clients.<client_id>` (the verified OAuth
+The gate of a request is chosen in this order: `clients.<client_id>` (the verified OAuth
 client of the token) or, for the static token, `static_token`; then `default` unless it is
-`auto`; then `auto`, which picks `elicitation` when the client declared form elicitation at
-`initialize`, else `approve_tool` when its self-declared `clientInfo.name` is in
+`auto`; then `auto`, which picks `elicitation` when the client declared form elicitation
+(at `initialize`, or, on MCP 2026-07-28, which has no `initialize`, in the request's own
+`_meta`), else `approve_tool` when its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. The self-declared name only chooses among gates; it never
-selects `none`.
+selects `none`. This is the admin's path only: a grant is never asked. On 2026-07-28 the
+elicitation gate cannot send a request to the client, so a call that needs approval returns
+the form as its result and the client retries it with the answer (TOOLS.md, *Approval*);
+nothing in the setup changes for it.
 
 Under `auto`, interactive Claude Code (the admin's usual client) gets form elicitation (a
 dialog in the session) and keeps the approval flag on the `always` tools. Its dialog shows

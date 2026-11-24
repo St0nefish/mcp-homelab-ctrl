@@ -19,7 +19,8 @@
 #     version compiled in) and whose `sha` is the first 7 characters of <revision> (the
 #     HLCTRL_MCP_GIT_SHA build arg made it into the image).
 #   - POST /mcp with no token, and with a wrong one, is 401.
-#   - POST /mcp `initialize` with the token is 200.
+#   - POST /mcp `initialize` with the token is 200, and so is a 2026-07-28 `server/discover`
+#     (no session), with a result.
 #   - the image has no USER, and its entrypoint (docker/mcp/entrypoint.sh) leaves the server
 #     as PID 1 (no shell in between) running as uid and gid 10001 (the image's built-in
 #     ids), not root, with no supplementary group and HOME /home/hlctrl-mcp; HOME, ~/.ssh
@@ -209,6 +210,27 @@ smoke_mcp() {
   [[ "$code" == "200" ]] ||
     fail "POST /mcp initialize with the token returned ${code}, expected 200: $(head -c 500 "$body")"
   echo "ok: POST /mcp initialize with the token -> 200"
+
+  # A 2026-07-28 client has no `initialize`: it discovers the server, declaring
+  # itself in the request's own `_meta`, and gets no session.
+  local meta discover
+  meta='{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"smoke-test","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}'
+  discover=$(jq -nc --argjson m "$meta" \
+    '{jsonrpc:"2.0",id:2,method:"server/discover",params:{_meta:$m}}')
+  request "${base}/mcp" -X POST \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' \
+    -H 'Mcp-Method: server/discover' \
+    -H "Authorization: Bearer ${token}" \
+    --data "$discover"
+  [[ "$code" == "200" ]] ||
+    fail "POST /mcp server/discover with the token returned ${code}, expected 200: $(head -c 500 "$body")"
+  grep -q '"result"' "$body" ||
+    fail "POST /mcp server/discover carried no result: $(head -c 500 "$body")"
+  ! grep -q '"error"' "$body" ||
+    fail "POST /mcp server/discover returned an error: $(head -c 500 "$body")"
+  echo "ok: POST /mcp server/discover (2026-07-28) with the token -> 200, a result"
 }
 
 # PUID / PGID move the user and hand it the image's directories.

@@ -893,7 +893,7 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 ## 7. Approval
 
 Approval of an admin (operator) call is decided by the server and asked
-through the session's gate; a grant is never asked (`DESIGN.md` §6.2,
+through the client's gate; a grant is never asked (`DESIGN.md` §6.2,
 `docs/TOOLS.md` Conventions, *Approval*). Each tool has a mode from
 `server.yaml` `approval.tools`, over the compiled-in table
 (`approval::DEFAULT_MODES`, which is authoritative): `always` (by default `homelab_compose_remove`,

@@ -35,12 +35,15 @@
 //!   `approval_unavailable`. The defaults are `dynamic: allow` and
 //!   `always: refuse`, so an irreversible `always` tool never runs unasked
 //!   unless the file says so.
-//! - **Gates:** [`gate::select`]. `elicitation` asks inside the call
-//!   ([`elicit`]); `approve_tool` holds the call ([`pending`]) and answers
-//!   `approval_required`, and `homelab_approve {approval_id, summary}`
-//!   (flagged, listed only in sessions that can use `approve_tool`) replays
-//!   it once its summary matches; `link` is not served yet, so a `link`
-//!   session has no usable gate. A refusal never falls through to another
+//! - **Gates:** [`gate::select`]. `elicitation` asks inside the call in an
+//!   MCP session, and on 2026-07-28, which has no server-to-client request,
+//!   returns the ask as an `InputRequiredResult` the client retries with the
+//!   answer ([`elicit`], [`CallCtx::with_mrtr`]); `approve_tool` holds the
+//!   call ([`pending`]) and answers `approval_required`, and
+//!   `homelab_approve {approval_id, summary}` (flagged, listed only where the
+//!   gate is `approve_tool`) replays it once its summary matches; `link` is
+//!   not served yet, so a `link` session has no usable gate. A refusal never
+//!   falls through to another
 //!   gate. Where `auto` chose elicitation for a client in `honours_flag`,
 //!   each ask chooses between the two (D20, [`gate::Selected::for_summary`]):
 //!   elicitation when the whole summary fits the client's dialog, else
@@ -67,7 +70,9 @@
 //! - **Replay:** the replayed call runs again from the top (it re-resolves
 //!   its target) inside [`CallCtx::pre_approved`]; the gate it reaches must
 //!   ask exactly what was approved ([`ApprovalRequest::digest`]), else
-//!   `approval_stale`.
+//!   `approval_stale`. A 2026-07-28 retry is the same: its `requestState` is
+//!   the held call's id, taken once for the caller that was asked and only
+//!   for the same tool and arguments ([`crate::HomelabServer::take_answered`]).
 //! - **Audit:** a row per approval asked, approved, declined, expired,
 //!   stale, mismatched, unavailable, let through with no gate
 //!   (`no_gate_available`) or approved upstream (`approved_upstream`, gate

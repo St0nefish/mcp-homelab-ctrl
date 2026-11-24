@@ -15,6 +15,10 @@
 //! itself is the event the worker counts. A ping that is not answered within
 //! one interval is given up on, so a silent client costs one pending request,
 //! never a stuck task.
+//!
+//! Only a session needs it. A 2026-07-28 request has no session to end, and
+//! its client refuses a request from the server, so `call_tool` holds no
+//! [`InFlight`] for one.
 
 use std::time::Duration;
 

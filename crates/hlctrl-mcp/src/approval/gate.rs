@@ -5,13 +5,15 @@
 //! (for an OAuth operator, keyed by the verified token's client) or
 //! `approval.gate.static_token` (for the static token), then
 //! `approval.gate.default` unless it is `auto`, then `auto`, which picks
-//! elicitation when the client declared form elicitation at `initialize`,
+//! elicitation when the client declared form elicitation (at `initialize`,
+//! or in the `_meta` of a 2026-07-28 request),
 //! else `approve_tool` when its self-declared `clientInfo.name` is in
 //! `honours_flag`, else `link`. The self-declared name only chooses among
 //! gates; it never skips one, and never selects `none` (D19), which only
 //! those two authenticated keys can name ([`select_for`]). Selection is
-//! computed per call from the session's `initialize` (fixed for the
-//! session) and the policy in force, so nothing is kept per session.
+//! computed per call from what the client declared ([`SessionView::of`]:
+//! the request's own `_meta` on 2026-07-28, the session's `initialize` before
+//! it) and the policy in force, so nothing is kept per session.
 //!
 //! **Per-call choice (D20).** When `auto` picks elicitation for a client
 //! whose name is in `honours_flag`, the session can use both gates, and

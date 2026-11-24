@@ -22,7 +22,7 @@ issues JWT access tokens and publishes discovery metadata fits; provider
 differences are confined to configuration (§2, Audience).
 
 Approval of risky calls is decided by the server per call and, for an operator
-(the **admin** role), asked through the session's gate (`DESIGN.md` §6.2,
+(the **admin** role), asked through the client's gate (`DESIGN.md` §6.2,
 `file-management-design.md` §7). The gate is chosen by the OAuth `client_id` of
 the session's token (`approval.gate.clients`; the provider issues it, so it is
 the only client identity the server can trust), by `approval.gate.static_token`
@@ -202,7 +202,7 @@ TOOLS.md *Routes and principals*).
 with OAuth, whatever its token's scopes: the owner's own interactive session
 mints, adjusts, revokes and reads grants and the audit log. The mutating ones
 (`homelab_grant_create`, `_revoke`, `_extend`, `_update`) are `always` tools,
-so each call asks the owner through the session's gate (TOOLS.md
+so each call asks the owner through the client's gate (TOOLS.md
 *Conventions*, *Approval*). The static token and the unauthenticated mode
 name no one, so they never see them. No identity-provider configuration is
 needed for them: no client has to request, and no client has to be allowed,
