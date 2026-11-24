@@ -5,6 +5,10 @@
 //! `/mcp/grant` ([`GrantSessions::record`]), keyed by the grant's id and the
 //! request's `Mcp-Session-Id`; a request without a session id (stateless
 //! transport) is not recorded, since its peer ends with the request.
+//! A 2026-07-28 client has no session: it holds a `subscriptions/listen`
+//! request open, and that request's sink is recorded for as long as it lasts
+//! ([`GrantSessions::subscribe`], [`OperatorSessions::subscribe`]), notified
+//! and bounded like a session.
 //! Operator sessions are recorded apart ([`OperatorSessions`]), for the one
 //! change that alters an operator's tool list: the `approval` section of
 //! `server.yaml`, which decides which tools carry the approval flag and
@@ -31,7 +35,7 @@ use std::time::Duration;
 
 use axum::http::request::Parts;
 use rmcp::RoleServer;
-use rmcp::service::{Peer, RequestContext};
+use rmcp::service::{Peer, RequestContext, SubscriptionSink};
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
 use tracing::{debug, warn};
 
@@ -42,10 +46,73 @@ pub const MAX_SESSIONS_PER_GRANT: usize = 16;
 /// How long one peer may take to accept a notification before it is dropped.
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// One recorded session of a grant.
+/// What a recorded entry is notified through: the peer of an MCP session, or
+/// the sink of one open `subscriptions/listen` request.
+#[derive(Clone)]
+enum Target {
+    Peer(Peer<RoleServer>),
+    Sink(SubscriptionSink),
+}
+
+impl Target {
+    /// Whether its transport is known to be closed. A sink is recorded only
+    /// while its `listen` request is open ([`Registration`] removes it), so it
+    /// is never known closed here.
+    fn closed(&self) -> bool {
+        match self {
+            Target::Peer(peer) => peer.is_transport_closed(),
+            Target::Sink(_) => false,
+        }
+    }
+
+    /// Send `notifications/tools/list_changed`; whether it was accepted within
+    /// [`NOTIFY_TIMEOUT`].
+    async fn notify_tools_changed(&self) -> bool {
+        if self.closed() {
+            return false;
+        }
+        match self {
+            Target::Peer(peer) => {
+                tokio::time::timeout(NOTIFY_TIMEOUT, peer.notify_tool_list_changed())
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+            }
+            Target::Sink(sink) => {
+                tokio::time::timeout(NOTIFY_TIMEOUT, sink.notify_tool_list_changed())
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+            }
+        }
+    }
+}
+
+/// One recorded session of a grant, or one open subscription of it (named
+/// `listen-<n>`).
 struct Entry {
     session: String,
-    peer: Peer<RoleServer>,
+    target: Target,
+}
+
+/// The ids of recorded subscriptions: one per `subscriptions/listen` request.
+fn next_listen_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("listen-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A recorded subscription: dropping it (the `listen` request ended, however
+/// it ended) removes the entry.
+#[must_use = "dropping a Registration removes the subscription"]
+pub struct Registration {
+    forget: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(forget) = self.forget.take() {
+            forget();
+        }
+    }
 }
 
 /// Grant id to the live sessions of that grant. Cheap to clone; every clone
@@ -89,9 +156,33 @@ impl GrantSessions {
     /// grant already holds [`MAX_SESSIONS_PER_GRANT`] sessions, the oldest is
     /// dropped.
     pub fn record(&self, grant: &GrantId, session: &str, peer: &Peer<RoleServer>) {
+        self.insert(grant, session, Target::Peer(peer.clone()));
+    }
+
+    /// Record the open `subscriptions/listen` request `sink` as a session of
+    /// `grant`, bounded like one. The entry lasts as long as the returned
+    /// [`Registration`].
+    pub fn subscribe(&self, grant: &GrantId, sink: &SubscriptionSink) -> Registration {
+        let id = next_listen_id();
+        self.insert(grant, &id, Target::Sink(sink.clone()));
+        let (this, grant) = (self.clone(), grant.clone());
+        Registration {
+            forget: Some(Box::new(move || {
+                let mut map = this.lock();
+                if let Some(entries) = map.get_mut(&grant) {
+                    entries.retain(|e| e.session != id);
+                    if entries.is_empty() {
+                        map.remove(&grant);
+                    }
+                }
+            })),
+        }
+    }
+
+    fn insert(&self, grant: &GrantId, session: &str, target: Target) {
         let mut map = self.lock();
         map.retain(|_, entries| {
-            entries.retain(|e| !e.peer.is_transport_closed());
+            entries.retain(|e| !e.target.closed());
             !entries.is_empty()
         });
         let entries = map.entry(grant.clone()).or_default();
@@ -103,7 +194,7 @@ impl GrantSessions {
         }
         entries.push(Entry {
             session: session.to_string(),
-            peer: peer.clone(),
+            target,
         });
     }
 
@@ -117,41 +208,30 @@ impl GrantSessions {
     #[cfg(test)]
     pub fn open_count(&self, grant: &GrantId) -> usize {
         self.lock().get(grant).map_or(0, |entries| {
-            entries
-                .iter()
-                .filter(|e| !e.peer.is_transport_closed())
-                .count()
+            entries.iter().filter(|e| !e.target.closed()).count()
         })
     }
 
     /// Send `notifications/tools/list_changed` to every recorded session of
     /// `grant`, and drop each one that could not take it.
     pub async fn notify_tools_changed(&self, grant: &GrantId) -> Notified {
-        let peers: Vec<(String, Peer<RoleServer>)> = self
+        let targets: Vec<(String, Target)> = self
             .lock()
             .get(grant)
             .map(|entries| {
                 entries
                     .iter()
-                    .map(|e| (e.session.clone(), e.peer.clone()))
+                    .map(|e| (e.session.clone(), e.target.clone()))
                     .collect()
             })
             .unwrap_or_default();
-        if peers.is_empty() {
+        if targets.is_empty() {
             return Notified::default();
         }
 
         let mut sends = tokio::task::JoinSet::new();
-        for (session, peer) in peers {
-            sends.spawn(async move {
-                if peer.is_transport_closed() {
-                    return (session, false);
-                }
-                let sent = tokio::time::timeout(NOTIFY_TIMEOUT, peer.notify_tool_list_changed())
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-                (session, sent)
-            });
+        for (session, target) in targets {
+            sends.spawn(async move { (session, target.notify_tools_changed().await) });
         }
         let mut result = Notified::default();
         let mut failed = Vec::new();
@@ -218,14 +298,32 @@ impl OperatorSessions {
     /// Record `peer` as session `session`; closed transports are dropped
     /// first, and the oldest session when the registry is full.
     pub fn record(&self, session: &str, peer: &Peer<RoleServer>) {
+        self.insert(session, Target::Peer(peer.clone()));
+    }
+
+    /// Record the open `subscriptions/listen` request `sink` as a session,
+    /// bounded like one. The entry lasts as long as the returned
+    /// [`Registration`].
+    pub fn subscribe(&self, sink: &SubscriptionSink) -> Registration {
+        let id = next_listen_id();
+        self.insert(&id, Target::Sink(sink.clone()));
+        let this = self.clone();
+        Registration {
+            forget: Some(Box::new(move || {
+                this.lock().retain(|e| e.session != id);
+            })),
+        }
+    }
+
+    fn insert(&self, session: &str, target: Target) {
         let mut entries = self.lock();
-        entries.retain(|e| !e.peer.is_transport_closed() && e.session != session);
+        entries.retain(|e| !e.target.closed() && e.session != session);
         if entries.len() >= MAX_OPERATOR_SESSIONS {
             entries.remove(0);
         }
         entries.push(Entry {
             session: session.to_string(),
-            peer: peer.clone(),
+            target,
         });
     }
 
@@ -238,19 +336,15 @@ impl OperatorSessions {
     /// Send `notifications/tools/list_changed` to every recorded operator
     /// session, and drop each one that could not take it.
     pub async fn notify_tools_changed(&self) -> Notified {
-        let peers: Vec<(String, Peer<RoleServer>)> = self
+        let targets: Vec<(String, Target)> = self
             .lock()
             .iter()
-            .map(|e| (e.session.clone(), e.peer.clone()))
+            .map(|e| (e.session.clone(), e.target.clone()))
             .collect();
         let mut result = Notified::default();
         let mut failed = Vec::new();
-        for (session, peer) in peers {
-            let sent = !peer.is_transport_closed()
-                && tokio::time::timeout(NOTIFY_TIMEOUT, peer.notify_tool_list_changed())
-                    .await
-                    .is_ok_and(|r| r.is_ok());
-            if sent {
+        for (session, target) in targets {
+            if target.notify_tools_changed().await {
                 result.sent += 1;
             } else {
                 failed.push(session);

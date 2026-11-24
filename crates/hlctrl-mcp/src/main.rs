@@ -9178,6 +9178,44 @@ impl rmcp::ServerHandler for HomelabServer {
         .with_instructions(self.descriptions.instructions(SERVER_INSTRUCTIONS))
     }
 
+    /// A 2026-07-28 client has no session to push `tools/list_changed` to:
+    /// it holds a `subscriptions/listen` request open and is told on that.
+    /// Only tool-list changes are offered.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(
+            requested.intersection(
+                &rmcp::model::SubscriptionFilter::builder()
+                    .tools_list_changed()
+                    .build(),
+            ),
+        )
+    }
+
+    /// Record the subscription under its caller (a grant's, or an
+    /// operator's) for as long as it is open, so the changes that notify a
+    /// session's peer notify it too ([`sessions`]).
+    async fn listen(
+        &self,
+        context: rmcp::service::SubscriptionContext,
+    ) -> Result<(), rmcp::ErrorData> {
+        let Some(principal) = principal::from_context(context.request_context()) else {
+            error!("subscription request carries no principal; refused");
+            return Err(rmcp::ErrorData::internal_error(
+                "the request carries no caller",
+                None,
+            ));
+        };
+        let _registered = match principal {
+            Principal::Grant(g) => self.sessions.subscribe(&g.id, context.sink()),
+            Principal::Operator { .. } => self.operator_sessions.subscribe(context.sink()),
+        };
+        context.cancelled().await;
+        Ok(())
+    }
+
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -35749,6 +35787,102 @@ nodes:
                     _ => return false,
                 }
             }
+        }
+
+        /// Open a 2026-07-28 `subscriptions/listen` request at `path` as
+        /// `token`: no session, the client declared in the request's own
+        /// `_meta`. The response is the stream.
+        async fn listen_2026(base: &str, path: &str, token: &str) -> reqwest::Response {
+            let meta = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            });
+            let resp = reqwest::Client::new()
+                .post(format!("{base}{path}"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", "subscriptions/listen")
+                .body(
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen",
+                           "params": {"_meta": meta,
+                                      "notifications": {"toolsListChanged": true}}})
+                    .to_string(),
+                )
+                .send()
+                .await
+                .expect("subscriptions/listen");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+            assert!(resp.headers().get("mcp-session-id").is_none(), "no session");
+            resp
+        }
+
+        /// Wait for `cond`, polling for up to five seconds.
+        async fn eventually(cond: impl Fn() -> bool) {
+            for _ in 0..500 {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the condition never held");
+        }
+
+        /// A 2026-07-28 operator holds a `subscriptions/listen` request, is
+        /// recorded for as long as it is open, and is told of a change to the
+        /// tool list on it, with no session.
+        #[tokio::test]
+        async fn a_2026_operator_subscription_is_told_of_a_tool_list_change() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let (_probe, srv, server) = stateful_app(server, &f).await;
+            let mut stream = listen_2026(&srv.base, "/mcp", TOKEN).await;
+            eventually(|| server.operator_sessions.count() == 1).await;
+            assert_eq!(
+                server.operator_sessions.notify_tools_changed().await.sent,
+                1
+            );
+            assert!(saw_list_changed(&mut stream, Duration::from_secs(5)).await);
+            drop(stream);
+            eventually(|| server.operator_sessions.count() == 0).await;
+        }
+
+        /// A grant's 2026-07-28 subscription is told of that grant's changes
+        /// and no other's, and never of an operator's.
+        #[tokio::test]
+        async fn a_2026_grant_subscription_hears_only_its_grants_changes() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let a = mint_restart(&f, "devbox-a").await;
+            let b = mint_restart(&f, "devbox-b").await;
+            let (_probe, srv, server) = stateful_app(server, &f).await;
+            let grant_path = principal::GRANT_PATH;
+            let mut a_stream = listen_2026(&srv.base, grant_path, a.token.expose()).await;
+            let mut b_stream = listen_2026(&srv.base, grant_path, b.token.expose()).await;
+            let mut o_stream = listen_2026(&srv.base, "/mcp", TOKEN).await;
+            eventually(|| {
+                server.sessions.count(&a.grant.id) == 1
+                    && server.sessions.count(&b.grant.id) == 1
+                    && server.operator_sessions.count() == 1
+            })
+            .await;
+
+            let widened = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
+            let hash = spec_hash(&f, &a.grant.id).await;
+            let out =
+                as_admin(server.grant_update(update(a.grant.id.as_str(), widened, &hash))).await;
+            assert_eq!(out["sessions_notified"], 1, "{out}");
+
+            assert!(saw_list_changed(&mut a_stream, Duration::from_secs(5)).await);
+            assert!(!saw_list_changed(&mut b_stream, Duration::from_millis(300)).await);
+            assert!(!saw_list_changed(&mut o_stream, Duration::from_millis(300)).await);
+
+            // A subscription that ends is forgotten.
+            drop(a_stream);
+            eventually(|| server.sessions.count(&a.grant.id) == 0).await;
         }
 
         async fn mint_restart(f: &GrantFixture, label: &str) -> grants::MintedGrant {
