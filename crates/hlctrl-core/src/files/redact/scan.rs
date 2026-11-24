@@ -192,7 +192,8 @@ pub trait SpanScanner {
 
 /// `saphyr-parser` event walker.
 ///
-/// Parser facts this relies on (saphyr-parser 0.3):
+/// Parser facts this relies on (re-checked by this module's and the redaction
+/// fixture tests on every parser upgrade):
 /// - `Marker::index()` is a *character* offset, not a byte offset.
 /// - A node's span starts at its first property (`&anchor`, `!tag`) when it has
 ///   any, not at the value; [`skip_properties`] finds the value, and for a
@@ -201,9 +202,11 @@ pub trait SpanScanner {
 /// - Quoted scalar spans start exactly at the opening quote but may run past
 ///   the closing one (over trailing spaces, a comment, a flow comma), so the
 ///   end is re-found by scanning for the closing quote.
-/// - Block scalar spans start at the first content character and end at the
-///   start of the next token's line (exact at end of input); the header and
-///   content end are re-derived from the text.
+/// - Block scalar spans start at the header indicator (`|` or `>`), or at the
+///   first property, and end at the start of the next token's line (exact at
+///   end of input); the first content character, the header token and the
+///   content end are re-derived from the text. A span that does not start at
+///   a header is refused, not guessed at.
 pub struct YamlScanner;
 
 enum Ctx {
@@ -413,19 +416,22 @@ impl SpanScanner for YamlScanner {
                     let mut raw = idx.span(&span)?;
                     if anchor != 0 || tag.is_some() {
                         raw.start = skip_properties(src, raw.start);
-                        if matches!(style, SaphyrStyle::Literal | SaphyrStyle::Folded)
-                            && !value.trim().is_empty()
-                        {
-                            raw.start = block_content_start(src, raw.start).ok_or_else(|| {
-                                refuse(format!(
-                                    "redacted file: cannot place block value at {}",
-                                    format_path(&path)
-                                ))
-                            })?;
-                        }
-                        if raw.start > raw.end {
-                            return Err(refuse("redacted file: parser reported an inverted span"));
-                        }
+                    }
+                    if matches!(style, SaphyrStyle::Literal | SaphyrStyle::Folded)
+                        && !value.trim().is_empty()
+                    {
+                        // The parser starts a block scalar's span at its
+                        // header (or at its first property); everything
+                        // below works from the first content character.
+                        raw.start = block_content_start(src, raw.start).ok_or_else(|| {
+                            refuse(format!(
+                                "redacted file: cannot place block value at {}",
+                                format_path(&path)
+                            ))
+                        })?;
+                    }
+                    if raw.start > raw.end {
+                        return Err(refuse("redacted file: parser reported an inverted span"));
                     }
                     let mut node = scalar_node(src, path, raw, value.to_string(), style)?;
                     if anchor != 0 {

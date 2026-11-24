@@ -2122,7 +2122,8 @@ nodes:
     /// A host read never falls back: an unreachable Loki is the error.
     #[tokio::test]
     async fn a_host_read_does_not_fall_back() {
-        let loki = client(&refused_base(), None);
+        let refused = refused_base();
+        let loki = client(&refused.base(), None);
         let h = FakeHelper::new();
         let runner = Nodes::new().up("nodea.host", h.clone());
         let err = logs(
@@ -2146,7 +2147,8 @@ nodes:
     /// Loki is the error, returned as it is, and `docker.logs` is not asked.
     #[tokio::test]
     async fn an_unreachable_loki_on_auto_is_the_error() {
-        let loki = client(&refused_base(), None);
+        let refused = refused_base();
+        let loki = client(&refused.base(), None);
         let h = traefik_helper();
         let runner = Nodes::new().up("nodea.host", h.clone());
         let mut req = svc("traefik");

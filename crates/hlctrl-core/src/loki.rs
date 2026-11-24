@@ -1663,13 +1663,11 @@ pub mod fake {
         }
     }
 
-    /// A base URL nothing listens on: a port bound and released, so a
-    /// request is refused at connect.
-    pub fn refused_base() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = l.local_addr().expect("addr");
-        drop(l);
-        format!("http://{addr}")
+    /// A base URL nothing listens on, for as long as the returned value is
+    /// held: a request is refused at connect and no parallel fake can take
+    /// the port. Bind it to a name; see [`crate::test_port::RefusedPort`].
+    pub fn refused_base() -> crate::test_port::RefusedPort {
+        crate::test_port::RefusedPort::hold()
     }
 }
 
@@ -2938,7 +2936,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_refused_is_unreachable_without_the_url() {
-        let base = fake::refused_base();
+        let refused = fake::refused_base();
+        let base = refused.base();
         let err = fake::client(&base, Some("s3cret"))
             .query(&window(1, Direction::Newest))
             .await
