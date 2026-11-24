@@ -17,6 +17,8 @@ pub mod state;
 pub mod stream_lines;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_nodes;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_port;
 
 // Wave 3 — feature modules
 pub mod approval_gate;

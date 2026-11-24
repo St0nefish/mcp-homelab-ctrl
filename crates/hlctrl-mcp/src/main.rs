@@ -27783,7 +27783,8 @@ nodes:
             assert_eq!(out.0["kind"], "rate_limited");
             assert_eq!(out.0["status"], 429);
 
-            server.loki = authz::LiveLoki::fixed(Some(client(&refused_base(), None)));
+            let refused = refused_base();
+            server.loki = authz::LiveLoki::fixed(Some(client(&refused.base(), None)));
             let Json(out) = server.homelab_logs(grep()).await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
             let Json(out) = server
@@ -31902,7 +31903,8 @@ nodes:
                 "2026-06-01",
                 "Traefik 443 broke",
             );
-            let base = wiki_fake::refused_base();
+            let refused = wiki_fake::refused_base();
+            let base = refused.base();
             let server = server.with_wiki(authz::WikiSlot::on(wiki_fake::client(
                 &base,
                 "s3cret-token",

@@ -1253,13 +1253,11 @@ pub mod fake {
         super::WikiSearch::new(base, token.to_string()).expect("config")
     }
 
-    /// A base URL nothing listens on: a port bound and released, so a
-    /// request is refused at connect.
-    pub fn refused_base() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = l.local_addr().expect("addr");
-        drop(l);
-        format!("http://{addr}")
+    /// A base URL nothing listens on, for as long as the returned value is
+    /// held: a request is refused at connect and no parallel fake can take
+    /// the port. Bind it to a name; see [`crate::test_port::RefusedPort`].
+    pub fn refused_base() -> crate::test_port::RefusedPort {
+        crate::test_port::RefusedPort::hold()
     }
 }
 
@@ -1867,7 +1865,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_port_is_unreachable_and_leaks_neither_url_nor_token() {
-        let base = fake::refused_base();
+        let refused = fake::refused_base();
+        let base = refused.base();
         let secret = "s3cret-wiki-token";
         let wiki = fake::client(&base, secret);
         let e = wiki
@@ -2182,7 +2181,8 @@ mod tests {
         let r = fake.wiki().search(&cfg, &filter("traefik")).await.unwrap();
         assert_eq!(r.degraded.unwrap().reason, DegradedReason::Server);
 
-        let base = fake::refused_base();
+        let refused = fake::refused_base();
+        let base = refused.base();
         let secret = "s3cret-wiki-token";
         let r = fake::client(&base, secret)
             .search(&cfg, &filter("traefik"))

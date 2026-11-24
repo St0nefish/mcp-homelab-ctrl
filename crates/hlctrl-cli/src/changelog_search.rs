@@ -212,8 +212,9 @@ mod tests {
     #[tokio::test]
     async fn a_wiki_that_is_down_is_answered_from_the_keyword_fallback() {
         let (_d, cfg) = seeded();
+        let refused = fake::refused_base();
         let env = WikiEnv {
-            wiki: Some(fake::client(&fake::refused_base(), "s3cret")),
+            wiki: Some(fake::client(&refused.base(), "s3cret")),
         };
         let out = run(&cfg, &env, args("traefik")).await.expect("degraded");
         assert_eq!(out.count, 1);

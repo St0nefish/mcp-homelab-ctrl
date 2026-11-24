@@ -2087,10 +2087,8 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_instance_keeps_its_cause() {
         // A port nothing listens on.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let infra = enabled(&base);
+        let refused = crate::test_port::RefusedPort::hold();
+        let infra = enabled(&refused.base());
         let q = SearchQuery::parse("disk").unwrap();
         let e = match infra.search(&q, StateFilter::Open, 5).await.unwrap_err() {
             FileError::Gitea(g) => g,
