@@ -460,20 +460,21 @@ fn is_missing_parent(e: &HlError, lexical: &str) -> bool {
 }
 
 /// `path.resolve` of `params.path`, whose lexical absolute path is
-/// `lexical`, for `op`. A mutation of a path whose parent directory does not
-/// exist resolves as absent with its parent missing (the second value):
-/// the helper ran its policy and floor checks on the path before it looked
-/// for the parent, and the caller's [`check`] cleared the same lexical path.
-/// Any other operation keeps the helper's `not_found`.
+/// `lexical`. When `parent_may_be_missing` (a mutation outside the secret
+/// area), a path whose parent directory does not exist resolves as absent
+/// with its parent missing (the second value): the helper ran its policy and
+/// floor checks on the path before it looked for the parent, and the
+/// caller's [`check`] cleared the same lexical path. Otherwise the helper's
+/// `not_found` stands.
 async fn resolve_for(
     client: &crate::priv_client::PrivClient,
     params: &PathResolveParams,
     lexical: &str,
-    op: Operation,
+    parent_may_be_missing: bool,
 ) -> Result<(PathResolveResult, bool)> {
     match client.call::<PathResolve>(params).await {
         Ok(r) => Ok((r, false)),
-        Err(e) if op == Operation::Mutate && is_missing_parent(&e, lexical) => {
+        Err(e) if parent_may_be_missing && is_missing_parent(&e, lexical) => {
             let abs_path = NormPath::parse(lexical).map_err(invalid)?.to_string();
             Ok((
                 PathResolveResult {
@@ -643,7 +644,9 @@ pub(crate) async fn resolve_matched(
             path: path_ref.clone().into(),
         },
         &requested,
-        op,
+        // The secret area keeps its `not_found`: its tools never create
+        // directories.
+        op == Operation::Mutate && !in_secret_area,
     )
     .await?;
     if resolved.kind == Some(Kind::Symlink) {
@@ -826,7 +829,7 @@ pub async fn resolve_absolute_file(
             path: FsPathRef::Abs(abs.clone()),
         },
         &requested,
-        op,
+        op == Operation::Mutate,
     )
     .await?;
     if resolved.kind == Some(Kind::Symlink) {
@@ -1110,7 +1113,7 @@ pub async fn resolve_root_file(
             path: path_ref.clone().into(),
         },
         &requested,
-        op,
+        op == Operation::Mutate,
     )
     .await?;
     if resolved.kind == Some(Kind::Symlink) {

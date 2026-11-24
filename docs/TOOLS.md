@@ -2483,9 +2483,10 @@ Write a file in full, creating it if needed; or create a directory.
   directory it creates against the policy and the floor (`.zfs`/`.snapshots`
   and the other floor paths). If the write fails after
   directories were created, they are left in place, empty, and the error's
-  `data.created_dirs` names them where the error carries `data`. A missing
-  parent is never a grant refusal: a path the write cannot reach is
-  `not_found` naming the directory.
+  `data.created_dirs` names them where the error carries `data` (`not_found`,
+  `denied`, `helper`). A missing parent is never itself a grant refusal; a
+  directory the helper will not create is refused with the helper's own
+  answer (`denied` or `helper`).
 - A path under the project's `secrets/` is refused: secrets are written with
   `homelab_secret_set`.
 - A grant that gives `owner`, `group` or `mode` must also be allowed

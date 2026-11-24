@@ -4104,7 +4104,8 @@ impl HomelabServer {
                        new directory; for a change to part of a file use homelab_file_edit. \
                        kind `file` (default, op file.write): `content` is required; requires the \
                        sha256 from your last read when the file exists, and refuses it when \
-                       creating. Existing files are rewritten in place, keeping owner, group \
+                       creating. A new file's missing parent directories are created first \
+                       (listed in `created_dirs`). Existing files are rewritten in place, keeping owner, group \
                        and mode unless owner/group/mode are given. A file covered by an \
                        enforcing `file_rules` rule (server.yaml) gets the rule's owner, group \
                        and mode, a new file instead of its parent's; an explicit value that \

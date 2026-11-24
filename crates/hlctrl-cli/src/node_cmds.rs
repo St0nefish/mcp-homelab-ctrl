@@ -7562,6 +7562,64 @@ mod tests {
         assert_eq!(writes.lock().unwrap().len(), 1);
     }
 
+    /// An admin's absolute path outside the roots: a missing parent is made
+    /// by `dir.create` on the absolute parent, and reported absolute.
+    #[tokio::test]
+    async fn file_write_by_absolute_path_creates_a_missing_parent() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            DirCreate, DirCreateResult, PathResolve, PathResolveResult,
+        };
+        use hlctrl_core::priv_client::proto::types::{FsPathRef, RelPath};
+        let (h, inv, writes) = content_helper("", false);
+        h.on::<PathResolve, _>(|p| {
+            let abs = p.path.to_string();
+            if abs.starts_with("/etc/app/") {
+                return Err(HelperError::new(
+                    ErrorKind::NotFound,
+                    "parent directory does not exist",
+                )
+                .with("target", abs.as_str()));
+            }
+            Ok(PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: abs,
+            })
+        });
+        h.on::<DirCreate, _>(|p| {
+            assert!(p.parents);
+            assert!(matches!(&p.path, FsPathRef::Abs(a) if a.to_string() == "/etc/app/d"));
+            Ok(DirCreateResult {
+                created: vec![
+                    RelPath::parse("etc/app").unwrap(),
+                    RelPath::parse("etc/app/d").unwrap(),
+                ],
+                before: None,
+                after: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--node",
+                "box4",
+                "--path",
+                "/etc/app/d/x.conf",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true, "{out}");
+        assert_eq!(out["created_dirs"], json!(["/etc/app", "/etc/app/d"]));
+        assert_eq!(writes.lock().unwrap()[0].1, "x\n");
+        assert_eq!(h.calls_of(Method::DirCreate).len(), 1);
+    }
+
     #[tokio::test]
     async fn file_write_creates_a_missing_parent_and_reports_it() {
         use hlctrl_core::priv_client::proto::fs_ops::{
