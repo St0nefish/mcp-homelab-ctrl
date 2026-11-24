@@ -24,7 +24,8 @@
 //!    root (`/srv/hlctrl-compose-itest`) over SSH and starts it.
 //! 2. Starts the `hlctrl-mcp` binary pointed at a temp `HL_STATE_REPO` whose
 //!    `inventory/nodes.yaml` names the VM as the only node.
-//! 3. Drives the MCP HTTP API (`initialize` + `tools/call`) over loopback.
+//! 3. Drives the MCP HTTP API (`server/discover`, `tools/list`, `tools/call`) over
+//!    loopback.
 //! 4. Asserts effects via SSH.
 //!
 //! # Node-identity alignment
@@ -40,6 +41,7 @@
 pub mod common;
 
 mod btrfs_node;
+mod client_harness;
 mod compose_ops;
 mod directory_node;
 mod discovery;

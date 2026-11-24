@@ -259,25 +259,21 @@ impl Drop for McpServer {
 // HTTP MCP client
 // ---------------------------------------------------------------------------
 
-/// A minimal blocking MCP client for the Streamable HTTP transport.
-///
-/// The MCP Streamable HTTP transport uses:
-/// - POST `/` with `Content-Type: application/json` for `initialize`.
-///   The response includes `Mcp-Session-Id` header.
-/// - POST `/` with the same session header for subsequent requests
-///   (notifications, `tools/call`, etc.).
+/// A minimal blocking MCP client for the Streamable HTTP transport, speaking
+/// the revision the server serves: there is no handshake and no session. Every
+/// request is a POST to `/` that declares its revision and its client in its
+/// own `_meta` (and in the `MCP-Protocol-Version` and `Mcp-Method` headers).
 ///
 /// # Approval
 ///
-/// The client declares form elicitation at `initialize`, so the server's
-/// approval gate is `elicitation` (`auto`; the client's name is not in
-/// `approval.gate.honours_flag`): every call that needs the owner's approval
-/// (an `always` tool, a trigger) sends one `elicitation/create` on the
-/// call's own SSE stream before it runs. [`McpClient::call_tool`] answers it
-/// as a human at the dialog would: `accept` with `approve: true`, or
-/// `decline` after [`McpClient::set_approve`]`(false)`, and records each
-/// summary it was shown ([`McpClient::asked`]). The server's keep-alive
-/// pings on that stream are answered too.
+/// The client declares form elicitation in every request's `_meta`, so the
+/// server's approval gate is `elicitation` (`auto`; the client's name is not
+/// in `approval.gate.honours_flag`): a call that needs the owner's approval
+/// (an `always` tool, a trigger) is answered with an `input_required` result
+/// carrying one form, and the client retries the call with the answer.
+/// [`McpClient::call_tool`] answers as a human at the dialog would: `accept`
+/// with `approve: true`, or `decline` after [`McpClient::set_approve`]`(false)`,
+/// and records each summary it was shown ([`McpClient::asked`]).
 ///
 /// # Tests using this client must be `#[test]`, never `#[tokio::test]`
 ///
@@ -296,6 +292,13 @@ pub struct McpClient {
     approve: AtomicBool,
     asked: Mutex<Vec<String>>,
 }
+
+/// The protocol revision the client speaks.
+const PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// How many times a call is retried with the human's answer before the test
+/// gives up: one ask is expected, a few would be a gate that keeps asking.
+const MAX_ASKS: usize = 4;
 
 impl McpClient {
     /// Construct a new client targeting `base_url` (e.g. `http://127.0.0.1:PORT`).
@@ -323,74 +326,54 @@ impl McpClient {
         self.asked.lock().expect("asked lock").clone()
     }
 
-    fn post(&self, body: &Value, session_id: Option<&str>) -> reqwest::blocking::Response {
+    /// The `_meta` every request carries: the revision, and the client with
+    /// the form elicitation it can show.
+    fn meta() -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "hlctrl-mcp-integration-test",
+                "version": "0.1.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+        })
+    }
+
+    fn post(&self, method: &str, name: Option<&str>, body: &Value) -> reqwest::blocking::Response {
         let mut req = self
             .client
             .post(format!("{}/", self.base_url))
             .header("Content-Type", "application/json")
             // The MCP Streamable-HTTP transport requires the client to accept
-            // BOTH JSON and SSE; rmcp returns 406 (and allocates no session)
-            // otherwise.
-            .header("Accept", "application/json, text/event-stream");
-        if let Some(id) = session_id {
-            req = req.header("Mcp-Session-Id", id);
+            // BOTH JSON and SSE; rmcp returns 406 otherwise.
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            .header("Mcp-Method", method);
+        if let Some(name) = name {
+            req = req.header("Mcp-Name", name);
         }
         req.json(body)
             .send()
-            .unwrap_or_else(|e| panic!("POST {} failed: {e}", body["method"]))
+            .unwrap_or_else(|e| panic!("POST {method} failed: {e}"))
     }
 
-    /// Send an MCP `initialize` request declaring form elicitation, then the
-    /// `notifications/initialized` notification, and return the session ID.
-    ///
-    /// The server allocates a session and returns its ID in the
-    /// `Mcp-Session-Id` response header.
-    pub fn initialize(&self) -> String {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {"elicitation": {"form": {}}},
-                "clientInfo": {
-                    "name": "hlctrl-mcp-integration-test",
-                    "version": "0.1.0"
-                }
-            }
-        });
-        let resp = self.post(&body, None);
-        let session_id = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        // Consume the body (required to release the connection).
-        let _ = resp.text();
+    /// Probe the server (`server/discover`), the 2026-07-28 client's first
+    /// request: there is no `initialize`. Panics unless it answers a result.
+    pub fn discover(&self) {
+        let answer = self.request("server/discover", json!({}), None);
         assert!(
-            !session_id.is_empty(),
-            "initialize response did not include Mcp-Session-Id header"
+            answer["result"].is_object() && answer.get("error").is_none(),
+            "server/discover: {answer}"
         );
-        let resp = self.post(
-            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            Some(&session_id),
-        );
-        assert!(
-            resp.status().is_success(),
-            "notifications/initialized: {}",
-            resp.status()
-        );
-        session_id
     }
 
-    /// Send the JSON-RPC request `method` and return its response, answering
-    /// every server request that arrives on its stream first (see the type's
-    /// docs, *Approval*).
-    fn request(&self, method: &str, params: Value, session_id: &str) -> Value {
+    /// Send the JSON-RPC request `method` (with `params`, to which the
+    /// request's `_meta` is added) and return its response.
+    fn request(&self, method: &str, mut params: Value, name: Option<&str>) -> Value {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        params["_meta"] = Self::meta();
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let resp = self.post(&body, Some(session_id));
+        let resp = self.post(method, name, &body);
         let is_sse = resp
             .headers()
             .get("content-type")
@@ -412,14 +395,7 @@ impl McpClient {
             let Ok(msg) = serde_json::from_str::<Value>(payload) else {
                 continue;
             };
-            if msg.get("method").is_some() {
-                // A server request is answered; a notification (progress,
-                // a log line) is skipped.
-                if msg.get("id").is_some() {
-                    self.answer(&msg, session_id);
-                }
-                continue;
-            }
+            // A notification (progress, a log line) is skipped.
             if msg.get("id") == Some(&json!(id)) {
                 return msg;
             }
@@ -427,51 +403,37 @@ impl McpClient {
         panic!("{method}: the stream ended without its response");
     }
 
-    /// Answer one server request: an approval elicitation as
-    /// [`Self::set_approve`] says, a ping, anything else method-not-found.
-    fn answer(&self, msg: &Value, session_id: &str) {
-        let id = msg["id"].clone();
-        let reply = match msg["method"].as_str() {
-            Some("elicitation/create") => {
-                let summary = msg["params"]["message"].as_str().unwrap_or_default();
-                eprintln!("[mcp client] approval asked:\n{summary}");
-                self.asked
-                    .lock()
-                    .expect("asked lock")
-                    .push(summary.to_string());
-                let result = if self.approve.load(Ordering::SeqCst) {
-                    json!({"action": "accept", "content": {"approve": true}})
-                } else {
-                    json!({"action": "decline"})
-                };
-                json!({"jsonrpc": "2.0", "id": id, "result": result})
-            }
-            Some("ping") => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-            m => json!({"jsonrpc": "2.0", "id": id,
-                        "error": {"code": -32601, "message": format!("not handled: {m:?}")}}),
-        };
-        let resp = self.post(&reply, Some(session_id));
-        assert!(
-            resp.status().is_success(),
-            "answering {}: {}",
-            msg["method"],
-            resp.status()
-        );
+    /// Call a tool via `tools/call` JSON-RPC and return the response body.
+    /// A call the server asks about comes back as an `input_required` result:
+    /// the client answers the form as [`Self::set_approve`] says and retries
+    /// the call with the answer (see the type's docs).
+    pub fn call_tool(&self, tool_name: &str, arguments: Value) -> Value {
+        let mut params = json!({"name": tool_name, "arguments": arguments});
+        for _ in 0..MAX_ASKS {
+            let response = self.request("tools/call", params.clone(), Some(tool_name));
+            let Some(form) = response["result"]["inputRequests"]["approve"].as_object() else {
+                return response;
+            };
+            let summary = form["params"]["message"].as_str().unwrap_or_default();
+            eprintln!("[mcp client] approval asked:\n{summary}");
+            self.asked
+                .lock()
+                .expect("asked lock")
+                .push(summary.to_string());
+            let answer = if self.approve.load(Ordering::SeqCst) {
+                json!({"action": "accept", "content": {"approve": true}})
+            } else {
+                json!({"action": "decline"})
+            };
+            params["inputResponses"] = json!({"approve": answer});
+            params["requestState"] = response["result"]["requestState"].clone();
+        }
+        panic!("{tool_name}: the server kept asking after {MAX_ASKS} answers");
     }
 
-    /// Call a tool via `tools/call` JSON-RPC and return the response body,
-    /// answering an approval elicitation on the way (see the type's docs).
-    pub fn call_tool(&self, tool_name: &str, arguments: Value, session_id: &str) -> Value {
-        self.request(
-            "tools/call",
-            json!({"name": tool_name, "arguments": arguments}),
-            session_id,
-        )
-    }
-
-    /// The names of the tools `tools/list` serves this session.
-    pub fn list_tools(&self, session_id: &str) -> Vec<String> {
-        self.request("tools/list", json!({}), session_id)["result"]["tools"]
+    /// The names of the tools `tools/list` serves this client.
+    pub fn list_tools(&self) -> Vec<String> {
+        self.request("tools/list", json!({}), None)["result"]["tools"]
             .as_array()
             .expect("tools/list result has tools")
             .iter()

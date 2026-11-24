@@ -130,7 +130,7 @@ fn test_compose_restart_multi_service_project_by_name_e2e() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, TEST_DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
-    let session_id = client.initialize();
+    client.discover();
 
     // ---- Sanity: discovery half ----
     // Querying by the PROJECT name must return one match per container, both
@@ -139,7 +139,6 @@ fn test_compose_restart_multi_service_project_by_name_e2e() {
     let which_response = client.call_tool(
         "homelab_which",
         json!({ "service": PROJECT_NAME, "node": NODE_NAME }),
-        &session_id,
     );
     let which_result = McpClient::extract_tool_result(&which_response)
         .expect("homelab_which response did not contain parseable JSON content");
@@ -179,7 +178,6 @@ fn test_compose_restart_multi_service_project_by_name_e2e() {
             "operation": "restart",
             "reason": "integration test: multi-service project restart by project name",
         }),
-        &session_id,
     );
     let result = McpClient::extract_tool_result(&response)
         .expect("homelab_compose response did not contain parseable JSON content");
@@ -302,13 +300,12 @@ fn test_check_two_unknown_location_containers_never_collapse_e2e() {
     // the exact condition the empty-`compose_path` guard exists for.
     let server = start_server_for_vm_no_docker_root(&tmp, vm, PLAIN_NODE_NAME);
     let client = McpClient::new(&server.base_url);
-    let session_id = client.initialize();
+    client.discover();
 
     // ---- Sanity: discovery finds both containers by name substring ----
     let which_response = client.call_tool(
         "homelab_which",
         json!({ "service": PLAIN_QUERY, "node": PLAIN_NODE_NAME }),
-        &session_id,
     );
     let which_result = McpClient::extract_tool_result(&which_response)
         .expect("homelab_which response did not contain parseable JSON content");
@@ -339,7 +336,6 @@ fn test_check_two_unknown_location_containers_never_collapse_e2e() {
     let response = client.call_tool(
         "homelab_check",
         json!({ "service": PLAIN_QUERY, "node": PLAIN_NODE_NAME }),
-        &session_id,
     );
     let result = McpClient::extract_tool_result(&response)
         .expect("homelab_check response did not contain parseable JSON content");

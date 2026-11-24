@@ -50,8 +50,8 @@ fn clean() {
     guest_root_ok(&format!("install -d -o root -g root -m 0755 {PARENT}"));
 }
 
-fn call(client: &McpClient, session: &str, tool: &str, args: Value) -> Value {
-    let raw = client.call_tool(tool, args, session);
+fn call(client: &McpClient, tool: &str, args: Value) -> Value {
+    let raw = client.call_tool(tool, args);
     McpClient::extract_tool_result(&raw).unwrap_or_else(|| panic!("{tool}: no result: {raw}"))
 }
 
@@ -88,13 +88,13 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     .expect("nodes.yaml");
     let server = McpServer::start(tmp.path(), vm, 30);
     let client = McpClient::new(&server.base_url);
-    let session = client.initialize();
+    client.discover();
     let node = json!(NODE_NAME);
 
     // The fleet is this one btrfs node, so a tool no node can serve is not
     // offered at all (`tools/list`), and calling it is `tool not found`; the
     // typed `unsupported` answer is for a mixed fleet (a unit test).
-    let served = client.list_tools(&session);
+    let served = client.list_tools();
     for tool in [
         "homelab_dataset_create",
         "homelab_dataset_destroy",
@@ -126,14 +126,12 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     let hidden = client.call_tool(
         "homelab_dataset_set",
         json!({"dataset": SUBVOLUME, "node": node, "prop": "compression", "value": "zstd"}),
-        &session,
     );
     assert_eq!(hidden["error"]["message"], "tool not found", "{hidden}");
 
     // Create.
     let created = call(
         &client,
-        &session,
         "homelab_dataset_create",
         json!({"dataset": SUBVOLUME, "node": node, "reason": "btrfs itest"}),
     );
@@ -148,7 +146,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     // Snapshot, list.
     let taken = call(
         &client,
-        &session,
         "homelab_snapshot_create",
         json!({"dataset": SUBVOLUME, "slug": "itest", "node": node}),
     );
@@ -163,7 +160,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     );
     let listed = call(
         &client,
-        &session,
         "homelab_snapshot_list",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
@@ -172,7 +168,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     // The snapshot is a nested subvolume: the destroy is refused.
     let pre = call(
         &client,
-        &session,
         "homelab_dataset_destroy_preflight",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
@@ -185,7 +180,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     let asked = client.asked().len();
     let refused = call(
         &client,
-        &session,
         "homelab_dataset_destroy",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
@@ -195,7 +189,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
 
     let gone = call(
         &client,
-        &session,
         "homelab_snapshot_destroy",
         json!({"snapshot": snapshot, "node": node}),
     );
@@ -207,7 +200,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     ));
     let pre = call(
         &client,
-        &session,
         "homelab_dataset_destroy_preflight",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
@@ -222,7 +214,6 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     ));
     let pre = call(
         &client,
-        &session,
         "homelab_dataset_destroy_preflight",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
@@ -237,14 +228,12 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
     // Nothing blocks it now: destroyed.
     let pre = call(
         &client,
-        &session,
         "homelab_dataset_destroy_preflight",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
     assert_eq!(pre["blockers"], json!([]), "{pre}");
     let destroyed = call(
         &client,
-        &session,
         "homelab_dataset_destroy",
         json!({"dataset": SUBVOLUME, "node": node, "reason": "btrfs itest"}),
     );

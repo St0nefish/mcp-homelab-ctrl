@@ -4,7 +4,7 @@
 //!
 //! Computed when the server starts and again after every config-repo pull
 //! ([`crate::propagate::Propagator`]); a change is announced to every
-//! recorded grant session as `notifications/tools/list_changed`. Until an
+//! open grant subscription as `notifications/tools/list_changed`. Until an
 //! inventory has been read, and whenever one fails to load, every capability
 //! counts as present: a tool is never hidden on a guess, and a call on a node
 //! that lacks the capability still answers `unsupported`.

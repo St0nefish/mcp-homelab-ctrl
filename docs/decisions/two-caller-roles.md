@@ -294,12 +294,13 @@ The other admin approvals are listed in section 3 of the disposition file, inclu
 
 ### How the server asks
 
-It picks one gate per connection, from what the client declared at connect time. The admin
-role's auth configuration can force or forbid a gate.
+It picks one gate per request, from what the client declared in the request's own `_meta`.
+The admin role's auth configuration can force or forbid a gate.
 
-1. **Form elicitation,** when the client declares `elicitation`. This is Claude Code: one call
-   that waits for the answer. A `cancel`, a `decline` and no answer all count as not
-   approved. A declined or cancelled reply carries no `content`.
+1. **Form elicitation,** when the client declares `elicitation`. This is Claude Code. The
+   call returns the form and the client retries it with the answer. A `cancel` and a
+   `decline` count as not approved; an ask nobody answers expires. A declined or cancelled
+   reply carries no `content`.
 2. **A `homelab_approve {approval_id}` tool flagged `anthropic/requiresUserInteraction`,** for
    a client that honours the flag. The unflagged call returns `approval_required` with the
    id and a summary of what's new, built by the server. The server holds the pending call
@@ -308,7 +309,7 @@ role's auth configuration can force or forbid a gate.
    connectors, where neither 1 nor 2 is documented. The result would carry a URL to the
    server's own approval page, where the owner approves under an OAuth login the server
    checks itself. **Not built:** the server has no approval page and no OIDC client, so
-   `link` is a gate name the configuration accepts and a session on it has no usable gate
+   `link` is a gate name the configuration accepts and a client on it has no usable gate
    (see *No usable gate* below). Whether to build it is open.
 
 Measured on a current Claude Code at the time of writing (devbox test with a stub MCP server; re-check on upgrades):
@@ -331,32 +332,31 @@ Measured on a current Claude Code at the time of writing (devbox test with a stu
 - **The one documented bypass:** a user's own `Elicitation` hook can answer silently. For
   the admin role that is the owner's own config, and it is accepted.
 
-Spec churn:
+The protocol the server speaks:
 
-- **The current MCP revision (2026-07-28)** replaces server-initiated `elicitation/create`
-  with a multi-round-trip retry.
-- **Claude Code negotiated 2025-11-25** in the test.
-- **rmcp (the server's SDK), at the version in use when this was written,** supports server-initiated elicitation from a tool
-  handler, which is what this design uses:
-  - `Peer<RoleServer>::create_elicitation` and the typed `elicit` / `elicit_url`, behind
-    cargo feature `elicitation`;
-  - `Peer::supported_elicitation_modes()`, which reports the modes the client declared.
-- **That rmcp negotiates up to 2025-11-25.** The 2026-07-28 multi-round-trip form needs a newer rmcp
-  major version, an upgrade done separately.
-- **Waiting is safe.** Nothing times out a tool call that waits on an elicitation, and the
-  in-flight keep-alive (15 s pings) keeps the session alive. A proxy in front may still cut
-  a long request; this is unverified.
+- **MCP 2026-07-28 and later** have no `initialize`, no session and no server-to-client
+  request, so a server cannot send `elicitation/create`. A call that needs the human returns
+  an `InputRequiredResult` (`inputRequests`, `requestState`) and the client retries the same
+  call with `inputResponses`. These are the only revisions the server serves (see *MCP
+  protocol version*).
+- **rmcp (the server's SDK)** supplies `InputRequiredResult`, and the request's `_meta`
+  carries the client's declared capabilities, which the gate choice reads.
+- **Nothing waits on the server.** The held call is retried by the client, so a proxy in
+  front has no long-idle request to cut for an approval.
 
 ### Choosing the gate
 
-The server decides once per session, in this order:
+The server decides per request, in this order:
 
 1. **`approval.gate.clients[<oauth client_id>]`**, if set. The OAuth `client_id` is the only
    client identity the server can trust, since Authelia issues it. For the static token,
    **`approval.gate.static_token`**, if set.
+
 2. **`approval.gate.default`**, if not `auto`.
+
 3. **`auto`:**
-   - `elicitation`, if the client declared form elicitation at `initialize`;
+   - `elicitation`, if the client declared form elicitation (`elicitation.form`, or the
+     empty `elicitation: {}`; `url` alone does not count), in the request's `_meta`;
    - otherwise `approve_tool`, if the client's self-declared `clientInfo.name` is in
      `honours_flag`;
    - otherwise `link`.
@@ -366,7 +366,7 @@ The server decides once per session, in this order:
 
 - **Per-call choice when `auto` offers both** (owner decision D20). When `auto` picks
   elicitation for a client whose name is in `honours_flag` (interactive Claude Code), the
-  session can use both elicitation and `approve_tool`, and each ask chooses between them:
+  client can use both elicitation and `approve_tool`, and each ask chooses between them:
   elicitation when the whole summary fits the client's dialog, at most
   `approval.gate.elicitation_max_lines` lines (default 3), none wider than 76 columns (an
   80-column terminal less the dialog's border, a non-ASCII character counted as two);
@@ -378,19 +378,21 @@ The server decides once per session, in this order:
 
 Further rules:
 
-- **`homelab_approve` is listed only in sessions that can use `approve_tool`:** its gate,
-  or the per-call choice above (D20). The F7 rule for `always` tools is unchanged: in a
-  per-call session they keep the flag and get no server gate.
+- **`homelab_approve` is listed only for clients that can use `approve_tool`:** its gate,
+  or the per-call choice above (D20). The F7 rule for `always` tools holds: for a per-call
+  client they keep the flag and get no server gate.
 - **A mismatched summary can be retried** (D20). An agent copies the summary byte for
   byte, and a model was measured miscounting a long run of repeated characters, so a
-  real approval was rejected. When `homelab_approve`'s summary differs (same caller and
-  session), `approval_mismatch` carries the stored summary in its `data` and the call
+  real approval was rejected. When `homelab_approve`'s summary differs (same caller),
+  `approval_mismatch` carries the stored summary in its `data` and the call
   stays held, for at most two mismatches; the third discards it (`approval_stale`). An
   altered summary is never accepted. This cannot show the owner different text: the owner
   approves on the `homelab_approve` call's own client prompt, which shows what the agent
   sent, and the server runs the call only when that is the stored text, so a retry with
-  the returned text shows the owner exactly what runs. A caller or session mismatch
-  returns no summary and does not count.
+  the returned text shows the owner exactly what runs. A caller mismatch
+  returns no summary and does not count. The caller is the OAuth subject and client (the
+  server holds no MCP session), and the hold belongs to the `approve_tool` gate: an
+  elicitation retry cannot release it.
 - **No fallthrough:** a decline or cancel is final, and it never falls through to another
   gate.
 - **Changing a client's gate is config only.** If elicitation misbehaves in practice,
@@ -409,7 +411,7 @@ Further rules:
   find a reason of its own is never advertised with the approval flag, so the client's
   flag prompt never comes beside the server's; the flag stands for the server's gate only
   on the `always` tools that have no other reason. Flagging depends on the tool and the
-  session, never on the call, so `tools/list` stays consistent.
+  client's declared gate, never on the call, so `tools/list` stays consistent.
 - **No usable gate** (`link` selected, which is not served, or `link` without an OAuth
   subject, as for the static token): `approval.gate.unavailable` decides, by why the
   call asks (owner decisions D13 and D17). `dynamic` decides a call that asks only
@@ -417,7 +419,7 @@ Further rules:
   `allow` runs the call unasked with an audit row `no_gate_available` listing the
   reasons and an `approval_warning` in the result naming the key; `refuse` answers
   `approval_unavailable`. The defaults are `dynamic: allow` (D13) and `always: refuse`
-  (D17): a session with no usable gate also loses the client flag, so an irreversible
+  (D17): a client with no usable gate also loses the client flag, so an irreversible
   `always` tool (dataset destroy and rollback, snapshot destroy, grant create, helper
   update) would otherwise run with nobody asked. `unavailable` is written only as the
   map; the scalar form `unavailable: allow` or `unavailable: refuse` that D13 wrote is
@@ -435,9 +437,9 @@ Further rules:
   naming the client, and its content items join the baseline as approved, since the
   upstream approval stands for them. Only an authenticated identity selects it:
   `approval.gate.clients.<client_id>: none` or `approval.gate.static_token: none`.
-  `default: none` is refused at load (it would run every unlisted session unasked), a
+  `default: none` is refused at load (it would run every unlisted client unasked), a
   grant never has it (tenants never prompt), and `clientInfo.name` cannot select it. A
-  `none` session lists no `homelab_approve` and advertises no `requiresUserInteraction`.
+  `none` client lists no `homelab_approve` and advertises no `requiresUserInteraction`.
   A headless operator client is `none` or has no gate that can ask; mapping it to
   `approve_tool` would only get its flagged call denied. The `clients` key is matched
   against the client id the server reads from the verified access token: the `client_id`
@@ -447,32 +449,44 @@ Further rules:
 
 ### MCP protocol version
 
-This approval design needs an MCP session:
+The server serves the MCP revisions that have no `initialize` handshake, 2026-07-28 and
+later (`HomelabServer::supported_protocol_versions`: every revision rmcp knows after the
+last one with `initialize`). It holds no MCP session: the transport has no session manager,
+and there is no `Mcp-Session-Id` and no keep-alive ping. A client of an earlier revision
+cannot connect; it is refused as an unsupported protocol version. The approval design, for
+the admin (operator) path:
 
-- the gate is chosen from the session's `initialize`;
-- `approve_tool` binds a held call to the session id;
-- elicitation and the keep-alive are server-initiated requests;
-- `tools/list_changed` goes to the recorded sessions.
+- **The request declares the client.** Each request carries
+  `io.modelcontextprotocol/protocolVersion`, `/clientInfo` and `/clientCapabilities` in its
+  `_meta`, and one that omits them is refused. `server/discover` is answered. The gate is
+  chosen from that `_meta`.
+- **The server cannot send the client a request**, so no gate waits on a peer. The
+  elicitation gate holds the call in the pending store and returns an `InputRequiredResult`
+  (`inputRequests: {"approve": <the form>}`, `requestState` the held call's id); the
+  client retries the same tool with the same arguments, `requestState` and
+  `inputResponses.approve`. The retry takes the held entry once, only for the caller that
+  was asked, and only for the same tool and arguments; it runs on `accept` with
+  `approve: true`, and a decline, a cancel or an accept that does not approve is final
+  (`approval_declined`). An unknown, expired, used or restart-lost state is
+  `approval_expired`, another caller's state or a different call `approval_mismatch`, and a
+  call whose effect changed since it was asked `approval_stale`. The held entry lives
+  `pending_ttl`; a caller holds at most 64 (`too_many_pending`). Nothing is in flight while
+  the client decides, so there is no keep-alive and no timeout outcome, and an unanswered ask
+  is never handed to `approve_tool`.
+- **Long calls** hold their response stream open; the HTTP SSE keep-alive comment keeps it
+  from going silent.
+- **List changes** reach a client through `subscriptions/listen` (only the
+  `toolsListChanged` filter is accepted), whose open request is recorded per grant or among
+  the operators, bounded (16 per grant, 64 for operators, the oldest
+  dropped).
 
-MCP 2026-07-28 removes `initialize`, sessions and server-to-client requests. A newer rmcp
-serves it statelessly, even in its legacy session mode. When a server offers it, the Claude
-Code version tested negotiates it. The server therefore serves only the revisions with a
-handshake, up to 2025-11-25 (`HomelabServer::supported_protocol_versions`). A
-2026-07-28 `server/discover` gets `-32022`, and the client falls back to `initialize`.
-This was checked live against a current Claude Code at the time of writing, including the elicitation dialog; re-check on upgrades.
-
-That pin is the gate on adopting 2026-07-28, which is future work and is not decided.
-Adopting it would need:
-
-- approvals as multi-round-trip results (MRTR: `InputRequiredResult` with a sealed
-  `requestState`) in place of server-initiated elicitation;
-- a pending store bound to the caller rather than a session;
-- gate selection from each request's `_meta`;
-- `subscriptions/listen` in place of the session registries for `tools/list_changed`;
-- no keep-alive.
-
-Lifting the pin before that work exists would leave a 2026 client with no session, no
-declared client and no elicitation. The gate would then fall to `link`, which cannot ask.
+The pending store is bound to the caller (OAuth subject plus client_id) and to the gate that
+made the hold: an elicitation retry cannot release an `approve_tool` hold, and
+`homelab_approve` cannot run an elicitation's ask. The static token and the unauthenticated
+mode each share one caller key. A grant (tenant) is never asked by a server gate; the
+transport is the only thing here that applies to it. The path is tested against rmcp's own
+client and over HTTP; it has not been run against a real MCP client, and the owner will test
+live.
 
 ### Approval configuration (`server.yaml`)
 
@@ -530,9 +544,9 @@ a test):
 
 Per mode:
 
-- **`always`** advertises `requiresUserInteraction` on the tool for a session whose client
-  asks by that flag, and otherwise routes every call through the session's gate (the F7
-  rule above). A trusted-automation (`none`) session is asked nothing.
+- **`always`** advertises `requiresUserInteraction` on the tool for a client that
+  asks by that flag, and otherwise routes every call through the client's gate (the F7
+  rule above). A trusted-automation (`none`) client is asked nothing.
 - **`dynamic`** asks only when a trigger fires.
 - **`never`** doesn't ask.
 - **Each approved item joins the baseline,** so it asks once. An item the summary could not
@@ -644,7 +658,7 @@ These describe the result; each changes in the same commit as the code it descri
 - **The approval defaults** (the trigger table, the compiled-in `tools` modes, the TTLs)
   are the implementation's; the owner's explicit agreement to them is not recorded here.
   D13, D17, D19 and D20 are settled.
-- **The `link` gate** (an approval page behind an OIDC login) is not built. A session on
+- **The `link` gate** (an approval page behind an OIDC login) is not built. A client on
   it has no usable gate and `approval.gate.unavailable` decides. Whether to build it, or to
   retire the gate name, is undecided.
 - **Setuid/setgid** as a floor entry or an admin approval (floor item 6).

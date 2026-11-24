@@ -50,9 +50,9 @@ fn test_directory_node_hides_storage_tools_and_writes_without_a_snapshot_e2e() {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, TEST_DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
-    let session = client.initialize();
+    client.discover();
 
-    let tools = client.list_tools(&session);
+    let tools = client.list_tools();
     assert!(tools.iter().any(|t| t == "homelab_file_write"), "{tools:?}");
     let storage: Vec<&String> = tools.iter().filter(|t| is_storage_tool(t)).collect();
     assert!(
@@ -63,7 +63,6 @@ fn test_directory_node_hides_storage_tools_and_writes_without_a_snapshot_e2e() {
     let hidden = client.call_tool(
         "homelab_snapshot_list",
         json!({ "dataset": "tank/app", "node": NODE_NAME }),
-        &session,
     );
     assert!(
         hidden.get("error").is_some(),
@@ -79,7 +78,6 @@ fn test_directory_node_hides_storage_tools_and_writes_without_a_snapshot_e2e() {
             "kind": "file",
             "content": "written on a directory node\n",
         }),
-        &session,
     );
     let wrote = McpClient::extract_tool_result(&wrote).expect("file_write result");
     assert!(wrote.get("error").is_none(), "{wrote}");
@@ -109,9 +107,9 @@ fn test_mixed_fleet_serves_storage_tools_and_refuses_the_directory_node_e2e() {
     write_inventory_with(tmp.path(), vm, NODE_NAME, TEST_DOCKER_ROOT, &zfs_twin);
     let server = McpServer::start(tmp.path(), vm, 30);
     let client = McpClient::new(&server.base_url);
-    let session = client.initialize();
+    client.discover();
 
-    let tools = client.list_tools(&session);
+    let tools = client.list_tools();
     assert!(
         tools.iter().any(|t| t == "homelab_snapshot_list"),
         "{tools:?}"
@@ -120,7 +118,6 @@ fn test_mixed_fleet_serves_storage_tools_and_refuses_the_directory_node_e2e() {
     let refused = client.call_tool(
         "homelab_snapshot_list",
         json!({ "dataset": "tank/app", "node": NODE_NAME }),
-        &session,
     );
     let refused = McpClient::extract_tool_result(&refused).expect("snapshot_list result");
     assert_eq!(refused["error"], "unsupported", "{refused}");

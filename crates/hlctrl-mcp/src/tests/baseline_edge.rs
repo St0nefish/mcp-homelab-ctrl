@@ -350,7 +350,7 @@ async fn the_approval_lists_the_seed_of_a_record_the_change_creates() {
 
 /// A change the approval cannot show whole is refused before anything is asked
 /// even where no call scope says which gate the session has (the check fails
-/// closed there, on the default session), not left to `no_session` or to an
+/// closed there, on the default session), not left to `no_call` or to an
 /// approval of a list cut short.
 #[tokio::test]
 async fn the_fit_check_runs_outside_a_call_scope() {

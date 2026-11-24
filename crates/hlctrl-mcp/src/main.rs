@@ -85,7 +85,6 @@ mod grants;
 mod health;
 mod history;
 mod infra_issue;
-mod keepalive;
 mod lifecycle;
 mod liveness;
 mod mcp_trace;
@@ -97,7 +96,6 @@ mod progress;
 mod prompts;
 mod propagate;
 mod role;
-mod session_gone;
 mod sessions;
 mod startup_secrets;
 mod store;
@@ -110,7 +108,10 @@ use rmcp::{
     schemars,
     schemars::{JsonSchema, Schema, SchemaGenerator},
     tool, tool_handler, tool_router,
-    transport::{StreamableHttpServerConfig, StreamableHttpService},
+    transport::{
+        StreamableHttpServerConfig, StreamableHttpService,
+        streamable_http_server::session::never::NeverSessionManager,
+    },
 };
 
 // The node-side, store and Gitea actions of the grantable tools are not
@@ -779,7 +780,7 @@ fn settle(r: Result<Value, Value>) -> Json<ToolOutput> {
     Json(ToolOutput(r.unwrap_or_else(|e| e)))
 }
 
-/// The server instructions sent in `initialize`: the only text always in an
+/// The server instructions sent in `server/discover`: the only text always in an
 /// agent's context, so it carries the model of the tools rather than any one
 /// tool's detail. A deployment can replace or extend it
 /// (`HOMELAB_MCP_DESCRIPTIONS_FILE`, `descriptions.rs`). It is the same for
@@ -810,8 +811,8 @@ Tools record your `reason` in the changelog (exec and routine compose verbs need
 `changelog: true`); homelab_changelog_add is for changes no tool made.
 
 A call needing approval asks the user, or answers approval_required: call homelab_approve \
-to run it once approved. approval_declined means nothing ran; a timeout is held for \
-homelab_approve where listed. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (e.g. homelab_dataset_destroy_preflight).";
+to run it once approved. approval_declined means nothing ran. \
+Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (e.g. homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -6767,12 +6768,12 @@ impl HomelabServer {
                        is the stored text: retry with it exactly (after 2 mismatches the next \
                        discards the held call, `approval_stale`). The held call runs as \
                        it was made (its target resolved again) and this call answers what it \
-                       answers. A held call is used once, by the caller and in the MCP session \
-                       that made it, within the server's `pending_ttl` (default 5 minutes): \
+                       answers. A held call is used once, by the caller that made it, within \
+                       the server's `pending_ttl` (default 5 minutes): \
                        after that, or after a server restart, the answer is `approval_expired` \
                        and the call must be redone. If what the call would do changed since it \
                        was held, the answer is `approval_stale` and nothing runs. Listed only \
-                       in sessions that can use the approve_tool gate."
+                       to clients that can use the approve_tool gate."
     )]
     async fn homelab_approve(&self, Parameters(p): Parameters<ApproveParams>) -> Json<ToolOutput> {
         error!(
@@ -6781,8 +6782,8 @@ impl HomelabServer {
             "homelab_approve reached the tool router: it is served by call_tool"
         );
         Json(ToolOutput::err(&HlError::ApprovalUnavailable {
-            reason: "no_session",
-            message: "homelab_approve is served only through an MCP session".to_string(),
+            reason: "no_call",
+            message: "homelab_approve is served only through an MCP tool call".to_string(),
             config: None,
         }))
     }
@@ -7267,9 +7268,15 @@ impl HomelabServer {
         let result = async {
             self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
             let principal = Self::caller()?;
-            let (inv, auth) = self
-                .project_target(&principal, op, &p.project, p.node.as_deref())
-                .await?;
+            // Resolved gathering: an `always` tool's one prompt is the
+            // lifecycle plan's, asked once it is made, not at the target.
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
             let m = auth.project().clone();
             let own = self.is_own_project(&m);
             if own && matches!(principal, Principal::Grant(_)) {
@@ -7410,9 +7417,15 @@ impl HomelabServer {
         let result = async {
             self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
             let principal = Self::caller()?;
-            let (inv, auth) = self
-                .project_target(&principal, op, &p.project, p.node.as_deref())
-                .await?;
+            // Resolved gathering: an `always` tool's one prompt is the
+            // lifecycle plan's, asked once it is made, not at the target.
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
             let m = auth.project().clone();
             let own = self.is_own_project(&m);
             if own && matches!(principal, Principal::Grant(_)) {
@@ -9153,10 +9166,10 @@ impl HomelabServer {
 /// Every call, let through or refused, leaves one audit row when the state
 /// directory is configured ([`audit`]).
 ///
-/// A grant principal's `tools/list` and `tools/call` record its MCP session
-/// ([`HomelabServer::record_session`]), so that a change to the grant's rules
-/// can send that session `notifications/tools/list_changed`; `get_info`
-/// advertises that capability.
+/// A client that holds a `subscriptions/listen` request open ([`listen`]) is
+/// sent `notifications/tools/list_changed` when its tool list changes (a
+/// change to a grant's rules, to the fleet, or to the `approval` section for
+/// operators); `get_info` advertises that capability.
 ///
 /// `prompts/list` and `prompts/get` are written out too, against the
 /// router `prompts.rs` builds: an operator on a server with a state
@@ -9178,18 +9191,64 @@ impl rmcp::ServerHandler for HomelabServer {
         .with_instructions(self.descriptions.instructions(SERVER_INSTRUCTIONS))
     }
 
-    /// The revisions with an `initialize` handshake only. The approval gate,
-    /// the pending-call store, the session registries and the keep-alive all
-    /// rest on an MCP session and on server-to-client requests, which
-    /// 2026-07-28 removed; refusing it makes a client's `server/discover`
-    /// probe fail with "unsupported protocol version" and the client fall
-    /// back to `initialize`.
+    /// The revisions without an `initialize` handshake: 2026-07-28 and
+    /// later. The server holds no MCP session. The approval gate asks by
+    /// returning the ask as the call's result (a request to the client is
+    /// not possible), the pending store binds to the caller, and a list
+    /// change reaches a client on the `subscriptions/listen` request it holds
+    /// open. A client on an earlier revision is refused with
+    /// "unsupported protocol version" and the list of what is served.
     fn supported_protocol_versions(
         &self,
     ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(rmcp::model::ProtocolVersion::known_up_to(
-            &rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
-        ))
+        use rmcp::model::ProtocolVersion;
+        let with_initialize =
+            ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE);
+        std::borrow::Cow::Borrowed(&ProtocolVersion::KNOWN_VERSIONS[with_initialize.len()..])
+    }
+
+    /// A client has no session to push `tools/list_changed` to: it holds a
+    /// `subscriptions/listen` request open and is told on that. Only
+    /// tool-list changes are offered.
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(
+            requested.intersection(
+                &rmcp::model::SubscriptionFilter::builder()
+                    .tools_list_changed()
+                    .build(),
+            ),
+        )
+    }
+
+    /// Record the subscription under its caller (a grant's, or an
+    /// operator's) for as long as it is open, so the changes that alter its
+    /// tool list notify it ([`sessions`]).
+    async fn listen(
+        &self,
+        context: rmcp::service::SubscriptionContext,
+    ) -> Result<(), rmcp::ErrorData> {
+        let Some(principal) = principal::from_context(context.request_context()) else {
+            error!("subscription request carries no principal; refused");
+            return Err(rmcp::ErrorData::internal_error(
+                "the request carries no caller",
+                None,
+            ));
+        };
+        // A subscription that asked for no tool-list changes has nothing to
+        // be told: it holds no slot.
+        if context.sink().accepted().tools_list_changed != Some(true) {
+            context.cancelled().await;
+            return Ok(());
+        }
+        let _registered = match principal {
+            Principal::Grant(g) => self.sessions.subscribe(&g.id, context.sink()),
+            Principal::Operator { .. } => self.operator_sessions.subscribe(context.sink()),
+        };
+        context.cancelled().await;
+        Ok(())
     }
 
     async fn call_tool(
@@ -9207,9 +9266,7 @@ impl rmcp::ServerHandler for HomelabServer {
                 None,
             ));
         };
-        self.record_session(&principal, &context);
         let audit = self.audit_log();
-        let session = sessions::session_id(&context).map(str::to_owned);
         let view = approval::gate::SessionView::of(&context);
         let selected =
             approval::gate::select_for(&principal, &view, &self.policy.current().approval().gate);
@@ -9217,6 +9274,9 @@ impl rmcp::ServerHandler for HomelabServer {
         // replaces it, under the approval it was given.
         let mut request = request;
         let mut pre_approved = None;
+        // The server cannot ask the client: a gate that asks returns the ask
+        // in place of the result, and the client retries the call with the
+        // human's answer (`requestState` the held call's id).
         if request.name == approval::APPROVE_TOOL {
             if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
                 if let Some(audit) = &audit {
@@ -9227,7 +9287,7 @@ impl rmcp::ServerHandler for HomelabServer {
                 return Err(rmcp::ErrorData::invalid_params("tool not found", None));
             }
             match self
-                .take_approved(&principal, session.as_deref(), request.arguments.as_ref())
+                .take_approved(&principal, request.arguments.as_ref())
                 .await
             {
                 Ok((held, pre)) => {
@@ -9250,6 +9310,19 @@ impl rmcp::ServerHandler for HomelabServer {
                     .await;
             }
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+        }
+        // The retry of a call that returned its ask: its answer is taken
+        // only once the tool is known to be the caller's, so a tool hidden
+        // since the ask does not spend the approval.
+        if request.request_state.is_some() && request.name != approval::APPROVE_TOOL {
+            match self.take_answered(&principal, &request).await {
+                Ok(pre) => pre_approved = Some(pre),
+                Err(e) => {
+                    return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                        Json(ToolOutput::err(&e)),
+                    );
+                }
+            }
         }
         // The limit is fixed here, with the check that admitted the call: a
         // reload that removes the client while the call waits to be approved
@@ -9280,20 +9353,9 @@ impl rmcp::ServerHandler for HomelabServer {
         let tool = request.name.to_string();
         // A long tool reports progress when the client asked for it.
         let progress = progress::from_context(&context, &tool);
-        let mut completion = CallCompletion::start(&tool, session.clone());
-        // The session ends after `keepalive::SESSION_IDLE` without traffic,
-        // and most tools send none while they run (or wait on the human's
-        // answer): ping for as long as this call lasts, or a slow one loses
-        // its response.
-        let _in_flight = keepalive::InFlight::start(context.peer.clone());
+        let mut completion = CallCompletion::start(&tool);
         let cancel = context.ct.clone();
-        let call_ctx = Arc::new(approval::CallCtx::new(
-            Arc::new(approval::elicit::PeerAsker(context.peer.clone())),
-            session,
-            view,
-            request.clone(),
-            pre_approved,
-        ));
+        let call_ctx = Arc::new(approval::CallCtx::new(view, request.clone(), pre_approved));
         // An `always` tool asks before it runs, whatever it would resolve to.
         if !approval::HANDLER_GATED.contains(&tool.as_str()) {
             let mut req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
@@ -9323,6 +9385,12 @@ impl rmcp::ServerHandler for HomelabServer {
             )
             .await;
             if let Err(e) = gated {
+                // The gate held the call and returned its ask: not a
+                // refusal, and nothing ran. The client retries.
+                if let Some(ask) = call_ctx.take_input_required() {
+                    completion.finish(true, cancel.is_cancelled());
+                    return Ok(ask.into());
+                }
                 completion.finish(false, cancel.is_cancelled());
                 if let Some(audit) = &audit {
                     audit
@@ -9350,6 +9418,13 @@ impl rmcp::ServerHandler for HomelabServer {
             ),
         ))
         .await;
+        // A handler's gate held the call and returned its ask (it settles
+        // before it acts, so nothing ran): answer with the ask. The client
+        // retries the call with the human's answer.
+        if let Some(ask) = call_ctx.take_input_required() {
+            completion.finish(true, cancel.is_cancelled());
+            return Ok(ask.into());
+        }
         // A handler settles before it acts; a reason gathered and never
         // asked is a handler that does not.
         let unsettled = call_ctx.unsettled();
@@ -9402,7 +9477,6 @@ impl rmcp::ServerHandler for HomelabServer {
                 None,
             ));
         };
-        self.record_session(principal, &context);
         let view = approval::gate::SessionView::of(&context);
         Ok(rmcp::model::ListToolsResult::with_all_items(
             self.tools_for_in(principal, &view),
@@ -9452,26 +9526,6 @@ impl rmcp::ServerHandler for HomelabServer {
             context,
         );
         Self::prompt_router().get_prompt(prompt).await
-    }
-}
-
-impl HomelabServer {
-    /// Record the MCP session of a request, for
-    /// `notifications/tools/list_changed` ([`sessions`]): a grant's under
-    /// its grant, an operator's apart. A request with no session id is not
-    /// recorded.
-    fn record_session(
-        &self,
-        principal: &Principal,
-        context: &rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) {
-        let Some(session) = sessions::session_id(context) else {
-            return;
-        };
-        match principal {
-            Principal::Grant(g) => self.sessions.record(&g.id, session, &context.peer),
-            Principal::Operator { .. } => self.operator_sessions.record(session, &context.peer),
-        }
     }
 }
 
@@ -9550,10 +9604,16 @@ impl HostPolicy {
 }
 
 /// The streamable-HTTP settings for every MCP route: the `Host` and `Origin`
-/// checks `hosts` calls for, and an explicit SSE keepalive, so a held
-/// response stream is never silent for longer than [`SSE_KEEP_ALIVE`].
+/// checks `hosts` calls for, an explicit SSE keepalive, so a held response
+/// stream (a `subscriptions/listen` request, a long call) is never silent for
+/// longer than [`SSE_KEEP_ALIVE`], and no session: every request is served on
+/// its own and must say which revision it speaks and who the client is in its
+/// own `_meta`.
 fn http_config(hosts: &HostPolicy) -> StreamableHttpServerConfig {
-    let config = StreamableHttpServerConfig::default().with_sse_keep_alive(Some(SSE_KEEP_ALIVE));
+    let config = StreamableHttpServerConfig::default()
+        .with_sse_keep_alive(Some(SSE_KEEP_ALIVE))
+        .with_legacy_session_mode(false)
+        .with_stateless_protocol_metadata_required(true);
     match hosts {
         HostPolicy::Unauthenticated(listed) => config
             .with_allowed_hosts(listed.clone())
@@ -9648,40 +9708,37 @@ const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 /// each handler in a detached task, so a client that disconnects or whose
 /// stream is cut does not drop the handler: that call still logs `completed`.
 /// What happened to the response stream is logged by [`mcp_trace::trace`]
-/// (`mcp response ended`), under the same `session`.
+/// (`mcp response ended`); a request carries no session to match the two.
 struct CallCompletion<'a> {
     tool: &'a str,
-    session: Option<String>,
     begun: std::time::Instant,
     done: bool,
 }
 
 impl<'a> CallCompletion<'a> {
-    fn start(tool: &'a str, session: Option<String>) -> Self {
+    fn start(tool: &'a str) -> Self {
         Self {
             tool,
-            session,
             begun: std::time::Instant::now(),
             done: false,
         }
     }
 
     /// `cancelled`: the request's cancellation token fired while it ran,
-    /// because the client cancelled it or because the session or service
-    /// ended. Its response then does not reach the request's own stream. A
-    /// client that merely disconnected cannot be told apart: rmcp reports no
-    /// signal for it.
+    /// because the client cancelled it or because the service ended. Its
+    /// response then does not reach the request's own stream. A client that
+    /// merely disconnected cannot be told apart: rmcp reports no signal for
+    /// it.
     fn finish(&mut self, ok: bool, cancelled: bool) {
         self.done = true;
         let message = if cancelled {
-            "tool call completed after it was cancelled (by the client, or the session ended); \
+            "tool call completed after it was cancelled (by the client, or the service ended); \
              the response is not delivered on the request's stream"
         } else {
             "tool call completed"
         };
         info!(
             tool = %self.tool,
-            session = self.session.as_deref().unwrap_or("-"),
             elapsed_ms = self.begun.elapsed().as_millis() as u64,
             outcome = if ok { "ok" } else { "error" },
             "{message}"
@@ -9694,7 +9751,6 @@ impl Drop for CallCompletion<'_> {
         if !self.done {
             info!(
                 tool = %self.tool,
-                session = self.session.as_deref().unwrap_or("-"),
                 elapsed_ms = self.begun.elapsed().as_millis() as u64,
                 "tool call abandoned: the handler was dropped before it finished"
             );
@@ -10116,23 +10172,6 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
         .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
 }
 
-/// `route` (an MCP route) with a request for an ended session answered `404`
-/// ([`session_gone::dead_session_is_gone`]). Innermost: it sees only the MCP
-/// service's own responses, never the body limit's.
-fn session_gone_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
-    route.layer(axum::middleware::from_fn(
-        session_gone::dead_session_is_gone,
-    ))
-}
-
-/// `router` (the operator's MCP service as its fallback) with the same layer
-/// as [`session_gone_route`].
-fn session_gone_router(router: Router) -> Router {
-    router.layer(axum::middleware::from_fn(
-        session_gone::dead_session_is_gone,
-    ))
-}
-
 /// `route` (an MCP route) with every response logged when it ends
 /// ([`mcp_trace::trace`]). It wraps the body limit ([`limit_mcp_route`]), so a
 /// request the limit refuses (413) is logged too and the timings include
@@ -10171,7 +10210,7 @@ fn grant_router(
     Router::new()
         .route(
             principal::GRANT_PATH,
-            trace_mcp_route(limit_mcp_route(session_gone_route(service), MCP_MAX_BODY)),
+            trace_mcp_route(limit_mcp_route(service, MCP_MAX_BODY)),
         )
         .route(
             audit::FORGE_LOG_PATH,
@@ -10882,22 +10921,20 @@ async fn main() -> anyhow::Result<()> {
     )?;
     info!(hosts = ?hosts, "MCP route Host policy");
     //
-    // The grant route gets a service of its own with its own session manager,
-    // so a session opened with one kind of credential can never be continued
-    // on the other route.
+    // The grant route gets a service of its own. No session is held, so a
+    // request on one route carries no state to the other.
     let grant_route = grant_state.map(|(grants, audit)| {
         let server = server.clone();
         let service = StreamableHttpService::new(
             move || Ok(server.clone()),
-            Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE)),
+            Arc::new(NeverSessionManager::default()),
             http_config(&hosts),
         );
         grant_router(axum::routing::any_service(service), grants, audit)
     });
-    let session_manager = Arc::new(keepalive::session_manager(keepalive::SESSION_IDLE));
     let http_service = StreamableHttpService::new(
         move || Ok(server.clone()),
-        session_manager,
+        Arc::new(NeverSessionManager::default()),
         http_config(&hosts),
     );
 
@@ -10928,7 +10965,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
     let app = assemble_router(
-        session_gone_router(Router::new().fallback_service(http_service)),
+        Router::new().fallback_service(http_service),
         unauthenticated,
         auth,
     );
@@ -12486,10 +12523,16 @@ mod tests {
         origin: Option<&str>,
         token: Option<&str>,
     ) -> Vec<u8> {
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        // The revision the server serves declares itself in every request.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"test","version":"0"},
+            "io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            .replace('\n', "");
         let mut req = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, \
              text/event-stream\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n\
              Content-Length: {}\r\n",
             body.len()
         );
@@ -12500,7 +12543,7 @@ mod tests {
             req.push_str(&format!("Authorization: Bearer {t}\r\n"));
         }
         req.push_str("\r\n");
-        req.push_str(body);
+        req.push_str(&body);
         req.into_bytes()
     }
 
@@ -12694,7 +12737,7 @@ mod tests {
             )
         };
         let app = assemble_router(
-            session_gone_router(Router::new().fallback_service(mcp())),
+            Router::new().fallback_service(mcp()),
             unauthenticated_routes(dir.path())
                 .merge(f.grant_router(axum::routing::any_service(mcp()))),
             test_auth(Some(TOKEN), None),
@@ -12755,21 +12798,23 @@ mod tests {
                 .with_legacy_session_mode(false)
                 .with_json_response(true),
         );
-        let server = serve(limit_mcp_router(Router::new().fallback_service(mcp), 64)).await;
+        let server = serve(limit_mcp_router(Router::new().fallback_service(mcp), 512)).await;
         let chunked = |body: &str| {
             format!(
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
                  Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n\
                  Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
                 body.len()
             )
             .into_bytes()
         };
-        let small = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let small = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        assert!(small.len() < 512);
         assert_eq!(raw_status(&server.base, &chunked(small)).await, 200);
         let big = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","x":"{}"}}"#,
-            "a".repeat(100)
+            "a".repeat(600)
         );
         assert_eq!(raw_status(&server.base, &chunked(&big)).await, 413);
     }
@@ -14662,29 +14707,30 @@ mod tests {
     // Self-target: refused for a grant, behind approval for an admin
     // -----------------------------------------------------------------------
 
-    /// `fut` run as a call of `tool` in an operator session whose gate is
+    /// `fut` run as a call of `tool` by an operator whose gate is
     /// elicitation (a client outside `honours_flag` that declares form
     /// elicitation), the human answering `answers` in turn; with the
-    /// summaries the human was shown.
+    /// summaries the human was shown. An ask is held as in service and the
+    /// answer taken in place, as a retry's is ([`approval::CallCtx::answering`]);
+    /// the retry itself is exercised by the `approval_flow` tests.
     async fn in_asking_session<F: std::future::Future>(
         tool: &str,
         answers: &[approval::elicit::Answer],
         fut: F,
     ) -> (F::Output, Vec<String>) {
-        let asker = Arc::new(approval::elicit::testing::FakeAsker::answering(answers));
-        let ctx = Arc::new(approval::CallCtx::new(
-            asker.clone(),
-            Some("session-1".into()),
-            approval::gate::SessionView {
-                client_name: Some("other".into()),
-                form_elicitation: true,
-            },
-            rmcp::model::CallToolRequestParams::new(tool.to_string()),
-            None,
-        ));
-        let out = approval::scope(ctx, fut).await;
-        let asked = asker.asked.lock().unwrap().clone();
-        (out, asked)
+        let ctx = Arc::new(
+            approval::CallCtx::new(
+                approval::gate::SessionView {
+                    client_name: Some("other".into()),
+                    form_elicitation: true,
+                },
+                rmcp::model::CallToolRequestParams::new(tool.to_string()),
+                None,
+            )
+            .answering(answers),
+        );
+        let out = approval::scope(ctx.clone(), fut).await;
+        (out, ctx.asked())
     }
 
     /// A grant whose spec is `spec`.
@@ -35564,11 +35610,12 @@ nodes:
 
         // ---- tools/list_changed ---------------------------------------------
 
-        /// The served app over `server`, with `f`'s store, on the stateful
-        /// streamable HTTP transport `main` serves (sessions, SSE answers);
-        /// the static token is the operator credential. Also returns the
-        /// server the administration tools are called on directly, which
-        /// shares the session registry with the served one.
+        /// The served app over `server`, with `f`'s store, on the streamable
+        /// HTTP transport `main` serves (no session, per-request `_meta`, SSE
+        /// answers); the static token is the operator credential. Also
+        /// returns the server the administration tools are called on
+        /// directly, which shares the subscription registry with the served
+        /// one.
         async fn stateful_app(
             mut server: HomelabServer,
             f: &GrantFixture,
@@ -35601,82 +35648,61 @@ nodes:
                 .collect()
         }
 
-        /// One MCP client session on one route.
-        struct Session {
-            url: String,
-            token: String,
-            id: String,
-            /// The `initialize` answer.
-            init: Value,
+        /// The `_meta` every request carries: the revision and the client,
+        /// declared per request (the server holds no session).
+        fn request_meta() -> Value {
+            json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            })
         }
 
-        impl Session {
-            async fn open(base: &str, path: &str, token: &str) -> Self {
-                let url = format!("{base}{path}");
-                let resp = reqwest::Client::new()
-                    .post(&url)
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("Accept", "application/json, text/event-stream")
-                    .header("Content-Type", "application/json")
-                    .body(
-                        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                               "params": {"protocolVersion": "2025-06-18",
-                                          "capabilities": {},
-                                          "clientInfo": {"name": "test", "version": "0"}}})
-                        .to_string(),
-                    )
-                    .send()
-                    .await
-                    .expect("initialize");
-                assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
-                let id = resp
-                    .headers()
-                    .get("mcp-session-id")
-                    .expect("session id")
-                    .to_str()
-                    .expect("ASCII session id")
-                    .to_string();
-                let init = sse_messages(&resp.text().await.expect("body"))
-                    .pop()
-                    .expect("initialize answer");
-                let session = Self {
-                    url,
+        /// One MCP client of one route, speaking the revision the server
+        /// serves: no handshake, no session.
+        struct Client2026 {
+            url: String,
+            token: String,
+        }
+
+        impl Client2026 {
+            fn new(base: &str, path: &str, token: &str) -> Self {
+                Self {
+                    url: format!("{base}{path}"),
                     token: token.to_string(),
-                    id,
-                    init,
-                };
-                let resp = session
-                    .post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                    .await;
-                assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
-                session
+                }
             }
 
-            fn request(&self, method: reqwest::Method) -> reqwest::RequestBuilder {
+            /// POST `method` with `params` (the `_meta` is added).
+            async fn post(&self, method: &str, mut params: Value) -> reqwest::Response {
+                params["_meta"] = request_meta();
                 reqwest::Client::new()
-                    .request(method, &self.url)
+                    .post(&self.url)
                     .header("Authorization", format!("Bearer {}", self.token))
-                    .header("Mcp-Session-Id", &self.id)
-            }
-
-            async fn post(&self, body: Value) -> reqwest::Response {
-                self.request(reqwest::Method::POST)
                     .header("Accept", "application/json, text/event-stream")
                     .header("Content-Type", "application/json")
-                    .body(body.to_string())
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .header("Mcp-Method", method)
+                    .body(
+                        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                            .to_string(),
+                    )
                     .send()
                     .await
                     .expect("POST")
             }
 
-            /// One request; its answer, read off the SSE response.
-            async fn rpc(&self, body: Value) -> Value {
-                let resp = self.post(body).await;
-                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            /// One request; its answer, read off the SSE or JSON response.
+            async fn rpc(&self, method: &str, params: Value) -> Value {
+                let resp = self.post(method, params).await;
+                assert_eq!(resp.status(), reqwest::StatusCode::OK, "{method}");
                 let text = tokio::time::timeout(Duration::from_secs(10), resp.text())
                     .await
                     .expect("answer within 10s")
                     .expect("body");
+                if text.trim_start().starts_with('{') {
+                    return serde_json::from_str(&text).expect("JSON body");
+                }
                 sse_messages(&text)
                     .into_iter()
                     .find(|m| m.get("id").is_some())
@@ -35684,34 +35710,23 @@ nodes:
             }
 
             async fn list_tools(&self) -> Vec<String> {
-                let mut names = tool_names(
-                    &self
-                        .rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
-                        .await,
-                );
+                let mut names = tool_names(&self.rpc("tools/list", json!({})).await);
                 names.sort();
                 names
             }
 
-            /// The session's standalone SSE stream (GET).
-            async fn stream(&self) -> reqwest::Response {
+            /// Open a `subscriptions/listen` request for tool-list changes;
+            /// the response is the stream.
+            async fn listen(&self) -> reqwest::Response {
                 let resp = self
-                    .request(reqwest::Method::GET)
-                    .header("Accept", "text/event-stream")
-                    .send()
-                    .await
-                    .expect("GET");
+                    .post(
+                        "subscriptions/listen",
+                        json!({"notifications": {"toolsListChanged": true}}),
+                    )
+                    .await;
                 assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                assert!(resp.headers().get("mcp-session-id").is_none(), "no session");
                 resp
-            }
-
-            async fn close(&self) {
-                let resp = self
-                    .request(reqwest::Method::DELETE)
-                    .send()
-                    .await
-                    .expect("DELETE");
-                assert!(resp.status().is_success(), "{}", resp.status());
             }
         }
 
@@ -35736,6 +35751,36 @@ nodes:
             }
         }
 
+        /// Wait for `cond`, polling for up to five seconds.
+        async fn eventually(cond: impl Fn() -> bool) {
+            for _ in 0..500 {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the condition never held");
+        }
+
+        /// A 2026-07-28 operator holds a `subscriptions/listen` request, is
+        /// recorded for as long as it is open, and is told of a change to the
+        /// tool list on it, with no session.
+        #[tokio::test]
+        async fn a_2026_operator_subscription_is_told_of_a_tool_list_change() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let (_probe, srv, server) = stateful_app(server, &f).await;
+            let mut stream = Client2026::new(&srv.base, "/mcp", TOKEN).listen().await;
+            eventually(|| server.operator_sessions.count() == 1).await;
+            assert_eq!(
+                server.operator_sessions.notify_tools_changed().await.sent,
+                1
+            );
+            assert!(saw_list_changed(&mut stream, Duration::from_secs(5)).await);
+            drop(stream);
+            eventually(|| server.operator_sessions.count() == 0).await;
+        }
+
         async fn mint_restart(f: &GrantFixture, label: &str) -> grants::MintedGrant {
             f.mint_spec(
                 label,
@@ -35749,11 +35794,11 @@ nodes:
             f.grants.show(id).await.expect("show").spec_hash
         }
 
-        /// The capability is advertised; an update reaches the updated
-        /// grant's live session, which then lists the new tool, and neither
-        /// another grant's session nor an operator's.
+        /// An update reaches the updated grant's subscription, whose client
+        /// then lists the new tool; neither another grant's subscription nor
+        /// an operator's hears it. The capability is advertised.
         #[tokio::test]
-        async fn grant_update_notifies_only_that_grants_sessions() {
+        async fn grant_update_notifies_only_that_grants_subscriptions() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
             let f = GrantFixture::new().await;
             let a = mint_restart(&f, "devbox-a").await;
@@ -35761,20 +35806,25 @@ nodes:
             let (_probe, srv, server) = stateful_app(server, &f).await;
             let grant_path = principal::GRANT_PATH;
 
-            let sa = Session::open(&srv.base, grant_path, a.token.expose()).await;
-            let sb = Session::open(&srv.base, grant_path, b.token.expose()).await;
-            let so = Session::open(&srv.base, "/mcp", TOKEN).await;
-            let caps = &sa.init["result"]["capabilities"];
-            assert_eq!(caps["tools"]["listChanged"], true, "{}", sa.init);
-            assert!(caps.get("prompts").is_some(), "{}", sa.init);
+            let ca = Client2026::new(&srv.base, grant_path, a.token.expose());
+            let cb = Client2026::new(&srv.base, grant_path, b.token.expose());
+            let co = Client2026::new(&srv.base, "/mcp", TOKEN);
+            let discovered = ca.rpc("server/discover", json!({})).await;
+            let caps = &discovered["result"]["capabilities"];
+            assert_eq!(caps["tools"]["listChanged"], true, "{discovered}");
+            assert!(caps.get("prompts").is_some(), "{discovered}");
 
-            assert_eq!(sa.list_tools().await, ["homelab_compose", "homelab_usage"]);
-            assert_eq!(sb.list_tools().await, ["homelab_compose", "homelab_usage"]);
-            assert!(so.list_tools().await.len() > 1);
-            assert_eq!(server.sessions.count(&a.grant.id), 1);
-            assert_eq!(server.sessions.count(&b.grant.id), 1);
+            assert_eq!(ca.list_tools().await, ["homelab_compose", "homelab_usage"]);
+            assert_eq!(cb.list_tools().await, ["homelab_compose", "homelab_usage"]);
+            assert!(co.list_tools().await.len() > 1);
             let (mut a_stream, mut b_stream, mut o_stream) =
-                (sa.stream().await, sb.stream().await, so.stream().await);
+                (ca.listen().await, cb.listen().await, co.listen().await);
+            eventually(|| {
+                server.sessions.count(&a.grant.id) == 1
+                    && server.sessions.count(&b.grant.id) == 1
+                    && server.operator_sessions.count() == 1
+            })
+            .await;
 
             let widened = json!({"allow": [{"ops": ["compose.restart", "logs.read"],
                 "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
@@ -35787,53 +35837,35 @@ nodes:
             assert!(!saw_list_changed(&mut b_stream, Duration::from_millis(300)).await);
             assert!(!saw_list_changed(&mut o_stream, Duration::from_millis(300)).await);
             assert_eq!(
-                sa.list_tools().await,
+                ca.list_tools().await,
                 ["homelab_compose", "homelab_logs", "homelab_usage"]
             );
-            assert_eq!(sb.list_tools().await, ["homelab_compose", "homelab_usage"]);
+            assert_eq!(cb.list_tools().await, ["homelab_compose", "homelab_usage"]);
         }
 
-        /// A session that has ended is dropped when its grant is next
-        /// notified, and a grant keeps at most `MAX_SESSIONS_PER_GRANT`.
+        /// A grant keeps at most `MAX_SESSIONS_PER_GRANT` subscriptions; the
+        /// oldest is dropped to admit a new one, and one that ends is
+        /// forgotten.
         #[tokio::test]
-        async fn ended_sessions_are_pruned_and_the_registry_is_bounded() {
+        async fn subscriptions_are_bounded_per_grant_and_forgotten_when_they_end() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
             let f = GrantFixture::new().await;
             let a = mint_restart(&f, "devbox-a").await;
             let (_probe, srv, server) = stateful_app(server, &f).await;
             let id = &a.grant.id;
-
-            let s = Session::open(&srv.base, principal::GRANT_PATH, a.token.expose()).await;
-            s.list_tools().await;
-            assert_eq!(server.sessions.count(id), 1);
-            s.close().await;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while server.sessions.open_count(id) > 0 {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "session never closed"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert_eq!(server.sessions.count(id), 1);
-
-            let spec = json!({"allow": [{"ops": ["logs.read"],
-                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
-            let hash = spec_hash(&f, id).await;
-            let out = as_admin(server.grant_update(update(id.as_str(), spec, &hash))).await;
-            assert_eq!(out["sessions_notified"], 0, "{out}");
-            assert_eq!(server.sessions.count(id), 0);
+            let client = Client2026::new(&srv.base, principal::GRANT_PATH, a.token.expose());
 
             let mut open = Vec::new();
             for _ in 0..sessions::MAX_SESSIONS_PER_GRANT + 2 {
-                let s = Session::open(&srv.base, principal::GRANT_PATH, a.token.expose()).await;
-                s.list_tools().await;
-                open.push(s);
+                open.push(client.listen().await);
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert_eq!(server.sessions.count(id), sessions::MAX_SESSIONS_PER_GRANT);
+            eventually(|| server.sessions.count(id) == sessions::MAX_SESSIONS_PER_GRANT).await;
+            open.clear();
+            eventually(|| server.sessions.count(id) == 0).await;
         }
 
-        /// A revocation notifies the grant's live session and forgets it;
+        /// A revocation notifies the grant's subscription and forgets it;
         /// the token's next request is refused.
         #[tokio::test]
         async fn revoke_notifies_then_the_token_is_refused() {
@@ -35841,10 +35873,11 @@ nodes:
             let f = GrantFixture::new().await;
             let a = mint_restart(&f, "devbox-a").await;
             let (_probe, srv, server) = stateful_app(server, &f).await;
+            let client = Client2026::new(&srv.base, principal::GRANT_PATH, a.token.expose());
 
-            let s = Session::open(&srv.base, principal::GRANT_PATH, a.token.expose()).await;
-            s.list_tools().await;
-            let mut stream = s.stream().await;
+            client.list_tools().await;
+            let mut stream = client.listen().await;
+            eventually(|| server.sessions.count(&a.grant.id) == 1).await;
             let out = as_admin(server.grant_revoke(admin::GrantRevokeParams {
                 id: a.grant.id.to_string(),
                 reason: Some("done".into()),
@@ -35855,9 +35888,7 @@ nodes:
             assert!(saw_list_changed(&mut stream, Duration::from_secs(5)).await);
             assert_eq!(server.sessions.count(&a.grant.id), 0);
 
-            let resp = s
-                .post(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
-                .await;
+            let resp = client.post("tools/list", json!({})).await;
             assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
         }
 
@@ -36049,39 +36080,31 @@ nodes:
         /// Approval through the real rmcp service: a `HomelabServer` served
         /// over an in-memory transport to an rmcp client that declares a
         /// `clientInfo.name` and, or not, form elicitation, and answers each
-        /// elicitation from a script. The wrapper puts the principal and an
-        /// `Mcp-Session-Id` where the HTTP routes put them.
+        /// elicitation from a script. The client speaks the revision the
+        /// server serves: no session, each request declares the client in its
+        /// `_meta`, and an ask comes back as the call's result, which the
+        /// client answers by retrying. The wrapper puts the principal where
+        /// the HTTP routes put it.
         mod approval_flow {
             use super::*;
-            use crate::approval::elicit::{Answer, testing::FakeAsker};
             use rmcp::model::{
                 CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams,
                 ElicitResult, ElicitationAction, ElicitationCapability, FormElicitationCapability,
                 Implementation,
             };
-            use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
-            use rmcp::{ClientHandler, ServerHandler, ServiceExt};
+            use rmcp::service::{RequestContext, RoleClient, RunningService};
+            use rmcp::{ClientHandler, ClientServiceExt, ServerHandler, ServiceExt};
             use std::sync::Mutex;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-
-            const SESSION: &str = "session-1";
 
             #[derive(Clone)]
             struct AsPrincipal {
                 server: HomelabServer,
                 principal: Principal,
-                session: &'static str,
             }
 
             impl AsPrincipal {
                 fn parts(&self) -> axum::http::request::Parts {
-                    let mut req = axum::http::Request::builder()
-                        .header(
-                            rmcp::transport::common::http_header::HEADER_SESSION_ID,
-                            self.session,
-                        )
-                        .body(())
-                        .unwrap();
+                    let mut req = axum::http::Request::builder().body(()).unwrap();
                     req.extensions_mut().insert(self.principal.clone());
                     req.into_parts().0
                 }
@@ -36112,15 +36135,13 @@ nodes:
             }
 
             /// The client: its name, whether it declares form elicitation,
-            /// the answers it gives (in order), what it was shown, and how
-            /// many `tools/list_changed` it got.
+            /// the answers it gives (in order) and what it was shown.
             #[derive(Clone)]
             struct Client {
                 name: &'static str,
                 elicitation: bool,
                 answers: Arc<Mutex<Vec<ElicitResult>>>,
                 shown: Arc<Mutex<Vec<String>>>,
-                list_changed: Arc<AtomicUsize>,
             }
 
             impl Client {
@@ -36130,7 +36151,6 @@ nodes:
                         elicitation,
                         answers: Arc::default(),
                         shown: Arc::default(),
-                        list_changed: Arc::default(),
                     }
                 }
 
@@ -36150,6 +36170,7 @@ nodes:
                         );
                     }
                     ClientConfig::new(caps, Implementation::new(self.name, "1"))
+                        .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28)
                 }
 
                 async fn create_elicitation(
@@ -36166,10 +36187,6 @@ nodes:
                         .unwrap()
                         .pop()
                         .unwrap_or(ElicitResult::new(ElicitationAction::Cancel)))
-                }
-
-                async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-                    self.list_changed.fetch_add(1, Ordering::SeqCst);
                 }
             }
 
@@ -36192,14 +36209,23 @@ nodes:
                 let wrapped = AsPrincipal {
                     server: server.clone(),
                     principal,
-                    session: SESSION,
                 };
                 tokio::spawn(async move {
                     if let Ok(running) = wrapped.serve(server_io).await {
                         let _ = running.waiting().await;
                     }
                 });
-                client.serve(client_io).await.expect("client connects")
+                // There is no `initialize`: the client discovers the server
+                // and sends its identity with every request.
+                client
+                    .serve_with_lifecycle(
+                        client_io,
+                        rmcp::ClientLifecycleMode::Discover {
+                            preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+                        },
+                    )
+                    .await
+                    .expect("client connects")
             }
 
             async fn call(
@@ -36438,9 +36464,12 @@ nodes:
                 client.cancel().await.unwrap();
             }
 
-            /// Another session of the same caller cannot run the held call.
+            /// A held call is bound to its caller (the OAuth subject and
+            /// client): another caller cannot run it, another connection of
+            /// the same caller can (the server holds no session to bind it
+            /// to).
             #[tokio::test]
-            async fn a_held_call_is_bound_to_its_session() {
+            async fn a_held_call_is_bound_to_its_caller() {
                 let (_d, server, h) = privileged_exec_server().await;
                 let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
                 let held = call(&client, "homelab_docker_exec", exec_args()).await;
@@ -36448,34 +36477,259 @@ nodes:
                     held["data"]["approval_id"].clone(),
                     held["data"]["summary"].clone(),
                 );
-                let (sio, cio) = tokio::io::duplex(1 << 20);
-                let other = AsPrincipal {
-                    server: server.clone(),
-                    principal: oauth("me"),
-                    session: "session-2",
+                let join = |principal: Principal| {
+                    connect(&server, principal, Client::new("claude-code", false))
                 };
-                tokio::spawn(async move {
-                    if let Ok(r) = other.serve(sio).await {
-                        let _ = r.waiting().await;
-                    }
-                });
-                let second = Client::new("claude-code", false).serve(cio).await.unwrap();
+                let stranger = join(oauth("other")).await;
                 let out = call(
-                    &second,
+                    &stranger,
                     approval::APPROVE_TOOL,
                     json!({"approval_id": id, "summary": summary}),
                 )
                 .await;
                 assert_eq!(out["error"], "approval_mismatch", "{out}");
                 assert!(execs(&h).is_empty());
+                let second = join(oauth("me")).await;
                 let out = call(
-                    &client,
+                    &second,
                     approval::APPROVE_TOOL,
                     json!({"approval_id": id, "summary": summary}),
                 )
                 .await;
                 assert!(out.get("error").is_none(), "{out}");
                 assert_eq!(execs(&h).len(), 1);
+            }
+
+            // ---- 2026-07-28: the ask comes back as a result ----------------
+
+            fn approve_answer() -> ElicitResult {
+                answer(ElicitationAction::Accept, Some(json!({"approve": true})))
+            }
+
+            fn exec_params() -> CallToolRequestParams {
+                CallToolRequestParams::new("homelab_docker_exec")
+                    .with_arguments(exec_args().as_object().unwrap().clone())
+            }
+
+            /// `exec_params` as the retry that answers the ask held under
+            /// `state` with `answer`.
+            fn retry(state: &str, answer: ElicitResult) -> CallToolRequestParams {
+                exec_params()
+                    .with_request_state(state)
+                    .with_input_responses(
+                        [("approve".to_string(), serde_json::to_value(answer).unwrap())].into(),
+                    )
+            }
+
+            /// The body a response carries, whether it completed or not.
+            fn body_of(out: rmcp::model::CallToolResponse) -> Value {
+                let rmcp::model::CallToolResponse::Complete(out) = out else {
+                    panic!("a completed call, got {out:?}");
+                };
+                if let Some(v) = out.structured_content {
+                    return v;
+                }
+                serde_json::from_str(&out.content[0].as_text().expect("text").text)
+                    .expect("tool body is JSON")
+            }
+
+            /// The first round of the exec call, not retried: the ask it
+            /// returned, with the call held and nothing run.
+            async fn ask_of(
+                client: &RunningService<RoleClient, Client>,
+                h: &FakeHelper,
+            ) -> rmcp::model::InputRequiredResult {
+                let out = client
+                    .call_tool_once(exec_params())
+                    .await
+                    .expect("tools/call");
+                let rmcp::model::CallToolResponse::InputRequired(ask) = out else {
+                    panic!("an ask, got {out:?}");
+                };
+                assert!(execs(h).is_empty(), "nothing ran before the answer");
+                ask
+            }
+
+            /// An accepted ask runs the call once, and the client was shown
+            /// the summary once: the SDK retries the call with the answer.
+            #[tokio::test]
+            async fn a_2026_ask_is_answered_by_the_retry_and_runs_once() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let me = Client::new("desktop", true).answering(vec![approve_answer()]);
+                let shown = Arc::clone(&me.shown);
+                let client = connect(&server, oauth("me"), me).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+                assert_eq!(shown.lock().unwrap().len(), 1);
+                let rows = approval_rows(&server).await;
+                assert!(
+                    rows.iter().any(|r| r.2 == "approved by elicitation"),
+                    "{rows:?}"
+                );
+                client.cancel().await.unwrap();
+            }
+
+            /// A decline, a cancel and an accept that does not approve are
+            /// final, as in a session.
+            #[tokio::test]
+            async fn a_2026_decline_is_final() {
+                for no in [
+                    answer(ElicitationAction::Decline, None),
+                    answer(ElicitationAction::Cancel, None),
+                    answer(ElicitationAction::Accept, Some(json!({"approve": false}))),
+                ] {
+                    let (_d, server, h) = privileged_exec_server().await;
+                    let me = Client::new("desktop", true).answering(vec![no]);
+                    let client = connect(&server, oauth("me"), me).await;
+                    let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                    assert_eq!(out["error"], "approval_declined", "{out}");
+                    assert!(execs(&h).is_empty());
+                    client.cancel().await.unwrap();
+                }
+            }
+
+            /// The ask names the form and the held call; the answer runs the
+            /// call once, and the same `requestState` runs nothing again.
+            #[tokio::test]
+            async fn a_2026_request_state_is_used_once() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("desktop", true)).await;
+                let ask = ask_of(&client, &h).await;
+                assert!(ask.input_requests.as_ref().unwrap().contains_key("approve"));
+                let state = ask.request_state.expect("a requestState");
+                let ran = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert!(body_of(ran).get("error").is_none());
+                assert_eq!(execs(&h).len(), 1);
+                let again = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(again)["error"], "approval_expired");
+                assert_eq!(execs(&h).len(), 1, "a replay runs nothing");
+                client.cancel().await.unwrap();
+            }
+
+            /// Another caller's `requestState` runs nothing and does not use
+            /// up the ask: the caller that was asked can still answer it.
+            #[tokio::test]
+            async fn a_2026_request_state_is_bound_to_its_caller() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let me = connect(&server, oauth("me"), Client::new("desktop", true)).await;
+                let other = connect(&server, oauth("other"), Client::new("desktop", true)).await;
+                let state = ask_of(&me, &h).await.request_state.unwrap();
+                let out = other
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_mismatch");
+                assert!(execs(&h).is_empty());
+                let out = me
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert!(body_of(out).get("error").is_none());
+                assert_eq!(execs(&h).len(), 1);
+            }
+
+            /// The human approved the call that was asked about: a retry
+            /// that names other arguments runs nothing, and uses the ask up.
+            #[tokio::test]
+            async fn a_2026_retry_must_be_the_call_that_was_asked() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("desktop", true)).await;
+                let state = ask_of(&client, &h).await.request_state.unwrap();
+                let other = CallToolRequestParams::new("homelab_docker_exec")
+                    .with_arguments(
+                        json!({"service": "authelia", "argv": ["rm", "-rf", "/"], "reason": "x"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .with_request_state(state.clone())
+                    .with_input_responses(
+                        [(
+                            "approve".to_string(),
+                            serde_json::to_value(approve_answer()).unwrap(),
+                        )]
+                        .into(),
+                    );
+                let out = client.call_tool_once(other).await.unwrap();
+                assert_eq!(body_of(out)["error"], "approval_mismatch");
+                assert!(execs(&h).is_empty());
+                let out = client
+                    .call_tool_once(retry(&state, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_expired");
+                assert!(execs(&h).is_empty());
+            }
+
+            /// A retry with a `requestState` and no answer approves nothing.
+            #[tokio::test]
+            async fn a_2026_retry_without_an_answer_is_not_an_approval() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("desktop", true)).await;
+                let state = ask_of(&client, &h).await.request_state.unwrap();
+                let out = client
+                    .call_tool_once(exec_params().with_request_state(state))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_declined");
+                assert!(execs(&h).is_empty());
+            }
+
+            /// A 2026-07-28 client that declares no elicitation but honours
+            /// the flag is held for `homelab_approve`, with no session to
+            /// bind the hold to.
+            #[tokio::test]
+            async fn a_2026_client_without_elicitation_uses_homelab_approve() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                assert_eq!(held["data"]["gate"], "approve_tool", "{held}");
+                assert!(execs(&h).is_empty());
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"],
+                           "summary": held["data"]["summary"]}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(execs(&h).len(), 1);
+            }
+
+            /// A call held for `homelab_approve` is released by the human's
+            /// answer to that tool's flagged prompt, never by a retry that
+            /// forges the elicitation answer with the held id as its
+            /// `requestState`: the hold is not that gate's, so it is as if
+            /// unheld, and stays held for its own.
+            #[tokio::test]
+            async fn a_forged_answer_cannot_release_an_approve_tool_hold() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["data"]["gate"], "approve_tool", "{held}");
+                let id = held["data"]["approval_id"].as_str().unwrap().to_string();
+                let out = client
+                    .call_tool_once(retry(&id, approve_answer()))
+                    .await
+                    .unwrap();
+                assert_eq!(body_of(out)["error"], "approval_expired");
+                assert!(execs(&h).is_empty(), "the forged answer ran the call");
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": held["data"]["summary"]}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(execs(&h).len(), 1, "still held for homelab_approve");
             }
 
             /// D20: a mismatch from another caller or session tells nothing
@@ -36522,28 +36776,37 @@ nodes:
                 assert_eq!(reasons[3], "stale (summary mismatch 3 times; discarded)");
             }
 
-            /// One ask of `req` in a call of a session that declared `view`
-            /// (session id `s1`), its asker approving: the answer, and what
-            /// the elicitation dialog was shown.
+            /// One ask of `req` in a call by a client that declared `view`:
+            /// what the gate answered, and the summaries of the form it
+            /// returned (empty when the ask was not an elicitation).
             async fn ask_in(
                 server: &HomelabServer,
                 view: &approval::gate::SessionView,
                 req: approval::ApprovalRequest,
             ) -> (Result<(), HlError>, Vec<String>) {
-                let asker = Arc::new(FakeAsker::answering(&[Answer::Approved]));
                 let ctx = Arc::new(approval::CallCtx::new(
-                    asker.clone(),
-                    Some("s1".into()),
                     view.clone(),
                     CallToolRequestParams::new(req.tool.clone()),
                     None,
                 ));
-                let r = approval::scope(ctx, server.require_approval(&oauth("me"), req)).await;
-                let asked = asker.asked.lock().unwrap().clone();
+                let r =
+                    approval::scope(ctx.clone(), server.require_approval(&oauth("me"), req)).await;
+                let asked = ctx
+                    .take_input_required()
+                    .map(|ask| {
+                        let ask = serde_json::to_value(ask).unwrap();
+                        vec![
+                            ask["inputRequests"]["approve"]["params"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .to_string(),
+                        ]
+                    })
+                    .unwrap_or_default();
                 (r, asked)
             }
 
-            /// D20: in a session that can use both gates (Claude Code with
+            /// D20: for a client that can use both gates (Claude Code with
             /// form elicitation, gate chosen by `auto`), each ask chooses by
             /// its summary: one the dialog shows whole is elicited, a longer
             /// one is held for homelab_approve. A forced elicitation gate
@@ -36584,7 +36847,16 @@ nodes:
                     &format!("approval: {{gate: {{elicitation_max_lines: {lines}}}}}"),
                 );
                 let (r, asked) = ask_in(&server, &cc, short()).await;
-                assert!(r.is_ok(), "{r:?}");
+                assert!(
+                    matches!(
+                        r,
+                        Err(HlError::ApprovalRequired {
+                            gate: "elicitation",
+                            ..
+                        })
+                    ),
+                    "{r:?}"
+                );
                 assert_eq!(asked, std::slice::from_ref(&short_summary));
                 let (r, asked) = ask_in(&server, &cc, long()).await;
                 match r {
@@ -36609,7 +36881,16 @@ nodes:
                 ] {
                     set(&mut server, yaml);
                     let (r, asked) = ask_in(&server, &cc, long()).await;
-                    assert!(r.is_ok(), "{yaml}: {r:?}");
+                    assert!(
+                        matches!(
+                            r,
+                            Err(HlError::ApprovalRequired {
+                                gate: "elicitation",
+                                ..
+                            })
+                        ),
+                        "{yaml}: {r:?}"
+                    );
                     assert_eq!(asked.len(), 1, "{yaml}");
                 }
             }
@@ -36659,49 +36940,24 @@ nodes:
                 assert_eq!(
                     reasons,
                     [
+                        "approval asked (input_required)",
                         "declined by elicitation",
+                        "approval asked (input_required)",
                         "cancelled by elicitation",
+                        "approval asked (input_required)",
                         "no_content by elicitation",
+                        "approval asked (input_required)",
                         "not_approved by elicitation",
+                        "approval asked (input_required)",
                         "approved by elicitation",
                     ]
                 );
             }
 
-            /// One ask of a real call in a session that can use both gates
-            /// (D20: `auto` chose elicitation for a client in
-            /// `honours_flag`, so it also lists `homelab_approve`), held in
-            /// [`SESSION`] under whoever `fut` runs as (scope it to
-            /// [`oauth`] to match the session that later runs
-            /// `homelab_approve`); with the summaries the human was shown.
-            async fn asked_in_per_call_session<F: std::future::Future>(
-                tool: &str,
-                args: Value,
-                answers: &[Answer],
-                fut: F,
-            ) -> (F::Output, Vec<String>) {
-                let asker = Arc::new(FakeAsker::answering(answers));
-                let ctx = Arc::new(approval::CallCtx::new(
-                    asker.clone(),
-                    Some(SESSION.into()),
-                    approval::gate::SessionView {
-                        client_name: Some("claude-code".into()),
-                        form_elicitation: true,
-                    },
-                    CallToolRequestParams::new(tool.to_string())
-                        .with_arguments(args.as_object().unwrap().clone()),
-                    None,
-                ));
-                let out = approval::scope(ctx, fut).await;
-                let asked = asker.asked.lock().unwrap().clone();
-                (out, asked)
-            }
-
-            /// The fixture of a `homelab_compose_remove` call in a session
-            /// that lists `homelab_approve` and elicits: a compose server
-            /// with a store for the audit rows, and a dialog wide enough to
-            /// show that call's summary whole (so D20 keeps the ask on
-            /// elicitation).
+            /// The fixture of a `homelab_compose_remove` call by a client that
+            /// lists `homelab_approve` and elicits: a compose server with a
+            /// store for the audit rows, and a dialog wide enough to show that
+            /// call's summary whole (so D20 keeps the ask on elicitation).
             async fn per_call_remove_server() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
                 let (d, mut server, h) = compose_server_fixture();
                 server.store = Some(Arc::new(
@@ -36718,101 +36974,32 @@ nodes:
                 (d, server, h)
             }
 
-            /// A session that lists `homelab_approve` and elicits: an ask
-            /// that went unanswered (no answer in time, or no prompt at all)
-            /// is not the admin's refusal. The call is held, answers
-            /// `approval_required` as the `approve_tool` gate answers, is
-            /// audited as held for `homelab_approve`, and `homelab_approve`
-            /// then runs it once, in that session only.
-            #[tokio::test]
-            async fn an_unanswered_elicitation_is_held_for_homelab_approve() {
-                for answer in [Answer::Timeout, Answer::Failed] {
-                    let (_d, server, h) = per_call_remove_server().await;
-                    let args = json!({"service": "web", "operation": "rm"});
-                    let params: Parameters<ComposeRemoveParams> =
-                        Parameters(serde_json::from_value(args.clone()).unwrap());
-                    let (Json(out), asked) = asked_in_per_call_session(
-                        "homelab_compose_remove",
-                        args.clone(),
-                        &[answer],
-                        principal::scope(oauth("me"), server.homelab_compose_remove(params)),
-                    )
-                    .await;
-                    assert_eq!(asked.len(), 1, "{answer:?}: the call was elicited");
-                    assert_eq!(out.0["error"], "approval_required", "{}", out.0);
-                    assert_eq!(out.0["data"]["gate"], "approve_tool", "{}", out.0);
-                    assert!(
-                        out.0["data"]["summary"]
-                            .as_str()
-                            .is_some_and(|s| s.contains("every call of this tool")),
-                        "{}",
-                        out.0
-                    );
-                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 0, "nothing ran");
-                    let client =
-                        connect(&server, oauth("me"), Client::new("claude-code", true)).await;
-                    let ran = call(
-                        &client,
-                        approval::APPROVE_TOOL,
-                        json!({"approval_id": out.0["data"]["approval_id"],
-                               "summary": out.0["data"]["summary"]}),
-                    )
-                    .await;
-                    assert!(ran.get("error").is_none(), "{ran}");
-                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
-                    let again = call(
-                        &client,
-                        approval::APPROVE_TOOL,
-                        json!({"approval_id": out.0["data"]["approval_id"],
-                               "summary": out.0["data"]["summary"]}),
-                    )
-                    .await;
-                    assert_eq!(again["error"], "approval_expired", "{again}");
-                    assert_eq!(h.calls_of(Method::ComposeRun).len(), 1, "used once");
-                    let reasons: Vec<String> = approval_rows(&server)
-                        .await
-                        .into_iter()
-                        .map(|r| r.2)
-                        .collect();
-                    assert_eq!(
-                        reasons,
-                        [
-                            format!(
-                                "{} by elicitation; held for homelab_approve",
-                                answer.as_str()
-                            ),
-                            "approved by homelab_approve".to_string(),
-                        ]
-                    );
-                    client.cancel().await.unwrap();
-                }
-            }
-
-            /// An explicit answer of the human is final in every session:
-            /// in one that lists `homelab_approve` a decline, a cancel or an
-            /// accept that does not approve ends the call, holds nothing and
-            /// runs nothing.
+            /// An explicit answer of the human is final for a client that
+            /// also lists `homelab_approve`: a decline, a cancel or an accept
+            /// that does not approve ends the call, holds nothing and runs
+            /// nothing; the client is not offered the other gate.
             #[tokio::test]
             async fn an_explicit_decline_is_final_where_homelab_approve_is_listed() {
                 let (_d, server, h) = per_call_remove_server().await;
+                let client = Client::new("claude-code", true).answering(vec![
+                    answer(ElicitationAction::Decline, None),
+                    answer(ElicitationAction::Cancel, None),
+                    answer(ElicitationAction::Accept, Some(json!({"approve": false}))),
+                ]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let tools = client.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), Some(true));
                 let args = json!({"service": "web", "operation": "rm"});
-                for answer in [Answer::Declined, Answer::Cancelled, Answer::NotApproved] {
-                    let params: Parameters<ComposeRemoveParams> =
-                        serde_json::from_value(args.clone()).unwrap();
-                    let (Json(out), asked) = asked_in_per_call_session(
-                        "homelab_compose_remove",
-                        args.clone(),
-                        &[answer],
-                        server.homelab_compose_remove(params),
-                    )
-                    .await;
-                    assert_eq!(asked.len(), 1, "{answer:?}");
-                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
-                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
-                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
+                for expected in ["declined", "cancelled", "not_approved"] {
+                    let out = call(&client, "homelab_compose_remove", args.clone()).await;
+                    assert_eq!(out["error"], "approval_declined", "{out}");
+                    assert_eq!(out["answer"], expected, "{out}");
+                    assert_eq!(out["gate"], "elicitation", "{out}");
                 }
+                assert_eq!(shown.lock().unwrap().len(), 3, "each call was elicited");
                 assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
-                assert_eq!(server.pending.len(), 0, "nothing held");
+                assert_eq!(server.pending.len(), 0, "nothing is left held");
                 let reasons: Vec<String> = approval_rows(&server)
                     .await
                     .into_iter()
@@ -36821,36 +37008,88 @@ nodes:
                 assert_eq!(
                     reasons,
                     [
+                        "approval asked (input_required)",
                         "declined by elicitation",
+                        "approval asked (input_required)",
                         "cancelled by elicitation",
+                        "approval asked (input_required)",
                         "not_approved by elicitation",
                     ]
                 );
+                client.cancel().await.unwrap();
             }
 
-            /// A session that lists no `homelab_approve` (a client outside
-            /// `honours_flag`, so elicitation is its only gate): an ask that
-            /// went unanswered is still final, and says so.
+            /// A tool set to `always` whose handler makes a plan asks once, for
+            /// the plan, however it is answered: the target resolution gathers
+            /// instead of asking, so the retry of the one ask covers the call
+            /// (a second ask would be `approval_stale` for ever).
             #[tokio::test]
-            async fn an_unanswered_elicitation_is_final_without_homelab_approve() {
-                let (_d, server, h) = compose_server_fixture();
-                let args = json!({"service": "web", "operation": "rm"});
-                for answer in [Answer::Timeout, Answer::Failed] {
-                    let params: Parameters<ComposeRemoveParams> =
-                        serde_json::from_value(args.clone()).unwrap();
-                    let (Json(out), asked) = in_asking_session(
-                        "homelab_compose_remove",
-                        &[answer],
-                        server.homelab_compose_remove(params),
+            async fn an_always_lifecycle_tool_asks_once_and_its_retry_runs() {
+                use hlctrl_core::lifecycle::lab::Lab;
+                let Some(lab) = Lab::new() else { return };
+                let tmp = tempfile::tempdir().unwrap();
+                let state = lab.state_repo(tmp.path());
+                let mut server = test_server(&state, Arc::new(lab.h.clone()));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(&format!(
+                        "{}approval:\n  tools: {{homelab_service_create: always}}\n",
+                        Lab::STANDARDS_YAML
+                    ))
+                    .unwrap(),
+                );
+                server.store = Some(Arc::new(
+                    store::Store::open(&tmp.path().join("store"))
+                        .await
+                        .expect("store"),
+                ));
+                let client = Client::new("other", true).answering(vec![answer(
+                    ElicitationAction::Accept,
+                    Some(json!({"approve": true})),
+                )]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let made = call(
+                    &client,
+                    "homelab_service_create",
+                    json!({"node": "box4", "project": "media", "reason": "r",
+                           "service": {"name": "api", "image": "nginx:latest",
+                                       "healthcheck": "true"}}),
+                )
+                .await;
+                assert!(made.get("error").is_none(), "{made}");
+                assert_eq!(shown.lock().unwrap().len(), 1, "one prompt, for the plan");
+            }
+
+            /// A gate forced to `elicitation` cannot ask a client that
+            /// declared no form elicitation: the form could not be answered,
+            /// so the call is `approval_unavailable` at once instead of being
+            /// held until it expires. A client that declared it is asked.
+            #[tokio::test]
+            async fn a_forced_elicitation_gate_needs_a_client_that_can_show_the_form() {
+                let (_d, mut server, h) = privileged_exec_server().await;
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {gate: {default: elicitation}, tools: {homelab_docker_exec: always}}",
                     )
-                    .await;
-                    assert_eq!(asked.len(), 1, "{answer:?}");
-                    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
-                    assert_eq!(out.0["answer"], answer.as_str(), "{}", out.0);
-                    assert_eq!(out.0["gate"], "elicitation", "{}", out.0);
-                }
-                assert_eq!(h.calls_of(Method::ComposeRun).len(), 0);
-                assert_eq!(server.pending.len(), 0, "nothing held");
+                    .unwrap(),
+                );
+                let mute = connect(&server, oauth("me"), Client::new("other", false)).await;
+                let out = call(&mute, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(out["error"], "approval_unavailable", "{out}");
+                assert_eq!(out["reason"], "no_form_elicitation", "{out}");
+                assert_eq!(server.pending.len(), 0, "nothing was held");
+                assert!(execs(&h).is_empty());
+
+                let client = Client::new("other", true).answering(vec![answer(
+                    ElicitationAction::Accept,
+                    Some(json!({"approve": true})),
+                )]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(shown.lock().unwrap().len(), 1);
+                assert_eq!(execs(&h).len(), 1);
             }
 
             /// A container that is not privileged asks nothing under the
@@ -37302,10 +37541,7 @@ nodes:
                 assert!(approval_rows(&server).await.is_empty());
 
                 // Directly: whatever the request, a grant is never asked.
-                let asker = Arc::new(FakeAsker::answering(&[Answer::Declined]));
                 let ctx = Arc::new(approval::CallCtx::new(
-                    asker.clone(),
-                    Some(SESSION.into()),
                     approval::gate::SessionView {
                         client_name: Some("x".into()),
                         form_elicitation: true,
@@ -37314,9 +37550,9 @@ nodes:
                     None,
                 ));
                 let req = approval::ApprovalRequest::always("homelab_dataset_destroy", None);
-                let r = approval::scope(ctx, server.require_approval(&tenant, req)).await;
+                let r = approval::scope(ctx.clone(), server.require_approval(&tenant, req)).await;
                 assert!(r.is_ok());
-                assert!(asker.asked.lock().unwrap().is_empty());
+                assert!(ctx.take_input_required().is_none(), "nothing was asked");
             }
 
             /// A replay whose request no longer digests to what was
@@ -37324,18 +37560,19 @@ nodes:
             #[tokio::test]
             async fn a_changed_replay_is_stale() {
                 let (_d, server, _h) = exec_server(b"", b"", exited(0));
-                let asker = Arc::new(FakeAsker::answering(&[Answer::Approved]));
+                let asked = std::sync::Mutex::new(Vec::new());
                 let ctx = |digest: String| {
-                    Arc::new(approval::CallCtx::new(
-                        asker.clone(),
-                        None,
+                    let ctx = Arc::new(approval::CallCtx::new(
                         approval::gate::SessionView::default(),
                         CallToolRequestParams::new("homelab_dataset_destroy"),
                         Some(approval::PreApproved {
                             approval_id: "id".into(),
                             digest,
+                            gate: approval::config::GateKind::ApproveTool,
                         }),
-                    ))
+                    ));
+                    asked.lock().unwrap().push(ctx.clone());
+                    ctx
                 };
                 let args = json!({"dataset": "tank/a"});
                 let req = || {
@@ -37355,7 +37592,14 @@ nodes:
                 )
                 .await;
                 assert!(matches!(r, Err(HlError::ApprovalStale { .. })), "{r:?}");
-                assert!(asker.asked.lock().unwrap().is_empty());
+                assert!(
+                    asked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|c| c.take_input_required().is_none()),
+                    "nothing was asked"
+                );
             }
 
             /// The tool list per gate: which always tools are flagged, and
@@ -37419,27 +37663,6 @@ nodes:
                 assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(false));
                 let tools = server.tools_for_in(&me, &cc);
                 assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(false));
-            }
-
-            /// An operator session is recorded, and told when the approval
-            /// section changes what it is advertised.
-            #[tokio::test]
-            async fn operator_sessions_are_told_of_an_approval_change() {
-                let (_d, server, _h) = exec_server(b"", b"", exited(0));
-                let client = Client::new("claude-code", true);
-                let changed = client.list_changed.clone();
-                let c = connect(&server, oauth("me"), client).await;
-                c.list_all_tools().await.unwrap();
-                assert_eq!(server.operator_sessions.count(), 1);
-                let n = server.operator_sessions.notify_tools_changed().await;
-                assert_eq!(n.sent, 1);
-                for _ in 0..100 {
-                    if changed.load(Ordering::SeqCst) == 1 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                assert_eq!(changed.load(Ordering::SeqCst), 1);
             }
 
             /// `server.yaml` carries the section: a mode is read, and an
@@ -38131,22 +38354,24 @@ nodes:
         }
     }
 
-    /// The MCP protocol pin (`HomelabServer::supported_protocol_versions`):
-    /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
-    /// `server/discover` probe is refused and the client falls back to a
-    /// session, where approvals live.
     mod baseline_edge;
     mod explore_edge;
     mod file_write_edge;
     mod lifecycle_edge;
     mod service_edge;
 
-    mod protocol_pin {
+    /// The MCP protocol revisions the server serves
+    /// (`HomelabServer::supported_protocol_versions`): those without an
+    /// `initialize` handshake, 2026-07-28 and later. The server holds no
+    /// session, and every request declares its revision and its client in its
+    /// own `_meta`.
+    mod protocol_versions {
         use super::*;
+        use crate::principal::OperatorCredential;
         use rmcp::ServerHandler;
         use rmcp::model::ProtocolVersion;
-        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-        use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+        use rmcp::transport::StreamableHttpService;
+        use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 
         const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
@@ -38157,24 +38382,41 @@ nodes:
             (dir, server)
         }
 
-        /// Serve `server` the way production does: sessions on.
+        /// Serve `server` the way production does ([`http_config`], no
+        /// session manager), every request an unauthenticated operator.
         async fn serve(server: HomelabServer) -> String {
             let service = StreamableHttpService::new(
                 move || Ok(server.clone()),
-                Arc::new(LocalSessionManager::default()),
-                StreamableHttpServerConfig::default().disable_allowed_hosts(),
+                Arc::new(NeverSessionManager::default()),
+                http_config(&HostPolicy::Any),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind");
             let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
-            let app = axum::Router::new().fallback_service(service);
+            let app =
+                axum::Router::new()
+                    .fallback_service(service)
+                    .layer(axum::middleware::from_fn(
+                        |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                            req.extensions_mut().insert(Principal::Operator {
+                                credential: OperatorCredential::Unauthenticated,
+                                sub: None,
+                                client_id: None,
+                            });
+                            next.run(req).await
+                        },
+                    ));
             tokio::spawn(async move { axum::serve(listener, app).await });
             url
         }
 
-        /// POST `body`; the session id and the JSON-RPC message answering it.
-        async fn post(url: &str, headers: &[(&str, &str)], body: Value) -> (Option<String>, Value) {
+        /// POST `body`; the status, the session id and the body.
+        async fn post(
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Value,
+        ) -> (reqwest::StatusCode, Option<String>, String) {
             let mut req = reqwest::Client::new()
                 .post(url)
                 .header("Accept", "application/json, text/event-stream")
@@ -38184,24 +38426,27 @@ nodes:
                 req = req.header(*k, *v);
             }
             let resp = req.send().await.expect("POST");
+            let status = resp.status();
             let session = resp
                 .headers()
                 .get("mcp-session-id")
                 .map(|v| v.to_str().expect("ASCII").to_string());
-            let text = resp.text().await.expect("body");
-            let message = if text.trim_start().starts_with('{') {
-                serde_json::from_str(&text).expect("JSON body")
-            } else {
-                text.lines()
-                    .filter_map(|l| l.strip_prefix("data:"))
-                    .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
-                    .find(|m| m.get("id").is_some())
-                    .unwrap_or_else(|| panic!("an SSE response message: {text}"))
-            };
-            (session, message)
+            (status, session, resp.text().await.expect("body"))
         }
 
-        /// The request `_meta` of a 2026-07-28 client.
+        /// The JSON-RPC message in a response body (JSON or an SSE event).
+        fn message(text: &str) -> Value {
+            if text.trim_start().starts_with('{') {
+                return serde_json::from_str(text).expect("JSON body");
+            }
+            text.lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
+                .find(|m| m.get("id").is_some())
+                .unwrap_or_else(|| panic!("an SSE response message: {text}"))
+        }
+
+        /// The request `_meta` of a client of the revision served.
         fn meta_2026() -> Value {
             json!({
                 META_VERSION: "2026-07-28",
@@ -38210,78 +38455,81 @@ nodes:
             })
         }
 
-        /// The `-32022` refusal, whose `supported` list holds no revision
-        /// without a handshake.
-        fn assert_unsupported(message: &Value) {
-            assert_eq!(message["error"]["code"], -32022, "{message}");
-            let supported = message["error"]["data"]["supported"]
-                .as_array()
-                .unwrap_or_else(|| panic!("a supported list: {message}"));
-            assert!(supported.iter().any(|v| v == "2025-11-25"), "{message}");
-            assert!(
-                supported.iter().all(|v| v.as_str() < Some("2026-07-28")),
-                "{message}"
-            );
+        fn headers(method: &'static str) -> [(&'static str, &'static str); 2] {
+            [
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", method),
+            ]
         }
 
+        /// Only revisions without an `initialize` are served, the latest
+        /// among them.
         #[test]
-        fn only_versions_with_initialize_are_supported() {
+        fn only_revisions_without_an_initialize_are_supported() {
             let (_dir, server) = server();
             let versions = server.supported_protocol_versions();
-            assert!(versions.contains(&ProtocolVersion::V_2025_11_25));
-            assert!(
-                versions.iter().all(ProtocolVersion::has_initialize),
-                "{versions:?}"
-            );
+            assert!(versions.contains(&ProtocolVersion::V_2026_07_28));
+            assert!(versions.contains(&ProtocolVersion::LATEST));
+            assert!(!versions.contains(&ProtocolVersion::V_2025_11_25));
+            assert!(versions.iter().all(|v| !v.has_initialize()));
         }
 
-        /// A 2026-07-28 client's discover probe is refused, so it falls
-        /// back to `initialize`.
+        /// A client's discover probe is answered, with no session.
         #[tokio::test]
-        async fn a_discover_probe_is_refused() {
+        async fn a_discover_probe_is_answered() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let discover = json!({"jsonrpc": "2.0", "id": "probe", "method": "server/discover",
                                   "params": {"_meta": meta_2026()}});
-            let headers = [
-                ("MCP-Protocol-Version", "2026-07-28"),
-                ("Mcp-Method", "server/discover"),
-            ];
-            let (session, message) = post(&url, &headers, discover).await;
+            let (status, session, text) = post(&url, &headers("server/discover"), discover).await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{text}");
             assert_eq!(session, None);
-            assert_unsupported(&message);
+            let message = message(&text);
+            assert!(message.get("error").is_none(), "{message}");
+            assert!(message["result"].is_object(), "{message}");
         }
 
-        /// A 2026-07-28 request reaches no handler.
+        /// A request reaches its handler on no session.
         #[tokio::test]
-        async fn a_2026_request_is_refused() {
+        async fn a_request_is_served_without_a_session() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
                               "params": {"_meta": meta_2026()}});
-            let headers = [
-                ("MCP-Protocol-Version", "2026-07-28"),
-                ("Mcp-Method", "tools/list"),
-            ];
-            let (session, message) = post(&url, &headers, list).await;
+            let (status, session, text) = post(&url, &headers("tools/list"), list).await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{text}");
             assert_eq!(session, None);
-            assert_unsupported(&message);
+            let message = message(&text);
+            assert!(message.get("error").is_none(), "{message}");
+            let tools = message["result"]["tools"].as_array().expect("a tool list");
+            assert!(!tools.is_empty(), "{message}");
         }
 
-        /// `initialize` asking for 2026-07-28 gets 2025-11-25 and a session.
+        /// A request that does not declare its revision and client in its
+        /// `_meta` is refused: the server has no handshake to read them from.
         #[tokio::test]
-        async fn initialize_negotiates_the_newest_handshake_revision() {
+        async fn a_request_without_its_meta_is_refused() {
+            let (_dir, server) = server();
+            let url = serve(server).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let (status, session, text) = post(&url, &headers("tools/list"), list).await;
+            assert_eq!(session, None);
+            let refused = !status.is_success() || message(&text).get("error").is_some();
+            assert!(refused, "{status}: {text}");
+        }
+
+        /// A client of an earlier revision is refused, and gets no session.
+        #[tokio::test]
+        async fn an_older_client_is_refused_and_gets_no_call() {
             let (_dir, server) = server();
             let url = serve(server).await;
             let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": {"protocolVersion": "2026-07-28", "capabilities": {},
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                            "clientInfo": {"name": "claude-code", "version": "1"}}});
-            let (session, message) = post(&url, &[], init).await;
-            assert!(session.is_some(), "a session id");
-            assert_eq!(
-                message["result"]["protocolVersion"], "2025-11-25",
-                "{message}"
-            );
+            let (status, session, text) = post(&url, &[], init).await;
+            assert_eq!(session, None, "{status}: {text}");
+            let refused = !status.is_success() || message(&text).get("error").is_some();
+            assert!(refused, "{status}: {text}");
         }
     }
 }

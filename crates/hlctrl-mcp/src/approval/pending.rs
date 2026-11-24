@@ -1,10 +1,13 @@
 //! The calls the `approve_tool` gate holds until `homelab_approve` runs
-//! them: in memory, each under a random 128-bit id, for the `pending_ttl` in
-//! force when it was held, bound to the caller and the MCP session it came
-//! from, and taken once. A restart loses them; the call is then redone.
+//! them, and the asks an elicitation answers by retry (an
+//! `InputRequiredResult`, whose `requestState` is the id): in memory, each
+//! under a random 128-bit id, for the `pending_ttl` in force when it was
+//! held, bound to the caller (the OAuth subject and client: the server holds
+//! no MCP session) and to the gate that made it, and taken once. A restart
+//! loses them; the call is then redone.
 //!
-//! A `homelab_approve` whose summary differs, from the caller and session
-//! the call was held for, leaves the call held for [`MAX_MISMATCHES`] such
+//! A `homelab_approve` whose summary differs, from the caller the call was
+//! held for, leaves the call held for [`MAX_MISMATCHES`] such
 //! answers (each told the stored summary, to retry with verbatim); the next
 //! one discards it. An altered summary is never accepted.
 //!
@@ -16,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rmcp::model::CallToolRequestParams;
+
+use super::config::GateKind;
 
 /// Most calls held for one caller at once.
 pub const MAX_PER_CALLER: usize = 64;
@@ -38,8 +43,10 @@ pub struct Pending {
     /// The call as received, replayed by `homelab_approve`.
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
-    /// The `Mcp-Session-Id` it came on; `None` without one.
-    pub session: Option<String>,
+    /// The gate that asked: `approve_tool` holds are run by `homelab_approve`,
+    /// `elicitation` holds by the retry that answers the ask. Neither path
+    /// takes the other's.
+    pub gate: GateKind,
     /// [`super::ApprovalRequest::digest`] of what it asked.
     pub digest: String,
     pub summary: String,
@@ -61,7 +68,8 @@ impl Pending {
 pub struct Hold {
     pub request: CallToolRequestParams,
     pub caller: CallerKey,
-    pub session: Option<String>,
+    /// The gate that asked: only its own path takes the hold.
+    pub gate: GateKind,
     pub digest: String,
     pub summary: String,
     pub tool: String,
@@ -76,9 +84,9 @@ pub enum TakeError {
     Unknown,
     /// Held, and its time ran out (removed).
     Expired(Box<Pending>),
-    /// Held for another caller or session (kept, and nothing of it told).
+    /// Held for another caller (kept, and nothing of it told).
     Mismatch(&'static str),
-    /// The right caller and session, another summary: kept, with `left`
+    /// The right caller, another summary: kept, with `left`
     /// more mismatches to go; `stored` is the summary the server built.
     SummaryMismatch { stored: String, left: u32 },
     /// A summary mismatch past [`MAX_MISMATCHES`]: the call was discarded.
@@ -132,7 +140,7 @@ impl PendingStore {
             id: new_id(),
             request: h.request,
             caller: h.caller,
-            session: h.session,
+            gate: h.gate,
             digest: h.digest,
             summary: h.summary,
             tool: h.tool,
@@ -145,26 +153,24 @@ impl PendingStore {
         (Ok(p), expired)
     }
 
-    /// Take the call held under `id`, for `caller` on `session`, approved
-    /// with `summary`; and the entries the sweep removed as expired. A
-    /// caller or session mismatch leaves the entry held and untouched: a
-    /// caller cannot use up another's. A summary mismatch counts against
-    /// the entry, which past [`MAX_MISMATCHES`] is discarded.
+    /// Take the call held under `id`, for `caller`, approved with
+    /// `summary`; and the entries the sweep removed as expired. A caller
+    /// mismatch leaves the entry held and untouched: a caller cannot use up
+    /// another's. A summary mismatch counts against the entry, which past
+    /// [`MAX_MISMATCHES`] is discarded.
     pub fn take(
         &self,
         id: &str,
         caller: &CallerKey,
-        session: Option<&str>,
         summary: &str,
     ) -> (Result<Pending, TakeError>, Vec<Pending>) {
-        self.take_at(id, caller, session, summary, Instant::now())
+        self.take_at(id, caller, summary, Instant::now())
     }
 
     fn take_at(
         &self,
         id: &str,
         caller: &CallerKey,
-        session: Option<&str>,
         summary: &str,
         now: Instant,
     ) -> (Result<Pending, TakeError>, Vec<Pending>) {
@@ -174,15 +180,13 @@ impl PendingStore {
             let p = expired.remove(i);
             return (Err(TakeError::Expired(Box::new(p))), expired);
         }
-        let Some(p) = map.get_mut(id) else {
+        // A hold another gate made is not this path's to take: as if unheld,
+        // and left for its own.
+        let Some(p) = map.get_mut(id).filter(|p| p.gate == GateKind::ApproveTool) else {
             return (Err(TakeError::Unknown), expired);
         };
         if &p.caller != caller {
             let why = "the call was held for another caller";
-            return (Err(TakeError::Mismatch(why)), expired);
-        }
-        if p.session.as_deref() != session {
-            let why = "the call was held in another MCP session";
             return (Err(TakeError::Mismatch(why)), expired);
         }
         if p.summary != summary {
@@ -199,6 +203,46 @@ impl PendingStore {
         }
         let p = map.remove(id).expect("present");
         (Ok(p), expired)
+    }
+
+    /// Take the ask held under `id` for `caller`, as the retry of an
+    /// elicitation answers it; and the entries the sweep removed as
+    /// expired. The retry carries no summary (the human answered the form
+    /// that showed it), so none is compared: the call it re-sends is. A
+    /// caller mismatch leaves the entry held and untouched.
+    pub fn take_answered(
+        &self,
+        id: &str,
+        caller: &CallerKey,
+    ) -> (Result<Pending, TakeError>, Vec<Pending>) {
+        self.take_answered_at(id, caller, Instant::now())
+    }
+
+    fn take_answered_at(
+        &self,
+        id: &str,
+        caller: &CallerKey,
+        now: Instant,
+    ) -> (Result<Pending, TakeError>, Vec<Pending>) {
+        let mut map = self.lock();
+        let mut expired = Self::sweep(&mut map, now);
+        if let Some(i) = expired.iter().position(|p| p.id == id) {
+            let p = expired.remove(i);
+            return (Err(TakeError::Expired(Box::new(p))), expired);
+        }
+        match map.get(id) {
+            // A hold another gate made is not this path's to take: as if
+            // unheld, and left for its own. Otherwise an `approve_tool` hold,
+            // whose only guard is the client's prompt on `homelab_approve`,
+            // could be released by a retry that forges the answer.
+            None => (Err(TakeError::Unknown), expired),
+            Some(p) if p.gate != GateKind::Elicitation => (Err(TakeError::Unknown), expired),
+            Some(p) if &p.caller != caller => {
+                let why = "the call was held for another caller";
+                (Err(TakeError::Mismatch(why)), expired)
+            }
+            Some(_) => (Ok(map.remove(id).expect("present")), expired),
+        }
     }
 
     #[cfg(test)]
@@ -222,13 +266,46 @@ mod tests {
         Hold {
             request: CallToolRequestParams::new("homelab_dataset_destroy"),
             caller,
-            session: Some("s1".into()),
+            gate: GateKind::ApproveTool,
             digest: "d".into(),
             summary: "the summary".into(),
             tool: "homelab_dataset_destroy".into(),
             reasons: vec!["always_tool"],
             ttl,
         }
+    }
+
+    /// A hold of the elicitation gate: answered by a retry, not by
+    /// `homelab_approve`.
+    fn ask(caller: CallerKey, ttl: Duration) -> Hold {
+        Hold {
+            gate: GateKind::Elicitation,
+            ..hold(caller, ttl)
+        }
+    }
+
+    /// Neither path takes the other gate's hold, and a refused take leaves
+    /// it held for its own: a retry that forges an answer cannot release an
+    /// `approve_tool` hold (whose guard is the client's prompt on
+    /// `homelab_approve`), and `homelab_approve` cannot run an ask.
+    #[test]
+    fn a_hold_is_taken_only_by_its_own_gates_path() {
+        let s = PendingStore::default();
+        let approve = s.hold(hold(me(), Duration::from_secs(60))).0.unwrap().id;
+        let elicit = s.hold(ask(me(), Duration::from_secs(60))).0.unwrap().id;
+        for _ in 0..=MAX_MISMATCHES {
+            assert!(matches!(
+                s.take_answered(&approve, &me()).0,
+                Err(TakeError::Unknown)
+            ));
+            assert!(matches!(
+                s.take(&elicit, &me(), "the summary").0,
+                Err(TakeError::Unknown)
+            ));
+        }
+        assert_eq!(s.len(), 2, "nothing was used up");
+        assert!(s.take(&approve, &me(), "the summary").0.is_ok());
+        assert!(s.take_answered(&elicit, &me()).0.is_ok());
     }
 
     #[test]
@@ -240,9 +317,9 @@ mod tests {
         assert_ne!(a.id, b.unwrap().id);
         assert_eq!(a.id.len(), 32);
         assert!(a.id.bytes().all(|c| c.is_ascii_hexdigit()));
-        let (got, _) = s.take(&a.id, &me(), Some("s1"), "the summary");
+        let (got, _) = s.take(&a.id, &me(), "the summary");
         assert_eq!(got.unwrap().id, a.id);
-        let (again, _) = s.take(&a.id, &me(), Some("s1"), "the summary");
+        let (again, _) = s.take(&a.id, &me(), "the summary");
         assert!(matches!(again, Err(TakeError::Unknown)));
     }
 
@@ -259,24 +336,19 @@ mod tests {
             client_id: Some("x".into()),
             ..me()
         };
-        // Another caller or session, any number of times: kept, untold.
+        // Another caller, any number of times: kept, untold.
         for _ in 0..=MAX_MISMATCHES {
-            for (caller, session, why) in [
-                (&other, Some("s1"), "another caller"),
-                (&other_client, Some("s1"), "another caller"),
-                (&me(), Some("s2"), "another MCP session"),
-                (&me(), None, "another MCP session"),
-            ] {
-                let (r, _) = s.take(&id, caller, session, "the summary");
+            for caller in [&other, &other_client] {
+                let (r, _) = s.take(&id, caller, "the summary");
                 match r {
-                    Err(TakeError::Mismatch(w)) => assert!(w.contains(why), "{w}"),
+                    Err(TakeError::Mismatch(w)) => assert!(w.contains("another caller"), "{w}"),
                     other => panic!("{other:?}"),
                 }
             }
         }
         // A differing summary: told the stored one, kept.
         for (summary, left) in [("the summary ", 1), ("The summary", 0)] {
-            let (r, _) = s.take(&id, &me(), Some("s1"), summary);
+            let (r, _) = s.take(&id, &me(), summary);
             match r {
                 Err(TakeError::SummaryMismatch { stored, left: l }) => {
                     assert_eq!((stored.as_str(), l), ("the summary", left));
@@ -285,7 +357,42 @@ mod tests {
             }
         }
         assert_eq!(s.len(), 1);
-        assert!(s.take(&id, &me(), Some("s1"), "the summary").0.is_ok());
+        assert!(s.take(&id, &me(), "the summary").0.is_ok());
+    }
+
+    #[test]
+    fn an_answered_ask_is_taken_once_by_its_caller() {
+        let s = PendingStore::default();
+        let (p, _) = s.hold(ask(me(), Duration::from_secs(60)));
+        let id = p.unwrap().id;
+        let other = CallerKey {
+            audit_name: "oauth:other".into(),
+            ..me()
+        };
+        // Another caller cannot use it up, however often it tries.
+        for _ in 0..=MAX_MISMATCHES {
+            assert!(matches!(
+                s.take_answered(&id, &other).0,
+                Err(TakeError::Mismatch(_))
+            ));
+        }
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.take_answered(&id, &me()).0.unwrap().id, id);
+        assert!(matches!(
+            s.take_answered(&id, &me()).0,
+            Err(TakeError::Unknown)
+        ));
+    }
+
+    #[test]
+    fn an_answered_ask_expires_after_its_ttl() {
+        let s = PendingStore::default();
+        let t0 = Instant::now();
+        let (p, _) = s.hold_at(ask(me(), Duration::from_secs(30)), t0);
+        let id = p.unwrap().id;
+        let (r, swept) = s.take_answered_at(&id, &me(), t0 + Duration::from_secs(31));
+        assert!(matches!(r, Err(TakeError::Expired(p)) if p.id == id));
+        assert!(swept.is_empty());
     }
 
     #[test]
@@ -294,13 +401,13 @@ mod tests {
         let (p, _) = s.hold(hold(me(), Duration::from_secs(60)));
         let id = p.unwrap().id;
         for _ in 0..MAX_MISMATCHES {
-            let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+            let (r, _) = s.take(&id, &me(), "x");
             assert!(matches!(r, Err(TakeError::SummaryMismatch { .. })), "{r:?}");
         }
-        let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+        let (r, _) = s.take(&id, &me(), "x");
         assert!(matches!(r, Err(TakeError::Discarded(p)) if p.id == id));
         assert_eq!(s.len(), 0);
-        let (r, _) = s.take(&id, &me(), Some("s1"), "the summary");
+        let (r, _) = s.take(&id, &me(), "the summary");
         assert!(
             matches!(r, Err(TakeError::Unknown)),
             "even with the right text"
@@ -315,14 +422,10 @@ mod tests {
         let (long, _) = s.hold_at(hold(me(), Duration::from_secs(300)), t0);
         let (short, long) = (short.unwrap(), long.unwrap());
         let later = t0 + Duration::from_secs(31);
-        let (r, swept) = s.take_at(&short.id, &me(), Some("s1"), "the summary", later);
+        let (r, swept) = s.take_at(&short.id, &me(), "the summary", later);
         assert!(matches!(r, Err(TakeError::Expired(p)) if p.id == short.id));
         assert!(swept.is_empty(), "the taken one is reported as the error");
-        assert!(
-            s.take_at(&long.id, &me(), Some("s1"), "the summary", later)
-                .0
-                .is_ok()
-        );
+        assert!(s.take_at(&long.id, &me(), "the summary", later).0.is_ok());
         // The sweep reports the expired entries it removed.
         let (old, _) = s.hold_at(hold(me(), Duration::from_secs(30)), t0);
         let (_, swept) = s.hold_at(hold(me(), Duration::from_secs(30)), later);

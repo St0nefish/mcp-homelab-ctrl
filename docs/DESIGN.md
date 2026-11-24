@@ -915,7 +915,7 @@ administration tools are among them.
 Mode `always` is advertised to a grant as
 `_meta["anthropic/requiresUserInteraction"]` (its `approval` maps can clear it),
 and to an operator it asks on every call, by the flag or by the server's gate
-depending on the session (§6.2).
+depending on the client's gate (§6.2).
 
 Full spec for both surfaces in [`TOOLS.md`](TOOLS.md).
 
@@ -1087,7 +1087,7 @@ refused on `/mcp` and admitted only on `/mcp/grant`, which is mounted when
 `HOMELAB_MCP_STATE_DIR` is set, verifies the token against that database on
 every request (expiry and revocation included), and admits nothing else. Its
 principal is the **grant**. The `/mcp` and `/mcp/grant` routes run separate MCP services with
-separate session managers. Every tool maps to operation keys and a target kind
+separate transports, neither holding an MCP session. Every tool maps to operation keys and a target kind
 (`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in. A grant has
 an expiry (at most 7 days out, extendable) or none; one without lasts until it
 is revoked, which is the explicit way to end any grant.
@@ -1145,16 +1145,22 @@ the update and its preview) and answers the refusal or the spec it would
 store with the rules added and removed (`grants::diff_specs`), writing
 nothing.
 
-**Telling live agents.** The server advertises `tools.listChanged`. A grant
-principal's `tools/list` and `tools/call` record its MCP session under the
-grant (`sessions.rs`: grant id to session peers, at most 16 per grant, dead
-peers dropped); operator sessions are never recorded. After
-`homelab_grant_update` or `homelab_grant_revoke` commits, that grant's
-recorded sessions, and only those, are sent
+**Telling live agents.** The server advertises `tools.listChanged` and holds
+no MCP session. A client that wants to hear of a list change holds a
+`subscriptions/listen` request open (`HomelabServer::listen`; only
+`toolsListChanged` is accepted by `accepted_subscription_filter`), and that
+request's sink is recorded under the grant (`sessions.rs`: grant id to open
+subscriptions, at most 16 per grant, the oldest dropped to admit a new one)
+until the request ends. After `homelab_grant_update` or `homelab_grant_revoke`
+commits, that grant's open subscriptions, and only those, are sent
 `notifications/tools/list_changed`, so an agent re-lists its tools rather than
-calling ones it no longer sees; a revocation then forgets them. The
-notification is a courtesy to the client: enforcement never depends on it,
-since every request is checked against the grant as stored.
+calling ones it no longer sees; a revocation then forgets them (a listen
+stream of a revoked grant stays open but is sent nothing more). A sink that
+cannot take the notification within two seconds is reported `failed` and stays
+recorded. The notification is a courtesy to the client: enforcement never
+depends on it, since every request is checked against the grant as stored.
+Operators are recorded apart (`OperatorSessions`, at most 64), for the one
+change that alters their tool list (§6.2).
 
 **Prompts.** The MCP prompts (`prompts.rs`), `sandbox_plan`,
 `sandbox_launch` and `sandbox_manage`, guide an operator through planning,
@@ -1316,7 +1322,7 @@ call every write tool; a grant (tenant) token can call only what its spec lists.
   nothing asked (the floor still holds); each call that would have asked is an
   audit row `approved_upstream`.
 - A leaked operator OAuth token can mint grants (each mint asking for
-  approval through the session's gate, unless that client's gate is `none`), including grants with no
+  approval through the client's gate, unless that client's gate is `none`), including grants with no
   expiry, and widen the spec of any active one in place, and those grants
   outlive it until they expire (at most 7 days, extendable) or, for a grant
   without an expiry, until they are revoked.
@@ -1329,7 +1335,7 @@ call every write tool; a grant (tenant) token can call only what its spec lists.
 ### 6.2 Approval: server-decided, client- or server-asked
 
 The server decides, per call, whether an **admin** (operator) call needs the
-human's approval, and asks through the session's gate
+human's approval, and asks through the client's gate
 (`crates/hlctrl-mcp/src/approval/`). A **tenant** (grant) is never asked: its
 calls are confined by its rules and by the node's helper (§6.1, §6.3), and
 its tool list carries only the advertised per-grant flags below.
@@ -1370,51 +1376,85 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   for it, and its secret delete simply runs;
 - `never` never asks.
 
-**Which gate asks** (`approval::gate::select_for`), per session:
+**Which gate asks** (`approval::gate::select_for`), per request, from what
+the client declared (below):
 `approval.gate.clients[<OAuth client_id>]` (or, for the static token,
 `approval.gate.static_token`), then `approval.gate.default`
-unless `auto`, then `auto`: form elicitation if the client declared it at
-`initialize`, else `approve_tool` if its self-declared `clientInfo.name` is in
+unless `auto`, then `auto`: form elicitation if the client declared it, else `approve_tool` if its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. The self-declared name only chooses among gates;
 the OAuth `client_id` is the only client identity Authelia vouches for. Where
 `auto` chose elicitation for a client in `honours_flag`, each ask chooses
 between elicitation and `approve_tool` (`approval::gate::Selected::for_summary`):
 elicitation only when the whole summary fits the client's dialog
-(`approval.gate.elicitation_max_lines` lines, 76 columns), and such a session
-lists `homelab_approve`. A forced gate is never changed per call.
+(`approval.gate.elicitation_max_lines` lines, 76 columns), and such a client's tool list includes `homelab_approve`. A forced gate is never changed per call.
 
-**Protocol version.** Gate selection reads the session's `initialize`
-(`approval::gate::SessionView::of`). A request outside a session is read as having
-declared nothing, and the stand-in `clientInfo` that rmcp gives it is ignored.
-The `approve_tool` store binds a held call to the MCP session. Elicitation and the
-in-flight keep-alive are server-initiated requests. All of this needs an MCP session,
-so the server serves only the revisions with an `initialize` handshake, up to
-2025-11-25 (`HomelabServer::supported_protocol_versions`). A 2026-07-28 client's
-`server/discover` is refused with `-32022`, and the client falls back to
-`initialize`.
+**Protocol version and sessions.** The server serves the MCP revisions that
+have no `initialize` handshake, 2026-07-28 and later
+(`HomelabServer::supported_protocol_versions`: every revision the MCP library
+knows after the last one with `initialize`). It holds no MCP session: the
+transport has no session manager, there is no `Mcp-Session-Id`, and every
+request is served on its own. Each request carries its protocol version,
+`clientInfo` and `clientCapabilities` in its own `_meta`, and the library
+refuses one that omits them. A client of an earlier revision cannot connect:
+it is refused as an unsupported protocol version, with the list of what is
+served. `server/discover` is the discover probe. There is no keep-alive ping
+and no session to end: a long call holds its response stream open, and the
+HTTP SSE keep-alive comment keeps the stream from going silent. The server
+cannot send a client a request, so a gate never waits on a peer: whatever the
+server must ask is returned in the call's result and answered by the client
+retrying the call. Gate selection reads what the client declared in the
+request's `_meta` (`approval::gate::SessionView::of`); a request that declared
+nothing is read as having declared no name and no elicitation. Form
+elicitation counts as declared when `elicitation.form` is present or
+`elicitation` is the empty `{}`; a client that declares `elicitation.url` only
+does not count. This all concerns the admin (operator) path: a grant is never
+asked by a server gate, and for a grant token only the transport is as
+described here.
 
-- **`elicitation`:** one form elicitation from inside the tool call, the
-  server-built summary as its message and one required boolean. Only
-  `accept` with `true` approves; a decline, a cancel, a missing `content` and
-  a timeout (`pending_ttl`) refuse, and a refusal never falls through to
-  another gate. The in-flight keep-alive pings the session while it waits.
-- **`approve_tool`:** the call is held in memory (`approval::pending`) under
-  a random id for `pending_ttl`, bound to the caller and the MCP session,
-  and answers `approval_required` with the id and the summary.
-  `homelab_approve {approval_id, summary}`, flagged
-  `requiresUserInteraction` and listed only in these sessions, is served in
-  `call_tool`: with the summary byte for byte, it removes the entry and
-  replays the held call, which re-resolves its target; the gate it reaches
-  must digest to what was approved (`approval_stale` otherwise). A summary
-  that differs (from the same caller and session) is never accepted:
+- **`elicitation`:** one form, the server-built summary as its message and
+  one required boolean (`approve`). Only `accept` with `true` approves; a
+  decline, a cancel, a missing `content` and `accept` with anything but
+  `true` refuse, and a refusal never falls through to another gate. The gate
+  holds the call in the pending store and the call returns an
+  `InputRequiredResult` whose `inputRequests` is `{"approve": <the form>}`
+  and whose `requestState` is the held call's id. The client retries the same
+  tool with the same arguments plus that `requestState` and
+  `inputResponses.approve` (the `ElicitResult`). The retry takes the held
+  entry once (`approval::pending::PendingStore::take_answered`), only for
+  the caller that was asked and only an entry the elicitation gate held (an
+  `approve_tool` hold is never released this way; it reads as unknown), and requires the same tool
+  name and arguments (`approval_mismatch` otherwise, as for another caller's
+  state). It runs only when the answer is `accept` with `approve: true`;
+  a decline, a cancel or an accept that does not approve is final
+  (`approval_declined`). An unknown, expired or already used state, or one
+  lost to a restart, is `approval_expired`. If what the call would do
+  changed since it was asked, the retry is `approval_stale`. The held
+  entry lives `pending_ttl`; one caller holds at most 64 (`too_many_pending`
+  refuses the next). Nothing waits on the server, so there is no timeout or
+  failure outcome and no fallback to `approve_tool`. The audit row for the
+  asked call says `approval asked (input_required)`, the approved one
+  `approved by elicitation`.
+- **`approve_tool`:** for a client that cannot elicit and is in
+  `honours_flag`. The call is held in memory (`approval::pending`) under
+  a random id for `pending_ttl`, bound to the caller (the OAuth subject and
+  client_id; the static token and the unauthenticated mode each share one
+  caller key) and to this gate: only `homelab_approve` takes it (an
+  elicitation retry cannot, and reads as unknown). It answers `approval_required` with the id and
+  the summary. `homelab_approve {approval_id, summary}`, flagged
+  `requiresUserInteraction` and listed only where the gate is `approve_tool`,
+  is served in `call_tool`: with the summary byte for byte, it removes the
+  entry and replays the held call, which re-resolves its target; the gate it
+  reaches must digest to what was approved (`approval_stale` otherwise). A
+  summary that differs (from the same caller) is never accepted:
   `approval_mismatch` carries the stored summary in its `data` and the call
   stays held, for at most two such answers, so an agent that miscopied a long
   summary can retry with the returned text, which the owner then sees on the
   `homelab_approve` prompt itself; the third discards the call
-  (`approval_stale`). A caller or session mismatch returns no summary and does
-  not count.
+  (`approval_stale`). A caller mismatch returns no summary and does
+  not count. A held call is used once, and a restart loses it
+  (`approval_expired`).
 - **`link`:** the server's own approval page, which needs an OIDC login the
-  server does not implement: a `link` session has no
+  server does not implement: a `link` client has no
   usable gate, and `approval.gate.unavailable` decides its calls by why
   they ask (`dynamic` for a trigger's call, default `allow`; `always` for a
   call of an `always` tool, default `refuse`): `allow` runs them unasked,
@@ -1433,7 +1473,7 @@ so the server serves only the revisions with an `initialize` handshake, up to
   time of writing, `docs/decisions/two-caller-roles.md`; re-check on upgrades),
   so under `approve_tool` or elicitation its asking calls fail; an operator
   client that must run unattended is trusted automation, named `none` by its
-  `client_id`. Its sessions list no `homelab_approve` and no flagged tool. The administration tools need an
+  `client_id`. Its tool list has no `homelab_approve` and no flagged tool. The administration tools need an
   OAuth subject (§6.1), so the grant tools reach a `none` identity only as an
   OAuth client, not as the static token.
 
@@ -1459,16 +1499,17 @@ that the approval covers all of it.
 
 **The flag on `always` tools.** An `always` tool keeps
 `_meta["anthropic/requiresUserInteraction"]: true` and gets no server gate
-when the session gate is `approve_tool`, or `elicitation` chosen by `auto` for
+when the client's gate is `approve_tool`, or `elicitation` chosen by `auto` for
 a name in `honours_flag`: the client asks on the flag, on the same trust basis
 as `homelab_approve`'s, and a server prompt would ask twice. Otherwise
 (another client, or a gate forced to `elicitation`) the flag is not
 advertised and `call_tool` gates the call before the tool runs. A tool whose
 call can find a reason of its own (`approval::HANDLER_GATED`) never carries the
 flag and is gated by its handler, its `always` reason with the rest. The tool list
-is therefore built per session; a reload that changes `approval` sends every
-operator session `notifications/tools/list_changed`
-(`sessions::OperatorSessions`). Every approval asked, approved, declined,
+is therefore built per request, from what the client declared; a reload that
+changes `approval` sends every open
+`subscriptions/listen` request of an operator (at most 64 recorded),
+`notifications/tools/list_changed` (`sessions::OperatorSessions`). Every approval asked, approved, declined,
 expired, mismatched, stale, unavailable or let through with no usable gate is
 an audit row (op `approval`).
 
@@ -1537,6 +1578,7 @@ controller decides:
 - **Who may call.** Only `peer_uid` and root pass the peer check; the `hlctrl`
   key reaches the socket only through the relay, and only from the `from=`
   ranges.
+
 - **What a call may touch.** Every op is checked against the node policy
   (path and dataset allow minus block) and the compiled-in floor (§2.2). An
   admin's absolute path form (`node` alone) also reads outside the roots
@@ -1560,6 +1602,7 @@ controller decides:
   consult no node policy for storage; the admin's project directories come
   from the containers' compose labels. The policy-bound identity ops above
   stay for the write paths (the lifecycles, the file tools' snapshots).
+
 - **Compose content, per caller.** `compose.run`, `compose.build`,
   `compose.oneshot`, `compose.job_start` and `compose.config` check the rendered project: every host
   path it hands a container, and what each service sets that widens the
@@ -1726,7 +1769,7 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
     `op service-account` CLI has no list or revoke command), and the activity
     log that would attribute reads to it is a Business-tier feature (1Password's
     behaviour as verified at the time of writing; re-check it).
-  - Approval is server-decided but, in a session whose gate is the client's
+  - Approval is server-decided but, for a client whose gate is the client's
     own flag (§6.2), client-enforced: an admin caller holding the bearer token and
     declaring itself a flag-honouring client (`clientInfo.name` is
     self-declared) can drive the `always` tools unasked. Mapping its OAuth
@@ -1834,6 +1877,7 @@ node it meant to reach.
 - Entries live in `homelab-state/changes/` (§11): **file-per-entry**, YAML
   frontmatter (`date`, `summary`, optional `nodes`/`tags`/`issues`), optional
   body. No monolithic `CHANGELOG.md`.
+
 - `changelog_add` validates and normalises the entry before writing (logic lives
   in `hlctrl-core`, shared by the CLI and the MCP), then **direct-pushes** it to
   the changelog branch (`HL_CHANGELOG_BRANCH`, default `master`) — append-only
@@ -1844,6 +1888,7 @@ node it meant to reach.
   rejection surfaces to the caller as a schema
   error (distinguished from a retryable non-fast-forward). The landing passes
   the write guard of §11 and may add a file under `changes/` and nothing else.
+
 - **Validation has two axes, handled differently on purpose** (`changelog::validate`
   and `changelog::mdfix`):
   - **Frontmatter schema** — date format, summary presence, node names against
@@ -1860,6 +1905,7 @@ node it meant to reach.
   summary without complaint. It can only repair markdown structure. Conversely
   the schema validator has no opinion on formatting. Neither tool can cover the
   other's axis.
+
 - Auto-fix is applied **before** the filename's content hash is computed, so the
   stored name always derives from the bytes actually written, and the fixed
   content is re-parsed and compared field-by-field before landing: auto-fix may
@@ -1868,9 +1914,11 @@ node it meant to reach.
   kept as insurance — enabling it would reorder frontmatter keys away from the
   fixed order `date, summary, nodes, tags, issues`, which every stored entry uses. The `rumdl` dependency is pinned to an exact version for the
   same reason: its fix behaviour defines the bytes we store.
+
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
   entry differs from what it sent.
+
 - **Landing is an out-of-tree direct push to `master`.** Entries are
   file-per-entry and purely additive, so concurrent writers never conflict on
   content. The commit is assembled from git objects and a scratch index and
@@ -1891,11 +1939,13 @@ node it meant to reach.
   pre-receive hook rejection is permanent and surfaces as a schema error; there
   is nothing local to roll back, and the unreferenced objects are reaped by
   `git gc`.
+
 - **User-visible consequence: a landed entry is on the remote, not in the local
   checkout.** It appears there when that clone next pulls — via the push-webhook
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
+
 - **Search ranks in a wiki and reads the entry from the clone**
   (`changelog::search`, `homelab_changelog_search`, `hlctrl changelog search`).
   Substring matching on `summary` is what `changelog_list` offers; a topic
@@ -1929,6 +1979,7 @@ node it meant to reach.
   decides which failures degrade is `degrade_reason`). The answer is marked
   `degraded` and its hits carry no `score`; every other wiki failure stays an
   error. Both callers get it, and the grant check is the same.
+
 - **Which changes write an entry** (`changelog::log_change`, `log_compose`,
   `log_lifecycle`; both callers, both edges). A tool writes one entry for a
   call under its `reason`, tagged `[area, op]`, unless the call asks for none
@@ -1948,11 +1999,13 @@ node it meant to reach.
   the audit log is kept only with a state directory and is pruned by age and
   row count, so the changelog is the long-lived record (TOOLS.md
   §Conventions, *The automatic changelog entry*).
+
 - **Compose entries carry the run's outcome** as their body
   (`hlctrl_compose::outcome::changelog_body`, on both edges): the project and
   node, the services the run was limited to, and each container's closed
   action value and the state the node reports afterwards; never compose's
   output or its own words.
+
 - **Pruning is the admin's, on the CLI only** (`changelog::prune`, `hlctrl
   changelog prune`). It removes *auto entries* in bulk: tags exactly
   `[area, op]` for a pair a tool writes (`changelog::AUTO_OPS`) and no issue,
@@ -1967,8 +2020,10 @@ node it meant to reach.
   or grant can delete history, and the server never deletes an entry. Git
   history keeps every removed file (`git revert` restores them); the
   repository does not shrink.
+
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
+
 - The changelog is controller-local: it is written after a helper session
   closes and never touches a node. A search likewise asks no node; its one
   outbound request goes to the wiki.
@@ -2014,7 +2069,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` or `homelab_docker_copy_in` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the client's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a client with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. For a client that asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` or `homelab_docker_copy_in` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval (unless the client's gate is `none`). Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

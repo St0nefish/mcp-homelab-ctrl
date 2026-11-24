@@ -130,9 +130,8 @@ fn test_compose_restart_e2e() {
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
 
-    // MCP initialize — obtain session ID.
-    let session_id = client.initialize();
-    eprintln!("[test] session_id: {session_id}");
+    // MCP discover: the revision served has no handshake or session.
+    client.discover();
 
     // Step 3: call homelab_compose restart.
     let response = client.call_tool(
@@ -143,7 +142,6 @@ fn test_compose_restart_e2e() {
             "operation": "restart",
             "reason": "integration test restart"
         }),
-        &session_id,
     );
 
     eprintln!("[test] tool response: {response:#}");
@@ -280,8 +278,7 @@ fn test_compose_up_e2e() {
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
 
-    let session_id = client.initialize();
-    eprintln!("[test] session_id: {session_id}");
+    client.discover();
 
     // Step 3: call homelab_compose up.
     let response = client.call_tool(
@@ -292,7 +289,6 @@ fn test_compose_up_e2e() {
             "operation": "up",
             "reason": "integration test up"
         }),
-        &session_id,
     );
 
     eprintln!("[test] tool response: {response:#}");
@@ -372,8 +368,7 @@ fn test_compose_down_e2e() {
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
 
-    let session_id = client.initialize();
-    eprintln!("[test] session_id: {session_id}");
+    client.discover();
 
     // Step 3: call homelab_compose_remove with operation `down`. It is
     // apart from `homelab_compose` so it can carry `requiresUserInteraction`
@@ -387,7 +382,6 @@ fn test_compose_down_e2e() {
             "operation": "down",
             "reason": "integration test down"
         }),
-        &session_id,
     );
 
     eprintln!("[test] tool response: {response:#}");
@@ -471,8 +465,7 @@ fn test_compose_stop_e2e() {
     let server = start_server_for_vm(&tmp, vm, NODE_NAME, DOCKER_ROOT);
     let client = McpClient::new(&server.base_url);
 
-    let session_id = client.initialize();
-    eprintln!("[test] session_id: {session_id}");
+    client.discover();
 
     // Step 3: call homelab_compose stop.
     let response = client.call_tool(
@@ -483,7 +476,6 @@ fn test_compose_stop_e2e() {
             "operation": "stop",
             "reason": "integration test stop"
         }),
-        &session_id,
     );
 
     eprintln!("[test] tool response: {response:#}");

@@ -1,5 +1,5 @@
 //! Approval for admin calls: the server decides that a call needs the
-//! human, and asks through the session's gate.
+//! human, and asks through the client's gate.
 //!
 //! - **Who:** admin (operator) principals only. A grant's call never
 //!   prompts: tenants are refused by authz and the helper instead, and keep
@@ -35,21 +35,20 @@
 //!   `approval_unavailable`. The defaults are `dynamic: allow` and
 //!   `always: refuse`, so an irreversible `always` tool never runs unasked
 //!   unless the file says so.
-//! - **Gates:** [`gate::select`]. `elicitation` asks inside the call
-//!   ([`elicit`]); `approve_tool` holds the call ([`pending`]) and answers
+//! - **Gates:** [`gate::select`]. The server holds no session and cannot
+//!   send the client a request, so a gate that asks holds the call
+//!   ([`pending`]). `elicitation` returns the ask as an `InputRequiredResult`
+//!   the client retries with the answer ([`elicit`]); `approve_tool` answers
 //!   `approval_required`, and `homelab_approve {approval_id, summary}`
-//!   (flagged, listed only in sessions that can use `approve_tool`) replays
-//!   it once its summary matches; `link` is not served yet, so a `link`
-//!   session has no usable gate. A refusal never falls through to another
-//!   gate. Where `auto` chose elicitation for a client in `honours_flag`,
-//!   each ask chooses between the two (D20, [`gate::Selected::for_summary`]):
+//!   (flagged, listed only where the gate is `approve_tool`) replays it once
+//!   its summary matches; `link` is not served yet, so a `link` client has no
+//!   usable gate. A refusal never falls through to another gate. Where
+//!   `auto` chose elicitation for a client in `honours_flag`, each ask
+//!   chooses between the two (D20, [`gate::Selected::for_summary`]):
 //!   elicitation when the whole summary fits the client's dialog, else
-//!   `approve_tool`. A forced gate stays forced. An elicitation that times
-//!   out or fails is not the human's refusal: in a session that lists
-//!   `homelab_approve` the call is held for it, as `approve_tool` holds it,
-//!   and answers `approval_required`. An explicit decline, cancel or
-//!   `not_approved` stays final, and so is a timeout or a failure in a
-//!   session that lists no `homelab_approve`.
+//!   `approve_tool`. A forced gate stays forced. A hold is taken only
+//!   through the gate that made it. An explicit decline, cancel or
+//!   `not_approved` is final.
 //! - **Summary mismatch:** a `homelab_approve` whose summary differs
 //!   answers `approval_mismatch` with the stored summary in its data, and
 //!   the call stays held for [`pending::MAX_MISMATCHES`] such answers; the
@@ -67,7 +66,9 @@
 //! - **Replay:** the replayed call runs again from the top (it re-resolves
 //!   its target) inside [`CallCtx::pre_approved`]; the gate it reaches must
 //!   ask exactly what was approved ([`ApprovalRequest::digest`]), else
-//!   `approval_stale`.
+//!   `approval_stale`. An elicitation's retry is the same: its `requestState`
+//!   is the held call's id, taken once for the caller that was asked and only
+//!   for the same tool and arguments ([`crate::HomelabServer::take_answered`]).
 //! - **Audit:** a row per approval asked, approved, declined, expired,
 //!   stale, mismatched, unavailable, let through with no gate
 //!   (`no_gate_available`) or approved upstream (`approved_upstream`, gate
@@ -87,7 +88,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hlctrl_core::HlError;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, InputRequiredResult};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -454,11 +455,14 @@ impl ApprovalRequest {
 /// The label of a target that is the call's arguments as given.
 const ARGUMENTS: &str = "Arguments";
 
-/// The approval a replayed call runs under: the held call's id and digest.
+/// The approval a replayed call runs under: the held call's id and digest,
+/// and the gate that asked (`approve_tool` for `homelab_approve`,
+/// `elicitation` for a 2026-07-28 retry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreApproved {
     pub approval_id: String,
     pub digest: String,
+    pub gate: GateKind,
 }
 
 /// A call that ran unasked because no gate could ask in its session
@@ -498,41 +502,68 @@ struct CallState {
     /// The replay's approval was spent on an ask of this call.
     pre_spent: bool,
     unasked: Option<Unasked>,
+    /// The ask a 2026-07-28 call returns in place of its result: its gate
+    /// held the call and unwound the handler.
+    input_required: Option<InputRequiredResult>,
 }
 
 /// The call being served, as the gates need it.
 pub struct CallCtx {
-    /// Asks the session's human (elicitation).
-    pub asker: Arc<dyn elicit::Asker>,
-    /// The `Mcp-Session-Id`.
-    pub session: Option<String>,
     pub view: SessionView,
-    /// The call as received, held by `approve_tool`.
+    /// The call as received, held by the gate that asks.
     pub request: CallToolRequestParams,
     pub pre_approved: Option<PreApproved>,
     /// How many gathering scopes ([`deferring`]) are open: a gate point
     /// inside one gathers its reasons instead of asking.
     gathering: AtomicUsize,
     state: Mutex<CallState>,
+    /// Test hook: the answers the human gives, in turn, to the asks of this
+    /// call. An ask is held as in service, and the answer is then taken in
+    /// place as a retry's is ([`HomelabServer::take_answered`]), so a test
+    /// can run an approved or declined call in one handler run.
+    #[cfg(test)]
+    scripted: Mutex<std::collections::VecDeque<elicit::Answer>>,
+    /// Test hook: the summaries of the elicitation asks of this call.
+    #[cfg(test)]
+    asked: Mutex<Vec<String>>,
 }
 
 impl CallCtx {
     pub fn new(
-        asker: Arc<dyn elicit::Asker>,
-        session: Option<String>,
         view: SessionView,
         request: CallToolRequestParams,
         pre_approved: Option<PreApproved>,
     ) -> Self {
         Self {
-            asker,
-            session,
             view,
             request,
             pre_approved,
             gathering: AtomicUsize::new(0),
             state: Mutex::new(CallState::default()),
+            #[cfg(test)]
+            scripted: Mutex::default(),
+            #[cfg(test)]
+            asked: Mutex::default(),
         }
+    }
+
+    /// Test hook: the human answers the asks of this call with `answers`.
+    #[cfg(test)]
+    pub fn answering(self, answers: &[elicit::Answer]) -> Self {
+        *self.scripted.lock().unwrap() = answers.iter().copied().collect();
+        self
+    }
+
+    /// Test hook: the summaries of the elicitation asks of this call.
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// The ask the call's gate returned in place of running, if it did: the
+    /// `InputRequiredResult` to answer the request with.
+    pub fn take_input_required(&self) -> Option<InputRequiredResult> {
+        self.state().input_required.take()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, CallState> {
@@ -562,6 +593,20 @@ impl CallCtx {
             .as_ref()
             .map(ApprovalRequest::reason_kinds)
             .unwrap_or_default()
+    }
+}
+
+/// The `ElicitResult` of a test hook's scripted `answer`.
+#[cfg(test)]
+fn answer_json(answer: elicit::Answer) -> Value {
+    use elicit::Answer::*;
+    match answer {
+        Approved => json!({"action": "accept", "content": {"approve": true}}),
+        NotApproved => json!({"action": "accept", "content": {"approve": false}}),
+        Declined => json!({"action": "decline"}),
+        Cancelled => json!({"action": "cancel"}),
+        NoContent => json!({"action": "accept"}),
+        Failed => json!({"action": "unknown-action"}),
     }
 }
 
@@ -719,6 +764,9 @@ fn audit_target(
 /// What a gate hands the hold of a call waiting for `homelab_approve`: the
 /// ask it is holding, and what the audit row says made it be held.
 struct HeldFor<'a> {
+    /// The gate that asks: `approve_tool`, or `elicitation` for a call that
+    /// returns its ask to a 2026-07-28 client.
+    gate: GateKind,
     summary: String,
     digest: &'a str,
     kinds: &'a [&'static str],
@@ -815,12 +863,12 @@ impl crate::HomelabServer {
                     &req.reason_kinds(),
                 ),
                 false,
-                "unavailable (no_session)".to_string(),
+                "unavailable (no_call)".to_string(),
             )
             .await;
             return Err(HlError::ApprovalUnavailable {
-                reason: "no_session",
-                message: "this call needs approval and was not made in an MCP session that \
+                reason: "no_call",
+                message: "this call needs approval and was not made in an MCP tool call that \
                           can be asked"
                     .to_string(),
                 config: None,
@@ -862,11 +910,11 @@ impl crate::HomelabServer {
         Ok(out)
     }
 
-    /// Hold the call for `homelab_approve` and build the `approval_required`
-    /// to answer with: the `approve_tool` gate's own hold, which an
-    /// elicitation that went unanswered falls back to in a session that
-    /// lists the tool. The held record is the same either way: bound to this
-    /// caller and MCP session, used once, expiring after `ttl`.
+    /// Hold the call and build the `approval_required` to answer with: the
+    /// `approve_tool` gate's hold (run by `homelab_approve`) or the
+    /// elicitation gate's (run by the retry that carries the answer, which
+    /// also returns the ask). Either way the held record is bound to this
+    /// caller and the gate that made it, used once, expiring after `ttl`.
     async fn hold_for_approve_tool(
         &self,
         principal: &Principal,
@@ -877,7 +925,7 @@ impl crate::HomelabServer {
         let (held, expired) = self.pending.hold(pending::Hold {
             request: ctx.request.clone(),
             caller: caller_key(principal),
-            session: ctx.session.clone(),
+            gate: ask.gate,
             digest: ask.digest.to_string(),
             summary: ask.summary.clone(),
             tool: req.tool.clone(),
@@ -888,7 +936,7 @@ impl crate::HomelabServer {
         let target = |id: Option<&str>| {
             audit_target(
                 id,
-                Some(GateKind::ApproveTool),
+                Some(ask.gate),
                 &req.tool,
                 &req.op,
                 ask.digest,
@@ -905,10 +953,17 @@ impl crate::HomelabServer {
                     ask.reason.to_string(),
                 )
                 .await;
+                // A 2026-07-28 call answers with the ask itself: the client
+                // retries it with the human's answer, the held id its
+                // `requestState`. The error unwinds the handler before it
+                // acts and is never shown.
+                if ask.gate == GateKind::Elicitation {
+                    ctx.state().input_required = Some(elicit::input_required(&ask.summary, &p.id));
+                }
                 HlError::ApprovalRequired {
                     approval_id: p.id,
                     summary: ask.summary,
-                    gate: GateKind::ApproveTool.as_str(),
+                    gate: ask.gate.as_str(),
                     url: None,
                 }
             }
@@ -925,7 +980,7 @@ impl crate::HomelabServer {
                     reason: "too_many_pending",
                     message: format!(
                         "this caller already holds {} calls waiting for approval; \
-                         approve them or let them expire",
+                         answer them or let them expire (they last pending_ttl)",
                         pending::MAX_PER_CALLER
                     ),
                     config: None,
@@ -1014,7 +1069,7 @@ impl crate::HomelabServer {
         if let Some(pre) = &ctx.pre_approved {
             let target = audit_target(
                 Some(&pre.approval_id),
-                Some(GateKind::ApproveTool),
+                Some(pre.gate),
                 &req.tool,
                 &req.op,
                 &digest,
@@ -1033,118 +1088,108 @@ impl crate::HomelabServer {
                     .to_string(),
             });
         }
-        let gate_kind = match selected.usable(principal.client_id(), has_sub(principal)) {
-            Ok(g) => g,
-            Err(u) => {
-                let (setting, key) = cfg
-                    .gate
-                    .unavailable
-                    .for_call(req.reasons.contains(&Reason::AlwaysTool));
-                let allow = setting == config::UnavailableGate::Allow;
-                self.audit_approval(
-                    principal,
-                    &req.tool,
-                    audit_target(
-                        None,
-                        Some(selected.kind),
+        let gate_kind =
+            match selected.usable_by(principal.client_id(), has_sub(principal), &ctx.view) {
+                Ok(g) => g,
+                Err(u) => {
+                    let (setting, key) = cfg
+                        .gate
+                        .unavailable
+                        .for_call(req.reasons.contains(&Reason::AlwaysTool));
+                    let allow = setting == config::UnavailableGate::Allow;
+                    self.audit_approval(
+                        principal,
                         &req.tool,
-                        &req.op,
-                        &digest,
-                        &kinds,
-                    ),
-                    allow,
-                    if allow {
-                        format!("no_gate_available ({})", u.reason)
-                    } else {
-                        format!("unavailable ({})", u.reason)
-                    },
-                )
-                .await;
-                if !allow {
-                    return Err(HlError::ApprovalUnavailable {
-                        reason: u.reason,
-                        message: format!(
-                            "{}; or set {key} to allow, to run such calls unasked",
-                            u.message
+                        audit_target(
+                            None,
+                            Some(selected.kind),
+                            &req.tool,
+                            &req.op,
+                            &digest,
+                            &kinds,
                         ),
-                        config: u.config,
-                    });
-                }
-                let mut st = ctx.state();
-                let unasked = st.unasked.get_or_insert(Unasked {
-                    why: u.reason,
-                    key,
-                    reasons: Vec::new(),
-                });
-                for k in &kinds {
-                    if !unasked.reasons.contains(k) {
-                        unasked.reasons.push(k);
+                        allow,
+                        if allow {
+                            format!("no_gate_available ({})", u.reason)
+                        } else {
+                            format!("unavailable ({})", u.reason)
+                        },
+                    )
+                    .await;
+                    if !allow {
+                        return Err(HlError::ApprovalUnavailable {
+                            reason: u.reason,
+                            message: format!(
+                                "{}; or set {key} to allow, to run such calls unasked",
+                                u.message
+                            ),
+                            config: u.config,
+                        });
                     }
+                    let mut st = ctx.state();
+                    let unasked = st.unasked.get_or_insert(Unasked {
+                        why: u.reason,
+                        key,
+                        reasons: Vec::new(),
+                    });
+                    for k in &kinds {
+                        if !unasked.reasons.contains(k) {
+                            unasked.reasons.push(k);
+                        }
+                    }
+                    st.covered.extend(req.reasons);
+                    return Ok(());
                 }
-                st.covered.extend(req.reasons);
-                return Ok(());
-            }
-        };
+            };
         let summary = summary::build(&req);
         // D20: a session that can use both gates asks a summary the
         // elicitation dialog cannot show whole through approve_tool.
         let gate_kind = selected.for_summary(gate_kind, &summary, cfg.gate.elicitation_max_lines);
         let ttl = cfg.gate.pending_ttl.duration();
         match gate_kind {
+            // The server cannot ask the client: hold the call, return the
+            // form as the call's result, and let the retry that carries the
+            // answer run it (`take_answered`).
             GateKind::Elicitation => {
-                let answer = ctx.asker.ask(&summary, ttl).await;
-                // An ask that went unanswered, or could not be sent, is not
-                // the human's refusal. Where the session lists
-                // `homelab_approve` the call is held for it, exactly as the
-                // `approve_tool` gate holds it, and the admin answers through
-                // that tool. An explicit decline, cancel or `not_approved`
-                // stays final in every session, and so is a timeout or a
-                // failure where the session lists no `homelab_approve`.
-                if matches!(answer, elicit::Answer::Timeout | elicit::Answer::Failed)
-                    && selected.offers_approve_tool()
+                #[cfg(test)]
+                ctx.asked.lock().unwrap().push(summary.clone());
+                let held = self
+                    .hold_for_approve_tool(
+                        principal,
+                        ctx,
+                        &req,
+                        HeldFor {
+                            gate: GateKind::Elicitation,
+                            summary,
+                            digest: &digest,
+                            kinds: &kinds,
+                            ttl,
+                            reason: "approval asked (input_required)",
+                        },
+                    )
+                    .await;
+                #[cfg(test)]
+                let answer = ctx.scripted.lock().unwrap().pop_front();
+                #[cfg(test)]
+                if let HlError::ApprovalRequired { approval_id, .. } = &held
+                    && let Some(answer) = answer
                 {
-                    let reason = format!(
-                        "{} by elicitation; held for homelab_approve",
-                        answer.as_str()
-                    );
-                    return Err(self
-                        .hold_for_approve_tool(
-                            principal,
-                            ctx,
-                            &req,
-                            HeldFor {
-                                summary,
-                                digest: &digest,
-                                kinds: &kinds,
-                                ttl,
-                                reason: &reason,
-                            },
-                        )
-                        .await);
-                }
-                let approved = answer == elicit::Answer::Approved;
-                let reason = if approved {
-                    "approved by elicitation".to_string()
-                } else {
-                    format!("{} by elicitation", answer.as_str())
-                };
-                self.audit_approval(
-                    principal,
-                    &req.tool,
-                    audit_target(None, Some(gate_kind), &req.tool, &req.op, &digest, &kinds),
-                    approved,
-                    reason,
-                )
-                .await;
-                if approved {
+                    // The human answers at once, as a retry carrying the
+                    // answer does: the held call is taken as the server
+                    // takes one, and the call goes on in place.
+                    ctx.state().input_required = None;
+                    let retry = ctx
+                        .request
+                        .clone()
+                        .with_request_state(approval_id.clone())
+                        .with_input_responses(
+                            [(elicit::INPUT_KEY.to_string(), answer_json(answer))].into(),
+                        );
+                    self.take_answered(principal, &retry).await?;
                     covered(ctx, req);
-                    Ok(())
-                } else {
-                    Err(HlError::ApprovalDeclined {
-                        gate: GateKind::Elicitation.as_str(),
-                        answer: answer.as_str(),
-                    })
+                    return Ok(());
                 }
+                Err(held)
             }
             GateKind::ApproveTool => Err(self
                 .hold_for_approve_tool(
@@ -1152,6 +1197,7 @@ impl crate::HomelabServer {
                     ctx,
                     &req,
                     HeldFor {
+                        gate: GateKind::ApproveTool,
                         summary,
                         digest: &digest,
                         kinds: &kinds,
@@ -1515,9 +1561,9 @@ impl crate::HomelabServer {
         }
         let Some(tool) = current_tool() else {
             return Err(HlError::ApprovalUnavailable {
-                reason: "no_session",
+                reason: "no_call",
                 message: format!(
-                    "{what}: this call needs approval and was not made in an MCP session that \
+                    "{what}: this call needs approval and was not made in an MCP tool call that \
                      can be asked"
                 ),
                 config: None,
@@ -1571,10 +1617,10 @@ impl crate::HomelabServer {
         }
         let Some(tool) = current_tool() else {
             return Err(HlError::ApprovalUnavailable {
-                reason: "no_session",
+                reason: "no_call",
                 message: format!(
                     "{op} of a path no fs.allow_paths entry covers needs approval and was not \
-                     made in an MCP session that can be asked"
+                     made in an MCP tool call that can be asked"
                 ),
                 config: None,
             });
@@ -1918,7 +1964,7 @@ impl crate::HomelabServer {
         for p in expired {
             let target = audit_target(
                 Some(&p.id),
-                Some(GateKind::ApproveTool),
+                Some(p.gate),
                 &p.tool,
                 "",
                 &p.digest,
@@ -1930,12 +1976,11 @@ impl crate::HomelabServer {
     }
 
     /// `homelab_approve`: take the held call its arguments name, for this
-    /// caller and session; the call to replay and the approval it runs
-    /// under, or the envelope to answer.
+    /// caller; the call to replay and the approval it runs under, or the
+    /// envelope to answer.
     pub(crate) async fn take_approved(
         &self,
         principal: &Principal,
-        session: Option<&str>,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<(CallToolRequestParams, PreApproved), HlError> {
         let arg = |k: &str| {
@@ -1958,9 +2003,7 @@ impl crate::HomelabServer {
                 message: format!("homelab_approve takes no argument {extra:?}"),
             });
         }
-        let (taken, expired) = self
-            .pending
-            .take(&id, &caller_key(principal), session, &summary);
+        let (taken, expired) = self.pending.take(&id, &caller_key(principal), &summary);
         self.audit_expired(principal, expired).await;
         let gone = || HlError::ApprovalExpired {
             message: "no call is held under this approval_id: it expired, was already run, or \
@@ -1989,6 +2032,7 @@ impl crate::HomelabServer {
                     PreApproved {
                         approval_id: p.id,
                         digest: p.digest,
+                        gate: GateKind::ApproveTool,
                     },
                 ))
             }
@@ -2009,7 +2053,7 @@ impl crate::HomelabServer {
                 Err(HlError::ApprovalMismatch {
                     message: format!(
                         "{why}; pass data.approval_id and data.summary of the approval_required \
-                         answer exactly, from the session that made the call"
+                         answer exactly, as the caller that made the call"
                     ),
                     retry: None,
                 })
@@ -2065,6 +2109,105 @@ impl crate::HomelabServer {
                 })
             }
         }
+    }
+
+    /// The retry of a 2026-07-28 call that returned its ask: `request`
+    /// carries the held call's id as its `requestState` and the human's
+    /// answer. The held call is taken once, for the caller that was asked,
+    /// and must be the call being retried (its tool and arguments). The
+    /// approval it runs under when the human approved; the envelope to
+    /// answer otherwise (an answer that is not an approval is final).
+    pub(crate) async fn take_answered(
+        &self,
+        principal: &Principal,
+        request: &CallToolRequestParams,
+    ) -> Result<PreApproved, HlError> {
+        let Some(id) = request.request_state.as_deref() else {
+            return Err(HlError::InvalidInput {
+                message: "the retry carries no requestState".to_string(),
+            });
+        };
+        let answer = elicit::answer_of(request.input_responses.as_ref());
+        let (taken, expired) = self.pending.take_answered(id, &caller_key(principal));
+        self.audit_expired(principal, expired).await;
+        let gone = || HlError::ApprovalExpired {
+            message: "no ask is held under this requestState: it expired, was already answered, \
+                      or the server restarted. Redo the call to be asked again"
+                .to_string(),
+        };
+        let p = match taken {
+            Ok(p) => p,
+            Err(pending::TakeError::Expired(p)) => {
+                self.audit_expired(principal, vec![*p]).await;
+                return Err(gone());
+            }
+            Err(pending::TakeError::Mismatch(why)) => {
+                self.audit_approval(
+                    principal,
+                    &request.name,
+                    json!({"approval_id": id, "gate": "elicitation"}),
+                    false,
+                    format!("mismatch: {why}"),
+                )
+                .await;
+                return Err(HlError::ApprovalMismatch {
+                    message: format!("{why}; nothing ran. Redo the call to be asked again"),
+                    retry: None,
+                });
+            }
+            // `take_answered` returns no other.
+            Err(_) => return Err(gone()),
+        };
+        let target = audit_target(
+            Some(&p.id),
+            Some(GateKind::Elicitation),
+            &p.tool,
+            "",
+            &p.digest,
+            &p.reasons,
+        );
+        // The human approved the call that was asked about, not another
+        // one the retry names.
+        if p.request.name != request.name || p.request.arguments != request.arguments {
+            self.audit_approval(
+                principal,
+                &p.tool,
+                target,
+                false,
+                "mismatch: the retry is not the call that was asked about".to_string(),
+            )
+            .await;
+            return Err(HlError::ApprovalMismatch {
+                message: "the retry is not the call that was asked about, so nothing ran. \
+                          Redo the call to be asked again"
+                    .to_string(),
+                retry: None,
+            });
+        }
+        let approved = answer == elicit::Answer::Approved;
+        self.audit_approval(
+            principal,
+            &p.tool,
+            target,
+            approved,
+            if approved {
+                "approved by elicitation".to_string()
+            } else {
+                format!("{} by elicitation", answer.as_str())
+            },
+        )
+        .await;
+        if !approved {
+            return Err(HlError::ApprovalDeclined {
+                gate: GateKind::Elicitation.as_str(),
+                answer: answer.as_str(),
+            });
+        }
+        Ok(PreApproved {
+            approval_id: p.id,
+            digest: p.digest,
+            gate: GateKind::Elicitation,
+        })
     }
 }
 
