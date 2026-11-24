@@ -31,6 +31,17 @@ binds. There are two callers:
 A tenant's allowance is resolved by the server from the grant's own fields and the
 server's `shared` set (`server.yaml`); the owner changes both.
 
+**Trusted mode (tenant only).** The owner can put a dev/test project in trusted mode
+(`server.yaml` `trusted_projects`, optionally until a time); a grant cannot. A refusal on
+such a project says `trusted mode: on` in `data.allowance.text`. It admits one more thing
+inside the project's own tree: a mount of the project directory itself, when the project
+has no `secrets/` (rule `trusted`; read-only, since a writable one covers the compose
+files). Everything else is as without it: every path inside the project's directory that
+is not a `secrets/` is already the project's own, and every floor and secret check, every
+path outside the project and every item that names no path (`privileged`, capabilities,
+devices, groups, host namespaces, `security_opt`, networks, volumes) still needs the
+grant's allowance or the baseline. An admin is not affected.
+
 ## principles
 
 - A **service** is a compose project name. `homelab_which` resolves it to a node and a
@@ -178,7 +189,7 @@ Everything else is **out of the project's scope**:
 
 | You wrote | Rule | Admin | Tenant |
 |---|---|---|---|
-| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). |
+| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). In a trusted project, the directory itself is admitted read-only when the project has no `secrets/` (`trusted`). |
 | `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and neither an allowance nor the baseline lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
 | A host pool or parent directory that contains any project's `secrets/` (a sibling or sub-project directory that has one included; one that has none may be mounted) | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |

@@ -915,6 +915,10 @@ pub fn check_with(
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
             let proxy = hp.service.as_deref().and_then(|s| proxies.get(s));
             let j = judge(scope, (i, hp), paths, &resolved, proxy, fs);
+            let own_tree = j
+                .resolved
+                .as_ref()
+                .is_some_and(|(lex, real)| in_own_tree(scope, lex, real, fs));
             Judged::with_trail(
                 hp.service.clone(),
                 hp.kind,
@@ -925,10 +929,27 @@ pub fn check_with(
                 Origin::Bind {
                     hp: hp.clone(),
                     resolved: j.resolved,
+                    own_tree,
                 },
             )
         })
         .collect()
+}
+
+/// Whether a path (as written `lex`, real `real`) lies in the project's own
+/// directory tree as a trusted project's tenant is admitted it: both
+/// strictly beneath the project directory (what rule 7 calls
+/// `project_local`), or both the directory itself when it holds no
+/// `secrets/` directory (one that cannot be inspected counts as holding one).
+/// What a mount of the directory would carry with it is still judged by
+/// every other rule: another project's `secrets/` beneath it
+/// (`floor:secret_dir`), the files compose reads (rule 8).
+fn in_own_tree(scope: &Scope<'_>, lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
+    let beneath = |p: &NormPath| strictly_beneath(p, scope.dir);
+    if beneath(lex) && beneath(real) {
+        return true;
+    }
+    lex == scope.dir && real == scope.dir && matches!(fs.has_secrets_dir(scope.dir), Ok(false))
 }
 
 /// The `bind_denied` error (§4.5): every violation, each named in the

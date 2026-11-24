@@ -376,6 +376,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -931,6 +934,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -1358,6 +1364,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -1708,6 +1717,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -2011,6 +2023,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -2387,6 +2402,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -2759,6 +2777,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -3076,6 +3097,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -3369,6 +3393,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -3625,6 +3652,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -5320,6 +5350,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -7006,6 +7039,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -8236,6 +8272,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -9460,6 +9499,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -9914,6 +9956,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -11754,6 +11799,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -12037,6 +12085,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -12363,6 +12414,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -12815,6 +12869,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -13094,6 +13151,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -13353,6 +13413,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -13710,6 +13773,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -14137,6 +14203,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -14479,6 +14548,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -14887,6 +14959,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -15229,6 +15304,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -15637,6 +15715,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -16083,6 +16164,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -16382,6 +16466,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -16658,6 +16745,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -16941,6 +17031,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -17340,6 +17433,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -17805,6 +17901,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -18070,6 +18169,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -18315,6 +18417,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -18740,6 +18845,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -19048,6 +19156,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -19292,6 +19403,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -19608,6 +19722,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -20017,6 +20134,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -20385,6 +20505,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -20789,6 +20912,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -21305,6 +21431,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -21830,6 +21959,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -22822,6 +22954,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -23075,6 +23210,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -23343,6 +23481,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -23664,6 +23805,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -24609,6 +24753,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -25042,6 +25189,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -25434,6 +25584,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -25679,6 +25832,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -25966,6 +26122,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -26428,6 +26587,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -26830,6 +26992,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -27196,6 +27361,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -27545,6 +27713,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -28189,6 +28360,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -28528,6 +28702,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -28783,6 +28960,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -29048,6 +29228,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -29293,6 +29476,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -29674,6 +29860,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -29954,6 +30143,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -30452,6 +30644,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -30687,6 +30882,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -30926,6 +31124,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -31185,6 +31386,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -31470,6 +31674,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -31725,6 +31932,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -31976,6 +32186,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -32253,6 +32466,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -32497,6 +32713,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },
@@ -32842,6 +33061,9 @@
                           },
                           "exec_privileged": {
                             "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
                           }
                         },
                         "type": "object"
@@ -33073,6 +33295,9 @@
                             "type": "array"
                           },
                           "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
                             "type": "boolean"
                           }
                         },

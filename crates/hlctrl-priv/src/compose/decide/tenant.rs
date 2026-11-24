@@ -39,8 +39,16 @@
 //!   items whatever image the service runs: no rule here reads the image
 //!   (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
+//! - a trusted project's tenant (the allowance's `trusted`, which only the
+//!   owner sets, in the controller's `server.yaml`) is also admitted a host
+//!   path of the project's own directory tree that only its place kept out
+//!   ([`trusted_rule`]; the tree is [`Origin::Bind`]'s `own_tree`). Nothing
+//!   else changes for it: every floor and secret check above holds, and an
+//!   item that names no path (a capability, a device, a network) still needs
+//!   its allowance field.
+//!
 //! What the allowance admits reports `allowance:<field>`; what the baseline
-//! admits, `baseline`.
+//! admits, `baseline`; what the trusted mode admits, `trusted`.
 //!
 //! A refused finding carries its [`Lift`]: what, if anything, would lift
 //! it for this tenant (the `lift` of its `bind_denied` violation).
@@ -65,6 +73,25 @@ use super::{Decided, Lift, Refused, Verdict};
 
 /// The rule a baseline item reports.
 pub const BASELINE: &str = "baseline";
+
+/// The rule a path the trusted mode admits reports.
+pub const TRUSTED: &str = "trusted";
+
+/// The rules the trusted mode lifts on a host path of the project's own
+/// tree: those that refuse it for where it lies alone. That is a mount of
+/// the project directory itself (`floor:project_dir`, and the `not_allowed`
+/// rule 7 ends it at, as it is not strictly beneath the directory), and
+/// another project's directory or file (`floor:other_project`), should the
+/// judge ever place one inside this project's directory. Every other rule
+/// holds: the secret checks, a writable mount over a file compose reads or
+/// above another mount's source, the floor paths, `Strict` and `Keep`
+/// findings.
+fn trusted_rule(rule: &BindRule) -> bool {
+    matches!(
+        rule,
+        BindRule::Fixed(Fixed::ProjectDir | Fixed::OtherProject | Fixed::NotAllowed)
+    )
+}
 
 /// Every entry decided for `t`. `rest` holds no entry a `Keep` finding
 /// stands on.
@@ -224,7 +251,7 @@ impl Tenant<'_> {
     /// for anything else, its trail and the field that admits the item.
     fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> Admitter<'s> {
         match j.origin() {
-            Origin::Bind { hp, resolved } => self.bind(j, fields, hp, resolved.as_ref()),
+            Origin::Bind { hp, resolved, .. } => self.bind(j, fields, hp, resolved.as_ref()),
             Origin::Content | Origin::Fixed => Admitter {
                 trail: j.trail(),
                 admit: Box::new(|_, item| fields.admits(item)),
@@ -359,15 +386,28 @@ impl Tenant<'_> {
         }
     }
 
+    /// Whether the trusted mode lifts `rule` on `j`: the role carries the
+    /// flag, `j` is a host path of the project's own tree
+    /// ([`Origin::Bind`]'s `own_tree`) and `rule` is one [`trusted_rule`]
+    /// names.
+    fn trusted_lifts(&self, j: &Judged, rule: &BindRule) -> bool {
+        self.role.allowance().trusted
+            && matches!(j.origin(), Origin::Bind { own_tree: true, .. })
+            && trusted_rule(rule)
+    }
+
     /// Walk the admitter's trail: `Keep` and `Strict` refuse, and so does an
     /// `OutOfScope` finding [`strict_for_tenant`] names; any other is lifted
     /// by the baseline, or by `admit` (the allowance field that admits its
-    /// item), else refused; the verdict is the first allowance field used,
-    /// else the baseline, else the last `InScope` rule. A refusal carries
-    /// what would lift it (`lifts`; `floor` for `Keep` and `Strict`).
+    /// item), or by the trusted mode ([`Self::trusted_lifts`]), else
+    /// refused; the verdict is the first allowance field used, else the
+    /// baseline, else [`TRUSTED`], else the last `InScope` rule. A refusal
+    /// carries what would lift it (`lifts`; `floor` for `Keep` and
+    /// `Strict`).
     fn walk(&self, j: &Judged, a: &Admitter<'_>) -> Verdict {
         let mut by_allowance: Option<&'static str> = None;
         let mut by_baseline = false;
+        let mut by_trusted = false;
         let mut in_scope: Option<String> = None;
         for c in a.trail {
             match c {
@@ -389,6 +429,7 @@ impl Tenant<'_> {
                         Some(field) => {
                             by_allowance.get_or_insert(field);
                         }
+                        None if self.trusted_lifts(j, rule) => by_trusted = true,
                         None => return Err(refused()),
                     }
                 }
@@ -399,6 +440,9 @@ impl Tenant<'_> {
         }
         if by_baseline {
             return Ok(BASELINE.to_string());
+        }
+        if by_trusted {
+            return Ok(TRUSTED.to_string());
         }
         Ok(in_scope.unwrap_or_else(|| Fixed::NotAllowed.id().to_string()))
     }

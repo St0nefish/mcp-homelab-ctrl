@@ -264,7 +264,7 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` and `changelog` per op or project), `loki` (`url`), `shared`,
-`approval`, `standards` and `file_rules`; every key at every level is optional. A bare section key (`approval:`,
+`trusted_projects`, `approval`, `standards` and `file_rules`; every key at every level is optional. A bare section key (`approval:`,
 `shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
 or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
 empty. A grant-shaped entry's own allowance lists (`shared.all.networks`, `shared.nodes.<node>.binds`, ...) must
@@ -293,6 +293,37 @@ that needs it. A node name not in the inventory is logged at `warn` at each load
 The admin (operator sessions and the CLI) is not limited by `shared`: it needs neither
 `shared` nor a grant. For the admin, `shared` only narrows what asks: a compose item it
 admits is not new, so no trigger asks about it (except under `new_network: any`).
+
+`trusted_projects` (tenant only) puts a dev/test project in trusted mode for every grant
+that works on it. The owner sets it here by hand (a state-repo commit); no tool writes it
+and no grant can set it:
+
+```yaml
+trusted_projects:
+  - node: node6                     # inventory node name
+    project: media-curator-test     # compose project name
+    reason: LAN-only test setup; every secret in it is the test's own   # required
+    until: 2026-12-31T23:59:59Z     # optional RFC 3339 timestamp; omit for no end
+```
+
+Each entry is keyed by `node` and `project` together; `reason` is required and non-empty;
+no other key is accepted. A node and project listed twice, an invalid project name or
+timestamp, or an empty `reason` refuses the file (at a reload, the previous policy stays in
+force). An entry whose `until` has passed is ignored from that moment, without a reload.
+For a grant call on the project (on every project of the call, for one that spans two),
+the tenant's compose check admits a host path of the project's own directory tree that
+only its place there kept out: a mount of the project directory itself, when the project
+holds no `secrets/` (otherwise `floor:project_dir`). Everything else is judged as without
+the flag: the secret checks (`floor:secret_dir`, `floor:foreign_secret`,
+`floor:scan_limit`, `secrets_interpolation`), a writable mount over a file compose reads
+(`floor:project_file`, `writable_contains_compose_file`) or above another mount's source
+(`writable_contains_mount`), symlinks, `floor:docker_system`, `floor:run_secrets`, the
+docker socket, host paths outside the project the allowance does not list, and every item
+that names no path (`privileged`, capabilities, devices, groups, host namespaces,
+`security_opt`, networks, volumes): those still need the grant's allowance or the
+baseline. The compose standards are unaffected. `homelab_grant_show` lists the entries a
+grant's rules cover, and a tenant's content refusal says `trusted mode: on`. The admin
+(operator sessions and the CLI) is not affected by it.
 
 `approval` (admin only) decides how an operator session's calls are approved
 ([`TOOLS.md`](TOOLS.md), Conventions, *Approval*). A tenant is never asked. The defaults, which

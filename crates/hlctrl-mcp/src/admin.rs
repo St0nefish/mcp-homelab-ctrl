@@ -356,6 +356,42 @@ fn grant_json(g: &Grant, now: Timestamp) -> Value {
     v
 }
 
+/// The `server.yaml` `trusted_projects` entries a rule of `g` covers (a
+/// project rule on its project, a node rule on its node; a rule that takes
+/// effect nowhere covers nothing), each with its `reason`, `until` (RFC
+/// 3339, or `null`) and whether it is `active` at `now`. A root rule is not
+/// matched: an entry names no root, and a container rule names no project,
+/// so the project a call on them concerns is decided per call.
+fn trusted_projects_json(g: &Grant, policy: &crate::policy::PolicyConfig, now: Timestamp) -> Value {
+    let covered = |t: &crate::policy::TrustedProject| {
+        let project = hlctrl_core::op_target::OpTarget::Project {
+            node: t.node.clone(),
+            project: t.project.clone(),
+            root: None,
+        };
+        g.spec
+            .rules()
+            .iter()
+            .any(|r| r.takes_effect_somewhere() && r.target.covers(&project))
+    };
+    Value::Array(
+        policy
+            .trusted_projects()
+            .iter()
+            .filter(|t| covered(t))
+            .map(|t| {
+                json!({
+                    "node": t.node,
+                    "project": t.project,
+                    "reason": t.reason,
+                    "until": t.until.map(|u| u.to_string()),
+                    "active": t.active(now),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn parse_id(id: &str) -> Result<GrantId, Value> {
     GrantId::parse(id).map_err(|e| arg_err_json(&e))
 }
@@ -743,8 +779,10 @@ impl HomelabServer {
             .recent(&id, REPORTS_SHOWN)
             .await
             .map_err(|e| report_err_json(&e))?;
-        let mut v = grant_json(&g, Timestamp::now());
+        let now = Timestamp::now();
+        let mut v = grant_json(&g, now);
         v["reports"] = json!(reports);
+        v["trusted_projects"] = trusted_projects_json(&g, &self.policy.current(), now);
         Ok(json!({ "grant": v }))
     }
 

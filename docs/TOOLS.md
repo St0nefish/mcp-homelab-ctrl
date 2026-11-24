@@ -1163,8 +1163,9 @@ and disagree resolve to `required`.
     (`floor:project_file`, `writable_contains_compose_file`) whatever it
     holds. In the helper's
     verdict report (`compose.config`'s `host_paths`), an admitted out-of-scope
-    entry's rule is `admin` for an admin, and `allowance:<field>` or
-    `baseline` for a tenant.
+    entry's rule is `admin` for an admin, and `allowance:<field>`,
+    `baseline` or (a trusted project's tree-placement finding,
+    §Configuration `trusted_projects`) `trusted` for a tenant.
     The rules and their fixes per role are `homelab_usage` sections
     `bind-mounts` and `capabilities`;
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
@@ -1275,7 +1276,11 @@ and disagree resolve to `required`.
     and `fields`, each field it sets with how many values it holds (1 for a
     flag). Field names and counts only: never a value, a service name or a
     rule id. With no entry, `text` is `allowance: empty (no rule with a
-    compose allowance covers <node>/<project>)`. The message ends with
+    compose allowance covers <node>/<project>)`. When the owner put the
+    project in trusted mode (`server.yaml` `trusted_projects`), the summary
+    carries `"trusted": true` (and `"trusted_until"`, the RFC 3339 end, when
+    the entry has one) and `text` ends `; trusted mode: on` (` until <time>`);
+    otherwise neither key is present. The message ends with
     `text`, then the hint of each distinct rule that is a `floor:*` id or
     that a violation marked `lift: floor` names (`<rule> (no grant or
     baseline lifts it): <hint>` for the latter, `<rule>: <hint>` otherwise),
@@ -4399,7 +4404,10 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `secret_mounts` widens only a bind its own
   rule's `binds` grants; on another rule, even one for the same services,
   it lifts no secret check. Identical entries are sent once; a call whose
-  resolved entries exceed 256 is refused by the helper (`schema`).
+  resolved entries exceed 256 is refused by the helper (`schema`). Beside
+  the entries the allowance carries `trusted` when the owner lists the
+  project in `server.yaml` `trusted_projects` (§Configuration); a spec
+  cannot set it.
   `exec_privileged: true` on a rule listing `docker.exec`, `docker.copy_in`,
   `compose.oneshot` or `compose.job` lets those ops reach a privileged
   container (default `false`); on any other rule it is
@@ -4477,7 +4485,15 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 - **Args:** `id` (string, `grt_` + 16 hex digits).
 - **Returns:** `{ "grant": <grant> }`, whatever its status. The grant also
   carries `reports`: its last 20 status reports, newest first (`[]` when it
-  made none).
+  made none), and `trusted_projects`: each `server.yaml` `trusted_projects`
+  entry a rule of the grant covers (a project rule on that project, a node
+  rule on its node; a rule that takes effect nowhere covers nothing), as
+  `{"node", "project", "reason", "until": <RFC 3339> | null, "active":
+  <bool>}` (`active`: unexpired now), in file order; `[]` when none. A root
+  or container rule is not matched against the entries (an entry names no
+  root, a container rule no project): for a call through one, trusted mode
+  applies when the call's project is listed, and the refusal summary says so.
+  MCP only, as every grant tool is.
 - **Errors:** `invalid_input` (malformed id), `not_found`,
   `state_store_failed`.
 
@@ -8838,6 +8854,25 @@ changelog entry*).
   inventory does not have is logged at `warn` at each load and reload, not
   refused. It is reloaded with the rest of the file. An operator (admin)
   call carries no allowance and is not limited by it.
+
+- **`trusted_projects`: dev/test projects in trusted mode (tenant only).**
+  Optional: a list of `{node, project, reason, until?}` (`reason` required
+  and non-empty; `until` an RFC 3339 timestamp; no other key; a node and
+  project listed twice refuses the file). An entry whose `until` has passed
+  is ignored from that moment, judged per call. A grant's call on a listed
+  project (every project of the call listed) carries `trusted: true` in its
+  allowance; no grant field and no tool sets it. The helper's compose check
+  then admits a host path of the project's own directory tree that only its
+  place there kept out (rule `trusted`): a mount of the project directory
+  itself when it holds no `secrets/` (every other path strictly inside the
+  directory that is not a `secrets/` is already the project's own). Every floor and secret
+  check, every rule 8 finding, every path outside the project the
+  allowance does not list and every item that names no path is judged as
+  without it ([`operation-safety-architecture.md`](operation-safety-architecture.md)
+  §10.3). The compose standards are unaffected. It shows in
+  `homelab_grant_show` (`trusted_projects`) and in a tenant's content
+  refusal (`data.allowance.trusted`, `trusted mode: on`). An operator
+  (admin) call is not affected.
 
 - **`approval`: how an operator's call is approved** (§Conventions,
   *Approval*). Optional; every key has a default, and every level refuses an

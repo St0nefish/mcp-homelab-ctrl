@@ -8555,7 +8555,8 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_show",
         description = "Show one grant by id, whatever its status, with its last 20 status \
-                       reports. Never returns token material. Requires an operator signed in with OAuth."
+                       reports and the server.yaml trusted_projects its rules cover. Never \
+                       returns token material. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_show(
         &self,
@@ -24649,6 +24650,62 @@ nodes:
             }
         }
 
+        /// #395: a compose write to a project the owner lists in
+        /// `trusted_projects` is content-checked with `allowance.trusted`
+        /// in both renders; one to an unlisted project is not, nor one
+        /// whose entry has expired.
+        #[tokio::test]
+        async fn a_trusted_projects_compose_write_carries_the_trusted_flag() {
+            for (entry, trusted) in [
+                (
+                    "{node: box4, project: myapp, reason: dev, until: 2999-01-01T00:00:00Z}",
+                    true,
+                ),
+                ("{node: box4, project: myapp, reason: dev}", true),
+                ("{node: box4, project: other, reason: dev}", false),
+                ("{node: box9, project: myapp, reason: dev}", false),
+                (
+                    "{node: box4, project: myapp, reason: dev, until: 2000-01-01T00:00:00Z}",
+                    false,
+                ),
+            ] {
+                let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                    return;
+                };
+                n.helper.with_config_report(ConfigReport {
+                    ok: true,
+                    ..ConfigReport::default()
+                });
+                n.server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(&format!("trusted_projects:\n  - {entry}\n"))
+                        .unwrap(),
+                );
+                let tenant = grant_with(json!({"allow": [{"ops": ["file.write"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+                let (Json(out), _) = in_asking_session(
+                    "homelab_file_write",
+                    &[],
+                    principal::scope(
+                        tenant,
+                        n.server
+                            .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                    ),
+                )
+                .await;
+                assert!(out.0.get("error").is_none(), "{entry}: {}", out.0);
+                let roles = config_roles(&n);
+                assert!(roles.len() >= 2, "{entry}: both renders: {roles:?}");
+                for r in &roles {
+                    let flag = &r["tenant"]["allowance"]["trusted"];
+                    if trusted {
+                        assert_eq!(flag, &json!(true), "{entry}: {r}");
+                    } else {
+                        assert!(flag.is_null(), "{entry}: {r}");
+                    }
+                }
+            }
+        }
+
         /// A grant whose rules carry no compose allowance still checks
         /// with an empty one, and an operator's write is `admin`.
         #[tokio::test]
@@ -32114,6 +32171,28 @@ nodes:
             let shown =
                 as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
             assert_eq!(shown["grant"]["label"], "devbox");
+            assert_eq!(shown["grant"]["trusted_projects"], json!([]));
+            // The owner's trusted projects a rule of the grant covers are
+            // shown, active or not (its node rule covers every project of
+            // nodeA); another node's entry is not.
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "trusted_projects:\n  - {node: nodeA, project: jellyfin, reason: lan test, until: 2000-01-01T00:00:00Z}\n  - {node: nodeA, project: other, reason: x}\n  - {node: nodeB, project: jellyfin, reason: y}\n",
+                )
+                .unwrap(),
+            );
+            let trusted =
+                as_admin(server.grant_show(admin::GrantShowParams { id: id.clone() })).await;
+            assert_eq!(
+                trusted["grant"]["trusted_projects"],
+                json!([
+                    {"node": "nodeA", "project": "jellyfin", "reason": "lan test",
+                     "until": "2000-01-01T00:00:00Z", "active": false},
+                    {"node": "nodeA", "project": "other", "reason": "x",
+                     "until": null, "active": true},
+                ])
+            );
+            server.policy = policy::SharedPolicy::new(policy::PolicyConfig::defaults());
             for out in [&listed, &shown] {
                 assert!(!out.to_string().contains(hex), "token material in {out}");
             }

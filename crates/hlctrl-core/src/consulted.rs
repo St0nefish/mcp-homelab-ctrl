@@ -9,7 +9,9 @@
 //! and never a service name: the caller may not see what another rule or the
 //! server's `shared` set names. An entry carries no rule id
 //! (`hlctrl_priv::proto::role::AllowanceEntry`), so entries are numbered in
-//! the order the server resolved them.
+//! the order the server resolved them. When the owner put the project in
+//! trusted mode (`server.yaml` `trusted_projects`), it says so, with the
+//! mode's end when there is one (`trusted`, `trusted_until`).
 //!
 //! [`annotate`] adds it to the error as `data.allowance` and to the message,
 //! with the documented fix of every violation nothing lifts (`lift: floor`)
@@ -38,6 +40,13 @@ pub struct Consulted {
     pub project: String,
     /// Each entry, in the order the server resolved them.
     pub entries: Vec<EntryShape>,
+    /// The project's trusted mode is on for the call (the owner's
+    /// `server.yaml` `trusted_projects`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trusted: bool,
+    /// When that mode ends (RFC 3339); absent when it is off or has no end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_until: Option<String>,
     /// [`Consulted::text`].
     pub text: String,
 }
@@ -91,11 +100,21 @@ impl Consulted {
             .filter(|e| !e.fields.is_empty())
             .map(|e| EntryShape::of(e.services.len(), &e.fields))
             .collect();
-        let text = text(&entries, node, project);
+        let trusted = allowance.allowance().trusted;
+        let trusted_until = allowance.trusted_end().map(str::to_string);
+        let mut text = text(&entries, node, project);
+        if trusted {
+            text.push_str("; trusted mode: on");
+            if let Some(until) = &trusted_until {
+                text.push_str(&format!(" until {until}"));
+            }
+        }
         Self {
             node: node.to_string(),
             project: project.to_string(),
             entries,
+            trusted,
+            trusted_until,
             text,
         }
     }
@@ -107,7 +126,9 @@ impl Consulted {
 
 /// `allowance: empty (no rule with a compose allowance covers
 /// <node>/<project>)`, or `allowance: 2 entries; entry 1 (every service):
-/// binds=1, devices=9; entry 2 (1 service): networks=1`.
+/// binds=1, devices=9; entry 2 (1 service): networks=1`. [`Consulted::of`]
+/// adds `; trusted mode: on` (and ` until <time>`) when the call carries the
+/// project's trusted mode.
 fn text(entries: &[EntryShape], node: &str, project: &str) -> String {
     if entries.is_empty() {
         return format!(
@@ -326,7 +347,47 @@ mod tests {
                 ),
             ],
             exec_privileged: false,
+            trusted: false,
         })
+    }
+
+    /// The trusted mode is named in the summary, with its end when the
+    /// server knows one; off, nothing is said.
+    #[test]
+    fn the_summary_names_the_trusted_mode() {
+        let on = |until: Option<&str>| {
+            TenantAllowance::new(Allowance {
+                trusted: true,
+                ..Allowance::default()
+            })
+            .trusted_until(until.map(str::to_string))
+        };
+        let c = Consulted::of(&on(None), "box4", "app");
+        assert_eq!(
+            c.text,
+            "allowance: empty (no rule with a compose allowance covers box4/app); \
+             trusted mode: on"
+        );
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["trusted"], true);
+        assert!(v.get("trusted_until").is_none());
+        let c = Consulted::of(&on(Some("2026-12-01T00:00:00Z")), "box4", "app");
+        assert!(
+            c.text
+                .ends_with("; trusted mode: on until 2026-12-01T00:00:00Z"),
+            "{}",
+            c.text
+        );
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["trusted_until"],
+            "2026-12-01T00:00:00Z"
+        );
+        // An end without the flag is never shown.
+        let off = TenantAllowance::none().trusted_until(Some("2026-12-01T00:00:00Z".into()));
+        let c = Consulted::of(&off, "box4", "app");
+        assert!(!c.text.contains("trusted"), "{}", c.text);
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v.get("trusted").is_none() && v.get("trusted_until").is_none());
     }
 
     /// Field names and counts, never a value or a service name.

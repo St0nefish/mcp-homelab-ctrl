@@ -309,6 +309,7 @@ fn secret_mounts_widen_only_their_own_entrys_binds() {
             Origin::Bind {
                 hp,
                 resolved: Some((p.clone(), p)),
+                own_tree: false,
             },
         )
     };
@@ -492,6 +493,19 @@ fn mount(
     trail: Vec<Class>,
     wide: Option<Vec<Class>>,
 ) -> Judged {
+    mount_in(kind, path, read_only, trail, wide, false)
+}
+
+/// [`mount`], `own_tree` saying whether the judge placed it in the
+/// project's own tree.
+fn mount_in(
+    kind: HostPathKind,
+    path: &str,
+    read_only: bool,
+    trail: Vec<Class>,
+    wide: Option<Vec<Class>>,
+    own_tree: bool,
+) -> Judged {
     use crate::compose::extract::HostPath;
     use crate::path::NormPath;
     let hp = HostPath {
@@ -515,8 +529,154 @@ fn mount(
         Origin::Bind {
             hp,
             resolved: Some((p.clone(), p)),
+            own_tree,
         },
     )
+}
+
+/// A trusted tenant ([`Allowance::trusted`]) holding `all`.
+fn trusted(all: AllowanceFields) -> Caller {
+    tenant_with(Allowance {
+        trusted: true,
+        ..Allowance::from_parts(all, [])
+    })
+}
+
+/// The trusted mode lifts the tree-placement rules on a host path the
+/// judge placed in the project's own tree (`ok:trusted`), and nothing else:
+/// not the same rules on a path outside it, not a secret check, a rule 8
+/// finding or a `Strict` one on an in-tree path, and no item that names no
+/// path. Each refusal keeps the lift it has without the flag.
+#[test]
+fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
+    let bind = |rw| Item::Bind {
+        source: "/srv/app".into(),
+        rw,
+    };
+    // Each entry its own path: reports keep one per (service, kind, path).
+    let own = |path: &str, trail: Vec<Class>| {
+        mount_in(HostPathKind::VolumeBind, path, true, trail, None, true)
+    };
+    let findings = Findings::new(vec![
+        // A mount of the directory itself: what the flag lifts.
+        own(
+            "/srv/app",
+            vec![
+                Class::out_of_scope(bind(false), Fixed::ProjectDir),
+                Class::out_of_scope(bind(false), Fixed::NotAllowed),
+            ],
+        ),
+        // The same rules on a path outside the tree.
+        mount(
+            HostPathKind::VolumeBind,
+            "/etc",
+            true,
+            vec![Class::out_of_scope(
+                Item::Bind {
+                    source: "/etc".into(),
+                    rw: false,
+                },
+                Fixed::NotAllowed,
+            )],
+            None,
+        ),
+        // In the tree, but what else it carries is a floor.
+        own(
+            "/srv/app/a",
+            vec![
+                Class::out_of_scope(bind(false), Fixed::ProjectDir),
+                Class::out_of_scope(bind(false), Fixed::SecretDir),
+            ],
+        ),
+        own(
+            "/srv/app/b",
+            vec![
+                Class::out_of_scope(bind(true), Fixed::ProjectDir),
+                Class::out_of_scope(bind(true), Fixed::WritableContainsComposeFile),
+            ],
+        ),
+        own("/srv/app/link", vec![Class::Strict(Fixed::Symlink.into())]),
+        own(
+            "/srv/app/run",
+            vec![Class::out_of_scope(
+                bind(false),
+                BindRule::Floor(crate::floor::FloorRule::RunSecrets),
+            )],
+        ),
+        // Items that name no path.
+        entry(
+            "privileged",
+            vec![Class::out_of_scope(Item::Privileged, Fixed::CapPrivileged)],
+        ),
+        entry(
+            "cap_add:SYS_ADMIN",
+            vec![Class::out_of_scope(
+                Item::Cap {
+                    name: "SYS_ADMIN".into(),
+                },
+                Fixed::CapAdd,
+            )],
+        ),
+        entry("network:lan", vec![net("lan")]),
+    ]);
+    let on = trusted(AllowanceFields::default());
+    let off = tenant(AllowanceFields::default());
+    let got = |c: &Caller| -> Vec<String> {
+        verdicts(&findings, c).into_iter().map(|(_, v)| v).collect()
+    };
+    assert_eq!(
+        got(&on),
+        [
+            "ok:trusted",
+            "not_allowed",
+            "floor:secret_dir",
+            "writable_contains_compose_file",
+            "symlink",
+            "floor:run_secrets",
+            "capability:privileged",
+            "capability:cap_add",
+            "unowned_network",
+        ]
+    );
+    // Off by default: the first is refused, the rest as with the flag.
+    let mut want_off = got(&on);
+    want_off[0] = "floor:project_dir".into();
+    // The directory's second mount is refused at its first rule without
+    // the flag.
+    want_off[2] = "floor:project_dir".into();
+    want_off[3] = "floor:project_dir".into();
+    assert_eq!(got(&off), want_off);
+    // Every refusal the flag leaves standing keeps its lift; the floors say
+    // `floor`.
+    let l = lifts(&findings, &on);
+    assert_eq!(
+        l,
+        lifted(&[
+            ("not_allowed", "allowance:binds"),
+            ("floor:secret_dir", "floor"),
+            ("writable_contains_compose_file", "floor"),
+            ("symlink", "floor"),
+            ("floor:run_secrets", "baseline"),
+            ("capability:privileged", "allowance:privileged"),
+            ("capability:cap_add", "allowance:cap_add"),
+            ("unowned_network", "allowance:networks"),
+        ])
+    );
+    // A field the allowance holds still admits under its own name.
+    let with_net = trusted(AllowanceFields {
+        networks: vec![NetworkName::parse("lan").unwrap()],
+        ..AllowanceFields::default()
+    });
+    assert_eq!(
+        verdicts(&findings, &with_net).last().unwrap().1,
+        "ok:allowance:networks"
+    );
+    // An admin is admitted every one of them, with or without the flag.
+    assert!(
+        verdicts(&findings, &admin())
+            .iter()
+            .all(|(_, v)| v == "ok:admin")
+    );
 }
 
 /// The rule and `lift` of each refusal of `findings` decided for `caller`,

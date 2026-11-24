@@ -4022,3 +4022,290 @@ fn an_included_file_s_paths_resolve_to_the_including_project() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Trusted mode
+// ---------------------------------------------------------------------------
+
+/// A tenant of a trusted project: `allowance` with the owner's `trusted`
+/// flag set.
+fn trusted(allowance: Allowance) -> Caller {
+    tenant(Allowance {
+        trusted: true,
+        ..allowance
+    })
+}
+
+/// The project `web` at `/pool1/docker/nosec`: no `secrets/` of its own,
+/// and a nested sub-project `sub` with none either.
+fn nosec() -> (Env, FakeFs) {
+    let mut fs = fs();
+    fs.dirs.insert("/pool1/docker/nosec/sub");
+    fs.dirs.insert("/pool1/docker/nosec/data/x");
+    fs.dirs.insert("/pool1/docker/nosec/src");
+    fs.files.insert("/pool1/docker/nosec/compose.yml");
+    let env = Env::new(
+        "web",
+        "/pool1/docker/nosec",
+        &[
+            "/pool1/docker/nosec/compose.yml",
+            "/pool1/docker/nosec/.env",
+        ],
+        &["/pool1/docker", "/pool3/apps", "/pool4/apps"],
+    )
+    .secrets(&[
+        "/pool1/docker/web/secrets",
+        "/pool1/docker/db/secrets",
+        "/pool1/docker/nosec/sub/secrets",
+        "/pool4/apps/vault/secrets",
+    ]);
+    (env, fs)
+}
+
+/// [`nosec`], its sub-project `sub` holding a `secrets/`.
+fn nosec_with_sub_secrets() -> (Env, FakeFs) {
+    let (env, mut fs) = nosec();
+    fs.dirs.insert("/pool1/docker/nosec/sub/secrets");
+    fs.with_secrets.insert("/pool1/docker/nosec/sub");
+    (env, fs)
+}
+
+/// `(verdict, lift)` of each report of `paths` judged in one check and
+/// decided for `caller`: `ok:<rule>` (no lift), or the refused rule and its
+/// lift.
+fn verdict_and_lift(
+    env: &Env,
+    fs: &FakeFs,
+    paths: &[HostPath],
+    caller: &Caller,
+) -> Vec<(String, Option<String>)> {
+    let f = env.findings(fs, paths, &BTreeMap::new());
+    let d = decided(&f, caller, fs);
+    d.reports
+        .iter()
+        .map(|r| {
+            if r.allowed {
+                (format!("ok:{}", r.rule), None)
+            } else {
+                let lift = d
+                    .refusals
+                    .iter()
+                    .find(|v| v.path == r.path && v.service == r.service && v.kind == r.kind)
+                    .and_then(|v| v.lift.clone());
+                (r.rule.clone(), lift)
+            }
+        })
+        .collect()
+}
+
+/// The trusted mode admits a read-only mount of the project directory
+/// itself when it holds no `secrets/` (`ok:trusted`), where a bare tenant
+/// is refused `floor:project_dir`; every other path of the tree a bare
+/// tenant is already admitted (`project_local`), writable binds, build
+/// contexts and a nested sub-project directory included. Off by default,
+/// and an admin is unaffected.
+#[test]
+fn trusted_mode_admits_the_projects_own_tree() {
+    let (env, fs) = nosec();
+    let bare = tenant(Allowance::default());
+    let on = trusted(Allowance::default());
+    let one = |hp: HostPath| {
+        (
+            verdict_and_lift(&env, &fs, std::slice::from_ref(&hp), &bare),
+            verdict_and_lift(&env, &fs, &[hp], &on),
+        )
+    };
+    let ok = |r: &str| vec![(r.to_string(), None)];
+    let dir = HostPath::new(APP, K::VolumeBind, ".", true);
+    let (b, t) = one(dir.clone());
+    assert_eq!(
+        b,
+        [(
+            "floor:project_dir".to_string(),
+            Some("baseline".to_string())
+        )]
+    );
+    assert_eq!(t, ok("ok:trusted"));
+    for hp in [
+        HostPath::new(APP, K::VolumeBind, "./data", false),
+        HostPath::new(APP, K::VolumeBind, "./sub", false),
+        HostPath::new(APP, K::BuildContext, ".", true),
+        HostPath::new(APP, K::BuildContext, "./src", true),
+        HostPath::new(APP, K::AdditionalContext, "./data", true),
+    ] {
+        let (b, t) = one(hp.clone());
+        assert_eq!(b, ok(LOCAL), "{hp:?}");
+        assert_eq!(t, ok(LOCAL), "{hp:?}");
+    }
+    // The directory of a project holding its own `secrets/` is not lifted.
+    let web = Env::web();
+    let wfs = self::fs();
+    assert_eq!(
+        verdict_and_lift(&web, &wfs, std::slice::from_ref(&dir), &on),
+        [(
+            "floor:project_dir".to_string(),
+            Some("baseline".to_string())
+        )]
+    );
+    let f = env.findings(&fs, &[dir], &BTreeMap::new());
+    assert_eq!(render(&decided(&f, &admin(), &fs)), [ADMIN]);
+}
+
+/// The directory itself is lifted of where it lies only: what a mount of it
+/// carries is judged as ever. Read-write it covers compose's files
+/// (`writable_contains_compose_file`); with a sub-project holding a
+/// `secrets/` it contains that directory (`floor:secret_dir`). A bare
+/// tenant is refused it earlier, at `floor:project_dir`.
+#[test]
+fn trusted_mode_judges_what_a_mount_of_the_directory_carries() {
+    let on = trusted(Allowance::default());
+    let refused = |rule: &str, lift: &str| vec![(rule.to_string(), Some(lift.to_string()))];
+    let (env, fs) = nosec();
+    assert_eq!(
+        verdict_and_lift(
+            &env,
+            &fs,
+            &[HostPath::new(APP, K::VolumeBind, ".", false)],
+            &on
+        ),
+        refused(COMPOSE_FILE, "floor")
+    );
+    let (env, fs) = nosec_with_sub_secrets();
+    let dir = [HostPath::new(APP, K::VolumeBind, ".", true)];
+    assert_eq!(
+        verdict_and_lift(&env, &fs, &dir, &on),
+        refused("floor:secret_dir", "allowance:secret_mounts")
+    );
+    assert_eq!(
+        verdict_and_lift(&env, &fs, &dir, &tenant(Allowance::default())),
+        refused("floor:project_dir", "baseline")
+    );
+}
+
+/// Every floor holds in trusted mode, with the lift it has for a bare
+/// tenant: the mode changes no refusal it does not admit.
+#[test]
+fn trusted_mode_keeps_every_floor() {
+    let (env, mut fs) = nosec_with_sub_secrets();
+    fs.untrusted.insert("/pool1/docker/nosec/link");
+    /// A case: its name, its paths and each report's `(verdict, lift)`
+    /// (`""`: none).
+    type FloorCase = (
+        &'static str,
+        Vec<HostPath>,
+        Vec<(&'static str, &'static str)>,
+    );
+    let cases: Vec<FloorCase> = vec![
+        (
+            "another project's directory",
+            vec![HostPath::new(APP, K::VolumeBind, "../web", true)],
+            vec![("floor:other_project", "allowance:binds")],
+        ),
+        (
+            "inside another project's directory",
+            vec![HostPath::new(APP, K::VolumeBind, "../db/data", true)],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "another project's secrets/",
+            vec![HostPath::new(
+                APP,
+                K::EnvFile,
+                "../db/secrets/creds.env",
+                true,
+            )],
+            vec![("floor:foreign_secret", "floor")],
+        ),
+        (
+            "a nested sub-project holding a secrets/",
+            vec![HostPath::new(APP, K::VolumeBind, "./sub", true)],
+            vec![("floor:secret_dir", "allowance:secret_mounts")],
+        ),
+        (
+            "a sub-project's secrets/ bound whole",
+            vec![HostPath::new(APP, K::VolumeBind, "./sub/secrets", true)],
+            vec![("floor:secret_dir", "floor")],
+        ),
+        (
+            "a writable mount of the project's compose file",
+            vec![HostPath::new(APP, K::VolumeBind, "./compose.yml", false)],
+            vec![("floor:project_file", "floor")],
+        ),
+        (
+            "a writable mount above another mount's source",
+            vec![
+                HostPath::new(APP, K::VolumeBind, "./data", false),
+                HostPath::new(Some("db"), K::VolumeBind, "./data/x", true),
+            ],
+            vec![
+                ("writable_contains_mount", "allowance:secret_mounts"),
+                (LOCAL, ""),
+            ],
+        ),
+        (
+            "a symlink in the tree",
+            vec![HostPath::new(APP, K::VolumeBind, "./link", true)],
+            vec![("symlink", "floor")],
+        ),
+        (
+            "a host path the allowance does not list",
+            vec![HostPath::new(APP, K::VolumeBind, "/etc", true)],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "the host secret store",
+            vec![HostPath::new(APP, K::VolumeBind, "/run/secrets", true)],
+            vec![("floor:run_secrets", "baseline")],
+        ),
+        (
+            "the docker socket",
+            vec![HostPath::new(
+                APP,
+                K::VolumeBind,
+                "/var/run/docker.sock",
+                false,
+            )],
+            vec![("not_allowed", "allowance:binds")],
+        ),
+        (
+            "the projects root above the tree",
+            vec![HostPath::new(APP, K::VolumeBind, "/pool1/docker", true)],
+            vec![("floor:project_dir", "allowance:secret_mounts")],
+        ),
+    ];
+    let bare = tenant(Allowance::default());
+    let on = trusted(Allowance::default());
+    for (name, paths, want) in cases {
+        let want: Vec<(String, Option<String>)> = want
+            .iter()
+            .map(|(r, l)| ((*r).to_string(), (!l.is_empty()).then(|| (*l).to_string())))
+            .collect();
+        let b = verdict_and_lift(&env, &fs, &paths, &bare);
+        let t = verdict_and_lift(&env, &fs, &paths, &on);
+        assert_eq!(t, want, "{name}");
+        assert_eq!(t, b, "{name}: trusted differs from bare");
+    }
+}
+
+/// A path the allowance lists outside the project works exactly as without
+/// the flag, and the flag never stands in for a missing entry.
+#[test]
+fn trusted_mode_leaves_the_allowance_as_it_is() {
+    let (env, fs) = nosec();
+    let paths = [
+        HostPath::new(APP, K::VolumeBind, "/pool1/media", true),
+        HostPath::new(APP, K::VolumeBind, "/srv", true),
+    ];
+    let a = allowance(binds(vec![ro("/pool1/media")]), vec![]);
+    let with = verdict_and_lift(&env, &fs, &paths, &tenant(a.clone()));
+    let on = verdict_and_lift(&env, &fs, &paths, &trusted(a));
+    assert_eq!(with, on);
+    assert_eq!(on[0], (BINDS.to_string(), None));
+    assert_eq!(
+        on[1],
+        (
+            "not_allowed".to_string(),
+            Some("allowance:binds".to_string())
+        )
+    );
+}

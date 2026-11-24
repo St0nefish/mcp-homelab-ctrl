@@ -433,7 +433,8 @@ What the container holds (the standing credentials of §6.5):
   `homelab_changelog_add`, resolves its gate through this policy engine.
   Its `approval` section decides how an admin's call is approved (§6.2), and
   its `shared` section is the set of items every tenant may use outside its
-  projects (§6.1); `require_reason` is enforced separately.
+  projects (§6.1), and its `trusted_projects` section the projects in
+  trusted mode for tenants (§6.1); `require_reason` is enforced separately.
 - **descriptions:** the server instructions and the tool and parameter
   descriptions have shipped text (`SERVER_INSTRUCTIONS`, the `#[tool]`
   attributes and parameter doc comments in `crates/hlctrl-mcp/src/main.rs`)
@@ -1240,6 +1241,13 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   services whatever image they run (CLAUDE.md, "Image Tags"). A grant's
   `compose` bind at or above a projects root is refused when the grant is
   written unless that rule sets `secret_mounts` (`secret_mounts_required`).
+  The allowance also carries `trusted` when the owner lists every project of
+  the call in `server.yaml` `trusted_projects` (unexpired): the project's
+  trusted (dev/test) mode, in which the helper's tenant decider admits a
+  host path of the project's own tree that only its place there kept out,
+  and nothing else (operation-safety-architecture.md §10.3, *Trusted mode*).
+  No grant field sets it; `caller_for` keeps a role whose only allowance is
+  the flag, and keeps the entry's end beside it for the refusal summary.
   Nothing else in `hlctrl-mcp` puts an allowance into a role.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
@@ -1500,7 +1508,6 @@ protects against nothing outside that one client:
 - A different MCP client that doesn't read `_meta["anthropic/…"]` at all.
 - A direct HTTP request carrying the bearer token, bypassing any MCP client.
 - A Claude Code older than the minimum above.
-
 The server cannot detect or enforce a caller's client version, so none of
 these are distinguishable from a legitimate, approved call. MCP's own
 `readOnlyHint` / `destructiveHint` annotations buy nothing here either —
@@ -1519,7 +1526,6 @@ controller decides:
 - **Who may call.** Only `peer_uid` and root pass the peer check; the `hlctrl`
   key reaches the socket only through the relay, and only from the `from=`
   ranges.
-
 - **What a call may touch.** Every op is checked against the node policy
   (path and dataset allow minus block) and the compiled-in floor (§2.2). An
   admin's absolute path form (`node` alone) also reads outside the roots
@@ -1810,9 +1816,7 @@ node it meant to reach.
   own `/etc/ssh/ssh_host_ed25519_key.pub`, or a pin already held elsewhere).
   `ssh -o StrictHostKeyChecking=yes` from inside the container refuses to
   TOFU, so a successful connection proves the pin was already trusted.
-
 ---
-
 ## 7. Changelog subsystem
 
 - Entries live in `homelab-state/changes/` (§11): **file-per-entry**, YAML
@@ -1829,7 +1833,6 @@ node it meant to reach.
   rejection surfaces to the caller as a schema
   error (distinguished from a retryable non-fast-forward). The landing passes
   the write guard of §11 and may add a file under `changes/` and nothing else.
-
 - **Validation has two axes, handled differently on purpose** (`changelog::validate`
   and `changelog::mdfix`):
   - **Frontmatter schema** — date format, summary presence, node names against
@@ -1840,13 +1843,11 @@ node it meant to reach.
     `rumdl` as a library with the same rule set the state repo lints with
     (standard flavor, `MD013` disabled, mirrored in `.rumdl.toml`). Formatting
     is mechanically recoverable, so a malformed body simply cannot be written.
-
   The split follows a hard constraint: `rumdl` has **no frontmatter-schema
   awareness** — it accepts an invalid date, an unknown node, or a missing
   summary without complaint. It can only repair markdown structure. Conversely
   the schema validator has no opinion on formatting. Neither tool can cover the
   other's axis.
-
 - Auto-fix is applied **before** the filename's content hash is computed, so the
   stored name always derives from the bytes actually written, and the fixed
   content is re-parsed and compared field-by-field before landing: auto-fix may
@@ -1855,11 +1856,9 @@ node it meant to reach.
   kept as insurance — enabling it would reorder frontmatter keys away from the
   fixed order `date, summary, nodes, tags, issues`, which every stored entry uses. The `rumdl` dependency is pinned to an exact version for the
   same reason: its fix behaviour defines the bytes we store.
-
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
   entry differs from what it sent.
-
 - **Landing is an out-of-tree direct push to `master`.** Entries are
   file-per-entry and purely additive, so concurrent writers never conflict on
   content. The commit is assembled from git objects and a scratch index and
@@ -1886,7 +1885,6 @@ node it meant to reach.
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
   and `changelog_show` read the working tree, so they will not report a
   just-added entry until then.
-
 - **Search ranks in a wiki and reads the entry from the clone**
   (`changelog::search`, `homelab_changelog_search`, `hlctrl changelog search`).
   Substring matching on `summary` is what `changelog_list` offers; a topic
@@ -1920,7 +1918,6 @@ node it meant to reach.
   decides which failures degrade is `degrade_reason`). The answer is marked
   `degraded` and its hits carry no `score`; every other wiki failure stays an
   error. Both callers get it, and the grant check is the same.
-
 - **Which changes write an entry** (`changelog::log_change`, `log_compose`,
   `log_lifecycle`; both callers, both edges). A tool writes one entry for a
   call under its `reason`, tagged `[area, op]`, unless the call asks for none
@@ -1940,13 +1937,11 @@ node it meant to reach.
   the audit log is kept only with a state directory and is pruned by age and
   row count, so the changelog is the long-lived record (TOOLS.md
   §Conventions, *The automatic changelog entry*).
-
 - **Compose entries carry the run's outcome** as their body
   (`hlctrl_compose::outcome::changelog_body`, on both edges): the project and
   node, the services the run was limited to, and each container's closed
   action value and the state the node reports afterwards; never compose's
   output or its own words.
-
 - **Pruning is the admin's, on the CLI only** (`changelog::prune`, `hlctrl
   changelog prune`). It removes *auto entries* in bulk: tags exactly
   `[area, op]` for a pair a tool writes (`changelog::AUTO_OPS`) and no issue,
@@ -1961,7 +1956,6 @@ node it meant to reach.
   or grant can delete history, and the server never deletes an entry. Git
   history keeps every removed file (`git revert` restores them); the
   repository does not shrink.
-
 - Needs only **push access** to the state repo on the MCP host — a
   git push credential (deploy key or push token), **not** a Gitea API token.
 
