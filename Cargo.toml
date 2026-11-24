@@ -79,7 +79,7 @@ tracing      = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 indexmap     = { version = "2",    features = ["serde"] }
 # Event-level YAML/JSON parsing with source spans, for masking redacted files.
-saphyr-parser = "0.3"
+saphyr-parser = "0.4"
 async-trait  = "0.1"
 
 axum         = "0.8"
