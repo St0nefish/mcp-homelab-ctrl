@@ -1692,7 +1692,7 @@ its lexical and real paths both strictly beneath the project directory, or
 both the directory itself when it holds no `secrets/`), and the tenant
 decider admits such a path (rule `trusted`) where only its place refused it:
 `floor:project_dir` and the `not_allowed` that ends a mount of the directory
-itself, and `floor:other_project` (`trusted_rule`). Everything a path inside
+itself (`trusted_rule`). Everything a path inside
 the tree already got stays as it was (`project_local`, `secrets_delivery`),
 and every other finding is judged as without the flag, its `lift`
 unchanged: the secret checks (`floor:secret_dir`, including a directory that

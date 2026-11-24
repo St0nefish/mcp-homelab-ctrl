@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::ctx::LifecycleCtx;
+use crate::caller::CallerRole;
 use crate::error::{HlError, Result};
 use crate::standards::{RP_PREFIX, Target};
 use hlctrl_priv::proto::role::CallerKind;
@@ -106,6 +107,23 @@ pub struct DriftReq {
     /// A tenant's projects: only these are read, and the node-wide checks
     /// are skipped. `None` for the admin.
     pub projects: Option<BTreeSet<String>>,
+    /// The caller each project is read for, keyed by node and project: a
+    /// tenant's allowance is the one its grant gives that project, never
+    /// another project's. A project not listed is read for `ctx.caller`.
+    pub callers: BTreeMap<(String, String), CallerRole>,
+}
+
+/// The role the helper is sent for a read of `project` on `node`: its
+/// entry in `callers`, else the context's caller.
+fn role_of(
+    ctx: &LifecycleCtx<'_>,
+    callers: &BTreeMap<(String, String), CallerRole>,
+    node: &str,
+    project: &ProjectName,
+) -> Role {
+    callers
+        .get(&(node.to_string(), project.to_string()))
+        .map_or_else(|| ctx.role_for(project), |c| c.role_for([project]))
 }
 
 /// `{nodes: [{node, checks: {...}, skipped: [{check, why}]}]}`.
@@ -129,7 +147,7 @@ pub async fn drift(ctx: &LifecycleCtx<'_>, req: DriftReq) -> Result<Value> {
     };
     let mut out = Vec::new();
     for node in nodes {
-        out.push(node_drift(ctx, &node, &checks, req.projects.as_ref()).await);
+        out.push(node_drift(ctx, &node, &checks, req.projects.as_ref(), &req.callers).await);
     }
     Ok(json!({ "nodes": out }))
 }
@@ -146,6 +164,7 @@ async fn node_drift(
     node: &str,
     checks: &[DriftCheck],
     scope: Option<&BTreeSet<String>>,
+    callers: &BTreeMap<(String, String), CallerRole>,
 ) -> Value {
     let mut found = serde_json::Map::new();
     let mut skipped = Vec::new();
@@ -176,8 +195,8 @@ async fn node_drift(
                 networks_drift(ctx, node, c, &roots).await
             }
             DriftCheck::OrphanContainers => orphan_containers(ctx, node).await,
-            DriftCheck::ContainerConfig => container_config(ctx, node, &projects).await,
-            DriftCheck::Standards => standards(ctx, node, &projects).await,
+            DriftCheck::ContainerConfig => container_config(ctx, node, &projects, callers).await,
+            DriftCheck::Standards => standards(ctx, node, &projects, callers).await,
             DriftCheck::FileRules => file_rules(ctx, node).await,
         };
         match got {
@@ -525,11 +544,15 @@ async fn container_config(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     projects: &[ProjectName],
+    callers: &BTreeMap<(String, String), CallerRole>,
 ) -> Result<Value> {
     let client = ctx.client(node)?;
     let mut out = Vec::new();
     for p in projects {
-        match client.compose_drift(p, &ctx.role_for(p)).await {
+        match client
+            .compose_drift(p, &role_of(ctx, callers, node, p))
+            .await
+        {
             Ok(d) => {
                 let off: Vec<Value> = d
                     .containers
@@ -550,14 +573,19 @@ async fn container_config(
 }
 
 /// Each project's standards findings, from every [`STANDARDS_SOURCES`].
-async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName]) -> Result<Value> {
+async fn standards(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    projects: &[ProjectName],
+    callers: &BTreeMap<(String, String), CallerRole>,
+) -> Result<Value> {
     let Some(cfg) = ctx.standards.filter(|c| c.enabled) else {
         return Ok(json!({"enabled": false}));
     };
     let entry = ctx.entry(node)?;
     let mut out = Vec::new();
     for p in projects {
-        let role = ctx.role_for(p);
+        let role = role_of(ctx, callers, node, p);
         let mut check = match crate::files::validate::dry_run(
             ctx.runner.as_ref(),
             &entry.ssh_host,

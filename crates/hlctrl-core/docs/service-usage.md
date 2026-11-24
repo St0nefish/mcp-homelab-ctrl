@@ -1480,8 +1480,11 @@ binds=1, devices=9`). It names field names and counts only, never a value.
 `allowance: empty (no rule with a compose allowance covers <node>/<project>)`
 means no rule of the grant gives this project a compose allowance, so nothing
 outside the project can be admitted until the owner adds one. The `hints` then end
-with one entry, rule `allowance`, pointing at it. An admin is never refused these,
-so an admin's errors carry neither `data.allowance` nor `lift`.
+with one entry, rule `allowance`, pointing at it. An admin is never refused for
+want of an allowance and its errors are never annotated: they carry neither
+`data.allowance` nor `lift`. An admin can still be refused `bind_denied` by the floor,
+for example `invalid_path`, `io`, `secrets_interpolation`, or `capability:host_network`
+for a `network_mode: service:` chain that names no service or loops.
 
 | Code | Meaning | Admin | Tenant |
 |---|---|---|---|

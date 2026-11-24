@@ -311,6 +311,9 @@ no other key is accepted. A node and project listed twice, an invalid project na
 timestamp, or an empty `reason` refuses the file (at a reload, the previous policy stays in
 force). An entry whose `until` has passed is ignored from that moment, without a reload.
 A node name not in the inventory is logged at `warn` at each load, not refused.
+An entry matches on node and project name, whichever root the project lies under, so list
+only names you mean: a name listed before its project exists applies to whichever project
+is first created under it.
 For a grant call on the project (on every project of the call, for one that spans two),
 the tenant's compose check admits a host path of the project's own directory tree that
 only its place there kept out: a mount of the project directory itself, when the project

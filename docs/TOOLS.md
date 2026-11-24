@@ -8636,7 +8636,9 @@ section, or none naming the node, lists nothing. An
 unreachable node, or a check that could not be read, is in `skipped`.
 
 **Grants:** `container_config` and `standards` for the grant's own
-projects; the node-wide checks are skipped (`why: tenant_scope`).
+projects, each read with the compose allowance the grant gives that project
+alone (and its trusted mode); the node-wide checks are skipped (`why:
+tenant_scope`).
 
 **CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
 check names with dashes, e.g. `orphan-containers`, `file-rules`; the CLI reads
@@ -9974,8 +9976,12 @@ run`. A row:
   its `allow`, op and target, with the reason `allow, then refused: bind_denied:
   <rule>, …` or `allow, then refused: denied: standards:<rule>, …` (each rule
   once, in order; `allow (<n> filtered), then refused: …` for a list that also
-  dropped items). This holds for every caller; in practice only a tenant is
-  refused this way.
+  dropped items). This holds for every caller: a tenant is refused for want of
+  an allowance as well as by the floor, and an operator (admin) only by the
+  floor (`bind_denied`, for example rule `invalid_path`, `io`,
+  `secrets_interpolation`, or `capability:host_network` for a `network_mode:
+  service:` chain that names no service or loops), whose row then reads the
+  same.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
   each step of a webhook apply (the pull, the server-config and

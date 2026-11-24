@@ -79,17 +79,13 @@ pub const TRUSTED: &str = "trusted";
 /// The rules the trusted mode lifts on a host path of the project's own
 /// tree: those that refuse it for where it lies alone. That is a mount of
 /// the project directory itself (`floor:project_dir`, and the `not_allowed`
-/// rule 7 ends it at, as it is not strictly beneath the directory), and
-/// another project's directory or file (`floor:other_project`), should the
-/// judge ever place one inside this project's directory. Every other rule
-/// holds: the secret checks, a writable mount over a file compose reads or
-/// above another mount's source, the floor paths, `Strict` and `Keep`
-/// findings.
+/// rule 7 ends it at, as it is not strictly beneath the directory). Every
+/// other rule holds: another project's directory or file
+/// (`floor:other_project`), the secret checks, a writable mount over a file
+/// compose reads or above another mount's source, the floor paths, `Strict`
+/// and `Keep` findings.
 fn trusted_rule(rule: &BindRule) -> bool {
-    matches!(
-        rule,
-        BindRule::Fixed(Fixed::ProjectDir | Fixed::OtherProject | Fixed::NotAllowed)
-    )
+    matches!(rule, BindRule::Fixed(Fixed::ProjectDir | Fixed::NotAllowed))
 }
 
 /// Every entry decided for `t`. `rest` holds no entry a `Keep` finding

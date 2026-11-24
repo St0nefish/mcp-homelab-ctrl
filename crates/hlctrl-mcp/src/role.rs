@@ -1,9 +1,11 @@
 //! The caller role an authorized action runs for, built from the
 //! authorization decision and nothing else.
 //!
-//! [`caller_for`] is called by `HomelabServer::authorize` alone, with the
-//! subject the witness ([`crate::authz::Authorized`]) is made for, so a
-//! helper request carries the role of the call that was authorized:
+//! [`caller_for`] is called by `HomelabServer::authorize`, with the subject
+//! the witness ([`crate::authz::Authorized`]) is made for, and by
+//! `HomelabServer::drift_scope`, for each project a list gate keeps (one
+//! project at a time), so a helper request carries the role of the call
+//! that was authorized:
 //!
 //! - an operator is the owner: [`CallerRole::Admin`];
 //! - a grant is a tenant whose allowance is resolved here

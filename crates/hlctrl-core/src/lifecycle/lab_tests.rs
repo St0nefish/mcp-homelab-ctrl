@@ -899,6 +899,7 @@ async fn a_tenants_drift_reads_only_its_projects_and_skips_the_node_wide_checks(
             nodes: vec!["box4".into()],
             checks: vec![],
             projects: Some(["media".to_string()].into()),
+            callers: Default::default(),
         },
     )
     .await
@@ -962,6 +963,7 @@ async fn orphan_check(t: &T) -> Value {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::OrphanContainers],
             projects: None,
+            callers: Default::default(),
         },
     )
     .await
@@ -1055,6 +1057,7 @@ async fn a_tenant_does_not_get_the_orphan_containers_check() {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::OrphanContainers],
             projects: Some(["media".to_string()].into()),
+            callers: Default::default(),
         },
     )
     .await
@@ -1756,6 +1759,7 @@ async fn the_file_rules_check_lists_files_that_break_a_rule() {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::FileRules],
             projects: None,
+            callers: Default::default(),
         },
     )
     .await
@@ -1801,6 +1805,7 @@ async fn the_file_rules_check_lists_files_that_break_a_rule() {
             nodes: vec!["box4".into()],
             checks: vec![super::drift::DriftCheck::FileRules],
             projects: Some(["media".to_string()].into()),
+            callers: Default::default(),
         },
     )
     .await

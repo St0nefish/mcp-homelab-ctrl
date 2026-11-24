@@ -545,8 +545,8 @@ fn trusted(all: AllowanceFields) -> Caller {
 /// The trusted mode lifts the tree-placement rules on a host path the
 /// judge placed in the project's own tree (`ok:trusted`), and nothing else:
 /// not the same rules on a path outside it, not a secret check, a rule 8
-/// finding or a `Strict` one on an in-tree path, and no item that names no
-/// path. Each refusal keeps the lift it has without the flag.
+/// finding, another project's directory or a `Strict` one on an in-tree
+/// path, and no item that names no path. Each refusal keeps the lift it has without the flag.
 #[test]
 fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
     let bind = |rw| Item::Bind {
@@ -603,6 +603,11 @@ fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
                 BindRule::Floor(crate::floor::FloorRule::RunSecrets),
             )],
         ),
+        // Another project's directory, wherever the judge places it.
+        own(
+            "/srv/app/other",
+            vec![Class::out_of_scope(bind(false), Fixed::OtherProject)],
+        ),
         // Items that name no path.
         entry(
             "privileged",
@@ -633,6 +638,7 @@ fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
             "writable_contains_compose_file",
             "symlink",
             "floor:run_secrets",
+            "floor:other_project",
             "capability:privileged",
             "capability:cap_add",
             "unowned_network",
@@ -657,6 +663,7 @@ fn the_trusted_mode_lifts_only_tree_placement_on_own_tree_paths() {
             ("writable_contains_compose_file", "floor"),
             ("symlink", "floor"),
             ("floor:run_secrets", "baseline"),
+            ("floor:other_project", "allowance:binds"),
             ("capability:privileged", "allowance:privileged"),
             ("capability:cap_add", "allowance:cap_add"),
             ("unowned_network", "allowance:networks"),
