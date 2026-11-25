@@ -182,7 +182,8 @@ jobs:
 
       # flake.nix is not a code path, so this runs on every PR. Eval only (the NixOS module's
       # assertions and policy modes; nothing is built beyond a trivial derivation), in a
-      # pinned nixos/nix container on the runner's docker daemon; the /nix volume stays warm.
+      # nix directly when the runner image has it, else a pinned nixos/nix container on the
+      # runner's docker daemon (the /nix volume stays warm).
       - name: Flake module checks
         timeout-minutes: 10
         run: docker/dev/nix-check.sh module-policy-modes

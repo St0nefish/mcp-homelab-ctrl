@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# nix-check.sh - validate flake.nix WITHOUT a host Nix install
+# nix-check.sh - validate flake.nix, with or without a host Nix install
 #
-# Runs the flake's checks inside a pinned `nixos/nix` container, the same
-# approach as the nix-config repo's tools/check.sh. With no arguments it runs
+# Direct mode: when `nix` is on PATH (the CI runner image bakes it in, so no Docker
+# daemon is needed) the checks run straight on the checkout. Otherwise they run inside a
+# pinned `nixos/nix` container, the same approach as the nix-config repo's
+# tools/check.sh. NIX_DIRECT=1 forces direct mode (error if no nix), NIX_DIRECT=0 forces
+# the container. With no arguments it runs
 # `nix flake check` (builds hlctrl-priv, so it is slow on a cold cache); with
 # names it builds only those checks, e.g. the eval-only module check:
 #
@@ -10,16 +13,16 @@
 #   docker/dev/nix-check.sh module-policy-modes    # just that check (seconds)
 #   docker/dev/nix-check.sh policy-example hlctrl-priv
 #
-# State: the named volume NIX_VOLUME holds /nix across runs (Docker seeds it
+# State (container mode): the named volume NIX_VOLUME holds /nix across runs (Docker seeds it
 # from the image the first time), so the store stays warm.
-# Env knobs: NIX_IMAGE (pinned default below), NIX_VOLUME, NIX_SYSTEM
+# Env knobs: NIX_DIRECT, NIX_IMAGE (pinned default below), NIX_VOLUME, NIX_SYSTEM
 # (default x86_64-linux, the flake's only system).
 #
 # Flakes only see git-tracked files: `git add` new files (or commit) first, or
 # the validator checks the last committed state. Works from a git worktree: the
 # main repository's .git is mounted read-only at its host path.
 #
-# Prerequisites: a Docker daemon.
+# Prerequisites: nix on PATH, or a Docker daemon.
 
 set -euo pipefail
 
@@ -31,6 +34,46 @@ NIX_SYSTEM="${NIX_SYSTEM:-x86_64-linux}"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   sed -n '2,/^set -/p' "${BASH_SOURCE[0]}" | sed '$d'
+  exit 0
+fi
+
+case "${NIX_DIRECT:-}" in
+  1) direct=1 ;;
+  0) direct=0 ;;
+  "") if command -v nix >/dev/null 2>&1; then direct=1; else direct=0; fi ;;
+  *)
+    echo "error: NIX_DIRECT must be 1, 0 or unset (got '${NIX_DIRECT}')" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${direct}" == 1 ]]; then
+  if ! command -v nix >/dev/null 2>&1; then
+    echo "error: NIX_DIRECT=1 but no nix on PATH" >&2
+    exit 1
+  fi
+  for check in "$@"; do
+    if [[ ! "${check}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      echo "error: not a check name: ${check}" >&2
+      exit 2
+    fi
+  done
+  # As root (CI) the checkout may be owned by someone else, which libgit2 refuses;
+  # trust it the way the container run does. A normal user's git config is untouched.
+  if [[ "$(id -u)" == 0 ]] && ! git config --global --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
+    git config --global --add safe.directory '*'
+  fi
+  export NIX_CONFIG="experimental-features = nix-command flakes"
+  echo ">> validating flake.nix with $(nix --version) (direct, no docker)"
+  if [[ $# -eq 0 ]]; then
+    echo '== nix flake check =='
+    nix flake check "${ROOT}" --no-write-lock-file --print-build-logs
+  else
+    for check in "$@"; do
+      echo "== ${check} =="
+      nix build "${ROOT}#checks.${NIX_SYSTEM}.${check}" --no-write-lock-file --print-build-logs --no-link --print-out-paths
+    done
+  fi
   exit 0
 fi
 
