@@ -928,6 +928,14 @@ by any of the owner's workflows (the boundary is who can push a branch); a PR's
 own `ci.yml` defines its gate; pruned `tree-` images / `hlctrl-priv-tree`
 helpers (newest 10 / 20 kept) make old commits fall back or unreleasable.
 
+Runner boundary: no job reaches the host's Docker daemon. Each runner has its own
+rootless dind (`DOCKER_HOST`, no socket mounted), so a job can still reach the other
+jobs, images and `ci-workspace-*` caches of its own runner's daemon (a job can poison
+a later job's cache there). The dind runs with seccomp, AppArmor and system paths
+unconfined, so a container escape lands as the dind's unprivileged mapped user on the
+host, not root. Jobs keep the host's network egress, and the VM suites still reach
+the host's libvirt over SSH.
+
 ### This deployment
 
 Notes that hold only for the upstream repository; a copy sets its own values in
