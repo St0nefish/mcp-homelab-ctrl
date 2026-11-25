@@ -116,6 +116,13 @@ and disagree resolve to `required`.
   restart loses only what the server held for the caller (an approval's held
   call, below). A call that runs long holds its response stream open, and
   the stream carries an SSE comment every 10 s so it is never silent. A
+  client that times a call out on its own clock (Claude Code gives up after
+  60 s without a response) is kept waiting by progress: for a call whose
+  request carries `_meta.progressToken`, every tool, held calls run by
+  `homelab_approve` included, gets a `notifications/progress` after every 15 s
+  without one while it runs (`<tool>: still running (<secs>s)`, closed values
+  only, never arguments or output). It applies to the operator route and the
+  grant route alike; without a token nothing is sent. A
   client that loses its connection mid-call has not cancelled the operation: it
   goes on and may succeed, so check `homelab_status` before retrying. The server
   logs, at `info` under `hlctrl_mcp`, how every call ended: `tool call completed`
@@ -4989,7 +4996,9 @@ digest.
   the op ever runs; `reason_required` if missing and required.
 
 - **Progress:** when the request carries `_meta.progressToken`, the tool sends
-  `notifications/progress` for that token while compose runs: one when the run
+  `notifications/progress` for that token while compose runs (operator and
+  grant callers alike; every other tool's heartbeat is under *Sessions and
+  long calls*): one when the run
   starts (`compose.<op>: started`), one per compose progress record at most
   every 2 s (`compose.<op>: <phase>[ <percent>%] (<n> progress records,
   <secs>s)`, `phase` one of `pulling`, `downloading`, `extracting`,
@@ -4997,7 +5006,7 @@ digest.
   `removing`, `waiting`, `working`), and a heartbeat (`compose.<op>: still
   running (<secs>s, <n> progress records)`) after 15 s with nothing sent, so a
   long, quiet pull keeps resetting the client's idle timer. `progress` counts
-  the notifications; there is no `total`. A message never carries compose's
+  all of the call's notifications, this tool's and the generic heartbeat's; there is no `total`. A message never carries compose's
   own output, progress text or image names. Notifications stop when the run
   ends; without a token none are sent. A client that times out the call has
   not cancelled it: the operation goes on, and may succeed, so check

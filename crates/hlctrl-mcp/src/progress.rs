@@ -3,9 +3,20 @@
 //! timeout gives up on the call although the operation carries on.
 //!
 //! When the client sent a progress token (`_meta.progressToken`),
-//! [`HomelabServer::call_tool`](crate::HomelabServer) puts a [`Sink`] for it in
-//! scope ([`scope`]); a tool that runs a long operation takes it with
-//! [`current`] and feeds its `RunEvent`s to [`forward`], which sends:
+//! [`HomelabServer::call_tool`](crate::HomelabServer) runs the whole tool call
+//! under [`heartbeat_scope`], for the operator route and the grant route alike.
+//! It puts a [`Sink`] for the token in scope ([`scope`]) and starts a ticker
+//! that sends `<tool>: still running (<N>s)` whenever nothing was sent for
+//! [`Timing::heartbeat`], so every tool (a held call run by `homelab_approve`,
+//! `homelab_docker_exec`, `homelab_job_*`, `homelab_helper_update`, ...) keeps
+//! the client's idle timer reset. Every send through that sink, the ticker's
+//! and a tool's, takes its `progress` from one counter ([`Heartbeat`]), so the
+//! values strictly increase whoever sends. The ticker stops when the handler
+//! returns or the call is dropped (cancelled); without a token there is no
+//! ticker and nothing is sent.
+//!
+//! A tool that runs a long operation can also take the sink with [`current`]
+//! and feed its `RunEvent`s to [`forward`], which sends:
 //!
 //! - one notification when the run starts;
 //! - one per compose progress record, at most every
@@ -41,7 +52,8 @@ use tokio::time::Instant;
 
 /// Where progress for the call being served goes.
 pub trait Sink: Send + Sync {
-    /// Send one notification. `progress` increases with every call.
+    /// Send one notification. `progress` increases with every call (the sink
+    /// [`heartbeat_scope`] installs ignores it and counts itself).
     fn send(&self, progress: f64, message: String)
     -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
@@ -137,6 +149,108 @@ pub async fn finish(stop: oneshot::Sender<()>, mut task: tokio::task::JoinHandle
     let _ = stop.send(());
     if tokio::time::timeout(FINISH_WAIT, &mut task).await.is_err() {
         task.abort();
+    }
+}
+
+/// The sink a tool call's progress goes through: one counter for every sender
+/// (the ticker and a tool's [`forward`]), so `progress` strictly increases
+/// whatever the caller passes, and the time of the last send, which decides
+/// when the ticker speaks.
+struct Heartbeat {
+    inner: Arc<dyn Sink>,
+    /// The count of notifications handed to `inner`; held across the send so
+    /// two senders deliver in the order they were numbered.
+    sent: tokio::sync::Mutex<u64>,
+    last_sent: std::sync::Mutex<Instant>,
+}
+
+impl Heartbeat {
+    fn new(inner: Arc<dyn Sink>) -> Self {
+        Heartbeat {
+            inner,
+            sent: tokio::sync::Mutex::new(0),
+            last_sent: std::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    fn quiet_for(&self) -> Duration {
+        self.last_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+impl Sink for Heartbeat {
+    fn send(&self, _: f64, message: String) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let mut sent = self.sent.lock().await;
+            *self.last_sent.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            *sent += 1;
+            self.inner.send(*sent as f64, message).await;
+        })
+    }
+}
+
+/// How often the ticker looks at the clock.
+const TICK: Duration = Duration::from_secs(1);
+
+/// Stops the ticker when the call ends or is dropped (cancelled).
+struct Ticker(Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>);
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if let Some((_, task)) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Run a tool call `fut` for `tool` with `sink` (from [`from_context`]) as
+/// [`current`]'s answer and, when there is one, a ticker that sends
+/// `<tool>: still running (<N>s)` after every [`Timing::heartbeat`] of
+/// silence, each send bounded by [`Timing::send_timeout`] and never holding
+/// `fut` up. The ticker ends with `fut` (see [`finish`]) or when this future
+/// is dropped. No sink: `fut` alone, nothing sent.
+pub async fn heartbeat_scope<F: Future>(
+    sink: Option<Arc<dyn Sink>>,
+    tool: &str,
+    timing: Timing,
+    fut: F,
+) -> F::Output {
+    let Some(inner) = sink else {
+        return fut.await;
+    };
+    let beat = Arc::new(Heartbeat::new(inner));
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let task = tokio::spawn(tick(beat.clone(), tool.to_owned(), timing, stop_rx));
+    let mut ticker = Ticker(Some((stop_tx, task)));
+    let out = scope(Some(beat), fut).await;
+    if let Some((stop, task)) = ticker.0.take() {
+        finish(stop, task).await;
+    }
+    out
+}
+
+async fn tick(beat: Arc<Heartbeat>, tool: String, timing: Timing, mut stop: oneshot::Receiver<()>) {
+    let begun = Instant::now();
+    let tick = TICK.min(timing.heartbeat);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => return,
+            _ = tokio::time::sleep(tick) => {}
+        }
+        if beat.quiet_for() < timing.heartbeat {
+            continue;
+        }
+        let message = format!("{tool}: still running ({}s)", begun.elapsed().as_secs());
+        if tokio::time::timeout(timing.send_timeout, beat.send(0.0, message))
+            .await
+            .is_err()
+        {
+            tracing::debug!("progress heartbeat timed out");
+        }
     }
 }
 
@@ -721,6 +835,132 @@ mod tests {
         drop(tx);
         forward(rx, "compose.pull", rec.clone(), fast(), stop_rx).await;
         assert!(rec.messages().is_empty());
+    }
+
+    fn beat_timing() -> Timing {
+        Timing {
+            min_interval: Duration::from_secs(2),
+            heartbeat: Duration::from_secs(15),
+            send_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn values(rec: &Recorder) -> Vec<f64> {
+        rec.0.lock().unwrap().iter().map(|(p, _)| *p).collect()
+    }
+
+    /// A call that outlasts the heartbeat gets closed-form messages with
+    /// increasing progress.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_call_gets_heartbeats() {
+        let rec = Arc::new(Recorder::default());
+        let out = heartbeat_scope(
+            Some(rec.clone()),
+            "homelab_docker_exec",
+            beat_timing(),
+            async {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                7
+            },
+        )
+        .await;
+        assert_eq!(out, 7);
+        let got = rec.messages();
+        assert!(got.len() >= 2, "{got:?}");
+        for (i, m) in got.iter().enumerate() {
+            let secs = m
+                .strip_prefix("homelab_docker_exec: still running (")
+                .and_then(|r| r.strip_suffix("s)"))
+                .unwrap_or_else(|| panic!("not the closed form: {m}"));
+            assert!(secs.parse::<u64>().is_ok(), "{m}");
+            assert_eq!(values(&rec)[i], (i + 1) as f64);
+        }
+    }
+
+    /// Nothing is sent once the handler is done, and the ticker is gone.
+    #[tokio::test(start_paused = true)]
+    async fn the_ticker_stops_with_the_handler() {
+        let rec = Arc::new(Recorder::default());
+        heartbeat_scope(Some(rec.clone()), "t", beat_timing(), async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        })
+        .await;
+        let n = rec.messages().len();
+        assert_eq!(n, 1);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(rec.messages().len(), n);
+        // The only holders left are the test's: the ticker dropped its sink.
+        assert_eq!(Arc::strong_count(&rec), 1);
+    }
+
+    /// A dropped (cancelled) call stops its ticker too.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_call_stops_the_ticker() {
+        let rec = Arc::new(Recorder::default());
+        let call = heartbeat_scope(
+            Some(rec.clone()),
+            "t",
+            beat_timing(),
+            std::future::pending::<()>(),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(20), call).await;
+        let n = rec.messages().len();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(rec.messages().len(), n);
+        assert_eq!(Arc::strong_count(&rec), 1);
+    }
+
+    /// No token, no sink: no ticker and nothing sent.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_sink_nothing_is_sent() {
+        let out = heartbeat_scope(None, "t", beat_timing(), async {
+            assert!(current().is_none());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            1
+        })
+        .await;
+        assert_eq!(out, 1);
+    }
+
+    /// A tool's `forward` and the ticker share one counter: progress strictly
+    /// increases, whatever value either passes.
+    #[tokio::test(start_paused = true)]
+    async fn forward_and_the_ticker_share_one_counter() {
+        let rec = Arc::new(Recorder::default());
+        heartbeat_scope(Some(rec.clone()), "compose_run", beat_timing(), async {
+            let sink = current().expect("the call's sink");
+            let (tx, rx) = mpsc::channel(8);
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let task = tokio::spawn(forward(
+                rx,
+                "compose.up",
+                sink.clone(),
+                beat_timing(),
+                stop_rx,
+            ));
+            tx.send(RunEvent::Started {
+                key: "k".into(),
+                node: "n".into(),
+                project: "p".into(),
+                slot: 0,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            sink.send(1.0, "late".into()).await;
+            finish(stop_tx, task).await;
+        })
+        .await;
+        let v = values(&rec);
+        assert!(v.len() >= 4, "{:?}", rec.messages());
+        assert!(v.windows(2).all(|w| w[0] < w[1]), "{v:?}");
+        let got = rec.messages();
+        assert!(got.iter().any(|m| m == "compose.up: started"), "{got:?}");
+        assert!(
+            got.iter()
+                .any(|m| m.starts_with("compose_run: still running (")),
+            "{got:?}"
+        );
     }
 
     #[tokio::test]

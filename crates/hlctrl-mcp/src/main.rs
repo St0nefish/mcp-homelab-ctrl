@@ -9413,7 +9413,13 @@ impl rmcp::ServerHandler for HomelabServer {
                 limit,
                 principal::scope(
                     principal.clone(),
-                    progress::scope(progress, router.call(call)),
+                    progress::heartbeat_scope(
+                        progress,
+                        &tool,
+                        progress::Timing::DEFAULT,
+                        // Boxed: the call's future is large and call_tool is deep in debug builds.
+                        Box::pin(router.call(call)),
+                    ),
                 ),
             ),
         ))
@@ -9606,7 +9612,10 @@ impl HostPolicy {
 /// The streamable-HTTP settings for every MCP route: the `Host` and `Origin`
 /// checks `hosts` calls for, an explicit SSE keepalive, so a held response
 /// stream (a `subscriptions/listen` request, a long call) is never silent for
-/// longer than [`SSE_KEEP_ALIVE`], and no session: every request is served on
+/// longer than [`SSE_KEEP_ALIVE`] (that comment does not reset a client's call
+/// timeout; a call whose request carries a progress token also gets
+/// `notifications/progress` every 15 s of silence, [`progress::heartbeat_scope`],
+/// on the operator and grant routes alike), and no session: every request is served on
 /// its own and must say which revision it speaks and who the client is in its
 /// own `_meta`.
 fn http_config(hosts: &HostPolicy) -> StreamableHttpServerConfig {
@@ -9695,7 +9704,9 @@ fn limit_mcp_router(router: Router, max: usize) -> Router {
     router.layer(axum::middleware::from_fn_with_state(max, limit_body))
 }
 
-/// How often an idle SSE response stream gets a keepalive comment.
+/// How often an idle SSE response stream gets a keepalive comment. A client
+/// that times a call out on `notifications/progress` is served by
+/// [`progress::heartbeat_scope`], not by this.
 const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Logs how one tool call ended: once on [`finish`](Self::finish), or, when the
