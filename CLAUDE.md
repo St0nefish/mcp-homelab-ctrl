@@ -333,8 +333,9 @@ docker/dev/run.sh --shell                     # interactive shell
 ```
 
 `flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
-host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks in a
-pinned `nixos/nix` container.
+host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks directly
+when `nix` is on PATH (the CI runner image) and otherwise in a pinned `nixos/nix`
+container (`NIX_DIRECT=0` or `1` forces one).
 `git add` new files first; flakes only see tracked files:
 
 ```bash
@@ -749,8 +750,8 @@ labeled; concurrency `pr-<n>`), with these jobs:
   (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
   tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the
   pinned Rust like `rust` does, and no secret) and the flake's
-  eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
-  `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
+  eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, direct when
+  `nix` is on PATH, else a pinned `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
   `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
