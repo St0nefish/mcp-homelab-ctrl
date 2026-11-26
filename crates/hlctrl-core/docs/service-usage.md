@@ -373,7 +373,7 @@ name, judged here.
     without `_FILE`, e.g. `POSTGRES_PASSWORD`). Use it when the image reads `*_FILE`.
   - `env_file` `NAME.env`: `env_file: ./secrets/NAME.env`, when it does not.
   - The secret must exist first (`not_found` otherwise). A second call changes nothing
-    (`changed: false`). Flow style, anchors, several documents, a variable the service
+    (`changed: false`). Flow style, anchors or aliases, several documents, a variable the service
     also sets directly, an edit that would add, drop or move a `!reset` or `!override`
     tag, or an edit that would change anything else is `invalid_input`:
     edit the file by hand then. It writes like `homelab_file_edit` (lock, `pre-`
@@ -702,7 +702,11 @@ name, judged here.
   string would read as another type (`"on"`, `"0644"`, `"1:30"`), no comments, and no
   `!reset` or `!override` tag shown. An edit that would add, drop or move such a tag is
   refused (`lifecycle:edit_by_hand`; `invalid_input` for `homelab_secret_wire`): make it
-  with `homelab_file_edit`. This applies to every caller.
+  with `homelab_file_edit`. So is a compose file that defines or uses a real YAML anchor
+  or alias, as the parser reads it: a `*` or `&` in a comment or inside a scalar (a cron
+  line `0 */6 * * *`, `groups[*]`, `&&`) is data and is no refusal. The reverse-proxy
+  edit of a traefik compose file (`homelab_project_route`, and the teardown steps that
+  use it) checks this only when it has an edit to make. This applies to every caller.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
 - A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
   moved there as a write would; failing content is `validation_failed` and is not moved.
@@ -977,7 +981,11 @@ beyond it.
     ceiling.
   - `homelab_compose_baseline_remove` (`hlctrl compose-baseline-remove`): one item
     leaves it ("we don't need `allow-sudo` any more"); name it exactly as
-    `homelab_compose_baseline` reports it.
+    `homelab_compose_baseline` reports it. Without `item`, and with `node`, for a
+    project that no longer exists there, it forgets the project's whole record on the
+    node and in the state repo (a torn-down project's record would otherwise stay: the
+    other baseline tools find no project); `service` is the project's name. An `item`
+    for a gone project, or none for one that exists, is `invalid_input`.
   Each answers with `changes`: per service, what was `added` and `removed`, with the node,
   the project and your `reason`. A project with no record gets one from its running
   containers first: that seed is listed first, marked `seeded`, in the question and in
@@ -1334,7 +1342,7 @@ than by hand: each is one call that plans every step first and then runs them in
   node (the result says so). Pick `dataset` for data that needs its own snapshots,
   quota or properties, such as a database; `dir` for the rest. `files` seeds the
   directory. The file's comments and other services are kept; a file in flow style or
-  with anchors, or an edit that would add, drop or move a `!reset` or `!override` tag, is
+  with real anchors or aliases (a `*` or `&` in a comment or scalar is no anchor), or an edit that would add, drop or move a `!reset` or `!override` tag, is
   refused (`lifecycle:edit_by_hand`): edit it with the file tools. The
   same call again finishes a run that stopped; another definition under an existing
   name is refused (`lifecycle:service_exists`). `homelab_service_list` shows each
@@ -1406,6 +1414,13 @@ than by hand: each is one call that plans every step first and then runs them in
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
   no other project joins), in one traefik edit.
+- **A teardown forgets the project's compose baseline** (admin: the last step,
+  `baseline`, deletes the node's record of what the owner set up for it, and the copy in
+  the state repo is removed too, `history` in the reply). A failure there does not fail
+  the teardown: the step is skipped and `left_for_you` names the record, which
+  `homelab_compose_baseline_remove` without `item` (and with `node`) removes later. A
+  tenant never tears a project down; where the core runs one for a tenant it leaves the
+  record and says so in `left_for_you`: an admin-set baseline is the owner's to drop.
 - **`homelab_drift`** compares a node's running projects with their compose files and
   with **standards**; it changes nothing. Its `orphan_containers` check (admin only, node-wide)
   lists containers, stopped ones too, whose compose service is no longer in the project's

@@ -18,7 +18,7 @@ use super::method::Method;
 use super::ops::{NoParams, Op};
 use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
-use super::types::{NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
+use super::types::{LockName, NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
 
 fn name_error(what: &'static str, value: &str, rule: &'static str) -> NameError {
     NameError {
@@ -3339,6 +3339,53 @@ pub struct BaselineRemoveParams {
     /// [`BaselineAddParams::expect`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
+}
+
+/// `compose.baseline_forget`: the whole baseline record of a project that no
+/// longer exists is deleted. The admin's only (a tenant is `denied`, rule
+/// `admin_only`), under the project's EX lock; no compose file is read and
+/// nothing is seeded. A project with no record is answered `removed: false`,
+/// so a repeat is a no-op.
+///
+/// The record is named by the project and locked under a directory name
+/// (the project's lock unit), which a directory that is gone can no longer
+/// supply, so the request carries it:
+///
+/// - `dir` set: the lock unit of the directory a teardown just destroyed.
+///   The caller states it; the helper does not look the project up.
+/// - `dir` absent: an orphan record. The project's own name is the lock
+///   unit, and the helper first checks that no directory defines the project
+///   (the enumeration does not find it): a project that still exists is
+///   `conflict` (reason `project_exists`) and nothing is removed.
+pub struct ComposeBaselineForget;
+
+impl Op for ComposeBaselineForget {
+    const METHOD: Method = Method::ComposeBaselineForget;
+    type Params = BaselineForgetParams;
+    type Result = BaselineForgetResult;
+}
+
+/// `compose.baseline_forget`'s request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineForgetParams {
+    pub project: ProjectName,
+    /// Who the request is made for: the admin, or it is `denied`.
+    pub role: Role,
+    /// The lock unit (top-level directory name) the project lived in; absent
+    /// for an orphan record, whose directory the helper proves absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<LockName>,
+}
+
+/// What `compose.baseline_forget` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineForgetResult {
+    /// A record existed (readable or not) and was deleted; `false` when the
+    /// project had none.
+    pub removed: bool,
 }
 
 /// What `compose.baseline_set` and `compose.baseline_remove` did.

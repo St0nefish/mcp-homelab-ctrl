@@ -23,6 +23,11 @@
 //! given, and its record is copied to the history in git (`history`:
 //! `committed`, `unchanged` or `pending`; best effort, never failing the
 //! change, see `hlctrl_core::baseline_history`).
+//!
+//! `homelab_compose_baseline_remove` has a second form, for a project that no
+//! longer exists ([`HomelabServer::baseline_remove`]): with no item and a
+//! node it forgets the whole record on the node and removes its copy from the
+//! history. Operators only, like the rest.
 
 use hlctrl_core::HlError;
 use hlctrl_core::compose_baseline::{self, BaselineChanged, ChangeTarget, Run};
@@ -74,6 +79,7 @@ impl Change {
 /// (a project, service or container name, as `homelab_compose_baseline`
 /// takes it), the node when the name exists on more than one, the call's
 /// reason and its `changelog` argument.
+#[derive(Clone, Copy)]
 pub(crate) struct Call<'a> {
     pub locator: &'a str,
     pub node: Option<&'a str>,
@@ -194,6 +200,162 @@ impl HomelabServer {
         }
         Ok(out)
     }
+
+    /// `homelab_compose_baseline_remove`: with an `item` (`scope`), the
+    /// change [`baseline_change`](Self::baseline_change) makes; without one,
+    /// the record of a project that no longer exists is forgotten
+    /// ([`baseline_forget_orphan`](Self::baseline_forget_orphan)).
+    ///
+    /// The project is "gone" when the locator matches nothing on the `node`
+    /// the call names: then an item is `invalid_input` (there is nothing to
+    /// drop it from) and no item forgets the record. Without a `node` the
+    /// locator's `not_found` stands, since no node is known to hold an
+    /// orphan.
+    ///
+    /// # Errors
+    ///
+    /// As [`baseline_change`](Self::baseline_change); `invalid_input` for an
+    /// item given for a project that is gone, or omitted for one that
+    /// exists.
+    pub(crate) async fn baseline_remove(
+        &self,
+        tool: &'static str,
+        op: &'static str,
+        call: Call<'_>,
+        scope: Option<(Option<ServiceName>, Item)>,
+    ) -> Result<Value, HlError> {
+        let principal = Self::caller()?;
+        if matches!(principal, Principal::Grant(_)) {
+            return Err(HlError::ForbiddenByGrant { op: op.to_string() });
+        }
+        let Some((service, item)) = scope else {
+            return match self.located_project(&principal, op, call).await {
+                Ok(Some(m)) => Err(compose_baseline::item_for_existing_project(
+                    &m.project, &m.node,
+                )),
+                Ok(None) => {
+                    self.baseline_forget_orphan(&principal, tool, op, call)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+        };
+        match self
+            .baseline_change(tool, op, call, Change::Remove { service, item })
+            .await
+        {
+            Err(e @ HlError::NotFound { .. }) if call.node.is_some() => {
+                // `not_found` is also the helper's answer for an item the
+                // record does not hold: only a project that is gone changes it.
+                if let Ok(None) = self.located_project(&principal, op, call).await {
+                    return Err(compose_baseline::item_for_gone_project(
+                        call.node.unwrap_or_default(),
+                    ));
+                }
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    /// The project `call` locates, when it exists: `Ok(None)` when no project
+    /// of that exact name exists on the call's `node` (and a node is named);
+    /// every other failure of the lookup is its error. Asks nobody.
+    ///
+    /// With a `node` the project is taken by its label there
+    /// ([`HomelabServer::exact_project_target`]): another project's service,
+    /// container or image carrying the name neither makes a gone project
+    /// exist nor makes the lookup ambiguous or resolve to that other project.
+    /// A principal whose rules cannot cover the node is refused before the
+    /// node is asked, and a node that cannot be asked is its error, never
+    /// "gone". Without a node the locator resolves as for every project tool.
+    async fn located_project(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        call: Call<'_>,
+    ) -> Result<Option<hlctrl_core::types::ServiceMatch>, HlError> {
+        if let Some(node) = call.node {
+            return Ok(self
+                .exact_project_target(principal, op, call.locator, node)
+                .await?
+                .map(|auth| auth.project().clone()));
+        }
+        crate::approval::deferring(async {
+            let (_inv, auth) = self
+                .project_target(principal, op, call.locator, call.node)
+                .await?;
+            Ok::<_, HlError>(Some(auth.project().clone()))
+        })
+        .await
+    }
+
+    /// Forget the whole baseline record of the project named `call.locator`
+    /// on `call.node`, which no longer exists there, and remove its copy
+    /// from the history in git. The node's helper proves the project absent
+    /// (`conflict`, reason `project_exists`, otherwise) and takes the
+    /// project's lock; the answer is `removed: false` when the node held no
+    /// record. The principal must be allowed `op` on the project as for any
+    /// baseline change (an OAuth client limited to some projects keeps to
+    /// them); the helper op is not grantable.
+    async fn baseline_forget_orphan(
+        &self,
+        principal: &Principal,
+        tool: &'static str,
+        op: &'static str,
+        call: Call<'_>,
+    ) -> Result<Value, HlError> {
+        let node = call.node.unwrap_or_default();
+        let project = compose_baseline::gone_project(call.locator, node)?;
+        let inv = self.load_inventory().await?;
+        let host = node_entry(&inv, node)?.ssh_host.clone();
+        let gone = hlctrl_core::types::ServiceMatch {
+            project: project.as_str().to_string(),
+            service: String::new(),
+            node: node.to_string(),
+            container: String::new(),
+            state: String::new(),
+            status: String::new(),
+            image: String::new(),
+            compose_path: String::new(),
+            ports: Vec::new(),
+            root: None,
+        };
+        let auth = self.authorize(principal, op, crate::authz::Project(gone))?;
+        auth.require(op)?;
+        self.enforce_policy(op, Some(project.as_str()), call.reason)?;
+        let target = ChangeTarget {
+            runner: self.runner.as_ref(),
+            node,
+            host: &host,
+            user: &self.cfg.deploy_user,
+            project: &project,
+            role: &Role::Admin,
+            reason: call.reason,
+        };
+        let forgotten = compose_baseline::forget(&target, None).await?;
+        let logged = self
+            .log_change(
+                crate::PolicyKey {
+                    op,
+                    project: Some(project.as_str()),
+                },
+                "baseline",
+                "forget",
+                node,
+                project.as_str(),
+                &call.reason.map(str::to_string),
+                call.changelog,
+            )
+            .await;
+        let mut out = serde_json::to_value(&forgotten).unwrap_or_else(|_| json!({}));
+        out["changelog"] = logged;
+        out["history"] = self
+            .baseline_history_removed(node, &project, tool, call.reason)
+            .await;
+        Ok(out)
+    }
+
     /// The helper op for `change` on the node `node` (at `host`), run as
     /// `run` says: a preview, or the change that must be the previewed one.
     async fn baseline_run(

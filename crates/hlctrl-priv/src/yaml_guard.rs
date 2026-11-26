@@ -7,6 +7,11 @@
 //! start or a flow indicator) is refused wherever it appears, comments and
 //! strings included. `a&b` and `a*b` are data and pass. The price is refusing a
 //! comment such as `# the *arr stack`; write `arr` there.
+//!
+//! That is the rule for configuration (node policy, `server.yaml` sections,
+//! `.hlctrl.yaml`). A compose file is judged by what the parser sees
+//! ([`crate::yaml::scan::anchor_or_alias`]): a `*` or `&` in a comment or
+//! scalar is data there.
 
 /// Where an anchor or alias begins, 1-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -53,9 +53,13 @@
 //! integer range of an untyped read, and, when a reader asks through
 //! [`Rules`], refused tags and leading-zero integers.
 //!
-//! The lexical checks of [`crate::yaml_guard`] (no anchor or alias at all,
-//! keys that differ only in scalar type) are not part of a read here: a
-//! loader that wants them runs them on the text first.
+//! The checks of [`crate::yaml_guard`] (no anchor or alias at all, keys that
+//! differ only in scalar type) are not part of a read here: a loader that
+//! wants them runs them on the text first. A loader of a compose file that
+//! refuses anchors and aliases asks [`scan::anchor_or_alias`], which judges
+//! by the parser's events: a `*` or `&` in a comment or a scalar
+//! (`*/6 * * *`, `groups[*]`, `&&`) is data, a real anchor, alias or merge
+//! alias is found with its line and column.
 //!
 //! # Errors
 //!
@@ -153,8 +157,10 @@
 //! bomb (each anchor a list of aliases of the one before) is refused. The
 //! other size budgets stay at the library's defaults, except
 //! [`Profile::Config`]'s tighter node, event and depth limits. A loader that
-//! refuses any anchor or alias (the node policy) does so with
-//! [`crate::yaml_guard`]'s lexical check, which a read does not run.
+//! refuses any anchor or alias does so with a check a read does not run:
+//! [`crate::yaml_guard`]'s lexical one for the node policy and the other
+//! configuration files (a comment holding `*name` is refused there), or
+//! [`scan::anchor_or_alias`], by parser events, for compose files.
 //!
 //! ## Documents and encoding
 //!

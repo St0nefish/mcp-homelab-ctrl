@@ -9375,3 +9375,85 @@ fn copy_in_stops_a_probe_that_dribbles_at_the_header() {
         "the probe, the write and the read-back"
     );
 }
+impl Fx {
+    fn baseline_forget_as(&self, role: &Value, dir: Option<&str>) -> Value {
+        let mut params = json!({"project": "web"});
+        if let Some(d) = dir {
+            params["dir"] = json!(d);
+        }
+        self.call_as("compose.baseline_forget", params, role)
+    }
+
+    /// An admin run of `web`, which leaves its baseline record.
+    fn with_web_record(&self) -> String {
+        let r = self.root.display().to_string();
+        self.set_config(config_json(&r, &self.shared()));
+        assert_eq!(ok(&self.up_as(&admin()))["exit_code"], 0);
+        self.record_text().expect("an admin run writes the record")
+    }
+}
+
+/// `compose.baseline_forget` with the directory's lock unit deletes the
+/// record without looking the project up (the directory may be gone), and a
+/// repeat is `removed: false`.
+#[test]
+fn baseline_forget_with_a_dir_deletes_the_record_and_is_idempotent() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.with_web_record();
+    // Another project's record is left alone.
+    std::fs::write(fx.path("baseline/other.json"), "{}").unwrap();
+    fx.clear_log();
+    let res = fx.baseline_forget_as(&admin(), Some("web"));
+    assert_eq!(ok(&res)["removed"], true, "{res}");
+    assert!(fx.record_text().is_none());
+    assert!(fx.path("baseline/other.json").is_file());
+    assert!(fx.runs().is_empty(), "nothing is run to forget a record");
+    let res = fx.baseline_forget_as(&admin(), Some("web"));
+    assert_eq!(ok(&res)["removed"], false, "{res}");
+}
+
+/// A tenant is `denied` (rule `admin_only`) before anything is done, whatever
+/// its projects, and the record stays.
+#[test]
+fn baseline_forget_is_the_admins() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let before = fx.with_web_record();
+    for role in [web_tenant(), tenant(&["other"], true), tenant(&[], false)] {
+        for dir in [Some("web"), None] {
+            let res = fx.baseline_forget_as(&role, dir);
+            assert_eq!(err_kind(&res), "denied", "{role}: {res}");
+            assert_eq!(res["error"]["data"]["rule"], "admin_only", "{role}");
+        }
+    }
+    assert_eq!(fx.record_text().as_deref(), Some(before.as_str()));
+}
+
+/// Without a directory the helper proves the project absent first: a project
+/// that still exists is `conflict` (`project_exists`) and its record stays;
+/// once its directory and containers are gone the orphan record is deleted.
+#[test]
+fn baseline_forget_of_an_orphan_needs_the_project_gone() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let before = fx.with_web_record();
+    let res = fx.baseline_forget_as(&admin(), None);
+    assert_eq!(err_kind(&res), "conflict", "{res}");
+    assert_eq!(res["error"]["data"]["reason"], "project_exists");
+    assert_eq!(fx.record_text().as_deref(), Some(before.as_str()));
+
+    std::fs::remove_dir_all(fx.path("apps/web")).unwrap();
+    std::fs::write(fx.path("fx/ps.out"), "").unwrap();
+    let res = fx.baseline_forget_as(&admin(), None);
+    assert_eq!(ok(&res)["removed"], true, "{res}");
+    assert!(fx.record_text().is_none());
+    let res = fx.baseline_forget_as(&admin(), None);
+    assert_eq!(ok(&res)["removed"], false, "{res}");
+}

@@ -10,10 +10,10 @@
 
 use hlctrl_core::HlError;
 use hlctrl_core::priv_client::PrivClient;
-use hlctrl_core::priv_client::proto::Role;
 use hlctrl_core::priv_client::proto::docker_ops::{
-    BaselineOrigin, BaselineView, ComposeBaseline, ComposeConfig,
+    BaselineOrigin, BaselineView, ComposeBaseline, ComposeBaselineForget, ComposeConfig,
 };
+use hlctrl_core::priv_client::proto::{ErrorKind, Role};
 use serde_json::{Value, json};
 use serial_test::serial;
 
@@ -333,4 +333,92 @@ async fn helper_baseline_ceiling() {
     up(&client, tenant())
         .await
         .expect("the tenant keeps what the admin recorded");
+}
+
+/// `compose.baseline_forget`, the admin's deletion of a project's whole
+/// baseline record, on the real helper:
+///
+/// - a tenant is `denied` (rule `admin_only`) and the record stays;
+/// - with no `dir` the project must be gone: the helper refuses a project
+///   that still exists (`conflict`, reason `project_exists`);
+/// - with the directory's lock unit it deletes the record without looking
+///   the project up, and a repeat is `removed: false`;
+/// - an orphan record (no project of that name on the node, no `dir`) is
+///   deleted, the file included, whatever it holds.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_baseline_forget() {
+    let client = helper::client();
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let _restore = RestoreCompose;
+    let _cleanup = ProjectCleanup(PROJECT);
+    clear_baseline(PROJECT);
+    let exists = |project: &str| {
+        let out = guest_root_ok(&format!(
+            "test -e {} && echo yes || echo no",
+            baseline_file(project)
+        ));
+        hlctrl_core::line::strip_line_ending(&out).to_string()
+    };
+
+    write_compose(ETC_ONLY);
+    up(&client, helper::admin()).await.expect("the admin's up");
+    assert_eq!(exists(PROJECT), "yes");
+
+    let e = call::<ComposeBaselineForget>(
+        &client,
+        json!({"project": PROJECT, "role": tenant(), "dir": PROJECT}),
+    )
+    .await
+    .expect_err("a tenant forgets nothing");
+    assert!(
+        matches!(&e, HlError::Denied { data, .. } if data["rule"] == "admin_only"),
+        "{e:?}"
+    );
+    assert_eq!(exists(PROJECT), "yes");
+
+    let e = call::<ComposeBaselineForget>(
+        &client,
+        json!({"project": PROJECT, "role": helper::admin()}),
+    )
+    .await
+    .expect_err("the project still exists");
+    match &e {
+        HlError::Helper { error, .. } => {
+            assert_eq!(error.kind, ErrorKind::Conflict, "{error:?}");
+            assert_eq!(
+                error.data_str("reason"),
+                Some("project_exists"),
+                "{error:?}"
+            );
+        }
+        other => panic!("expected the helper's conflict, got {other:?}"),
+    }
+    assert_eq!(exists(PROJECT), "yes");
+
+    let forgot = |dir: Option<&str>| {
+        let mut p = json!({"project": PROJECT, "role": helper::admin()});
+        if let Some(d) = dir {
+            p["dir"] = json!(d);
+        }
+        call::<ComposeBaselineForget>(&client, p)
+    };
+    assert!(forgot(Some(PROJECT)).await.expect("forget").removed);
+    assert_eq!(exists(PROJECT), "no");
+    assert!(!forgot(Some(PROJECT)).await.expect("a repeat").removed);
+
+    // An orphan: a record file for a project no directory defines.
+    let ghost = baseline_file("ghostly");
+    guest_root_ok(&format!(
+        "install -d -m 0700 /var/lib/hlctrl-priv/baseline && install -m 0600 /dev/null {ghost}"
+    ));
+    let r = call::<ComposeBaselineForget>(
+        &client,
+        json!({"project": "ghostly", "role": helper::admin()}),
+    )
+    .await
+    .expect("an orphan record is forgotten");
+    assert!(r.removed);
+    assert_eq!(exists("ghostly"), "no");
 }

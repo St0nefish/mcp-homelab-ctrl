@@ -653,6 +653,20 @@ pub struct BaselineItemArgs {
     item: String,
 }
 
+/// [`BaselineScopeArgs`] and the optional item `compose-baseline-remove`
+/// takes: with no item, the whole record of a project that no longer exists
+/// on `--node` is forgotten.
+#[derive(Debug, clap::Args)]
+pub struct BaselineRemoveArgs {
+    #[command(flatten)]
+    scope: BaselineScopeArgs,
+    /// The item, as JSON exactly as `compose-baseline -o json` reports it.
+    /// Leave it out, with `--node`, to forget the whole baseline record of a
+    /// project that no longer exists (SERVICE is then the project name).
+    #[arg(long)]
+    item: Option<String>,
+}
+
 /// The node-helper commands. Several groups, flattened into one command set:
 /// clap builds each enum's subcommands in one function whose debug-build
 /// frame grows with the variant count, so one enum of all of them would
@@ -1028,9 +1042,12 @@ pub enum FileTreeCmd {
 
     /// Drop one item from a compose project's baseline ceiling
     /// (`homelab_compose_baseline_remove`). ITEM is JSON exactly as
-    /// `hlctrl compose-baseline -o json` reports it.
+    /// `hlctrl compose-baseline -o json` reports it. Without --item and with
+    /// --node, for a project that no longer exists on that node (a torn-down
+    /// project's record outlives it), forget its whole baseline record on the
+    /// node and in the baseline history.
     #[command(name = "compose-baseline-remove")]
-    ComposeBaselineRemove(BaselineItemArgs),
+    ComposeBaselineRemove(BaselineRemoveArgs),
 }
 
 /// The docker-secret commands of [`NodeCmd`].
@@ -2495,22 +2512,8 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             .await
         }
 
-        FileTreeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
-            let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
-            let svc = hlctrl_core::compose_baseline::item_scope(
-                &scope.service,
-                scope.compose_service.as_deref(),
-                &item,
-            )?;
-            baseline_change(
-                env,
-                &scope.service,
-                scope.node.as_deref(),
-                scope.reason.as_deref(),
-                scope.log.mode(),
-                BaselineChangeCmd::Remove(svc, item),
-            )
-            .await
+        FileTreeCmd::ComposeBaselineRemove(BaselineRemoveArgs { scope, item }) => {
+            baseline_remove(env, scope, item).await
         }
     }
 }
@@ -4529,6 +4532,132 @@ async fn baseline_change(
     Ok(body)
 }
 
+/// `compose-baseline-remove`: with an item, the change `baseline_change`
+/// makes; without one, the record of a project that no longer exists on
+/// `--node` is forgotten (the tool's second form, with the same refusals:
+/// an item for a gone project, or none for one that exists, is
+/// `invalid_input`; without `--node` the locator's `not_found` stands).
+async fn baseline_remove(
+    env: &Env<'_>,
+    scope: BaselineScopeArgs,
+    item: Option<String>,
+) -> Result<Value> {
+    use hlctrl_core::compose_baseline::{self, ChangeTarget};
+    let BaselineScopeArgs {
+        service,
+        compose_service,
+        node,
+        reason,
+        log,
+    } = scope;
+    let parsed = match &item {
+        Some(text) => {
+            let item = compose_baseline::parse_item_text(text)?;
+            let svc = compose_baseline::item_scope(&service, compose_service.as_deref(), &item)?;
+            Some((svc, item))
+        }
+        None if compose_service.is_some() => {
+            return Err(HlError::InvalidInput {
+                message: "--compose-service is given without --item: an omitted item forgets \
+                          the whole baseline record of a project that no longer exists"
+                    .into(),
+            }
+            .into());
+        }
+        None => None,
+    };
+    // Whether a project of exactly that name exists on the named node: the
+    // name is matched as a project label only, and a node that cannot be
+    // asked is its error, never "gone". Without a node the locator's own
+    // resolution (and its `not_found`) stands.
+    let gone = match node.as_deref() {
+        Some(n) => {
+            hlctrl_core::discovery::locate_project_exact(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                n,
+            )
+            .await?
+        }
+        None => Some(resolve_target(
+            which_with(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                None,
+                NameMatch::Fuzzy,
+            )
+            .await?
+            .matches,
+            None,
+        )?),
+    };
+    match (parsed, gone) {
+        (Some((svc, item)), Some(_)) => {
+            baseline_change(
+                env,
+                &service,
+                node.as_deref(),
+                reason.as_deref(),
+                log.mode(),
+                BaselineChangeCmd::Remove(svc, item),
+            )
+            .await
+        }
+        (Some(_), None) => {
+            Err(compose_baseline::item_for_gone_project(node.as_deref().unwrap_or_default()).into())
+        }
+        (None, Some(m)) => {
+            Err(compose_baseline::item_for_existing_project(&m.project, &m.node).into())
+        }
+        (None, None) => {
+            let node = node.as_deref().unwrap_or_default();
+            let project = compose_baseline::gone_project(&service, node)?;
+            let entry = env.inv.get(node).ok_or_else(|| HlError::UnknownNode {
+                node: node.to_string(),
+            })?;
+            let role = hlctrl_priv::proto::role::Role::Admin;
+            let t = ChangeTarget {
+                runner: env.runner.as_ref(),
+                node,
+                host: &entry.ssh_host,
+                user: &env.cfg.deploy_user,
+                project: &project,
+                role: &role,
+                reason: reason.as_deref(),
+            };
+            let forgotten = compose_baseline::forget(&t, None).await?;
+            let mut body = serde_json::to_value(&forgotten).unwrap_or_else(|_| json!({}));
+            body["changelog"] = env
+                .log_as(
+                    ChangeRecord {
+                        area: "baseline",
+                        op: "forget",
+                        node,
+                        subject: project.as_str(),
+                    },
+                    reason.as_deref(),
+                    log.mode(),
+                )
+                .await;
+            // Git's copy goes too (best effort: `pending` says a repeat of
+            // this command settles it).
+            body["history"] = crate::baseline_history::removed_of(
+                env.cfg,
+                node,
+                &project,
+                "hlctrl compose-baseline-remove",
+                reason.as_deref(),
+            )
+            .await;
+            Ok(body)
+        }
+    }
+}
+
 /// Proceed when `--yes` was given; otherwise ask `confirm` for `target`.
 fn confirmed(yes: bool, target: &str, confirm: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     if yes { Ok(()) } else { confirm(target) }
@@ -6137,6 +6266,174 @@ mod tests {
         }
         assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
         assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+    }
+
+    /// `compose-baseline-remove` without `--item`, for a project nothing
+    /// matches on `--node` (a torn-down one), forgets the node's whole record
+    /// as the admin and reports `removed` and its `history`; the arguments
+    /// are the tool's: an item for a gone project, none for an existing one,
+    /// no `--node`, and `--compose-service` without an item are refused before
+    /// the helper is called.
+    #[tokio::test]
+    async fn compose_baseline_remove_without_an_item_forgets_a_gone_projects_record() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeLocate, PsFilter};
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "web" => {
+                    vec![myapp_row("myapp-web-1", "running")]
+                }
+                PsFilter::Project(s) if s.as_str() == "myapp" => {
+                    vec![myapp_row("myapp-web-1", "running")]
+                }
+                _ => vec![],
+            })
+        });
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.with_baseline_forget();
+        h.with_baseline_remove();
+
+        let out = run_cmd(
+            &h,
+            &[
+                "compose-baseline-remove",
+                "oldproj",
+                "--node",
+                "box4",
+                "--reason",
+                "torn down",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4", "{out}");
+        assert_eq!(out["project"], "oldproj", "{out}");
+        assert_eq!(out["removed"], true, "{out}");
+        // No state clone here: git's copy is pending, the forget stands.
+        assert_eq!(out["history"]["status"], "pending", "{out}");
+        let sent = h.calls_of(Method::ComposeBaselineForget);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["project"], "oldproj");
+        assert_eq!(sent[0].params["role"], "admin");
+        assert_eq!(sent[0].params.get("dir"), None);
+
+        // A gone project named like another project's service is gone: only
+        // the project label counts, so its record is forgotten (`web` is a
+        // service of `myapp`).
+        let out = run_cmd(
+            &h,
+            &["compose-baseline-remove", "web", "--node", "box4"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["project"], "web", "{out}");
+        assert_eq!(out["removed"], true, "{out}");
+        let sent = h.calls_of(Method::ComposeBaselineForget);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].params["project"], "web");
+
+        let refused = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            let h = &h;
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                format!("{:#}", run_cmd(h, &args, &never_asked).await.unwrap_err())
+            }
+        };
+        let msg = refused(&[
+            "compose-baseline-remove",
+            "oldproj",
+            "--node",
+            "box4",
+            "--item",
+            r#"{"kind":"privileged"}"#,
+        ])
+        .await;
+        assert!(msg.contains("omit item"), "{msg}");
+        let msg = refused(&["compose-baseline-remove", "myapp", "--node", "box4"]).await;
+        assert!(msg.contains("exists on box4"), "{msg}");
+        let msg = refused(&["compose-baseline-remove", "oldproj"]).await;
+        assert!(
+            msg.contains("not found") || msg.contains("not_found"),
+            "{msg}"
+        );
+        let msg = refused(&[
+            "compose-baseline-remove",
+            "oldproj",
+            "--node",
+            "box4",
+            "--compose-service",
+            "web",
+        ])
+        .await;
+        assert!(msg.contains("--compose-service"), "{msg}");
+        assert_eq!(h.calls_of(Method::ComposeBaselineForget).len(), 2);
+        assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+    }
+
+    /// The project `web` exists on `--node` and `myapp` has a service named
+    /// `web`: `compose-baseline-remove web` without an item refuses naming the
+    /// project `web` (the project label is matched, so it is neither
+    /// ambiguous nor `myapp`), and forgets nothing.
+    #[tokio::test]
+    async fn compose_baseline_remove_without_an_item_names_the_project_it_found() {
+        use hlctrl_core::priv_client::proto::docker_ops::PsFilter;
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|p| {
+            let mut web_project = myapp_row("web-api-1", "running");
+            web_project.project = Some("web".into());
+            web_project.service = Some("api".into());
+            let mut myapp_web = myapp_row("myapp-web-1", "running");
+            myapp_web.service = Some("web".into());
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "web" => vec![myapp_web],
+                PsFilter::Project(s) if s.as_str() == "web" => vec![web_project],
+                _ => vec![],
+            })
+        });
+        h.with_baseline_forget();
+        let e = run_cmd(
+            &h,
+            &["compose-baseline-remove", "web", "--node", "box4"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("project web exists on box4"), "{msg}");
+        assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+    }
+
+    /// A `--node` that cannot be reached is `unreachable`, never "the project
+    /// is gone": no record is forgotten on a guess.
+    #[tokio::test]
+    async fn compose_baseline_remove_on_an_unreachable_node_is_unreachable() {
+        let h = FakeHelper::new();
+        h.with_baseline_forget();
+        let runner = hlctrl_core::test_nodes::Nodes::new()
+            .up("other-host", h.clone())
+            .down("box4-host", "no route", "no route to host");
+        let inv = inventory();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(runner),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+        let e = execute(
+            parse(&["compose-baseline-remove", "oldproj", "--node", "box4"]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Unreachable { .. }), "{e:#}");
+        assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
     }
 
     /// Each change command copies the node's record to the history in the

@@ -25,7 +25,13 @@
 //! directory: the tree); and on ZFS `sanoid` (every section at or under the
 //! dataset, removed after the destroy so a failed destroy leaves the data
 //! snapshotted) and `destroy_replica` (`<replica prefix>/<dataset>` on the
-//! replica node, unless kept).
+//! replica node, unless kept); last, for the admin, `baseline` (the project's
+//! compose baseline record on the node, which `compose.baseline_forget`
+//! deletes under the directory's lock unit now that no lookup can find the
+//! project). A tenant's teardown leaves the record and says so in `left`:
+//! an admin-set baseline is the owner's to drop. A `baseline` that cannot
+//! be forgotten does not fail the teardown (nothing else is left undone, and
+//! a re-run finds no project): the step is skipped and `left` names it.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -33,8 +39,8 @@ use std::sync::Arc;
 use hlctrl_priv::proto::docker_ops::{
     ComposeLocate, ComposeVerb, LabelKeys, ProjectParams, WellKnownLabel,
 };
-use hlctrl_priv::proto::role::Role;
-use hlctrl_priv::proto::types::{PathRef, ProjectName};
+use hlctrl_priv::proto::role::{CallerKind, Role};
+use hlctrl_priv::proto::types::{LockName, PathRef, ProjectName};
 use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathParams};
 use serde_json::json;
 
@@ -48,6 +54,18 @@ use crate::error::{HlError, Result};
 use crate::fs::destroy::{Blocker, DestroyOptions, HoldRef};
 use crate::fs::path::DatasetName;
 use crate::standards::RP_PREFIX;
+
+/// The id of the step that forgets the project's compose baseline record
+/// (the admin's teardown only).
+pub const BASELINE_STEP: &str = "baseline";
+
+/// Whether the journal of a teardown shows the baseline record forgotten on
+/// the node: its step ran and was done (an admin's teardown; a record the
+/// node did not hold counts).
+pub fn baseline_forgotten(j: &Journal) -> bool {
+    j.step(BASELINE_STEP)
+        .is_some_and(|s| s.status == super::StepStatus::Done)
+}
 
 /// A teardown call.
 #[derive(Debug, Clone, Default)]
@@ -551,6 +569,32 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             format!("destroy replica {rd} on {rn}"),
         ));
     }
+    // The compose baseline record outlives the directory unless the teardown
+    // removes it: the admin's own call does, a tenant's leaves it (an
+    // admin-set ceiling is the owner's to drop).
+    if steps.iter().any(|s| s.id == "destroy") {
+        match ctx.caller.kind() {
+            CallerKind::Admin => steps.push(PlannedStep::new(
+                BASELINE_STEP,
+                format!(
+                    "forget the compose baseline record of {} on {node}",
+                    at.project
+                ),
+            )),
+            CallerKind::Tenant => left.push(LeftItem::new(
+                "baseline",
+                &node,
+                format!(
+                    "the compose baseline record of {} stays on the node: remove it with \
+                     homelab_compose_baseline_remove (operator, no item) or hlctrl \
+                     compose-baseline-remove",
+                    at.project
+                ),
+                "only the owner removes a baseline record; a tenant's teardown never drops an \
+                 admin-set baseline",
+            )),
+        }
+    }
     let ask = ApprovalAsk {
         op: Lifecycle::Teardown.op().to_string(),
         node: node.clone(),
@@ -728,6 +772,84 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
             }
         })
         .await;
+    }
+    if p.steps.iter().any(|s| s.id == BASELINE_STEP) {
+        let mut not_removed = None;
+        run.step(BASELINE_STEP, async {
+            // The baseline outlives the directory; its lock unit is the
+            // top-level directory the project lived in, which a lookup can no
+            // longer supply. A failure here leaves a record and nothing
+            // else undone, and a re-run of the call would find no project,
+            // so it is reported, not raised: `left` names the way out.
+            let forgotten = async {
+                let dir = LockName::parse(p.at.dir_ref.rel.first())
+                    .map_err(|e| invalid(e.to_string()))?;
+                let target = crate::compose_baseline::ChangeTarget {
+                    runner: ctx.runner.as_ref(),
+                    node,
+                    host: &ctx.entry(node)?.ssh_host,
+                    user: &ctx.cfg.deploy_user,
+                    project: &p.at.project,
+                    role: &Role::Admin,
+                    reason: None,
+                };
+                crate::compose_baseline::forget(&target, Some(&dir)).await
+            }
+            .await;
+            Ok(match forgotten {
+                Ok(f) => StepEnd::Done(json!({"removed": f.removed})),
+                Err(e) => {
+                    let why = format!("the baseline record was not removed: {e}");
+                    let error = crate::error::envelope(&e);
+                    not_removed = Some((why.clone(), Some(error.clone())));
+                    StepEnd::SkippedByError { why, error }
+                }
+            })
+        })
+        .await;
+        // A step before this one failed after the storage was destroyed: the
+        // call cannot be repeated (the project can no longer be found), so
+        // the record is left for the owner here too.
+        let stopped_after_destroy = not_removed.is_none()
+            && run
+                .journal()
+                .step(BASELINE_STEP)
+                .is_some_and(|s| s.status == super::StepStatus::NotRun)
+            && run
+                .journal()
+                .step("destroy")
+                .is_some_and(|s| s.status == super::StepStatus::Done);
+        if stopped_after_destroy {
+            // The step that stopped the run: its structured error is the
+            // item's, so a caller reading `left_for_you` need not match the
+            // failed step by hand.
+            let stopped_by = run
+                .journal()
+                .steps
+                .iter()
+                .find(|s| s.status == super::StepStatus::Failed)
+                .and_then(|s| s.error.clone());
+            not_removed = Some((
+                "the teardown stopped after the storage was destroyed".to_string(),
+                stopped_by,
+            ));
+        }
+        if let Some((why, error)) = not_removed {
+            let left = LeftItem::new(
+                "baseline",
+                node,
+                format!(
+                    "the compose baseline record of {} stays on the node: remove it with \
+                     homelab_compose_baseline_remove (no item) or hlctrl compose-baseline-remove",
+                    p.at.project
+                ),
+                &why,
+            );
+            run.left(match error {
+                Some(error) => left.with_error(error),
+                None => left,
+            });
+        }
     }
     for l in p.left.clone() {
         run.left(l);

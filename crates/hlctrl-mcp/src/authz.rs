@@ -1240,6 +1240,74 @@ impl HomelabServer {
         .await
     }
 
+    /// The compose project labelled exactly `project` on `node`, authorized
+    /// for `op`; `Ok(None)` when none of that label exists there. Where
+    /// [`Self::project_target`] resolves a locator that may be a project,
+    /// service, container or image name, this takes the project label only,
+    /// so another project's service of the same name neither makes it
+    /// ambiguous nor stands in for it.
+    ///
+    /// Authorization comes first as far as the rules can decide it by name:
+    /// a restricted principal whose rules list `op` on no such node is
+    /// refused before the inventory is read or the node asked
+    /// ([`Self::require_node_listed`]); the resolved project is then
+    /// authorized as for every project tool. A node that cannot be asked is
+    /// its error, never `None` ([`discovery::locate_project_exact`]). Asks
+    /// nobody.
+    pub(crate) async fn exact_project_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        project: &str,
+        node: &str,
+    ) -> Result<Option<Authorized<Project>>, HlError> {
+        let named = json!({"type": "project", "project": project, "node": node});
+        self.require_node_listed(principal, op, node)?;
+        let inv = self.load_inventory().await?;
+        let found =
+            discovery::locate_project_exact(self.runner.as_ref(), &inv, &self.cfg, project, node)
+                .await;
+        let Some(mut m) = self.conceal(principal, op, &named, found)? else {
+            return Ok(None);
+        };
+        self.fill_roots(principal, op, &inv, std::slice::from_mut(&mut m), false)
+            .await?;
+        Ok(Some(self.authorize(principal, op, Project(m))?))
+    }
+
+    /// Refuse, from the rules alone and before anything is asked, a call on
+    /// `node` that a restricted principal's rules cannot cover: a grant, or
+    /// an OAuth operator limited by a `principals` entry
+    /// ([`principal::client_limit`]; one no longer listed is covered by
+    /// nothing), none of whose rules lists `op` on `node`. Every other
+    /// operator passes.
+    fn require_node_listed(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        node: &str,
+    ) -> Result<(), HlError> {
+        let listed = match principal {
+            Principal::Grant(g) => g.spec.nodes_for(op).contains(node),
+            Principal::Operator { .. } if principal.is_oauth_operator() => {
+                match principal::client_limit() {
+                    Some(principal::ClientLimit::Rules(spec)) => spec.nodes_for(op).contains(node),
+                    Some(principal::ClientLimit::Nothing) => false,
+                    None => true,
+                }
+            }
+            Principal::Operator { .. } => true,
+        };
+        if listed {
+            return Ok(());
+        }
+        Err(self.refuse(
+            op,
+            json!({"type": "node", "node": node}),
+            "no rule lists the op on that node",
+        ))
+    }
+
     /// Its `self_target` approval is asked when it ends, beside the tool's
     /// `always` reason, unless the caller gathers itself.
     async fn project_target_guarded(

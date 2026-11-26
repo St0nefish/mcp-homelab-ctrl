@@ -314,3 +314,50 @@ fn a_record_over_the_cap_is_not_written() {
         Stored::Missing
     );
 }
+
+/// `remove` deletes the record (readable or not) under the project's EX
+/// lock and reports whether there was one; a repeat, and a store whose
+/// directory does not exist, find none. Another project's record and the
+/// directory stay; another project's lock is refused.
+#[test]
+fn a_remove_deletes_only_this_projects_record_and_is_idempotent() {
+    let Some(fx) = fx() else { return };
+    let store = fx.store();
+    let scope = fx.scope("app", LockMode::Ex);
+    let lock = scope
+        .exclusive_project_lock(&LockName::parse("app").unwrap())
+        .unwrap();
+    assert!(
+        !store.remove(&lock, &key("app")).unwrap(),
+        "no directory yet: nothing to remove"
+    );
+
+    store
+        .write(&lock, &key("app"), &record("app", "a"))
+        .unwrap();
+    // A record under another name, written under its own lock.
+    {
+        let other = fx.scope("db", LockMode::Ex);
+        let l = other
+            .exclusive_project_lock(&LockName::parse("db").unwrap())
+            .unwrap();
+        store.write(&l, &key("db"), &record("db", "a")).unwrap();
+    }
+    assert!(store.remove(&lock, &key("app")).unwrap());
+    assert_eq!(
+        store.read(lock.shared(), &key("app")).unwrap(),
+        Stored::Missing
+    );
+    assert!(!store.remove(&lock, &key("app")).unwrap(), "a repeat");
+    let dir = fx.root.join("state/baseline");
+    assert!(dir.join("db.json").is_file());
+
+    // An unreadable record is removed all the same.
+    std::fs::write(dir.join("app.json"), b"not json").unwrap();
+    assert!(store.remove(&lock, &key("app")).unwrap());
+    assert!(!dir.join("app.json").exists());
+
+    // The lock must be the key's directory.
+    let e = store.remove(&lock, &key("db")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Internal, "{e:?}");
+}

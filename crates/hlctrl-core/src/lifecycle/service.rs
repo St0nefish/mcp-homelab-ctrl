@@ -365,10 +365,11 @@ pub async fn locate_node(
     Ok(m.node)
 }
 
-/// Parse `text` for an edit: anchors, aliases, several documents and tabs
+/// Parse `text` for an edit: anchors and aliases (as the parser sees them: a
+/// `*` or `&` in a comment or a scalar is data), several documents and tabs
 /// are refused ("edit by hand").
 pub(crate) fn parse_for_edit(path: &str, text: &str) -> Result<Yaml> {
-    if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
+    if let Some(at) = hlctrl_priv::yaml::scan::anchor_or_alias(text) {
         return Err(edit_by_hand(path, at));
     }
     check_layout(&Doc::new(text)).map_err(|why| edit_by_hand(path, why))?;
@@ -4858,6 +4859,14 @@ mod tests {
         assert_eq!(crate::error::envelope(&e)["rule"], "lifecycle:edit_by_hand");
         assert!(parse_for_edit("f", "x: &a 1\ny: *a\n").is_err());
         assert!(parse_for_edit("f", "a:\n\tb: 1\n").is_err());
+        // A `*` or `&` that is data is no anchor or alias.
+        assert!(
+            parse_for_edit(
+                "f",
+                "# the *arr stack\nservices:\n  a:\n    environment:\n      - S=0 */6 * * *\n      - R=contains(groups[*], 'x') && 'A'\n"
+            )
+            .is_ok()
+        );
     }
 
     // ── YAML characterization: block text spliced into files ─────────────────

@@ -647,7 +647,8 @@ enum ChangelogCmd {
         /// Only entries with date >= YYYY-MM-DD.
         #[arg(long)]
         since: Option<String>,
-        /// Only entries whose summary contains this substring.
+        /// Only entries whose summary contains this substring, or the entry of
+        /// the lifecycle call with this exact run id (`lc-YYYYMMDD-HHMMSS-xxxx`).
         #[arg(long = "match")]
         match_text: Option<String>,
         /// Cap results to at most N entries.
@@ -674,9 +675,13 @@ enum ChangelogCmd {
         limit: Option<usize>,
     },
 
-    /// Show the raw content of a single changelog entry.
+    /// Show the raw content of a single changelog entry. A project lifecycle
+    /// call's run id (`lc-YYYYMMDD-HHMMSS-xxxx`, in its journal and result)
+    /// shows the entry that call wrote: its steps, errors, warnings and what
+    /// was removed, kept and left. A call run with `--no-changelog`, or under
+    /// a policy that suppresses it, has none.
     Show {
-        /// Slug (stem) or substring to look up.
+        /// Slug (stem), substring of the filename, or lifecycle run id.
         slug_or_substr: String,
     },
 
@@ -1368,7 +1373,9 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                         println!("{}", serde_json::to_string_pretty(&wrapped)?);
                     }
                     OutputFormat::Table => {
-                        print!("{content}");
+                        // Entries hold text from nodes (the errors of a run):
+                        // control characters are shown, never obeyed.
+                        print!("{}", hlctrl_core::display_escape::escape_text(&content));
                     }
                 }
             }
@@ -2918,6 +2925,36 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("services").and_then(|s| s.as_object()),
     ) {
         format_baseline(&mut out, v, project_items, services);
+        return out;
+    }
+
+    // A forgotten baseline record (`hlctrl compose-baseline-remove` with no
+    // item): `removed` as a boolean beside the project, node and history.
+    if let (Some(removed), Some(_), Some(history)) = (
+        v.get("removed").and_then(|r| r.as_bool()),
+        v.get("project").and_then(|p| p.as_str()),
+        v.get("history"),
+    ) {
+        let _ = writeln!(
+            out,
+            "{} on {}: {}",
+            str_field(v, "project"),
+            str_field(v, "node"),
+            if removed {
+                "baseline record removed"
+            } else {
+                "no baseline record on the node"
+            }
+        );
+        let _ = writeln!(
+            out,
+            "{}",
+            baseline_history::removal_history_line(
+                history,
+                str_field(v, "project"),
+                str_field(v, "node")
+            )
+        );
         return out;
     }
 

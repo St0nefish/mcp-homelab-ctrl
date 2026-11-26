@@ -522,8 +522,22 @@ async fn finish(
     reason: Option<&str>,
     mode: EntryMode,
 ) -> Result<bool> {
+    finish_with(env, result, reason, mode, None).await
+}
+
+/// [`finish`], with a `history` value (the baseline history copy a teardown
+/// removed) added to the journal's JSON and printed as a line after the
+/// journal.
+async fn finish_with(
+    env: &Env<'_>,
+    result: std::result::Result<Journal, HlError>,
+    reason: Option<&str>,
+    mode: EntryMode,
+    history: Option<serde_json::Value>,
+) -> Result<bool> {
     let log = |j: &Journal| {
         let j = j.clone();
+        let history = history.clone();
         async move {
             hlctrl_core::changelog::log_lifecycle(
                 env.cfg,
@@ -531,6 +545,7 @@ async fn finish(
                 &tokio::sync::RwLock::new(()),
                 &j,
                 reason,
+                history.as_ref(),
                 mode,
             )
             .await
@@ -548,6 +563,9 @@ async fn finish(
         journal.changelog = log(&journal).await;
     }
     let mut v = journal.to_value();
+    if let Some(h) = &history {
+        v["history"] = h.clone();
+    }
     if let Some(c) = &cause {
         v["error"] = hlctrl_core::error::envelope(c);
     }
@@ -563,6 +581,18 @@ async fn finish(
             "{}",
             hlctrl_core::display_escape::escape_text(&journal.render())
         );
+        if let Some(h) = &history {
+            println!(
+                "{}",
+                hlctrl_core::display_escape::escape_line(
+                    &crate::baseline_history::removal_history_line(
+                        h,
+                        &journal.project,
+                        &journal.node
+                    )
+                )
+            );
+        }
         if let Some(c) = &cause {
             eprintln!(
                 "error: {}",
@@ -731,11 +761,32 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 }
             }
             let r = lc::teardown(&c, req).await;
-            finish(
+            // The teardown forgot the node's baseline record: git's copy
+            // goes too, best effort.
+            let history = match &r {
+                Ok(j) if lc::baseline_forgotten(j) => {
+                    match hlctrl_priv::proto::types::ProjectName::parse(&j.project) {
+                        Ok(p) => Some(
+                            crate::baseline_history::removed_of(
+                                env.cfg,
+                                &j.node,
+                                &p,
+                                "hlctrl project-teardown",
+                                reason.as_deref(),
+                            )
+                            .await,
+                        ),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            finish_with(
                 env,
                 r,
                 reason.as_deref(),
                 entry_mode(changelog, no_changelog, false),
+                history,
             )
             .await
         }
@@ -1635,9 +1686,17 @@ mod tests {
                     "network_remove",
                     "destroy",
                     "sanoid",
-                    "destroy_replica"
+                    "destroy_replica",
+                    "baseline"
                 ]
             );
+            // The node's record is forgotten under the directory's lock unit,
+            // and git's copy (none here) is reported with the journal.
+            assert_eq!(
+                t.lab.st().baseline_forgotten,
+                vec![("media".to_string(), Some("media".to_string()))]
+            );
+            assert_eq!(j["history"]["status"], "unchanged", "{j}");
             assert!(
                 statuses(j)
                     .iter()
@@ -1897,8 +1956,16 @@ mod tests {
                 assert!(r.unwrap(), "{fs:?}: {out:?}");
                 let j = out.last().unwrap();
                 let ids: Vec<String> = statuses(j).into_iter().map(|(i, _)| i).collect();
-                assert_eq!(ids.last().map(String::as_str), Some("destroy"), "{j}");
+                assert_eq!(ids.last().map(String::as_str), Some("baseline"), "{j}");
                 assert!(!ids.iter().any(|i| i == "sanoid" || i == "destroy_replica"));
+                // The project is `media` in a directory renamed to `films`:
+                // the record is the project's, the lock the directory's.
+                assert_eq!(
+                    t.lab.st().baseline_forgotten,
+                    vec![("media".to_string(), Some("films".to_string()))],
+                    "{fs:?}"
+                );
+                assert_eq!(j["history"]["status"], "unchanged", "{j}");
                 assert!(!t.lab.apps().join("films").exists(), "{fs:?}");
                 assert_eq!(Lab::landed(t.tmp.path()).len(), 3, "one entry per call");
             }

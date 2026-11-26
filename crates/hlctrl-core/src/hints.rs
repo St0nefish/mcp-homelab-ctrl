@@ -410,8 +410,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "lifecycle:destroy_blocked" => h(
             "lifecycle",
-            "Clear each blocker in `data.blockers` (`release_holds` covers a hold), then run the \
-             teardown again.",
+            "Clear each blocker in `data.blockers` (`release_holds` covers a hold); for a mount \
+             unit remove its declaration, since masking or stopping it does not clear it.",
         ),
         "lifecycle:no_common_snapshot" => h(
             "lifecycle",
@@ -439,8 +439,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "lifecycle:edit_by_hand" => h(
             "lifecycle",
-            "Make the change with `homelab_file_edit`: the tool edits block-style compose \
-             files only (no flow style, anchors, aliases, tabs or several documents).",
+            "Make the change with `homelab_file_edit`: the tool edits block-style files \
+             without real anchors or aliases, tabs or several documents.",
         ),
         "lifecycle:last_service" => h(
             "lifecycle",

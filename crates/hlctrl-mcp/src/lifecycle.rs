@@ -308,12 +308,14 @@ impl HomelabServer {
 
     /// The one changelog entry of a lifecycle call: written for a journal
     /// that completed or stopped part-way; a refusal before anything ran
-    /// writes none. `mode` is the call's `entry_mode` on the key it was gated
-    /// on.
+    /// writes none. `history` is the baseline history outcome the entry
+    /// records, when the call has one. `mode` is the call's `entry_mode` on
+    /// the key it was gated on.
     pub(crate) async fn log_lifecycle(
         &self,
         journal: &hlctrl_core::lifecycle::Journal,
         reason: Option<&str>,
+        history: Option<&serde_json::Value>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> serde_json::Value {
         hlctrl_core::changelog::log_lifecycle(
@@ -322,6 +324,7 @@ impl HomelabServer {
             &self.state_guard,
             journal,
             reason,
+            history,
             mode,
         )
         .await
@@ -335,15 +338,32 @@ impl HomelabServer {
         reason: Option<&str>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> rmcp::Json<crate::ToolOutput> {
+        self.lifecycle_reply_with(result, reason, mode, None).await
+    }
+
+    /// [`lifecycle_reply`](Self::lifecycle_reply) with a `history` value
+    /// added to a successful run's reply (the baseline history copy a
+    /// teardown removed).
+    pub(crate) async fn lifecycle_reply_with(
+        &self,
+        result: Result<hlctrl_core::lifecycle::Journal, HlError>,
+        reason: Option<&str>,
+        mode: hlctrl_core::changelog::EntryMode,
+        history: Option<serde_json::Value>,
+    ) -> rmcp::Json<crate::ToolOutput> {
         match result {
             Ok(mut j) => {
                 if j.outcome != hlctrl_core::lifecycle::Outcome::Planned {
-                    j.changelog = self.log_lifecycle(&j, reason, mode).await;
+                    j.changelog = self.log_lifecycle(&j, reason, history.as_ref(), mode).await;
                 }
-                rmcp::Json(crate::ToolOutput::ok(j.to_value()))
+                let mut body = j.to_value();
+                if let Some(h) = history {
+                    body["history"] = h;
+                }
+                rmcp::Json(crate::ToolOutput::ok(body))
             }
             Err(HlError::Lifecycle(mut l)) => {
-                l.journal.changelog = self.log_lifecycle(&l.journal, reason, mode).await;
+                l.journal.changelog = self.log_lifecycle(&l.journal, reason, None, mode).await;
                 rmcp::Json(crate::ToolOutput::err(&HlError::Lifecycle(l)))
             }
             Err(e) => rmcp::Json(crate::ToolOutput::err(&e)),

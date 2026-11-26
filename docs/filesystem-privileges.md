@@ -136,7 +136,10 @@ reboots:
 items an admin established, the ceiling a tenant may work up to (the baseline ceiling,
 `docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
 `compose.build` replace the entries of the services they deploy, and `compose.baseline_set`,
-`_add` and `_remove` (admin only) replace a service's entry, add and drop items; a tenant's
+`_add` and `_remove` (admin only) replace a service's entry, add and drop items, and
+`compose.baseline_forget` (admin only) deletes the whole record of a project that no longer
+exists (an unlink and an `fsync` of the directory, under the EX lock of the project's
+directory name, or of the project's own name for an orphan record); a tenant's
 run never changes a record that exists (it writes one only to seed a project that has none). The helper writes it as root, under the
 project's EX lock, by a temp file renamed over the record. It needs the directory to be
 reached from `/` without a symlink, owned by root and not writable by group or others, and
@@ -390,6 +393,24 @@ NixOS.
   `nfsd.unlock_filesystem`) and `exportfs` on `PATH` for `zfs share`.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
+- **Mount units.** `proc.mounts` looks, for each mount point, for a systemd mount unit file by
+  the name systemd derives from the path, in systemd's unit search directories (`/etc/systemd/system.control`,
+  `/run/systemd/system.control`, `/run/systemd/transient`, `/run/systemd/generator.early`,
+  `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
+  `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` and
+  `/run/systemd/generator.late`). It
+  `fstatat`s the name (a symlink counts; no unit file is opened or read) beneath the host's `/`
+  in each directory: any entry is reported, a masked unit (a symlink to `/dev/null`, or an empty
+  file) too, and an `fstatat` error other than "not found" counts as present. It needs root's read
+  of those directories and starts no process. A search directory that is, or lies behind, a
+  symlink (NixOS links `/etc/systemd/system` into `/etc/static`) is followed within the host's
+  `/` (`openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`, the lookup `storage.identify`
+  uses): an absolute target and a `..` above the top stay in the host's `/`, and magic links are
+  refused. It is a read-only existence probe of one escaped file name, run as root, so a link
+  cannot lead the lookup to read, list or change anything; a wrong directory can at worst report
+  a unit that does not hold, which refuses a destroy and so fails safe. A link that dangles,
+  loops or ends at something that is not a directory, and a directory that cannot be opened, is
+  skipped: the lookup is best effort and never fails `proc.mounts`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
   each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
   `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay

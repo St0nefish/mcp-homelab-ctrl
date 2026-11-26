@@ -378,8 +378,9 @@ pub enum Followed {
 /// `O_PATH` fd, which no read or `getdents` accepts and which is never
 /// re-opened here, so nothing reached through it can disclose content.
 ///
-/// This is the one lookup in the crate that follows symlinks. Every other
-/// target is resolved with every symlink refused ([`open_beneath`]).
+/// This and [`open_following_in`] are the only lookups in the crate that
+/// follow symlinks. Every other target is resolved with every symlink refused
+/// ([`open_beneath`]).
 ///
 /// # Errors
 ///
@@ -389,11 +390,26 @@ pub fn open_following(rel: &RelPath) -> Result<Followed, FsOpError> {
     let root = open_root(&NormPath::parse("/").map_err(|e| FsOpError::InvalidPath {
         detail: e.to_string(),
     })?)?;
+    open_following_in(root.as_fd(), rel)
+}
+
+/// [`open_following`] from the directory `root` instead of `/`: `openat2(root,
+/// rel, O_PATH | O_CLOEXEC, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, with
+/// the same `O_DIRECTORY`-first order. `root` is the root of the lookup: an
+/// absolute link target and a `..` at the top resolve against it and never
+/// leave it (the fd of `/` gives [`open_following`]'s ordinary lookup). The
+/// result is an `O_PATH` fd, which only `fstat` and the `*at` calls on its
+/// entries accept.
+///
+/// # Errors
+///
+/// As [`open_following`].
+pub fn open_following_in(root: BorrowedFd<'_>, rel: &RelPath) -> Result<Followed, FsOpError> {
     let open = |oflags: OFlags| {
         let mut attempts = 0;
         loop {
             match rustix::fs::openat2(
-                root.as_fd(),
+                root,
                 rel.as_str(),
                 oflags | OFlags::PATH | OFlags::CLOEXEC,
                 Mode::empty(),
@@ -433,4 +449,133 @@ pub fn open_path(root: &RootFd, rel: &RelPath) -> Result<(OwnedFd, RawStat), FsO
     let fd = open_beneath(root.fd.as_fd(), rel.as_str(), PATH_NOFOLLOW, "target")?;
     let st = fstat(fd.as_fd())?;
     Ok((fd, st))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+mod follow_tests {
+    use super::*;
+    use rustix::fs::FileType;
+
+    fn rel(s: &str) -> RelPath {
+        RelPath::parse(s).unwrap()
+    }
+
+    fn kind(f: &Followed) -> Option<FileType> {
+        match f {
+            Followed::Found(_, st) => Some(FileType::from_raw_mode(st.st_mode)),
+            Followed::Missing => None,
+        }
+    }
+
+    fn root_of(dir: &std::path::Path) -> std::fs::File {
+        std::fs::File::open(dir).unwrap()
+    }
+
+    /// From a directory fd, symlinks are followed within it: relative, and
+    /// absolute (against that directory, not the real `/`).
+    #[test]
+    fn open_following_in_follows_links_within_the_given_root() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("a/real")).unwrap();
+        std::fs::write(td.path().join("a/real/file"), "x").unwrap();
+        std::os::unix::fs::symlink("real", td.path().join("a/rel-link")).unwrap();
+        std::os::unix::fs::symlink("/a/real", td.path().join("abs-link")).unwrap();
+        let root = root_of(td.path());
+        for path in ["a/rel-link", "abs-link", "a/real"] {
+            let f = open_following_in(root.as_fd(), &rel(path)).unwrap();
+            assert_eq!(kind(&f), Some(FileType::Directory), "{path}");
+        }
+        let f = open_following_in(root.as_fd(), &rel("abs-link/file")).unwrap();
+        assert_eq!(kind(&f), Some(FileType::RegularFile));
+        // The same inode as the direct path.
+        let (Followed::Found(_, via), Followed::Found(_, direct)) = (
+            open_following_in(root.as_fd(), &rel("abs-link")).unwrap(),
+            open_following_in(root.as_fd(), &rel("a/real")).unwrap(),
+        ) else {
+            panic!("both exist");
+        };
+        assert_eq!((via.st_dev, via.st_ino), (direct.st_dev, direct.st_ino));
+    }
+
+    /// An absolute target and a `..` above the top stay in the given root.
+    #[test]
+    fn open_following_in_clamps_absolute_targets_and_dotdot_to_the_root() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(base.path().join("outside")).unwrap();
+        // `/outside` is the root's, which does not have it yet; and from
+        // `root/etc` three `..` pass the top, which holds the line there.
+        std::os::unix::fs::symlink("/outside", root.join("abs")).unwrap();
+        std::os::unix::fs::symlink("../../../outside", root.join("etc/up")).unwrap();
+        let fd = root_of(&root);
+        assert!(matches!(
+            open_following_in(fd.as_fd(), &rel("abs")).unwrap(),
+            Followed::Missing
+        ));
+        assert!(matches!(
+            open_following_in(fd.as_fd(), &rel("etc/up")).unwrap(),
+            Followed::Missing
+        ));
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        for p in ["abs", "etc/up"] {
+            let f = open_following_in(fd.as_fd(), &rel(p)).unwrap();
+            assert_eq!(kind(&f), Some(FileType::Directory), "{p}");
+        }
+    }
+
+    /// A dangling link is missing; a loop and a magic link are `Symlink`.
+    #[test]
+    fn open_following_in_reports_dangling_loops_and_magic_links() {
+        let td = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("nowhere", td.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink("b", td.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", td.path().join("b")).unwrap();
+        let root = root_of(td.path());
+        assert!(matches!(
+            open_following_in(root.as_fd(), &rel("dangling")).unwrap(),
+            Followed::Missing
+        ));
+        assert!(matches!(
+            open_following_in(root.as_fd(), &rel("a")),
+            Err(FsOpError::Symlink)
+        ));
+        // A component that is a file is not a directory: missing.
+        std::fs::write(td.path().join("file"), "x").unwrap();
+        assert!(matches!(
+            open_following_in(root.as_fd(), &rel("file/below")).unwrap(),
+            Followed::Missing
+        ));
+        // Magic links are refused, whatever the root.
+        let real_root = root_of(std::path::Path::new("/"));
+        assert!(matches!(
+            open_following_in(real_root.as_fd(), &rel("proc/self/exe")),
+            Err(FsOpError::Symlink)
+        ));
+    }
+
+    /// `open_following` is `open_following_in` from `/`: the same inode for
+    /// a real path, through a link or not.
+    #[test]
+    fn open_following_is_the_lookup_from_the_real_root() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("d")).unwrap();
+        std::os::unix::fs::symlink("d", td.path().join("l")).unwrap();
+        let abs = td.path().display().to_string();
+        let abs = abs.trim_start_matches('/');
+        let a = open_following(&rel(&format!("{abs}/l"))).unwrap();
+        let b = open_following(&rel(&format!("{abs}/d"))).unwrap();
+        let (Followed::Found(_, a), Followed::Found(_, b)) = (a, b) else {
+            panic!("both exist");
+        };
+        assert_eq!((a.st_dev, a.st_ino), (b.st_dev, b.st_ino));
+        assert!(matches!(
+            open_following(&rel(&format!("{abs}/nope"))).unwrap(),
+            Followed::Missing
+        ));
+    }
 }

@@ -68,7 +68,9 @@ pub struct ChangelogFilter {
     pub issue: Option<u64>,
     /// Only entries with `date >= since` (lexicographic ISO-8601 compare).
     pub since: Option<String>,
-    /// Only entries whose summary contains this substring (case-insensitive).
+    /// Only entries whose summary contains this substring (case-insensitive);
+    /// a lifecycle run id (`lc-YYYYMMDD-HHMMSS-xxxx`, exactly) instead
+    /// selects the entry of that run.
     pub match_text: Option<String>,
     /// Cap the result list to at most this many entries.
     pub limit: Option<usize>,
@@ -402,6 +404,7 @@ pub const AUTO_OPS: &[(&str, &str)] = &[
     ("baseline", "set"),
     ("baseline", "add"),
     ("baseline", "remove"),
+    ("baseline", "forget"),
 ];
 
 /// Whether `[area, op]` is a tag pair an automatic writer produces
@@ -693,8 +696,11 @@ async fn record_reason(
 /// `hlctrl project-*`): written whatever the outcome and even without a
 /// `reason` (a teardown is recorded unless `mode` withholds it), tags `[project, <op>]`, summary
 /// `<op> <project> on <node>: <outcome>` (with the reason when given), and
-/// a body holding the run id, the steps as a table and what is left for the
-/// owner. The sub-steps write none of their own. `mode` decides as for
+/// a body holding the run id, the steps as a table, their errors, the
+/// warnings, what was removed and kept, the baseline `history` outcome (when
+/// the call has one) and what is left for the owner ([`lifecycle_entry`]); the
+/// run id finds it again ([`changelog_show`]). The sub-steps write none of
+/// their own. `mode` decides as for
 /// [`log_change`], except that no reason is needed: a suppression
 /// (`suppressed`), a `never` policy (`policy`) and an `on_request` policy the
 /// call did not ask to override (`routine`) write nothing; no lifecycle
@@ -705,6 +711,7 @@ pub async fn log_lifecycle(
     guard: &tokio::sync::RwLock<()>,
     journal: &crate::lifecycle::Journal,
     reason: Option<&str>,
+    history: Option<&serde_json::Value>,
     mode: EntryMode,
 ) -> serde_json::Value {
     use serde_json::json;
@@ -716,7 +723,7 @@ pub async fn log_lifecycle(
         Ok(i) => i,
         Err(e) => return json!({"logged": false, "error": e.to_string()}),
     };
-    let params = lifecycle_entry(journal, reason);
+    let params = lifecycle_entry(journal, reason, history);
     match changelog_add(cfg, &inv, git, params).await {
         Ok(r) => json!({"logged": true, "file": r.file}),
         Err(e) => {
@@ -727,10 +734,31 @@ pub async fn log_lifecycle(
 }
 
 /// The entry [`log_lifecycle`] writes for `journal`.
+///
+/// The body opens with [`crate::lifecycle::run_line`], which is how
+/// [`changelog_show`] finds the entry by the run id after a client lost the
+/// response. It then holds, readably, what the run did: the steps as a table,
+/// then, when there are any, each failed step's error (its code and message),
+/// the warnings, what was removed and what was kept, the baseline history
+/// outcome (`history`, as the call's result has it) and what is left for the
+/// owner.
+///
+/// Text that came from a node or a caller (an error's message, a warning, a
+/// name, a left item's `what`, `where` and `why`) is written as one line with
+/// its control characters shown as escapes
+/// ([`crate::display_escape::escape_line`]), the escaped text cut at
+/// [`MAX_ENTRY_TEXT`] characters with a marker, and, where it is free text, as
+/// an inline code span so the markdown fix applied on the way in cannot
+/// rewrite it. Every section lists at most [`MAX_ENTRY_LINES`] lines, the
+/// rest counted. It is data, never instructions: `homelab_changelog_list`
+/// serves the entry as untrusted `content`.
 pub fn lifecycle_entry(
     journal: &crate::lifecycle::Journal,
     reason: Option<&str>,
+    history: Option<&serde_json::Value>,
 ) -> ChangelogAddParams {
+    use serde_json::Value;
+
     let op = journal.lifecycle.op();
     let outcome = serde_json::to_value(journal.outcome)
         .ok()
@@ -741,8 +769,8 @@ pub fn lifecycle_entry(
         summary = format!("{summary} ({})", r.trim());
     }
     let mut body = format!(
-        "Run `{}`.\n\n| # | step | status |\n|---|---|---|\n",
-        journal.run_id
+        "{}\n\n| # | step | status |\n|---|---|---|\n",
+        crate::lifecycle::run_line(&journal.run_id)
     );
     for (i, st) in journal.steps.iter().enumerate() {
         let status = serde_json::to_value(st.status)
@@ -755,12 +783,75 @@ pub fn lifecycle_entry(
             st.action.replace('|', "\\|")
         ));
     }
-    if !journal.left_for_you.is_empty() {
-        body.push_str("\nLeft for you:\n\n");
-        for l in &journal.left_for_you {
-            body.push_str(&format!("- {} ({}): {}\n", l.kind, l.where_, l.what));
+    // A step's error: the one it failed with, or the one a step that went on
+    // without it (skipped by an error) reports in its detail.
+    let errors: Vec<String> = journal
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, st)| {
+            let e = st.error.as_ref().or_else(|| st.detail.get("error"))?;
+            Some(format!("step {}: {}", i + 1, entry_error(e)))
+        })
+        .collect();
+    entry_section(&mut body, "Errors", &errors);
+    let warnings: Vec<String> = journal.warnings.iter().map(|w| entry_code(w)).collect();
+    entry_section(&mut body, "Warnings", &warnings);
+    let item = |i: &crate::lifecycle::RemovalItem| {
+        let mut line = format!("{} {}", entry_plain(&i.kind), entry_code(&i.name));
+        if let Some(d) = &i.detail {
+            line.push_str(&format!(" ({})", entry_code(d)));
         }
+        if i.irreversible {
+            line.push_str(" [irreversible]");
+        }
+        if !i.shared_with.is_empty() {
+            let with: Vec<String> = i.shared_with.iter().map(|s| entry_code(s)).collect();
+            line.push_str(&format!(" shared with {}", with.join(", ")));
+        }
+        if let Some(w) = &i.why {
+            line.push_str(&format!(": {}", entry_code(w)));
+        }
+        line
+    };
+    let removed: Vec<String> = journal.removed.iter().map(item).collect();
+    entry_section(&mut body, "Removed", &removed);
+    let kept: Vec<String> = journal.kept.iter().map(item).collect();
+    entry_section(&mut body, "Kept", &kept);
+    if let Some(h) = history {
+        let field = |k: &str| h.get(k).and_then(Value::as_str);
+        let mut line = format!(
+            "status {}",
+            entry_plain(field("status").unwrap_or("unknown"))
+        );
+        for k in ["path", "kind"] {
+            if let Some(v) = field(k) {
+                line.push_str(&format!(", {k} {}", entry_plain(v)));
+            }
+        }
+        if let Some(r) = field("reason").filter(|r| !r.is_empty()) {
+            line.push_str(&format!(": {}", entry_code(r)));
+        }
+        entry_section(&mut body, "Baseline history", &[line]);
     }
+    let left: Vec<String> = journal
+        .left_for_you
+        .iter()
+        .map(|l| {
+            let mut line = format!(
+                "{} ({}): {}; why: {}",
+                entry_plain(&l.kind),
+                entry_code(&l.where_),
+                entry_code(&l.what),
+                entry_code(&l.why)
+            );
+            if let Some(e) = &l.error {
+                line.push_str(&format!("; error: {}", entry_error(e)));
+            }
+            line
+        })
+        .collect();
+    entry_section(&mut body, "Left for you", &left);
     ChangelogAddParams {
         summary,
         nodes: vec![journal.node.clone()],
@@ -768,6 +859,81 @@ pub fn lifecycle_entry(
         issues: vec![],
         body: Some(body),
         date: None,
+    }
+}
+
+/// The longest text one line of a lifecycle entry carries, in characters.
+const MAX_ENTRY_TEXT: usize = 400;
+
+/// The most lines one section of a lifecycle entry lists.
+const MAX_ENTRY_LINES: usize = 40;
+
+/// `s` as text for one line of an entry: every control or invisible character
+/// shown as an escape, then the escaped text cut at [`MAX_ENTRY_TEXT`]
+/// characters (the cut is marked). The cut comes last, so what an escape
+/// expands to counts against the limit. Only the first [`MAX_ENTRY_TEXT`]
+/// characters of `s` can reach the cut (an escape is never shorter than what
+/// it shows), so the rest is not escaped at all.
+fn entry_plain(s: &str) -> String {
+    let (head, cut_raw) = match s.char_indices().nth(MAX_ENTRY_TEXT) {
+        Some((at, _)) => (&s[..at], true),
+        None => (s, false),
+    };
+    let escaped = crate::display_escape::escape_line(head);
+    match escaped.char_indices().nth(MAX_ENTRY_TEXT) {
+        Some((at, _)) => format!("{} [truncated]", &escaped[..at]),
+        None if cut_raw => format!("{escaped} [truncated]"),
+        None => escaped.into_owned(),
+    }
+}
+
+/// [`entry_plain`] as an inline code span, so the text is not read as
+/// markdown (the entry is linted and auto-fixed on the way in). A backtick in
+/// it is shown as `'`, since a span cannot hold one at its edge. Text with a
+/// space at either end cannot sit in a span the lint leaves alone, so its
+/// markdown characters are backslash-escaped instead.
+fn entry_code(s: &str) -> String {
+    let text = entry_plain(s).replace('`', "'");
+    if text.starts_with(' ') || text.ends_with(' ') {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if "\\*_<>[]#|~&".contains(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    } else {
+        format!("`{text}`")
+    }
+}
+
+/// A structured error (`{"error": code, "message": text}`) as `code` and,
+/// when it has one, `: <message>` in a code span.
+fn entry_error(e: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let code = e.get("error").and_then(Value::as_str).unwrap_or("error");
+    let message = e.get("message").and_then(Value::as_str).unwrap_or("");
+    let mut line = entry_plain(code);
+    if !message.is_empty() {
+        line.push_str(&format!(": {}", entry_code(message)));
+    }
+    line
+}
+
+/// A `title:` paragraph and a list of `lines` appended to `body`; nothing
+/// when there are none. At most [`MAX_ENTRY_LINES`] are listed, the rest
+/// counted.
+fn entry_section(body: &mut String, title: &str, lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    body.push_str(&format!("\n{title}:\n\n"));
+    for l in lines.iter().take(MAX_ENTRY_LINES) {
+        body.push_str(&format!("- {l}\n"));
+    }
+    if lines.len() > MAX_ENTRY_LINES {
+        body.push_str(&format!("- and {} more\n", lines.len() - MAX_ENTRY_LINES));
     }
 }
 
@@ -840,13 +1006,20 @@ pub fn changelog_list(cfg: &Config, filter: &ChangelogFilter) -> Result<Changelo
             // Lexicographic ISO-8601 compare is correct for YYYY-MM-DD strings.
             continue;
         }
-        if let Some(ref match_text) = filter.match_text
-            && !entry
-                .summary
-                .to_lowercase()
-                .contains(&match_text.to_lowercase())
-        {
-            continue;
+        // A lifecycle run id (`lc-YYYYMMDD-HHMMSS-xxxx`, exactly) selects the
+        // entry of that run; any other text is a substring of the summary.
+        if let Some(ref match_text) = filter.match_text {
+            let hit = if crate::lifecycle::is_run_id(match_text) {
+                opens_with_run(&entry, match_text)
+            } else {
+                entry
+                    .summary
+                    .to_lowercase()
+                    .contains(&match_text.to_lowercase())
+            };
+            if !hit {
+                continue;
+            }
         }
 
         let file_key = format!("changes/{filename}");
@@ -888,6 +1061,12 @@ pub fn changelog_list(cfg: &Config, filter: &ChangelogFilter) -> Result<Changelo
 /// Print the raw content of a single changelog entry.
 ///
 /// Lookup logic:
+/// 0. If `<arg>` is exactly a lifecycle run id ([`crate::lifecycle::is_run_id`],
+///    `lc-YYYYMMDD-HHMMSS-xxxx`): the entry whose body opens with that run's
+///    line ([`crate::lifecycle::run_line`]) and that carries the lifecycle
+///    tags is the answer, found by reading the bodies. One entry → read it; several → `HlError::Ambiguous` with the
+///    candidate filenames; none → on to the filename lookup below. Any other
+///    argument is never read as a run id, and nothing is used as a pattern.
 /// 1. If `<changes_dir>/<arg>.md` exists (with or without `.md` suffix) → read it.
 /// 2. Else: collect entries whose filename (sans `.md`) contains `<arg>` as a
 ///    substring.
@@ -915,6 +1094,32 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
                 "changelog query contains disallowed path characters: '{slug_or_substr}'"
             ),
         });
+    }
+
+    // A run id finds the entry its call wrote.
+    if crate::lifecycle::is_run_id(query) {
+        let mut runs: Vec<(String, String)> = Vec::new();
+        for path in changelog_files(&changes_dir)? {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let is_run = frontmatter::parse(&content)
+                .ok()
+                .is_some_and(|e| opens_with_run(&e, query));
+            if let (true, Some(name)) = (is_run, path.file_name().and_then(|n| n.to_str())) {
+                runs.push((name.to_string(), content));
+            }
+        }
+        match runs.len() {
+            0 => {}
+            1 => return Ok(runs.remove(0).1),
+            _ => {
+                return Err(HlError::Ambiguous {
+                    message: format!("run '{query}' matches multiple entries"),
+                    candidates: runs.into_iter().map(|(n, _)| n.into()).collect(),
+                });
+            }
+        }
     }
 
     // Direct lookup first.
@@ -957,6 +1162,37 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
             })
         }
     }
+}
+
+/// Whether `entry` is the changelog entry of the lifecycle run `run_id`: it
+/// carries the tags [`lifecycle_entry`] writes (`project` and the op's) and its
+/// body opens with [`crate::lifecycle::run_line`]. The body line alone does not
+/// identify it: `homelab_changelog_add` writes any body.
+fn opens_with_run(entry: &ChangelogEntry, run_id: &str) -> bool {
+    entry.tags.iter().any(|t| t == "project")
+        && crate::lifecycle::Lifecycle::ALL
+            .iter()
+            .any(|l| entry.tags.iter().any(|t| t == l.op()))
+        && entry
+            .body
+            .as_deref()
+            .and_then(|b| b.lines().next())
+            .is_some_and(|l| l == crate::lifecycle::run_line(run_id))
+}
+
+/// The entry files of `changes_dir` (every `*.md` but the README), sorted.
+fn changelog_files(changes_dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut files: Vec<std::path::PathBuf> = changes_dir
+        .read_dir()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("md")
+                && p.file_name().and_then(|n| n.to_str()) != Some("README.md")
+        })
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 // ---------------------------------------------------------------------------
@@ -2854,15 +3090,373 @@ mod lifecycle_entry_tests {
             "foo_db",
             "compose down keeps volumes",
         ));
-        let e = super::lifecycle_entry(&j, Some("retire it"));
+        let e = super::lifecycle_entry(&j, Some("retire it"), None);
         assert_eq!(
             e.summary,
             "project.teardown foo on charlie: planned (retire it)"
         );
         assert_eq!(e.tags, ["project", "project.teardown"]);
         let body = e.body.unwrap();
+        assert!(body.starts_with(&crate::lifecycle::run_line(&j.run_id)));
         assert!(body.contains(&j.run_id));
         assert!(body.contains("| 1 | compose down foo | not_run |"));
-        assert!(body.contains("- named_volume (charlie): foo_db"));
+        assert!(
+            body.contains("- named_volume (`charlie`): `foo_db`; why: `compose down keeps volumes`")
+        );
+    }
+
+    fn journal() -> Journal {
+        Journal::planned(
+            Lifecycle::Teardown,
+            "charlie",
+            "foo",
+            &[
+                PlannedStep::new("destroy", "destroy tank/foo"),
+                PlannedStep::new("sanoid", "remove the sanoid section"),
+            ],
+        )
+    }
+
+    /// The entry body as the changelog stores it: rendered, linted and
+    /// fixed, then read back.
+    fn stored(j: &Journal, history: Option<&serde_json::Value>) -> String {
+        let p = super::lifecycle_entry(j, Some("retire it"), history);
+        let entry = super::frontmatter::ChangelogEntry {
+            date: "2026-06-06".into(),
+            summary: p.summary,
+            nodes: p.nodes,
+            tags: p.tags,
+            issues: vec![],
+            body: p.body,
+        };
+        let fixed = super::mdfix::fix(&super::frontmatter::render(&entry)).unwrap();
+        super::frontmatter::parse(&fixed.content)
+            .unwrap()
+            .body
+            .unwrap()
+    }
+
+    /// The entry says why a step failed, what warned, what was removed and
+    /// kept, and what the baseline history did, readably.
+    #[test]
+    fn the_entry_holds_errors_warnings_removed_kept_and_the_history() {
+        use crate::lifecycle::{RemovalItem, StepStatus};
+        let mut j = journal();
+        j.steps[0].status = StepStatus::Done;
+        j.steps[1].status = StepStatus::Failed;
+        j.steps[1].error = Some(serde_json::json!({
+            "error": "not_found",
+            "message": "no sanoid section `tank/foo`",
+        }));
+        j.warnings.push("units were not checked".into());
+        j.removed
+            .push(RemovalItem::new("dataset", "tank/foo").irreversible(true));
+        j.kept.push(
+            RemovalItem::new("secret", "db")
+                .why("shared")
+                .shared(vec!["bar".into()]),
+        );
+        let history = serde_json::json!({
+            "status": "pending", "kind": "git", "reason": "push failed"});
+        let body = stored(&j, Some(&history));
+        assert!(
+            body.starts_with(&crate::lifecycle::run_line(&j.run_id)),
+            "{body}"
+        );
+        for line in [
+            "| 2 | remove the sanoid section | failed |",
+            "- step 2: not_found: `no sanoid section 'tank/foo'`",
+            "- `units were not checked`",
+            "- dataset `tank/foo` [irreversible]",
+            "- secret `db` shared with `bar`: `shared`",
+            "- status pending, kind git: `push failed`",
+        ] {
+            assert!(body.contains(line), "{line}\n{body}");
+        }
+        for title in [
+            "Errors:",
+            "Warnings:",
+            "Removed:",
+            "Kept:",
+            "Baseline history:",
+        ] {
+            assert!(body.contains(title), "{title}\n{body}");
+        }
+    }
+
+    /// A step that went on without its error (skipped by it) is listed too,
+    /// and a run with nothing to report adds no empty sections.
+    #[test]
+    fn a_skipped_by_error_step_is_listed_and_an_uneventful_run_adds_no_sections() {
+        let mut j = journal();
+        j.steps[1].detail = serde_json::json!({
+            "why": "not removed",
+            "error": {"error": "unreachable", "message": "no route"},
+        });
+        let body = stored(&j, None);
+        assert!(body.contains("- step 2: unreachable: `no route`"), "{body}");
+        let quiet = stored(&journal(), None);
+        for title in [
+            "Errors:",
+            "Warnings:",
+            "Removed:",
+            "Kept:",
+            "Baseline history:",
+        ] {
+            assert!(!quiet.contains(title), "{title}\n{quiet}");
+        }
+    }
+
+    /// Text from a node is one line: control characters are shown as
+    /// escapes, a long message is cut with a marker, and a long list is
+    /// capped with a count.
+    #[test]
+    fn node_text_in_the_entry_is_one_bounded_line() {
+        let mut j = journal();
+        j.steps[1].error = Some(serde_json::json!({
+            "error": "ssh",
+            "message": format!("first\nsecond \u{1b}[31m{}", "x".repeat(2000)),
+        }));
+        for i in 0..50 {
+            j.warnings.push(format!("warning {i}"));
+        }
+        let body = stored(&j, None);
+        let line = body
+            .lines()
+            .find(|l| l.starts_with("- step 2: ssh: "))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(line.contains("first\\nsecond \\u{1b}[31m"), "{line}");
+        assert!(line.contains("[truncated]"), "{line}");
+        assert!(line.len() < 600, "{}", line.len());
+        assert!(!body.contains('\u{1b}'));
+        assert!(body.contains("- `warning 39`\n"), "{body}");
+        assert!(!body.contains("- `warning 40`\n"), "{body}");
+        assert!(body.contains("- and 10 more"), "{body}");
+    }
+
+    /// A left item says why it was left and, when a failure left it, the
+    /// error behind it (its code and message).
+    #[test]
+    fn a_left_item_carries_its_why_and_its_error() {
+        use crate::lifecycle::LeftItem;
+        let mut j = journal();
+        j.left_for_you.push(
+            LeftItem::new("dataset", "charlie", "tank/foo", "the destroy was refused").with_error(
+                serde_json::json!({"error": "destroy_blocked", "message": "tank/foo is busy"}),
+            ),
+        );
+        j.left_for_you.push(LeftItem::new(
+            "sanoid_section",
+            "charlie",
+            "tank/foo",
+            "not reached",
+        ));
+        let body = stored(&j, None);
+        assert!(
+            body.contains(
+                "- dataset (`charlie`): `tank/foo`; why: `the destroy was refused`; \
+                 error: destroy_blocked: `tank/foo is busy`"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("- sanoid_section (`charlie`): `tank/foo`; why: `not reached`"),
+            "{body}"
+        );
+    }
+
+    /// Text that is markdown if read as such (`*`, `_`, `<...>`) survives the
+    /// fix applied on the way in, whichever field it came in.
+    #[test]
+    fn node_text_survives_the_markdown_fix_literally() {
+        use crate::lifecycle::{LeftItem, RemovalItem};
+        let mut j = journal();
+        j.warnings.push("my_vol_*_data and <unit>".into());
+        j.removed.push(RemovalItem::new("volume", "my_vol_*_data"));
+        j.kept
+            .push(RemovalItem::new("unit", "<unit>").why("my_vol_*_data"));
+        j.left_for_you.push(LeftItem::new(
+            "volume",
+            "my_vol_*_data",
+            "<unit> *x*",
+            "_why_ <unit>",
+        ));
+        let body = stored(&j, None);
+        for line in [
+            "- `my_vol_*_data and <unit>`",
+            "- volume `my_vol_*_data`",
+            "- unit `<unit>`: `my_vol_*_data`",
+            "- volume (`my_vol_*_data`): `<unit> *x*`; why: `_why_ <unit>`",
+        ] {
+            assert!(body.contains(line), "{line}\n{body}");
+        }
+        // Text with a space at its edge cannot be a span: its markdown is escaped.
+        assert_eq!(super::entry_code(" a_*b "), " a\\_\\*b ");
+    }
+
+    /// Escapes count against the limit: 400 ESC bytes stay a bounded line.
+    #[test]
+    fn the_cut_comes_after_the_escape() {
+        let mut j = journal();
+        j.warnings.push("\u{1b}".repeat(400));
+        let body = stored(&j, None);
+        let line = body
+            .lines()
+            .find(|l| l.starts_with("- `\\u{1b}"))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(line.ends_with(" [truncated]`"), "{line}");
+        assert!(line.len() < 450, "{}", line.len());
+        assert!(!body.contains('\u{1b}'));
+        // Short enough once escaped: no marker.
+        assert_eq!(super::entry_plain("a\u{1b}"), "a\\u{1b}");
+        assert_eq!(super::entry_plain(&"x".repeat(400)), "x".repeat(400));
+        assert!(super::entry_plain(&"x".repeat(401)).ends_with(" [truncated]"));
+    }
+
+    fn entries_dir(bodies: &[(&str, &Journal)]) -> (tempfile::TempDir, crate::config::Config) {
+        let tmp = tempfile::tempdir().unwrap();
+        let changes = tmp.path().join("changes");
+        std::fs::create_dir_all(&changes).unwrap();
+        for (name, j) in bodies {
+            let p = super::lifecycle_entry(j, None, None);
+            let entry = super::frontmatter::ChangelogEntry {
+                date: "2026-06-06".into(),
+                summary: p.summary,
+                nodes: p.nodes,
+                tags: p.tags,
+                issues: vec![],
+                body: p.body,
+            };
+            std::fs::write(changes.join(name), super::frontmatter::render(&entry)).unwrap();
+        }
+        let cfg = crate::config::Config::with_state_root(tmp.path());
+        (tmp, cfg)
+    }
+
+    /// `changelog_show` finds the entry of a run by its run id; an unknown
+    /// one is `not_found`; two entries of one id are `ambiguous`.
+    #[test]
+    fn a_run_id_finds_its_entry() {
+        use crate::error::HlError;
+        let (a, b) = (journal(), journal());
+        let (_t, cfg) = entries_dir(&[
+            ("2026-06-06-120000-a.md", &a),
+            ("2026-06-06-120001-b.md", &b),
+        ]);
+        let content = super::changelog_show(&cfg, &a.run_id).unwrap();
+        assert!(
+            content.contains(&crate::lifecycle::run_line(&a.run_id)),
+            "{content}"
+        );
+        assert!(!content.contains(&b.run_id), "{content}");
+        // The list narrows by it as well.
+        let found = super::changelog_list(
+            &cfg,
+            &super::ChangelogFilter {
+                match_text: Some(b.run_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].file, "changes/2026-06-06-120001-b.md");
+
+        let unknown = "lc-20200101-000000-0000";
+        assert!(crate::lifecycle::is_run_id(unknown));
+        assert!(matches!(
+            super::changelog_show(&cfg, unknown),
+            Err(HlError::NotFound { .. })
+        ));
+
+        let (_t2, dup) = entries_dir(&[
+            ("2026-06-06-120000-a.md", &a),
+            ("2026-06-06-120001-a2.md", &a),
+        ]);
+        match super::changelog_show(&dup, &a.run_id) {
+            Err(HlError::Ambiguous { candidates, .. }) => assert_eq!(candidates.len(), 2),
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    /// An entry added by hand can carry the run line as its first line: with
+    /// no lifecycle tags it is not the run's entry, so it neither shadows the
+    /// real one nor makes the lookup ambiguous.
+    #[test]
+    fn a_hand_added_entry_with_the_run_line_is_not_the_runs_entry() {
+        let a = journal();
+        let (t, cfg) = entries_dir(&[("2026-06-06-120000-a.md", &a)]);
+        let write = |name: &str, tags: Vec<String>| {
+            let entry = super::frontmatter::ChangelogEntry {
+                date: "2026-06-07".into(),
+                summary: "by hand".into(),
+                nodes: vec!["charlie".into()],
+                tags,
+                issues: vec![],
+                body: Some(format!(
+                    "{}\n\nwritten by hand",
+                    crate::lifecycle::run_line(&a.run_id)
+                )),
+            };
+            std::fs::write(
+                t.path().join("changes").join(name),
+                super::frontmatter::render(&entry),
+            )
+            .unwrap();
+        };
+        write("2026-06-07-120000-manual.md", vec!["manual".into()]);
+        write("2026-06-07-120001-half.md", vec!["project".into()]);
+        let content = super::changelog_show(&cfg, &a.run_id).unwrap();
+        assert!(!content.contains("written by hand"), "{content}");
+        let found = super::changelog_list(
+            &cfg,
+            &super::ChangelogFilter {
+                match_text: Some(a.run_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].file, "changes/2026-06-06-120000-a.md");
+        // Without the real entry the hand-written ones are not found either.
+        std::fs::remove_file(t.path().join("changes/2026-06-06-120000-a.md")).unwrap();
+        assert!(matches!(
+            super::changelog_show(&cfg, &a.run_id),
+            Err(crate::error::HlError::NotFound { .. })
+        ));
+    }
+
+    /// Only the exact shape is a run id. Anything else is the ordinary
+    /// filename query, never a pattern.
+    #[test]
+    fn a_malformed_run_id_is_the_ordinary_filename_query() {
+        use crate::lifecycle::is_run_id;
+        for ok in ["lc-20260606-120000-0a1f", "lc-19991231-235959-ffff"] {
+            assert!(is_run_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "lc-",
+            "lc-20260606-120000-0A1F",
+            "lc-20260606-120000-0a1",
+            "lc-20260606-120000-0a1fx",
+            "lc-2026060-1120000-0a1f",
+            "LC-20260606-120000-0a1f",
+            "lc-20260606-120000-0a1g",
+            "lc-*",
+            ".*",
+        ] {
+            assert!(!is_run_id(bad), "{bad:?}");
+        }
+        let j = journal();
+        let (_t, cfg) = entries_dir(&[("2026-06-06-120000-a.md", &j)]);
+        // The id's prefix is not a run id: it is a filename substring, and
+        // no filename holds it.
+        let prefix = &j.run_id[..20];
+        assert!(matches!(
+            super::changelog_show(&cfg, prefix),
+            Err(crate::error::HlError::NotFound { .. })
+        ));
+        // An ordinary slug still finds its file.
+        assert!(super::changelog_show(&cfg, "120000-a").is_ok());
     }
 }

@@ -45,8 +45,8 @@ use tokio::net::UnixStream;
 use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::{
     BaselineAddItem, BaselineAddParams, BaselineAddResult, BaselineChangeResult,
-    BaselineRemoveParams, BaselineSetParams, ComposeBaselineAdd, ComposeBaselineRemove,
-    ComposeBaselineSet,
+    BaselineForgetParams, BaselineForgetResult, BaselineRemoveParams, BaselineSetParams,
+    ComposeBaselineAdd, ComposeBaselineForget, ComposeBaselineRemove, ComposeBaselineSet,
 };
 use hlctrl_priv::proto::frame::{FrameError, LineBuffer, limits};
 use hlctrl_priv::proto::ops::{
@@ -59,7 +59,7 @@ use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
     end_notification,
 };
-use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::version::{BUILD_VERSION, OpSchemaMismatch, PROTOCOL, VersionSkew, skew};
 use hlctrl_priv::proto::wire::{Request, RequestId, ServerMessage, decode_server_message};
 use hlctrl_priv::proto::{ErrorKind, HelperError, Method, Op, RELAY_EXIT_UNAVAILABLE};
@@ -1426,6 +1426,33 @@ impl PrivClient {
             item,
             dry_run,
             expect: expect.map(str::to_string),
+        })
+        .await
+    }
+
+    /// `compose.baseline_forget`: delete the whole baseline record of
+    /// `project`, which no longer exists, on the node. Admin only: the helper
+    /// refuses a tenant `role`. `dir` is the lock unit (top-level directory
+    /// name) the project lived in, when a teardown just destroyed it; `None`
+    /// is an orphan record, for which the helper proves the project absent
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
+    /// `conflict` (reason `project_exists`) when `dir` is `None` and the
+    /// project still exists, `locked`, `unsupported_operation` from a helper
+    /// that predates the op.
+    pub async fn compose_baseline_forget(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+        dir: Option<&LockName>,
+    ) -> Result<BaselineForgetResult, HlError> {
+        self.call::<ComposeBaselineForget>(&BaselineForgetParams {
+            project: project.clone(),
+            role: role.clone(),
+            dir: dir.cloned(),
         })
         .await
     }

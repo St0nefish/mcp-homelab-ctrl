@@ -141,6 +141,7 @@ methods! {
     ComposeBaselineAdd => "compose.baseline_add",
     ComposeBaselineSet => "compose.baseline_set",
     ComposeBaselineRemove => "compose.baseline_remove",
+    ComposeBaselineForget => "compose.baseline_forget",
     ComposeDrift => "compose.drift",
     ComposeNetworks => "compose.networks",
     // §11.12
@@ -264,7 +265,8 @@ impl Method {
             | Method::ComposeJobStart
             | Method::ComposeBaselineAdd
             | Method::ComposeBaselineSet
-            | Method::ComposeBaselineRemove => true,
+            | Method::ComposeBaselineRemove
+            | Method::ComposeBaselineForget => true,
         }
     }
 
@@ -349,6 +351,7 @@ impl Method {
             | Method::ComposeBaselineAdd
             | Method::ComposeBaselineSet
             | Method::ComposeBaselineRemove
+            | Method::ComposeBaselineForget
             | Method::ComposeDrift
             | Method::SecretDirEnsure
             | Method::HostRefScan

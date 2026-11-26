@@ -9,6 +9,9 @@
 //!   `_add`, `_remove` and the `hlctrl compose-baseline-*` commands). Each
 //!   returns a [`BaselineChanged`]: what the record gained and lost, per
 //!   service, with the node and the call's reason.
+//! - [`forget`]: `compose.baseline_forget`, the admin's deletion of the whole
+//!   record of a project that no longer exists (a teardown's last step, and
+//!   `homelab_compose_baseline_remove` on a project that is gone).
 //! - [`add`]: `compose.baseline_add` with the render items an admin approved,
 //!   what the server sends once its human approved new items, so the runs
 //!   that follow do not ask again.
@@ -19,7 +22,7 @@ use hlctrl_priv::proto::docker_ops::{
     BaselineView, ComposeBaseline, RenderItem,
 };
 use hlctrl_priv::proto::role::Role;
-use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -337,6 +340,76 @@ pub async fn remove(
     Ok(t.changed(r.created, r.changes, r.plan))
 }
 
+/// The refusal of `compose-baseline-remove` with an item for a project that
+/// no longer exists on `node` (`invalid_input`): there is nothing to drop it
+/// from, and the project's whole record is forgotten by leaving the item out.
+pub fn item_for_gone_project(node: &str) -> HlError {
+    HlError::InvalidInput {
+        message: format!(
+            "the project no longer exists on {node}; omit item to forget its baseline record"
+        ),
+    }
+}
+
+/// The refusal of `compose-baseline-remove` without an item for the project
+/// `project` that still exists on `node` (`invalid_input`): only the record
+/// of a project that is gone is forgotten whole.
+pub fn item_for_existing_project(project: &str, node: &str) -> HlError {
+    HlError::InvalidInput {
+        message: format!(
+            "project {project} exists on {node}: `item` is required to drop an item from its \
+             baseline; only the record of a project that no longer exists is forgotten \
+             without one"
+        ),
+    }
+}
+
+/// The project a locator that matched nothing on `node` names, for forgetting
+/// its record.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] when it is no project name (then nothing could
+/// hold a record under it).
+pub fn gone_project(locator: &str, node: &str) -> Result<ProjectName> {
+    ProjectName::parse(locator).map_err(|e| HlError::InvalidInput {
+        message: format!("nothing matches {locator:?} on {node}, and it is no project name ({e})"),
+    })
+}
+
+/// What forgetting a project's baseline record did, as a tool or the CLI
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineForgotten {
+    pub node: String,
+    pub project: String,
+    /// A record existed and was deleted; `false` when the node held none.
+    pub removed: bool,
+}
+
+/// Delete the whole baseline record of `t.project`, a project that no longer
+/// exists, on the node (`compose.baseline_forget`), for the admin. `dir` is
+/// the lock unit (the top-level directory name) the project lived in when a
+/// teardown just destroyed it ([`crate::lifecycle`]); `None` is an orphan
+/// record, for which the helper first proves the project absent.
+///
+/// # Errors
+///
+/// The helper's error as it came: `denied` (rule `admin_only`), `conflict`
+/// (reason `project_exists`) for an orphan whose project still exists,
+/// `locked`.
+pub async fn forget(t: &ChangeTarget<'_>, dir: Option<&LockName>) -> Result<BaselineForgotten> {
+    let r = t
+        .client()
+        .compose_baseline_forget(t.project, t.role, dir)
+        .await?;
+    Ok(BaselineForgotten {
+        node: t.node.to_string(),
+        project: t.project.as_str().to_string(),
+        removed: r.removed,
+    })
+}
+
 /// Add one `item` to `service`'s entry (`None`: the project items) of the
 /// project's baseline as the admin's own change (`compose.baseline_add`).
 /// With [`Run::DryRun`], report what it would change and write nothing; with
@@ -608,6 +681,68 @@ mod tests {
             HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
             other => panic!("expected Denied; got {other:?}"),
         }
+    }
+
+    /// `forget` asks `compose.baseline_forget` for the project, the role and the
+    /// directory's lock unit (none for an orphan record) and reports whether a
+    /// record was removed with the node; a tenant role is `denied` (rule
+    /// `admin_only`). The gone-project refusals and the locator's name are
+    /// the edges' shared words.
+    #[tokio::test]
+    async fn forget_sends_the_project_and_dir_and_a_tenant_is_denied() {
+        let h = FakeHelper::new();
+        h.with_baseline_forget();
+        let project = ProjectName::parse("myapp").unwrap();
+        let t = ChangeTarget {
+            runner: &h,
+            node: "box4",
+            host: "host",
+            user: "hlctrl",
+            project: &project,
+            role: &Role::Admin,
+            reason: Some("torn down"),
+        };
+        let dir = LockName::parse("MyApp").unwrap();
+        let got = forget(&t, Some(&dir)).await.unwrap();
+        assert_eq!(
+            (got.node.as_str(), got.project.as_str(), got.removed),
+            ("box4", "myapp", true)
+        );
+        let again = forget(&t, None).await.unwrap();
+        assert!(
+            !again.removed,
+            "a record already forgotten is not removed again"
+        );
+        let calls = h.calls_of(Method::ComposeBaselineForget);
+        assert_eq!(calls[0].params["project"], "myapp");
+        assert_eq!(calls[0].params["role"], "admin");
+        assert_eq!(calls[0].params["dir"], "MyApp");
+        assert_eq!(calls[1].params.get("dir"), None);
+
+        let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
+        let as_tenant = ChangeTarget {
+            role: &tenant,
+            reason: None,
+            ..t
+        };
+        match forget(&as_tenant, None).await.unwrap_err() {
+            HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            other => panic!("expected Denied; got {other:?}"),
+        }
+
+        assert!(matches!(
+            item_for_gone_project("box4"),
+            HlError::InvalidInput { message } if message.contains("omit item")
+        ));
+        assert!(matches!(
+            item_for_existing_project("myapp", "box4"),
+            HlError::InvalidInput { message } if message.contains("exists on box4")
+        ));
+        assert_eq!(gone_project("myapp", "box4").unwrap(), project);
+        assert!(matches!(
+            gone_project("My App", "box4"),
+            Err(HlError::InvalidInput { .. })
+        ));
     }
 
     /// `remove` and `add_item` send the item exactly, for a service or for

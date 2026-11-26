@@ -10,6 +10,7 @@
 //!   `str::lines()` and fields by `\t`, never trimmed (the `line` rule), and
 //!   any unexpected shape fails the whole parse ([`OutputError`]).
 //! - [`mountinfo`] — `/proc/<pid>/mountinfo`, escapes decoded.
+//! - [`mount_unit`] — the systemd mount unit of a mount point.
 //! - [`procfs`] — `/proc` reached from one directory fd.
 //! - [`nfsd`] — `/proc/fs/nfsd/clients/<id>/{info,states}`.
 //! - [`holders`] — the native `/proc` walk behind `proc.mount_holders`.
@@ -18,6 +19,7 @@
 
 pub mod args;
 pub mod holders;
+pub mod mount_unit;
 pub mod mountinfo;
 pub mod nfsd;
 pub mod parse;

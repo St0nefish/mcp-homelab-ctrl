@@ -161,7 +161,8 @@ pub enum History {
     },
     /// Git already holds exactly this record; nothing was committed.
     Unchanged,
-    /// A [`reconcile`] removed the file: the node reports no record.
+    /// The file was removed: the node reports no record ([`reconcile`]), or
+    /// its record was forgotten with the project ([`remove`]).
     Removed { path: String },
     /// A [`reconcile`] left the file alone: the node does not define the
     /// project, so there is no record to read, and git keeps its history.
@@ -787,6 +788,48 @@ pub async fn record(
                 error = %error_chain(&e),
                 kind = %e.kind(),
                 "baseline history: the change is not in git yet (a reconcile commits it)"
+            );
+            History::pending(&e)
+        }
+    }
+}
+
+/// The history of `project`'s baseline on `node` after the node's record was
+/// forgotten (`compose.baseline_forget`: the project is gone): removes git's
+/// copy of the file (the commit message carries `cause`). It reads nothing
+/// from the node, which no longer holds the record; call it only once the
+/// node's record is gone. A file git does not hold is [`History::Unchanged`].
+/// **Best effort**, as [`record`]: a failure is [`History::Pending`] and a
+/// `warn` log. A [`reconcile`] keeps the file of a project the node does not
+/// define, so a pending removal is finished by `homelab_compose_baseline_remove`
+/// of the gone project (no `item`), which forgets the node's record, finds none
+/// and removes the file again.
+pub async fn remove(
+    store: &HistoryStore<'_>,
+    node: &str,
+    project: &ProjectName,
+    cause: &Cause<'_>,
+) -> History {
+    let landed = async {
+        let path = file_path(node, project.as_str())?;
+        let landed = store
+            .land(node, project.as_str(), &path, None, cause)
+            .await?;
+        Ok::<_, HistoryError>(match landed {
+            Landed::Removed => History::Removed { path },
+            _ => History::Unchanged,
+        })
+    }
+    .await;
+    match landed {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(
+                node,
+                project = project.as_str(),
+                error = %error_chain(&e),
+                kind = %e.kind(),
+                "baseline history: the removed record is still in git"
             );
             History::pending(&e)
         }

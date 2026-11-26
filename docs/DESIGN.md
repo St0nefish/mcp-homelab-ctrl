@@ -1651,7 +1651,11 @@ controller decides:
     what containers show: no project item, no unknown key and no elevated item,
     since a container does not show the definition it was started from; an
     elevated item reaches the baseline only through an admin run or
-    `compose.baseline_add`. An elevated item (root equivalent:
+    `compose.baseline_add`. The record of a project that no longer exists is
+    deleted by `compose.baseline_forget` (admin only): the last step of an
+    operator's project teardown, and `homelab_compose_baseline_remove` without an
+    item for an orphan, each also removing the history copy from git; a tenant's
+    teardown leaves it for the owner. An elevated item (root equivalent:
     `privileged`, a root-equivalent capability, a host namespace, any docker
     socket bind, a device, ...; the one definition is
     `hlctrl_priv::baseline::item::elevated`) is pinned, for a tenant, by the

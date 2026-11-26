@@ -3220,7 +3220,8 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   of the block they belong to, with the file's own indentation and line
   endings, so comments and layout stay as they were. Refused as
   `invalid_input` ("edit it by hand"): flow style (`{...}`, `[...]`) where
-  the edit goes, anchors or aliases, several documents, tab indentation, and
+  the edit goes, anchors or aliases (as the parser reads the file: a `*` or
+  `&` in a comment or a scalar is data), several documents, tab indentation, and
   any result that, parsed, is not exactly the original plus the additions, or
   that adds, drops or moves a custom tag (`!reset`, `!override`: the parsed
   value does not hold tags, so they are compared on the text). An edit that
@@ -3705,7 +3706,22 @@ or state rows reach the caller.
     `major:minor`;
     `covered` is `true` when another mount, on the same mount point or on a
     directory above it, is stacked over this one, so that the path resolves to
-    that other mount.
+    that other mount; `unit` (omitted when none) is the systemd mount unit
+    (`srv-data.mount`) declared for the mount point: the helper reports it
+    when a unit file of the name systemd derives from the path exists in
+    one of systemd's unit search directories (`/etc/systemd/system.control`,
+    `/run/systemd/system.control`, `/run/systemd/transient`,
+    `/run/systemd/generator.early`, `/etc/systemd/system`,
+    `/run/systemd/system`, `/run/systemd/generator`,
+    `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`,
+    `/lib/systemd/system`, `/run/systemd/generator.late`) (a file or a
+    symlink, a masked unit, a symlink to `/dev/null` or an empty file, too:
+    masking does not stop a unit that is active; an entry whose presence
+    cannot be established, an `fstatat` error other than "not found", counts as
+    present; a search directory that is
+    a symlink, or lies behind one, is followed within the host's `/` (NixOS
+    links `/etc/systemd/system` into `/etc/static`); it does not ask systemd
+    whether the unit is loaded or active).
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,
     and each namespace a process holding a reference to it runs in. `class` is
@@ -3767,7 +3783,8 @@ or state rows reach the caller.
   | `hold` | `snapshot`, `tag` | A user hold on a snapshot in the hierarchy. Cleared by `release_holds`. |
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
-  | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
+  | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand, with no systemd mount unit (one with a unit is a `systemd_mount_unit`). ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
+  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove the `fileSystems`/disko entry, fstab line or unit file, then rebuild or reload systemd, and run again; stopping or masking the unit does not clear it (it may still be active and hold the mount), and a masked unit (a symlink to `/dev/null`, or an empty file) is reported like any other. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
@@ -3924,10 +3941,12 @@ revertible, so a bad one is corrected rather than gated.
 Read the changelog: list entries, or with `id` show one.
 
 - **Args:** `id` (string, optional — slug/stem or substring of an entry's
-  filename), and the optional filters `node` (entries listing it), `tag`
+  filename, or the `run_id` of a project lifecycle call, below), and the
+  optional filters `node` (entries listing it), `tag`
   (entries listing it), `issue` (int; entries referencing it), `since` (string
   `YYYY-MM-DD`; entries dated on or after it), `match` (string; entries whose
-  `summary` contains it, ignoring case) and `limit` (int; at most that many
+  `summary` contains it, ignoring case; a lifecycle run id, exactly, selects
+  the entry of that run instead) and `limit` (int; at most that many
   entries). `id` together with any filter is `invalid_input`.
 
 - **Errors (`id`):** `invalid_input` (an `id` containing a path separator),
@@ -3936,6 +3955,21 @@ Read the changelog: list entries, or with `id` show one.
   entries and no entry's stem equals it).
 
 - Without `id` the op is `changelog.list`; with `id` it is `changelog.show`.
+
+- **By run id.** An `id` that is exactly a run id (`lc-YYYYMMDD-HHMMSS-xxxx`:
+  digits and lowercase hex in that shape, nothing else) finds the entry the
+  lifecycle call with that `run_id` wrote (§Project lifecycle tools, *Changelog*),
+  by the first line of its body and the lifecycle tags (`project` and the
+  op's) that the call's entry carries, whatever its filename (an entry added
+  by hand with the same first line is not that entry); for a client that lost
+  the response to a call, this is how to read what the run did. One entry is
+  returned; several entries with the id are `ambiguous` (+`candidates`); none
+  falls through to the filename lookup, so an id no entry holds is `not_found`.
+  An `id` of any other shape is never read as a run id or as a pattern. Only a
+  call that wrote an entry has one: `changelog: false` on the call (operators
+  only), the owner's `never` policy for the op, and a preflight write none, and
+  such a run cannot be found this way. The entry's text includes node-supplied
+  messages, so `content` is untrusted data like the rest of an entry.
 
 - **Returns**, without `id` (entries newest first):
 
@@ -3954,8 +3988,9 @@ Read the changelog: list entries, or with `id` show one.
   (YAML frontmatter and body together, unparsed).
 
 - **CLI:** `hlctrl changelog list [--node] [--tag] [--issue] [--since]
-  [--match] [--limit]` and `hlctrl changelog show <slug-or-substring>`, one
-  command per op.
+  [--match] [--limit]` and `hlctrl changelog show <slug-substring-or-run-id>`,
+  one command per op. `show` prints the entry with control characters in it
+  escaped (`-o json` has `content` as it is).
 
 ### `homelab_changelog_search`
 
@@ -5366,6 +5401,28 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   (`not_found` otherwise, also when the project has no record); nothing is
   rendered or seeded. An entry left with no item is removed; one left with no
   elevated item loses its definition digest.
+  **Without `item`** (and with `node`), for a project that **no longer
+  exists** on that node (a torn-down project's record outlives it, and the
+  tools above answer `not_found` for a project nothing matches), it forgets
+  the project's **whole** record: the helper's `compose.baseline_forget`
+  (admin only, under the project's lock; it first checks that no directory
+  defines the project, else `conflict`, reason `project_exists`, and nothing is
+  removed) deletes the node's record, and the copy in the baseline history
+  (below) is removed from git. `service` is then the project's name. It asks
+  no content question (no item is added to a ceiling: the record of a project
+  that is gone holds one nobody can use), and the preview and `expect` plan
+  of the item form do not apply. A project exists only when a project of
+  exactly that name (the compose project label) is on `node`: another
+  project's service, container or image that carries the name does not keep it
+  alive, and never makes it ambiguous; the refusal for an item-less call on a
+  project that exists names that project. An OAuth client restricted by
+  `principals` whose rules list the op on no such `node` is refused
+  (`forbidden_by_grant`) before the node is asked, and a project outside its
+  rules is refused as for every project tool. A `node` that cannot be reached is
+  `unreachable`, never "gone". The result is `{ "node", "project", "removed", "changelog",
+  "history" }`: `removed` is false when the node held no record (a repeat), `history`
+  is `removed`, `unchanged` or `pending` as below. A grant never reaches it
+  (`forbidden_by_grant`); a teardown by an operator does this itself.
 - Arguments: `service` (the project, service or container name that locates
   the project, as for `homelab_compose_baseline`), `compose_service?` (the
   compose service whose entry changes; default `service`; leave out for a
@@ -5373,7 +5430,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   `homelab_compose_baseline` reports it, e.g. `{"kind": "cap", "name":
   "SYS_ADMIN"}`; a member its kind does not take is `invalid_input`, not
   dropped; a project item takes no `compose_service`, and one given with it is
-  `invalid_input`; the CLI refuses it alike), `node?`, `reason?`,
+  `invalid_input`; the CLI refuses it alike; required for `add`, and for
+  `remove` of an item: an `item` for a project that no longer exists on `node`
+  is `invalid_input` ("the project no longer exists on <node>; omit item to
+  forget its baseline record"), and none for one that exists is too),
+  `node?`, `reason?`,
   `changelog?` (§Conventions: omitted, the op's default; `true` records the
   entry; `false` writes none, operators only).
 - **Flow.** The helper op is first asked with `dry_run` for the changes it
@@ -5393,7 +5454,8 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   changed in between is the helper's `conflict` (reason `changed`), nothing
   is written, and the call is made again.
   A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
-  `<project>/<service>`) is written when `reason` is given.
+  `<project>/<service>`; op `forget`, subject `<project>`, for the item-less
+  form) is written when `reason` is given.
 - **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
   "project", "service"?, "added": [{ "item", "elevated" }], "removed": [{
   "item", "elevated" }], "repinned"?, "reason"? }], "changelog"?, "history"? }`.
@@ -5424,11 +5486,16 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   or pushed (git unreachable, the remote's hook, a lost push race) never fails
   the call. The result carries `history`: `{"status": "committed", "path",
   "redacted"?}` (`redacted` counts values the controller masked, below),
-  `{"status": "unchanged"}` (git already holds the record), or `{"status":
+  `{"status": "unchanged"}` (git already holds the record), `{"status":
+  "removed", "path"}` (the file was removed: a project's record was forgotten,
+  or a reconcile found the node reports none; `unchanged` when git held no
+  file), or `{"status":
   "pending", "reason", "kind"}` (not in git yet; `kind` is the failure's error
   code, as `unreachable`, `write_refused` or `schema` for the remote's
   pre-receive hook). A pending history is committed by the next
-  **reconcile**: the server runs one in the background at start, after the
+  **reconcile** (a pending *removal* is not: a reconcile keeps the file of a
+  project the node does not define; repeat the item-less
+  `homelab_compose_baseline_remove`, which removes it); the server runs one in the background at start, after the
   first pull and the node reconciles (it never delays or fails startup), and
   `hlctrl state sync-baselines` runs one on demand. A tenant's own run
   changes the node's record only by seeding it the first time; that copy
@@ -5445,22 +5512,33 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   secret. The scrub is exact-match and best effort, as for every tool's
   output.
 - **Errors:** `not_found` (a project or service the node does not define; an
-  item the record does not hold), `validation_failed` (a project that does
+  item the record does not hold; a project nothing matches, with no `node`
+  to forget its record on), `validation_failed` (a project that does
   not render, `set` and `add`), `schema` (an item that does not fit its
   scope), `invalid_input` (a malformed item or service name, or a
-  `compose_service` given with a project item), the approval's errors,
+  `compose_service` given with a project item or without an `item`; an `item`
+  for a project that is gone, or none for one that exists; a `service` that is
+  no project name in the item-less form), the approval's errors,
   `locked`, the helper's `conflict` (reason `changed`: the compose files or
-  the record changed after the owner approved; nothing was written).
+  the record changed after the owner approved; nothing was written; reason
+  `project_exists`: the item-less form for a project a directory still
+  defines).
 - Tier: write, mode `always` (handler-gated: the tool asks once, from its
   handler, with the changes in the summary). Ops `compose.baseline_set`,
   `compose.baseline_add`, `compose.baseline_remove`, target `project`, not
-  grantable. The helper takes the project's EX lock.
+  grantable (the item-less form is `compose.baseline_remove` too, and the
+  helper op behind it, `compose.baseline_forget`, is ungrantable). The helper
+  takes the project's EX lock.
 - **CLI.** `hlctrl compose-baseline-set <SERVICE> [--compose-service <name>]
   [--node <name>] [--reason <text>] [--changelog | --no-changelog]`, `hlctrl
   compose-baseline-add <SERVICE> --item '<json>' [--compose-service <name>]
   [--node <name>] [--reason <text>] [--changelog | --no-changelog]` and `hlctrl
-  compose-baseline-remove` (same arguments), over the same
-  `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
+  compose-baseline-remove` (same arguments; `--item` is optional there: without
+  it, with `--node`, for a project that no longer exists, it forgets the
+  record as the tool does, with the same refusals and the result's `removed`
+  and `history`, the table's lines `baseline record removed` and `history:
+  removed <path>`), over the same
+  `hlctrl_core::compose_baseline::{set, add_item, remove, forget}`, always as the
   admin. The CLI asks nothing (the owner is at the terminal), makes the change
   without the preview (so with no `expect`), and prints the tool's body
   (`-o json`) or a table whose blocks list the items added (`+`) and removed
@@ -5476,7 +5554,8 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   helper it commits every project's record that git lacks or holds
   differently, **removes** the file of a project whose
   node reports no record (`compose.baseline` answers `exists: false`; a
-  project the node does not define at all is kept), skips a node it cannot
+  project the node does not define at all is kept: its file goes only through
+  the item-less `homelab_compose_baseline_remove`, or a teardown), skips a node it cannot
   reach with a warning and goes on, and prints a line per node and per project
   that was not already in git (`-o json`: the report, `{"nodes": [{"node",
   "status": "done", "projects": [{"project", "history"}]} | {"node", "status":
@@ -5897,7 +5976,8 @@ emitted.
   - `blockers` — in the preflight's shape; present on two failures only. A
     refusal over blockers carries the unresolved ones. An unmount step that
     succeeded but left part of the hierarchy mounted carries what is still
-    mounted: `host_mount`, `container_holder` and `namespace_holder` entries for
+    mounted: `host_mount` (`systemd_mount_unit` for a mount with a unit),
+    `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
     preflight judged it blocking, and an `overlay_mount` entry for every
     overlay with a directory on it. A surviving mount of a dataset the guard hides
@@ -6253,9 +6333,12 @@ policy, `/etc/sanoid/sanoid.conf` on box4) and what applies to one dataset.
 Read-only: `sanoid.get` on the node's helper (§11.12 of
 `docs/decisions/node-privileged-helper.md`).
 
-- **Args:** `dataset`, `node?`. The dataset must exist on the node (resolved as
-  for every dataset tool); sanoid does not need it to, but the tool takes no
-  name the node did not list.
+- **Args:** `dataset`, `node?`. The dataset need not exist on the node: a
+  section outlives its dataset, and sanoid works the policy out from the
+  names alone, so what applies to a destroyed dataset's name is still
+  answered (as `hlctrl sanoid get` does, and as `homelab_sanoid_remove` accepts
+  a stale section). Like that tool, it checks the name and the caller's
+  scope (the pool names the node) and does not list the dataset first.
 - **Returns:** `{ "node", "sha256", "sections": [{ "name", "keys": [{ "key",
   "value" }] }], "templates": [{ "name", "keys" }], "effective": { "dataset",
   "source"?: { "section", "inherited", "recursive"? }, "contributors": [name],
@@ -6283,7 +6366,9 @@ Read-only: `sanoid.get` on the node's helper (§11.12 of
   be worked out: a `sanoid.defaults.conf` that was not used, naming the reason
   (for instance its mode, when it is group- or other-writable, or that it is
   missing), and an ancestor's `skip_children`, which is not modelled.
-- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the node has no
+  sanoid file, or no inventory node serves the pool; a dataset it no longer
+  lists is not one), `ambiguous`,
   `denied` (`data.rule` `sanoid_not_configured`: the node's policy has no
   `sanoid` section; `sanoid_dir_untrusted`; or the dataset rules), `helper`
   with `kind: unavailable` and `data.reason: nixos` on NixOS, `unreachable`;
@@ -7904,7 +7989,7 @@ plan's steps are then run in order, each recorded in the result's journal:
   "steps": [ { "id": "edit", "action": "declare and attach net-rp-media in ...",
                "status": "done|skipped|failed|not_run|compensated",
                "detail": {}, "error": {} } ],
-  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why"} ],
+  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why", "error"?} ],
   "warnings": [], "changelog": {} }
 ```
 
@@ -7923,8 +8008,19 @@ lifecycle tool whose plan fires none runs unasked; an `always` one
 `homelab_service_remove`) asks every operator call.
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
-<op>]`, with the run id, a step table and what is left; even without a
-`reason`. `changelog: false` suppresses it (operators only). The owner's
+<op>]`; even without a `reason`. Its body opens with `Run `<run_id>`.` and
+holds, readably, the step table, the error of each step that failed or went on
+without one (its code and message), the warnings, what was removed and what
+was kept, the baseline history outcome when the call has one, and what is left
+for the owner (each item with its reason and, when a failure left it, the
+error's code and message). Node- and caller-supplied text is one line in an
+inline code span, with control characters shown as escapes; the escaped text is
+cut at a few hundred characters with a `[truncated]` marker, and a section lists
+a bounded number of lines (the rest counted). The
+run id finds the entry afterwards (`homelab_changelog_list` with `id`,
+`hlctrl changelog show`): the way to read what a run did after the connection
+dropped. A call that wrote no entry has none to find: `changelog: false`, the
+owner's policy, and a preflight. `changelog: false` suppresses it (operators only). The owner's
 `server.yaml` `changelog` setting for the op applies (§Configuration,
 *Per-operation policy*): `never` writes none (`policy`), and `on_request`
 writes one only with `changelog: true` (`routine` otherwise). No lifecycle op
@@ -7973,11 +8069,15 @@ the top-level `networks`, `net-rp-<slug>` with `name` and `internal: true`
 (the key order and `driver` of an existing `net-rp-*` declaration copied),
 and the network added to traefik's service (`- net-rp-<slug>` in list
 form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
-comment above the declaration kept with a warning. Anchors, flow style at
-the edit point, several documents and tabs are `invalid_input` ("edit by
-hand"); the result must parse to exactly the original plus or minus the
-two, and keep every custom tag (`!reset`, `!override`) where it was, or
-nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+comment above the declaration kept with a warning. Anchors and aliases (as
+the parser reads the file: a `*` or `&` in a comment or inside a scalar, as
+in `*/6 * * *`, `groups[*]` or `&&`, is data), flow style at the edit point,
+several documents and tabs are `invalid_input` ("edit by hand"), but only
+when there is an edit to make: a `remove` of a network the file never
+declares (or an `add` of one already declared and attached) leaves the file
+as it is, whatever it holds. The result must parse to exactly the original
+plus or minus the two, and keep every custom tag (`!reset`, `!override`)
+where it was, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
 a docker network of that name traefik does not declare, or another
 project's compose joining it. The compose standards run on the file before
 and after: an error finding the edit would add is `invalid_input`.
@@ -8179,7 +8279,7 @@ directory holding anything else, or of another kind
 (`lifecycle:data_exists`); a seeded file that exists with other content
 (`lifecycle:file_differs`); a joined network declared nowhere
 (`lifecycle:unknown_network`); a compose file the textual editor does not
-handle (flow style or anchors at the edit point, tabs, several documents, an edit
+handle (flow style or anchors or aliases as the parser reads the file, so a `*` or `&` in a comment or scalar is no refusal, tabs, several documents, an edit
 that would add, drop or move a custom tag such as `!reset` or `!override`:
 `lifecycle:edit_by_hand`). For a **tenant**: what its role may not run
 (`bind_denied`, as for `homelab_compose` `up`), an error finding of the
@@ -8274,7 +8374,8 @@ that stopped part-way.
 (`invalid_input`); a value the tool would not create with — a digest, a pinned
 tag with no `pin_reason`, a bad name, limit or healthcheck (`invalid_input`); a
 compose file or a service the textual editor does not handle (flow style,
-anchors, tabs, several documents, a healthcheck holding more than a `test` and
+anchors or aliases as the parser reads the file, so a `*` or `&` in a comment
+or scalar is no refusal, tabs, several documents, a healthcheck holding more than a `test` and
 an `interval`, a section it cannot read back entry by entry, a service two files
 define, an edit that would add, drop or move a custom tag such as `!reset` or
 `!override`: `denied`, `lifecycle:edit_by_hand`); a plan that is not the one the
@@ -8459,7 +8560,9 @@ rule `lifecycle:last_service`: use `homelab_project_teardown`); a service other
 services `depends_on`, take the network of (`network_mode: service:...`)
 or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
 `data.dependents`); a compose file the textual editor does not handle
-(flow style at an edited key, anchors, tabs, several documents, an
+(flow style at an edited key, anchors or aliases as the parser reads the file
+(a `*` or `&` in a comment or scalar, as in `*/6 * * *` or `groups[*]`, is
+data), tabs, several documents, an
 `include` not one plain path per line, a file to edit outside the project
 directory, an edit that would add, drop or move a custom tag such as `!reset`
 or `!override`: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
@@ -8528,7 +8631,9 @@ use the CLI).
 project still present, `docker.network_remove`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in
-one `edit` and one `up`, then each removed (`network_remove`, and
+one `edit` and one `up` (a traefik compose that never declared the network
+is not edited, and holding anchors or aliases does not matter then), then
+each removed (`network_remove`, and
 `network_remove:<network>` for each one after the first); one another
 project joins is left for you (`rp_network`). Its networks are the ones its
 compose files join as `external` (when compose cannot render the project,
@@ -8558,7 +8663,27 @@ on a directory node, in one lock session over the project, every file
 removed (`file.remove`), then every directory deepest first and the
 project directory (`dir.remove`), the tree walked again first and the
 step failed, nothing removed, if it now holds what the plan would have
-refused. A directory that is gone is `skipped`. **Left for you:** every dependent, the named volumes
+refused. A directory that is gone is `skipped`. Last, for the operator,
+`baseline`: the project's **compose baseline record** on the node is
+deleted (`compose.baseline_forget`, admin only, under the EX lock of the
+directory's name, since the project can no longer be looked up), whatever the
+storage; the step is planned whenever the project's storage is
+removed. A node that does not know the op (a helper older than this tool) or any
+other failure does not fail a teardown whose project is gone (a re-run
+finds no project): the step is `skipped` with the cause (`detail.why`, and the
+failure's error body as `detail.error`) and the record is
+`left_for_you` (`baseline`, with the same body as `error`), to remove with the item-less
+`homelab_compose_baseline_remove`. A teardown that stops at a failed step after
+`destroy` (the `sanoid` or `destroy_replica` step) cannot be repeated, since the
+project is gone, so its journal names the record in `left_for_you` the same way,
+with the failed step's error body as `error`. A teardown the core runs for a
+tenant caller (no tool or grant reaches it) plans no `baseline` step and leaves
+the record in `left_for_you`: an admin-set baseline is the owner's to drop.
+**Returns** the journal, and, when the `baseline` step was done, `history`:
+the baseline history's copy (`baseline/<node>/<project>.json` of the state
+repo, see `homelab_compose_baseline_set`) removed from git, best effort
+(`{"status": "removed", "path"}`, `unchanged` when git held none, or
+`pending`, which never fails the call). **Left for you:** every dependent, the named volumes
 (compose `down` keeps them), `systemctl disable` of referencing units,
 policy entries, kopia policies.
 
@@ -8566,7 +8691,9 @@ policy entries, kopia policies.
 [--keep-replica] [--preflight] [--yes] [--reason R]
 [--changelog | --no-changelog]`:
 prints the preflight, then asks for `<node>/<project>` typed unless
-`--yes`.
+`--yes`. The journal's `history` is printed after it (`-o json`: a `history`
+member, the baseline history copy removed through the CLI's own state clone,
+`hlctrl_core::baseline_history::remove`).
 
 ### `homelab_project_rename`
 

@@ -467,6 +467,63 @@ async fn a_project_the_node_no_longer_has_is_removed_in_a_reconcile_only() {
     assert_eq!(s.commits(), commits);
 }
 
+/// `remove` (a teardown's, or the orphan form of `compose-baseline-remove`)
+/// deletes git's copy without reading anything from the node: the commit says
+/// `record removed` with the call's reason and tool, a repeat finds nothing to
+/// remove, and a reconcile of a project the node no longer defines keeps what
+/// is left.
+#[tokio::test]
+async fn a_forgotten_record_is_removed_from_git_without_asking_the_node() {
+    let s = State::new();
+    let ns = NodeState::default();
+    ns.set("myapp", view_of(vec![cap("NET_RAW")]));
+    let h = ns.helper();
+    let git = s.git();
+    let first = record(&s.store(&git), &node(&h, "box4"), &myapp(), &tool(None)).await;
+    assert!(matches!(first, History::Committed { .. }), "{first:?}");
+    let calls = h.calls().len();
+    let commits = s.commits();
+
+    let removed = remove(
+        &s.store(&git),
+        "box4",
+        &myapp(),
+        &tool(Some("project torn down")),
+    )
+    .await;
+    assert_eq!(
+        removed,
+        History::Removed {
+            path: RECORD.into()
+        }
+    );
+    assert!(s.remote_file(RECORD).is_none());
+    assert_eq!(s.commits(), commits + 1);
+    let msg = s.last_message();
+    assert!(
+        msg.starts_with("baseline(box4/myapp): record removed\n"),
+        "{msg}"
+    );
+    assert!(msg.contains("reason: project torn down\n"), "{msg}");
+    assert!(
+        msg.contains("tool: homelab_compose_baseline_set\n"),
+        "{msg}"
+    );
+    assert_eq!(h.calls().len(), calls, "the node was not asked");
+
+    // Nothing left to remove: no commit.
+    let again = remove(&s.store(&git), "box4", &myapp(), &tool(None)).await;
+    assert_eq!(again, History::Unchanged);
+    assert_eq!(s.commits(), commits + 1);
+
+    // A name that is no plain path component writes nothing.
+    let bad = remove(&s.store(&git), "../box4", &myapp(), &tool(None)).await;
+    assert!(
+        matches!(&bad, History::Pending { kind, .. } if kind == "invalid_input"),
+        "{bad:?}"
+    );
+}
+
 /// An admin's commit pushed since the clone last pulled is kept: the history
 /// commit is built on the remote tip.
 #[tokio::test]

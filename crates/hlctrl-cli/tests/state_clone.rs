@@ -359,3 +359,55 @@ fn changelog_prune_dry_run_reports_and_writes_nothing() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("selector"), "{}", stderr(&out));
 }
+
+/// `changelog show` finds the entry a lifecycle call wrote by its run id, and
+/// shows it with the control characters of node text escaped; an unknown run
+/// id is not found, and `--match` with a run id narrows the list to the entry.
+#[test]
+fn changelog_show_finds_a_lifecycle_run_by_its_run_id() {
+    let o = origin();
+    let run = "lc-20260606-120000-0a1f";
+    let text = format!(
+        "---\ndate: \"2026-06-06\"\nsummary: \"project.teardown foo on alpha: partial\"\n\
+         nodes: [\"alpha\"]\ntags: [\"project\", \"project.teardown\"]\nissues: []\n---\n\n\
+         # project.teardown foo on alpha: partial\n\nRun `{run}`.\n\nErrors:\n\n\
+         - step 2: ssh: `lost \u{1b}[31m`\n"
+    );
+    std::fs::write(o.path().join("changes/2026-06-06-120000-teardown.md"), text).unwrap();
+    git(o.path(), &["add", "."]);
+    git(o.path(), &["commit", "-q", "-m", "run"]);
+
+    let t = tempfile::tempdir().unwrap();
+    let r = root(t.path());
+    let out = hlctrl(&r, o.path(), &["changelog", "show", run]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains(&format!("Run `{run}`.")), "{shown}");
+    // The escape byte is shown, not sent to the terminal.
+    assert!(
+        shown.contains("- step 2: ssh: `lost \\u{1b}[31m`"),
+        "{shown}"
+    );
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+
+    let out = hlctrl(
+        &r,
+        o.path(),
+        &["changelog", "show", "lc-20200101-000000-0000"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no entry matching"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = hlctrl(
+        &r,
+        o.path(),
+        &["--output", "json", "changelog", "list", "--match", run],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json["count"], 1, "{json}");
+}

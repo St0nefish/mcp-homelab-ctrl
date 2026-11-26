@@ -335,7 +335,9 @@ pub enum Mismatch {
 
 /// The structural check of a text edit of `before`: `after` must parse to
 /// exactly `expected` (the parsed original with the intended change made),
-/// hold no anchor or alias, and keep every tag where it was.
+/// hold no anchor or alias (as the parser sees them, so a `*` or `&` in a
+/// comment or scalar of `after` is no difference), and keep every tag where
+/// it was.
 ///
 /// The parsed value holds no tag (compose's `!reset` and `!override` are
 /// dropped on read), so the tags are compared on the texts
@@ -345,7 +347,7 @@ pub enum Mismatch {
 pub fn verify(before: &str, after: &str, expected: &Value) -> std::result::Result<(), Mismatch> {
     let got: Value =
         hlctrl_priv::yaml::value(after).map_err(|e| Mismatch::Unparsable(e.to_string()))?;
-    if &got != expected || hlctrl_priv::yaml_guard::find_anchor_or_alias(after).is_some() {
+    if &got != expected || hlctrl_priv::yaml::scan::anchor_or_alias(after).is_some() {
         return Err(Mismatch::Differs);
     }
     use std::collections::HashSet;
@@ -580,6 +582,14 @@ mod tests {
             Err(Mismatch::Differs)
         );
         assert_eq!(verify("", "a: 1\nb: 1\n", &expected), Ok(()));
+    }
+
+    /// A `*` or `&` the parser reads as data is no anchor or alias, in the
+    /// edit's result as in the file it started from.
+    #[test]
+    fn verify_a_star_in_a_comment_or_scalar_is_no_difference() {
+        let text = "# the *arr stack\na: 0 */6 * * *\nb: groups[*] && x\n";
+        assert_eq!(verify(text, text, &expect(text)), Ok(()));
     }
 
     #[test]

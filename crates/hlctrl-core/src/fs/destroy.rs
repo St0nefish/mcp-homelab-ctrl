@@ -38,6 +38,13 @@
 //!   not a dataset's own ([`Blocker::HostMount`]: a bind mount, a mounted
 //!   snapshot — `zfs unmount` removes one mount of a dataset and leaves the
 //!   rest);
+//! - a mount point of the hierarchy a systemd mount unit is declared for
+//!   ([`DatasetMount::unit`], from `proc.mounts`; [`Blocker::SystemdMountUnit`]),
+//!   a dataset's own mount included: the unit holds the mount and, while it is
+//!   active, `zfs unmount` is refused busy. The unit's file is what is found, not whether the unit is
+//!   active; a mount that has one is never reported as a [`Blocker::HostMount`]
+//!   too, and no remediation covers it (remove what declares it, rebuild or
+//!   reload systemd, then retry);
 //! - a device NFSv4 clients hold state on (`nfsd.clients`) whose every mount
 //!   has another mount stacked over it ([`Blocker::MountCovered`]): the
 //!   destroy releases NFS state with nfsd's unlock, which takes a path, and
@@ -257,6 +264,11 @@ pub struct DatasetMount {
     /// this one. A path given to the kernel (nfsd's unlock) would act on what
     /// covers it.
     pub covered: bool,
+    /// The systemd mount unit declared for this mount point (its unit file
+    /// exists on the node), active or not. `None` for a mount no unit file
+    /// names, and from a helper that does not report units.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 /// Something that makes `zfs destroy -r` fail or act on more than was asked.
@@ -291,6 +303,19 @@ pub enum Blocker {
     /// mount), a snapshot mounted by hand. Reported after the unmount step too,
     /// for any host mount still there. Unmount it with `umount(8)`.
     HostMount { source: String, mount_point: String },
+    /// A systemd mount unit is declared for a mount point of the hierarchy (a
+    /// NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file).
+    /// The unit holds the mount: systemd mounts the dataset again, and while
+    /// the unit is active `zfs unmount` of it is refused busy. Remove what
+    /// declares the unit (the entry, fstab line or unit file), then rebuild
+    /// or reload systemd, and run again. Stopping or masking the unit does
+    /// not clear it (it may still be active and hold the mount, and a masked
+    /// unit file is still reported). Never remediable by a destroy option.
+    SystemdMountUnit {
+        dataset: String,
+        mount_point: String,
+        unit: String,
+    },
     /// A container holds the dataset (its namespace mounts it, or a process
     /// inside it has a reference). Stop the container first.
     ContainerHolder {
@@ -388,6 +413,17 @@ impl fmt::Display for Blocker {
             } => write!(
                 f,
                 "{source} is mounted at {mount_point} in the host namespace"
+            ),
+            Blocker::SystemdMountUnit {
+                dataset,
+                mount_point,
+                unit,
+            } => write!(
+                f,
+                "{dataset} at {mount_point} has the systemd mount unit {unit} declared for it, \
+                 which holds the mount: remove the fileSystems/disko entry, fstab line or unit \
+                 file, then rebuild or reload systemd, and retry; stopping or masking the unit \
+                 does not clear it (it may still be active and hold the mount)"
             ),
             Blocker::ContainerHolder {
                 container,
@@ -1076,10 +1112,35 @@ fn stray_mounts<'a>(
 }
 
 fn host_mount_blocker(m: &DatasetMount) -> Blocker {
-    Blocker::HostMount {
-        source: m.source.clone(),
-        mount_point: m.mount_point.clone(),
+    match &m.unit {
+        Some(unit) => unit_blocker(m, unit),
+        None => Blocker::HostMount {
+            source: m.source.clone(),
+            mount_point: m.mount_point.clone(),
+        },
     }
+}
+
+fn unit_blocker(m: &DatasetMount, unit: &str) -> Blocker {
+    Blocker::SystemdMountUnit {
+        dataset: m.source.clone(),
+        mount_point: m.mount_point.clone(),
+        unit: unit.to_string(),
+    }
+}
+
+/// The blockers of the hierarchy's host mounts: a mount with a systemd unit
+/// ([`Blocker::SystemdMountUnit`], a dataset's own mount included, a snapshot
+/// automount not), and a stray mount without one ([`Blocker::HostMount`], see
+/// [`stray_mounts`]). A mount is reported once.
+fn mount_blockers(datasets: &[SubtreeDataset], mounts: &[DatasetMount]) -> Vec<Blocker> {
+    let stray = stray_mounts(datasets, mounts);
+    mounts
+        .iter()
+        .filter(|m| !is_snapshot_automount(m))
+        .filter(|m| m.unit.is_some() || stray.contains(m))
+        .map(host_mount_blocker)
+        .collect()
 }
 
 /// The blocker an overlay is reported as.
@@ -1223,6 +1284,7 @@ impl ZfsManager {
                     source: m.source,
                     mount_point: m.mount_point,
                     covered: m.covered,
+                    unit: m.unit,
                 })
             })
             .collect()
@@ -1482,11 +1544,7 @@ impl ZfsManager {
 
         // 5. Host mounts and their devices.
         let mounts = self.host_mounts(conn, &root_name).await?;
-        blockers.extend(
-            stray_mounts(&datasets, &mounts)
-                .into_iter()
-                .map(host_mount_blocker),
-        );
+        blockers.extend(mount_blockers(&datasets, &mounts));
         let devs = devices(&mounts);
 
         // 6. NFSv4 state on those devices: whether any is on a device the
@@ -2060,6 +2118,21 @@ mod tests {
             fs_type: "zfs".into(),
             source: source.into(),
             covered: false,
+            unit: None,
+        }
+    }
+
+    /// `mount`, with the systemd unit `unit` declared for it.
+    fn mount_with_unit(
+        id: u64,
+        dev: &str,
+        mount_point: &str,
+        source: &str,
+        unit: &str,
+    ) -> MountRow {
+        MountRow {
+            unit: Some(unit.into()),
+            ..mount(id, dev, mount_point, source)
         }
     }
 
@@ -2449,6 +2522,7 @@ mod tests {
                     minor: 217
                 },
                 covered: false,
+                unit: None,
             }]
         );
         assert!(pre.dry_run.ok);
@@ -3170,6 +3244,7 @@ mod tests {
             mount_point: mount_point.into(),
             dev: DevId { major: 0, minor },
             covered,
+            unit: None,
         }
     }
 
@@ -3191,6 +3266,115 @@ mod tests {
             .map(|m| m.mount_point.as_str())
             .collect();
         assert_eq!(stray, vec!["/srv/bind", "/mnt/by-hand"]);
+    }
+
+    #[test]
+    fn a_mount_with_a_unit_is_a_unit_blocker_and_is_reported_once() {
+        let ds = vec![
+            sd("pool/app", "filesystem", "/pool/app", true),
+            sd("pool/app/u", "filesystem", "/pool/app/u", true),
+        ];
+        let with_unit = |source: &str, mount_point: &str, minor, unit: &str| DatasetMount {
+            unit: Some(unit.into()),
+            ..dm(source, mount_point, minor, false)
+        };
+        let mounts = vec![
+            // Own mount with a unit.
+            with_unit("pool/app", "/pool/app", 1, "pool-app.mount"),
+            // Own mount without one: not a blocker.
+            dm("pool/app/u", "/pool/app/u", 2, false),
+            // A stray mount with a unit is the unit's blocker alone.
+            with_unit("pool/app", "/srv/bind", 1, "srv-bind.mount"),
+            // A stray mount without one.
+            dm("pool/app", "/srv/other", 1, false),
+            // ZFS's own snapshot automount never blocks.
+            with_unit(
+                "pool/app@s",
+                "/pool/app/.zfs/snapshot/s",
+                3,
+                "pool-app-.zfs-snapshot-s.mount",
+            ),
+        ];
+        let unit = |mp: &str, u: &str| Blocker::SystemdMountUnit {
+            dataset: "pool/app".into(),
+            mount_point: mp.into(),
+            unit: u.into(),
+        };
+        assert_eq!(
+            mount_blockers(&ds, &mounts),
+            vec![
+                unit("/pool/app", "pool-app.mount"),
+                unit("/srv/bind", "srv-bind.mount"),
+                Blocker::HostMount {
+                    source: "pool/app".into(),
+                    mount_point: "/srv/other".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_systemd_mount_unit_for_a_datasets_own_mount_blocks_before_anything_is_touched() {
+        let mut n = app();
+        n.mounts = vec![mount_with_unit(
+            40,
+            "0:217",
+            "/pool/app",
+            "pool/app",
+            "pool-app.mount",
+        )];
+        let (_n, h, m) = setup(n);
+        let want = Blocker::SystemdMountUnit {
+            dataset: "pool/app".into(),
+            mount_point: "/pool/app".into(),
+            unit: "pool-app.mount".into(),
+        };
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert_eq!(pre.blockers, vec![want.clone()]);
+        assert_eq!(pre.mounts[0].unit.as_deref(), Some("pool-app.mount"));
+        let text = want.to_string();
+        assert!(
+            text.contains("pool-app.mount") && text.contains("fileSystems/disko"),
+            "{text}"
+        );
+        // The destroy refuses before `zfs unmount`, and no remediation covers it.
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert_eq!(e.blockers(), &[want]);
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+    }
+
+    #[tokio::test]
+    async fn an_own_mount_without_a_unit_is_no_blocker() {
+        let (_n, _h, m) = setup(app());
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(pre.blockers.is_empty(), "{:?}", pre.blockers);
+        assert_eq!(pre.mounts[0].unit, None);
+    }
+
+    /// The re-check after the unmount names a survivor by its unit when it
+    /// has one (a unit file written since the preflight), else as a host mount.
+    #[test]
+    fn a_survivor_with_a_unit_is_named_by_it() {
+        let m = DatasetMount {
+            unit: Some("pool-app.mount".into()),
+            ..dm("pool/app", "/pool/app", 1, false)
+        };
+        assert_eq!(
+            host_mount_blocker(&m),
+            Blocker::SystemdMountUnit {
+                dataset: "pool/app".into(),
+                mount_point: "/pool/app".into(),
+                unit: "pool-app.mount".into(),
+            }
+        );
+        assert!(matches!(
+            host_mount_blocker(&dm("pool/app", "/pool/app", 1, false)),
+            Blocker::HostMount { .. }
+        ));
     }
 
     #[tokio::test]
