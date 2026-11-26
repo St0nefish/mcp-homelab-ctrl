@@ -403,9 +403,15 @@ NixOS.
   text is read to tell a mask from an alias) beneath the host's `/`, and the first directory in
   that order that has the name decides: a masked unit (a symlink to `/dev/null`, or an empty
   file) is not reported and hides the name from the later directories. It needs root's read
-  of those directories and starts no process. A directory that cannot
-  be opened, or is itself a symlink, is skipped: the lookup is best effort and never fails
-  `proc.mounts`.
+  of those directories and starts no process. A search directory that is, or lies behind, a
+  symlink (NixOS links `/etc/systemd/system` into `/etc/static`) is followed within the host's
+  `/` (`openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`, the lookup `storage.identify`
+  uses): an absolute target and a `..` above the top stay in the host's `/`, and magic links are
+  refused. It is a read-only existence probe of one escaped file name, run as root, so a link
+  cannot lead the lookup to read, list or change anything; a wrong directory can at worst report
+  a unit that does not hold, which refuses a destroy and so fails safe. A link that dangles,
+  loops or ends at something that is not a directory, and a directory that cannot be opened, is
+  skipped: the lookup is best effort and never fails `proc.mounts`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
   each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
   `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay

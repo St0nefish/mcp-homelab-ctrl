@@ -3717,7 +3717,9 @@ or state rows reach the caller.
     `/lib/systemd/system`, `/run/systemd/generator.late`) (a file or a
     symlink; the first directory in that order that has the name decides, and
     a masked unit, a symlink to `/dev/null` or an empty file, is not reported
-    and hides the name from the later directories; it does not ask systemd
+    and hides the name from the later directories; a search directory that is
+    a symlink, or lies behind one, is followed within the host's `/` (NixOS
+    links `/etc/systemd/system` into `/etc/static`); it does not ask systemd
     whether the unit is loaded or active).
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,

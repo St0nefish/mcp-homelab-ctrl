@@ -2323,6 +2323,39 @@ fn proc_mounts_reports_the_systemd_unit_of_a_mount_point() {
     assert!(result(&r)["mounts"][0].get("unit").is_none(), "{r}");
 }
 
+/// NixOS makes the unit directory itself a symlink (into `/etc/static`) and
+/// its unit files symlinks into the store: both are followed, and a masked
+/// unit in it holds nothing.
+#[test]
+fn proc_mounts_follows_a_symlinked_unit_directory() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    std::fs::write(
+        fx.path("proc/self/mountinfo"),
+        "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n\
+2 1 0:2 / /tank/data-a rw - zfs tank/data/a rw\n\
+3 1 0:3 / /tank/plain rw - zfs tank/data/plain rw\n\
+4 1 0:4 / /tank/masked rw - zfs tank/data/masked rw\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(fx.path("static/units")).unwrap();
+    std::os::unix::fs::symlink(
+        "/nix/store/none-unit",
+        fx.path("static/units/tank-data\\x2da.mount"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/dev/null", fx.path("static/units/tank-masked.mount")).unwrap();
+    // `units` is a relative link to the real directory.
+    std::os::unix::fs::symlink("static/units", fx.path("units")).unwrap();
+    let r = fx.call("proc.mounts", json!({"fs_type": "zfs"}));
+    let m = &result(&r)["mounts"];
+    assert_eq!(m[0]["mount_point"], "/tank/data-a");
+    assert_eq!(m[0]["unit"], "tank-data\\x2da.mount");
+    assert!(m[1].get("unit").is_none(), "{m}");
+    assert!(m[2].get("unit").is_none(), "{m}");
+}
+
 /// A fake pid: its namespace file (a hardlink to `ns_of`'s, or new), and
 /// `cwd`, `root`, `exe` links.
 fn fake_pid(fx: &Fx, pid: u32, ns_of: Option<&str>, cwd: &Path, comm: &str) {
