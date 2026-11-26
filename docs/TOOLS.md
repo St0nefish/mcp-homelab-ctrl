@@ -5373,6 +5373,20 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   (`not_found` otherwise, also when the project has no record); nothing is
   rendered or seeded. An entry left with no item is removed; one left with no
   elevated item loses its definition digest.
+  **Without `item`** (and with `node`), for a project that **no longer
+  exists** on that node (a torn-down project's record outlives it, and the
+  tools above answer `not_found` for a project nothing matches), it forgets
+  the project's **whole** record: the helper's `compose.baseline_forget`
+  (admin only, under the project's lock; it first checks that no directory
+  defines the project, else `conflict`, reason `project_exists`, and nothing is
+  removed) deletes the node's record, and the copy in the baseline history
+  (below) is removed from git. `service` is then the project's name. It asks
+  no content question (no item is added to a ceiling: the record of a project
+  that is gone holds one nobody can use), and the preview and `expect` plan
+  of the item form do not apply. The result is `{ "node", "project", "removed", "changelog",
+  "history" }`: `removed` is false when the node held no record (a repeat), `history`
+  is `removed`, `unchanged` or `pending` as below. A grant never reaches it
+  (`forbidden_by_grant`); a teardown by an operator does this itself.
 - Arguments: `service` (the project, service or container name that locates
   the project, as for `homelab_compose_baseline`), `compose_service?` (the
   compose service whose entry changes; default `service`; leave out for a
@@ -5380,7 +5394,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   `homelab_compose_baseline` reports it, e.g. `{"kind": "cap", "name":
   "SYS_ADMIN"}`; a member its kind does not take is `invalid_input`, not
   dropped; a project item takes no `compose_service`, and one given with it is
-  `invalid_input`; the CLI refuses it alike), `node?`, `reason?`,
+  `invalid_input`; the CLI refuses it alike; required for `add`, and for
+  `remove` of an item: an `item` for a project that no longer exists on `node`
+  is `invalid_input` ("the project no longer exists on <node>; omit item to
+  forget its baseline record"), and none for one that exists is too),
+  `node?`, `reason?`,
   `changelog?` (§Conventions: omitted, the op's default; `true` records the
   entry; `false` writes none, operators only).
 - **Flow.** The helper op is first asked with `dry_run` for the changes it
@@ -5431,11 +5449,16 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   or pushed (git unreachable, the remote's hook, a lost push race) never fails
   the call. The result carries `history`: `{"status": "committed", "path",
   "redacted"?}` (`redacted` counts values the controller masked, below),
-  `{"status": "unchanged"}` (git already holds the record), or `{"status":
+  `{"status": "unchanged"}` (git already holds the record), `{"status":
+  "removed", "path"}` (the file was removed: a project's record was forgotten,
+  or a reconcile found the node reports none; `unchanged` when git held no
+  file), or `{"status":
   "pending", "reason", "kind"}` (not in git yet; `kind` is the failure's error
   code, as `unreachable`, `write_refused` or `schema` for the remote's
   pre-receive hook). A pending history is committed by the next
-  **reconcile**: the server runs one in the background at start, after the
+  **reconcile** (a pending *removal* is not: a reconcile keeps the file of a
+  project the node does not define; repeat the item-less
+  `homelab_compose_baseline_remove`, which removes it); the server runs one in the background at start, after the
   first pull and the node reconciles (it never delays or fails startup), and
   `hlctrl state sync-baselines` runs one on demand. A tenant's own run
   changes the node's record only by seeding it the first time; that copy
@@ -5452,22 +5475,33 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   secret. The scrub is exact-match and best effort, as for every tool's
   output.
 - **Errors:** `not_found` (a project or service the node does not define; an
-  item the record does not hold), `validation_failed` (a project that does
+  item the record does not hold; a project nothing matches, with no `node`
+  to forget its record on), `validation_failed` (a project that does
   not render, `set` and `add`), `schema` (an item that does not fit its
   scope), `invalid_input` (a malformed item or service name, or a
-  `compose_service` given with a project item), the approval's errors,
+  `compose_service` given with a project item or without an `item`; an `item`
+  for a project that is gone, or none for one that exists; a `service` that is
+  no project name in the item-less form), the approval's errors,
   `locked`, the helper's `conflict` (reason `changed`: the compose files or
-  the record changed after the owner approved; nothing was written).
+  the record changed after the owner approved; nothing was written; reason
+  `project_exists`: the item-less form for a project a directory still
+  defines).
 - Tier: write, mode `always` (handler-gated: the tool asks once, from its
   handler, with the changes in the summary). Ops `compose.baseline_set`,
   `compose.baseline_add`, `compose.baseline_remove`, target `project`, not
-  grantable. The helper takes the project's EX lock.
+  grantable (the item-less form is `compose.baseline_remove` too, and the
+  helper op behind it, `compose.baseline_forget`, is ungrantable). The helper
+  takes the project's EX lock.
 - **CLI.** `hlctrl compose-baseline-set <SERVICE> [--compose-service <name>]
   [--node <name>] [--reason <text>] [--changelog | --no-changelog]`, `hlctrl
   compose-baseline-add <SERVICE> --item '<json>' [--compose-service <name>]
   [--node <name>] [--reason <text>] [--changelog | --no-changelog]` and `hlctrl
-  compose-baseline-remove` (same arguments), over the same
-  `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
+  compose-baseline-remove` (same arguments; `--item` is optional there: without
+  it, with `--node`, for a project that no longer exists, it forgets the
+  record as the tool does, with the same refusals and the result's `removed`
+  and `history`, the table's lines `baseline record removed` and `history:
+  removed <path>`), over the same
+  `hlctrl_core::compose_baseline::{set, add_item, remove, forget}`, always as the
   admin. The CLI asks nothing (the owner is at the terminal), makes the change
   without the preview (so with no `expect`), and prints the tool's body
   (`-o json`) or a table whose blocks list the items added (`+`) and removed
@@ -5483,7 +5517,8 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   helper it commits every project's record that git lacks or holds
   differently, **removes** the file of a project whose
   node reports no record (`compose.baseline` answers `exists: false`; a
-  project the node does not define at all is kept), skips a node it cannot
+  project the node does not define at all is kept: its file goes only through
+  the item-less `homelab_compose_baseline_remove`, or a teardown), skips a node it cannot
   reach with a warning and goes on, and prints a line per node and per project
   that was not already in git (`-o json`: the report, `{"nodes": [{"node",
   "status": "done", "projects": [{"project", "history"}]} | {"node", "status":
@@ -6261,9 +6296,12 @@ policy, `/etc/sanoid/sanoid.conf` on box4) and what applies to one dataset.
 Read-only: `sanoid.get` on the node's helper (§11.12 of
 `docs/decisions/node-privileged-helper.md`).
 
-- **Args:** `dataset`, `node?`. The dataset must exist on the node (resolved as
-  for every dataset tool); sanoid does not need it to, but the tool takes no
-  name the node did not list.
+- **Args:** `dataset`, `node?`. The dataset need not exist on the node: a
+  section outlives its dataset, and sanoid works the policy out from the
+  names alone, so what applies to a destroyed dataset's name is still
+  answered (as `hlctrl sanoid get` does, and as `homelab_sanoid_remove` accepts
+  a stale section). Like that tool, it checks the name and the caller's
+  scope (the pool names the node) and does not list the dataset first.
 - **Returns:** `{ "node", "sha256", "sections": [{ "name", "keys": [{ "key",
   "value" }] }], "templates": [{ "name", "keys" }], "effective": { "dataset",
   "source"?: { "section", "inherited", "recursive"? }, "contributors": [name],
@@ -6291,7 +6329,9 @@ Read-only: `sanoid.get` on the node's helper (§11.12 of
   be worked out: a `sanoid.defaults.conf` that was not used, naming the reason
   (for instance its mode, when it is group- or other-writable, or that it is
   missing), and an ancestor's `skip_children`, which is not modelled.
-- **Errors:** `invalid_input`, `unknown_node`, `not_found`, `ambiguous`,
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (the node has no
+  sanoid file, or no inventory node serves the pool; a dataset it no longer
+  lists is not one), `ambiguous`,
   `denied` (`data.rule` `sanoid_not_configured`: the node's policy has no
   `sanoid` section; `sanoid_dir_untrusted`; or the dataset rules), `helper`
   with `kind: unavailable` and `data.reason: nixos` on NixOS, `unreachable`;
@@ -8575,7 +8615,25 @@ on a directory node, in one lock session over the project, every file
 removed (`file.remove`), then every directory deepest first and the
 project directory (`dir.remove`), the tree walked again first and the
 step failed, nothing removed, if it now holds what the plan would have
-refused. A directory that is gone is `skipped`. **Left for you:** every dependent, the named volumes
+refused. A directory that is gone is `skipped`. Last, for the operator,
+`baseline`: the project's **compose baseline record** on the node is
+deleted (`compose.baseline_forget`, admin only, under the EX lock of the
+directory's name, since the project can no longer be looked up), whatever the
+storage; the step is planned whenever the project's storage is
+removed. A node that does not know the op (a helper older than this tool) or any
+other failure does not fail a teardown whose project is gone (a re-run
+finds no project): the step is `skipped` with the cause and the record is
+`left_for_you` (`baseline`), to remove with the item-less
+`homelab_compose_baseline_remove`. A teardown that stops at a failed step after
+`destroy` (the `sanoid` or `destroy_replica` step) cannot be repeated, since the
+project is gone, so its journal names the record in `left_for_you` the same way. A teardown the core runs for a
+tenant caller (no tool or grant reaches it) plans no `baseline` step and leaves
+the record in `left_for_you`: an admin-set baseline is the owner's to drop.
+**Returns** the journal, and, when the `baseline` step was done, `history`:
+the baseline history's copy (`baseline/<node>/<project>.json` of the state
+repo, see `homelab_compose_baseline_set`) removed from git, best effort
+(`{"status": "removed", "path"}`, `unchanged` when git held none, or
+`pending`, which never fails the call). **Left for you:** every dependent, the named volumes
 (compose `down` keeps them), `systemctl disable` of referencing units,
 policy entries, kopia policies.
 
@@ -8583,7 +8641,9 @@ policy entries, kopia policies.
 [--keep-replica] [--preflight] [--yes] [--reason R]
 [--changelog | --no-changelog]`:
 prints the preflight, then asks for `<node>/<project>` typed unless
-`--yes`.
+`--yes`. The journal's `history` is printed after it (`-o json`: a `history`
+member, the baseline history copy removed through the CLI's own state clone,
+`hlctrl_core::baseline_history::remove`).
 
 ### `homelab_project_rename`
 

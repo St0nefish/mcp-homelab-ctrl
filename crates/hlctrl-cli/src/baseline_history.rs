@@ -49,12 +49,40 @@ pub async fn history_of(
     .to_value()
 }
 
+/// Remove `project`'s copy on `node` from the history in git after its record
+/// was forgotten with the project, for a change made by `tool` (an `hlctrl`
+/// command) with `reason`: the `history` value of the command's result
+/// (`removed`, `unchanged` or `pending`). Best effort, as [`history_of`].
+pub async fn removed_of(
+    cfg: &Config,
+    node: &str,
+    project: &ProjectName,
+    tool: &str,
+    reason: Option<&str>,
+) -> Value {
+    let git = GitRepo::new(&cfg.state_root);
+    let guard = tokio::sync::RwLock::new(());
+    hlctrl_core::baseline_history::remove(
+        &HistoryStore {
+            git: &git,
+            branch: &cfg.changelog_branch,
+            guard: &guard,
+        },
+        node,
+        project,
+        &Cause::Tool { tool, reason },
+    )
+    .await
+    .to_value()
+}
+
 /// A command's `history` value as a line of its table output.
 pub fn history_line(h: &Value) -> String {
     let field = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("");
     match field("status") {
         "committed" => format!("history: committed to {}", field("path")),
         "unchanged" => "history: already in git".to_string(),
+        "removed" => format!("history: removed {}", field("path")),
         "pending" => format!(
             "history: PENDING ({}): {}; `hlctrl state sync-baselines` commits it",
             field("kind"),

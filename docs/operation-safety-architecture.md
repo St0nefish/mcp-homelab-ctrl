@@ -440,6 +440,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_compose` | `compose.discover`; for an operator's `up` and `rebuild` the dry run `compose.config` (and `compose.locate` when a bind needs the project directory); `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) and, before a `rebuild` with `no_cache`/`pull`, `compose.build`; after an approval `compose.baseline_add`; for an operator's `up` and `rebuild`, then the history copy (`compose.baseline`, `secret.scrub`, and a commit to the state repo) | recoverable by hand |
 | `homelab_compose_baseline` | `compose.discover`, `compose.baseline` | read |
 | `homelab_compose_baseline_set`, `_add`, `_remove` | `compose.discover`, the preview `compose.baseline_set{dry_run}` / `compose.baseline_add{dry_run}` / `compose.baseline_remove{dry_run}`, then the same op without `dry_run` and with the preview's `plan` as `expect`; then the history copy (`compose.baseline`, `secret.scrub`, and a commit to the state repo) | recoverable by hand (`add`/`set` the other way); approval, always |
+| `homelab_compose_baseline_remove` without `item`, for a project that no longer exists | `compose.discover` (the project is found nowhere), `compose.baseline_forget` (the helper proves it absent), then the history copy removed (a commit to the state repo) | not restorable (the record is gone; the next admin run records one anew); operators only |
 | `homelab_compose_standards` | `compose.discover`, the dry run `compose.config` per project (and of an owner project for a missing external network), `docker.ps` and `docker.container_detail` per running container (drift) | read |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval. `rm` of a name that denoted one service or one container runs narrowed to that service, never on the whole project; every answer echoes `target` (the project, how the name matched, what `rm` narrowed to) |
 | `homelab_compose_remove` with `preflight: true` | `docker.ps` of the project (stopped containers included) and, for `down` and `rmi`, `compose.networks`. No session, no snapshot, no changelog entry, no `compose.run`: it is the removal's reads and nothing else, so it asks the admin nothing. A refusal the removal would make (`self_target`, `self_network`, an `rm` narrowed to services with no container) comes back as `would_refuse` in an `ok` result; the networks it names are the admin's, and a grant's answer says `networks_omitted` instead | read |
@@ -1534,7 +1535,7 @@ no tool returns `meta.policy_get`'s result.
 All mutual exclusion is the helper's `flock`:
 
 - A path mutation inside a project directory, `compose.run`, `compose.build`,
-  `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove` and `file.attrs` take EX on the project key; `compose.config` takes SH.
+  `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove` and `file.attrs` take EX on the project key (`compose.baseline_forget` on its `dir`'s, or the project's name); `compose.config` takes SH.
 - Dataset operations take EX or SH on the dataset key and SH on every proper
   ancestor. Rollback and destroy also take EX on every project whose directory
   lives on the dataset (and, for destroy, every descendant), recomputed after the
@@ -2137,7 +2138,11 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   current rendered definition its ceiling (the render is judged for the admin; the
   service's entry is replaced, with its definition digest when it holds an elevated
   item), and `compose.baseline_remove` drops exactly one item the record holds
-  (`not_found` otherwise; nothing is rendered or seeded). Both are admin only (a
+  (`not_found` otherwise; nothing is rendered or seeded). `compose.baseline_forget`
+  deletes a whole record when its project no longer exists: the last step of an
+  operator's project teardown, and the item-less form of
+  `homelab_compose_baseline_remove` for an orphan, which the helper only does for a
+  project it finds nowhere. Both are admin only (a
   tenant is `denied`, rule `admin_only`), take the project's EX lock, accept
   `dry_run` (the changes they would make, nothing written, which the server shows
   the owner before asking once) and report their changes as structured

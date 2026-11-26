@@ -901,3 +901,196 @@ async fn the_startup_reconcile_runs_in_the_background_after_the_pull() {
     assert!(f.remote_file(RECORD_PATH).is_some());
     assert!(f.last_message().contains("origin: server start\n"));
 }
+
+/// The node knows the project `myapp` only: `compose.locate` finds no other
+/// (a torn-down project's directory is gone), whatever name is asked.
+fn only_myapp_exists(h: &hlctrl_core::priv_client::testing::FakeHelper) {
+    use hlctrl_priv::proto::docker_ops::{ComposeLocate, LocateResult, ProjectSource};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+    h.on::<ComposeLocate, _>(|p| {
+        if p.project.as_str() != "myapp" {
+            return Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::NotFound,
+                "no such project",
+            ));
+        }
+        Ok(LocateResult {
+            dir: PathRef {
+                root: RootName::parse("apps").unwrap(),
+                rel: RelPath::parse("myapp").unwrap(),
+            },
+            files: vec![RelPath::parse("compose.yaml").unwrap()],
+            from: ProjectSource::Probe,
+        })
+    });
+}
+
+// ---------------------------------------------------------------------------
+// `homelab_compose_baseline_remove` without an item: the record of a project
+// that no longer exists is forgotten, on the node and in the history.
+// ---------------------------------------------------------------------------
+
+/// With `item` omitted and a `node`, a project nothing matches (a torn-down
+/// one) has its whole record forgotten as the operator: the helper is asked
+/// as the admin with the project's own name and no directory (it proves the
+/// project absent and locks under the name), nobody is asked, and the reply
+/// carries `removed`, `history` and the changelog outcome.
+#[tokio::test]
+async fn an_operator_forgets_the_record_of_a_project_that_is_gone() {
+    let (_d, server, h) = compose_server_fixture();
+    only_myapp_exists(&h);
+    h.with_baseline_forget();
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "oldproj", "node": "nodeA", "reason": "torn down"}))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["node"], "nodeA");
+    assert_eq!(out["project"], "oldproj");
+    assert_eq!(out["removed"], true);
+    assert!(out["history"]["status"].is_string(), "{out}");
+    assert!(out.get("changelog").is_some(), "{out}");
+    assert!(asked.is_empty(), "{asked:?}");
+    let sent = h.calls_of(Method::ComposeBaselineForget);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["project"], "oldproj");
+    assert_eq!(sent[0].params["role"], "admin");
+    assert_eq!(sent[0].params.get("dir"), None);
+    for m in [Method::ComposeBaselineRemove, Method::ComposeBaselineSet] {
+        assert!(h.calls_of(m).is_empty(), "{m:?}");
+    }
+
+    // A repeat: the helper found no record.
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "oldproj", "node": "nodeA"}))),
+    )
+    .await;
+    assert_eq!(out.0["removed"], false, "{}", out.0);
+}
+
+/// The arguments are checked: an item for a project that is gone is
+/// `invalid_input` (nothing to drop it from), none for one that exists is
+/// too, no `node` leaves the locator's `not_found`, and a `compose_service`
+/// without an item is refused. The helper hears of none of them.
+#[tokio::test]
+async fn the_orphan_form_refuses_what_does_not_fit() {
+    let (_d, server, h) = compose_server_fixture();
+    only_myapp_exists(&h);
+    h.with_baseline_forget();
+    h.with_baseline_remove();
+    let cases = [
+        (
+            json!({"service": "oldproj", "node": "nodeA",
+                   "item": {"kind": "privileged"}}),
+            "invalid_input",
+            "omit item",
+        ),
+        (
+            json!({"service": "web", "node": "nodeA"}),
+            "invalid_input",
+            "exists on nodeA",
+        ),
+        (json!({"service": "oldproj"}), "not_found", ""),
+        (
+            json!({"service": "oldproj", "node": "nodeA", "compose_service": "web"}),
+            "invalid_input",
+            "compose_service",
+        ),
+        (
+            json!({"service": "OldProj", "node": "nodeA"}),
+            "invalid_input",
+            "no project name",
+        ),
+    ];
+    for (a, error, text) in cases {
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_baseline_remove",
+            &[Answer::Approved],
+            server.homelab_compose_baseline_remove(args(a.clone())),
+        )
+        .await;
+        assert_eq!(out.0["error"], error, "{a}: {}", out.0);
+        assert!(
+            out.0["message"].as_str().unwrap_or_default().contains(text),
+            "{a}: {}",
+            out.0
+        );
+        assert!(asked.is_empty(), "{a}: {asked:?}");
+    }
+    assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+    assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+}
+
+/// A grant never gains it: the item-less form is `forbidden_by_grant` like
+/// the rest, whatever it lists, and the helper is not called.
+#[tokio::test]
+async fn a_grant_cannot_forget_a_record() {
+    let (_d, server, h) = compose_server_fixture();
+    only_myapp_exists(&h);
+    h.with_baseline_forget();
+    let g = grant_with(json!({"allow": [{
+        "ops": ["compose.baseline"],
+        "target": {"type": "project", "node": "nodeA", "project": "oldproj"}}]}));
+    let Json(out) = principal::scope(
+        g,
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "oldproj", "node": "nodeA"}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+}
+
+/// The history copy goes with the record: after the node's record is
+/// forgotten the file is removed from the state repo, with the call's reason
+/// and tool in the commit.
+#[tokio::test]
+async fn forgetting_a_record_removes_its_copy_from_git() {
+    let f = HistoryFixture::new();
+    only_myapp_exists(&f.helper);
+    f.helper.with_baseline_forget();
+    let ghost = hlctrl_priv::proto::types::ProjectName::parse("oldproj").unwrap();
+    let kept = f
+        .server
+        .baseline_history(
+            "nodeA",
+            "nodea-host",
+            &ghost,
+            "homelab_compose_baseline_set",
+            None,
+        )
+        .await;
+    assert_eq!(kept["status"], "committed", "{kept}");
+    let path = "baseline/nodeA/oldproj.json";
+    assert!(f.remote_file(path).is_some());
+
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        f.server.homelab_compose_baseline_remove(args(json!({
+            "service": "oldproj", "node": "nodeA", "reason": "project torn down"}))),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(out.0["removed"], true);
+    assert_eq!(out.0["history"]["status"], "removed", "{}", out.0);
+    assert_eq!(out.0["history"]["path"], path);
+    assert!(f.remote_file(path).is_none());
+    let msg = f.last_message();
+    assert!(
+        msg.starts_with("baseline(nodeA/oldproj): record removed"),
+        "{msg}"
+    );
+    assert!(msg.contains("reason: project torn down\n"), "{msg}");
+    assert!(
+        msg.contains("tool: homelab_compose_baseline_remove\n"),
+        "{msg}"
+    );
+}

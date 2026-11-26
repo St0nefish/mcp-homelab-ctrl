@@ -981,7 +981,11 @@ beyond it.
     ceiling.
   - `homelab_compose_baseline_remove` (`hlctrl compose-baseline-remove`): one item
     leaves it ("we don't need `allow-sudo` any more"); name it exactly as
-    `homelab_compose_baseline` reports it.
+    `homelab_compose_baseline` reports it. Without `item`, and with `node`, for a
+    project that no longer exists there, it forgets the project's whole record on the
+    node and in the state repo (a torn-down project's record would otherwise stay: the
+    other baseline tools find no project); `service` is the project's name. An `item`
+    for a gone project, or none for one that exists, is `invalid_input`.
   Each answers with `changes`: per service, what was `added` and `removed`, with the node,
   the project and your `reason`. A project with no record gets one from its running
   containers first: that seed is listed first, marked `seeded`, in the question and in
@@ -1410,6 +1414,13 @@ than by hand: each is one call that plans every step first and then runs them in
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
   no other project joins), in one traefik edit.
+- **A teardown forgets the project's compose baseline** (admin: the last step,
+  `baseline`, deletes the node's record of what the owner set up for it, and the copy in
+  the state repo is removed too, `history` in the reply). A failure there does not fail
+  the teardown: the step is skipped and `left_for_you` names the record, which
+  `homelab_compose_baseline_remove` without `item` (and with `node`) removes later. A
+  tenant never tears a project down; where the core runs one for a tenant it leaves the
+  record and says so in `left_for_you`: an admin-set baseline is the owner's to drop.
 - **`homelab_drift`** compares a node's running projects with their compose files and
   with **standards**; it changes nothing. Its `orphan_containers` check (admin only, node-wide)
   lists containers, stopped ones too, whose compose service is no longer in the project's

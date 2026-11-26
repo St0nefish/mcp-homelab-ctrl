@@ -324,6 +324,37 @@ impl BaselineStore {
         }
         rustix::fs::fsync(&dir).map_err(|e| helper_error(FsOpError::syscall("fsync", e), &target))
     }
+
+    /// Delete `key`'s record file (whatever it holds, readable or not), then
+    /// `fsync` the directory, under the project's EX lock. `true` when a
+    /// file was removed, `false` when there was none (a repeat, or a project
+    /// that never had one). Locates nothing: the record is named by the
+    /// project and the lock by `key`'s directory name alone.
+    ///
+    /// # Errors
+    ///
+    /// `denied` (`baseline_dir_untrusted`); `io`; `internal` when `lock` is
+    /// another project's.
+    pub fn remove(
+        &self,
+        lock: &ExclusiveProjectLock<'_>,
+        key: &BaselineKey,
+    ) -> Result<bool, HelperError> {
+        self.check_key(lock.shared(), key)?;
+        let Some(dir) = self.open_dir(false)? else {
+            return Ok(false);
+        };
+        let file = key.file();
+        let target = format!("{}/{file}", self.dir);
+        match rustix::fs::unlinkat(&dir, file.as_str(), AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(helper_error(FsOpError::syscall("unlinkat", e), &target)),
+        }
+        rustix::fs::fsync(&dir)
+            .map_err(|e| helper_error(FsOpError::syscall("fsync", e), &target))?;
+        Ok(true)
+    }
 }
 
 /// Create, write and `fsync` the temp file `name` in `dir` at 0600.

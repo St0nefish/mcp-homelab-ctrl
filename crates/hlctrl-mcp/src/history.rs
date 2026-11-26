@@ -41,6 +41,30 @@ impl HomelabServer {
         .to_value()
     }
 
+    /// Remove `project`'s copy on `node` from the baseline history in git,
+    /// after the node's record was forgotten with the project (`tool` made
+    /// the call with `reason`): the call's `history` value (`removed`,
+    /// `unchanged` or `pending`). **Best effort**, as
+    /// [`baseline_history`](Self::baseline_history). See
+    /// [`hlctrl_core::baseline_history::remove`].
+    pub(crate) async fn baseline_history_removed(
+        &self,
+        node: &str,
+        project: &hlctrl_priv::proto::types::ProjectName,
+        tool: &str,
+        reason: Option<&str>,
+    ) -> Value {
+        let git = self.state_git();
+        hlctrl_core::baseline_history::remove(
+            &self.history_store(&git),
+            node,
+            project,
+            &hlctrl_core::baseline_history::Cause::Tool { tool, reason },
+        )
+        .await
+        .to_value()
+    }
+
     /// The state clone the history is committed through.
     fn history_store<'a>(
         &'a self,

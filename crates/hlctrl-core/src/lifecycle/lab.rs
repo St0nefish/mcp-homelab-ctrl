@@ -30,14 +30,14 @@ use hlctrl_priv::lock::KeySet;
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::HelperError;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeConfig, ComposeDiscover, ComposeDrift, ComposeLocate, ComposeRun, ComposeVerb,
-    ConfigReport, ContainerLabelsResult, ContainerLabelsRow, ContainerRemoveKind,
-    ContainerRemoveResult, ContainerRow, DiscoverResult, DiscoveredProject, DockerContainerLabels,
-    DockerContainerRemove, DockerNetworkRemove, DockerNetworks, DockerPs, DockerVolumeLs,
-    DockerVolumeRemove, DockerVolumes, DriftContainer, DriftResult, DriftStatus, ExitResult,
-    LocateResult, NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult, ProjectSource,
-    PsFilter, StandardsFile, StandardsSources, VolumeDetail, VolumeLsResult, VolumeRemoveResult,
-    VolumeUser, VolumesResult, WellKnownLabel,
+    BaselineForgetResult, ComposeBaselineForget, ComposeConfig, ComposeDiscover, ComposeDrift,
+    ComposeLocate, ComposeRun, ComposeVerb, ConfigReport, ContainerLabelsResult,
+    ContainerLabelsRow, ContainerRemoveKind, ContainerRemoveResult, ContainerRow, DiscoverResult,
+    DiscoveredProject, DockerContainerLabels, DockerContainerRemove, DockerNetworkRemove,
+    DockerNetworks, DockerPs, DockerVolumeLs, DockerVolumeRemove, DockerVolumes, DriftContainer,
+    DriftResult, DriftStatus, ExitResult, LocateResult, NetworkMember, NetworkRemoveResult,
+    NetworkRow, NetworksResult, ProjectSource, PsFilter, StandardsFile, StandardsSources,
+    VolumeDetail, VolumeLsResult, VolumeRemoveResult, VolumeUser, VolumesResult, WellKnownLabel,
 };
 use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
 use hlctrl_priv::proto::host_ops::{HostRefScan, RefMatch, RefScanResult};
@@ -179,6 +179,14 @@ pub struct LabState {
     pub volumes: Vec<LabVolume>,
     /// `docker.volume_remove` answers success and keeps the volume.
     pub sticky_volumes: bool,
+    /// Every `compose.baseline_forget` the admin made: project and the lock
+    /// unit (`dir`) it named.
+    pub baseline_forgotten: Vec<(String, Option<String>)>,
+    /// `compose.baseline_forget` fails (the node's helper is too old, or its
+    /// baseline directory is untrusted).
+    pub fail_baseline_forget: bool,
+    /// Every `sanoid.remove` fails.
+    pub fail_sanoid_remove: bool,
     next_guid: u64,
 }
 
@@ -1009,6 +1017,12 @@ impl Lab {
             let state = state.clone();
             h.on::<SanoidRemove, _>(move |p| {
                 let mut st = state.lock().unwrap();
+                if st.fail_sanoid_remove {
+                    return Err(HelperError::new(
+                        ErrorKind::Internal,
+                        "sanoid remove failed (test)",
+                    ));
+                }
                 let before = st.sanoid_sha();
                 if before != p.expected_sha256 {
                     return Err(HelperError::new(ErrorKind::Conflict, "sanoid.conf changed")
@@ -1441,6 +1455,36 @@ impl Lab {
                         .collect(),
                     not_created: vec![],
                 })
+            });
+        }
+
+        {
+            let state = state.clone();
+            h.on::<ComposeBaselineForget, _>(move |p| match p.role {
+                Role::Admin => {
+                    let mut st = state.lock().unwrap();
+                    if st.fail_baseline_forget {
+                        return Err(HelperError::new(
+                            ErrorKind::UnsupportedOperation,
+                            "compose.baseline_forget is not served by this helper",
+                        ));
+                    }
+                    let first = !st
+                        .baseline_forgotten
+                        .iter()
+                        .any(|(project, _)| project == p.project.as_str());
+                    st.baseline_forgotten.push((
+                        p.project.to_string(),
+                        p.dir.as_ref().map(ToString::to_string),
+                    ));
+                    Ok(BaselineForgetResult { removed: first })
+                }
+                Role::Tenant(_) => Err(HelperError::new(
+                    ErrorKind::Denied,
+                    "compose.baseline_forget is the admin's",
+                )
+                .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+                .with("target", p.project.as_str())),
             });
         }
 

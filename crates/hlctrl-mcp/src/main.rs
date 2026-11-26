@@ -1358,6 +1358,48 @@ struct ComposeBaselineItemParams {
     changelog: Option<bool>,
 }
 
+/// `homelab_compose_baseline_remove`'s arguments: those of
+/// [`ComposeBaselineItemParams`], with `item` optional (omitted: forget the
+/// record of a project that no longer exists).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineRemoveParams {
+    /// The compose project, service or container name that locates the
+    /// project, as for homelab_compose_baseline. Also the compose service
+    /// the item is under, unless `compose_service` names it. With `item`
+    /// omitted, the name of a project that no longer exists.
+    service: String,
+    /// The compose service whose entry holds the item (default: `service`);
+    /// leave it out for a project item (a network or volume definition, an
+    /// include, a top-level key).
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// The item exactly as homelab_compose_baseline reports it under
+    /// `items[].item` or `project_items[]`: an object with a `kind` and that
+    /// kind's fields, e.g. `{"kind": "cap", "name": "SYS_ADMIN"}` or
+    /// `{"kind": "bind", "source": "/srv/media", "rw": false}`. Omit it, with
+    /// `node`, to forget the whole baseline record of a project that no
+    /// longer exists (a torn-down project's).
+    #[serde(default)]
+    item: Option<serde_json::Value>,
+    /// Needed when the service exists on more than one node, and to forget the
+    /// record of a project that no longer exists (optional otherwise).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether this call is written to the changelog. Omitted: the operation's
+    /// default, which is to record it when a `reason` is given unless
+    /// server.yaml's `changelog` setting for the operation says otherwise.
+    /// `true`: record it (a `never` setting still wins: `"policy"`). `false`:
+    /// write none (the response's `changelog` is
+    /// `{"logged": false, "reason": "suppressed"}`); `reason` is still
+    /// required where the policy requires one, and still names the
+    /// audit record. Operators only: a grant's call with `false` is refused.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
 /// Add or remove a reverse-proxy network.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -2290,7 +2332,8 @@ struct DatasetSetParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SanoidGetParams {
     /// ZFS dataset to work the effective sanoid policy out for, e.g.
-    /// `tank/app`. It must exist on the node. Wildcards are rejected.
+    /// `tank/app`. It need not exist on the node any more: a section outlives
+    /// its dataset. Wildcards are rejected.
     dataset: String,
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
@@ -5525,8 +5568,11 @@ impl HomelabServer {
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
             let principal = Self::caller()?;
+            // Not listed first: a section outlives its dataset, and what applies
+            // to a destroyed dataset's name is still worth reading (the helper
+            // works it out from the file's names alone).
             let auth = self
-                .dataset_target(&principal, OP, &dataset.to_string(), p.node.as_deref())
+                .dataset_target_unlisted(&principal, OP, &dataset.to_string(), p.node.as_deref())
                 .await?;
             let out = self.sanoid_get_of(&auth).await?;
             Ok(node_body(&auth.node, &out, None))
@@ -7696,7 +7742,10 @@ impl HomelabServer {
                        (unless `keep_replica`); on btrfs its subvolume deleted with its pre- \
                        snapshots (nothing can be restored); on a `directory` node the tree \
                        removed through the file tools (no snapshot: nothing can be \
-                       restored). `preflight: true` reports, changing \
+                       restored). Last it forgets the project's compose baseline \
+                       record on the node and its copy in the baseline history \
+                       (`history`); a failure there leaves the record in \
+                       `left_for_you` and does not fail the call. `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
                        it, attached containers, named volumes, policy entries, sanoid \
@@ -7759,6 +7808,20 @@ impl HomelabServer {
             }
         }
         .await;
+        // The teardown forgot the node's baseline record (an operator's
+        // run that went through): git's copy goes too, best effort.
+        let history = match &result {
+            Ok(j) if lc::baseline_forgotten(j) => {
+                match hlctrl_priv::proto::types::ProjectName::parse(&j.project) {
+                    Ok(project) => Some(
+                        self.baseline_history_removed(&j.node, &project, TOOL, p.reason.as_deref())
+                            .await,
+                    ),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
         let mode = self.entry_mode(
             PolicyKey {
                 op,
@@ -7766,7 +7829,7 @@ impl HomelabServer {
             },
             p.changelog,
         );
-        self.lifecycle_reply(result, p.reason.as_deref(), mode)
+        self.lifecycle_reply_with(result, p.reason.as_deref(), mode, history)
             .await
     }
 
@@ -8077,18 +8140,40 @@ impl HomelabServer {
                        is written exactly as homelab_compose_baseline reports it; an item \
                        the baseline does not hold for that service is `not_found`. Nothing \
                        is run. Asks the owner once with the item listed (elevated marked). \
-                       Returns `changes` as homelab_compose_baseline_set does. Operators \
+                       Returns `changes` as homelab_compose_baseline_set does. With `item` \
+                       omitted and `node` given, for a project that no longer exists on that \
+                       node (a torn-down project's baseline record outlives it), it deletes \
+                       the whole record on the node and its copy in the baseline history; \
+                       `service` is then the project name, the node's helper first checks \
+                       that no directory defines the project, and the result is `node`, \
+                       `project`, `removed` (false when the node held no record) and `history`. \
+                       `item` given for a project that no longer exists is `invalid_input`; \
+                       `item` omitted for one that exists is `invalid_input` too. Operators \
                        only; never grantable."
     )]
     async fn homelab_compose_baseline_remove(
         &self,
-        Parameters(p): Parameters<ComposeBaselineItemParams>,
+        Parameters(p): Parameters<ComposeBaselineRemoveParams>,
     ) -> Json<ToolOutput> {
         const OP: &str = "compose.baseline_remove";
         let result = async {
-            let (service, item) =
-                baseline_change::parse_scope(&p.service, p.compose_service.as_deref(), &p.item)?;
-            self.baseline_change(
+            let scope = match &p.item {
+                Some(item) => Some(baseline_change::parse_scope(
+                    &p.service,
+                    p.compose_service.as_deref(),
+                    item,
+                )?),
+                None if p.compose_service.is_some() => {
+                    return Err(HlError::InvalidInput {
+                        message: "compose_service is given without an item: an omitted item \
+                                  forgets the whole baseline record of a project that no \
+                                  longer exists"
+                            .into(),
+                    });
+                }
+                None => None,
+            };
+            self.baseline_remove(
                 "homelab_compose_baseline_remove",
                 OP,
                 baseline_change::Call {
@@ -8097,7 +8182,7 @@ impl HomelabServer {
                     reason: p.reason.as_deref(),
                     changelog: p.changelog,
                 },
-                baseline_change::Change::Remove { service, item },
+                scope,
             )
             .await
         }
@@ -20501,14 +20586,65 @@ nodes:
             assert_eq!(out.0["node"], "box4");
             assert_eq!(out.0["effective"]["source"]["inherited"], true);
             assert_eq!(out.0["effective"]["autosnap"], true);
-            // A dataset the node does not list never reaches the helper.
+            assert_eq!(h.calls_of(Method::SanoidGet).len(), 1);
+        }
+
+        /// A section outlives its dataset: `sanoid_get` is not listed first, so
+        /// what applies to a destroyed dataset's name is answered from the file
+        /// (as `homelab_sanoid_remove` accepts it), not `not_found`.
+        #[tokio::test]
+        async fn sanoid_get_of_a_dataset_the_node_no_longer_lists_reaches_the_helper() {
+            use hlctrl_core::priv_client::proto::sanoid_ops::{
+                ConfSection, Effective, EffectiveSource, SanoidGet, SanoidGetResult,
+            };
+            let h = app_node(&["pool/*"]);
+            h.on::<SanoidGet, _>(|p| {
+                let dataset = p.dataset.expect("the tool always names a dataset");
+                assert_eq!(dataset.to_string(), "pool/stale");
+                Ok(SanoidGetResult {
+                    sha256: hlctrl_core::priv_client::proto::stream::Sha256Hex::parse(&sanoid_sha(
+                        'a',
+                    ))
+                    .unwrap(),
+                    sections: vec![ConfSection {
+                        name: "pool/stale".into(),
+                        keys: vec![],
+                    }],
+                    templates: vec![],
+                    effective: Some(Effective {
+                        dataset,
+                        source: Some(EffectiveSource {
+                            section: "pool/stale".into(),
+                            inherited: false,
+                            recursive: None,
+                        }),
+                        contributors: vec!["pool/stale".into()],
+                        template_chain: vec![],
+                        autosnap: Some(true),
+                        autoprune: Some(true),
+                        notes: vec![],
+                    }),
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
             let Json(out) = server
                 .homelab_sanoid_get(Parameters(SanoidGetParams {
-                    dataset: "pool/nope".into(),
+                    dataset: "pool/stale".into(),
                     node: None,
                 }))
                 .await;
-            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["sections"][0]["name"], "pool/stale");
+            assert_eq!(out.0["effective"]["source"]["inherited"], false);
+            assert_eq!(h.calls_of(Method::SanoidGet).len(), 1);
+            // A name outside the caller's pools still never reaches the helper.
+            let Json(out) = server
+                .homelab_sanoid_get(Parameters(SanoidGetParams {
+                    dataset: "other/stale".into(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_some(), "{:?}", out.0);
             assert_eq!(h.calls_of(Method::SanoidGet).len(), 1);
         }
 

@@ -88,10 +88,18 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
             ("destroy", "done"),
             ("sanoid", "done"),
             ("destroy_replica", "done"),
+            ("baseline", "done"),
         ]),
         "{out}"
     );
     assert_eq!(out["outcome"], "complete");
+    // The node's baseline record was forgotten under the directory's lock
+    // unit, and git's copy (there is none here) is reported with it.
+    assert_eq!(
+        lab.st().baseline_forgotten,
+        vec![("media".to_string(), Some("media".to_string()))]
+    );
+    assert_eq!(out["history"]["status"], "unchanged", "{out}");
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_steps_listed(
         &asked[0],
@@ -120,6 +128,43 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     // One changelog entry, landed.
     assert_eq!(out["changelog"]["logged"], true, "{out}");
     assert_eq!(Lab::landed(tmp.path()).len(), 1);
+}
+
+/// The baseline step is not a reason to fail a teardown whose project is
+/// gone: when the helper cannot forget the record the run is complete, the
+/// step is skipped with the cause, the record is `left_for_you`, and no
+/// history is touched (git keeps the copy of a record the node still holds).
+#[tokio::test]
+async fn a_baseline_the_node_cannot_forget_is_left_and_the_history_is_kept() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().fail_baseline_forget = true;
+    let (Json(out), _) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["outcome"], "complete", "{out}");
+    let step = out["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "baseline")
+        .unwrap();
+    assert_eq!(step["status"], "skipped", "{out}");
+    assert!(
+        out["left_for_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["kind"] == "baseline"),
+        "{out}"
+    );
+    assert!(out.get("history").is_none(), "{out}");
 }
 
 #[tokio::test]
@@ -175,6 +220,8 @@ async fn a_failed_destroy_is_lifecycle_incomplete_with_the_journal_logged() {
     .await;
     let out = out.0;
     assert_eq!(out["error"], "lifecycle_incomplete", "{out}");
+    assert!(lab.st().baseline_forgotten.is_empty(), "the record stays");
+    assert!(out.get("history").is_none(), "{out}");
     let st = statuses(&out);
     let at = st.iter().position(|(id, _)| id == "destroy").unwrap();
     assert_eq!(st[at].1, "failed", "{out}");
@@ -489,7 +536,8 @@ async fn create_teardown_and_rename_run_on_btrfs_and_directory_nodes() {
         .await;
         let out = out.0;
         assert!(out.get("error").is_none(), "{fs:?}: {out}");
-        assert_eq!(statuses(&out).last().unwrap().0, "destroy", "{out}");
+        assert_eq!(statuses(&out).last().unwrap().0, "baseline", "{out}");
+        assert_eq!(out["history"]["status"], "unchanged", "{out}");
         assert_eq!(asked.len(), 1);
         assert_steps_listed(&asked[0], &["nothing can be restored"]);
         assert!(!lab.apps().join("films").exists());

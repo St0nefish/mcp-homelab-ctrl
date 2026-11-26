@@ -311,6 +311,25 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `compose.baseline_forget` as the helper does for the admin:
+    /// `removed` is true the first time a project is forgotten and false
+    /// after (the fake holds a record for every project once); a tenant
+    /// `role` is `denied` (rule `admin_only`). The calls are recorded.
+    pub fn with_baseline_forget(&self) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{BaselineForgetResult, ComposeBaselineForget};
+        use hlctrl_priv::proto::role::Role;
+        let forgotten = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        self.on::<ComposeBaselineForget, _>(move |p| match p.role {
+            Role::Admin => Ok(BaselineForgetResult {
+                removed: forgotten
+                    .lock()
+                    .unwrap()
+                    .insert(p.project.as_str().to_string()),
+            }),
+            Role::Tenant(_) => Err(admin_only("compose.baseline_forget", &p.project)),
+        })
+    }
+
     /// Answer `docker.container_detail` with a running container that has
     /// `env` (every value whole, none withheld) and no compose labels, for
     /// code that reads a container's env before it acts on it

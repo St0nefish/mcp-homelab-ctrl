@@ -142,11 +142,18 @@ async fn a_teardown_runs_every_step_in_order_and_leaves_the_rest_listed() {
             ("destroy", Done),
             ("sanoid", Done),
             ("destroy_replica", Done),
+            ("baseline", Done),
         ]),
         "{}",
         j.render()
     );
     assert_eq!(j.outcome, super::Outcome::Complete);
+    // The baseline record is forgotten under the project's directory name.
+    assert_eq!(
+        t.lab.st().baseline_forgotten,
+        vec![("media".to_string(), Some("media".to_string()))]
+    );
+    assert!(super::teardown::baseline_forgotten(&j));
     // The node after it.
     let ds = t.datasets();
     assert!(!ds.contains(&"tank/apps/media".to_string()), "{ds:?}");
@@ -263,6 +270,7 @@ async fn a_failed_destroy_stops_the_teardown_and_keeps_the_sanoid_section() {
             ("destroy", Failed),
             ("sanoid", NotRun),
             ("destroy_replica", NotRun),
+            ("baseline", NotRun),
         ]),
         "{}",
         j.render()
@@ -271,6 +279,8 @@ async fn a_failed_destroy_stops_the_teardown_and_keeps_the_sanoid_section() {
     assert!(cause.to_string().contains("zfs destroy failed"), "{cause}");
     // What did not run did not happen.
     assert_eq!(t.lab.st().sanoid.len(), 1);
+    assert!(t.lab.st().baseline_forgotten.is_empty());
+    assert!(!super::teardown::baseline_forgotten(&j));
     assert!(
         t.datasets()
             .contains(&format!("{REPLICA_PREFIX}/tank/apps/media"))
@@ -289,6 +299,81 @@ async fn the_teardown_preflight_reports_and_changes_nothing() {
     assert!(t.judge.asked().is_empty());
     assert_eq!(t.datasets(), before);
     assert!(t.compose_runs().is_empty());
+}
+
+/// The baseline record is the admin's to drop: a tenant's teardown plans no
+/// `baseline` step and names the record in `left_for_you`; the admin's plan
+/// has the step and no such item. (No grant reaches the teardown tools: the
+/// core keeps the rule for any tenant caller.)
+#[tokio::test]
+async fn a_tenant_teardown_leaves_the_baseline_record_and_says_so() {
+    let Some(t) = T::new() else { return };
+    let plan = super::teardown::preflight(&t.ctx_as(tenant()), teardown_req())
+        .await
+        .unwrap();
+    assert!(plan.step("baseline").is_none(), "{}", plan.render());
+    assert!(
+        plan.left_for_you.iter().any(|l| l.kind == "baseline"),
+        "{}",
+        plan.render()
+    );
+    let admin = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert!(admin.step("baseline").is_some());
+    assert!(admin.left_for_you.iter().all(|l| l.kind != "baseline"));
+    assert!(
+        t.lab
+            .h
+            .calls_of(hlctrl_priv::proto::method::Method::ComposeBaselineForget)
+            .is_empty()
+    );
+}
+
+/// A baseline that cannot be forgotten does not fail a teardown whose
+/// project is already gone (a re-run would find no project): the step is
+/// skipped with the cause and the record is left for the owner.
+#[tokio::test]
+async fn a_baseline_that_cannot_be_forgotten_is_left_for_the_owner() {
+    let Some(t) = T::new() else { return };
+    t.lab.st().fail_baseline_forget = true;
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let step = j.step("baseline").unwrap();
+    assert_eq!(step.status, Skipped, "{}", j.render());
+    assert!(
+        step.detail["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("not removed")),
+        "{:?}",
+        step.detail
+    );
+    assert!(!super::teardown::baseline_forgotten(&j));
+    assert!(j.left_for_you.iter().any(|l| l.kind == "baseline"));
+    assert!(!t.datasets().contains(&"tank/apps/media".to_string()));
+}
+
+/// A step after `destroy` that fails leaves the project unfindable, so a
+/// re-run cannot reach `baseline`: the record is named in `left_for_you`.
+#[tokio::test]
+async fn a_teardown_that_stops_after_destroy_leaves_the_baseline_record_named() {
+    let Some(t) = T::new() else { return };
+    t.lab.st().fail_sanoid_remove = true;
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    let (j, _) = partial(e);
+    assert_eq!(j.step("destroy").unwrap().status, Done, "{}", j.render());
+    assert_eq!(j.step("sanoid").unwrap().status, Failed, "{}", j.render());
+    assert_eq!(j.step("baseline").unwrap().status, NotRun, "{}", j.render());
+    assert!(t.lab.st().baseline_forgotten.is_empty());
+    assert!(
+        j.left_for_you.iter().any(|l| l.kind == "baseline"),
+        "{}",
+        j.render()
+    );
 }
 
 /// A project compose does not render still has its reverse-proxy route
@@ -1222,11 +1307,17 @@ async fn a_teardown_on_btrfs_and_directory_removes_the_storage() {
                 ("up", Done),
                 ("network_remove", Done),
                 ("destroy", Done),
+                ("baseline", Done),
             ]),
             "{fs:?}: {}",
             j.render()
         );
         assert!(!media.exists(), "{fs:?}");
+        assert_eq!(
+            t.lab.st().baseline_forgotten,
+            vec![("media".to_string(), Some("media".to_string()))],
+            "{fs:?}"
+        );
         let asked = t.judge.asked();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].destructive);
@@ -1431,6 +1522,8 @@ async fn a_failed_down_stops_the_teardown_on_every_backend() {
             "{fs:?}: {}",
             j.render()
         );
+        assert!(super::teardown::baseline_forgotten(&j), "{fs:?}");
+        assert_eq!(t.lab.st().baseline_forgotten.len(), 1, "{fs:?}");
     }
 }
 

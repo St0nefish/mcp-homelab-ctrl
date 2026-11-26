@@ -335,12 +335,29 @@ impl HomelabServer {
         reason: Option<&str>,
         mode: hlctrl_core::changelog::EntryMode,
     ) -> rmcp::Json<crate::ToolOutput> {
+        self.lifecycle_reply_with(result, reason, mode, None).await
+    }
+
+    /// [`lifecycle_reply`](Self::lifecycle_reply) with a `history` value
+    /// added to a successful run's reply (the baseline history copy a
+    /// teardown removed).
+    pub(crate) async fn lifecycle_reply_with(
+        &self,
+        result: Result<hlctrl_core::lifecycle::Journal, HlError>,
+        reason: Option<&str>,
+        mode: hlctrl_core::changelog::EntryMode,
+        history: Option<serde_json::Value>,
+    ) -> rmcp::Json<crate::ToolOutput> {
         match result {
             Ok(mut j) => {
                 if j.outcome != hlctrl_core::lifecycle::Outcome::Planned {
                     j.changelog = self.log_lifecycle(&j, reason, mode).await;
                 }
-                rmcp::Json(crate::ToolOutput::ok(j.to_value()))
+                let mut body = j.to_value();
+                if let Some(h) = history {
+                    body["history"] = h;
+                }
+                rmcp::Json(crate::ToolOutput::ok(body))
             }
             Err(HlError::Lifecycle(mut l)) => {
                 l.journal.changelog = self.log_lifecycle(&l.journal, reason, mode).await;

@@ -24,7 +24,8 @@
 //! against it and writes nothing; `compose.baseline` reads it;
 //! `compose.baseline_set`, `compose.baseline_add` and
 //! `compose.baseline_remove` (the admin's) change it and report what
-//! changed.
+//! changed; `compose.baseline_forget` (the admin's) deletes the record of a
+//! project that no longer exists.
 
 use super::caller::{Caller, CallerKind};
 use crate::baseline::item::{HostRoots, Item};
@@ -37,8 +38,9 @@ use crate::compose::hostfs::RealHostFs;
 use crate::lock::ExclusiveProjectLock;
 use crate::proto::docker_ops::{
     BASELINE_ADD_ITEMS_MAX, BaselineAddParams, BaselineAddResult, BaselineChange,
-    BaselineChangeResult, BaselineOrigin, BaselineParams, BaselineRemoveParams, BaselineSetParams,
-    BaselineSource, BaselineView, ComposeBaseline, ComposeBaselineAdd, ComposeBaselineRemove,
+    BaselineChangeResult, BaselineForgetParams, BaselineForgetResult, BaselineOrigin,
+    BaselineParams, BaselineRemoveParams, BaselineSetParams, BaselineSource, BaselineView,
+    ComposeBaseline, ComposeBaselineAdd, ComposeBaselineForget, ComposeBaselineRemove,
     ComposeBaselineSet, ComposeNetworks, NetworksParams, NetworksReport,
 };
 use crate::proto::role::{Allowance, ProjectSet, TenantRole};
@@ -67,7 +69,7 @@ use crate::proto::docker_ops::{
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
-use crate::proto::types::ProjectName;
+use crate::proto::types::{LockName, ProjectName};
 use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
@@ -182,6 +184,14 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
                 ..res
             })
             .map_err(|e| scrub_error(&set, e))
+    });
+    let r = rt.clone();
+    // The record of a project that no longer exists: no project is located
+    // for the lock (the directory may be gone), so it is not scrubbed
+    // either: the answer carries no project content.
+    d.register::<ComposeBaselineForget, _>(move |ctx, p| {
+        admin_only(&p.role, &p.project, "compose.baseline_forget")?;
+        baseline_forget(&r, ctx, &p)
     });
     let r = rt.clone();
     d.register::<ComposeDrift, _>(move |ctx, p| {
@@ -2218,6 +2228,57 @@ fn baseline_remove(
         changes,
         plan,
     })
+}
+
+/// `compose.baseline_forget`: the admin deletes the whole baseline record of
+/// a project that no longer exists, under the EX lock of its directory name.
+/// A tenant is `denied` (rule `admin_only`) before anything is done.
+///
+/// - With `dir` (a teardown that just destroyed the directory), `dir` is the
+///   lock unit and nothing is looked up: the directory is gone, so a lookup
+///   could not supply it.
+/// - Without `dir` (an orphan record), the project's own name is the lock
+///   unit (every project name is a valid lock name; a project's directory is
+///   named after it unless a compose `name:` says otherwise). Under that
+///   lock the project is looked up and must not be found: one that still
+///   exists is `conflict` (reason `project_exists`), and any other failure
+///   of the lookup (labels unreadable, ambiguous) is the answer, so the
+///   record is only ever deleted for a project proven absent.
+/// - A project with no record is `removed: false`, not an error.
+fn baseline_forget(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &BaselineForgetParams,
+) -> Result<BaselineForgetResult, HelperError> {
+    let dir = match &p.dir {
+        Some(d) => d.clone(),
+        None => LockName::from(&p.project),
+    };
+    let keys = KeySet::project(&dir, LockMode::Ex);
+    let scope = rt.locker.scope(ctx, &keys)?;
+    let lock = scope
+        .exclusive_project_lock(&dir)
+        .ok_or_else(|| HelperError::internal("the project's EX lock is not held"))?;
+    if p.dir.is_none() {
+        match compose::project::locate(&rt.roots, &rt.programs, &p.project) {
+            Ok(found) => {
+                return Err(HelperError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "project {} still exists ({}/{}); its baseline record is not an orphan",
+                        p.project, found.root, found.rel
+                    ),
+                )
+                .with("reason", "project_exists")
+                .with("target", p.project.as_str()));
+            }
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let key = BaselineKey::new(p.project.clone(), dir);
+    let removed = rt.baseline.remove(&lock, &key)?;
+    Ok(BaselineForgetResult { removed })
 }
 
 /// Refuse (`conflict`, reason `changed`, nothing written) a change whose

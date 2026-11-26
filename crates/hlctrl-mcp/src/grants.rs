@@ -112,6 +112,7 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "compose.baseline_set",
     "compose.baseline_add",
     "compose.baseline_remove",
+    "compose.baseline_forget",
 ];
 const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit", "approval"];
 

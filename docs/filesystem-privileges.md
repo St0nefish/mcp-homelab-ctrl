@@ -136,7 +136,10 @@ reboots:
 items an admin established, the ceiling a tenant may work up to (the baseline ceiling,
 `docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
 `compose.build` replace the entries of the services they deploy, and `compose.baseline_set`,
-`_add` and `_remove` (admin only) replace a service's entry, add and drop items; a tenant's
+`_add` and `_remove` (admin only) replace a service's entry, add and drop items, and
+`compose.baseline_forget` (admin only) deletes the whole record of a project that no longer
+exists (an unlink and an `fsync` of the directory, under the EX lock of the project's
+directory name, or of the project's own name for an orphan record); a tenant's
 run never changes a record that exists (it writes one only to seed a project that has none). The helper writes it as root, under the
 project's EX lock, by a temp file renamed over the record. It needs the directory to be
 reached from `/` without a symlink, owned by root and not writable by group or others, and

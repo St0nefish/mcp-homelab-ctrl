@@ -2921,6 +2921,28 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         return out;
     }
 
+    // A forgotten baseline record (`hlctrl compose-baseline-remove` with no
+    // item): `removed` as a boolean beside the project, node and history.
+    if let (Some(removed), Some(_), Some(history)) = (
+        v.get("removed").and_then(|r| r.as_bool()),
+        v.get("project").and_then(|p| p.as_str()),
+        v.get("history"),
+    ) {
+        let _ = writeln!(
+            out,
+            "{} on {}: {}",
+            str_field(v, "project"),
+            str_field(v, "node"),
+            if removed {
+                "baseline record removed"
+            } else {
+                "no baseline record on the node"
+            }
+        );
+        let _ = writeln!(out, "{}", baseline_history::history_line(history));
+        return out;
+    }
+
     // A baseline change: `changes` beside `changed`, which no other result has.
     if let (Some(changes), Some(_)) = (
         v.get("changes").and_then(|c| c.as_array()),
