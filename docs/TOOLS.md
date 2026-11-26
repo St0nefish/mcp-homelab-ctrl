@@ -3709,8 +3709,12 @@ or state rows reach the caller.
     that other mount; `unit` (omitted when none) is the systemd mount unit
     (`srv-data.mount`) declared for the mount point: the helper reports it
     when a unit file of the name systemd derives from the path exists in
-    `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
-    `/usr/lib/systemd/system` or `/usr/local/lib/systemd/system` (a file or a
+    one of systemd's unit search directories (`/etc/systemd/system.control`,
+    `/run/systemd/system.control`, `/run/systemd/transient`,
+    `/run/systemd/generator.early`, `/etc/systemd/system`,
+    `/run/systemd/system`, `/run/systemd/generator`,
+    `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`,
+    `/run/systemd/generator.late`) (a file or a
     symlink; it does not ask systemd whether the unit is loaded or active).
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,
@@ -3774,7 +3778,7 @@ or state rows reach the caller.
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand, with no systemd mount unit (one with a unit is a `systemd_mount_unit`). ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (or stop and mask it), rebuild or reload systemd, and run again. |
+  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (the `fileSystems`/disko entry, fstab line or unit file), rebuild or reload systemd, and run again. Masking or stopping the unit does not clear it: a masked unit is a symlink to `/dev/null`, which still counts as a unit file. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
@@ -5383,7 +5387,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   (below) is removed from git. `service` is then the project's name. It asks
   no content question (no item is added to a ceiling: the record of a project
   that is gone holds one nobody can use), and the preview and `expect` plan
-  of the item form do not apply. The result is `{ "node", "project", "removed", "changelog",
+  of the item form do not apply. A project exists only when a project of
+  exactly that name (the compose project label) is on `node`: another
+  project's service, container or image that carries the name does not keep it
+  alive, and never makes it ambiguous. A `node` that cannot be reached is
+  `unreachable`, never "gone". The result is `{ "node", "project", "removed", "changelog",
   "history" }`: `removed` is false when the node held no record (a repeat), `history`
   is `removed`, `unchanged` or `pending` as below. A grant never reaches it
   (`forbidden_by_grant`); a teardown by an operator does this itself.
@@ -5418,7 +5426,8 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   changed in between is the helper's `conflict` (reason `changed`), nothing
   is written, and the call is made again.
   A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
-  `<project>/<service>`) is written when `reason` is given.
+  `<project>/<service>`; op `forget`, subject `<project>`, for the item-less
+  form) is written when `reason` is given.
 - **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
   "project", "service"?, "added": [{ "item", "elevated" }], "removed": [{
   "item", "elevated" }], "repinned"?, "reason"? }], "changelog"?, "history"? }`.
@@ -7952,7 +7961,7 @@ plan's steps are then run in order, each recorded in the result's journal:
   "steps": [ { "id": "edit", "action": "declare and attach net-rp-media in ...",
                "status": "done|skipped|failed|not_run|compensated",
                "detail": {}, "error": {} } ],
-  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why"} ],
+  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why", "error"?} ],
   "warnings": [], "changelog": {} }
 ```
 
@@ -8622,8 +8631,9 @@ directory's name, since the project can no longer be looked up), whatever the
 storage; the step is planned whenever the project's storage is
 removed. A node that does not know the op (a helper older than this tool) or any
 other failure does not fail a teardown whose project is gone (a re-run
-finds no project): the step is `skipped` with the cause and the record is
-`left_for_you` (`baseline`), to remove with the item-less
+finds no project): the step is `skipped` with the cause (`detail.why`, and the
+failure's error body as `detail.error`) and the record is
+`left_for_you` (`baseline`, with the same body as `error`), to remove with the item-less
 `homelab_compose_baseline_remove`. A teardown that stops at a failed step after
 `destroy` (the `sanoid` or `destroy_replica` step) cannot be repeated, since the
 project is gone, so its journal names the record in `left_for_you` the same way. A teardown the core runs for a

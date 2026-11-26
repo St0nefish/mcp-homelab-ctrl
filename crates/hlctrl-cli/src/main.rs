@@ -2939,7 +2939,15 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                 "no baseline record on the node"
             }
         );
-        let _ = writeln!(out, "{}", baseline_history::history_line(history));
+        let _ = writeln!(
+            out,
+            "{}",
+            baseline_history::removal_history_line(
+                history,
+                str_field(v, "project"),
+                str_field(v, "node")
+            )
+        );
         return out;
     }
 

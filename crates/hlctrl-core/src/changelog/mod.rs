@@ -402,6 +402,7 @@ pub const AUTO_OPS: &[(&str, &str)] = &[
     ("baseline", "set"),
     ("baseline", "add"),
     ("baseline", "remove"),
+    ("baseline", "forget"),
 ];
 
 /// Whether `[area, op]` is a tag pair an automatic writer produces

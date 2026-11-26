@@ -355,12 +355,11 @@ async fn helper_baseline_forget() {
     let _cleanup = ProjectCleanup(PROJECT);
     clear_baseline(PROJECT);
     let exists = |project: &str| {
-        guest_root_ok(&format!(
+        let out = guest_root_ok(&format!(
             "test -e {} && echo yes || echo no",
             baseline_file(project)
-        ))
-        .trim()
-        .to_string()
+        ));
+        hlctrl_core::line::strip_line_ending(&out).to_string()
     };
 
     write_compose(ETC_ONLY);

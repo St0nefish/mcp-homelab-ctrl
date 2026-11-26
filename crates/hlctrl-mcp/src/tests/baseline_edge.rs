@@ -993,7 +993,7 @@ async fn the_orphan_form_refuses_what_does_not_fit() {
             "omit item",
         ),
         (
-            json!({"service": "web", "node": "nodeA"}),
+            json!({"service": "myapp", "node": "nodeA"}),
             "invalid_input",
             "exists on nodeA",
         ),
@@ -1026,6 +1026,58 @@ async fn the_orphan_form_refuses_what_does_not_fit() {
     }
     assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
     assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+}
+
+/// The "is the project gone" probe matches the project label exactly: a gone
+/// project named like another project's service (`web`, a service of
+/// `myapp`) is gone, so its record is forgotten.
+#[tokio::test]
+async fn a_gone_project_named_like_another_projects_service_is_forgotten() {
+    let (_d, server, h) = compose_server_fixture();
+    only_myapp_exists(&h);
+    h.with_baseline_forget();
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "web", "node": "nodeA", "reason": "torn down"}))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["project"], "web", "{out}");
+    assert_eq!(out["removed"], true, "{out}");
+    assert!(asked.is_empty(), "{asked:?}");
+    let sent = h.calls_of(Method::ComposeBaselineForget);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].params["project"], "web");
+}
+
+/// A node that cannot be asked is `unreachable`: the project is not
+/// concluded gone, and nothing is forgotten.
+#[tokio::test]
+async fn an_unreachable_node_is_not_a_gone_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_inventory(
+        dir.path(),
+        &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+    );
+    let h = hlctrl_core::priv_client::testing::FakeHelper::new();
+    h.with_baseline_forget();
+    let runner = hlctrl_core::test_nodes::Nodes::new()
+        .up("other-host", h.clone())
+        .down("nodea-host", "no route", "no route to host");
+    let server = test_server(dir.path(), Arc::new(runner));
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "oldproj", "node": "nodeA"}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "unreachable", "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
 }
 
 /// A grant never gains it: the item-less form is `forbidden_by_grant` like

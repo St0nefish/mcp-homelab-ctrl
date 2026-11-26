@@ -394,8 +394,11 @@ NixOS.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
 - **Mount units.** `proc.mounts` looks, for each mount point, for a systemd mount unit file by
-  the name systemd derives from the path, in `/etc/systemd/system`, `/run/systemd/system`,
-  `/run/systemd/generator`, `/usr/lib/systemd/system` and `/usr/local/lib/systemd/system`. It
+  the name systemd derives from the path, in systemd's unit search directories (`/etc/systemd/system.control`,
+  `/run/systemd/system.control`, `/run/systemd/transient`, `/run/systemd/generator.early`,
+  `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
+  `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system` and
+  `/run/systemd/generator.late`). It
   `fstatat`s the name (a symlink counts; no unit file is opened or read) beneath the host's `/`,
   which needs root's read of those directories, and starts no process. A directory that cannot
   be opened, or is itself a symlink, is skipped: the lookup is best effort and never fails

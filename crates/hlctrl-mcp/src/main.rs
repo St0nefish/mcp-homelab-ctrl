@@ -3564,7 +3564,7 @@ impl HomelabServer {
                        (each with the systemd mount unit declared for it, if any), \
                        mount-holding processes, and the `blockers` that would refuse the \
                        destroy (a systemd mount unit that holds a mount among them: remove \
-                       what declares it, or stop and mask it). NFS client state is not reported and is not a blocker: the \
+                       what declares it, rebuild or reload systemd). NFS client state is not reported and is not a blocker: the \
                        destroy releases it itself. Nothing is changed. On a btrfs node name \
                        the subvolume by its absolute path (`/srv/data/web`): the report has \
                        `backend: btrfs`, the subvolume id and uuid, its `.snapshots`, whether \
@@ -8142,10 +8142,12 @@ impl HomelabServer {
                        is run. Asks the owner once with the item listed (elevated marked). \
                        Returns `changes` as homelab_compose_baseline_set does. With `item` \
                        omitted and `node` given, for a project that no longer exists on that \
-                       node (a torn-down project's baseline record outlives it), it deletes \
-                       the whole record on the node and its copy in the baseline history; \
-                       `service` is then the project name, the node's helper first checks \
-                       that no directory defines the project, and the result is `node`, \
+                       node (a torn-down project's baseline record outlives it; a project \
+                       exists only under its exact name, not as another project's \
+                       service or container), it deletes the whole record on the node \
+                       and its copy in the baseline history; `service` is then the \
+                       project name, the node's helper first checks that no directory \
+                       defines the project, and the result is `node`, \
                        `project`, `removed` (false when the node held no record) and `history`. \
                        `item` given for a project that no longer exists is `invalid_input`; \
                        `item` omitted for one that exists is `invalid_input` too. Operators \

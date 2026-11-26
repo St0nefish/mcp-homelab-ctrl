@@ -258,15 +258,33 @@ impl HomelabServer {
         }
     }
 
-    /// The project `call` locates, when it exists: `Ok(None)` when nothing
-    /// matches on the call's `node` (and a node is named); every other
-    /// failure of the lookup is its error. Asks nobody.
+    /// The project `call` locates, when it exists: `Ok(None)` when no project
+    /// of that exact name exists on the call's `node` (and a node is named);
+    /// every other failure of the lookup is its error. Asks nobody.
     async fn located_project(
         &self,
         principal: &Principal,
         op: &'static str,
         call: Call<'_>,
     ) -> Result<Option<hlctrl_core::types::ServiceMatch>, HlError> {
+        // The probe matches the project label exactly: another project's
+        // service, container or image carrying the name does not make a gone
+        // project exist. A node that cannot be asked is its error, never
+        // "gone" ([`discovery::locate_project_exact`]).
+        if let Some(node) = call.node {
+            let inv = self.load_inventory().await?;
+            let exact = hlctrl_core::discovery::locate_project_exact(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                call.locator,
+                node,
+            )
+            .await?;
+            if exact.is_none() {
+                return Ok(None);
+            }
+        }
         let found = crate::approval::deferring(async {
             let (_inv, auth) = self
                 .project_target(principal, op, call.locator, call.node)

@@ -1409,6 +1409,49 @@ pub async fn exec_container(
     resolve_exec_container(w.matches, node, service)
 }
 
+/// Whether the compose project named exactly `project` exists on `node`:
+/// the project's location when it does, `None` when it is gone.
+///
+/// For the "is the project gone" probe of a baseline removal. The name is
+/// matched as a project label only ([`NameMatch::Exact`], then the match's
+/// `project` must equal the name): another project's service, container or
+/// image that carries the name does not make a gone project exist, and
+/// never makes it ambiguous. `node` is asked alone.
+///
+/// # Errors
+///
+/// [`HlError::Unreachable`] when `node` could not be asked (a node that was
+/// skipped is never read as "the project is gone"), [`HlError::UnknownNode`],
+/// [`HlError::InvalidInput`] for a name that is no identifier,
+/// [`HlError::Ambiguous`] for a project at two locations, and any other
+/// failure of the search as it came.
+pub async fn locate_project_exact(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    project: &str,
+    node: &str,
+) -> Result<Option<ServiceMatch>> {
+    let found = which_with(runner, inv, cfg, project, Some(node), NameMatch::Exact).await?;
+    if let Some(s) = found.skipped.iter().find(|s| s.node == node) {
+        return Err(HlError::Unreachable {
+            node: node.to_string(),
+            message: s.error.clone(),
+            outcome_unknown: false,
+        });
+    }
+    let own: Vec<ServiceMatch> = found
+        .matches
+        .into_iter()
+        .filter(|m| m.project == project)
+        .collect();
+    match resolve_target(own, Some(node)) {
+        Ok(m) => Ok(Some(m)),
+        Err(HlError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1549,6 +1592,63 @@ nodes:
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::UnknownNode { .. }), "{err:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // locate_project_exact
+    // -----------------------------------------------------------------------
+
+    /// A gone project whose name another project's service (and container)
+    /// carries is gone: only the project label counts. A project that exists
+    /// is found.
+    #[tokio::test]
+    async fn locate_project_exact_reads_the_project_label_only() {
+        let a = ps_helper(|f| match f {
+            PsFilter::Service(s) if s.as_str() == "web" => vec![row(
+                "myapp-web-1",
+                "nginx",
+                "/data/docker/myapp/c.yaml",
+                "myapp",
+                "web",
+                &[],
+            )],
+            PsFilter::Project(p) if p.as_str() == "myapp" => vec![row(
+                "myapp-web-1",
+                "nginx",
+                "/data/docker/myapp/c.yaml",
+                "myapp",
+                "web",
+                &[],
+            )],
+            _ => vec![],
+        });
+        let runner = Nodes::new().up("nodea.host", a);
+        let (inv, cfg) = (test_inv(), test_cfg());
+        let gone = locate_project_exact(&runner, &inv, &cfg, "web", "nodeA")
+            .await
+            .unwrap();
+        assert!(gone.is_none(), "{gone:?}");
+        let here = locate_project_exact(&runner, &inv, &cfg, "myapp", "nodeA")
+            .await
+            .unwrap()
+            .expect("myapp exists");
+        assert_eq!(
+            (here.project.as_str(), here.node.as_str()),
+            ("myapp", "nodeA")
+        );
+    }
+
+    /// The named node being down is its error, never "the project is gone".
+    #[tokio::test]
+    async fn locate_project_exact_on_an_unreachable_node_is_unreachable() {
+        let runner = Nodes::new()
+            .up("nodea.host", empty())
+            .down("nodeb.host", "refused", "cause");
+        let r = locate_project_exact(&runner, &test_inv(), &test_cfg(), "web", "nodeB").await;
+        match r {
+            Err(HlError::Unreachable { node, .. }) => assert!(node.contains("nodeb"), "{node}"),
+            other => panic!("expected HlError::Unreachable; got: {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

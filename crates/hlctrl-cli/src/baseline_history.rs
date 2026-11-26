@@ -92,6 +92,27 @@ pub fn history_line(h: &Value) -> String {
     }
 }
 
+/// The `history` value of a removal ([`removed_of`]) as a line of a command's
+/// table output, for the project `project` on `node`. A removal reads
+/// differently from a change: `unchanged` means the state repo held no file
+/// (not that it already holds the record), and a `pending` one is not
+/// finished by `hlctrl state sync-baselines` (a reconcile keeps the file of a
+/// project the node does not define) but by repeating the forget.
+pub fn removal_history_line(h: &Value, project: &str, node: &str) -> String {
+    let field = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("");
+    match field("status") {
+        "removed" => format!("history: removed {}", field("path")),
+        "unchanged" => "history: no baseline file in the state repo".to_string(),
+        "pending" => format!(
+            "history: PENDING ({}): {}; `hlctrl compose-baseline-remove {project} --node {node}` \
+             finishes the removal",
+            field("kind"),
+            field("reason")
+        ),
+        _ => history_line(h),
+    }
+}
+
 /// `hlctrl state sync-baselines`: [`hlctrl_core::baseline_history::reconcile`]
 /// for `nodes` (every enabled node with a helper when empty), written through
 /// the CLI's state clone.
@@ -422,6 +443,32 @@ mod tests {
                 .unwrap()
                 .contains("SYS_NICE")
         );
+    }
+
+    /// A removal's history reads as one: `unchanged` is no file, and a
+    /// `pending` one is finished by repeating the forget, not by a reconcile.
+    #[test]
+    fn a_removals_history_line_says_what_finishes_it() {
+        use serde_json::json;
+        let line = |h: Value| removal_history_line(&h, "oldproj", "box4");
+        assert_eq!(
+            line(json!({"status": "removed", "path": "baseline/box4/oldproj.json"})),
+            "history: removed baseline/box4/oldproj.json"
+        );
+        assert_eq!(
+            line(json!({"status": "unchanged"})),
+            "history: no baseline file in the state repo"
+        );
+        let pending = line(json!({"status": "pending", "kind": "git", "reason": "push failed"}));
+        assert!(
+            pending.starts_with("history: PENDING (git): push failed; "),
+            "{pending}"
+        );
+        assert!(
+            pending.contains("`hlctrl compose-baseline-remove oldproj --node box4`"),
+            "{pending}"
+        );
+        assert!(!pending.contains("sync-baselines"), "{pending}");
     }
 
     /// `state sync-baselines`: every node's records are committed, an

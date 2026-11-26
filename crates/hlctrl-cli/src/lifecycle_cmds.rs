@@ -582,7 +582,13 @@ async fn finish_with(
         if let Some(h) = &history {
             println!(
                 "{}",
-                hlctrl_core::display_escape::escape_line(&crate::baseline_history::history_line(h))
+                hlctrl_core::display_escape::escape_line(
+                    &crate::baseline_history::removal_history_line(
+                        h,
+                        &journal.project,
+                        &journal.node
+                    )
+                )
             );
         }
         if let Some(c) = &cause {

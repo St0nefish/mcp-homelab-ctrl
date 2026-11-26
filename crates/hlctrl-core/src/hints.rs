@@ -411,7 +411,7 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         "lifecycle:destroy_blocked" => h(
             "lifecycle",
             "Clear each blocker in `data.blockers` (`release_holds` covers a hold; remove a mount \
-             unit where it is declared), then run the teardown again.",
+             unit's entry, fstab line or file, then reload systemd), then retry.",
         ),
         "lifecycle:no_common_snapshot" => h(
             "lifecycle",

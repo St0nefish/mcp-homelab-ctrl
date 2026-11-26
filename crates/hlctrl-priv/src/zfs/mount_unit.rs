@@ -20,13 +20,20 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::fsops::resolve::{DIR_RDONLY, open_beneath, stat_name};
 
 /// The directories a unit file is looked for in, in systemd's own search
-/// order: the administrator's, the generators' and the packages'.
+/// order (`systemd.unit(5)`): the `systemctl` runtime and persistent
+/// overrides, transient units, the early generators, the administrator's,
+/// the generators' and the packages', the late generators last.
 pub const UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system.control",
+    "/run/systemd/system.control",
+    "/run/systemd/transient",
+    "/run/systemd/generator.early",
     "/etc/systemd/system",
     "/run/systemd/system",
     "/run/systemd/generator",
-    "/usr/lib/systemd/system",
     "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/run/systemd/generator.late",
 ];
 
 /// The longest unit name systemd accepts.
@@ -155,6 +162,25 @@ mod tests {
             assert_eq!(unit_name(path), None, "{path:?}");
         }
         assert_eq!(unit_name(&format!("/{}", "a".repeat(260))), None);
+    }
+
+    #[test]
+    fn the_search_path_covers_systemds_documented_directories() {
+        for dir in [
+            "/etc/systemd/system.control",
+            "/run/systemd/system.control",
+            "/run/systemd/transient",
+            "/run/systemd/generator.early",
+            "/etc/systemd/system",
+            "/run/systemd/system",
+            "/run/systemd/generator",
+            "/usr/local/lib/systemd/system",
+            "/usr/lib/systemd/system",
+            "/run/systemd/generator.late",
+        ] {
+            assert!(UNIT_DIRS.contains(&dir), "{dir}");
+        }
+        assert!(UNIT_DIRS.iter().all(|d| d.starts_with('/')));
     }
 
     #[test]

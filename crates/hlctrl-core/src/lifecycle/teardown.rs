@@ -800,8 +800,9 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                 Ok(f) => StepEnd::Done(json!({"removed": f.removed})),
                 Err(e) => {
                     let why = format!("the baseline record was not removed: {e}");
-                    not_removed = Some(why.clone());
-                    StepEnd::Skipped(why)
+                    let error = crate::error::envelope(&e);
+                    not_removed = Some((why.clone(), Some(error.clone())));
+                    StepEnd::SkippedByError { why, error }
                 }
             })
         })
@@ -819,10 +820,13 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                 .step("destroy")
                 .is_some_and(|s| s.status == super::StepStatus::Done);
         if stopped_after_destroy {
-            not_removed = Some("the teardown stopped after the storage was destroyed".into());
+            not_removed = Some((
+                "the teardown stopped after the storage was destroyed".to_string(),
+                None,
+            ));
         }
-        if let Some(why) = not_removed {
-            run.left(LeftItem::new(
+        if let Some((why, error)) = not_removed {
+            let left = LeftItem::new(
                 "baseline",
                 node,
                 format!(
@@ -831,7 +835,11 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                     p.at.project
                 ),
                 &why,
-            ));
+            );
+            run.left(match error {
+                Some(error) => left.with_error(error),
+                None => left,
+            });
         }
     }
     for l in p.left.clone() {

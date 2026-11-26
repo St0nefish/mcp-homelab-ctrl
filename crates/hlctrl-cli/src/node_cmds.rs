@@ -4566,24 +4566,34 @@ async fn baseline_remove(
         }
         None => None,
     };
-    // Whether the locator matches a project on the named node.
-    let located = resolve_target(
-        which_with(
-            env.runner.as_ref(),
-            env.inv,
-            env.cfg,
-            &service,
-            node.as_deref(),
-            NameMatch::Fuzzy,
-        )
-        .await?
-        .matches,
-        node.as_deref(),
-    );
-    let gone = match located {
-        Ok(m) => Some(m),
-        Err(HlError::NotFound { .. }) if node.is_some() => None,
-        Err(e) => return Err(e.into()),
+    // Whether a project of exactly that name exists on the named node: the
+    // name is matched as a project label only, and a node that cannot be
+    // asked is its error, never "gone". Without a node the locator's own
+    // resolution (and its `not_found`) stands.
+    let gone = match node.as_deref() {
+        Some(n) => {
+            hlctrl_core::discovery::locate_project_exact(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                n,
+            )
+            .await?
+        }
+        None => Some(resolve_target(
+            which_with(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &service,
+                None,
+                NameMatch::Fuzzy,
+            )
+            .await?
+            .matches,
+            None,
+        )?),
     };
     match (parsed, gone) {
         (Some((svc, item)), Some(_)) => {
@@ -6308,6 +6318,22 @@ mod tests {
         assert_eq!(sent[0].params["role"], "admin");
         assert_eq!(sent[0].params.get("dir"), None);
 
+        // A gone project named like another project's service is gone: only
+        // the project label counts, so its record is forgotten (`web` is a
+        // service of `myapp`).
+        let out = run_cmd(
+            &h,
+            &["compose-baseline-remove", "web", "--node", "box4"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["project"], "web", "{out}");
+        assert_eq!(out["removed"], true, "{out}");
+        let sent = h.calls_of(Method::ComposeBaselineForget);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].params["project"], "web");
+
         let refused = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
             let h = &h;
@@ -6326,7 +6352,7 @@ mod tests {
         ])
         .await;
         assert!(msg.contains("omit item"), "{msg}");
-        let msg = refused(&["compose-baseline-remove", "web", "--node", "box4"]).await;
+        let msg = refused(&["compose-baseline-remove", "myapp", "--node", "box4"]).await;
         assert!(msg.contains("exists on box4"), "{msg}");
         let msg = refused(&["compose-baseline-remove", "oldproj"]).await;
         assert!(
@@ -6343,8 +6369,38 @@ mod tests {
         ])
         .await;
         assert!(msg.contains("--compose-service"), "{msg}");
-        assert_eq!(h.calls_of(Method::ComposeBaselineForget).len(), 1);
+        assert_eq!(h.calls_of(Method::ComposeBaselineForget).len(), 2);
         assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+    }
+
+    /// A `--node` that cannot be reached is `unreachable`, never "the project
+    /// is gone": no record is forgotten on a guess.
+    #[tokio::test]
+    async fn compose_baseline_remove_on_an_unreachable_node_is_unreachable() {
+        let h = FakeHelper::new();
+        h.with_baseline_forget();
+        let runner = hlctrl_core::test_nodes::Nodes::new()
+            .up("other-host", h.clone())
+            .down("box4-host", "no route", "no route to host");
+        let inv = inventory();
+        let cfg = Config::with_state_root("/nonexistent");
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(runner),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+        let e = execute(
+            parse(&["compose-baseline-remove", "oldproj", "--node", "box4"]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Unreachable { .. }), "{e:#}");
+        assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
     }
 
     /// Each change command copies the node's record to the history in the

@@ -163,6 +163,10 @@ pub struct LeftItem {
     pub where_: String,
     pub what: String,
     pub why: String,
+    /// The structured error behind `why` ([`crate::error::envelope`]), when
+    /// a failure left the item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
 }
 
 impl LeftItem {
@@ -172,7 +176,15 @@ impl LeftItem {
             where_: where_.into(),
             what: what.into(),
             why: why.to_string(),
+            error: None,
         }
+    }
+
+    /// The item with the structured error that left it.
+    #[must_use]
+    pub fn with_error(mut self, error: Value) -> Self {
+        self.error = Some(error);
+        self
     }
 }
 
@@ -425,6 +437,13 @@ pub enum StepEnd {
     Done(Value),
     /// Already in place, or not needed.
     Skipped(String),
+    /// Not done, because a failure that the call reports instead of raising
+    /// stopped it: `why` in words, `error` the failure's
+    /// [`crate::error::envelope`], both in the step's detail.
+    SkippedByError {
+        why: String,
+        error: Value,
+    },
 }
 
 impl StepEnd {
@@ -480,6 +499,10 @@ impl Run {
             Ok(StepEnd::Skipped(why)) => {
                 step.status = StepStatus::Skipped;
                 step.detail = json!({ "why": why });
+            }
+            Ok(StepEnd::SkippedByError { why, error }) => {
+                step.status = StepStatus::Skipped;
+                step.detail = json!({ "why": why, "error": error });
             }
             Err(e) => {
                 step.status = StepStatus::Failed;

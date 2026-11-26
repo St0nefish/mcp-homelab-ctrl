@@ -750,9 +750,8 @@ async fn a_systemd_mount_unit_for_the_dataset_blocks_the_destroy() {
     let _cleanup = DatasetCleanup(ds.clone());
 
     // The unit name systemd derives from the mount point, by systemd itself.
-    let unit = guest_root_ok(&format!("systemd-escape --path --suffix=mount '{mnt}'"))
-        .trim()
-        .to_string();
+    let escaped = guest_root_ok(&format!("systemd-escape --path --suffix=mount '{mnt}'"));
+    let unit = hlctrl_core::line::strip_line_ending(&escaped).to_string();
     assert!(unit.ends_with(".mount") && !unit.contains('/'), "{unit}");
     guest_root_ok(&format!(
         "printf '[Mount]\\nWhat={ds}\\nWhere={mnt}\\nType=zfs\\n' > '/etc/systemd/system/{unit}'"

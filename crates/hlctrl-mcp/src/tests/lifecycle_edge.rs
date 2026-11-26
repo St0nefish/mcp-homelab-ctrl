@@ -156,14 +156,17 @@ async fn a_baseline_the_node_cannot_forget_is_left_and_the_history_is_kept() {
         .find(|s| s["id"] == "baseline")
         .unwrap();
     assert_eq!(step["status"], "skipped", "{out}");
-    assert!(
-        out["left_for_you"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["kind"] == "baseline"),
-        "{out}"
-    );
+    // The cause keeps its structure: the error envelope beside the prose.
+    assert!(step["detail"]["why"].is_string(), "{out}");
+    assert!(step["detail"]["error"]["error"].is_string(), "{out}");
+    let left = out["left_for_you"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["kind"] == "baseline")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(left["why"].is_string(), "{out}");
+    assert_eq!(left["error"], step["detail"]["error"], "{out}");
     assert!(out.get("history").is_none(), "{out}");
 }
 
