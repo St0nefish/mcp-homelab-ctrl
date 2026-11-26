@@ -935,6 +935,7 @@ impl Lab {
                         fs_type: "zfs".into(),
                         source: n.clone(),
                         covered: false,
+                        unit: None,
                     })
                     .collect();
                 Ok(ProcMountsResult { mounts, hidden: 0 })

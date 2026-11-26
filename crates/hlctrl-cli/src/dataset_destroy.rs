@@ -148,7 +148,14 @@ fn render_preflight_raw(pre: &DestroyPreflight, node: &str) -> String {
     if !pre.mounts.is_empty() {
         let _ = writeln!(s, "\nMounts ({}):", pre.mounts.len());
         for m in &pre.mounts {
-            let _ = writeln!(s, "  {} on {}", m.source, m.mount_point);
+            match &m.unit {
+                Some(unit) => {
+                    let _ = writeln!(s, "  {} on {} (unit {unit})", m.source, m.mount_point);
+                }
+                None => {
+                    let _ = writeln!(s, "  {} on {}", m.source, m.mount_point);
+                }
+            }
         }
     }
     let _ = writeln!(
@@ -613,6 +620,39 @@ mod tests {
         assert!(text.contains("tank/app@s1"));
         assert!(!text.contains("NFS"), "{text}");
         assert!(text.contains("Blockers: none"));
+    }
+
+    #[test]
+    fn a_mount_unit_is_shown_with_its_mount_and_as_a_blocker() {
+        use hlctrl_core::fs::destroy::DatasetMount;
+        use hlctrl_core::fs::mountinfo::DevId;
+        let mut pre = preflight();
+        pre.mounts = vec![DatasetMount {
+            source: "tank/app".into(),
+            mount_point: "/srv/app".into(),
+            dev: DevId { major: 0, minor: 9 },
+            covered: false,
+            unit: Some("srv-app.mount".into()),
+        }];
+        pre.blockers = vec![Blocker::SystemdMountUnit {
+            dataset: "tank/app".into(),
+            mount_point: "/srv/app".into(),
+            unit: "srv-app.mount".into(),
+        }];
+        let text = render_preflight(&pre, "box4");
+        assert!(
+            text.contains("  tank/app on /srv/app (unit srv-app.mount)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  - tank/app at /srv/app has the systemd mount unit srv-app.mount declared for it"
+            ),
+            "{text}"
+        );
+        let json = preflight_json(&pre, "box4", &pre.blockers);
+        assert_eq!(json["blockers"][0]["kind"], "systemd_mount_unit");
+        assert_eq!(json["mounts"][0]["unit"], "srv-app.mount");
     }
 
     #[test]

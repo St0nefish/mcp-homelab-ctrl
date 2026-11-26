@@ -24185,6 +24185,12 @@
                 },
                 "source": {
                   "type": "string"
+                },
+                "unit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

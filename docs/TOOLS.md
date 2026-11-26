@@ -3706,7 +3706,12 @@ or state rows reach the caller.
     `major:minor`;
     `covered` is `true` when another mount, on the same mount point or on a
     directory above it, is stacked over this one, so that the path resolves to
-    that other mount.
+    that other mount; `unit` (omitted when none) is the systemd mount unit
+    (`srv-data.mount`) declared for the mount point: the helper reports it
+    when a unit file of the name systemd derives from the path exists in
+    `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
+    `/usr/lib/systemd/system` or `/usr/local/lib/systemd/system` (a file or a
+    symlink; it does not ask systemd whether the unit is loaded or active).
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,
     and each namespace a process holding a reference to it runs in. `class` is
@@ -3768,7 +3773,8 @@ or state rows reach the caller.
   | `hold` | `snapshot`, `tag` | A user hold on a snapshot in the hierarchy. Cleared by `release_holds`. |
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
-  | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand. ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
+  | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand, with no systemd mount unit (one with a unit is a `systemd_mount_unit`). ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
+  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (or stop and mask it), rebuild or reload systemd, and run again. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
@@ -5898,7 +5904,8 @@ emitted.
   - `blockers` — in the preflight's shape; present on two failures only. A
     refusal over blockers carries the unresolved ones. An unmount step that
     succeeded but left part of the hierarchy mounted carries what is still
-    mounted: `host_mount`, `container_holder` and `namespace_holder` entries for
+    mounted: `host_mount` (`systemd_mount_unit` for a mount with a unit),
+    `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
     preflight judged it blocking, and an `overlay_mount` entry for every
     overlay with a directory on it. A surviving mount of a dataset the guard hides

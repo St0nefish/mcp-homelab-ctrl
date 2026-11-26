@@ -718,6 +718,85 @@ async fn a_peer_container_mount_follows_the_host_unmount() {
     );
 }
 
+/// Removes a unit file in the guest on drop, so a failed assertion leaves
+/// none behind.
+struct UnitFileCleanup(String);
+
+impl Drop for UnitFileCleanup {
+    fn drop(&mut self) {
+        let _ = guest_root(&format!("rm -f '/etc/systemd/system/{}'", self.0));
+    }
+}
+
+/// A systemd `.mount` unit file declared for a dataset's mount point (what a
+/// NixOS `fileSystems` or disko entry becomes) is a blocker of the destroy
+/// preflight, named with its unit; the destroy refuses before it unmounts
+/// anything, and goes through once the unit file is gone. The helper reads
+/// the unit directories only, so the unit need not be loaded or active.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn a_systemd_mount_unit_for_the_dataset_blocks_the_destroy() {
+    use hlctrl_core::fs::destroy::{Blocker, DestroyError};
+
+    let client = helper::client();
+    let leaf = unique("unit");
+    let ds = format!("testpool/hl/files/{leaf}");
+    let mnt = format!("/testpool/hl/files/{leaf}");
+
+    call::<ZfsCreate>(&client, json!({"dataset": ds}))
+        .await
+        .expect("zfs.create");
+    let _cleanup = DatasetCleanup(ds.clone());
+
+    // The unit name systemd derives from the mount point, by systemd itself.
+    let unit = guest_root_ok(&format!("systemd-escape --path --suffix=mount '{mnt}'"))
+        .trim()
+        .to_string();
+    assert!(unit.ends_with(".mount") && !unit.contains('/'), "{unit}");
+    guest_root_ok(&format!(
+        "printf '[Mount]\\nWhat={ds}\\nWhere={mnt}\\nType=zfs\\n' > '/etc/systemd/system/{unit}'"
+    ));
+    let _unit_file = UnitFileCleanup(unit.clone());
+
+    let mgr = zfs_manager(&client).await;
+    let name = DatasetName::parse(&ds).expect("dataset name");
+    let want = Blocker::SystemdMountUnit {
+        dataset: ds.clone(),
+        mount_point: mnt.clone(),
+        unit: unit.clone(),
+    };
+    let pre = mgr
+        .dataset_destroy_preflight(&name)
+        .await
+        .expect("preflight");
+    assert!(pre.blockers.contains(&want), "{:?}", pre.blockers);
+    assert!(
+        pre.mounts
+            .iter()
+            .any(|m| m.mount_point == mnt && m.unit.as_deref() == Some(unit.as_str())),
+        "{:?}",
+        pre.mounts
+    );
+
+    let e = mgr
+        .destroy_dataset(&name, &DestroyOptions::default())
+        .await
+        .expect_err("a held mount is refused");
+    assert!(
+        matches!(&e, DestroyError::Blocked { unresolved, .. } if unresolved.contains(&want)),
+        "{e:?}"
+    );
+    assert!(
+        guest_root(&format!("findmnt -n '{mnt}'")).status == 0,
+        "nothing was unmounted"
+    );
+
+    // Without the unit file the same destroy goes through.
+    guest_root_ok(&format!("rm -f '/etc/systemd/system/{unit}'"));
+    destroy_with_controller(&client, &ds).await;
+}
+
 /// The destroy flow of the controller for `ds` (which unshares an NFS-shared
 /// hierarchy itself).
 async fn destroy_with_controller(client: &hlctrl_core::priv_client::PrivClient, ds: &str) {

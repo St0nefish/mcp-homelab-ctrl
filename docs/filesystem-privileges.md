@@ -390,6 +390,13 @@ NixOS.
   `nfsd.unlock_filesystem`) and `exportfs` on `PATH` for `zfs share`.
   A node without `/proc/fs/nfsd/unlock_filesystem` reports `nfsd_unlock: false` in
   `meta.hello`, and the operations that need it answer `unavailable`.
+- **Mount units.** `proc.mounts` looks, for each mount point, for a systemd mount unit file by
+  the name systemd derives from the path, in `/etc/systemd/system`, `/run/systemd/system`,
+  `/run/systemd/generator`, `/usr/lib/systemd/system` and `/usr/local/lib/systemd/system`. It
+  `fstatat`s the name (a symlink counts; no unit file is opened or read) beneath the host's `/`,
+  which needs root's read of those directories, and starts no process. A directory that cannot
+  be opened, or is itself a symlink, is skipped: the lookup is best effort and never fails
+  `proc.mounts`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
   each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
   `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay

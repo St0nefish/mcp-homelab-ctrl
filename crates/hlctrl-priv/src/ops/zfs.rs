@@ -80,6 +80,10 @@ pub struct ZfsEnv {
     pub rt: Arc<Runtime>,
     /// `/proc` in production; a fixture directory in tests.
     pub proc_base: String,
+    /// The directories `proc.mounts` looks for a mount's systemd unit file
+    /// in ([`crate::zfs::mount_unit::UNIT_DIRS`] in production), absolute
+    /// paths beneath the host's `/`.
+    pub unit_dirs: Vec<String>,
     /// The running containers, for `proc.mount_holders` (S6's seam).
     pub containers: Arc<dyn ContainerLookup>,
     /// Seconds since the epoch, for pre-op snapshot names.
@@ -104,6 +108,10 @@ impl ZfsEnv {
             containers: Arc::new(crate::docker::DockerContainers::new(rt.programs.clone())),
             rt,
             proc_base: PROC.to_string(),
+            unit_dirs: crate::zfs::mount_unit::UNIT_DIRS
+                .iter()
+                .map(|d| (*d).to_string())
+                .collect(),
             now: system_now,
             limits: CaptureLimits::default(),
             project_dirs_max: crate::zfs::topology::PROJECT_DIRS_MAX,

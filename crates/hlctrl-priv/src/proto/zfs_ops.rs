@@ -1862,6 +1862,14 @@ pub struct MountRow {
     /// Another mount sits on this mount point or a directory above it, so
     /// the path reaches that mount and not this one.
     pub covered: bool,
+    /// The systemd mount unit (`delta-docker-data-prefect.mount`) whose unit
+    /// file exists for this mount point: a unit that mounts it again, or
+    /// holds it, whatever `zfs unmount` does. The helper looks in the unit
+    /// directories only (no `systemctl`), so it names a unit that is
+    /// declared, not one known to be active. Absent when there is none, and
+    /// from a helper that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

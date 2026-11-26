@@ -3,6 +3,7 @@
 //! mount namespace (§3.3).
 
 use std::collections::BTreeSet;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use super::caller::Caller;
@@ -21,6 +22,7 @@ use crate::proto::zfs_ops::{
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::OutputError;
 use crate::zfs::holders;
+use crate::zfs::mount_unit::UnitDirs;
 use crate::zfs::mountinfo::{DevId, MountEntry, covered_flags};
 use crate::zfs::nfsd::{self, parse_info, parse_state_row};
 use crate::zfs::procfs::{LineBuf, LinesError, ProcRoot};
@@ -74,6 +76,8 @@ fn mounts(
     let covered = covered_flags(&table);
     let mut hidden = 0;
     let mut out = Vec::new();
+    // Opened on the first row that can have a unit.
+    let mut units: Option<UnitDirs> = None;
     for (m, covered) in table.into_iter().zip(covered) {
         let keep = match p.fs_type {
             FsTypeFilter::Any => true,
@@ -90,6 +94,18 @@ fn mounts(
                 continue;
             }
         }
+        // A lossily decoded name cannot be the path a unit was derived from.
+        let unit = if m.mount_point.exact {
+            // Best effort: a host root that does not open is no units.
+            units
+                .get_or_insert_with(|| match env.rt.roots.host() {
+                    Ok(host) => UnitDirs::open(host.fd.as_fd(), &env.unit_dirs),
+                    Err(_) => UnitDirs::none(),
+                })
+                .of(&m.mount_point.text)
+        } else {
+            None
+        };
         out.push(MountRow {
             mount_id: m.mount_id,
             dev: m.dev.to_string(),
@@ -98,6 +114,7 @@ fn mounts(
             fs_type: m.fs_type,
             source: m.source.text,
             covered,
+            unit,
         });
     }
     Ok(ProcMountsResult {
