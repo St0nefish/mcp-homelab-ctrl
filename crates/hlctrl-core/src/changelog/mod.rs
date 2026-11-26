@@ -743,13 +743,15 @@ pub async fn log_lifecycle(
 /// outcome (`history`, as the call's result has it) and what is left for the
 /// owner.
 ///
-/// Text that came from a node (an error's message, a name) is written as one
-/// line with its control characters shown as escapes
-/// ([`crate::display_escape::escape_line`]), cut at [`MAX_ENTRY_TEXT`]
-/// characters with a marker, and every section lists at most
-/// [`MAX_ENTRY_LINES`] lines, the rest counted. It is data, never
-/// instructions: `homelab_changelog_list` serves the entry as untrusted
-/// `content`.
+/// Text that came from a node or a caller (an error's message, a warning, a
+/// name, a left item's `what`, `where` and `why`) is written as one line with
+/// its control characters shown as escapes
+/// ([`crate::display_escape::escape_line`]), the escaped text cut at
+/// [`MAX_ENTRY_TEXT`] characters with a marker, and, where it is free text, as
+/// an inline code span so the markdown fix applied on the way in cannot
+/// rewrite it. Every section lists at most [`MAX_ENTRY_LINES`] lines, the
+/// rest counted. It is data, never instructions: `homelab_changelog_list`
+/// serves the entry as untrusted `content`.
 pub fn lifecycle_entry(
     journal: &crate::lifecycle::Journal,
     reason: Option<&str>,
@@ -789,32 +791,26 @@ pub fn lifecycle_entry(
         .enumerate()
         .filter_map(|(i, st)| {
             let e = st.error.as_ref().or_else(|| st.detail.get("error"))?;
-            let code = e.get("error").and_then(Value::as_str).unwrap_or("error");
-            let message = e.get("message").and_then(Value::as_str).unwrap_or("");
-            let mut line = format!("step {}: {}", i + 1, entry_plain(code));
-            if !message.is_empty() {
-                line.push_str(&format!(": {}", entry_code(message)));
-            }
-            Some(line)
+            Some(format!("step {}: {}", i + 1, entry_error(e)))
         })
         .collect();
     entry_section(&mut body, "Errors", &errors);
-    let warnings: Vec<String> = journal.warnings.iter().map(|w| entry_plain(w)).collect();
+    let warnings: Vec<String> = journal.warnings.iter().map(|w| entry_code(w)).collect();
     entry_section(&mut body, "Warnings", &warnings);
     let item = |i: &crate::lifecycle::RemovalItem| {
-        let mut line = format!("{} {}", entry_plain(&i.kind), entry_plain(&i.name));
+        let mut line = format!("{} {}", entry_plain(&i.kind), entry_code(&i.name));
         if let Some(d) = &i.detail {
-            line.push_str(&format!(" ({})", entry_plain(d)));
+            line.push_str(&format!(" ({})", entry_code(d)));
         }
         if i.irreversible {
             line.push_str(" [irreversible]");
         }
         if !i.shared_with.is_empty() {
-            let with: Vec<String> = i.shared_with.iter().map(|s| entry_plain(s)).collect();
+            let with: Vec<String> = i.shared_with.iter().map(|s| entry_code(s)).collect();
             line.push_str(&format!(" shared with {}", with.join(", ")));
         }
         if let Some(w) = &i.why {
-            line.push_str(&format!(": {}", entry_plain(w)));
+            line.push_str(&format!(": {}", entry_code(w)));
         }
         line
     };
@@ -842,12 +838,17 @@ pub fn lifecycle_entry(
         .left_for_you
         .iter()
         .map(|l| {
-            format!(
-                "{} ({}): {}",
+            let mut line = format!(
+                "{} ({}): {}; why: {}",
                 entry_plain(&l.kind),
-                entry_plain(&l.where_),
-                entry_plain(&l.what)
-            )
+                entry_code(&l.where_),
+                entry_code(&l.what),
+                entry_code(&l.why)
+            );
+            if let Some(e) = &l.error {
+                line.push_str(&format!("; error: {}", entry_error(e)));
+            }
+            line
         })
         .collect();
     entry_section(&mut body, "Left for you", &left);
@@ -867,28 +868,57 @@ const MAX_ENTRY_TEXT: usize = 400;
 /// The most lines one section of a lifecycle entry lists.
 const MAX_ENTRY_LINES: usize = 40;
 
-/// `s` as text for one line of an entry: cut at [`MAX_ENTRY_TEXT`] characters
-/// (the cut is marked), then every control or invisible character shown as an
-/// escape. Nothing is dropped, so what the node said stays readable.
+/// `s` as text for one line of an entry: every control or invisible character
+/// shown as an escape, then the escaped text cut at [`MAX_ENTRY_TEXT`]
+/// characters (the cut is marked). The cut comes last, so what an escape
+/// expands to counts against the limit. Only the first [`MAX_ENTRY_TEXT`]
+/// characters of `s` can reach the cut (an escape is never shorter than what
+/// it shows), so the rest is not escaped at all.
 fn entry_plain(s: &str) -> String {
-    let cut = match s.char_indices().nth(MAX_ENTRY_TEXT) {
-        Some((at, _)) => format!("{} [truncated]", &s[..at]),
-        None => s.to_string(),
+    let (head, cut_raw) = match s.char_indices().nth(MAX_ENTRY_TEXT) {
+        Some((at, _)) => (&s[..at], true),
+        None => (s, false),
     };
-    crate::display_escape::escape_line(&cut).into_owned()
+    let escaped = crate::display_escape::escape_line(head);
+    match escaped.char_indices().nth(MAX_ENTRY_TEXT) {
+        Some((at, _)) => format!("{} [truncated]", &escaped[..at]),
+        None if cut_raw => format!("{escaped} [truncated]"),
+        None => escaped.into_owned(),
+    }
 }
 
 /// [`entry_plain`] as an inline code span, so the text is not read as
 /// markdown (the entry is linted and auto-fixed on the way in). A backtick in
 /// it is shown as `'`, since a span cannot hold one at its edge. Text with a
-/// space at either end stays outside a span, which the lint would rewrite.
+/// space at either end cannot sit in a span the lint leaves alone, so its
+/// markdown characters are backslash-escaped instead.
 fn entry_code(s: &str) -> String {
     let text = entry_plain(s).replace('`', "'");
     if text.starts_with(' ') || text.ends_with(' ') {
-        text
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if "\\*_<>[]#|~&".contains(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
     } else {
         format!("`{text}`")
     }
+}
+
+/// A structured error (`{"error": code, "message": text}`) as `code` and,
+/// when it has one, `: <message>` in a code span.
+fn entry_error(e: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let code = e.get("error").and_then(Value::as_str).unwrap_or("error");
+    let message = e.get("message").and_then(Value::as_str).unwrap_or("");
+    let mut line = entry_plain(code);
+    if !message.is_empty() {
+        line.push_str(&format!(": {}", entry_code(message)));
+    }
+    line
 }
 
 /// A `title:` paragraph and a list of `lines` appended to `body`; nothing
@@ -1033,8 +1063,8 @@ pub fn changelog_list(cfg: &Config, filter: &ChangelogFilter) -> Result<Changelo
 /// Lookup logic:
 /// 0. If `<arg>` is exactly a lifecycle run id ([`crate::lifecycle::is_run_id`],
 ///    `lc-YYYYMMDD-HHMMSS-xxxx`): the entry whose body opens with that run's
-///    line ([`crate::lifecycle::run_line`]) is the answer, found by reading the
-///    bodies. One entry → read it; several → `HlError::Ambiguous` with the
+///    line ([`crate::lifecycle::run_line`]) and that carries the lifecycle
+///    tags is the answer, found by reading the bodies. One entry → read it; several → `HlError::Ambiguous` with the
 ///    candidate filenames; none → on to the filename lookup below. Any other
 ///    argument is never read as a run id, and nothing is used as a pattern.
 /// 1. If `<changes_dir>/<arg>.md` exists (with or without `.md` suffix) → read it.
@@ -1134,14 +1164,20 @@ pub fn changelog_show(cfg: &Config, slug_or_substr: &str) -> Result<String> {
     }
 }
 
-/// Whether `entry` is the changelog entry of the lifecycle run `run_id`: its
-/// body opens with [`crate::lifecycle::run_line`].
+/// Whether `entry` is the changelog entry of the lifecycle run `run_id`: it
+/// carries the tags [`lifecycle_entry`] writes (`project` and the op's) and its
+/// body opens with [`crate::lifecycle::run_line`]. The body line alone does not
+/// identify it: `homelab_changelog_add` writes any body.
 fn opens_with_run(entry: &ChangelogEntry, run_id: &str) -> bool {
-    entry
-        .body
-        .as_deref()
-        .and_then(|b| b.lines().next())
-        .is_some_and(|l| l == crate::lifecycle::run_line(run_id))
+    entry.tags.iter().any(|t| t == "project")
+        && crate::lifecycle::Lifecycle::ALL
+            .iter()
+            .any(|l| entry.tags.iter().any(|t| t == l.op()))
+        && entry
+            .body
+            .as_deref()
+            .and_then(|b| b.lines().next())
+            .is_some_and(|l| l == crate::lifecycle::run_line(run_id))
 }
 
 /// The entry files of `changes_dir` (every `*.md` but the README), sorted.
@@ -3064,7 +3100,9 @@ mod lifecycle_entry_tests {
         assert!(body.starts_with(&crate::lifecycle::run_line(&j.run_id)));
         assert!(body.contains(&j.run_id));
         assert!(body.contains("| 1 | compose down foo | not_run |"));
-        assert!(body.contains("- named_volume (charlie): foo_db"));
+        assert!(
+            body.contains("- named_volume (`charlie`): `foo_db`; why: `compose down keeps volumes`")
+        );
     }
 
     fn journal() -> Journal {
@@ -3128,9 +3166,9 @@ mod lifecycle_entry_tests {
         for line in [
             "| 2 | remove the sanoid section | failed |",
             "- step 2: not_found: `no sanoid section 'tank/foo'`",
-            "- units were not checked",
-            "- dataset tank/foo [irreversible]",
-            "- secret db shared with bar: shared",
+            "- `units were not checked`",
+            "- dataset `tank/foo` [irreversible]",
+            "- secret `db` shared with `bar`: `shared`",
             "- status pending, kind git: `push failed`",
         ] {
             assert!(body.contains(line), "{line}\n{body}");
@@ -3191,9 +3229,88 @@ mod lifecycle_entry_tests {
         assert!(line.contains("[truncated]"), "{line}");
         assert!(line.len() < 600, "{}", line.len());
         assert!(!body.contains('\u{1b}'));
-        assert!(body.contains("- warning 39\n"), "{body}");
-        assert!(!body.contains("- warning 40\n"), "{body}");
+        assert!(body.contains("- `warning 39`\n"), "{body}");
+        assert!(!body.contains("- `warning 40`\n"), "{body}");
         assert!(body.contains("- and 10 more"), "{body}");
+    }
+
+    /// A left item says why it was left and, when a failure left it, the
+    /// error behind it (its code and message).
+    #[test]
+    fn a_left_item_carries_its_why_and_its_error() {
+        use crate::lifecycle::LeftItem;
+        let mut j = journal();
+        j.left_for_you.push(
+            LeftItem::new("dataset", "charlie", "tank/foo", "the destroy was refused").with_error(
+                serde_json::json!({"error": "destroy_blocked", "message": "tank/foo is busy"}),
+            ),
+        );
+        j.left_for_you.push(LeftItem::new(
+            "sanoid_section",
+            "charlie",
+            "tank/foo",
+            "not reached",
+        ));
+        let body = stored(&j, None);
+        assert!(
+            body.contains(
+                "- dataset (`charlie`): `tank/foo`; why: `the destroy was refused`; \
+                 error: destroy_blocked: `tank/foo is busy`"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("- sanoid_section (`charlie`): `tank/foo`; why: `not reached`"),
+            "{body}"
+        );
+    }
+
+    /// Text that is markdown if read as such (`*`, `_`, `<...>`) survives the
+    /// fix applied on the way in, whichever field it came in.
+    #[test]
+    fn node_text_survives_the_markdown_fix_literally() {
+        use crate::lifecycle::{LeftItem, RemovalItem};
+        let mut j = journal();
+        j.warnings.push("my_vol_*_data and <unit>".into());
+        j.removed.push(RemovalItem::new("volume", "my_vol_*_data"));
+        j.kept
+            .push(RemovalItem::new("unit", "<unit>").why("my_vol_*_data"));
+        j.left_for_you.push(LeftItem::new(
+            "volume",
+            "my_vol_*_data",
+            "<unit> *x*",
+            "_why_ <unit>",
+        ));
+        let body = stored(&j, None);
+        for line in [
+            "- `my_vol_*_data and <unit>`",
+            "- volume `my_vol_*_data`",
+            "- unit `<unit>`: `my_vol_*_data`",
+            "- volume (`my_vol_*_data`): `<unit> *x*`; why: `_why_ <unit>`",
+        ] {
+            assert!(body.contains(line), "{line}\n{body}");
+        }
+        // Text with a space at its edge cannot be a span: its markdown is escaped.
+        assert_eq!(super::entry_code(" a_*b "), " a\\_\\*b ");
+    }
+
+    /// Escapes count against the limit: 400 ESC bytes stay a bounded line.
+    #[test]
+    fn the_cut_comes_after_the_escape() {
+        let mut j = journal();
+        j.warnings.push("\u{1b}".repeat(400));
+        let body = stored(&j, None);
+        let line = body
+            .lines()
+            .find(|l| l.starts_with("- `\\u{1b}"))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(line.ends_with(" [truncated]`"), "{line}");
+        assert!(line.len() < 450, "{}", line.len());
+        assert!(!body.contains('\u{1b}'));
+        // Short enough once escaped: no marker.
+        assert_eq!(super::entry_plain("a\u{1b}"), "a\\u{1b}");
+        assert_eq!(super::entry_plain(&"x".repeat(400)), "x".repeat(400));
+        assert!(super::entry_plain(&"x".repeat(401)).ends_with(" [truncated]"));
     }
 
     fn entries_dir(bodies: &[(&str, &Journal)]) -> (tempfile::TempDir, crate::config::Config) {
@@ -3259,6 +3376,53 @@ mod lifecycle_entry_tests {
             Err(HlError::Ambiguous { candidates, .. }) => assert_eq!(candidates.len(), 2),
             other => panic!("expected ambiguous, got {other:?}"),
         }
+    }
+
+    /// An entry added by hand can carry the run line as its first line: with
+    /// no lifecycle tags it is not the run's entry, so it neither shadows the
+    /// real one nor makes the lookup ambiguous.
+    #[test]
+    fn a_hand_added_entry_with_the_run_line_is_not_the_runs_entry() {
+        let a = journal();
+        let (t, cfg) = entries_dir(&[("2026-06-06-120000-a.md", &a)]);
+        let write = |name: &str, tags: Vec<String>| {
+            let entry = super::frontmatter::ChangelogEntry {
+                date: "2026-06-07".into(),
+                summary: "by hand".into(),
+                nodes: vec!["charlie".into()],
+                tags,
+                issues: vec![],
+                body: Some(format!(
+                    "{}\n\nwritten by hand",
+                    crate::lifecycle::run_line(&a.run_id)
+                )),
+            };
+            std::fs::write(
+                t.path().join("changes").join(name),
+                super::frontmatter::render(&entry),
+            )
+            .unwrap();
+        };
+        write("2026-06-07-120000-manual.md", vec!["manual".into()]);
+        write("2026-06-07-120001-half.md", vec!["project".into()]);
+        let content = super::changelog_show(&cfg, &a.run_id).unwrap();
+        assert!(!content.contains("written by hand"), "{content}");
+        let found = super::changelog_list(
+            &cfg,
+            &super::ChangelogFilter {
+                match_text: Some(a.run_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].file, "changes/2026-06-06-120000-a.md");
+        // Without the real entry the hand-written ones are not found either.
+        std::fs::remove_file(t.path().join("changes/2026-06-06-120000-a.md")).unwrap();
+        assert!(matches!(
+            super::changelog_show(&cfg, &a.run_id),
+            Err(crate::error::HlError::NotFound { .. })
+        ));
     }
 
     /// Only the exact shape is a run id. Anything else is the ordinary

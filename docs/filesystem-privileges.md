@@ -399,10 +399,9 @@ NixOS.
   `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
   `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` and
   `/run/systemd/generator.late`). It
-  `fstatat`s the name (a symlink counts; no unit file is opened or read, only a symlink's own
-  text is read to tell a mask from an alias) beneath the host's `/`, and the first directory in
-  that order that has the name decides: a masked unit (a symlink to `/dev/null`, or an empty
-  file) is not reported and hides the name from the later directories. It needs root's read
+  `fstatat`s the name (a symlink counts; no unit file is opened or read) beneath the host's `/`
+  in each directory: any entry is reported, a masked unit (a symlink to `/dev/null`, or an empty
+  file) too, and an `fstatat` error other than "not found" counts as present. It needs root's read
   of those directories and starts no process. A search directory that is, or lies behind, a
   symlink (NixOS links `/etc/systemd/system` into `/etc/static`) is followed within the host's
   `/` (`openat2` with `RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS`, the lookup `storage.identify`

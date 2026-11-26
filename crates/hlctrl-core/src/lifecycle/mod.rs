@@ -73,6 +73,17 @@ pub enum Lifecycle {
 }
 
 impl Lifecycle {
+    /// Every lifecycle.
+    pub const ALL: [Lifecycle; 7] = [
+        Lifecycle::Create,
+        Lifecycle::Teardown,
+        Lifecycle::Rename,
+        Lifecycle::Route,
+        Lifecycle::ServiceCreate,
+        Lifecycle::ServiceRemove,
+        Lifecycle::ServiceUpdate,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Lifecycle::Create => "create",

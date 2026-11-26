@@ -7,11 +7,11 @@
 //! mounts it again, and a `zfs unmount` of it is refused busy while the unit
 //! is active. The lookup reads the unit directories only and starts no
 //! process; a unit file that exists is reported whether or not the unit is
-//! active, except one that is masked: a unit whose file is a symlink to
-//! `/dev/null` or is empty is not loaded, so it holds nothing (`systemctl
-//! mask` makes one). As in systemd, the first directory in the search order
-//! that has the name decides, so a mask in an earlier directory hides a unit
-//! of the same name in a later one.
+//! active, a masked one (a symlink to `/dev/null`, or an empty file) too: the
+//! mask does not stop the unit if it is already active and holding the mount,
+//! so only removing what declares it clears the blocker. An entry whose
+//! presence cannot be established (any `fstatat` error but `ENOENT`) counts as
+//! a unit: the lookup refuses on uncertainty.
 //!
 //! The directories are opened beneath the host's `/` through the resolved
 //! fds every other op uses, which refuse every symlink. A directory that is,
@@ -19,10 +19,9 @@
 //! `/etc/static`) is then followed within the host's `/`, through the
 //! symlink-following lookup the storage identity read also uses
 //! ([`open_following_in`]): the lookup is a read-only existence probe, so
-//! what the link leads to cannot be read, listed or changed through it. A unit file may itself be a symlink
-//! (NixOS links its units into the store, and a mask is one): it is
-//! `fstatat`ed with `AT_SYMLINK_NOFOLLOW` and never opened or read; only a
-//! symlink's own text is read (`readlinkat`), to tell a mask from an alias.
+//! what the link leads to cannot be read, listed or changed through it. A unit
+//! file may itself be a symlink (NixOS links its units into the store): it is
+//! `fstatat`ed with `AT_SYMLINK_NOFOLLOW` and never opened or read.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
@@ -130,19 +129,11 @@ impl UnitDirs {
         Self { dirs: Vec::new() }
     }
 
-    /// Whether a unit file (a symlink to one included) named `unit` holds
-    /// in the first of the directories that has the name: a masked one (a
-    /// symlink to `/dev/null`, or an empty file) does not, and hides the
-    /// name from every later directory.
+    /// Whether an entry named `unit` (a unit file, a symlink to one or to
+    /// `/dev/null`, an empty file: any entry) exists in any of the
+    /// directories, or its presence cannot be established.
     pub fn has(&self, unit: &str) -> bool {
-        for d in &self.dirs {
-            match presence(d.as_fd(), unit) {
-                Presence::Absent => {}
-                Presence::Masked => return false,
-                Presence::Unit => return true,
-            }
-        }
-        false
+        self.dirs.iter().any(|d| present(d.as_fd(), unit))
     }
 
     /// The unit of `mount_point`: [`unit_name`] when a unit file by that
@@ -180,34 +171,11 @@ fn open_unit_dir(host: BorrowedFd<'_>, rel: &str) -> Option<OwnedFd> {
     }
 }
 
-/// What a unit directory has under a unit's name.
-enum Presence {
-    /// No entry.
-    Absent,
-    /// A unit file, or a link to one.
-    Unit,
-    /// A mask: a symlink to `/dev/null`, or an empty regular file.
-    Masked,
-}
-
-/// The entry `unit` is in `dir`, not followed. A symlink whose text cannot
-/// be read is a unit, not a mask: the lookup refuses on a guess rather than
-/// allows on one.
-fn presence(dir: BorrowedFd<'_>, unit: &str) -> Presence {
-    let Ok(Some(st)) = stat_name(dir, unit) else {
-        return Presence::Absent;
-    };
-    let masked = match FileType::from_raw_mode(st.st_mode) {
-        FileType::Symlink => rustix::fs::readlinkat(dir, unit, Vec::new())
-            .is_ok_and(|target| target.as_bytes() == b"/dev/null"),
-        FileType::RegularFile => st.st_size == 0,
-        _ => false,
-    };
-    if masked {
-        Presence::Masked
-    } else {
-        Presence::Unit
-    }
+/// Whether `dir` has an entry named `unit`, not followed. An error other
+/// than `ENOENT` (`EACCES`, `EIO`, ...) counts as present: the lookup refuses
+/// on uncertainty rather than allows on it.
+fn present(dir: BorrowedFd<'_>, unit: &str) -> bool {
+    !matches!(stat_name(dir, unit), Ok(None))
 }
 
 #[cfg(test)]
@@ -330,50 +298,43 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_masked_by_a_symlink_to_dev_null_holds_nothing() {
+    fn a_masked_unit_is_found() {
         let h = Host::new();
         std::os::unix::fs::symlink("/dev/null", h.etc().join("srv-data.mount")).unwrap();
-        // A link to something else is an alias, which is a unit.
+        std::fs::write(h.usr().join("srv-empty.mount"), "").unwrap();
         std::os::unix::fs::symlink("srv-data.mount", h.etc().join("srv-alias.mount")).unwrap();
         let dirs = h.dirs();
-        assert_eq!(dirs.of("/srv/data"), None);
+        assert_eq!(dirs.of("/srv/data").as_deref(), Some("srv-data.mount"));
+        assert_eq!(dirs.of("/srv/empty").as_deref(), Some("srv-empty.mount"));
         assert_eq!(dirs.of("/srv/alias").as_deref(), Some("srv-alias.mount"));
+        assert_eq!(dirs.of("/srv/other"), None);
     }
 
     #[test]
-    fn an_empty_unit_file_is_a_mask() {
-        let h = Host::new();
-        std::fs::write(h.etc().join("srv-data.mount"), "").unwrap();
-        std::fs::write(h.etc().join("srv-real.mount"), "[Mount]\n").unwrap();
-        let dirs = h.dirs();
-        assert_eq!(dirs.of("/srv/data"), None);
-        assert_eq!(dirs.of("/srv/real").as_deref(), Some("srv-real.mount"));
-    }
-
-    #[test]
-    fn a_mask_in_an_earlier_directory_beats_a_unit_in_a_later_one() {
+    fn a_mask_in_an_earlier_directory_does_not_hide_a_unit_in_a_later_one() {
         let h = Host::new();
         std::fs::write(h.usr().join("srv-data.mount"), "[Mount]\n").unwrap();
         std::os::unix::fs::symlink("/dev/null", h.etc().join("srv-data.mount")).unwrap();
-        assert_eq!(h.dirs().of("/srv/data"), None);
-    }
-
-    #[test]
-    fn a_unit_in_an_earlier_directory_is_not_unmasked_by_a_later_mask() {
-        let h = Host::new();
-        std::fs::write(h.etc().join("srv-data.mount"), "[Mount]\n").unwrap();
-        std::os::unix::fs::symlink("/dev/null", h.usr().join("srv-data.mount")).unwrap();
+        assert_eq!(h.dirs().of("/srv/data").as_deref(), Some("srv-data.mount"));
+        std::fs::remove_file(h.etc().join("srv-data.mount")).unwrap();
         assert_eq!(h.dirs().of("/srv/data").as_deref(), Some("srv-data.mount"));
     }
 
+    /// A directory that can be opened but not searched answers `EACCES` to an
+    /// `fstatat` of any name in it: the unit may be there, so it counts.
     #[test]
-    fn an_unmasked_unit_is_still_found_beside_a_mask_of_another() {
+    fn an_entry_that_cannot_be_stat_ed_counts_as_a_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            crate::test_require::skip_needs_root("root searches any directory");
+            return;
+        }
         let h = Host::new();
-        std::fs::write(h.usr().join("srv-data.mount"), "[Mount]\n").unwrap();
-        std::os::unix::fs::symlink("/dev/null", h.etc().join("srv-other.mount")).unwrap();
         let dirs = h.dirs();
-        assert_eq!(dirs.of("/srv/data").as_deref(), Some("srv-data.mount"));
-        assert_eq!(dirs.of("/srv/other"), None);
+        std::fs::set_permissions(h.etc(), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let found = dirs.of("/srv/data");
+        std::fs::set_permissions(h.etc(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found.as_deref(), Some("srv-data.mount"));
     }
 
     // ---- symlinked unit directories, within a fake host root ----
@@ -522,15 +483,5 @@ mod tests {
         );
         assert_eq!(dirs.of("/srv/real").as_deref(), Some("srv-real.mount"));
         assert_eq!(dirs.of("/srv/linked").as_deref(), Some("srv-linked.mount"));
-    }
-
-    /// A mask in a followed directory is honoured like one in a real one.
-    #[test]
-    fn a_mask_in_a_linked_directory_holds() {
-        let f = Fake::new();
-        let units = f.dir("etc/static/systemd/system");
-        std::os::unix::fs::symlink("/dev/null", units.join("srv-data.mount")).unwrap();
-        f.link("etc/systemd/system", "../static/systemd/system");
-        assert_eq!(f.dirs().of("/srv/data"), None);
     }
 }

@@ -3566,8 +3566,9 @@ impl HomelabServer {
                        (each with the systemd mount unit declared for it, if any), \
                        mount-holding processes, and the `blockers` that would refuse the \
                        destroy (a systemd mount unit that holds a mount among them: remove \
-                       what declares it, or stop and mask the unit, then rebuild or reload \
-                       systemd). NFS client state is not reported and is not a blocker: the \
+                       the fileSystems/disko entry, fstab line or unit file, then rebuild or \
+                       reload systemd, and retry; stopping or masking the unit does not clear \
+                       it, it may still be active and hold the mount). NFS client state is not reported and is not a blocker: the \
                        destroy releases it itself. Nothing is changed. On a btrfs node name \
                        the subvolume by its absolute path (`/srv/data/web`): the report has \
                        `backend: btrfs`, the subvolume id and uuid, its `.snapshots`, whether \
@@ -26754,8 +26755,9 @@ nodes:
             let entry = hlctrl_core::changelog::lifecycle_entry(&journal, None, None);
             let text = format!(
                 "---\ndate: \"2026-06-06\"\nsummary: \"{}\"\nnodes: [\"nodeA\"]\n\
-                 tags: [\"project\"]\nissues: []\n---\n\n# {}\n\n{}\n",
+                 tags: [\"project\", \"{}\"]\nissues: []\n---\n\n# {}\n\n{}\n",
                 entry.summary,
+                entry.tags[1],
                 entry.summary,
                 entry.body.unwrap_or_default()
             );

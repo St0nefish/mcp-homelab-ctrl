@@ -3715,9 +3715,10 @@ or state rows reach the caller.
     `/run/systemd/system`, `/run/systemd/generator`,
     `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`,
     `/lib/systemd/system`, `/run/systemd/generator.late`) (a file or a
-    symlink; the first directory in that order that has the name decides, and
-    a masked unit, a symlink to `/dev/null` or an empty file, is not reported
-    and hides the name from the later directories; a search directory that is
+    symlink, a masked unit, a symlink to `/dev/null` or an empty file, too:
+    masking does not stop a unit that is active; an entry whose presence
+    cannot be established, an `fstatat` error other than "not found", counts as
+    present; a search directory that is
     a symlink, or lies behind one, is followed within the host's `/` (NixOS
     links `/etc/systemd/system` into `/etc/static`); it does not ask systemd
     whether the unit is loaded or active).
@@ -3783,7 +3784,7 @@ or state rows reach the caller.
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand, with no systemd mount unit (one with a unit is a `systemd_mount_unit`). ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (the `fileSystems`/disko entry, fstab line or unit file), or stop and mask the unit (`systemctl stop` then `systemctl mask`), then rebuild or reload systemd, and run again. A masked unit (a symlink to `/dev/null`, or an empty file) holds nothing and is not reported. |
+  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove the `fileSystems`/disko entry, fstab line or unit file, then rebuild or reload systemd, and run again; stopping or masking the unit does not clear it (it may still be active and hold the mount), and a masked unit (a symlink to `/dev/null`, or an empty file) is reported like any other. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
@@ -3958,7 +3959,9 @@ Read the changelog: list entries, or with `id` show one.
 - **By run id.** An `id` that is exactly a run id (`lc-YYYYMMDD-HHMMSS-xxxx`:
   digits and lowercase hex in that shape, nothing else) finds the entry the
   lifecycle call with that `run_id` wrote (§Project lifecycle tools, *Changelog*),
-  by the first line of its body, whatever its filename; for a client that lost
+  by the first line of its body and the lifecycle tags (`project` and the
+  op's) that the call's entry carries, whatever its filename (an entry added
+  by hand with the same first line is not that entry); for a client that lost
   the response to a call, this is how to read what the run did. One entry is
   returned; several entries with the id are `ambiguous` (+`candidates`); none
   falls through to the filename lookup, so an id no entry holds is `not_found`.
@@ -8009,9 +8012,11 @@ lifecycle tool whose plan fires none runs unasked; an `always` one
 holds, readably, the step table, the error of each step that failed or went on
 without one (its code and message), the warnings, what was removed and what
 was kept, the baseline history outcome when the call has one, and what is left
-for the owner. Node-supplied text is one line with control characters shown as
-escapes, a message is cut at a few hundred characters with a `[truncated]`
-marker, and a section lists a bounded number of lines (the rest counted). The
+for the owner (each item with its reason and, when a failure left it, the
+error's code and message). Node- and caller-supplied text is one line in an
+inline code span, with control characters shown as escapes; the escaped text is
+cut at a few hundred characters with a `[truncated]` marker, and a section lists
+a bounded number of lines (the rest counted). The
 run id finds the entry afterwards (`homelab_changelog_list` with `id`,
 `hlctrl changelog show`): the way to read what a run did after the connection
 dropped. A call that wrote no entry has none to find: `changelog: false`, the

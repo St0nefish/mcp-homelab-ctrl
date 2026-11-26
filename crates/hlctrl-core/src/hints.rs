@@ -410,8 +410,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "lifecycle:destroy_blocked" => h(
             "lifecycle",
-            "Clear each blocker in `data.blockers` (`release_holds` covers a hold; for a mount \
-             unit, remove its declaration or stop and mask it), then retry.",
+            "Clear each blocker in `data.blockers` (`release_holds` covers a hold); for a mount \
+             unit remove its declaration, since masking or stopping it does not clear it.",
         ),
         "lifecycle:no_common_snapshot" => h(
             "lifecycle",

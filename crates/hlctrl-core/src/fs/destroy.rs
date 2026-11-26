@@ -307,10 +307,10 @@ pub enum Blocker {
     /// NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file).
     /// The unit holds the mount: systemd mounts the dataset again, and while
     /// the unit is active `zfs unmount` of it is refused busy. Remove what
-    /// declares the unit (the entry, fstab line or unit file), or stop and
-    /// mask it (a masked unit, a symlink to `/dev/null`, holds nothing), then
-    /// rebuild or reload systemd, and run again. Never remediable by a
-    /// destroy option.
+    /// declares the unit (the entry, fstab line or unit file), then rebuild
+    /// or reload systemd, and run again. Stopping or masking the unit does
+    /// not clear it (it may still be active and hold the mount, and a masked
+    /// unit file is still reported). Never remediable by a destroy option.
     SystemdMountUnit {
         dataset: String,
         mount_point: String,
@@ -421,9 +421,9 @@ impl fmt::Display for Blocker {
             } => write!(
                 f,
                 "{dataset} at {mount_point} has the systemd mount unit {unit} declared for it, \
-                 which holds the mount: remove the fileSystems/disko entry (or the fstab line \
-                 or unit file) that declares it, or stop and mask the unit, then rebuild or \
-                 reload systemd and retry"
+                 which holds the mount: remove the fileSystems/disko entry, fstab line or unit \
+                 file, then rebuild or reload systemd, and retry; stopping or masking the unit \
+                 does not clear it (it may still be active and hold the mount)"
             ),
             Blocker::ContainerHolder {
                 container,

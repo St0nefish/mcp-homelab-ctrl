@@ -2325,7 +2325,7 @@ fn proc_mounts_reports_the_systemd_unit_of_a_mount_point() {
 
 /// NixOS makes the unit directory itself a symlink (into `/etc/static`) and
 /// its unit files symlinks into the store: both are followed, and a masked
-/// unit in it holds nothing.
+/// unit in it is found like any other.
 #[test]
 fn proc_mounts_follows_a_symlinked_unit_directory() {
     let Some(fx) = Fx::new(vec![]) else {
@@ -2353,7 +2353,7 @@ fn proc_mounts_follows_a_symlinked_unit_directory() {
     assert_eq!(m[0]["mount_point"], "/tank/data-a");
     assert_eq!(m[0]["unit"], "tank-data\\x2da.mount");
     assert!(m[1].get("unit").is_none(), "{m}");
-    assert!(m[2].get("unit").is_none(), "{m}");
+    assert_eq!(m[2]["unit"], "tank-masked.mount");
 }
 
 /// A fake pid: its namespace file (a hardlink to `ns_of`'s, or new), and
