@@ -261,42 +261,33 @@ impl HomelabServer {
     /// The project `call` locates, when it exists: `Ok(None)` when no project
     /// of that exact name exists on the call's `node` (and a node is named);
     /// every other failure of the lookup is its error. Asks nobody.
+    ///
+    /// With a `node` the project is taken by its label there
+    /// ([`HomelabServer::exact_project_target`]): another project's service,
+    /// container or image carrying the name neither makes a gone project
+    /// exist nor makes the lookup ambiguous or resolve to that other project.
+    /// A principal whose rules cannot cover the node is refused before the
+    /// node is asked, and a node that cannot be asked is its error, never
+    /// "gone". Without a node the locator resolves as for every project tool.
     async fn located_project(
         &self,
         principal: &Principal,
         op: &'static str,
         call: Call<'_>,
     ) -> Result<Option<hlctrl_core::types::ServiceMatch>, HlError> {
-        // The probe matches the project label exactly: another project's
-        // service, container or image carrying the name does not make a gone
-        // project exist. A node that cannot be asked is its error, never
-        // "gone" ([`discovery::locate_project_exact`]).
         if let Some(node) = call.node {
-            let inv = self.load_inventory().await?;
-            let exact = hlctrl_core::discovery::locate_project_exact(
-                self.runner.as_ref(),
-                &inv,
-                &self.cfg,
-                call.locator,
-                node,
-            )
-            .await?;
-            if exact.is_none() {
-                return Ok(None);
-            }
+            return Ok(self
+                .exact_project_target(principal, op, call.locator, node)
+                .await?
+                .map(|auth| auth.project().clone()));
         }
-        let found = crate::approval::deferring(async {
+        crate::approval::deferring(async {
             let (_inv, auth) = self
                 .project_target(principal, op, call.locator, call.node)
                 .await?;
-            Ok::<_, HlError>(auth.project().clone())
+            Ok::<_, HlError>(Some(auth.project().clone()))
         })
-        .await;
-        match found {
-            Ok(m) => Ok(Some(m)),
-            Err(HlError::NotFound { .. }) if call.node.is_some() => Ok(None),
-            Err(e) => Err(e),
-        }
+        .await
     }
 
     /// Forget the whole baseline record of the project named `call.locator`

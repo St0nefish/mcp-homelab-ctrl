@@ -97,15 +97,17 @@ pub fn history_line(h: &Value) -> String {
 /// differently from a change: `unchanged` means the state repo held no file
 /// (not that it already holds the record), and a `pending` one is not
 /// finished by `hlctrl state sync-baselines` (a reconcile keeps the file of a
-/// project the node does not define) but by repeating the forget.
+/// project the node does not define) but by repeating the forget, which the
+/// line words as applying once the project no longer exists on the node (for
+/// a project that still exists the same command refuses without an item).
 pub fn removal_history_line(h: &Value, project: &str, node: &str) -> String {
     let field = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("");
     match field("status") {
         "removed" => format!("history: removed {}", field("path")),
         "unchanged" => "history: no baseline file in the state repo".to_string(),
         "pending" => format!(
-            "history: PENDING ({}): {}; `hlctrl compose-baseline-remove {project} --node {node}` \
-             finishes the removal",
+            "history: PENDING ({}): {}; once the project is gone from the node, `hlctrl \
+             compose-baseline-remove {project} --node {node}` finishes the removal",
             field("kind"),
             field("reason")
         ),
@@ -465,7 +467,10 @@ mod tests {
             "{pending}"
         );
         assert!(
-            pending.contains("`hlctrl compose-baseline-remove oldproj --node box4`"),
+            pending.contains(
+                "once the project is gone from the node, `hlctrl compose-baseline-remove \
+                 oldproj --node box4`"
+            ),
             "{pending}"
         );
         assert!(!pending.contains("sync-baselines"), "{pending}");

@@ -820,9 +820,18 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                 .step("destroy")
                 .is_some_and(|s| s.status == super::StepStatus::Done);
         if stopped_after_destroy {
+            // The step that stopped the run: its structured error is the
+            // item's, so a caller reading `left_for_you` need not match the
+            // failed step by hand.
+            let stopped_by = run
+                .journal()
+                .steps
+                .iter()
+                .find(|s| s.status == super::StepStatus::Failed)
+                .and_then(|s| s.error.clone());
             not_removed = Some((
                 "the teardown stopped after the storage was destroyed".to_string(),
-                None,
+                stopped_by,
             ));
         }
         if let Some((why, error)) = not_removed {

@@ -3714,8 +3714,11 @@ or state rows reach the caller.
     `/run/systemd/generator.early`, `/etc/systemd/system`,
     `/run/systemd/system`, `/run/systemd/generator`,
     `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`,
-    `/run/systemd/generator.late`) (a file or a
-    symlink; it does not ask systemd whether the unit is loaded or active).
+    `/lib/systemd/system`, `/run/systemd/generator.late`) (a file or a
+    symlink; the first directory in that order that has the name decides, and
+    a masked unit, a symlink to `/dev/null` or an empty file, is not reported
+    and hides the name from the later directories; it does not ask systemd
+    whether the unit is loaded or active).
   - `holders` — from `proc.mount_holders`, folded to one entry per mount
     namespace: each namespace other than the host's that mounts the hierarchy,
     and each namespace a process holding a reference to it runs in. `class` is
@@ -3778,7 +3781,7 @@ or state rows reach the caller.
   | `clone` | `snapshot`, `clone` | A snapshot in the hierarchy has a clone outside it (`-R` is never emitted). `clone` reads `(hidden by the guard)` when the guard hides that dataset. |
   | `legacy_mount` | `dataset` | A mounted filesystem has `mountpoint=legacy`, which `zfs unmount` refuses. Unmount it with `umount(8)`. |
   | `host_mount` | `source`, `mount_point` | A ZFS mount of the hierarchy in the host's mount namespace that `zfs unmount` of the dataset would not remove: a second (bind) mount of a dataset, or a snapshot mounted by hand, with no systemd mount unit (one with a unit is a `systemd_mount_unit`). ZFS's own `.zfs/snapshot` automounts are not counted. Unmount it with `umount(8)`. |
-  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (the `fileSystems`/disko entry, fstab line or unit file), rebuild or reload systemd, and run again. Masking or stopping the unit does not clear it: a masked unit is a symlink to `/dev/null`, which still counts as a unit file. |
+  | `systemd_mount_unit` | `dataset`, `mount_point`, `unit` | A systemd mount unit is declared for a mount point of the hierarchy (`mounts[].unit`): a NixOS `fileSystems` or disko entry, an `/etc/fstab` line, a unit file. The unit holds the mount: while it is active, `zfs unmount` of it is refused busy. It is reported for a dataset's own mount as well as for a stray one, and again if the re-check after the unmount finds the mount still there. Never cleared by a remediation: remove what declares the unit (the `fileSystems`/disko entry, fstab line or unit file), or stop and mask the unit (`systemctl stop` then `systemctl mask`), then rebuild or reload systemd, and run again. A masked unit (a symlink to `/dev/null`, or an empty file) holds nothing and is not reported. |
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
@@ -5390,7 +5393,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   of the item form do not apply. A project exists only when a project of
   exactly that name (the compose project label) is on `node`: another
   project's service, container or image that carries the name does not keep it
-  alive, and never makes it ambiguous. A `node` that cannot be reached is
+  alive, and never makes it ambiguous; the refusal for an item-less call on a
+  project that exists names that project. An OAuth client restricted by
+  `principals` whose rules list the op on no such `node` is refused
+  (`forbidden_by_grant`) before the node is asked, and a project outside its
+  rules is refused as for every project tool. A `node` that cannot be reached is
   `unreachable`, never "gone". The result is `{ "node", "project", "removed", "changelog",
   "history" }`: `removed` is false when the node held no record (a repeat), `history`
   is `removed`, `unchanged` or `pending` as below. A grant never reaches it
@@ -8636,7 +8643,8 @@ failure's error body as `detail.error`) and the record is
 `left_for_you` (`baseline`, with the same body as `error`), to remove with the item-less
 `homelab_compose_baseline_remove`. A teardown that stops at a failed step after
 `destroy` (the `sanoid` or `destroy_replica` step) cannot be repeated, since the
-project is gone, so its journal names the record in `left_for_you` the same way. A teardown the core runs for a
+project is gone, so its journal names the record in `left_for_you` the same way,
+with the failed step's error body as `error`. A teardown the core runs for a
 tenant caller (no tool or grant reaches it) plans no `baseline` step and leaves
 the record in `left_for_you`: an admin-set baseline is the owner's to drop.
 **Returns** the journal, and, when the `baseline` step was done, `history`:

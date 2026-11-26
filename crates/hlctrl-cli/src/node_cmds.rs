@@ -6373,6 +6373,39 @@ mod tests {
         assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
     }
 
+    /// The project `web` exists on `--node` and `myapp` has a service named
+    /// `web`: `compose-baseline-remove web` without an item refuses naming the
+    /// project `web` (the project label is matched, so it is neither
+    /// ambiguous nor `myapp`), and forgets nothing.
+    #[tokio::test]
+    async fn compose_baseline_remove_without_an_item_names_the_project_it_found() {
+        use hlctrl_core::priv_client::proto::docker_ops::PsFilter;
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|p| {
+            let mut web_project = myapp_row("web-api-1", "running");
+            web_project.project = Some("web".into());
+            web_project.service = Some("api".into());
+            let mut myapp_web = myapp_row("myapp-web-1", "running");
+            myapp_web.service = Some("web".into());
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "web" => vec![myapp_web],
+                PsFilter::Project(s) if s.as_str() == "web" => vec![web_project],
+                _ => vec![],
+            })
+        });
+        h.with_baseline_forget();
+        let e = run_cmd(
+            &h,
+            &["compose-baseline-remove", "web", "--node", "box4"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("project web exists on box4"), "{msg}");
+        assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+    }
+
     /// A `--node` that cannot be reached is `unreachable`, never "the project
     /// is gone": no record is forgotten on a guess.
     #[tokio::test]

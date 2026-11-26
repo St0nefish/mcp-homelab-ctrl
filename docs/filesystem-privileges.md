@@ -397,10 +397,13 @@ NixOS.
   the name systemd derives from the path, in systemd's unit search directories (`/etc/systemd/system.control`,
   `/run/systemd/system.control`, `/run/systemd/transient`, `/run/systemd/generator.early`,
   `/etc/systemd/system`, `/run/systemd/system`, `/run/systemd/generator`,
-  `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system` and
+  `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` and
   `/run/systemd/generator.late`). It
-  `fstatat`s the name (a symlink counts; no unit file is opened or read) beneath the host's `/`,
-  which needs root's read of those directories, and starts no process. A directory that cannot
+  `fstatat`s the name (a symlink counts; no unit file is opened or read, only a symlink's own
+  text is read to tell a mask from an alias) beneath the host's `/`, and the first directory in
+  that order that has the name decides: a masked unit (a symlink to `/dev/null`, or an empty
+  file) is not reported and hides the name from the later directories. It needs root's read
+  of those directories and starts no process. A directory that cannot
   be opened, or is itself a symlink, is skipped: the lookup is best effort and never fails
   `proc.mounts`.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and

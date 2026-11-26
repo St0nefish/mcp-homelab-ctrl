@@ -369,11 +369,15 @@ async fn a_teardown_that_stops_after_destroy_leaves_the_baseline_record_named() 
     assert_eq!(j.step("sanoid").unwrap().status, Failed, "{}", j.render());
     assert_eq!(j.step("baseline").unwrap().status, NotRun, "{}", j.render());
     assert!(t.lab.st().baseline_forgotten.is_empty());
-    assert!(
-        j.left_for_you.iter().any(|l| l.kind == "baseline"),
-        "{}",
-        j.render()
-    );
+    let left = j
+        .left_for_you
+        .iter()
+        .find(|l| l.kind == "baseline")
+        .unwrap_or_else(|| panic!("{}", j.render()));
+    // The item carries the structured error of the step that stopped the run.
+    let stopped_by = j.step("sanoid").unwrap().error.clone();
+    assert!(stopped_by.is_some(), "{}", j.render());
+    assert_eq!(left.error, stopped_by, "{}", j.render());
 }
 
 /// A project compose does not render still has its reverse-proxy route

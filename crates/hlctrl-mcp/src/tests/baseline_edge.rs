@@ -1146,3 +1146,69 @@ async fn forgetting_a_record_removes_its_copy_from_git() {
         "{msg}"
     );
 }
+
+/// The project `web` exists on `nodeA` and `myapp` has a service named `web`:
+/// the locator `web` is ambiguous as a fuzzy name, but the item-less remove
+/// takes the project label, so it refuses naming the project `web` (not an
+/// ambiguity, not `myapp`).
+#[tokio::test]
+async fn an_itemless_remove_of_an_existing_project_named_like_a_service_names_the_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_inventory(
+        dir.path(),
+        &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+    );
+    let h = compose_helper(vec![compose_row("myapp", "web"), compose_row("web", "api")]);
+    h.with_baseline_forget();
+    let server = test_server(dir.path(), Arc::new(h.clone()));
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "web", "node": "nodeA"}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    let message = out.0["message"].as_str().unwrap_or_default();
+    assert!(message.contains("project web exists on nodeA"), "{message}");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+}
+
+/// An OAuth operator restricted by `principals` is refused by its rules
+/// before the node is asked: no helper call is made, whether the rules list
+/// the op on another node or the client is no longer listed.
+#[tokio::test]
+async fn a_restricted_operator_is_refused_before_the_node_is_asked() {
+    let (_d, server, h) = compose_server_fixture();
+    only_myapp_exists(&h);
+    h.with_baseline_forget();
+    let operator = Principal::Operator {
+        credential: principal::OperatorCredential::OAuth,
+        sub: Some("me".into()),
+        client_id: Some("dbm".into()),
+    };
+    let elsewhere: grants::GrantSpec = serde_json::from_value(json!({"allow": [{
+        "ops": ["compose.baseline"],
+        "target": {"type": "project", "node": "nodeZ", "project": "myapp"}}]}))
+    .unwrap();
+    let limits = [
+        principal::ClientLimit::Rules(Arc::new(elsewhere)),
+        principal::ClientLimit::Nothing,
+    ];
+    for limit in limits {
+        let before = h.calls().len();
+        let Json(out) = principal::scope_client_limit(
+            Some(limit),
+            principal::scope(
+                operator.clone(),
+                server.homelab_compose_baseline_remove(args(json!({
+                    "service": "oldproj", "node": "nodeA"}))),
+            ),
+        )
+        .await;
+        assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        assert_eq!(h.calls().len(), before, "the node was asked");
+    }
+    assert!(h.calls_of(Method::ComposeBaselineForget).is_empty());
+}
