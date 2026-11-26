@@ -13,9 +13,10 @@
 //! syntax error is never an empty document). What the walk found before the
 //! error still counts.
 
-use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span, Tag};
+use serde_saphyr::granit_parser::{Event, Options, Parser, ScalarStyle, Span, Tag};
 
 use super::Error;
+use crate::yaml_guard::AnchorAt;
 
 /// What the pre-pass refuses, beyond reading the document's shape.
 #[derive(Clone, Copy, Debug, Default)]
@@ -265,6 +266,39 @@ pub fn leading_zero_ints(text: &str) -> Result<(), Error> {
         },
     )
     .map(drop)
+}
+
+/// The first anchor or alias the parser sees in `text`, in document order.
+///
+/// This walk is the parser's events, not the text: an anchor is a `&name`
+/// that defines one on a node, an alias a `*name` that uses one (an alias of
+/// an anchor never defined counts too). A `*` or `&` in a comment, a quoted
+/// string or the middle of a plain scalar (`*/6 * * *`, `groups[*]`, `a && b`)
+/// is data and is not found. A merge key `<<: *base` is found at its alias.
+///
+/// A syntax error ends the walk quietly: an anchor or alias before it is
+/// still found, otherwise the result is `None` and the parse that follows
+/// reports the error.
+#[must_use]
+pub fn anchor_or_alias(text: &str) -> Option<AnchorAt> {
+    let mut options = Options::default();
+    options.emit_anchor_events = true;
+    options.emit_unresolved_aliases = true;
+    for item in Parser::new_from_str_with_options(text, options) {
+        let Ok((event, span)) = item else { return None };
+        let mark = match event {
+            Event::Anchor(..) => '&',
+            Event::Alias(_) | Event::UnresolvedAlias(_) => '*',
+            _ => continue,
+        };
+        let (line, column) = position(&span, false);
+        return Some(AnchorAt {
+            line: line as usize,
+            column: column as usize,
+            mark,
+        });
+    }
+    None
 }
 
 /// The first key repeated in a mapping of `text` once every scalar key is
@@ -758,6 +792,55 @@ fn is_int_out_of_range(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchors_and_aliases_are_found_by_events_with_their_position() {
+        let at = |t: &str| anchor_or_alias(t).map(|a| (a.line, a.column, a.mark));
+        assert_eq!(at("a: &x 1\nb: *x\n"), Some((1, 4, '&')));
+        assert_eq!(at("a: 1\nb: &y 2\nc: *y\n"), Some((2, 4, '&')));
+        assert_eq!(at("x: &d [1]\ny: *d\n"), Some((1, 4, '&')));
+        assert_eq!(at("x: &d {a: 1}\n"), Some((1, 4, '&')));
+        assert_eq!(at("- &x 1\n- *x\n"), Some((1, 3, '&')));
+        assert_eq!(at("[ &x 1, *x ]"), Some((1, 3, '&')));
+        assert_eq!(at("base: &b {a: 1}\nm:\n  <<: *b\n"), Some((1, 7, '&')));
+        // an anchor on a key
+        assert_eq!(at("&k a: 1\n"), Some((1, 1, '&')));
+        // an alias as a merge key's value
+        assert_eq!(at("m:\n  <<: *b\n"), Some((2, 7, '*')));
+    }
+
+    #[test]
+    fn the_characters_in_comments_scalars_and_strings_are_not_anchors_or_aliases() {
+        for ok in [
+            "# the *arr stack and &friends\na: 1\n",
+            "a: 1 # *x &y\n",
+            "a: \"*x &y\"\n",
+            "a: '*x &y'\n",
+            "env:\n  - SPEEDTEST_SCHEDULE=0 */6 * * *\n",
+            "env:\n  - GF_ROLE=contains(groups[*], 'admins') && 'Admin' || 'Viewer'\n",
+            "a: x && y\n",
+            "a: x &y\n",
+            "a: x *y\n",
+            "a: |\n  *x &y\n  */6 * * *\n",
+            "a: >\n  *x &y\n",
+            "p: /**/x\n",
+            "a&b: a*b\n",
+            "a: [x*, y&]\n",
+        ] {
+            assert_eq!(anchor_or_alias(ok), None, "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_of_an_unknown_anchor_is_an_alias_and_a_syntax_error_alone_is_none() {
+        assert_eq!(
+            anchor_or_alias("a: *nope\n").map(|a| (a.line, a.column, a.mark)),
+            Some((1, 4, '*'))
+        );
+        assert_eq!(anchor_or_alias("a: [\n"), None);
+        assert_eq!(anchor_or_alias("a: \"x\n"), None);
+        assert_eq!(anchor_or_alias(""), None);
+    }
 
     #[test]
     fn duplicate_keys_by_text() {

@@ -3220,7 +3220,8 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   of the block they belong to, with the file's own indentation and line
   endings, so comments and layout stay as they were. Refused as
   `invalid_input` ("edit it by hand"): flow style (`{...}`, `[...]`) where
-  the edit goes, anchors or aliases, several documents, tab indentation, and
+  the edit goes, anchors or aliases (as the parser reads the file: a `*` or
+  `&` in a comment or a scalar is data), several documents, tab indentation, and
   any result that, parsed, is not exactly the original plus the additions, or
   that adds, drops or moves a custom tag (`!reset`, `!override`: the parsed
   value does not hold tags, so they are compared on the text). An edit that
@@ -7973,11 +7974,15 @@ the top-level `networks`, `net-rp-<slug>` with `name` and `internal: true`
 (the key order and `driver` of an existing `net-rp-*` declaration copied),
 and the network added to traefik's service (`- net-rp-<slug>` in list
 form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
-comment above the declaration kept with a warning. Anchors, flow style at
-the edit point, several documents and tabs are `invalid_input` ("edit by
-hand"); the result must parse to exactly the original plus or minus the
-two, and keep every custom tag (`!reset`, `!override`) where it was, or
-nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+comment above the declaration kept with a warning. Anchors and aliases (as
+the parser reads the file: a `*` or `&` in a comment or inside a scalar, as
+in `*/6 * * *`, `groups[*]` or `&&`, is data), flow style at the edit point,
+several documents and tabs are `invalid_input` ("edit by hand"), but only
+when there is an edit to make: a `remove` of a network the file never
+declares (or an `add` of one already declared and attached) leaves the file
+as it is, whatever it holds. The result must parse to exactly the original
+plus or minus the two, and keep every custom tag (`!reset`, `!override`)
+where it was, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
 a docker network of that name traefik does not declare, or another
 project's compose joining it. The compose standards run on the file before
 and after: an error finding the edit would add is `invalid_input`.
@@ -8179,7 +8184,7 @@ directory holding anything else, or of another kind
 (`lifecycle:data_exists`); a seeded file that exists with other content
 (`lifecycle:file_differs`); a joined network declared nowhere
 (`lifecycle:unknown_network`); a compose file the textual editor does not
-handle (flow style or anchors at the edit point, tabs, several documents, an edit
+handle (flow style or anchors or aliases as the parser reads the file, so a `*` or `&` in a comment or scalar is no refusal, tabs, several documents, an edit
 that would add, drop or move a custom tag such as `!reset` or `!override`:
 `lifecycle:edit_by_hand`). For a **tenant**: what its role may not run
 (`bind_denied`, as for `homelab_compose` `up`), an error finding of the
@@ -8274,7 +8279,8 @@ that stopped part-way.
 (`invalid_input`); a value the tool would not create with — a digest, a pinned
 tag with no `pin_reason`, a bad name, limit or healthcheck (`invalid_input`); a
 compose file or a service the textual editor does not handle (flow style,
-anchors, tabs, several documents, a healthcheck holding more than a `test` and
+anchors or aliases as the parser reads the file, so a `*` or `&` in a comment
+or scalar is no refusal, tabs, several documents, a healthcheck holding more than a `test` and
 an `interval`, a section it cannot read back entry by entry, a service two files
 define, an edit that would add, drop or move a custom tag such as `!reset` or
 `!override`: `denied`, `lifecycle:edit_by_hand`); a plan that is not the one the
@@ -8459,7 +8465,9 @@ rule `lifecycle:last_service`: use `homelab_project_teardown`); a service other
 services `depends_on`, take the network of (`network_mode: service:...`)
 or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
 `data.dependents`); a compose file the textual editor does not handle
-(flow style at an edited key, anchors, tabs, several documents, an
+(flow style at an edited key, anchors or aliases as the parser reads the file
+(a `*` or `&` in a comment or scalar, as in `*/6 * * *` or `groups[*]`, is
+data), tabs, several documents, an
 `include` not one plain path per line, a file to edit outside the project
 directory, an edit that would add, drop or move a custom tag such as `!reset`
 or `!override`: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
@@ -8528,7 +8536,9 @@ use the CLI).
 project still present, `docker.network_remove`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in
-one `edit` and one `up`, then each removed (`network_remove`, and
+one `edit` and one `up` (a traefik compose that never declared the network
+is not edited, and holding anchors or aliases does not matter then), then
+each removed (`network_remove`, and
 `network_remove:<network>` for each one after the first); one another
 project joins is left for you (`rp_network`). Its networks are the ones its
 compose files join as `external` (when compose cannot render the project,

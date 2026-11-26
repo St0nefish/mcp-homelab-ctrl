@@ -4632,7 +4632,8 @@ impl HomelabServer {
                        its environment. The secret must exist (set it first with \
                        homelab_secret_set, _generate or _copy). Already wired: nothing is \
                        written (`changed: false`). Refused (`invalid_input`, edit by hand) for \
-                       flow style, anchors, several documents, a variable also set directly, \
+                       flow style, real anchors or aliases (a `*` or `&` in a comment or \
+                       scalar is data), several documents, a variable also set directly, \
                        or an edit that would change anything else; the project is rendered \
                        before and after and the edit may add no compose item. Written as \
                        homelab_file_edit writes: project lock, `pre-` snapshot, \
@@ -7243,7 +7244,8 @@ impl HomelabServer {
                        the project has (`denied`, rule `lifecycle:service_exists`), a data \
                        directory holding other files (`lifecycle:data_exists`), a network \
                        nobody declares (`lifecycle:unknown_network`), a compose file in flow \
-                       style, with anchors or tabs (`lifecycle:edit_by_hand`), and for a \
+                       style, with real anchors or aliases or tabs (`lifecycle:edit_by_hand`; \
+                       a `*` or `&` in a comment or scalar is data), and for a \
                        grant an error finding of the compose standards (an operator is \
                        warned) or anything its role may not run (`bind_denied`). Asks the \
                        owner once, listing every step, only when the service adds compose \
@@ -7389,7 +7391,8 @@ impl HomelabServer {
                        environment, label, command and healthcheck values literal (each `$` \
                        written `$$`). Refused before anything runs: no such service \
                        (`not_found`), no change asked (`invalid_input`), a compose file or a \
-                       service the textual edit does not handle (flow style, anchors, tabs, a \
+                       service the textual edit does not handle (flow style, real anchors or \
+                       aliases, tabs, a \
                        healthcheck holding more than a test and an interval, a service two \
                        files define: `lifecycle:edit_by_hand`), and for a grant an error \
                        finding of the compose standards (`denied`, rule `standards`) or \

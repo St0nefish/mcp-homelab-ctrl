@@ -373,7 +373,7 @@ name, judged here.
     without `_FILE`, e.g. `POSTGRES_PASSWORD`). Use it when the image reads `*_FILE`.
   - `env_file` `NAME.env`: `env_file: ./secrets/NAME.env`, when it does not.
   - The secret must exist first (`not_found` otherwise). A second call changes nothing
-    (`changed: false`). Flow style, anchors, several documents, a variable the service
+    (`changed: false`). Flow style, anchors or aliases, several documents, a variable the service
     also sets directly, an edit that would add, drop or move a `!reset` or `!override`
     tag, or an edit that would change anything else is `invalid_input`:
     edit the file by hand then. It writes like `homelab_file_edit` (lock, `pre-`
@@ -702,7 +702,11 @@ name, judged here.
   string would read as another type (`"on"`, `"0644"`, `"1:30"`), no comments, and no
   `!reset` or `!override` tag shown. An edit that would add, drop or move such a tag is
   refused (`lifecycle:edit_by_hand`; `invalid_input` for `homelab_secret_wire`): make it
-  with `homelab_file_edit`. This applies to every caller.
+  with `homelab_file_edit`. So is a compose file that defines or uses a real YAML anchor
+  or alias, as the parser reads it: a `*` or `&` in a comment or inside a scalar (a cron
+  line `0 */6 * * *`, `groups[*]`, `&&`) is data and is no refusal. The reverse-proxy
+  edit of a traefik compose file (`homelab_project_route`, and the teardown steps that
+  use it) checks this only when it has an edit to make. This applies to every caller.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
 - A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
   moved there as a write would; failing content is `validation_failed` and is not moved.
@@ -1334,7 +1338,7 @@ than by hand: each is one call that plans every step first and then runs them in
   node (the result says so). Pick `dataset` for data that needs its own snapshots,
   quota or properties, such as a database; `dir` for the rest. `files` seeds the
   directory. The file's comments and other services are kept; a file in flow style or
-  with anchors, or an edit that would add, drop or move a `!reset` or `!override` tag, is
+  with real anchors or aliases (a `*` or `&` in a comment or scalar is no anchor), or an edit that would add, drop or move a `!reset` or `!override` tag, is
   refused (`lifecycle:edit_by_hand`): edit it with the file tools. The
   same call again finishes a run that stopped; another definition under an existing
   name is refused (`lifecycle:service_exists`). `homelab_service_list` shows each

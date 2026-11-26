@@ -3,10 +3,13 @@
 //! it ([`plan_add`]), or take both away ([`plan_remove`]).
 //!
 //! The edit is textual ([`crate::files::yaml_edit`]): every comment and
-//! formatting choice of the file stays. Anchors and aliases, flow style
+//! formatting choice of the file stays. Anchors and aliases (as the parser
+//! sees them: a `*` or `&` in a comment or a scalar is data), flow style
 //! where the edit goes, several documents and tabs are refused ("edit by
-//! hand"). The result must parse to exactly the original plus (or minus)
-//! the declaration and the attachment, or nothing is written.
+//! hand"), but only when there is an edit to make: a file that already has
+//! (or never had) the network is left as it is whatever it holds. The result
+//! must parse to exactly the original plus (or minus) the declaration and the
+//! attachment, or nothing is written.
 
 use hlctrl_priv::yaml::{Mapping, Value};
 
@@ -59,11 +62,20 @@ fn by_hand(why: impl std::fmt::Display) -> HlError {
     }
 }
 
+/// Read `text`. Anchors and aliases are expanded here: the read only decides
+/// whether an edit is needed, and [`refuse_anchors`] runs once one is.
 fn parse(text: &str) -> Result<Value> {
-    if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(text) {
-        return Err(by_hand(at));
-    }
     hlctrl_priv::yaml::value(text).map_err(|e| by_hand(format!("it does not parse ({e})")))
+}
+
+/// Refuse a text that defines or uses an anchor or alias, as the parser sees
+/// them (a `*` or `&` in a comment or a scalar is data). Only an edit that
+/// has to be made calls this: a file left as it is may hold any.
+fn refuse_anchors(text: &str) -> Result<()> {
+    match hlctrl_priv::yaml::scan::anchor_or_alias(text) {
+        Some(at) => Err(by_hand(at)),
+        None => Ok(()),
+    }
 }
 
 /// Whether the top-level `networks` declares `net` (by key or `name:`).
@@ -266,6 +278,7 @@ pub fn plan_add(before: &str, service: &str, slug: &str) -> Result<Option<RpEdit
     if key.is_some() && joined {
         return Ok(None);
     }
+    refuse_anchors(before)?;
     let doc = Doc::new(before);
     check_layout(&doc).map_err(by_hand)?;
     let svc = service_block(&doc, service)?;
@@ -336,10 +349,21 @@ pub fn plan_remove(before: &str, service: &str, slug: &str) -> Result<Option<RpE
     let parsed = parse(before)?;
     let key = declared(&parsed, &net);
     let akey = key.clone().unwrap_or_else(|| net.clone());
-    let joined = attached(&parsed, service, &akey)?;
+    // Nothing declared and no such service: nothing to take out, and the
+    // service is not needed to say so.
+    let has_service = parsed
+        .get("services")
+        .and_then(|s| s.get(service))
+        .is_some();
+    let joined = if key.is_none() && !has_service {
+        false
+    } else {
+        attached(&parsed, service, &akey)?
+    };
     if key.is_none() && !joined {
         return Ok(None);
     }
+    refuse_anchors(before)?;
     let doc = Doc::new(before);
     check_layout(&doc).map_err(by_hand)?;
     let mut changes = Vec::new();
@@ -575,7 +599,7 @@ networks:
     }
 
     #[test]
-    fn anchors_and_aliases_are_refused_before_parsing() {
+    fn anchors_and_aliases_are_refused_when_an_edit_is_needed() {
         for before in [
             "x: &a [n]\nservices:\n  traefik:\n    image: t\n    networks: *a\n",
             "services:\n  traefik: &t\n    image: t\n",
@@ -586,6 +610,56 @@ networks:
                 "{before:?}: {e}"
             );
         }
+        // Declared and attached through an anchored file: removal is an edit.
+        let anchored = "x-t: &t\n  image: t\nservices:\n  traefik:\n    <<: *t\n    networks:\n      - net-rp-x\nnetworks:\n  net-rp-x:\n    name: net-rp-x\n";
+        let e = plan_remove(anchored, "traefik", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("anchor"), "{e}");
+    }
+
+    /// A file that already is as asked is left alone, whatever it holds: an
+    /// anchored traefik compose without the network needs no removal.
+    #[test]
+    fn an_anchored_file_with_nothing_to_edit_is_a_no_op() {
+        let anchored = "x-t: &t\n  image: t\nservices:\n  traefik:\n    <<: *t\n    networks:\n      - net-socket-proxy\nnetworks:\n  net-socket-proxy:\n    name: net-socket-proxy\n";
+        assert_eq!(plan_remove(anchored, "traefik", "x").unwrap(), None);
+        // The service is not needed to say a network was never declared.
+        assert_eq!(plan_remove(anchored, "gone", "x").unwrap(), None);
+        // Declared and attached already: nothing to add.
+        let both = "x-t: &t\n  image: t\nservices:\n  traefik:\n    <<: *t\n    networks:\n      - net-rp-x\nnetworks:\n  net-rp-x:\n    name: net-rp-x\n";
+        assert_eq!(plan_add(both, "traefik", "x").unwrap(), None);
+        // A declared network with a missing service is still an error.
+        assert!(plan_remove(both, "gone", "x").is_err());
+    }
+
+    /// A `*` or `&` that the parser reads as data is no anchor or alias.
+    #[test]
+    fn stars_and_ampersands_in_comments_and_scalars_are_data() {
+        let before = "\
+# the *arr stack & friends
+services:
+  traefik:
+    image: traefik:3   # *latest
+    environment:
+      - SPEEDTEST_SCHEDULE=0 */6 * * *
+      - GF_ROLE=contains(groups[*], 'admins') && 'Admin' || 'Viewer'
+    networks:
+      - net-socket-proxy
+      - net-rp-x
+networks:
+  net-socket-proxy:
+    name: net-socket-proxy
+  net-rp-x:
+    name: net-rp-x
+    internal: true
+";
+        let r = plan_remove(before, "traefik", "x").unwrap().unwrap();
+        assert!(!r.after.contains("net-rp-x"), "{}", r.after);
+        assert!(r.after.contains("SPEEDTEST_SCHEDULE=0 */6 * * *"));
+        assert!(r.after.contains("groups[*]"));
+        let r = plan_add(&r.after, "traefik", "y").unwrap().unwrap();
+        assert!(r.after.contains("net-rp-y"), "{}", r.after);
     }
 
     #[test]

@@ -748,6 +748,48 @@ async fn a_removal_takes_what_only_the_service_used_and_keeps_the_rest() {
     assert!(asked[0].steps.iter().any(|s| s.contains("IRREVERSIBLE")));
 }
 
+/// A `*` or `&` that is data (a cron line, a `groups[*]` expression, `&&`, a
+/// comment) is no anchor or alias: the removal plans and runs over a file
+/// that holds them.
+#[tokio::test]
+async fn stars_and_ampersands_in_env_lines_and_comments_do_not_block_a_removal() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    let path = t.lab.apps().join("media/compose.yaml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cron = "      - SPEEDTEST_SCHEDULE=0 */6 * * *\n";
+    let role = "      - GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH=contains(groups[*], 'admins') && 'Admin' || 'Viewer'\n";
+    let web = text.replace(
+        "    environment:\n      S: ${SHARED_KEY}\n  # the api\n",
+        &format!(
+            "    environment:\n      - S=${{SHARED_KEY}}\n{cron}{role}  # the api *arr & co\n"
+        ),
+    );
+    let both = web.replace(
+        "    environment:\n      TOKEN: ${API_TOKEN}\n      S: ${SHARED_KEY}\n      B: ${PROJECT_BASE_PATH}\n",
+        &format!(
+            "    environment:\n      - TOKEN=${{API_TOKEN}}\n      - S=${{SHARED_KEY}}\n      - B=${{PROJECT_BASE_PATH}}\n{cron}{role}"
+        ),
+    );
+    assert_ne!(both, text);
+    std::fs::write(&path, format!("# the *arr stack\n{both}")).unwrap();
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+        .await
+        .unwrap();
+    assert_eq!(pre.outcome, Outcome::Planned, "{}", pre.render());
+    let mut req = rm("media", "api");
+    req.plan_digest = pre.plan_digest.clone();
+    let j = service::remove(&t.ctx(), req).await.unwrap();
+    assert!(j.steps.iter().all(|s| s.status == Done), "{}", j.render());
+    let after = t.compose_text("media");
+    assert!(after.contains("SPEEDTEST_SCHEDULE=0 */6 * * *"), "{after}");
+    assert!(after.contains("groups[*]"), "{after}");
+    assert!(after.contains("# the *arr stack"), "{after}");
+    let y: hlctrl_priv::yaml::Value = hlctrl_priv::yaml::value(&after).unwrap();
+    assert!(y["services"]["api"].is_null(), "{after}");
+    assert!(y["services"]["web"].is_mapping(), "{after}");
+}
+
 /// A plan that changed since its preflight is refused, nothing done.
 #[tokio::test]
 async fn an_apply_with_a_stale_digest_is_plan_changed() {

@@ -119,7 +119,7 @@ callers (a tenant inside its grant's projects): `env_file: ./secrets/<name>`
 for an env secret, or the service's `secrets: [<name>]`, the top-level
 `secrets.<name>.file` and `<VAR>_FILE: /run/secrets/<name>` for a whole one.
 It is a textual edit of block-style YAML (comments and layout kept; flow
-style, anchors and several documents refused, and an edit that would add, drop or move
+style, anchors and aliases as the parser reads them (a `*` or `&` in a comment or scalar is data) and several documents refused, and an edit that would add, drop or move
 a custom tag such as `!reset` or `!override`), checked by parsing the result
 against the original plus the additions, with the tags compared on the text, by rendering the project before and
 after (no new compose item), and written through the compose-file write

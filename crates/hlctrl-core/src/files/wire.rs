@@ -220,7 +220,7 @@ pub fn plan_wiring(
     compose_service: Option<&str>,
     wiring: &Wiring,
 ) -> Result<WirePlan> {
-    if let Some(at) = hlctrl_priv::yaml_guard::find_anchor_or_alias(before) {
+    if let Some(at) = hlctrl_priv::yaml::scan::anchor_or_alias(before) {
         return Err(by_hand(at));
     }
     let parsed: Value = hlctrl_priv::yaml::value(before)
@@ -1225,6 +1225,18 @@ volumes: {}
         let before = "x-c: &c\n  image: x\nservices:\n  web:\n    <<: *c\n";
         let m = refused(before, None, &env("a.env"));
         assert!(m.contains("edit it by hand"), "{m}");
+    }
+
+    /// A `*` or `&` the parser reads as data is no anchor or alias.
+    #[test]
+    fn stars_and_ampersands_in_comments_and_scalars_are_data() {
+        let before = "# the *arr stack\nservices:\n  web:\n    image: x\n    environment:\n      \
+                      - S=0 */6 * * *\n      - R=contains(groups[*], 'a') && 'b'\n";
+        let after = wired(before, None, &env("a.env"));
+        assert!(
+            after.contains("*/6 * * *") && after.contains("groups[*]"),
+            "{after}"
+        );
     }
 
     #[test]
