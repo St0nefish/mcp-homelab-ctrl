@@ -537,6 +537,7 @@ async fn finish_with(
 ) -> Result<bool> {
     let log = |j: &Journal| {
         let j = j.clone();
+        let history = history.clone();
         async move {
             hlctrl_core::changelog::log_lifecycle(
                 env.cfg,
@@ -544,6 +545,7 @@ async fn finish_with(
                 &tokio::sync::RwLock::new(()),
                 &j,
                 reason,
+                history.as_ref(),
                 mode,
             )
             .await

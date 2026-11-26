@@ -3938,10 +3938,12 @@ revertible, so a bad one is corrected rather than gated.
 Read the changelog: list entries, or with `id` show one.
 
 - **Args:** `id` (string, optional — slug/stem or substring of an entry's
-  filename), and the optional filters `node` (entries listing it), `tag`
+  filename, or the `run_id` of a project lifecycle call, below), and the
+  optional filters `node` (entries listing it), `tag`
   (entries listing it), `issue` (int; entries referencing it), `since` (string
   `YYYY-MM-DD`; entries dated on or after it), `match` (string; entries whose
-  `summary` contains it, ignoring case) and `limit` (int; at most that many
+  `summary` contains it, ignoring case; a lifecycle run id, exactly, selects
+  the entry of that run instead) and `limit` (int; at most that many
   entries). `id` together with any filter is `invalid_input`.
 
 - **Errors (`id`):** `invalid_input` (an `id` containing a path separator),
@@ -3950,6 +3952,19 @@ Read the changelog: list entries, or with `id` show one.
   entries and no entry's stem equals it).
 
 - Without `id` the op is `changelog.list`; with `id` it is `changelog.show`.
+
+- **By run id.** An `id` that is exactly a run id (`lc-YYYYMMDD-HHMMSS-xxxx`:
+  digits and lowercase hex in that shape, nothing else) finds the entry the
+  lifecycle call with that `run_id` wrote (§Project lifecycle tools, *Changelog*),
+  by the first line of its body, whatever its filename; for a client that lost
+  the response to a call, this is how to read what the run did. One entry is
+  returned; several entries with the id are `ambiguous` (+`candidates`); none
+  falls through to the filename lookup, so an id no entry holds is `not_found`.
+  An `id` of any other shape is never read as a run id or as a pattern. Only a
+  call that wrote an entry has one: `changelog: false` on the call (operators
+  only), the owner's `never` policy for the op, and a preflight write none, and
+  such a run cannot be found this way. The entry's text includes node-supplied
+  messages, so `content` is untrusted data like the rest of an entry.
 
 - **Returns**, without `id` (entries newest first):
 
@@ -3968,8 +3983,9 @@ Read the changelog: list entries, or with `id` show one.
   (YAML frontmatter and body together, unparsed).
 
 - **CLI:** `hlctrl changelog list [--node] [--tag] [--issue] [--since]
-  [--match] [--limit]` and `hlctrl changelog show <slug-or-substring>`, one
-  command per op.
+  [--match] [--limit]` and `hlctrl changelog show <slug-substring-or-run-id>`,
+  one command per op. `show` prints the entry with control characters in it
+  escaped (`-o json` has `content` as it is).
 
 ### `homelab_changelog_search`
 
@@ -7987,8 +8003,17 @@ lifecycle tool whose plan fires none runs unasked; an `always` one
 `homelab_service_remove`) asks every operator call.
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
-<op>]`, with the run id, a step table and what is left; even without a
-`reason`. `changelog: false` suppresses it (operators only). The owner's
+<op>]`; even without a `reason`. Its body opens with `Run `<run_id>`.` and
+holds, readably, the step table, the error of each step that failed or went on
+without one (its code and message), the warnings, what was removed and what
+was kept, the baseline history outcome when the call has one, and what is left
+for the owner. Node-supplied text is one line with control characters shown as
+escapes, a message is cut at a few hundred characters with a `[truncated]`
+marker, and a section lists a bounded number of lines (the rest counted). The
+run id finds the entry afterwards (`homelab_changelog_list` with `id`,
+`hlctrl changelog show`): the way to read what a run did after the connection
+dropped. A call that wrote no entry has none to find: `changelog: false`, the
+owner's policy, and a preflight. `changelog: false` suppresses it (operators only). The owner's
 `server.yaml` `changelog` setting for the op applies (§Configuration,
 *Per-operation policy*): `never` writes none (`policy`), and `on_request`
 writes one only with `changelog: true` (`routine` otherwise). No lifecycle op

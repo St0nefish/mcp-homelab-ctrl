@@ -2083,15 +2083,17 @@ struct ChangelogListParams {
     /// Only entries with date >= YYYY-MM-DD (optional).
     #[serde(default)]
     since: Option<String>,
-    /// Only entries whose summary contains this substring (optional).
+    /// Only entries whose summary contains this substring, or the entry of
+    /// the lifecycle call with this exact run id (optional).
     #[serde(default, rename = "match")]
     match_text: Option<String>,
     /// Cap results to at most N entries (optional).
     #[serde(default)]
     limit: Option<usize>,
     /// Show this one entry's raw Markdown instead of listing: its slug
-    /// (filename stem) or a substring of its filename. Refused together with
-    /// any filter.
+    /// (filename stem), a substring of its filename, or the `run_id` of a
+    /// project lifecycle call (`lc-YYYYMMDD-HHMMSS-xxxx`). Refused together
+    /// with any filter.
     #[serde(default)]
     id: Option<String>,
 }
@@ -6712,8 +6714,11 @@ impl HomelabServer {
         description = "Read the changelog: what changed on the homelab, and why. Without `id` \
                        (op changelog.list), lists entries newest first, narrowed by the \
                        optional filters. With `id` (op changelog.show), returns one entry's raw \
-                       Markdown as `content`, found by its slug or a substring of its filename; \
-                       `id` together with a filter is `invalid_input`."
+                       Markdown as `content`, found by its slug, a substring of its filename or \
+                       the `run_id` (`lc-YYYYMMDD-HHMMSS-xxxx`) of a project lifecycle call, \
+                       whose entry holds the steps, errors, warnings and what was removed, kept \
+                       and left (a call that wrote no entry has none); `id` together with a \
+                       filter is `invalid_input`."
     )]
     async fn homelab_changelog_list(
         &self,
@@ -26725,6 +26730,62 @@ nodes:
             )
             .await;
             assert_ne!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// A lifecycle call's run id is the `id` of `homelab_changelog_list`:
+        /// it returns the entry that call wrote, with its errors, as
+        /// `content`; an unknown run id is `not_found`, and the `match`
+        /// filter selects the entry of a run id as well.
+        #[tokio::test]
+        async fn changelog_list_shows_the_entry_of_a_lifecycle_run_by_its_run_id() {
+            let (_d, server, _h) = server_with(vec![]);
+            let params = |v: Value| Parameters(serde_json::from_value(v).unwrap());
+            let mut journal = hlctrl_core::lifecycle::Journal::planned(
+                hlctrl_core::lifecycle::Lifecycle::Teardown,
+                "nodeA",
+                "foo",
+                &[hlctrl_core::lifecycle::PlannedStep::new(
+                    "destroy",
+                    "destroy tank/foo",
+                )],
+            );
+            journal.steps[0].status = hlctrl_core::lifecycle::StepStatus::Failed;
+            journal.steps[0].error = Some(json!({"error": "ssh", "message": "connection lost"}));
+            let entry = hlctrl_core::changelog::lifecycle_entry(&journal, None, None);
+            let text = format!(
+                "---\ndate: \"2026-06-06\"\nsummary: \"{}\"\nnodes: [\"nodeA\"]\n\
+                 tags: [\"project\"]\nissues: []\n---\n\n# {}\n\n{}\n",
+                entry.summary,
+                entry.summary,
+                entry.body.unwrap_or_default()
+            );
+            let dir = server.cfg.changes_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("2026-06-06-120000-project-teardown.md"), text).unwrap();
+
+            let Json(out) = server
+                .homelab_changelog_list(params(json!({"id": journal.run_id})))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let content = out.0["content"].as_str().unwrap();
+            assert!(
+                content.contains(&format!("Run `{}`.", journal.run_id)),
+                "{content}"
+            );
+            assert!(
+                content.contains("- step 1: ssh: `connection lost`"),
+                "{content}"
+            );
+
+            let Json(out) = server
+                .homelab_changelog_list(params(json!({"id": "lc-20200101-000000-0000"})))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{}", out.0);
+
+            let Json(out) = server
+                .homelab_changelog_list(params(json!({"match": journal.run_id})))
+                .await;
+            assert_eq!(out.0["count"], 1, "{}", out.0);
         }
 
         /// §6: the `require_reason` override of project `jellyfin` holds

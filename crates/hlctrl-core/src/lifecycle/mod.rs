@@ -272,6 +272,8 @@ pub struct Journal {
     pub node: String,
     pub project: String,
     pub outcome: Outcome,
+    /// [`run_id`]: how the call's changelog entry is found after the
+    /// response was lost.
     pub run_id: String,
     pub steps: Vec<Step>,
     pub dependents: Vec<Dependent>,
@@ -419,7 +421,13 @@ impl Journal {
 }
 
 /// `lc-YYYYMMDD-HHMMSS-xxxx`: findable in the changelog when a client lost
-/// the response (a traefik restart on the server's own node cuts it).
+/// the response (a traefik restart on the server's own node cuts it). The
+/// call's changelog entry opens its body with [`run_line`], and
+/// `changelog_show` (`homelab_changelog_list` with `id`, `hlctrl changelog
+/// show`) finds the entry, and with it the journal's steps, errors, warnings
+/// and what was removed, kept and left, by this id. No entry exists for a call
+/// that wrote none (`changelog: false`, or a policy that suppresses it) and
+/// for a preflight.
 pub fn run_id() -> String {
     let mut b = [0u8; 2];
     let _ = getrandom::fill(&mut b);
@@ -429,6 +437,29 @@ pub fn run_id() -> String {
         b[0],
         b[1]
     )
+}
+
+/// Whether `s` is exactly the shape [`run_id`] makes: `lc-`, eight digits,
+/// `-`, six digits, `-`, four lowercase hex digits. Nothing else is read as a
+/// run id (and nothing is ever used as a pattern).
+pub fn is_run_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 23
+        && s.starts_with("lc-")
+        && b[3..11].iter().all(u8::is_ascii_digit)
+        && b[11] == b'-'
+        && b[12..18].iter().all(u8::is_ascii_digit)
+        && b[18] == b'-'
+        && b[19..]
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The first line of a lifecycle changelog entry's body, naming the run
+/// `run_id`. The one place its text is decided: the entry is written with it
+/// and found by it.
+pub fn run_line(run_id: &str) -> String {
+    format!("Run `{run_id}`.")
 }
 
 /// How a step ended, as the step's future returns it.
