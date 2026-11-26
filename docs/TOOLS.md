@@ -2050,7 +2050,7 @@ Never `docker exec`.
 - **Secret scrub.** The helper also replaces every known secret value (its
   set as for `homelab_logs`) in the env values it returns, the health-probe
   output, the label values and the mount sources by `<redacted>`;
-  `redactions` counts them (omitted when 0), and `scrub_incomplete` is as for
+  `redactions` counts them, and the probe-output masks below (omitted when 0), and `scrub_incomplete` is as for
   logs. An env var an `env_file` from another project's `secrets/` assigns is
   withheld like one the project's own `secrets/` assigns. When the set cannot
   be established it withholds every env value and replaces every non-empty
@@ -2070,13 +2070,24 @@ Never `docker exec`.
   `mask_keys` mask more and whose `unmask_keys` lift the name test (never the
   value test); with no such rule, or a container without the compose project
   and working-directory labels, the built-in tests alone. The node policy is
-  fetched only when some value is shown whole and non-empty. `env_masked`
+  fetched only when some env value or probe output is shown whole and
+  non-empty (a call that fails to fetch it fails). `env_masked`
   counts the masked and withheld values. The masking is a heuristic: a secret
   under an innocuous name with an ordinary-looking value is shown. Mount
   sources are host paths, shown as they are.
-- **Health-probe output is not env-masked**, like `homelab_logs`: only the
-  scrub above applies to it, so a probe command that prints a secret no
-  `secrets/` file holds shows it.
+- **Health-probe output is masked as free text**, for every caller (the
+  operator and a grant alike). Probe output is whatever the probe command
+  printed, so after the helper's scrub the server masks, under the same
+  `fs.redact` rule as the env, the value of a secret-named key (`apikey=…`,
+  `"password": "…"`, `?token=…`, an `Authorization` header), the credential
+  after `Bearer` or `Basic`, a URL's password, PEM material and any token with
+  a credential's shape (a password hash, a long random-looking string). Text
+  around a masked value, the exit code and the times are kept. An output the
+  helper cut (`truncated: true`) is replaced whole. Each replacement is added
+  to `redactions`. The masking is a heuristic: a secret with an ordinary shape
+  under no secret name is shown, and a long random-looking token that is no
+  secret (an image digest, a container id) is masked. The healthcheck's own
+  command line (`Config.Healthcheck.Test`) is not returned.
 - **Errors:** `not_found`, `ambiguous`, `unknown_node`, `forbidden_by_grant`
   (`op` `container.inspect`), `unreachable`, `denied`, `helper`, and
   `unsupported_operation` from a node whose helper does not serve

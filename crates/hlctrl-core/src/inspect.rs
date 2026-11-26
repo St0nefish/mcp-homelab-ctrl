@@ -14,7 +14,9 @@
 //! here as masked. Every other value arrives unmasked and is masked here by
 //! a name and value-shape heuristic, because only the controller evaluates
 //! `fs.redact`; a secret under an innocuous name with an ordinary-looking
-//! value is shown, and health-probe output is not masked at all. An env variable has no file of its own,
+//! value is shown. Health-probe output, which is whatever the probe printed,
+//! gets the same tests as free text ([`mask_text`]) under the same rule, for
+//! every caller. An env variable has no file of its own,
 //! so the rule applied is the node policy's `fs.redact` rule for the
 //! project's `.env` in its working directory (the
 //! `com.docker.compose.project.working_dir` label), and the built-in tests
@@ -26,14 +28,14 @@ use hlctrl_priv::proto::role::Role;
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::docker_ops::{
-    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail, DockerContainerInspect,
-    EXEC_SCRUB_ENV_MAX, EnvVar, ExecScrubEnvName,
+    ContainerDetail, ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail,
+    DockerContainerInspect, EXEC_SCRUB_ENV_MAX, EnvVar, ExecScrubEnvName,
 };
 
 use crate::config::Config;
 use crate::discovery::NameMatch;
 use crate::error::{HlError, Result};
-use crate::files::redact::{REDACTION_TOKEN, RedactSpec, mask_env};
+use crate::files::redact::{REDACTION_TOKEN, RedactSpec, mask_env, mask_text};
 use crate::fs::path::NormPath;
 use crate::inventory::Inventory;
 use crate::logs::resolve_logs_container;
@@ -90,12 +92,16 @@ pub async fn inspect_of(
             role: caller.role_for_label(&m.project),
         })
         .await?;
-    // Only a shown, whole, non-empty value is judged against a rule: the
-    // policy is not fetched when there is none.
+    // Only a shown, whole, non-empty value (or probe output) is judged
+    // against a rule: the policy is not fetched when there is none.
     let judged = detail
         .env
         .iter()
-        .any(|v| !v.withheld && !v.truncated && !v.value.is_empty());
+        .any(|v| !v.withheld && !v.truncated && !v.value.is_empty())
+        || detail
+            .health
+            .as_ref()
+            .is_some_and(|h| h.log.iter().any(|p| !p.truncated && !p.output.is_empty()));
     let spec = if judged {
         env_spec(&client, &detail.labels).await?
     } else {
@@ -115,12 +121,39 @@ pub async fn inspect_of(
             var.value = shown;
         }
     }
+    mask_health_output(&mut detail, &spec);
     Ok(InspectResult {
         service: m.service,
         node: m.node,
         detail,
         env_masked,
     })
+}
+
+/// Mask what the helper's known-value scrub could not know in the health
+/// probes' output: the text is whatever the probe printed, so it gets the
+/// free-text tests ([`mask_text`]) under the same `spec` as the env. An
+/// output the helper cut is replaced whole, like a cut env value. Every
+/// replacement is added to `detail.redactions`.
+fn mask_health_output(detail: &mut ContainerDetail, spec: &RedactSpec) {
+    let Some(health) = &mut detail.health else {
+        return;
+    };
+    let mut replaced = 0u32;
+    for probe in &mut health.log {
+        if probe.output.is_empty() {
+            continue;
+        }
+        if probe.truncated {
+            probe.output = REDACTION_TOKEN.to_string();
+            replaced = replaced.saturating_add(1);
+            continue;
+        }
+        let (masked, n) = mask_text(&probe.output, spec);
+        probe.output = masked;
+        replaced = replaced.saturating_add(n);
+    }
+    detail.redactions = detail.redactions.saturating_add(replaced);
 }
 
 /// Whether the container `m` (from discovery) is privileged as the node's
@@ -258,7 +291,8 @@ mod tests {
     use crate::test_nodes::Nodes;
     use hlctrl_priv::policy::schema::FsSection;
     use hlctrl_priv::proto::docker_ops::{
-        ContainerDetail, ContainerRow, DetailState, DockerPs, EnvVar, PsFilter,
+        ContainerDetail, ContainerRow, DetailHealth, DetailState, DockerPs, EnvVar, HealthProbe,
+        PsFilter,
     };
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -549,6 +583,155 @@ nodes:
             v["env"][0],
             serde_json::json!({"name": "PW", "value": "", "withheld": true})
         );
+    }
+
+    /// A container whose health log holds `probes` (output, cut), the helper
+    /// having counted `redactions` of its own.
+    fn health_helper(
+        probes: Vec<(String, bool)>,
+        redactions: u32,
+        redact: Vec<RedactRule>,
+    ) -> FakeHelper {
+        let h = helper("app", vec![row("app", "app", "app")], vec![], redact);
+        h.on::<DockerContainerDetail, _>(move |p| {
+            let mut d = detail(p.container.as_str(), &[]);
+            d.redactions = redactions;
+            d.health = Some(DetailHealth {
+                status: "unhealthy".into(),
+                failing_streak: 3,
+                log: probes
+                    .iter()
+                    .map(|(output, truncated)| HealthProbe {
+                        start: "2026-11-25T16:00:00Z".into(),
+                        end: "2026-11-25T16:00:01Z".into(),
+                        exit_code: 1,
+                        output: output.clone(),
+                        truncated: *truncated,
+                    })
+                    .collect(),
+            });
+            Ok(d)
+        });
+        h
+    }
+
+    async fn inspect_as(h: &FakeHelper, caller: CallerRole) -> InspectResult {
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            caller,
+            "app",
+            None,
+        )
+        .await
+        .expect("inspect")
+    }
+
+    fn outputs(r: &InspectResult) -> Vec<&str> {
+        r.detail
+            .health
+            .as_ref()
+            .expect("health")
+            .log
+            .iter()
+            .map(|p| p.output.as_str())
+            .collect()
+    }
+
+    /// 32 distinct characters: a key no `secrets/` file holds.
+    const PROBE_KEY: &str = "kP9xQ2vL7mZ4tR8wB3nD6hJ1cF5sY0aG";
+
+    /// A secret the helper's known-value scrub cannot know (the probe echoes
+    /// a key no `secrets/` file holds) is masked for the admin and for a
+    /// grant alike; the rest of the probe is kept.
+    #[tokio::test]
+    async fn a_secret_in_probe_output_is_masked_for_every_caller() {
+        let leaky =
+            format!(r#"curl: {{"status":"down","apikey":"{PROBE_KEY}"}} via ?apikey={PROBE_KEY}"#);
+        for caller in [
+            CallerRole::Admin,
+            CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+        ] {
+            let h = health_helper(
+                vec![(leaky.clone(), false), ("HTTP/1.1 200 OK".into(), false)],
+                1,
+                vec![],
+            );
+            let r = inspect_as(&h, caller).await;
+            assert_eq!(
+                outputs(&r),
+                [
+                    r#"curl: {"status":"down","apikey":"<redacted>"} via ?apikey=<redacted>"#,
+                    "HTTP/1.1 200 OK",
+                ]
+            );
+            // The helper's count plus the two spans found here.
+            assert_eq!(r.detail.redactions, 3);
+            let log = &r.detail.health.as_ref().unwrap().log;
+            assert_eq!(
+                (log[0].exit_code, log[0].start.as_str()),
+                (1, "2026-11-25T16:00:00Z")
+            );
+            let v = serde_json::to_value(&r).unwrap();
+            assert!(!v.to_string().contains(PROBE_KEY), "{v}");
+        }
+    }
+
+    /// The project's `.env` rule applies to probe output as to env: its
+    /// `mask_keys` mask more and its `unmask_keys` lift the name test. A
+    /// cut output is replaced whole.
+    #[tokio::test]
+    async fn the_projects_env_rule_applies_to_probe_output_and_a_cut_one_is_replaced() {
+        let rule = RedactRule {
+            path: "/data/docker/app/.env".into(),
+            mask_keys: vec!["session_blob".into()],
+            mask_paths: vec![],
+            unmask_keys: vec!["token".into()],
+            unmask_paths: vec![],
+            inline_secrets: InlineSecrets::Allow,
+        };
+        let h = health_helper(
+            vec![
+                ("session_blob=abc token=xyz password=pw".into(), false),
+                ("started ok then a long tail".into(), true),
+            ],
+            0,
+            vec![rule],
+        );
+        let r = inspect_as(&h, CallerRole::Admin).await;
+        assert_eq!(
+            outputs(&r),
+            [
+                "session_blob=<redacted> token=xyz password=<redacted>",
+                REDACTION_TOKEN
+            ]
+        );
+        assert_eq!(r.detail.redactions, 3);
+    }
+
+    /// Output with nothing to mask is untouched and uncounted; the node's
+    /// policy is not fetched when every output is empty or cut.
+    #[tokio::test]
+    async fn benign_or_empty_probe_output_is_kept_and_needs_no_policy() {
+        let h = health_helper(
+            vec![("HTTP/1.1 200 OK".into(), false), (String::new(), false)],
+            2,
+            vec![],
+        );
+        let r = inspect_as(&h, CallerRole::Admin).await;
+        assert_eq!(outputs(&r), ["HTTP/1.1 200 OK", ""]);
+        assert_eq!(r.detail.redactions, 2);
+
+        let h = health_helper(
+            vec![(String::new(), false), ("cut".into(), true)],
+            0,
+            vec![],
+        );
+        let r = inspect_as(&h, CallerRole::Admin).await;
+        assert_eq!(outputs(&r), ["", REDACTION_TOKEN]);
+        assert!(h.calls_of(Method::MetaPolicyGet).is_empty());
     }
 
     /// Without compose project and working-directory labels no `.env` path

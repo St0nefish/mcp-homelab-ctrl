@@ -31,6 +31,7 @@ pub mod classify;
 pub mod path;
 pub mod scan;
 mod splice;
+mod text;
 pub mod token;
 
 pub(crate) use classify::path_is_secret;
@@ -40,6 +41,7 @@ pub use scan::{
     AliasNode, AnchorDef, Format, NodeKind, Region, ScalarNode, ScalarStyle, Scanned, SpanScanner,
 };
 pub use splice::mask;
+pub use text::mask_text;
 
 /// What a masked value is replaced with.
 pub const REDACTION_TOKEN: &str = "<redacted>";
