@@ -422,7 +422,9 @@ name, judged here.
   `homelab_logs` (Loki history included), `homelab_inspect` (env values, health output,
   labels, mount sources), compose output and errors, `homelab_docker_exec` and
   `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
-  `redactions`. The values are every file under the project's own `secrets/` and those of
+  `redactions`. `homelab_inspect` additionally masks secret-looking text in health-probe
+  output (a secret-named key's value, a credential-shaped token), for operator and grant
+  alike; that is a heuristic and is counted in `redactions` too. The values are every file under the project's own `secrets/` and those of
   its ancestor projects (which it may deliver from), the values its
   dotenv files there assign (as compose reads them), a container's own values of the
   env names they assign, and what a container gets from another project's `secrets/` that
