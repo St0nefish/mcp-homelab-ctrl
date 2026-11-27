@@ -27862,16 +27862,27 @@ nodes:
         /// them.
         #[tokio::test]
         async fn a_container_rule_reads_loki_history_of_its_container_only() {
-            let (_d, server, _h, fake) = authelia_with_loki().await;
+            let (_d, server, h, fake) = authelia_with_loki().await;
             let me = grant(container_rule(&["logs.read"], &["authelia-whoami"]));
             let Json(out) = principal::scope(
                 me.clone(),
                 server.homelab_logs(logs_args(
-                    json!({"service": "authelia-whoami", "grep": "x"}),
+                    // `grep` and a day-unit `since` are Loki-only values (#410).
+                    json!({"service": "authelia-whoami", "grep": "x", "since": "7d"}),
                 )),
             )
             .await;
             assert_eq!(out.0["source"], "loki", "{}", out.0);
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            // The grant's own scrub stays its container's project's, as a
+            // tenant: never the node-wide set, never the admin role.
+            let scrubs = h.calls_of(hlctrl_priv::proto::method::Method::SecretScrub);
+            assert_eq!(scrubs.len(), 1, "{scrubs:?}");
+            assert!(scrubs[0].params["project"].is_string(), "{scrubs:?}");
+            assert!(
+                scrubs[0].params["role"].get("tenant").is_some(),
+                "{scrubs:?}"
+            );
             assert_eq!(
                 loki_queries(&fake),
                 [r#"{job="docker",node="box1",container="authelia-whoami"}"#]
@@ -27909,12 +27920,19 @@ nodes:
                 server.homelab_logs(logs_args(json!({"node": "box1", "unit": "sshd"}))),
             )
             .await;
-            // Covered, but the journal belongs to no project: its lines are
-            // scrubbed with the node-wide set, which a tenant may not ask for,
-            // so none are returned.
-            assert_eq!(out.0["error"], "scrub_unavailable", "{}", out.0);
-            assert_eq!(out.0["cause"]["rule"], "tenant_scope", "{}", out.0);
-            assert!(out.0.get("lines").is_none(), "{}", out.0);
+            // Covered: the journal belongs to no project, so the server has
+            // the node scrub its lines with the node-wide set as itself (the
+            // admin role), and the grant reads them.
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["source"], "loki", "{}", out.0);
+            assert!(out.0.get("lines").is_some(), "{}", out.0);
+            let scrubs = h.calls_of(hlctrl_priv::proto::method::Method::SecretScrub);
+            assert_eq!(scrubs.len(), 1, "{scrubs:?}");
+            assert_eq!(scrubs[0].params["project"], serde_json::Value::Null);
+            assert_eq!(
+                scrubs[0].params["role"],
+                serde_json::to_value(hlctrl_priv::proto::role::Role::Admin).unwrap()
+            );
             let mut refusals = Vec::new();
             for args in [
                 json!({"node": "box2", "unit": "sshd"}),
@@ -27937,7 +27955,7 @@ nodes:
             );
             assert_eq!(container.0["op"], "logs.read");
             assert_eq!(fake.requests().len(), 1);
-            // The one refused scrub of the journal lines, nothing else.
+            // The one scrub of the journal lines, nothing else.
             assert_eq!(
                 h.methods(),
                 [hlctrl_priv::proto::method::Method::SecretScrub]

@@ -263,8 +263,10 @@ fn violations_tail(violations: Option<&Value>) -> String {
 
 /// The refusal reason of an error envelope ([`crate::error::envelope`]) that
 /// is a content refusal: `bind_denied: <rule>, ...` (each violation's rule
-/// once, in order) or `denied: standards:<rule>, ...` (each finding's rule
-/// once);
+/// once, in order), `denied: standards:<rule>, ...` (each finding's rule
+/// once) or `scrub_unavailable: <cause>` (Loki lines the node could not
+/// scrub, so none were returned; `<cause>` is the underlying rule, kind or
+/// error);
 /// `None` for any other answer. What an audit row of the refused call
 /// records.
 pub fn refusal_reason(body: &Value) -> Option<String> {
@@ -299,6 +301,22 @@ pub fn refusal_reason(body: &Value) -> Option<String> {
                 .map(|r| r.id().to_string())
                 .collect();
             ("denied", rules)
+        }
+        // Lines the node could not scrub, so none are returned: the cause's
+        // rule when it names one (`tenant_scope`), else its kind or error
+        // (`unreachable`, `limit_exceeded`, `denied`).
+        (Some("scrub_unavailable"), _) => {
+            let cause = body.get("cause");
+            let field = |name: &str| {
+                cause
+                    .and_then(|c| c.get(name))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let why = field("rule")
+                .or_else(|| field("kind"))
+                .or_else(|| field("error"));
+            ("scrub_unavailable", why.into_iter().collect())
         }
         _ => return None,
     };
@@ -566,5 +584,28 @@ mod tests {
             assert_eq!(refusal_reason(&crate::error::envelope(&other)), None);
         }
         assert_eq!(refusal_reason(&json!({"ok": true})), None);
+    }
+
+    /// Loki lines the node could not scrub are a refusal of the answer: the
+    /// reason names the cause's rule, else its error.
+    #[test]
+    fn an_unavailable_scrub_has_an_audit_reason() {
+        let scrub = |source: HlError| HlError::ScrubUnavailable {
+            node: "box1".into(),
+            message: "m".into(),
+            source: Box::new(source),
+        };
+        assert_eq!(
+            refusal_reason(&crate::error::envelope(&scrub(HlError::denied_by(
+                "tenant_scope",
+                "x"
+            ))))
+            .as_deref(),
+            Some("scrub_unavailable: tenant_scope")
+        );
+        assert_eq!(
+            refusal_reason(&crate::error::envelope(&scrub(HlError::not_found("x")))).as_deref(),
+            Some("scrub_unavailable: not_found")
+        );
     }
 }

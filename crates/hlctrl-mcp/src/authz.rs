@@ -2799,8 +2799,10 @@ impl HomelabServer {
     /// Read the host journal (or one unit's) of the node `auth` authorizes
     /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]): the call's snapshot
     /// `loki` of [`LiveLoki::current`]. The node's helper scrubs the lines with
-    /// its node-wide secret set, which only an admin may ask for: a grant's
-    /// read ends in `scrub_unavailable`.
+    /// its node-wide secret set; the server asks for that as itself, for an
+    /// operator and a grant alike, once `auth` has authorized the node
+    /// ([`read_host_logs`]). A grant gets no line from a scrub the node says
+    /// is incomplete.
     pub(crate) async fn read_node_logs(
         &self,
         inv: &Inventory,

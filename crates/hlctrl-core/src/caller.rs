@@ -9,6 +9,12 @@
 //!   carries the allowance the server resolved for the call from the grant's
 //!   rules and `server.yaml` `shared` ([`TenantAllowance`]).
 //!
+//! One server step asks as the admin for every caller: the node-wide secret
+//! scrub of a host journal read from Loki
+//! ([`crate::logs::read_host_logs`]). The server runs it on lines the ingress
+//! has already authorized the caller to read; the caller's role then decides
+//! only whether an incomplete scrub is served (a grant's is not).
+//!
 //! Every function that builds the params of a role-carrying op takes a
 //! `CallerRole` (or a value that holds one, such as a resolved file), so a
 //! code path that does not know its caller does not compile. There is no

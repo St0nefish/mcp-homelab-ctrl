@@ -1131,9 +1131,9 @@ and disagree resolve to `required`.
   - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
     scrubbed of the node's secret values by its helper (`secret.scrub`), so
     none are returned. `cause` is the underlying error's body (`unreachable`
-    for a node that is down, `denied` with rule `tenant_scope` for a grant's
-    host-journal read, which would need the node-wide set, `limit_exceeded`
-    for a set past 4 MiB or a line past 1 MiB).
+    for a node that is down, `limit_exceeded` for a set past 4 MiB or a line
+    past 1 MiB). A grant's host-journal read is also `scrub_unavailable` when
+    the node reports its node-wide set incomplete (`scrub_incomplete`).
 
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
@@ -1974,8 +1974,14 @@ Loki (container history across recreation, and the nodes' host journals).
   never passes through a helper op, so the server sends the lines to the
   node's `secret.scrub` before returning any: a container's with that
   container's set (its project's only when the container is gone, then
-  `scrub_incomplete`), a host journal's with the node-wide set, so a grant's
-  host read is `scrub_unavailable`. A project's own set the helper cannot
+  `scrub_incomplete`), a host journal's with the node-wide set. The node
+  builds that set for the admin role only, so the server asks for the journal's
+  scrub as itself, for an operator and a grant alike, once `logs.host_read` is authorized
+  on the node. The node-wide set is built leniently, so an operator's host read can carry
+  `scrub_incomplete: true`; a grant's is `scrub_unavailable` then, since a value may
+  remain in the lines. A grant can still learn whether text its own processes wrote into
+  the journal equals a value some project on the node holds (the line is `<redacted>` or
+  it is not). A project's own set the helper cannot
   establish (an entry directly in its `secrets` directory unreadable, more
   than 16 MiB of values) fails the read: `docker.logs` errors before the read
   starts, a Loki read is `scrub_unavailable`. The node-wide set and the
@@ -10145,7 +10151,7 @@ run`. A row:
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -10202,13 +10208,16 @@ run`. A row:
   `{"type": "forge_request", "method", "host", "path"}`, and the sidecar's
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
-  then failed is an `allow`. One failure is named in it: an allowed call whose
+  then failed is an `allow`. Two failures are named in it: an allowed call whose
   tool then refused the content it would deploy (its answer is `bind_denied`,
   or `denied` rule `standards`; `hlctrl_core::consulted::refusal_reason`) keeps
   its `allow`, op and target, with the reason `allow, then refused: bind_denied:
   <rule>, …` or `allow, then refused: denied: standards:<rule>, …` (each rule
   once, in order; `allow (<n> filtered), then refused: …` for a list that also
-  dropped items). This holds for every caller: a tenant is refused for want of
+  dropped items); and an allowed Loki read whose lines the node could not
+  scrub (its answer is `scrub_unavailable`) keeps them with the reason `allow,
+  then refused: scrub_unavailable: <cause>`, `<cause>` being the underlying
+  rule, else its kind or error (`unreachable`, `limit_exceeded`, `denied`). This holds for every caller: a tenant is refused for want of
   an allowance as well as by the floor, and an operator (admin) only by the
   floor (`bind_denied`, for example rule `invalid_path`, `io`,
   `secrets_interpolation`, or `capability:host_network` for a `network_mode:

@@ -58,6 +58,7 @@ use crate::caller::CallerRole;
 use std::time::SystemTime;
 
 use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
+use hlctrl_priv::proto::role::Role;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -575,11 +576,28 @@ async fn read_container_logs_at(
 
 /// Read a node's host journal, or one unit's, from Loki. A Loki failure is the error.
 ///
+/// The journal belongs to no project, so the node scrubs it with the
+/// node-wide set, which its helper builds only for the admin role. The
+/// scrub is the server's own step on lines the caller was already authorized
+/// to read (the ingress authorizes `logs.host_read` on the node before this
+/// runs, and the CLI is the admin), so it is sent as [`Role::Admin`] for every
+/// caller, a grant included; `caller` decides only what is returned.
+///
+/// Residual exposure of a grant: the journal can hold text the grant's own
+/// processes wrote, so the grant can learn whether such text equals a value
+/// some project on the node holds in `secrets/` (it comes back `<redacted>`,
+/// or does not). A grant gets nothing from an incomplete scrub: the node-wide
+/// set is built leniently, and when the node says `scrub_incomplete` a value
+/// may remain in clear, so a grant's read is `scrub_unavailable` then. An
+/// operator or the CLI gets the lines with `scrub_incomplete: true`.
+///
 /// # Errors
 ///
 /// [`HlError::LokiUnavailable`] when `loki` is `None`; Loki's errors
-/// ([`Loki::query`]); [`HlError::InvalidInput`] when the window, placed at
-/// the time of the read, breaks a window rule.
+/// ([`Loki::query`]); [`HlError::ScrubUnavailable`] when the node cannot scrub
+/// the lines, or, for a grant, scrubbed them with an incomplete set;
+/// [`HlError::InvalidInput`] when the window, placed at the time of the read,
+/// breaks a window rule.
 pub async fn read_host_logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -608,18 +626,22 @@ async fn read_host_logs_at(
     let loki = loki.ok_or_else(|| loki_unavailable("host logs"))?;
     let query = plan.query.at(now)?;
     let out = loki.query(&query).await?;
-    // The journal belongs to no project: the node-wide set, an admin's only.
-    let scrubbed = scrub_lines(
-        runner,
-        inv,
-        cfg,
-        &plan.node,
-        None,
-        None,
-        caller.role_outside_projects(),
-        out,
-    )
-    .await?;
+    // The node-wide set is the admin's, so the server asks as itself (see
+    // above); `caller` only decides whether an incomplete scrub is served.
+    let scrubbed = scrub_lines(runner, inv, cfg, &plan.node, None, None, Role::Admin, out).await?;
+    if matches!(caller, CallerRole::Tenant(_)) && scrubbed.1.incomplete {
+        return Err(HlError::ScrubUnavailable {
+            node: plan.node.clone(),
+            message: "the Loki lines could not be scrubbed of the node's secret values, so none \
+                      are returned"
+                .into(),
+            source: Box::new(HlError::denied(
+                "the node-wide secret set is incomplete (a project's secrets could not be \
+                 read on the node), so a value may remain in the journal lines and none are \
+                 returned to a grant; the owner has to fix the unreadable secrets entry",
+            )),
+        });
+    }
     let (out, scrub) = filter_scrubbed(&query, scrubbed);
     Ok(LogsResult {
         service: None,
@@ -2117,6 +2139,94 @@ nodes:
             fake.requests()[0].params["query"],
             r#"{job="journald",node="nodeA"}"#
         );
+    }
+
+    /// A tenant's host read is scrubbed by the node as the server itself
+    /// (the admin role, no project: the node-wide set), so the grant reads
+    /// the journal, redacted, where the helper would refuse its own role.
+    #[tokio::test]
+    async fn a_tenants_host_read_is_scrubbed_as_the_server() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        let fake = FakeLoki::start().await;
+        fake.push(
+            &[("unit", "docker.service")],
+            &[(
+                now_ns() - 5_000_000_000,
+                &format!("token {FAKE_SECRET} seen"),
+            )],
+        );
+        let loki = fake.loki();
+        let h = FakeHelper::new();
+        with_scrub(&h);
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            CallerRole::Tenant(TenantAllowance::none()),
+            Some(&loki),
+            &host("nodeA", Some("docker")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.lines, ["token <redacted> seen"]);
+        assert_eq!(out.redactions, 1);
+        let calls = h.calls_of(Method::SecretScrub);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["project"], serde_json::Value::Null);
+        assert_eq!(
+            calls[0].params["role"],
+            serde_json::to_value(Role::Admin).unwrap()
+        );
+    }
+
+    /// The node-wide set is lenient: when the node says `scrub_incomplete` a
+    /// value may remain in the lines. A grant then gets no line
+    /// (`scrub_unavailable`); an operator gets them with the flag.
+    #[tokio::test]
+    async fn an_incomplete_journal_scrub_is_refused_to_a_tenant_only() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubResult};
+        for (caller, served) in [
+            (CallerRole::Tenant(TenantAllowance::none()), false),
+            (CallerRole::Admin, true),
+        ] {
+            let fake = FakeLoki::start().await;
+            fake.push(
+                &[("unit", "docker.service")],
+                &[(now_ns() - 5_000_000_000, "a journal line")],
+            );
+            let loki = fake.loki();
+            let h = FakeHelper::new();
+            h.on::<SecretScrub, _>(|p| {
+                Ok(SecretScrubResult {
+                    lines: p.lines,
+                    redactions: 0,
+                    scrub_incomplete: true,
+                })
+            });
+            let runner = Nodes::new().up("nodea.host", h);
+            let res = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                caller,
+                Some(&loki),
+                &host("nodeA", Some("docker")),
+            )
+            .await;
+            if served {
+                let out = res.unwrap();
+                assert_eq!(out.lines, ["a journal line"]);
+                assert!(out.scrub_incomplete);
+            } else {
+                let err = res.unwrap_err();
+                assert!(
+                    matches!(&err, HlError::ScrubUnavailable { node, .. } if node == "nodeA"),
+                    "{err:?}"
+                );
+            }
+        }
     }
 
     /// A host read never falls back: an unreachable Loki is the error.
