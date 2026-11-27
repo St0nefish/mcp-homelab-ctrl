@@ -8,7 +8,11 @@
 //! state ([`super::ProposalStore::transition`]): of two decisions racing for
 //! one proposal exactly one wins, and the other is told the state it found.
 //! Each decision writes one `approval` audit row naming the approver. Only
-//! the owner decides; no MCP tool calls these (the owner's dashboard does).
+//! the owner decides; no MCP tool calls these (the owner's dashboard does,
+//! [`super::dashboard`]). A decision may carry the [`super::revision`] the
+//! owner saw ([`ProposalExecutor::approve_seen`], [`ProposalExecutor::deny_seen`]):
+//! it is checked in the same store call as the state swap, so a dedupe update
+//! landing in between refuses the decision ([`DecideError::Changed`]).
 //!
 //! # Replaying
 //!
@@ -101,6 +105,8 @@ pub enum DecideError {
     NotPending { id: i64, state: ProposalState },
     #[error("proposal {id} waited past its pending_ttl and has expired")]
     Expired { id: i64 },
+    #[error("proposal {id} changed since it was shown; reload it and decide again")]
+    Changed { id: i64 },
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -109,7 +115,7 @@ pub enum DecideError {
 
 /// Who decided: 1 to [`MAX_APPROVER_CHARS`] characters, no control
 /// character, no surrounding whitespace.
-fn approver(value: &str) -> Result<String, DecideError> {
+pub(crate) fn approver(value: &str) -> Result<String, DecideError> {
     let n = value.chars().count();
     if n == 0 || n > MAX_APPROVER_CHARS {
         return Err(DecideError::Invalid(format!(
@@ -267,16 +273,26 @@ impl ProposalExecutor {
         Ok(p)
     }
 
-    // The owner's dashboard is the caller (no MCP tool approves); until it is
-    // served, only the tests reach the replay through here.
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The owner `approver` approves pending proposal `id`: it becomes
     /// `approved` (exactly one of racing decisions wins) and its replay is
     /// spawned. Returns the replay's handle, which the caller may drop.
+    #[cfg(test)]
     pub async fn approve(
         &self,
         id: i64,
         approver_name: &str,
+    ) -> Result<tokio::task::JoinHandle<()>, DecideError> {
+        self.approve_seen(id, approver_name, None).await
+    }
+
+    /// [`Self::approve`], and only while the proposal's [`super::revision`]
+    /// is still `seen` (when given): otherwise [`DecideError::Changed`] and
+    /// nothing is approved.
+    pub async fn approve_seen(
+        &self,
+        id: i64,
+        approver_name: &str,
+        seen: Option<String>,
     ) -> Result<tokio::task::JoinHandle<()>, DecideError> {
         let approver = approver(approver_name)?;
         let ttl = {
@@ -295,31 +311,38 @@ impl ProposalExecutor {
                 ProposalState::Approved,
                 Settle {
                     decided_by: Some(approver.clone()),
+                    expect_revision: seen,
                     ..Settle::default()
                 },
             )
             .await
-            .map_err(|e| match e {
-                ProposalError::StateChanged { actual, .. } => {
-                    DecideError::NotPending { id, state: actual }
-                }
-                e => e.into(),
-            })?;
+            .map_err(|e| decide_err(id, e))?;
         self.audit_decision(&p, &approver, true, "proposal approved".to_string())
             .await;
         self.emit_id(ProposalEvent::Approved, id).await;
         Ok(self.spawn_run(id, approver))
     }
 
-    // The owner's dashboard is the caller (no MCP tool denies).
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The owner `approver` denies pending proposal `id`, with an optional
     /// `reason` the proposer reads. Exactly one of racing decisions wins.
+    #[cfg(test)]
     pub async fn deny(
         &self,
         id: i64,
         approver_name: &str,
         reason: Option<&str>,
+    ) -> Result<(), DecideError> {
+        self.deny_seen(id, approver_name, reason, None).await
+    }
+
+    /// [`Self::deny`], and only while the proposal's [`super::revision`] is
+    /// still `seen` (when given): otherwise [`DecideError::Changed`].
+    pub async fn deny_seen(
+        &self,
+        id: i64,
+        approver_name: &str,
+        reason: Option<&str>,
+        seen: Option<String>,
     ) -> Result<(), DecideError> {
         let approver = approver(approver_name)?;
         let reason = reason.map(deny_reason).transpose()?;
@@ -332,16 +355,12 @@ impl ProposalExecutor {
                 Settle {
                     decided_by: Some(approver.clone()),
                     deny_reason: reason,
+                    expect_revision: seen,
                     ..Settle::default()
                 },
             )
             .await
-            .map_err(|e| match e {
-                ProposalError::StateChanged { actual, .. } => {
-                    DecideError::NotPending { id, state: actual }
-                }
-                e => e.into(),
-            })?;
+            .map_err(|e| decide_err(id, e))?;
         self.audit_decision(&p, &approver, false, "proposal denied".to_string())
             .await;
         self.emit_id(ProposalEvent::Denied, id).await;
@@ -676,6 +695,15 @@ impl ProposalExecutor {
                 }
             }
         })
+    }
+}
+
+/// A store refusal of a decision's state swap, as the decider reads it.
+fn decide_err(id: i64, e: ProposalError) -> DecideError {
+    match e {
+        ProposalError::StateChanged { actual, .. } => DecideError::NotPending { id, state: actual },
+        ProposalError::Changed { .. } => DecideError::Changed { id },
+        e => e.into(),
     }
 }
 

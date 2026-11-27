@@ -54,6 +54,7 @@
 //! ([`ProposalStore::with_clock`]) so the expiry and the rate window are
 //! tested without sleeping.
 
+pub mod dashboard;
 pub mod dispatch;
 pub mod executor;
 pub mod notify;
@@ -131,8 +132,6 @@ impl ProposalState {
     }
 
     /// Whether no further transition leaves this state.
-    // Read by the terminal-transition index and the dashboard, which follow.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_final(self) -> bool {
         !matches!(
             self,
@@ -317,6 +316,41 @@ pub struct Settle {
     pub deny_reason: Option<String>,
     pub failed_step: Option<i64>,
     pub result: Option<Value>,
+    /// When set, the transition happens only if the proposal's
+    /// [`revision`] is still this one, checked in the same store call as
+    /// the state swap ([`ProposalError::Changed`] otherwise): the owner
+    /// decides on what they saw, never on a later dedupe update of it.
+    pub expect_revision: Option<String>,
+}
+
+/// The revision of what the owner decides on: a SHA-256 (hex) over the
+/// proposal's rationale, evidence, priority and every step's tool,
+/// arguments, digest and resolved target, as one JSON array (an unambiguous
+/// encoding). A dedupe update that changes any of them changes it; a change
+/// of state does not.
+pub fn revision(p: &Proposal) -> String {
+    use sha2::{Digest, Sha256};
+    let steps: Vec<Value> = p
+        .steps
+        .iter()
+        .map(|s| {
+            Value::Array(vec![
+                Value::from(s.idx),
+                Value::from(s.tool.clone()),
+                s.args.clone(),
+                Value::from(s.digest.clone()),
+                s.resolved_target.clone(),
+            ])
+        })
+        .collect();
+    let doc = Value::Array(vec![
+        Value::from("proposal-revision-v1"),
+        Value::from(p.rationale.clone()),
+        p.evidence.clone().unwrap_or(Value::Null),
+        Value::from(p.priority),
+        Value::Array(steps),
+    ]);
+    hex::encode(Sha256::digest(doc.to_string().as_bytes()))
 }
 
 /// A proposal store failure.
@@ -362,6 +396,8 @@ pub enum ProposalError {
     KeyHeld { id: i64 },
     #[error("stored proposal {id} cannot be read: {what}")]
     Corrupt { id: i64, what: &'static str },
+    #[error("proposal {id} changed since it was read")]
+    Changed { id: i64 },
 }
 
 impl From<rusqlite::Error> for ProposalError {
@@ -684,6 +720,30 @@ impl ProposalStore {
             .await
     }
 
+    /// The `limit` (clamped to [`MAX_LIST`]) most recently changed
+    /// proposals that are not pending, newest change first, each with its
+    /// steps: what the dashboard lists below the pending ones.
+    pub async fn recent_decided(&self, limit: u32) -> Result<Vec<Proposal>, ProposalError> {
+        let limit = limit.clamp(1, MAX_LIST);
+        self.store
+            .call(move |c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {COLUMNS} FROM proposals WHERE state <> 'pending' \
+                     ORDER BY updated_at DESC, id DESC LIMIT ?1"
+                ))?;
+                let raws = stmt
+                    .query_map([limit], RawProposal::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                raws.into_iter()
+                    .map(|r| {
+                        let steps = steps_of(c, r.id)?;
+                        r.into_proposal(steps)
+                    })
+                    .collect()
+            })
+            .await
+    }
+
     /// The proposals before `before` (an earlier id) of `source` with
     /// `dedupe_key`, newest first, at most `limit` (clamped to
     /// [`MAX_LIST`]): what an outcome callback reports as the history of
@@ -736,6 +796,15 @@ impl ProposalStore {
         self.store
             .call(move |c| {
                 let result = settle.result.as_ref().map(json_text);
+                // One store call holds the connection: nothing writes between
+                // this read and the swap below.
+                if let Some(expected) = &settle.expect_revision
+                    && let Some(p) = load(c, id)?
+                    && p.state == from
+                    && revision(&p) != *expected
+                {
+                    return Err(ProposalError::Changed { id });
+                }
                 let changed = c.execute(
                     "UPDATE proposals SET state = ?3, updated_at = ?4, \
                      decided_by = coalesce(?5, decided_by), \

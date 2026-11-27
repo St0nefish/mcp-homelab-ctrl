@@ -4700,6 +4700,107 @@ redirects** (a `3xx` is a failure) and does not read the response body.
   out may have reached it). Each try is signed afresh, so the timestamp and
   signature differ between retries while the body and the delivery id do not.
 
+### The proposals dashboard
+
+The owner (admin) decides proposals on an HTML dashboard served by
+`crates/hlctrl-mcp/src/proposals/dashboard.rs`. It is not an MCP tool and no
+grant or MCP client reaches it: it is a second listener on
+`proposals.dashboard_bind`, with its own router that mounts no MCP, health,
+webhook or OAuth route, and the main listener mounts none of its routes. It
+starts only at server start, when `dashboard_bind` is set, proposals are
+enabled and `HOMELAB_MCP_STATE_DIR` is set; a reload does not start, stop or
+move it. Either listener ending stops the server.
+
+It is meant to sit behind a reverse proxy that authenticates the owner
+(Authelia forward-auth through Traefik) and adds a shared secret, on an
+address only the proxy can reach. **The proxy's access rule must admit only
+the owner**: every user the proxy vouches for may approve, unless
+`dashboard_users` narrows it.
+
+**Configuration.** `proposals.dashboard_bind`, `proposals.public_base_url` and
+`proposals.dashboard_users` in `server.yaml`, and the secret
+`HL_PROPOSALS_PROXY_SECRET` (`_FILE` and `_OP_REF` accepted, at least 32
+bytes). With `dashboard_bind` set, the server refuses to start without the
+secret, naming only the variable; there is no default and no open mode.
+`dashboard_users` (default empty: any user the proxy vouches for) lists the
+`Remote-User` names admitted, matched exactly. `public_base_url` and
+`dashboard_users` are read on every request, so a reload applies at once. A
+dashboard behind TLS must set `public_base_url`: without it, the forms expect
+`Origin: http://<Host>`, and a browser on an `https` page sends `https`.
+
+**Every request**, whatever its path or method, is judged before it is
+routed, in this order:
+
+| Check | Refusal |
+|---|---|
+| `X-Hlctrl-Proxy-Secret` present once, equal to the secret (constant-time) | `401` |
+| `Remote-User` present once: 1 to 128 characters, valid UTF-8, no control character, no surrounding whitespace | `401` |
+| Proposals enabled in the policy in force | `503` |
+| With `public_base_url` set: `Host` equals its `host[:port]` (case-insensitive) | `421` |
+| With `dashboard_users` non-empty: `Remote-User` is one of them | `403` |
+
+Every `401` has the same body, whatever caused it. `Remote-User` is trusted
+only together with the secret; `Remote-Groups` and every other forwarded
+header (`X-Forwarded-*` included) are ignored.
+
+**Routes**, as the listener serves them. Links, form actions and redirects
+put the path of `public_base_url` in front, so a proxy that serves the
+dashboard under a path strips that path before forwarding:
+
+| Route | Answer |
+|---|---|
+| `GET /` | `303` to `/proposals` |
+| `GET /proposals` | The list: pending proposals by priority (highest first), then age (oldest first), at most 100; below them the 50 most recently changed others, decided ones dimmed and those `resolved`, `superseded` or `expired` dimmer |
+| `GET /proposals/{id}` | One proposal: source, dedupe key, proposer, grant, priority, age, rationale, evidence, decision and result, every step (index, tool, arguments, resolved target, digest, state, result), the earlier proposals with the same source and dedupe key, and, only while it is pending, the approve and deny forms. `404` for an unknown or malformed id |
+| `POST /proposals/{id}/approve` | Approve (below) |
+| `POST /proposals/{id}/deny` | Deny, with an optional `reason` (below) |
+| `GET /assets/dashboard.css` | The stylesheet |
+
+Anything else is `404`. The page has no script. What an agent wrote (source,
+dedupe key, rationale, evidence, tools, arguments, results, deny reasons, the
+proposer's label) is shown escaped, with every control, bidirectional or
+invisible formatting character written as `\u{...}`. A JSON value is
+pretty-printed when that fits in 65536 bytes and shown compact otherwise, so a
+step's arguments (bounded at that size when proposed) are always shown whole;
+only a larger value is cut, with an explicit `[N bytes omitted]` marker, never
+silently. Links,
+form actions and redirects are built from the integer id only.
+
+**Deciding.** A decision is a form-urlencoded POST of at most 16 KiB (`413`
+past it) with the fields `token`, `revision` and, for a denial, `reason`; any
+other field is refused. The checks, in order:
+
+| Check | Refusal |
+|---|---|
+| `Origin` present once and equal to the origin of `public_base_url`, or `http://<Host>` without one (no `Referer` fallback) | `403` |
+| The form parses | `400` (`413` too large) |
+| `token` is the HMAC-SHA256, under a key derived from the proxy secret, of the user, the proposal id, the action and `revision` | `403` |
+| The proposal exists and is pending | `404`, `409` |
+| `revision` is the proposal's current revision: a hash of its rationale, evidence, priority and every step's tool, arguments, digest and resolved target | `409` ("this proposal changed, reload") |
+
+The revision is checked again in the same store operation as the state
+change, so a dedupe update that lands while the owner reads the page refuses
+the decision rather than approving a proposal the owner did not see. The
+decision is then made as in §Deciding and running a proposal, with
+`Remote-User` as `decided_by` and as the audit row's `approver`. Its refusals
+map to `503` (proposals off), `404`, `409` (decided already, or changed),
+`410` (expired) and `400` (an invalid deny reason); a store failure is `500`.
+A deny reason's CRLF line endings (how a browser submits a textarea) become
+LF, and an empty one is no reason. Success is a `303` to the proposal's page.
+
+**Response headers**, on every response, refusals and `404`s included:
+
+| Header | Value |
+|---|---|
+| `Content-Security-Policy` | `default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` |
+| `X-Frame-Options` | `DENY` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `same-origin` (under `no-referrer` a browser sends `Origin: null` on a form POST, which the Origin check refuses; the pages link nowhere off-site) |
+| `Cache-Control` | `no-store` |
+
+The dashboard logs who decided which proposal, never the proxy secret, a
+form token or a request body.
+
 ---
 
 ## Administration tools — tier: admin

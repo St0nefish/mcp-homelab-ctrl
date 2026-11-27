@@ -16,6 +16,9 @@ use crate::proposals::dispatch::{self, Outcome};
 /// The executor of approved proposals, on this module's fixture.
 mod replay;
 
+/// The owner's dashboard, on this module's fixture.
+mod dashboard;
+
 const NODE: &str = "nodeA";
 const PROJECT: &str = "jellyfin";
 

@@ -14,6 +14,7 @@
 //! | `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
 //! | `HL_PROPOSALS_MATRIX_WEBHOOK_URL_OP_REF` | `HL_PROPOSALS_MATRIX_WEBHOOK_URL` / `_FILE` (the hookshot webhook URL, which is itself the secret) |
 //! | `HL_PROPOSALS_CALLBACK_SECRET_OP_REF` | `HL_PROPOSALS_CALLBACK_SECRET` / `_FILE` (the HMAC key of proposal callbacks) |
+//! | `HL_PROPOSALS_PROXY_SECRET_OP_REF` | `HL_PROPOSALS_PROXY_SECRET` / `_FILE` (the header value the reverse proxy injects in front of the proposals dashboard) |
 //! | `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
 //!
 //! Rules, each with a test below:
@@ -60,11 +61,12 @@ pub const SSH_IDENTITY_OP_REF_VAR: &str = "SSH_IDENTITY_OP_REF";
 const SSH_IDENTITY_FILE_VAR: &str = "SSH_IDENTITY_FILE";
 
 /// Secret-valued variables that may be given as `<VAR>_OP_REF`.
-pub const OP_REF_VARS: [&str; 4] = [
+pub const OP_REF_VARS: [&str; 5] = [
     "HL_STATE_TOKEN",
     "HL_STATE_WEBHOOK_SECRET",
     "HL_PROPOSALS_MATRIX_WEBHOOK_URL",
     "HL_PROPOSALS_CALLBACK_SECRET",
+    "HL_PROPOSALS_PROXY_SECRET",
 ];
 
 /// Name of the directory made under the secret directory.

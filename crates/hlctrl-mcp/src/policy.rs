@@ -186,6 +186,7 @@
 //! proposals:
 //!   dashboard_bind: 127.0.0.1:8081
 //!   public_base_url: https://triage.example.org
+//!   dashboard_users: [owner]
 //!   pending_ttl: 7d
 //!   deny_cooloff: 24h
 //!   flap_window: 15m
@@ -202,11 +203,19 @@
 //!
 //! - `enabled` (default `true`): `false` keeps the section but turns
 //!   proposals off.
-//! - `dashboard_bind`: the `ip:port` the owner's dashboard listens on; read
-//!   once at startup (a listener cannot move on a reload).
+//! - `dashboard_bind`: the `ip:port` the owner's dashboard listens on
+//!   (`proposals/dashboard.rs`); read once at startup (a listener cannot
+//!   move on a reload). With it set, the server refuses to start without
+//!   the reverse proxy's shared secret `HL_PROPOSALS_PROXY_SECRET`.
 //! - `public_base_url`: the `http` or `https` origin the owner reaches the
-//!   dashboard at, for links and the origin check; no credentials, query or
-//!   fragment.
+//!   dashboard at, for links, the `Host` check and the `Origin` check of
+//!   its forms; no credentials, query or fragment. A dashboard behind TLS
+//!   must set it: without it the forms expect `Origin: http://<Host>`.
+//! - `dashboard_users`: the `Remote-User` names the dashboard admits, matched
+//!   exactly; empty or absent admits every user the proxy vouches for (so
+//!   the proxy's access rule must admit only the owner). Each name is 1 to
+//!   128 characters with no control character and no surrounding
+//!   whitespace. Read on every request, so a reload applies at once.
 //! - `pending_ttl` (default `7d`): how long a proposal waits for the owner
 //!   before it expires.
 //! - `deny_cooloff` (default `24h`): how long after a denial the same
@@ -482,6 +491,9 @@ pub struct ProposalsSection {
     pub dashboard_bind: Option<std::net::SocketAddr>,
     /// The origin the owner reaches the dashboard at.
     pub public_base_url: Option<String>,
+    /// The `Remote-User` names the dashboard admits; empty admits any.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    pub dashboard_users: Vec<String>,
     /// How long a proposal waits for the owner before it expires.
     pub pending_ttl: ProposalDuration,
     /// How long after a denial the same source and key may not be proposed
@@ -509,6 +521,7 @@ impl Default for ProposalsSection {
             enabled: true,
             dashboard_bind: None,
             public_base_url: None,
+            dashboard_users: Vec::new(),
             pending_ttl: ProposalDuration::from_secs(7 * 86_400),
             deny_cooloff: ProposalDuration::from_secs(86_400),
             flap_window: ProposalDuration::from_secs(15 * 60),
@@ -584,9 +597,14 @@ impl ProposalsSection {
     /// `callback_allowlist` entry that is not an `http` or `https` URL with a
     /// host and no credentials (a `public_base_url` also no query or
     /// fragment, and an allowlist entry neither), a `callbacks` entry that is
-    /// not a valid URL under an allowlist prefix ([`Self::callback_url`]), or
-    /// a `rate_cap` outside 1 to 1000.
+    /// not a valid URL under an allowlist prefix ([`Self::callback_url`]), a
+    /// `dashboard_users` entry that is not a valid approver name, or a
+    /// `rate_cap` outside 1 to 1000.
     pub fn checked(self) -> Result<Self, String> {
+        for user in &self.dashboard_users {
+            crate::proposals::executor::approver(user)
+                .map_err(|e| format!("proposals.dashboard_users {user:?}: {e}"))?;
+        }
         if let Some(url) = &self.public_base_url {
             let parsed = http_url("proposals.public_base_url", url)?;
             if parsed.query().is_some() || parsed.fragment().is_some() {
@@ -1923,6 +1941,10 @@ mod tests {
         // A bare list key is empty.
         let bare = PolicyConfig::from_yaml("proposals:\n  callback_allowlist:\n").unwrap();
         assert!(bare.proposals().unwrap().callback_allowlist.is_empty());
+        assert!(d.dashboard_users.is_empty());
+        let users =
+            PolicyConfig::from_yaml("proposals:\n  dashboard_users: [owner, 'a b']\n").unwrap();
+        assert_eq!(users.proposals().unwrap().dashboard_users, ["owner", "a b"]);
     }
 
     /// An unknown key or a bad value in `proposals` refuses the whole file,
@@ -1988,6 +2010,15 @@ mod tests {
             (
                 "proposals:\n  callback_allowlist: ['']\n",
                 "callback_allowlist",
+            ),
+            (
+                "proposals:\n  dashboard_users: [' owner']\n",
+                "dashboard_users",
+            ),
+            ("proposals:\n  dashboard_users: ['']\n", "dashboard_users"),
+            (
+                "proposals:\n  dashboard_users: [\"own\\ter\"]\n",
+                "dashboard_users",
             ),
             ("proposals: yes\n", ""),
         ] {

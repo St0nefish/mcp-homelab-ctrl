@@ -11203,6 +11203,14 @@ async fn main() -> anyhow::Result<()> {
 
     let webhook_state = webhook::WebhookState::new(repo, propagator);
 
+    // The owner's proposals dashboard: its own listener and router, bound
+    // now so a bad address stops startup.
+    let dashboard = proposals_dashboard(
+        &server,
+        secret_or_fetched(&fetched, proposals::dashboard::PROXY_SECRET_VAR)?,
+    )
+    .await?;
+
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
 
@@ -11276,9 +11284,66 @@ async fn main() -> anyhow::Result<()> {
         "hlctrl-mcp started",
     );
 
-    axum::serve(listener, app).await.context("server error")?;
+    match dashboard {
+        // Either listener ending ends the process.
+        Some((dash_listener, dash_app)) => {
+            use std::future::IntoFuture as _;
+            tokio::select! {
+                r = axum::serve(listener, app).into_future() => r.context("server error")?,
+                r = axum::serve(dash_listener, dash_app).into_future() => {
+                    r.context("proposals dashboard server error")?
+                }
+            }
+        }
+        None => axum::serve(listener, app).await.context("server error")?,
+    }
 
     Ok(())
+}
+
+/// The proposals dashboard's listener and app, when `proposals.dashboard_bind`
+/// is set, proposals are enabled and a state database exists. With the bind
+/// set, the proxy's shared secret (`secret`) is required whatever else holds:
+/// its absence stops the server, naming only its variable
+/// ([`proposals::dashboard::startup_secret`]). A bind that fails stops the
+/// server too.
+async fn proposals_dashboard(
+    server: &HomelabServer,
+    secret: Option<String>,
+) -> anyhow::Result<Option<(tokio::net::TcpListener, Router)>> {
+    let (bind, enabled, secret) = {
+        let policy = server.policy.current();
+        let section = policy.proposals();
+        let secret =
+            proposals::dashboard::startup_secret(section, secret).map_err(anyhow::Error::msg)?;
+        (
+            section.and_then(|s| s.dashboard_bind),
+            section.is_some_and(|s| s.enabled),
+            secret,
+        )
+    };
+    let (Some(bind), Some(secret)) = (bind, secret) else {
+        return Ok(None);
+    };
+    if !enabled {
+        info!(
+            addr = %bind,
+            "proposals dashboard not started: proposals are disabled (it starts only at startup)"
+        );
+        return Ok(None);
+    }
+    let Some(dashboard) = proposals::dashboard::Dashboard::new(server, secret) else {
+        warn!(
+            addr = %bind,
+            "proposals dashboard not started: {STATE_DIR_VAR} is not set, so there are no proposals"
+        );
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("failed to bind the proposals dashboard to {bind}"))?;
+    info!(addr = %bind, "proposals dashboard started");
+    Ok(Some((listener, proposals::dashboard::router(dashboard))))
 }
 
 // ---------------------------------------------------------------------------
@@ -12248,6 +12313,53 @@ mod tests {
         let resp = get(&server, "/probe", &[]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
         assert!(www_authenticate(&resp).is_some());
+    }
+
+    // The main listener mounts no dashboard route: a dashboard path is the MCP
+    // fallback's like any other, behind the auth layer, and the proxy's
+    // headers (a forged `Remote-User` with the dashboard's secret header)
+    // authenticate nothing there.
+    #[tokio::test]
+    async fn the_main_listener_serves_no_dashboard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let app = assemble_router(
+            Router::new().fallback(|| async { "mcp" }),
+            unauthenticated_routes(dir.path()),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+        let client = reqwest::Client::new();
+        for (method, path) in [
+            (reqwest::Method::GET, "/proposals"),
+            (reqwest::Method::GET, "/proposals/1"),
+            (reqwest::Method::POST, "/proposals/1/approve"),
+            (reqwest::Method::GET, "/assets/dashboard.css"),
+        ] {
+            let url = format!("{}{path}", server.base);
+            let resp = client
+                .request(method.clone(), &url)
+                .header("remote-user", "owner")
+                .header(
+                    "x-hlctrl-proxy-secret",
+                    "a-proxy-secret-of-at-least-32-bytes",
+                )
+                .send()
+                .await
+                .expect("request failed");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+            let resp = client
+                .request(method.clone(), &url)
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .send()
+                .await
+                .expect("request failed");
+            assert_eq!(resp.text().await.expect("body"), "mcp", "{method} {path}");
+        }
     }
 
     // `main` mounts the MCP service as the router's FALLBACK, not a route.

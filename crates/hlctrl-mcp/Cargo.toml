@@ -56,6 +56,12 @@ bytes = "1"
 # `ServiceExt::oneshot`: the proposal dispatcher sends a tool call to the MCP
 # service in-process (`proposals::dispatch`). Already in the tree through axum.
 tower = { version = "0.5", features = ["util"] }
+# The proposals dashboard (`proposals::dashboard`): HTML rendered on the
+# server with compile-time escaping (rendered to a `String`, so no web
+# framework feature), and constant-time comparison of the proxy's shared
+# secret (`subtle` is already in the tree through the crypto crates).
+maud = "0.27"
+subtle = "2.6"
 
 [[test]]
 name = "integration"
