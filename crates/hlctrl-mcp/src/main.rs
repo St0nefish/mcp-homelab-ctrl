@@ -95,6 +95,7 @@ mod principals;
 mod progress;
 mod prompts;
 mod propagate;
+mod proposals;
 mod role;
 mod sessions;
 mod startup_secrets;

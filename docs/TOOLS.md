@@ -85,12 +85,13 @@ or a stored one, is read as the tool that replaced it; a description-overrides
 key naming one is refused (§Description overrides). The table is
 `ops::TOOL_ALIASES`. The tool that replaced a former one performs more ops
 than it did, so a former name never relaxes it: `required` under a former
-name carries across, but `not_required` applies only when the former names
-set to it together cover every op of the current tool
+name carries across (as does `propose`), but `not_required` applies only when
+the former names set to it together cover every op of the current tool
 (the ops column of `ops::TOOL_ALIASES`); otherwise it is dropped, with a
 warning in the server log (once per distinct drop per server process), and
 the tool keeps its default. Two keys that meet on one tool
-and disagree resolve to `required`.
+and disagree resolve to the stricter (`propose` over `required` over
+`not_required`).
 
 | Former name | Now |
 | --- | --- |
@@ -193,7 +194,12 @@ and disagree resolve to `required`.
   needs the user's approval, and asks through the client's *gate*. Grant
   principals (tenants) are never asked: their calls are confined by their
   rules and the node's helper, and their tool list carries the per-grant
-  approval flags only.
+  approval flags only. A grant's `approval` value is `required` (advertise
+  the flag), `not_required` (advertise none) or `propose`: the grant may not
+  call the op directly and may only propose it, so no flag is advertised for
+  it (a `propose` value resolves to not flagged, as `not_required` does). Where
+  two settings of one key meet, the stricter wins: `propose` over `required`
+  over `not_required`.
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
     (the tools marked `*`); `dynamic` asks when a trigger fires
@@ -4461,10 +4467,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
 - **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
-  "approval": {<key>: "required" | "not_required"}, "compose": <allowance>,
-  "exec_privileged": <bool>}, …], "approval": {<tool>: "required" |
-  "not_required"}}`. At least one rule, each with at least one op; unknown
-  fields anywhere are refused. Op keys are
+  "approval": {<key>: "required" | "not_required" | "propose"}, "compose":
+  <allowance>, "exec_privileged": <bool>}, …], "approval": {<tool>:
+  "required" | "not_required" | "propose"}}`. At least one rule, each with at
+  least one op; unknown fields anywhere are refused. `propose` means the grant
+  may only propose the op (through `homelab_propose`), never call it
+  directly, and advertises no approval flag. **Downgrade:** a build that
+  predates `propose` cannot read a stored spec that holds it (the grant is
+  reported corrupt and its token is refused): do not roll the server back to
+  such a build while any grant carries `propose`, or first replace those
+  specs. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
   exactly one of `{"type": "project", "node", "project", "root"?}`, `{"type": "root",
   "node", "root"}` (a policy root's name: `[a-z][a-z0-9_-]{0,31}`), `{"type":
@@ -4662,7 +4674,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `patch`, or `spec` without `expected_spec_hash`, is `invalid_input`.
 - **Patch:** `{"remove_rules": [<target>, …], "add_rules": [<rule>, …],
   "remove_approval": [<tool>, …], "set_approval": {<tool>: "required" |
-  "not_required"}}`, every field optional, at least one non-empty; unknown
+  "not_required" | "propose"}}`, every field optional, at least one non-empty; unknown
   fields are refused. The server applies it to the grant's stored spec, in
   this order: every rule whose target equals one in `remove_rules` (every
   field compared exactly) is removed, and a target that matches no rule is
@@ -4740,10 +4752,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
     the target types a rule listing it may name (exactly those a spec with
     that op on that type passes; a `path` target without `project`),
     whether a `node` rule may list it, and whether its tool is advertised
-    with the approval flag by default (`required` | `not_required`).
+    with the approval flag by default (`required` | `not_required`; a
+    default is never `propose`, which only a spec sets).
   - `constraints`: wildcard characters, the ungrantable ops and
     categories, the label's limits, the lifetime rule (`ttl_minutes` 1 to
-    10080, or `no_expiry`), the approval values and `refusal_codes`, every
+    10080, or `no_expiry`), the approval values (`required`, `not_required`,
+    `propose`) and `refusal_codes`, every
     `code` a spec, a patch or a grant argument can be refused with.
   - `schema_hash`: the lowercase hex SHA-256 of the document's JSON without
     this field. It changes exactly when the content does (an op added, a
@@ -4782,7 +4796,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   the stored one does not and the reverse (for a create, every rule is
   added); `approval_changes` lists each tool whose override differs, as
   `{"tool", "before", "after"}` (`[]` for none), `before` and `after` being
-  `required`, `not_required` or `null` for no override (the tool's default);
+  `required`, `not_required`, `propose` or `null` for no override (the tool's default);
   `rule_approval_changes` lists each rule-level override that differs, per
   target (rules on one target count as one, the stricter setting kept) and
   `key` (an op key or tool name as written in the rule), with `before` and
@@ -10073,7 +10087,9 @@ principal. For a grant, each tool's `_meta["anthropic/requiresUserInteraction"]`
 starts from its mode (`server.yaml` `approval.tools` over the compiled-in
 table: flagged when `always`, §Conventions, *Approval*) unless its spec sets
 an approval for the tool, in its `approval` map or in the `approval` map of an
-allow rule: `required` sets the flag, `not_required` removes it. A grant can
+allow rule: `required` sets the flag, `not_required` removes it, and `propose`
+advertises none (the grant may only propose the op, never call it, so there is
+no call to prompt for). A grant can
 be given `homelab_compose_remove` with no prompt, or `homelab_logs` with one.
 An operator's flags follow its client's gate instead (§Conventions,
 *Approval*), never a grant's overrides.
@@ -10090,7 +10106,8 @@ of the tool that some rule lists (and that takes effect there), the value is,
 in order: the rule's entry for the op key, the rule's entry for the tool
 name, the grant-level `approval` entry for the tool, the tool's compiled-in
 default. The tool is advertised with the flag when any of those values is
-`required`: across ops and across rules, the stricter setting wins. A tool no
+`required` (`propose` counts as not flagged): across ops and across rules, the
+stricter setting wins. A tool no
 rule lists (one served to every grant) takes the grant-level entry, else the
 default; with no rule-level entry anywhere, so does every tool. A rule-level
 `not_required` therefore removes the flag only when no other rule or op of the
@@ -10157,6 +10174,7 @@ run`. A row:
   "principal_kind": "operator" | "grant" | "system",
   "principal": "oauth:<sub>" | "oauth" (token without a subject) | "static-token" | "unauthenticated" | "<grant label>" | "system",
   "client_id": "<oauth client id>" | null,
+  "approver": "<who approved the call>" | null,
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull" | "helper/update",
   "op": "compose.restart" | null,
@@ -10171,6 +10189,11 @@ run`. A row:
   token, unauthenticated mode, grants, system rows, forge-request rows, and
   any row stored without one). `homelab_audit_list` returns it
   in every row; the `principal` filter does not match it.
+- `approver` is who approved a call that ran because someone other than its
+  principal said so (a replayed, owner-approved proposal: the `principal`
+  is the grant that proposed it, the `approver` the owner who approved it).
+  It is `null` on every other row, and on every row written before the column
+  existed. `homelab_audit_list` returns it in every row.
 - Each tool-call row is also logged at `info` as `audited tool call` with
   `principal`, `client_id` (`-` when none), `tool` and `outcome` (the row's
   `decision`: `allow` or `deny`). System rows, forge-request rows and
@@ -10282,7 +10305,7 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
-- **Row size.** A row's `principal`, `tool`, `reason` and `client_id` keep at most 1024
+- **Row size.** A row's `principal`, `tool`, `reason`, `client_id` and `approver` keep at most 1024
   characters (cut with a trailing `…`; the list tool's `principal` and `tool`
   filters are cut the same way before matching), and a `target` over 8 KiB is stored as
   `{"truncated": true, "prefix"}` holding its first 1024 characters, so what

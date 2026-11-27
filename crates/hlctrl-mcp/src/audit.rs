@@ -251,6 +251,11 @@ pub struct AuditRecord {
     /// its content or could not scrub its Loki lines, `allow, then refused:
     /// <refusal>`; otherwise `None`.
     pub reason: Option<String>,
+    /// Who approved the call, for a call that ran because someone other
+    /// than its principal approved it (an approved proposal's replay: the
+    /// owner who approved it; the principal is the grant that proposed it).
+    /// `None` for every other row.
+    pub approver: Option<String>,
 }
 
 impl AuditRecord {
@@ -270,6 +275,7 @@ impl AuditRecord {
             target: None,
             decision: AuditDecision::Allow,
             reason: None,
+            approver: None,
         }
     }
 
@@ -301,6 +307,7 @@ impl AuditRecord {
                 AuditDecision::Deny
             },
             reason,
+            approver: None,
         }
     }
 
@@ -639,7 +646,8 @@ pub struct RateLimited {
 }
 
 const INSERT: &str = "INSERT INTO audit (at, principal_kind, principal, grant_id, tool, op, \
-                      target, decision, reason, client_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+                      target, decision, reason, client_id, approver) \
+                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
 
 /// Most characters of a caller-supplied text (a tool name, a refusal's reason)
 /// one row keeps.
@@ -696,6 +704,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
     let principal = clipped(&r.principal);
     let reason = r.reason.as_deref().map(clipped);
     let client_id = r.client_id.as_deref().map(clipped);
+    let approver = r.approver.as_deref().map(clipped);
     tx.execute(
         INSERT,
         params![
@@ -709,6 +718,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
             r.decision.as_str(),
             reason.as_deref(),
             client_id.as_deref(),
+            approver.as_deref(),
         ],
     )?;
     Ok(())
@@ -765,6 +775,7 @@ fn suppressed_row(grant_id: &str, principal: &str, minute: i64, count: u32) -> A
         reason: Some(format!(
             "{count} further refused call(s) in this minute not recorded one by one (rate cap)"
         )),
+        approver: None,
     }
 }
 
@@ -984,7 +995,7 @@ impl AuditLog {
             .call(move |c| {
                 let mut stmt = c.prepare(
                     "SELECT id, at, principal_kind, principal, grant_id, tool, op, target, \
-                     decision, reason, client_id FROM audit \
+                     decision, reason, client_id, approver FROM audit \
                      WHERE (?1 IS NULL OR principal = ?1 OR grant_id = ?1) \
                        AND (?2 IS NULL OR tool = ?2) \
                        AND (?3 IS NULL OR at >= ?3) \
@@ -1033,6 +1044,7 @@ struct RawEntry {
     decision: String,
     reason: Option<String>,
     client_id: Option<String>,
+    approver: Option<String>,
 }
 
 impl RawEntry {
@@ -1049,6 +1061,7 @@ impl RawEntry {
             decision: r.get(8)?,
             reason: r.get(9)?,
             client_id: r.get(10)?,
+            approver: r.get(11)?,
         })
     }
 
@@ -1075,6 +1088,7 @@ impl RawEntry {
                 target,
                 decision,
                 reason: self.reason,
+                approver: self.approver,
             },
         })
     }
@@ -1404,6 +1418,45 @@ mod tests {
         let id = page.entries[0].record.client_id.as_deref().unwrap();
         assert_eq!(id.chars().count(), MAX_TEXT_CHARS + 1);
         assert!(id.ends_with('…'));
+    }
+
+    /// The approver of a row is stored, cut like the other caller-supplied
+    /// texts, and listed back; a row without one lists `null`.
+    #[tokio::test]
+    async fn the_approver_is_recorded_and_listed() {
+        let (_dir, log) = log().await;
+        log.record(AuditRecord::for_call(&operator(), "homelab_status", &[]))
+            .await;
+        log.record(AuditRecord {
+            approver: Some("owner".into()),
+            ..AuditRecord::for_call(&operator(), "homelab_status", &[])
+        })
+        .await;
+        log.record(AuditRecord {
+            approver: Some("a".repeat(MAX_TEXT_CHARS * 2)),
+            ..AuditRecord::for_call(&operator(), "homelab_status", &[])
+        })
+        .await;
+        let page = log
+            .list(AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let approvers: Vec<Option<&str>> = page
+            .entries
+            .iter()
+            .rev()
+            .map(|e| e.record.approver.as_deref())
+            .collect();
+        assert_eq!(approvers[0], None);
+        assert_eq!(approvers[1], Some("owner"));
+        assert_eq!(approvers[2].unwrap().chars().count(), MAX_TEXT_CHARS + 1);
+        let json = serde_json::to_value(&page.entries[2]).unwrap();
+        assert!(json.get("approver").is_some_and(Value::is_null));
+        let json = serde_json::to_value(&page.entries[1]).unwrap();
+        assert_eq!(json["approver"], "owner");
     }
 
     #[tokio::test]
