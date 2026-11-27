@@ -4775,8 +4775,8 @@ redirects** (a `3xx` is a failure) and does not read the response body.
   server POSTs `{"text": "..."}` on a new proposal (not on a dedupe update of
   a pending one), on a reopened one ("Reopened proposal #N ...", its
   condition came back within the flap window), when its source reports the
-  condition cleared ("Proposal #N from <source> resolved on its own:
-  <reason>"), and when one ends: denied, expired, or its run finished
+  condition cleared (`Proposal #N from <source> resolved on its own: <reason>`),
+  and when one ends: denied, expired, or its run finished
   (`done`, `failed`, `interrupted`). An approval posts nothing. A
   reopening and a resolution go to Matrix only: the callback is not made for
   them (the source made the resolving call itself). The text is
@@ -9972,6 +9972,9 @@ The server-side surface is startup configuration only: there is no MCP tool or
 | --- | --- |
 | `HL_STATE_TOKEN_OP_REF` | `HL_STATE_TOKEN` / `_FILE` |
 | `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
+| `HL_PROPOSALS_MATRIX_WEBHOOK_URL_OP_REF` | `HL_PROPOSALS_MATRIX_WEBHOOK_URL` / `_FILE` (the hookshot webhook URL, which is itself the secret) |
+| `HL_PROPOSALS_CALLBACK_SECRET_OP_REF` | `HL_PROPOSALS_CALLBACK_SECRET` / `_FILE` (the HMAC key of proposal callbacks) |
+| `HL_PROPOSALS_PROXY_SECRET_OP_REF` | `HL_PROPOSALS_PROXY_SECRET` / `_FILE` (the value the reverse proxy injects in front of the proposals dashboard) |
 | `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
 
 - **One source per secret.** A reference together with the plain variable, its
@@ -10035,6 +10038,39 @@ configured host only; a request times out after 20 s (5 s to connect).
   repositories, `owner/name` separated by commas or whitespace, that an
   issue's `backlink` may name besides the infra-issue repository. Unset or
   blank: none. An entry that is not a repository aborts startup.
+
+### Proposals
+
+The `proposals` section of `server.yaml` (`crates/hlctrl-mcp/src/policy.rs`,
+`ProposalsSection`) turns on the proposal tools (§Proposals), which also need
+`HOMELAB_MCP_STATE_DIR`. Absent, proposals are off and their tools are not
+listed; `proposals: {}` turns them on with every default. Every key is
+optional, no other key is accepted, and every value is checked when the file
+is read (a bad one refuses the whole file: at startup the server stops, at a
+reload the previous policy stays in force). The section is the owner's
+(admin's) to write, by hand in the state repo; no tool writes it and no grant
+can change it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` keeps the section and turns proposals off. |
+| `dashboard_bind` | none | `ip:port` of the owner's dashboard (§The proposals dashboard). Read once at start. With it set, the server does not start without `HL_PROPOSALS_PROXY_SECRET`. |
+| `public_base_url` | none | The `http` or `https` origin the owner reaches the dashboard at: links, the `Host` check and the forms' `Origin` check. No credentials, query or fragment. |
+| `dashboard_users` | empty | `Remote-User` names admitted, matched exactly (1-128 characters, no control character or surrounding whitespace). Empty admits every user the proxy vouches for. |
+| `pending_ttl` | `7d` | How long a proposal waits for the owner before it expires. |
+| `deny_cooloff` | `24h` | How long after a denial the same op for the same source and `dedupe_key` is refused (§`homelab_propose`). |
+| `flap_window` | `15m` | How long after a resolution a repeat of the same steps reopens the proposal (§`homelab_propose`). |
+| `rate_cap` | `20` | Most proposals one grant may create per hour, 1 to 1000. |
+| `callback_allowlist` | empty | `http` or `https` URL prefixes (no credentials, query or fragment) an outcome callback may be posted to (§Notifying and calling back). |
+| `callbacks` | empty | Proposal `source` to the callback URL for that source; each must lie under an allowlist prefix. A grant carries none. |
+
+The three durations are `<n>s`, `<n>m`, `<n>h` or `<n>d`, from 30 seconds to
+90 days. The secrets are environment variables (`_FILE` and `_OP_REF` forms
+accepted, §Startup secrets from 1Password): `HL_PROPOSALS_PROXY_SECRET` (the
+dashboard; at least 32 bytes), `HL_PROPOSALS_CALLBACK_SECRET` (callback
+signing key; at least 32 bytes) and `HL_PROPOSALS_MATRIX_WEBHOOK_URL`
+(Matrix notices); each channel is off until its secret is set. The runbook,
+with the reverse-proxy setup, is `docs/setup.md` Stage 5.4.
 
 ### Changelog search wiki
 
@@ -10254,14 +10290,15 @@ of the current head.
   server's own state, read once at startup (`crates/hlctrl-mcp/src/main.rs`,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
-  reports grants make (`grant_reports`) and the audit log, and beside it the
+  reports grants make (`grant_reports`), the proposals and their steps, log
+  and search index (§Proposals) and the audit log, and beside it the
   last-good copy of `server.yaml`, `server.yaml.last-good` (§Per-operation
   policy). The directory is created mode 0700
   when absent; the schema is created and migrated to the running build's
   version on open (tracked in `PRAGMA user_version`), and a database whose
   schema is newer than the running build, or a directory that cannot be
   opened, aborts startup. Unset or empty means grants, grant
-  reports and the audit log are disabled and startup logs a warning; every
+  reports, proposals and the audit log are disabled and startup logs a warning; every
   other tool works normally. The image declares `/var/lib/hlctrl-mcp` as a
   volume for it; the deployment sets the variable and mounts persistent
   storage there.
@@ -10269,8 +10306,8 @@ of the current head.
 The grant route (§Routes and principals) reads grants from it, the admin
 tools (§Administration tools) manage them, `homelab_report_status` stores
 grants' reports in it, and every tool call and sidecar forge request is
-recorded in its audit log. Without it the admin tools and
-`homelab_report_status` are not listed, no prompt is listed (§Prompts),
+recorded in its audit log. Without it the admin tools,
+`homelab_report_status` and the proposal tools are not listed, no prompt is listed (§Prompts),
 `/mcp/grant` and the sidecar endpoints beneath it are not mounted, and no
 call is audited.
 

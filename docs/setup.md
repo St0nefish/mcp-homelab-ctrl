@@ -264,7 +264,7 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` and `changelog` per op or project), `loki` (`url`), `shared`,
-`trusted_projects`, `approval`, `standards` and `file_rules`; every key at every level is optional. A bare section key (`approval:`,
+`trusted_projects`, `approval`, `standards`, `file_rules` and `proposals` (Stage 5.4); every key at every level is optional. A bare section key (`approval:`,
 `shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
 or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
 empty. A grant-shaped entry's own allowance lists (`shared.all.networks`, `shared.nodes.<node>.binds`, ...) must
@@ -953,7 +953,8 @@ compose); setting both forms of one variable stops the server.
 **Optional: keep these in 1Password instead.** Mount only a 1Password service-account token
 (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `read_items` on a vault that holds nothing else the
 server should not read) and give `HL_STATE_TOKEN_OP_REF`,
-`HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` as
+`HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` (and, with proposals, the
+`HL_PROPOSALS_*_OP_REF` of Stage 5.4) as
 `op://vault/item/field` references in place of the files above; the server fetches them once at
 startup ([`TOOLS.md`](TOOLS.md), Startup secrets from 1Password). The token file follows the rule
 above (owned by `PUID`, mode 0400). The fetched SSH key needs none: the server, already running as
@@ -1163,6 +1164,7 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
    Note the volume or host path on `/root/.ssh`, on `/var/lib/hlctrl-mcp`, and on any
    `HL_STATE_REPO` / `SSH_KNOWN_HOSTS_FILE` path. A `volume` with a
    64-hex name is anonymous: it is discarded with the container unless step 3 copies it.
+
 2. Stop the server (`stop`, not `down -v`, so no volume is removed):
 
    ```bash
@@ -1179,9 +1181,11 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
 
    If `SSH_KNOWN_HOSTS_FILE` names a file outside `~/.ssh`, chown that file and its
    directory to `$PUID:$PGID` (directory 0700, file 0600): the entrypoint does not.
+
 4. **State directory** (only when `HOMELAB_MCP_STATE_DIR` is set): nothing to do. The
    entrypoint chowns the directory `HOMELAB_MCP_STATE_DIR` names, with the SQLite database and
    its `-wal` / `-shm` files, on first start.
+
 5. **Secrets.** Every file under `secrets:` and the SSH key must be owned by `$PUID` with mode
    0400; the entrypoint never touches `/run/secrets`. When they are already owned by the
    account you picked, only the mode:
@@ -1198,6 +1202,7 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
    anywhere else: `chown -R "$PUID:$PGID"` it on the host or in its volume. An
    `HL_STATE_REPO` that names a path under `/root` must be changed: `/root`
    is unreadable to the server.
+
 7. **`compose.yaml`.** In the `hlctrl-mcp` service:
    - `environment:` gains `PUID: "<uid>"` and `PGID: "<gid>"`;
    - `volumes:` `- ssh:/root/.ssh` becomes `- ssh:/home/hlctrl-mcp/.ssh`;
@@ -1208,6 +1213,7 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
      nothing);
    - an anonymous volume copied in step 3 is now mounted by name (`ssh:` under the top-level
      `volumes:`).
+
 8. Start the new image:
 
    ```bash
@@ -1411,6 +1417,7 @@ can ask, and every `always` grant tool answers `approval_unavailable`.
    puts the client's id in the token's `client_id` claim (unverified here; the server reads
    `client_id`, else `azp`). The client secret goes to `dbm`'s own setup
    (agent-sandbox `docs/setup.md`, *The admin surface*).
+
 2. **AGENT**, in the state repo's `server.yaml`, map that client id to `none`:
 
    ```yaml
@@ -1435,8 +1442,184 @@ without asking and shows as `approved_upstream` in `homelab_audit_list`.
 See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 [`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (administration).
 
+### 5.4 Proposals: a tenant asks the owner (optional)
+
+A grant whose rule gives an op `approval: propose` may not call that op; it files a proposal
+with `homelab_propose`, and the owner approves or denies it on a dashboard, which then runs
+the call as the grant. This is for a headless agent (a triage agent working from alerts, for
+one) that should be able to ask for a restart but not make it. It applies to tenants only: the
+admin's own risky calls keep asking in the session ([`DESIGN.md`](DESIGN.md) 6.2), and the
+owner is the only one who decides a proposal, on the dashboard, never through a tool.
+Proposals are MCP-only: there is no `hlctrl` command. Spec: [`TOOLS.md`](TOOLS.md)
+(Proposals); threat model: [`DESIGN.md`](DESIGN.md) 6.5.
+
+**1. `server.yaml` (AGENT, in the state repo).** `proposals: {}` turns proposals on with every
+default; every key is optional and no other key is accepted:
+
+```yaml
+proposals:
+  enabled: true                      # false keeps the section and turns proposals off
+  dashboard_bind: 0.0.0.0:8081       # ip:port of the owner's dashboard; read once at start
+  public_base_url: https://triage.example.org   # the https origin the owner uses; no path needed
+  dashboard_users: [owner]           # Remote-User names admitted; empty or absent: any the proxy vouches for
+  pending_ttl: 7d                    # default 7d: how long a proposal waits for the owner
+  deny_cooloff: 24h                  # default 24h: the same op for the same key is refused after a denial
+  flap_window: 15m                   # default 15m: a cleared condition that returns reopens one proposal
+  rate_cap: 20                       # default 20 (1 to 1000): proposals one grant may create per hour
+  callback_allowlist:                # URL prefixes an outcome may be posted to
+    - https://courier.example.org/hooks/
+  callbacks:                         # proposal source name -> the URL its outcomes are posted to
+    courier: https://courier.example.org/hooks/triage
+```
+
+Durations are `<n>s`, `<n>m`, `<n>h` or `<n>d`, from 30 seconds to 90 days. Every `callbacks` URL
+must be `http` or `https` with a host, no credentials or fragment, and lie under a
+`callback_allowlist` prefix (same scheme, host and port, whole leading path segments). The
+callback URL is set here and nowhere else: a grant carries none. Proposals also need
+`HOMELAB_MCP_STATE_DIR` (Stage 3.3). A bad value refuses the whole file: the server stops at
+startup, and a reload keeps the previous policy. `dashboard_bind` is read once at start (a
+reload does not start, stop or move the listener); the other keys are read from the policy in
+force.
+
+**2. Secrets (HUMAN).** Each takes `VAR`, `VAR_FILE` or `VAR_OP_REF` (Stage 3.2; one form only,
+or the server stops):
+
+| Variable | For | Rule |
+|---|---|---|
+| `HL_PROPOSALS_PROXY_SECRET` | the dashboard | At least 32 bytes (`openssl rand -hex 32`). **Required whenever `dashboard_bind` is set**: without it the server refuses to start, naming only the variable, even with `enabled: false`; one shorter than 32 bytes also stops it. The same value goes into the reverse proxy (below). |
+| `HL_PROPOSALS_CALLBACK_SECRET` | signed callbacks | At least 32 bytes, else startup stops. Unset: callbacks are off, and the server logs a warning when `callbacks` is non-empty. The receiver holds the same key. |
+| `HL_PROPOSALS_MATRIX_WEBHOOK_URL` | Matrix notices | A hookshot generic-webhook `http` or `https` URL; the URL is the secret. Unset: Matrix is off. An unusable value stops startup. |
+
+**3. The dashboard behind Traefik and Authelia (HUMAN).** The dashboard is a second listener on
+`dashboard_bind` with its own router; it trusts the `Remote-User` header only together with
+`X-Hlctrl-Proxy-Secret`, so the proxy's job is to authenticate the owner and then add the
+secret. Untested against a live Traefik and Authelia as a whole; the points below are what
+the server depends on.
+
+- **Network.** Traefik must reach `dashboard_bind`. With Traefik in another container, bind
+  `0.0.0.0:8081` inside the hlctrl-mcp container, attach it to the network Traefik uses (an
+  external network the Stage 3.3 compose example does not have: add it under the service's
+  `networks:`), and **publish no port for it**. `127.0.0.1` is
+  loopback of the hlctrl-mcp container, which a separate Traefik container cannot reach.
+  `0.0.0.0` listens on every network the container is on, so a host on any of them can send
+  requests: the secret is then the only gate for it. The MCP port (`8080`) is not the
+  dashboard's and answers no dashboard route.
+- **Middleware order on the router for the dashboard's host**, first to last: (1) a
+  `headers` middleware that removes a client's own `Remote-User` and `Remote-Groups`
+  (`customRequestHeaders` with an empty value); (2) the Authelia `forwardAuth` middleware with
+  `authResponseHeaders: [Remote-User]`; (3) a `headers` middleware that adds
+  `X-Hlctrl-Proxy-Secret`. The secret is added **after** Authelia because `forwardAuth` sends the
+  request's headers to the auth server unless `authRequestHeaders` limits them. In Traefik's
+  dynamic configuration the secret is in plain text: keep that file as private as the secret.
+- `passHostHeader` stays `true` (the default). The server compares `Host` with
+  `public_base_url` and answers `421` otherwise.
+- `public_base_url` is the `https` origin the owner's browser uses. Without it the forms
+  expect `Origin: http://<Host>`, and a browser on an `https` page sends `https`, so every
+  POST is refused `403`. If the proxy serves the dashboard under a path prefix, put the prefix
+  in `public_base_url` and have the proxy strip it before forwarding: the dashboard builds its
+  links and redirects with that path in front and serves its routes at `/`.
+- **Authelia.** An `access_control` rule for the dashboard's host with policy `two_factor` and
+  the owner as `subject`, ahead of any broader rule, and **never** `bypass` or `one_factor`:
+  every user the proxy vouches for may approve, unless `dashboard_users` narrows it.
+
+```yaml
+# Traefik dynamic configuration (file provider)
+http:
+  routers:
+    hlctrl-proposals:
+      rule: Host(`triage.example.org`)
+      entryPoints: [websecure]
+      tls: {}
+      service: hlctrl-proposals
+      middlewares:
+        - hlctrl-strip-identity
+        - authelia@file               # forwardAuth, authResponseHeaders: [Remote-User]
+        - hlctrl-proxy-secret
+  middlewares:
+    hlctrl-strip-identity:
+      headers:
+        customRequestHeaders:
+          Remote-User: ""             # an empty value removes the header
+          Remote-Groups: ""
+    hlctrl-proxy-secret:
+      headers:
+        customRequestHeaders:
+          X-Hlctrl-Proxy-Secret: "<the HL_PROPOSALS_PROXY_SECRET value>"
+  services:
+    hlctrl-proposals:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: http://hlctrl-mcp:8081
+```
+
+```yaml
+# Authelia configuration.yml
+access_control:
+  rules:
+    - domain: triage.example.org
+      policy: two_factor
+      subject: "user:owner"
+```
+
+**4. Mint a grant that proposes (HUMAN, in the admin's OAuth session).** Give the op
+`approval: propose` in the rule's `approval` map (keyed by the op key, or by the tool name),
+and a rule for the proposal ops on the `global` target. The agent proposes
+`homelab_compose` `restart` for `hello`; it cannot call it:
+
+```json
+{"allow": [
+  {"ops": ["compose.restart"],
+   "target": {"type": "project", "node": "node1", "project": "hello", "root": "srv"},
+   "approval": {"compose.restart": "propose"}},
+  {"ops": ["proposal.create", "proposal.list", "proposal.read", "proposal.sync",
+           "proposal.resolve", "proposal.search"],
+   "target": {"type": "global"}}
+]}
+```
+
+Check it with `homelab_grant_validate`. A step is accepted only for an op the grant may only
+propose; a grant given the op without `propose` calls it itself and its step is refused.
+`proposal.sync` and `proposal.resolve` can be left out of a grant that should only report
+what it sees. The tools a step may name are `homelab_compose`, `homelab_compose_remove`,
+`homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`, `homelab_docker_exec` and
+`homelab_docker_copy_in`. A grant is never asked: its scope is final, and a proposal adds
+nothing to it.
+
+**5. Notices and callbacks.** Matrix gets a short notice for a new, reopened, resolved,
+denied, expired or finished proposal, with a link to the dashboard page when `public_base_url`
+is set. A callback receiver verifies `X-Hlctrl-Signature` (HMAC-SHA256 over
+`<X-Hlctrl-Timestamp>.<body>`, keyed with `HL_PROPOSALS_CALLBACK_SECRET`) and treats a repeated
+`X-Hlctrl-Delivery` as the same delivery; the scheme and body are in
+[`TOOLS.md`](TOOLS.md), *Notifying and calling back*.
+
+**Gate:**
+
+1. The server log says `proposals dashboard started` with the address (or names why not: the
+   section is disabled, or `HOMELAB_MCP_STATE_DIR` is unset).
+2. From a host on the proxy's network, `curl -i http://hlctrl-mcp:8081/proposals` answers
+   `401` (no secret). With the secret header but no `Remote-User` it also answers `401`.
+3. In a browser signed out of Authelia, `https://triage.example.org/proposals` sends you to
+   the Authelia login; signed in as the owner it lists proposals.
+4. A grant from step 4 proposes a call; it appears pending; deny it with a reason and the
+   grant reads that reason in `homelab_proposal_get`.
+
 ## Limits and sharp edges
 
+- **Proposals are MCP-only and have one approver surface.** There is no `hlctrl` command and
+  no tool that approves or denies; the dashboard is the only way. Its form tokens do not
+  expire while a proposal is pending and unchanged. The dashboard has no rate limit on failed
+  requests (the `401`s): the 32-byte secret is the only bound on guessing it, so keep
+  `dashboard_bind` on networks only the proxy shares.
+- **Matrix and callback delivery is best effort.** A failed send is retried up to three tries
+  in all, then logged and dropped; a notice not yet sent when the server stops is not sent at
+  the next start. The dashboard and `homelab_proposal_get` are the record.
+- **The approval does not pin compose file content.** A replayed step re-resolves everything
+  and is stopped if what it resolved to changed, but a compose file edited between the proposal
+  and the approval is replayed as it is by then ([`DESIGN.md`](DESIGN.md) 6.2). Read the file
+  before approving when that matters.
+- **A grant that holds `propose` cannot be read by an older build.** Do not roll the server
+  back to a build that predates it while any grant carries it; replace those specs first.
 - **Gitea assumptions.** The live-reload webhook and the infra-issue tools speak Gitea. Cloning
   and pushing the state repo accept any git remote.
 - **x86_64 Linux nodes only** for the helper. The Ansible role supports Ubuntu only; the NixOS
@@ -1475,7 +1658,8 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); for every role (the floor): no YAML anchors or aliases, `<<` merge keys, duplicate keys (a key and its quoted spelling, `true` and `"true"`, count as one), unknown keys, byte order mark or empty file; a YAML tag on a value is ignored |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
-| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, a retired `HL_CONFIG_*` or `HL_STATE_WEBHOOK_BRANCH` variable set, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
+| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, a retired `HL_CONFIG_*` or `HL_STATE_WEBHOOK_BRANCH` variable set, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), `proposals.dashboard_bind` set without `HL_PROPOSALS_PROXY_SECRET` (or with a proxy secret under 32 bytes, or an address that cannot be bound), or, with a state directory set, a `HL_PROPOSALS_CALLBACK_SECRET` under 32 bytes or an unusable `HL_PROPOSALS_MATRIX_WEBHOOK_URL`, or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an invalid `proposals` section, an unknown key) |
+| A proposal dashboard request is refused | `401`: the secret header is missing or wrong, or `Remote-User` is missing, repeated or malformed (the proxy's middleware order, Stage 5.4); `421`: `Host` is not `public_base_url`'s (`passHostHeader`); `403`: a user not in `dashboard_users`, or a form `Origin` other than `public_base_url`'s origin; `503`: proposals are off in the policy in force |
 | An admin call answers `approval_unavailable` | The client has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
 | Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |

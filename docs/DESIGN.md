@@ -337,6 +337,35 @@ On every managed node:
   tool, the helper update and status tools, and their `hlctrl` commands) refuses such a node before contacting
   it, `not_found` with `data.reason: no_helper`. `docker_root` is not the signal: it is
   optional on a docker node and only feeds the compose-path fallback.
+- **Proposals** (`crates/hlctrl-mcp/src/proposals.rs` and `proposals/`; MCP-only,
+  with no `hlctrl` counterpart, since the state lives in the server's database).
+  A grant whose rule gives an op `approval: propose` may not call it; it
+  proposes the call, and the owner's approval of the proposal runs it (§6.2).
+  Five parts, all behind a `proposals` section in `server.yaml` and a state
+  directory:
+  - **Store** (`ProposalStore`): proposals, their ordered steps, an append-only
+    log per proposal and an FTS5 index of the ones in a final state, in the
+    state database. It holds the state machine (every change of state a
+    compare-and-swap), the dedupe key, deny cool-off, flap guard and per-grant
+    rate cap. It authorizes no one and runs nothing.
+  - **Capture/replay dispatcher** (`proposals/dispatch.rs`, `approval::ProposalMode`):
+    the server makes a call itself, as the grant, through its own MCP service
+    in process, so the call takes the path a client's call takes (visibility,
+    reason and changelog refusals, resolution, authorization, audit). A mode
+    that only this dispatcher can set (it rides in the request's extensions,
+    never in its arguments, `_meta` or headers) makes it a *capture*, which
+    stops at the call's first approval settle point before anything acts and
+    leaves the ops, the resolved target and a digest, or a *replay* of an
+    approved step, which re-resolves everything and compares the digest at that
+    same point.
+  - **Executor** (`proposals/executor.rs`): the owner's decision on a pending
+    proposal and the background replay of an approved one, step by step as the
+    grant, with the expiry sweep and the start-up sweep that marks a run the
+    server did not finish `interrupted`.
+  - **Notifier** (`proposals/notify.rs`): best-effort Matrix notices and signed
+    callbacks to the agent system that proposed.
+  - **Dashboard** (`proposals/dashboard.rs`): the HTML page on which the owner
+    decides, on a listener of its own (§6.1).
 
 ---
 
@@ -928,7 +957,8 @@ This section is about the **tenant**: a grant principal on `/mcp/grant`, an
 agent that works without a human approving each call. It is the minting
 operator's checklist for what to put in a grant. The **admin** (operator
 sessions and the `hlctrl` CLI) is not held to it: an admin is served every tool
-except `homelab_report_status`, and a risky call asks the owner (§6.2) instead
+except the grant-only ones (`homelab_report_status`, `homelab_propose`,
+`homelab_proposal_sync` and `homelab_proposal_resolve`), and a risky call asks the owner (§6.2) instead
 of being withheld. Trusted automation (an operator client whose gate is `none`)
 is an admin here too. For a tenant, only the entries marked *enforced* are
 refused by the server whatever a grant's spec says (ungrantable in
@@ -998,6 +1028,20 @@ What the read surface (§5.2) exposes, to check before granting a read op:
   them for reading (others are counted, not named); never file content.
 - [ ] `homelab_infra_issue_search`: the infrastructure-issue repository's
   issues.
+- [ ] `homelab_propose` and the proposal tools (ops `proposal.create`, `.list`,
+  `.read`, `.sync`, `.resolve`, `.search`, each on a `global` target; listed
+  only with `proposals` configured, §6.2). Grantable. `homelab_propose` lets a
+  grant queue calls for the owner to approve; it widens nothing by itself,
+  because a step is accepted only for an op the grant's own rules give with
+  `approval: propose` (a step of an op it may call itself is refused), and the
+  step is authorized against the grant's scope when proposed and again when
+  run. Giving the op `approval: propose` rather than a plain allow is what puts
+  the owner between the agent and the action. `proposal.sync` and
+  `proposal.resolve` change only the calling grant's own pending proposals
+  (and `resolve` is a separate op so a grant that may only report a clearing
+  need not be able to propose). The reads show a grant its own grant's
+  proposals only. A grant carrying `propose` cannot be read by a build that
+  predates it, so a rollback needs those specs replaced first.
 
 Reading is also an injection surface, not only a secrecy one: log lines, file
 content, diffs and names, command output, changelog text (including a search
@@ -1005,7 +1049,8 @@ hit's snippet), container env,
 mounts, networks, labels and health output, snapshot names and hold tags,
 sanoid configuration text, compose's own words, forge issue titles and
 labels, changelog tags and nodes, per-node and per-container error text, grant
-status reports, and lock or audit reasons are written by nodes, containers,
+status reports, proposal rationales, evidence, deny reasons, step arguments and
+results (and the search hits made of them), and lock or audit reasons are written by nodes, containers,
 files or other callers, and can carry instructions aimed at the agent that
 reads them. The server marks them and does not alter them. A result of a tool
 that carries such text has a top-level `untrusted` array of JSON Pointer paths
@@ -1028,8 +1073,9 @@ CLI shows a human the raw text and adds no marker.
 
 ### 6.1 Base auth (whole server)
 
-Every route is behind the operator auth layer **except these deliberate
-exceptions**: `GET /healthz` (an unauthenticated liveness probe — TOOLS.md's
+Every route of the main listener is behind the operator auth layer **except
+these deliberate exceptions** (the proposals dashboard is another listener
+with its own gate, below): `GET /healthz` (an unauthenticated liveness probe — TOOLS.md's
 Configuration section), `POST /webhook/gitea` (authenticates by HMAC signature
 instead — §3.1), `/mcp/grant` and the sandbox-sidecar endpoints beneath it,
 `GET /mcp/grant/sandbox-agent/liveness` and `POST
@@ -1094,6 +1140,29 @@ separate transports, neither holding an MCP session. Every tool maps to operatio
 (`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in. A grant has
 an expiry (at most 7 days out, extendable) or none; one without lasts until it
 is revoked, which is the explicit way to end any grant.
+
+**The proposals dashboard listener.** The owner decides proposals (§6.2) on an
+HTML dashboard that is not on the main listener's router at all. With
+`proposals.dashboard_bind` set (read once at start), proposals enabled and a
+state directory, the server binds a second listener whose router mounts the
+dashboard's routes and nothing else (no MCP, health, webhook or OAuth route),
+and the main listener mounts none of its routes. It is meant to sit behind a
+reverse proxy that authenticates the owner (Authelia forward-auth through
+Traefik) on an address only the proxy reaches. The identity it acts on is the
+`Remote-User` header the proxy sets, and **that header is trusted only together
+with `X-Hlctrl-Proxy-Secret`**, a shared secret (`HL_PROPOSALS_PROXY_SECRET`, at
+least 32 bytes) the proxy injects after authenticating: every request, whatever
+its path, is refused `401` (one body for every cause) without the secret
+(compared in constant time) and a single well-formed `Remote-User`. With
+`dashboard_bind` set the server does not start without the secret; there is no
+default and no open mode. `Remote-Groups` and every other forwarded header are
+ignored. `proposals.dashboard_users` can narrow the admitted names; empty, the
+proxy's own access rule is the whole check, so that rule must admit only the
+owner. The authenticated name is the decision's `decided_by` and the audit row's
+`approver`. This listener is the one place an approval is made: no MCP tool,
+operator's or grant's, approves or denies a proposal. It applies to the admin
+(owner) alone; a grant never reaches it. Detail: TOOLS.md, *The proposals
+dashboard*; the runbook is `setup.md`.
 
 **The sandbox-sidecar contract.** An agent-sandbox sidecar holds one grant
 token and reaches this server at `/mcp/grant` (its controller URL) and at
@@ -1297,7 +1366,11 @@ id and label), the tool, the op keys and resolved target taken from the
 denial; a list call's row carries how many items were shown and filtered. A
 sandbox's sidecar posts its forge-request log to `POST
 /mcp/grant/sandbox-agent/log` with its grant token, one row per request; its
-liveness polls are not audited. The log is bounded: rows past a retention
+liveness polls are not audited. A call that ran because someone other than
+its caller approved it (a replayed proposal step) carries an `approver` column:
+the owner who approved the proposal, while the principal stays the grant that
+proposed it; the dashboard's decision itself is one `approval` row naming the
+owner. The log is bounded: rows past a retention
 age and a row cap are pruned hourly and as writes cross a stride, a
 grant's refused calls past a per-minute cap are counted into one summary
 row, and a grant's forge-log lines past a per-minute allowance are refused
@@ -1573,6 +1646,60 @@ Claude Code does not read them for this purpose.
 with no argument-pattern form — `down` and `restart` sharing one tool would
 mean they could not carry different approval treatments.
 
+**Proposals: a durable gate outside the session.** A grant is never asked, but
+the owner can give it an op as `approval: propose` (a grant's, or a rule's,
+`approval` map): the grant's direct call of that op is refused `propose_only`
+(tenant only; the admin is never held to it), and it asks the owner by
+`homelab_propose` instead. This is a separate gate from the asks above. An
+admin's ask waits in memory for the call that raised it and is answered in the
+session that made it; a proposal is a row in the state database that waits up
+to `proposals.pending_ttl` for the owner, survives a restart, and is decided on
+the dashboard (§6.1), out of band from the agent and from any MCP session.
+Nothing an agent holds, a grant token included, can approve it.
+
+- **Capture never executes.** Each step is run once at proposal time in capture
+  mode, as the grant, through the server's own MCP path. It resolves its
+  target and is authorized exactly as a real call is, and stops at its first
+  approval settle point, before it acts on a node, leaving what it would have
+  asked and a digest of it. Only the handler-gated tools of
+  `approval::PROPOSABLE` can be steps (each settles before its first node
+  mutation); a step is kept only if an op it authorized is one the grant may
+  only propose. Any refused step refuses the whole proposal and stores
+  nothing. The proposal tools' arguments, the dedupe, the cool-off and the rate
+  cap bound what an agent can queue (§6.5).
+- **Replay is the grant's own call, digest-checked.** On approval the executor
+  re-runs each step, in order, as the grant that proposed it, through the same
+  path and in a replay mode only the dispatcher sets: the grant is read again
+  before every step (a revoked or expired grant stops what remains), the
+  target is re-resolved and re-authorized against the grant's rules and the
+  nodes as they are now, and at the settle point where the step was captured
+  the digest of what the call would do is compared with the one approved. A
+  difference stops the step (`stale`) before it acts. The run stops at the
+  first step that is `stale` or fails; nothing is rolled back. The helper sees
+  an ordinary tenant request, so its tenant judgment (allowance, floor, scrub)
+  applies to a replayed step as to any grant call. The owner's approval admits
+  the propose-only op; it adds no scope the grant lacks.
+- **What the digest covers, and what it does not (a known limit).** It covers
+  what the call resolved to (another container, another node or other
+  resolved arguments make it stale) and the reasons it gathered. It does **not** cover the
+  content of the project's compose files. A compose file edited between the
+  proposal and the approval is replayed as it is by then, without going stale,
+  judged by the same compose check, allowance and standards as any call of that
+  grant, which is the containment the tenant has regardless of proposals. The
+  dashboard shows the owner the steps and their resolved targets, not the file,
+  so an owner who needs to see the file reads it before approving. Carrying the
+  file's content in the digest is a follow-up (see
+  `docs/decisions/triage-proposals.md`).
+- **The owner approves what the owner saw.** Each proposal has a revision (a
+  hash of its rationale, evidence, priority and every step's tool, arguments,
+  digest and resolved target). The approve and deny forms carry it and the
+  store checks it in the same operation as the state change, so a dedupe
+  update that lands while the owner reads the page refuses the decision.
+- **Audit.** Each capture writes a row (`allow, captured for a proposal: not
+  run`); each decision writes one `approval` row; each replayed call writes its
+  own row with the grant as principal and the owner as `approver` (§6.1,
+  *Audit*).
+
 ### 6.3 Node-side authorization
 
 Authorization on the node is the helper's, independent of anything the
@@ -1834,6 +1961,63 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   `forbidden_by_grant`. What remains observable is timing (a name-level
   refusal asks no node; a resolution does) and, once a call is authorized,
   the action's own errors on the in-scope target.
+- **Proposals** (§6.2) add one approver surface, the dashboard listener (§6.1),
+  and one channel from an agent to the owner. They add no reach for an agent: a
+  step is authorized against the grant's rules when proposed and again when
+  run. What the owner approves is bounded by what the grant could be given.
+  - **Forged `Remote-User` or proxy headers.** The dashboard acts on
+    `Remote-User` only together with `X-Hlctrl-Proxy-Secret` (at least 32
+    bytes, constant-time compare, no default, no open mode); every refusal of
+    either is the same `401`. Whoever holds the secret can assert any name,
+    approvers included, so the secret is the approval credential: it lives in
+    the server's environment and, in plain text, in the reverse proxy's
+    dynamic configuration, and anyone who can read either, or reach
+    `dashboard_bind` and guess it, can approve. The listener is meant for an
+    address only the proxy reaches; the secret's length is the only bound on
+    guessing, because the listener has no limit on failed requests. The proxy
+    must strip a client's own `Remote-User` and `Remote-Groups` before
+    forward-auth and must add the secret only after it (`setup.md`). The
+    owner's access rule at the identity provider is the access check unless
+    `dashboard_users` narrows it.
+  - **CSRF and clickjacking.** A decision is a POST whose `Origin` must equal
+    the dashboard's own origin (no `Referer` fallback) and whose form token is
+    an HMAC, under a key derived from the proxy secret, of the user, the
+    proposal id, the action and the revision. The pages carry no script, a
+    `Content-Security-Policy` of `default-src 'none'` with `frame-ancestors
+    'none'`, `X-Frame-Options: DENY` and `Cache-Control: no-store`. With
+    `public_base_url` set, a `Host` other than its own is refused (`421`),
+    which also answers DNS rebinding. A form token does not expire while its proposal is pending and
+    unchanged; a changed proposal changes the revision and so the token.
+  - **Approval of content the owner did not see.** The revision check above
+    refuses a decision on a proposal that a dedupe update changed after the
+    owner loaded it. It does not cover the content of a compose file edited
+    between the proposal and the approval (§6.2, a known limit).
+  - **Agent text shown to the owner.** Rationale, evidence, step arguments and
+    results are agent- or node-written: the dashboard escapes them and writes
+    every control, bidirectional or invisible character as `\u{...}`; the
+    Matrix notice drops markup characters and `@` mentions, and carries neither
+    arguments, evidence nor results.
+  - **SSRF through callback URLs.** A proposal's outcome is posted only to the
+    URL `server.yaml` `proposals.callbacks` names for its source, never to one
+    a grant or a proposal carries, and only if it lies under a
+    `callback_allowlist` prefix (same scheme, host, port, whole path
+    segments); the check runs when the policy is read and before each send.
+    The client follows no redirect and reads no response body, so a receiver
+    cannot be used to reach another host or to return data. Each callback is
+    HMAC-signed with a separate secret. Only the owner, who writes
+    `server.yaml`, can add a destination.
+  - **Spam and loops.** Per-grant `rate_cap` creations per hour, a dedupe key
+    that updates a pending proposal instead of adding one, a deny cool-off
+    (the same op for the same key is refused after a denial), a flap guard
+    (a condition that clears and returns within `flap_window` reopens one
+    proposal), a step and size cap per proposal, and `pending_ttl` expiry
+    bound what an agent can put in front of the owner. The Matrix and callback
+    channels are best effort and bounded in flight; a failure is logged and
+    dropped.
+  - **Restart during a run.** A server that stops while a proposal runs marks
+    it `interrupted` at its next start, leaves the step it was on `running`
+    (its outcome is unknown) and runs nothing again; the owner reads the
+    record and proposes again if needed.
 
 ### 6.6 SSH host-key trust
 
@@ -2077,6 +2261,8 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
 | Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the client's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a client with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. For a client that asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` or `homelab_docker_copy_in` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Proposals gate | A grant given an op as `approval: propose` proposes it and the owner's approval runs it (§6.2): a durable row in the state database, separate from the in-memory asks of an admin's call, so it survives a restart and waits days for a human. Capture runs the call as the grant to its first approval settle point and never executes; replay is the grant's own call, re-authorized now, stopped by a digest that no longer matches. Only the handler-gated tools of `approval::PROPOSABLE` can be steps. Approval is on the dashboard only, by no MCP tool, so nothing an agent holds can approve. Known limit: the digest does not cover compose file content. Record: `docs/decisions/triage-proposals.md`. |
+| Proposals dashboard | A second listener with its own router, behind a reverse proxy that authenticates the owner, trusting `Remote-User` only together with a shared secret the proxy injects; forms are CSRF-guarded by `Origin`, a token bound to user, proposal, action and revision, and a revision check in the store. A separate listener keeps every dashboard route off the MCP listener and every MCP route off the owner's browser surface, and keeps the approval credential a secret the agent side never holds (§6.1, §6.5). |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval (unless the client's gate is `none`). Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

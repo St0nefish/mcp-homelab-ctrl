@@ -236,7 +236,14 @@ An image-based safety check is never the answer to a security finding. Contain t
   (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
   automation: asked nothing, every would-be ask audited `approved_upstream`. A
   grant (tenant) is never asked: what its grant and `shared` do not cover is
-  refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  refused. The one durable ask is a proposal (`proposals.rs`, `proposals/{tools,dispatch,executor,notify,dashboard}.rs`;
+  `server.yaml` `proposals`): a grant op given `approval: propose` is refused
+  `propose_only` and proposed instead (`homelab_propose`, grant ops `proposal.*`); a store,
+  a capture/replay dispatcher (`approval::ProposalMode`: capture never runs the call,
+  replay is the grant's own call, digest-checked), an executor, a Matrix/callback notifier
+  and a dashboard on its own listener (`dashboard_bind`; `Remote-User` trusted only with
+  `HL_PROPOSALS_PROXY_SECRET`). The owner approves only on that dashboard: no MCP tool
+  approves or denies, and proposals are MCP-only (no CLI twin). A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
   (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the state clone, which it never writes (the push apply
