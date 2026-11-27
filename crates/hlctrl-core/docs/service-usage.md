@@ -1247,7 +1247,7 @@ Each rule, with the right form:
   justified: `disable: true` is for a throwaway test endpoint only (for example the
   `traefik/whoami` containers), with a comment on its line. A `disable: true` with no comment
   is an error; with one, a warning that suggests a real check. "The image has no shell" is not
-  a reason: mount a probe instead (below). An image's own HEALTHCHECK does not count. For the
+  a reason: use the app's own health subcommand (below). An image's own HEALTHCHECK does not count. For the
   admin a finding of severity `error` is the strongest warning there is: it refuses a tenant.
 
   Prefer, in order:
@@ -1262,28 +1262,22 @@ Each rule, with the right form:
   ```
 
   When an image has nothing usable (a scratch image: no shell, no curl or wget, no health
-  flag), mount a static probe from another image (an image mount: Docker Engine 28 or newer;
-  a node below 28 cannot use it):
+  flag), use the app's own health subcommand (e.g. `["CMD", "/app", "healthcheck"]`) if it
+  has one. **Do not mount a probe from another image as a `type: image` volume** (a
+  `busybox:musl` mount run through `/probe/busybox wget`): on a node whose Docker uses the
+  zfs graph driver, dockerd does not re-resolve the image-mount layer path after a dockerd
+  restart or a reboot, so the container fails to start (exit 255, `cannot access path
+  /var/lib/docker/zfs/graph/<id>/bin`) and the restart policy cannot recover it. It works
+  on overlayfs nodes only. A scratch image with no health command of its own is an
+  exception the owner adds to the standards config.
 
-  ```yaml
-      volumes:
-        - type: image
-          source: busybox:musl   # single static binary; runs in a scratch image
-          target: /probe
-          read_only: true
-          image:
-            subpath: bin
-      healthcheck:
-        test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:<port>/<path>"]
-  ```
-
-  An image mount names no host path: it passes the compose check for both callers and is
-  no baseline item. Its `source` is an image under `image_pin` and `image_digest` like the
-  service's own (`busybox:musl` carries its comment). The finding's `suggestion` is a check
-  the image supports, when the node has the image: its own HEALTHCHECK as the service's;
-  else, from what its files hold, curl, wget, a shell's listen check, or the probe mount
-  for a scratch-like image. When what the image holds cannot be read, there is no
-  suggestion.
+  An image mount names no host path: it still passes the compose check for both callers
+  and is no baseline item, so the check does not refuse it, but nothing here recommends it.
+  Its `source` is an image under `image_pin` and `image_digest` like the service's own. The
+  finding's `suggestion` is a check the image supports, when the node has the image: its
+  own HEALTHCHECK as the service's; else, from what its files hold, curl, wget, busybox
+  wget or a shell's listen check. A scratch-like image gets no suggestion, and neither does
+  one whose contents cannot be read.
 
   In `homelab_compose_standards`, a running container that is `unhealthy`, or that reports
   no health and is not a commented opt-out, is a finding of kind `drift`.
@@ -1311,8 +1305,9 @@ than by hand: each is one call that plans every step first and then runs them in
   are ZFS's and refused elsewhere), its `.env`
   (`PROJECT_BASE_PATH`), and `secrets/`; with `scaffold` it writes a `compose.yaml` that
   meets **standards**. Each service needs its `healthcheck` (a command for the
-  container's shell, or an argv array for an image without one; `probe: true` adds the
-  `busybox:musl` probe mount above for it) or `no_healthcheck` with
+  container's shell, or an argv array for an image without one; `probe: true` adds a
+  `busybox:musl` image-mount probe, which breaks after a dockerd restart on a node using
+  the zfs graph driver; use it on overlayfs nodes only) or `no_healthcheck` with
   the reason it has none (the comment on its `disable` line); its `environment`, `labels`,
   `command` and healthcheck values are literal to compose (each `$` is written `$$`);
   images run `latest`, and a

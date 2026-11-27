@@ -1606,12 +1606,13 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
         .unwrap_or_else(|| "    ".into());
     let image = def.get("image").and_then(Value::as_str);
     // What to add instead: the image's own HEALTHCHECK, else a check the
-    // image's files can run, else (a scratch-like image) the probe mount.
+    // image's files can run. A scratch-like image gets no suggestion (see
+    // `probe_yaml`).
     let suggestion = image.and_then(|i| {
         ctx.image_healthchecks
             .get(i)
             .map(|h| healthcheck_yaml(&indent, h))
-            .or_else(|| ctx.image_tools.get(i).map(|t| probe_yaml(&indent, *t)))
+            .or_else(|| ctx.image_tools.get(i).and_then(|t| probe_yaml(&indent, *t)))
     });
     if disabled {
         let loc = ctx
@@ -1632,7 +1633,10 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
                      may (\"the image has no shell\" is no reason)"
                 ),
                 "give it a real check: its health endpoint or subcommand, else a listen check, \
-                 else process liveness (see `suggestion` where the image's files allow one)"
+                 else process liveness (see `suggestion` where the image's files allow one); \
+                 an image with no shell or HTTP client needs the app's own health subcommand \
+                 (none: ask the owner for a standards exception), not a `type: image` probe \
+                 mount (it breaks on the zfs graph driver)"
                     .into(),
             );
         } else {
@@ -1652,7 +1656,9 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
                 .to_string()
         } else {
             "add a `healthcheck:` with a `test`: the app's health endpoint or subcommand, else \
-             a listen check, else process liveness"
+             a listen check, else process liveness; an image with no shell or HTTP client \
+             needs the app's own health subcommand (none: ask the owner for a standards \
+             exception), not a `type: image` probe mount (it breaks on the zfs graph driver)"
                 .to_string()
         };
         ctx.push(
@@ -1670,9 +1676,10 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
 
 /// A `healthcheck:` block an image with `tools` can run, at `indent`: an
 /// HTTP probe with curl or wget (`<port>` and `<path>` to fill in), a
-/// listen check through a shell, or, for a scratch-like image, the static
-/// probe mounted from `busybox:musl`.
-fn probe_yaml(indent: &str, t: hlctrl_priv::proto::docker_ops::ImageTools) -> String {
+/// listen check through a shell. A scratch-like image (none of those) gets
+/// no suggestion: a static probe mounted as a `type: image` volume breaks
+/// after a dockerd restart on the zfs graph driver, so it is never suggested.
+fn probe_yaml(indent: &str, t: hlctrl_priv::proto::docker_ops::ImageTools) -> Option<String> {
     let url = "http://127.0.0.1:<port>/<path>";
     let test = if t.curl {
         format!(r#"["CMD", "curl", "-fsS", "{url}"]"#)
@@ -1685,19 +1692,9 @@ fn probe_yaml(indent: &str, t: hlctrl_priv::proto::docker_ops::ImageTools) -> St
         r#"["CMD-SHELL", "grep -qE ':<PORT_HEX> [0-9A-F:]+ 0A' /proc/net/tcp /proc/net/tcp6"]"#
             .to_string()
     } else {
-        return format!(
-            "{indent}volumes:\n\
-             {indent}  - type: image\n\
-             {indent}    source: busybox:musl   # single static binary; runs in a scratch image\n\
-             {indent}    target: /probe\n\
-             {indent}    read_only: true\n\
-             {indent}    image:\n\
-             {indent}      subpath: bin\n\
-             {indent}healthcheck:\n\
-             {indent}  test: [\"CMD\", \"/probe/busybox\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"{url}\"]\n"
-        );
+        return None;
     };
-    format!("{indent}healthcheck:\n{indent}  test: {test}\n")
+    Some(format!("{indent}healthcheck:\n{indent}  test: {test}\n"))
 }
 
 #[cfg(test)]

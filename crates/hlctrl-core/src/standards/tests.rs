@@ -1229,8 +1229,9 @@ fn tools(
 }
 
 /// An opt-out (and a missing check) suggests a real check from what the
-/// image's files hold: curl, wget, a shell's listen check, or for a
-/// scratch-like image the static probe mount; nothing when not known.
+/// image's files hold: curl, wget, a shell's listen check; nothing for a
+/// scratch-like image (no probe mount: it breaks on the zfs graph driver)
+/// or when the files are not known.
 #[test]
 fn a_real_check_is_suggested_from_the_images_files() {
     let commented = |t: Option<hlctrl_priv::proto::docker_ops::ImageTools>| {
@@ -1267,25 +1268,26 @@ fn a_real_check_is_suggested_from_the_images_files() {
             .unwrap()
             .contains("/proc/net/tcp")
     );
-    let scratch = commented(Some(tools(false, false, false, false))).unwrap();
-    assert!(
-        scratch.contains("    volumes:\n      - type: image\n        source: busybox:musl"),
-        "{scratch}"
-    );
-    assert!(
-        scratch.contains(r#"test: ["CMD", "/probe/busybox", "wget""#),
-        "{scratch}"
+    // A scratch-like image gets no suggestion: a `type: image` probe mount
+    // breaks after a dockerd restart on the zfs graph driver.
+    assert_eq!(
+        commented(Some(tools(false, false, false, false))),
+        None,
+        "scratch image: no probe mount suggested"
     );
     assert_eq!(commented(None), None, "unknown files: no guess");
-    // A missing check gets the same suggestion when the image has no
-    // HEALTHCHECK of its own.
+    // A missing check gets the same suggestions when the image has no
+    // HEALTHCHECK of its own; a scratch-like one gets none, and its fix
+    // points at the app's own health subcommand.
     let (text, r) = one("", json!({"healthcheck": null}));
     let mut s = sources(vec![file(COMPOSE, &text)], r);
     s.image_tools
         .insert("app:latest".into(), tools(false, false, false, false));
     let f = check(&cfg(), TARGET, &s, &[]);
     assert_eq!(f[0].rule, Rule::Healthcheck);
-    assert!(f[0].suggestion.as_deref().unwrap().contains("busybox:musl"));
+    assert_eq!(f[0].suggestion, None);
+    assert!(f[0].fix.contains("health subcommand"), "{}", f[0].fix);
+    assert!(f[0].fix.contains("zfs graph driver"), "{}", f[0].fix);
 }
 
 /// The image-mount probe passes every standard; its source is pinned

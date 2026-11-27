@@ -190,7 +190,9 @@ pub enum LifecycleCmd {
         route: Option<String>,
         /// A scaffold service
         /// `name=image[,routed][,egress][,probe][,port=N][,publish=HOST:CONTAINER]...`
-        /// (repeatable). A published port goes on the node's `lan_ip`.
+        /// (repeatable). A published port goes on the node's `lan_ip`. `probe`
+        /// mounts a `busybox:musl` image probe, which breaks after a dockerd
+        /// restart on a node using the zfs graph driver (overlayfs nodes only).
         #[arg(long = "service", value_name = "SPEC")]
         services: Vec<String>,
         /// Why a scaffold service's image tag is not `latest`, `service=reason`
@@ -203,7 +205,7 @@ pub enum LifecycleCmd {
         #[arg(long = "health", value_name = "SERVICE=COMMAND")]
         health: Vec<String>,
         /// A scaffold service's healthcheck exec'd without a shell (`CMD`),
-        /// `service=<JSON array>`, e.g. `web=["/probe/busybox","true"]`
+        /// `service=<JSON array>`, e.g. `web=["/app","healthcheck"]`
         /// (repeatable).
         #[arg(long = "health-exec", value_name = "SERVICE=ARGV")]
         health_exec: Vec<String>,
