@@ -7078,6 +7078,37 @@ fn docker_logs_of_a_project_whose_secrets_cannot_be_read_are_not_read() {
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "logs"));
 }
 
+/// With the secret values unknown, the start error is withheld whole, like
+/// the other free text of the detail, and the rest of the state answers.
+#[test]
+fn container_detail_withholds_the_start_error_when_secrets_are_unknown() {
+    let Some(fx) = Fx::new() else { return };
+    // Secrets past the scrub byte cap: the project's set cannot be built.
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    for i in 0..17u8 {
+        let body = vec![b'a' + i; 1 << 20];
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/blob{i}")), body).unwrap();
+    }
+    std::fs::write(
+        fx.path("fx/detail.out"),
+        format!(
+            concat!(
+                r#"{{"id":"{}","name":"/web-1","config_image":"nginx","restart_count":2,"#,
+                r#""state":{{"Status":"exited","ExitCode":255,"Error":"mount failed","StartedAt":"t","FinishedAt":"f","OOMKilled":false}},"#,
+                r#""env":[],"mounts":[],"networks":{{}},"#,
+                r#""labels":{{"com.docker.compose.project":"web"}},"#,
+                r#""restart_policy":{{"Name":"always"}}}}"#
+            ),
+            id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert_eq!(d["state"]["error"], "<redacted>", "{d}");
+    assert_eq!(d["state"]["exit_code"], 255);
+}
+
 #[test]
 fn container_detail_scrubs_health_output_labels_and_env() {
     let Some(fx) = Fx::new() else { return };
@@ -7087,7 +7118,7 @@ fn container_detail_scrubs_health_output_labels_and_env() {
         format!(
             concat!(
                 r#"{{"id":"{}","name":"/web-1","config_image":"nginx","restart_count":0,"#,
-                r#""state":{{"Status":"running","ExitCode":0,"StartedAt":"t","FinishedAt":"f","OOMKilled":false,"#,
+                r#""state":{{"Status":"running","ExitCode":0,"Error":"start failed: tok-abcdef-123456","StartedAt":"t","FinishedAt":"f","OOMKilled":false,"#,
                 r#""Health":{{"Status":"unhealthy","FailingStreak":1,"Log":[{{"Start":"s","End":"e","ExitCode":1,"Output":"auth tok-abcdef-123456 refused"}}]}}}},"#,
                 r#""env":["URL=db://u:s3cret pass@db","A=1"],"mounts":[],"networks":{{}},"#,
                 r#""labels":{{"com.docker.compose.project":"web","com.docker.compose.x":"plain-value-1"}},"#,
@@ -7106,7 +7137,8 @@ fn container_detail_scrubs_health_output_labels_and_env() {
     assert_eq!(d["health"]["log"][0]["output"], "auth <redacted> refused");
     assert_eq!(d["labels"]["com.docker.compose.x"], "<redacted>");
     assert_eq!(d["labels"]["com.docker.compose.project"], "web");
-    assert_eq!(d["redactions"], 3, "{d}");
+    assert_eq!(d["state"]["error"], "start failed: <redacted>");
+    assert_eq!(d["redactions"], 4, "{d}");
 }
 
 #[test]

@@ -2022,11 +2022,16 @@ Never `docker exec`.
   which it resolves against `docker ps -a`.
 - **Returns:** `{ "service", "node", "id", "name", "image_ref", "state": {
   "status", "exit_code", "restart_count", "started_at", "finished_at",
-  "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
+  "oom_killed", "error"? }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
   "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
   "rw" }], "networks": [{ "name", "ip", "aliases", "gw_priority"? }], "labels": {
   "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked", "redactions"? }`.
+  `state.error` is docker's `State.Error`, the reason a container failed to
+  start or run (a mount or runtime error: `exited` with code 255 and nothing
+  else to say why); it is omitted when empty, cut at 4096 bytes like any
+  string, and it is free text a container's host can influence, so it is
+  listed as untrusted (`/state/error`).
   `health` is absent without a healthcheck and keeps the newest 5 probes;
   `env` is in docker's order, each entry split at its first `=`. Each list
   holds at most 256 entries and each string at most 4096 bytes; a cut env
@@ -2055,13 +2060,13 @@ Never `docker exec`.
   also counted in `env_masked`.
 - **Secret scrub.** The helper also replaces every known secret value (its
   set as for `homelab_logs`) in the env values it returns, the health-probe
-  output, the label values and the mount sources by `<redacted>`;
+  output, the label values, the mount sources and `state.error` by `<redacted>`;
   `redactions` counts them, and the probe-output masks below (omitted when 0), and `scrub_incomplete` is as for
   logs. An env var an `env_file` from another project's `secrets/` assigns is
   withheld like one the project's own `secrets/` assigns. When the set cannot
   be established it withholds every env value and replaces every non-empty
-  probe output, label value and mount source whole, `redactions` counting
-  those. Best-effort, as for logs.
+  probe output, label value, mount source and `state.error` whole,
+  `redactions` counting those. Best-effort, as for logs.
 - **Env masking.** Every other value arrives unmasked; the server masks it
   before answering, since only it evaluates `fs.redact`. A value is replaced
   by `<redacted>` when its name names a secret (the key test a mapping key of
@@ -2081,6 +2086,9 @@ Never `docker exec`.
   counts the masked and withheld values. The masking is a heuristic: a secret
   under an innocuous name with an ordinary-looking value is shown. Mount
   sources are host paths, shown as they are.
+- **`state.error` is masked as free text too**, for every caller, by the same
+  tests as probe output (a path, an image name and the message text are kept;
+  a credential the message quotes is replaced, and counted in `redactions`).
 - **Health-probe output is masked as free text**, for every caller (the
   operator and a grant alike). Probe output is whatever the probe command
   printed, so after the helper's scrub the server masks, under the same

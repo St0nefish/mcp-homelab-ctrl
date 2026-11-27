@@ -14898,6 +14898,7 @@ mod tests {
                 started_at: "t".into(),
                 finished_at: "f".into(),
                 oom_killed: false,
+                error: String::new(),
             },
             health: None,
             env: vec![],
@@ -28153,6 +28154,7 @@ nodes:
                         started_at: "t".into(),
                         finished_at: "f".into(),
                         oom_killed: false,
+                        error: String::new(),
                     },
                     health: None,
                     env: vec![
@@ -30470,6 +30472,7 @@ nodes:
                         "2026-11-16T10:05:00Z".into()
                     },
                     oom_killed: false,
+                    error: String::new(),
                 },
                 health: None,
                 env: Vec::new(),

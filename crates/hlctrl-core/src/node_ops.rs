@@ -3783,6 +3783,7 @@ mod tests {
                     "2026-11-16T10:05:00Z".into()
                 },
                 oom_killed: false,
+                error: String::new(),
             },
             health: None,
             env: Vec::new(),
@@ -4013,6 +4014,7 @@ mod tests {
                     started_at: "2026-11-16T10:00:00Z".into(),
                     finished_at: "0001-01-01T00:00:00Z".into(),
                     oom_killed: true,
+                    error: String::new(),
                 },
                 ..detail(p.container.as_str(), "running", 0, Some(ONEOFF_TRUE))
             })

@@ -358,6 +358,7 @@ impl FakeHelper {
                     restart_count: 0,
                     started_at: "t".into(),
                     finished_at: "f".into(),
+                    error: String::new(),
                     oom_killed: false,
                 },
                 health: None,

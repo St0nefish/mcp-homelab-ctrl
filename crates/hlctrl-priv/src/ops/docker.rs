@@ -162,7 +162,8 @@ fn container_detail(
         }
         Err(_) => {
             // The values are unknown: no env value, health output, label
-            // value or mount source leaves. State and networks carry none.
+            // value, mount source or start error leaves. The rest of the
+            // state and the networks carry none.
             if !detail.env.is_empty() {
                 detail.env_withheld = withhold_secret_env(&mut detail.env, None);
             }
@@ -173,7 +174,7 @@ fn container_detail(
 }
 
 /// Scrub the text of `detail` a value can reach: env values not withheld,
-/// health output, label values, mount sources (§8.2).
+/// health output, label values, mount sources, the start error (§8.2).
 fn scrub_detail(set: &Arc<SecretSet>, detail: &mut ContainerDetail) {
     if set.is_empty() {
         return;
@@ -192,10 +193,11 @@ fn scrub_detail(set: &Arc<SecretSet>, detail: &mut ContainerDetail) {
     for m in &mut detail.mounts {
         set.scrub_in_place(&mut m.source);
     }
+    set.scrub_in_place(&mut detail.state.error);
 }
 
-/// Replace every non-empty health output, label value and mount source of
-/// `detail` by the redaction token; how many were.
+/// Replace every non-empty health output, label value, mount source and
+/// start error of `detail` by the redaction token; how many were.
 fn withhold_detail_text(detail: &mut ContainerDetail) -> u32 {
     let mut n = 0;
     let mut withhold = |s: &mut String| {
@@ -215,6 +217,7 @@ fn withhold_detail_text(detail: &mut ContainerDetail) -> u32 {
     for m in &mut detail.mounts {
         withhold(&mut m.source);
     }
+    withhold(&mut detail.state.error);
     n
 }
 
