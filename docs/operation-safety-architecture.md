@@ -1967,7 +1967,7 @@ admin they run what exists. For a tenant, a stale container could hold an item
 the tenant may not bring back, so before either runs, the helper compares each existing container of the
 project (one-offs aside) with the render it judged: compose's
 `com.docker.compose.config-hash` label, which it records on every container it
-creates, against `docker compose config --hash '*'` of the same render
+creates, against `docker compose config --hash <service>` (one call per service) of the same render
 (`compose::stale_containers`). A container whose hash differs, created from an
 older file or under an older helper, is refused to the tenant as
 `stale_container` (kind `capability`, path `container:<name>`), and nothing

@@ -65,7 +65,7 @@ use crate::ops::caller::Caller;
 use crate::path::NormPath;
 use crate::proto::docker_ops::{HostPathKind, HostPathReport};
 use crate::proto::error::{ErrorKind, HelperError};
-use crate::proto::types::RelPath;
+use crate::proto::types::{RelPath, ServiceName};
 
 use decide::Decision;
 use extract::HostPath;
@@ -887,10 +887,17 @@ pub fn services(
     Ok(Ok(text.lines().map(str::to_string).collect()))
 }
 
-/// `compose … [--profile <p>…] config --hash *`: each rendered service's
-/// config hash, as compose computes it for the
-/// `com.docker.compose.config-hash` label of the containers it creates, or
-/// compose's stderr when it refused the project.
+/// `compose … [--profile <p>…] config --hash <service>` for each service the
+/// project has with `profiles` enabled: each rendered service's config hash,
+/// as compose computes it for the `com.docker.compose.config-hash` label of
+/// the containers it creates, or compose's stderr when it refused the
+/// project.
+///
+/// Each service is hashed by name, never with `config --hash '*'`: the
+/// named form is the one whose hash matches the label of a container `up`
+/// created, where the all-services form has been seen to differ for a
+/// service with an `env_file` or a `type: image` volume (to be re-checked on
+/// compose upgrades).
 ///
 /// # Errors
 ///
@@ -902,15 +909,40 @@ pub fn config_hashes(
     profiles: &[ProfileName],
 ) -> Result<Result<BTreeMap<String, String>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
-        .lits(&["config", "--hash", "*"]);
-    let out = docker::capture(&c)?;
+    let list = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
+        .lits(&["config", "--services"]);
+    let out = docker::capture(&list)?;
     if !out.status().success() {
         return Ok(Err(redacted_stderr(&out)));
     }
     let text = std::str::from_utf8(out.stdout_bytes())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
-    parse_config_hashes(text).map(Ok)
+    let services = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            ServiceName::parse(l).map_err(|_| {
+                HelperError::internal(format!("compose listed a service name {l:?}"))
+                    .with("reason", "unparsable_output")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut hashes = BTreeMap::new();
+    for service in &services {
+        let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
+            .lit("config")
+            .opt("--hash", service)
+            .map_err(argv_err)?;
+        let out = docker::capture(&c)?;
+        if !out.status().success() {
+            return Ok(Err(redacted_stderr(&out)));
+        }
+        let text = std::str::from_utf8(out.stdout_bytes()).map_err(|e| {
+            HelperError::internal(e.to_string()).with("reason", "unparsable_output")
+        })?;
+        hashes.extend(parse_config_hashes(text)?);
+    }
+    Ok(Ok(hashes))
 }
 
 /// `<service> <hash>` per line.

@@ -149,11 +149,15 @@ compose)
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; if [ -e "$T/fx/config_err.out" ]; then cat "$T/fx/config_err.out" >&2; fi; exit 15; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
-  *" config --hash "*) cat "$T/fx/hashes.out" ;;
+  *" config --hash "*)
+    # By name, as the helper asks: the one line of the service.
+    s=; prev=; for a in "$@"; do if [ "$prev" = "--hash" ]; then s=$a; fi; prev=$a; done
+    if [ "$s" = "*" ]; then cat "$T/fx/hashes_all.out" 2>/dev/null; else grep "^$s " "$T/fx/hashes.out"; true; fi ;;
   *" config --profiles"*)
     if [ -e "$T/fx/profiles.sleep" ]; then sleep "$(cat "$T/fx/profiles.sleep")"; fi
     if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
-  *" config --services"*) cat "$T/fx/services.out" ;;
+  *" config --services"*)
+    if [ -e "$T/fx/services.out" ]; then cat "$T/fx/services.out"; else cut -d" " -f1 "$T/fx/hashes.out"; fi ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
   *" run --rm "*)
     case "$*" in
@@ -8193,6 +8197,54 @@ fn compose_drift_classifies_each_container() {
             run.argv
         );
     }
+}
+
+/// A service's hash is asked for by name (`config --hash <service>`), the
+/// form that matches the label of a container `up` created; the all-services
+/// form (`config --hash '*'`), which differs for a service with an
+/// `env_file` or a `type: image` volume, is never run. #417.
+#[test]
+fn compose_drift_hashes_each_service_by_name() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\napi 2222\n").unwrap();
+    // What `--hash '*'` would answer: not the labels' hashes.
+    std::fs::write(fx.path("fx/hashes_all.out"), "web 8888\napi 9999\n").unwrap();
+    let row = |svc: &str, hash: &str| {
+        format!(
+            r#"{{"names":"web-{svc}-1","image":"nginx","service":"{svc}","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/hash_ps.out"),
+        row("web", "1111") + &row("api", "2222"),
+    )
+    .unwrap();
+    let r = fx.call("compose.drift", json!({"project": "web"}));
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "containers": [
+                {"service": "web", "container": "web-web-1", "status": "current"},
+                {"service": "api", "container": "web-api-1", "status": "current"},
+            ],
+            "not_created": [],
+        }),
+        "{r}"
+    );
+    let hashed: Vec<Vec<String>> = fx
+        .runs()
+        .into_iter()
+        .map(|r| r.argv)
+        .filter(|a| a.iter().any(|x| x == "--hash"))
+        .collect();
+    assert_eq!(hashed.len(), 2, "{hashed:?}");
+    assert!(
+        hashed.iter().all(|a| !a.iter().any(|x| x == "*")),
+        "{hashed:?}"
+    );
 }
 
 #[test]
