@@ -911,6 +911,11 @@ pub struct DetailState {
     pub started_at: String,
     pub finished_at: String,
     pub oom_killed: bool,
+    /// `.State.Error`: docker's message for why the container failed to
+    /// start or run (a mount or runtime error). Free text, scrubbed with the
+    /// container's set. Omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

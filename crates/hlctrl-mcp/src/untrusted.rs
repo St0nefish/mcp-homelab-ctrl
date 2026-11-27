@@ -204,6 +204,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/networks/*/aliases/*",
             "/labels",
             "/health/log/*/output",
+            "/state/error",
         ],
     ),
     (
@@ -1329,6 +1330,7 @@ mod tests {
                 started_at: s("t"),
                 finished_at: s("t"),
                 oom_killed: false,
+                error: s("cannot start: no such file"),
             },
             health: Some(DetailHealth {
                 status: s("healthy"),

@@ -16166,6 +16166,9 @@
           },
           "state": {
             "properties": {
+              "error": {
+                "type": "string"
+              },
               "exit_code": {
                 "format": "int64",
                 "type": "integer"

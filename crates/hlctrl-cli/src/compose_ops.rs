@@ -2662,6 +2662,7 @@ nodes:
                     started_at: String::new(),
                     finished_at: String::new(),
                     oom_killed: false,
+                    error: String::new(),
                 },
                 health: Some(hlctrl_priv::proto::docker_ops::DetailHealth {
                     status: "healthy".into(),

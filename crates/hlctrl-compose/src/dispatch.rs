@@ -1478,6 +1478,7 @@ mod tests {
                 started_at: "2026-10-27T14:02:11Z".into(),
                 finished_at: "0001-01-01T00:00:00Z".into(),
                 oom_killed: false,
+                error: String::new(),
             },
             health: health.map(|h| DetailHealth {
                 status: h.into(),

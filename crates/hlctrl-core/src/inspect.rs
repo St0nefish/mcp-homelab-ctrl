@@ -101,7 +101,8 @@ pub async fn inspect_of(
         || detail
             .health
             .as_ref()
-            .is_some_and(|h| h.log.iter().any(|p| !p.truncated && !p.output.is_empty()));
+            .is_some_and(|h| h.log.iter().any(|p| !p.truncated && !p.output.is_empty()))
+        || !detail.state.error.is_empty();
     let spec = if judged {
         env_spec(&client, &detail.labels).await?
     } else {
@@ -122,6 +123,23 @@ pub async fn inspect_of(
         }
     }
     mask_health_output(&mut detail, &spec);
+    // A failed start's message (`State.Error`) is docker's text, but it can
+    // quote a path, an image or an env value: the same free-text tests.
+    // A message the helper cut (the detail says so, and the text is at the
+    // cap, less the up-to-3 bytes a character boundary can back off) may end
+    // inside a value, so it is replaced whole, like a cut probe output.
+    if !detail.state.error.is_empty() {
+        let cut = detail.truncated
+            && detail.state.error.len() > hlctrl_priv::proto::docker_ops::DETAIL_VALUE_MAX - 4;
+        if cut {
+            detail.state.error = REDACTION_TOKEN.to_string();
+            detail.redactions = detail.redactions.saturating_add(1);
+        } else {
+            let (masked, n) = mask_text(&detail.state.error, &spec);
+            detail.state.error = masked;
+            detail.redactions = detail.redactions.saturating_add(n);
+        }
+    }
     Ok(InspectResult {
         service: m.service,
         node: m.node,
@@ -358,6 +376,7 @@ nodes:
                 started_at: "t".into(),
                 finished_at: "f".into(),
                 oom_killed: false,
+                error: String::new(),
             },
             health: None,
             env: env
@@ -677,6 +696,60 @@ nodes:
             let v = serde_json::to_value(&r).unwrap();
             assert!(!v.to_string().contains(PROBE_KEY), "{v}");
         }
+    }
+
+    /// A container that failed to start shows docker's `State.Error` to the
+    /// admin and to a grant alike, with the rest of the state; a secret the
+    /// message quotes is masked and counted.
+    #[tokio::test]
+    async fn a_start_error_is_shown_and_masked_for_every_caller() {
+        for caller in [
+            CallerRole::Admin,
+            CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+        ] {
+            let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+            h.on::<DockerContainerDetail, _>(|p| {
+                let mut d = detail(p.container.as_str(), &[]);
+                d.state.status = "exited".into();
+                d.state.exit_code = 255;
+                d.state.error = format!(
+                    "cannot access path /var/lib/docker/zfs/graph/x/bin: no such file; apikey={PROBE_KEY}"
+                );
+                Ok(d)
+            });
+            let r = inspect_as(&h, caller).await;
+            assert_eq!(
+                r.detail.state.error,
+                "cannot access path /var/lib/docker/zfs/graph/x/bin: no such file; apikey=<redacted>"
+            );
+            assert_eq!(r.detail.state.exit_code, 255);
+            assert_eq!(r.detail.redactions, 1);
+            let v = serde_json::to_value(&r).unwrap();
+            assert!(!v.to_string().contains(PROBE_KEY), "{v}");
+            assert_eq!(
+                v["state"]["error"],
+                "cannot access path /var/lib/docker/zfs/graph/x/bin: no such file; apikey=<redacted>"
+            );
+        }
+        // A message the helper cut is replaced whole.
+        let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+        h.on::<DockerContainerDetail, _>(|p| {
+            let mut d = detail(p.container.as_str(), &[]);
+            d.state.error = "e".repeat(hlctrl_priv::proto::docker_ops::DETAIL_VALUE_MAX);
+            d.truncated = true;
+            Ok(d)
+        });
+        let r = inspect_as(&h, CallerRole::Admin).await;
+        assert_eq!(r.detail.state.error, REDACTION_TOKEN);
+        assert_eq!(r.detail.redactions, 1);
+        // No error: the field is absent from the result.
+        let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
+        let r = inspect_as(&h, CallerRole::Admin).await;
+        assert!(
+            serde_json::to_value(&r).unwrap()["state"]
+                .get("error")
+                .is_none()
+        );
     }
 
     /// The project's `.env` rule applies to probe output as to env: its

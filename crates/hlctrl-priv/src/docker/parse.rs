@@ -664,6 +664,9 @@ struct StateLine {
     finished_at: String,
     #[serde(rename = "OOMKilled", default)]
     oom_killed: bool,
+    /// Docker's message for a failed start; empty otherwise.
+    #[serde(rename = "Error", default)]
+    error: String,
     /// Absent (or `null`) without a healthcheck.
     #[serde(rename = "Health", default)]
     health: Option<HealthLine>,
@@ -738,9 +741,11 @@ fn bounded(mut s: String) -> (String, bool) {
 /// Parse `docker inspect --format DETAIL_FORMAT` output for one container.
 ///
 /// Kept: the id, the name (without docker's leading `/`), `.Config.Image`;
-/// `.State`'s status, exit code, start and finish times and `OOMKilled`,
-/// with `.RestartCount`; `.State.Health` (status, failing streak, the newest
-/// [`DETAIL_HEALTH_LOG_MAX`] probes); `.Config.Env` split at the first `=`;
+/// `.State`'s status, exit code, start and finish times, `OOMKilled` and
+/// `Error` (a failed start's message, cut at [`DETAIL_VALUE_MAX`] bytes, which
+/// sets the detail's `truncated`), with `.RestartCount`; `.State.Health`
+/// (status, failing streak, the newest [`DETAIL_HEALTH_LOG_MAX`] probes);
+/// `.Config.Env` split at the first `=`;
 /// each mount's type, source, destination and `RW`; each network's name,
 /// address and aliases; the `com.docker.compose.*` labels; the restart
 /// policy's name. Each list keeps its first [`DETAIL_LIST_MAX`] entries and
@@ -776,6 +781,8 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
     ]
     .iter()
     .any(|n| *n > DETAIL_LIST_MAX);
+    let (state_error, error_cut) = bounded(l.state.error);
+    cut |= error_cut;
 
     let env = env_all
         .into_iter()
@@ -872,6 +879,7 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
             started_at: l.state.started_at,
             finished_at: l.state.finished_at,
             oom_killed: l.state.oom_killed,
+            error: state_error,
         },
         health,
         env,
@@ -1895,6 +1903,34 @@ mod tests {
 
     const EXITED: &str = r#"{"Status":"exited","Running":false,"Pid":0,"ExitCode":137,"Error":"","StartedAt":"2026-10-01T10:00:00Z","FinishedAt":"2026-10-01T11:00:00Z","OOMKilled":true}"#;
 
+    /// A container that failed to start carries docker's `State.Error`; a
+    /// long one is cut and the detail says so.
+    #[test]
+    fn detail_carries_the_state_error_of_a_failed_start() {
+        let failed = r#"{"Status":"exited","ExitCode":255,"Error":"cannot access path /var/lib/docker/zfs/graph/x/bin: no such file or directory","StartedAt":"t","FinishedAt":"t","OOMKilled":false}"#;
+        let d = container_detail(detail_row(failed, "null", "null", "{}").as_bytes()).unwrap();
+        assert_eq!(
+            d.state.error,
+            "cannot access path /var/lib/docker/zfs/graph/x/bin: no such file or directory"
+        );
+        assert!(!d.truncated);
+        let long = format!(
+            r#"{{"Status":"exited","ExitCode":255,"Error":"{}","StartedAt":"t","FinishedAt":"t"}}"#,
+            "e".repeat(DETAIL_VALUE_MAX + 10)
+        );
+        let d = container_detail(detail_row(&long, "null", "null", "{}").as_bytes()).unwrap();
+        assert_eq!(d.state.error.len(), DETAIL_VALUE_MAX);
+        assert!(d.truncated);
+        // An empty error is left out of the serialized detail.
+        let d = container_detail(detail_row(EXITED, "null", "null", "{}").as_bytes()).unwrap();
+        assert!(
+            serde_json::to_value(&d.state)
+                .unwrap()
+                .get("error")
+                .is_none()
+        );
+    }
+
     #[test]
     fn detail_without_a_healthcheck_env_or_networks() {
         let d = container_detail(detail_row(EXITED, "null", "null", "{}").as_bytes()).unwrap();
@@ -1910,6 +1946,7 @@ mod tests {
                 started_at: "2026-10-01T10:00:00Z".into(),
                 finished_at: "2026-10-01T11:00:00Z".into(),
                 oom_killed: true,
+                error: String::new(),
             }
         );
         assert!(d.health.is_none());

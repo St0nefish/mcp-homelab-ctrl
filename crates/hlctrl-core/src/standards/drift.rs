@@ -442,6 +442,7 @@ mod tests {
                 started_at: String::new(),
                 finished_at: String::new(),
                 oom_killed: false,
+                error: String::new(),
             },
             health: None,
             env: vec![],
