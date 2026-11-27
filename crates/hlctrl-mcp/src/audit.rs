@@ -248,7 +248,8 @@ pub struct AuditRecord {
     pub decision: AuditDecision,
     /// Why the call was refused; for an allowed list that dropped items,
     /// `allow (<n> filtered)`; for an allowed call whose tool then refused
-    /// its content, `allow, then refused: <refusal>`; otherwise `None`.
+    /// its content or could not scrub its Loki lines, `allow, then refused:
+    /// <refusal>`; otherwise `None`.
     pub reason: Option<String>,
 }
 
@@ -1548,6 +1549,36 @@ mod tests {
         let r = AuditRecord::for_call(&g, "homelab_file_edit", &notes);
         assert_eq!(r.decision, AuditDecision::Deny);
         assert_eq!(r.reason.as_deref(), Some("forbidden_by_grant"));
+    }
+
+    /// A host-journal read let through whose lines the node could not scrub
+    /// keeps its `allow`, op and target, and the reason says the answer was
+    /// refused (#410: it used to read as a plain `allow`).
+    #[test]
+    fn an_unavailable_scrub_after_an_allow_is_its_rows_reason() {
+        let g = grant();
+        let t = json!({"type": "node", "node": "box1"});
+        let mut notes = vec![Noted {
+            op: "logs.host_read".into(),
+            target: t.clone(),
+            outcome: Outcome::Allowed,
+        }];
+        note_answer(
+            &mut notes,
+            &json!({
+                "error": "scrub_unavailable",
+                "node": "box1",
+                "cause": {"error": "denied", "rule": "tenant_scope"},
+            }),
+        );
+        let r = AuditRecord::for_call(&g, "homelab_logs", &notes);
+        assert_eq!(r.decision, AuditDecision::Allow);
+        assert_eq!(r.op.as_deref(), Some("logs.host_read"));
+        assert_eq!(r.target, Some(t));
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("allow, then refused: scrub_unavailable: tenant_scope")
+        );
     }
 
     #[test]

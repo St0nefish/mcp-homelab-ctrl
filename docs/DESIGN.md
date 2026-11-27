@@ -696,8 +696,11 @@ Gated only by base server auth (§6.1). No approval prompt.
   scrubbed of known secret values: the helper does it as `docker.logs`
   streams, and the controller sends Loki lines through the node's
   `secret.scrub` before returning any (`scrub_unavailable` when that cannot be
-  done; a tenant's host-journal read is one, since the node-wide scrub set is
-  an admin's only).
+  done). A host journal belongs to no project, so it is scrubbed with the
+  node-wide set, which the node builds for the admin role only; the server asks
+  for that scrub as itself, for an operator and a grant alike, after the ingress
+  has authorized `logs.host_read` on the node. A grant gets no line from an
+  incomplete (`scrub_incomplete`) scrub.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
   dotenv file under the project's `secrets/` assigns are withheld by the

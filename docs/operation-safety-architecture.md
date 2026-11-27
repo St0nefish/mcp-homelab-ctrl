@@ -1265,9 +1265,15 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   report `redactions`.
 - **Loki.** History is read by the controller, not through a helper op, so it
   sends the lines to the node's `secret.scrub` (with the container and its
-  project, or none for a host journal, which only an admin may ask for) and
+  project; a host journal, with none, uses the node-wide set, which the node
+  builds for the admin role only, so the server asks as itself for an operator
+  and a grant alike, after `logs.host_read` is authorized) and
   returns none unless every batch came back scrubbed (`scrub_unavailable`
-  otherwise). No line filter reaches Loki: one would run on the raw lines,
+  otherwise; for a grant also when the node-wide set is incomplete,
+  `scrub_incomplete`). A grant's host read can still tell whether text its own
+  processes wrote into the journal equals a value some project on the node
+  holds: the line comes back `<redacted>` or does not. No line filter reaches
+  Loki: one would run on the raw lines,
   and which lines come back would tell any role whether a raw line holds a
   guessed value, one byte at a time. A `grep` query fetches up to 4999 lines
   of the window (`loki::GREP_FETCH_MAX`; `limit` never widens it), and the
