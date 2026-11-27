@@ -308,6 +308,9 @@ struct HomelabServer {
     /// The calls the `approve_tool` gate holds for `homelab_approve`
     /// (`approval::pending`). Shared by every clone of the server.
     pending: approval::pending::PendingStore,
+    /// Where proposal events go (`proposals::executor`): created, decided,
+    /// expired, finished. Shared by every clone of the server.
+    proposal_events: Arc<dyn proposals::executor::ProposalEvents>,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
@@ -404,6 +407,7 @@ impl HomelabServer {
             fleet: fleet::LiveFleet::default(),
             operator_sessions: sessions::OperatorSessions::default(),
             pending: approval::pending::PendingStore::default(),
+            proposal_events: Arc::new(proposals::executor::NoEvents),
         })
     }
 
@@ -9426,6 +9430,13 @@ impl rmcp::ServerHandler for HomelabServer {
             ));
         };
         let audit = self.audit_log();
+        // A replayed proposal step runs because the owner approved it: every
+        // row of the call, a refusal included, names who did.
+        let mode = approval::mode_from_context(&context);
+        let replay_approver = match &mode {
+            approval::ProposalMode::Replay(sink) => Some(sink.approver.clone()),
+            _ => None,
+        };
         let view = approval::gate::SessionView::of(&context);
         let selected =
             approval::gate::select_for(&principal, &view, &self.policy.current().approval().gate);
@@ -9440,7 +9451,10 @@ impl rmcp::ServerHandler for HomelabServer {
             if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
                 if let Some(audit) = &audit {
                     audit
-                        .record(audit::AuditRecord::refused(&principal, &request.name, why))
+                        .record(
+                            audit::AuditRecord::refused(&principal, &request.name, why)
+                                .approved_by(replay_approver.as_deref()),
+                        )
                         .await;
                 }
                 return Err(rmcp::ErrorData::invalid_params("tool not found", None));
@@ -9465,7 +9479,10 @@ impl rmcp::ServerHandler for HomelabServer {
         if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
             if let Some(audit) = &audit {
                 audit
-                    .record(audit::AuditRecord::refused(&principal, &request.name, why))
+                    .record(
+                        audit::AuditRecord::refused(&principal, &request.name, why)
+                            .approved_by(replay_approver.as_deref()),
+                    )
                     .await;
             }
             return Err(rmcp::ErrorData::invalid_params("tool not found", None));
@@ -9502,7 +9519,10 @@ impl rmcp::ServerHandler for HomelabServer {
         if let Some((refusal, why)) = refused {
             if let Some(audit) = &audit {
                 audit
-                    .record(audit::AuditRecord::refused(&principal, &request.name, why))
+                    .record(
+                        audit::AuditRecord::refused(&principal, &request.name, why)
+                            .approved_by(replay_approver.as_deref()),
+                    )
                     .await;
             }
             return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(Json(
@@ -9517,18 +9537,20 @@ impl rmcp::ServerHandler for HomelabServer {
         // A proposal step (captured, or replayed once approved) is a grant's
         // call of a proposable tool, which resolves, authorizes and settles in
         // its handler; anything else is refused before it runs.
-        let mode = approval::mode_from_context(&context);
         if !matches!(mode, approval::ProposalMode::None)
             && !(matches!(principal, Principal::Grant(_)) && approval::proposable(&tool))
         {
             completion.finish(false, cancel.is_cancelled());
             if let Some(audit) = &audit {
                 audit
-                    .record(audit::AuditRecord::refused(
-                        &principal,
-                        &tool,
-                        "not a proposable tool: the proposal step did not run",
-                    ))
+                    .record(
+                        audit::AuditRecord::refused(
+                            &principal,
+                            &tool,
+                            "not a proposable tool: the proposal step did not run",
+                        )
+                        .approved_by(replay_approver.as_deref()),
+                    )
                     .await;
             }
             return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(Json(
@@ -9581,11 +9603,14 @@ impl rmcp::ServerHandler for HomelabServer {
                 completion.finish(false, cancel.is_cancelled());
                 if let Some(audit) = &audit {
                     audit
-                        .record(audit::AuditRecord::refused(
-                            &principal,
-                            &tool,
-                            "not approved: the call did not run",
-                        ))
+                        .record(
+                            audit::AuditRecord::refused(
+                                &principal,
+                                &tool,
+                                "not approved: the call did not run",
+                            )
+                            .approved_by(replay_approver.as_deref()),
+                        )
                         .await;
                 }
                 return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
@@ -9654,11 +9679,19 @@ impl rmcp::ServerHandler for HomelabServer {
             let row = audit::AuditRecord::for_call(&principal, &tool, &notes);
             // A captured proposal step authorized its target and stopped:
             // its row must not read as a call that ran.
-            let row = if call_ctx.was_captured() {
+            let mut row = if call_ctx.was_captured() {
                 row.captured()
             } else {
                 row
             };
+            // A replayed proposal step is the grant's call (its principal and
+            // grant), run because the owner approved it.
+            if let approval::ProposalMode::Replay(sink) = &call_ctx.mode {
+                row = row.approved_by(Some(&sink.approver));
+                if matches!(sink.verdict(), Some(approval::ReplayVerdict::Stale { .. })) {
+                    row = row.replay_stale();
+                }
+            }
             audit.record(row).await;
         }
         result
@@ -11032,6 +11065,19 @@ async fn main() -> anyhow::Result<()> {
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
+    // Proposals: a replay the last process left running is interrupted, never
+    // resumed; pending proposals expire past `pending_ttl` (the sweep reads
+    // the `proposals` section on every round, so a reload turns it on or off).
+    if let Some(executor) = server.proposal_executor() {
+        match executor.sweep_startup().await {
+            Ok(ids) if !ids.is_empty() => {
+                warn!(ids = ?ids, "proposals interrupted by the last shutdown")
+            }
+            Ok(_) => {}
+            Err(e) => warn!(error = %e, "could not sweep the proposals held at shutdown"),
+        }
+        executor.spawn_expiry_sweep();
+    }
     // The storage tools the inventory's nodes can serve; refreshed after
     // every apply below.
     server.fleet.refresh(&server.cfg.inventory_path());
@@ -15725,6 +15771,7 @@ mod tests {
             fleet: fleet::LiveFleet::default(),
             operator_sessions: sessions::OperatorSessions::default(),
             pending: approval::pending::PendingStore::default(),
+            proposal_events: Arc::new(proposals::executor::NoEvents),
         }
     }
 

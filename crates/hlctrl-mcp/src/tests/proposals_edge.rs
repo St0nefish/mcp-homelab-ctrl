@@ -13,6 +13,9 @@ use super::*;
 use crate::approval::ProposalMode;
 use crate::proposals::dispatch::{self, Outcome};
 
+/// The executor of approved proposals, on this module's fixture.
+mod replay;
+
 const NODE: &str = "nodeA";
 const PROJECT: &str = "jellyfin";
 
@@ -77,6 +80,9 @@ struct Fixture {
     grant: Principal,
     /// Another grant of the same spec.
     other: Principal,
+    /// The containers `docker.ps` lists; a test changes them to move the
+    /// world under a proposal.
+    rows: Arc<std::sync::Mutex<Vec<ContainerRow>>>,
 }
 
 async fn fixture_with(yaml: &str) -> Fixture {
@@ -85,11 +91,16 @@ async fn fixture_with(yaml: &str) -> Fixture {
         dir.path(),
         &format!("nodes:\n{}", zfs_node_yaml(NODE, "nodea-host")),
     );
-    let rows: Vec<ContainerRow> =
-        vec![compose_row(PROJECT, PROJECT), compose_row("other", "other")];
+    let rows = Arc::new(std::sync::Mutex::new(vec![
+        compose_row(PROJECT, PROJECT),
+        compose_row("other", "other"),
+    ]));
+    let listed = Arc::clone(&rows);
     let h = compose_helper(vec![]);
     h.on::<DockerPs, _>(move |p| {
-        Ok(rows
+        Ok(listed
+            .lock()
+            .unwrap()
             .iter()
             .filter(|r| match &p.filter {
                 PsFilter::All => true,
@@ -121,6 +132,7 @@ async fn fixture_with(yaml: &str) -> Fixture {
         h,
         grant,
         other,
+        rows,
     }
 }
 

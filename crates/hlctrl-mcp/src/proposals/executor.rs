@@ -1,0 +1,725 @@
+//! The executor of approved proposals: the owner's decision on a pending
+//! proposal, and the replay of an approved one.
+//!
+//! # Deciding
+//!
+//! [`ProposalExecutor::approve`] and [`ProposalExecutor::deny`] move a
+//! pending proposal to `approved` or `denied` with a compare-and-swap on its
+//! state ([`super::ProposalStore::transition`]): of two decisions racing for
+//! one proposal exactly one wins, and the other is told the state it found.
+//! Each decision writes one `approval` audit row naming the approver. Only
+//! the owner decides; no MCP tool calls these (the owner's dashboard does).
+//!
+//! # Replaying
+//!
+//! An approval spawns the replay and returns at once. The replay:
+//!
+//! 1. reloads the proposal's grant: a grant that is gone, revoked or expired
+//!    fails the proposal before any step runs, every step `skipped`;
+//! 2. moves the proposal to `executing` and runs its steps in order, each
+//!    through the server's own MCP service as the grant
+//!    ([`super::dispatch`]) in [`ProposalMode::Replay`]: the call resolves
+//!    its target now and, at the settle point where it was captured, the
+//!    digest of what it would do must equal the one the owner approved, or
+//!    it stops before it acts (step `stale`). The grant is reloaded before
+//!    each step, so a revocation during a run stops what remains;
+//! 3. stops at the first step that does not succeed (`stale` or `failed`),
+//!    marks the rest `skipped` and the proposal `failed` with its
+//!    `failed_step`; nothing is rolled back. When every step succeeded the
+//!    proposal is `done`.
+//!
+//! A step's stored result is the tool's own answer, as the grant would read
+//! it from a direct call (a tenant's output is scrubbed of known secrets by
+//! the node), cut to [`MAX_RESULT_BYTES`].
+//!
+//! A replay never leaves a proposal `executing` on its own: a panic or a
+//! store failure fails it, and a server stopped mid-run marks it
+//! `interrupted` at the next start ([`ProposalExecutor::sweep_startup`]).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use super::dispatch::{self, Outcome};
+use super::{Proposal, ProposalError, ProposalState, ProposalStore, Settle, Step, StepState};
+use crate::HomelabServer;
+use crate::approval::{ProposalMode, ReplaySink, ReplayVerdict};
+use crate::audit::{AuditRecord, PrincipalKind};
+use crate::grants::{GrantId, GrantStatus, GrantStore};
+use crate::principal::Principal;
+
+/// The largest result stored for one step, as compact JSON, in bytes.
+pub const MAX_RESULT_BYTES: usize = 64 * 1024;
+/// The longest deny reason, in characters.
+pub const MAX_DENY_REASON_CHARS: usize = 2000;
+/// The longest approver name, in characters.
+pub const MAX_APPROVER_CHARS: usize = 128;
+/// How often the expiry sweep runs.
+pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A change of a proposal the outside world may want to hear of
+/// ([`ProposalEvents`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalEvent {
+    /// A new proposal was stored (not a dedupe update of a pending one).
+    Created,
+    /// The owner approved it; its replay has started.
+    Approved,
+    /// The owner denied it.
+    Denied,
+    /// It waited past `pending_ttl`.
+    Expired,
+    /// Its replay ended, or was found interrupted at startup: its state is
+    /// `done`, `failed` or `interrupted`.
+    Finished,
+}
+
+/// Where the proposal events go. Called after the change is stored, with
+/// the proposal as it now is; an implementation must not block (it spawns
+/// what it sends). The default hears nothing.
+pub trait ProposalEvents: Send + Sync {
+    fn notify(&self, event: ProposalEvent, proposal: &Proposal) {
+        let _ = (event, proposal);
+    }
+}
+
+/// The events of a server that sends none.
+#[derive(Debug, Default)]
+pub struct NoEvents;
+
+impl ProposalEvents for NoEvents {}
+
+/// Why a decision was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum DecideError {
+    #[error("proposals are not enabled on this server (server.yaml `proposals`)")]
+    Disabled,
+    #[error("no proposal {id}")]
+    NotFound { id: i64 },
+    #[error("proposal {id} is {state}, not pending: it was decided already")]
+    NotPending { id: i64, state: ProposalState },
+    #[error("proposal {id} waited past its pending_ttl and has expired")]
+    Expired { id: i64 },
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Store(#[from] ProposalError),
+}
+
+/// Who decided: 1 to [`MAX_APPROVER_CHARS`] characters, no control
+/// character, no surrounding whitespace.
+fn approver(value: &str) -> Result<String, DecideError> {
+    let n = value.chars().count();
+    if n == 0 || n > MAX_APPROVER_CHARS {
+        return Err(DecideError::Invalid(format!(
+            "the approver must be 1 to {MAX_APPROVER_CHARS} characters, got {n}"
+        )));
+    }
+    if value.chars().any(char::is_control) || value.trim() != value {
+        return Err(DecideError::Invalid(
+            "the approver must have no control character and no surrounding whitespace".to_string(),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// A deny reason: 1 to [`MAX_DENY_REASON_CHARS`] characters, no control
+/// character other than a newline or a tab. Refused, never cut.
+fn deny_reason(value: &str) -> Result<String, DecideError> {
+    let n = value.chars().count();
+    if n == 0 || n > MAX_DENY_REASON_CHARS {
+        return Err(DecideError::Invalid(format!(
+            "a deny reason must be 1 to {MAX_DENY_REASON_CHARS} characters, got {n}"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(DecideError::Invalid(
+            "a deny reason must contain no control character other than a newline or a tab"
+                .to_string(),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// `body` as a step stores it: itself, or a note of its size past
+/// [`MAX_RESULT_BYTES`].
+fn bounded(body: Value) -> Value {
+    let n = body.to_string().len();
+    if n <= MAX_RESULT_BYTES {
+        body
+    } else {
+        json!({"truncated": true, "bytes": n})
+    }
+}
+
+/// How one step ended.
+enum StepEnd {
+    Done(Value),
+    Stale(Value),
+    Failed(Value),
+}
+
+/// The owner's decisions and the replays of approved proposals. Cheap to
+/// clone; built by [`HomelabServer::proposal_executor`].
+#[derive(Clone)]
+pub struct ProposalExecutor {
+    server: HomelabServer,
+    store: ProposalStore,
+    grants: GrantStore,
+    events: Arc<dyn ProposalEvents>,
+}
+
+impl HomelabServer {
+    /// The executor over this server's state database; `None` without one.
+    pub(crate) fn proposal_executor(&self) -> Option<ProposalExecutor> {
+        let db = self.store.as_ref()?;
+        Some(ProposalExecutor {
+            server: self.clone(),
+            store: self.proposal_store()?,
+            grants: GrantStore::new(Arc::clone(db)),
+            events: Arc::clone(&self.proposal_events),
+        })
+    }
+}
+
+impl ProposalExecutor {
+    /// This executor over `store` (tests inject a clock through it).
+    #[cfg(test)]
+    pub(crate) fn with_store(mut self, store: ProposalStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    fn emit(&self, event: ProposalEvent, p: &Proposal) {
+        self.events.notify(event, p);
+    }
+
+    async fn emit_id(&self, event: ProposalEvent, id: i64) {
+        match self.store.get(id).await {
+            Ok(Some(p)) => self.emit(event, &p),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(id, error = %e, "cannot read a proposal to report it"),
+        }
+    }
+
+    /// The one `approval` audit row of a decision on `p`: under the grant
+    /// that proposed it, naming `approver`.
+    async fn audit_decision(&self, p: &Proposal, approver: &str, approved: bool, reason: String) {
+        let Some(audit) = self.server.audit_log() else {
+            return;
+        };
+        let steps: Vec<Value> = p
+            .steps
+            .iter()
+            .map(|s| json!({"idx": s.idx, "tool": s.tool, "digest": s.digest}))
+            .collect();
+        let mut row = AuditRecord::system(
+            "homelab_propose",
+            "approval",
+            json!({"proposal_id": p.id, "source": p.source, "steps": steps}),
+            approved,
+            Some(reason),
+        );
+        row.principal_kind = PrincipalKind::Grant;
+        row.principal = p.proposer.clone();
+        row.grant_id = Some(p.grant_id.clone());
+        row.approver = Some(approver.to_string());
+        audit.record(row).await;
+    }
+
+    /// The pending proposal `id`, or why it cannot be decided. One past its
+    /// `pending_ttl` is expired here (the sweep may not have run yet).
+    async fn pending(&self, id: i64, ttl: Option<Duration>) -> Result<Proposal, DecideError> {
+        let p = self
+            .store
+            .get(id)
+            .await?
+            .ok_or(DecideError::NotFound { id })?;
+        if p.state != ProposalState::Pending {
+            return Err(DecideError::NotPending { id, state: p.state });
+        }
+        if let Some(ttl) = ttl {
+            let age = self.store.now().as_second() - p.created_at.as_second();
+            if age >= i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX) {
+                match self
+                    .store
+                    .transition(
+                        id,
+                        ProposalState::Pending,
+                        ProposalState::Expired,
+                        Settle::default(),
+                    )
+                    .await
+                {
+                    Ok(()) => self.emit_id(ProposalEvent::Expired, id).await,
+                    Err(ProposalError::StateChanged { actual, .. }) => {
+                        return Err(DecideError::NotPending { id, state: actual });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                return Err(DecideError::Expired { id });
+            }
+        }
+        Ok(p)
+    }
+
+    // The owner's dashboard is the caller (no MCP tool approves); until it is
+    // served, only the tests reach the replay through here.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The owner `approver` approves pending proposal `id`: it becomes
+    /// `approved` (exactly one of racing decisions wins) and its replay is
+    /// spawned. Returns the replay's handle, which the caller may drop.
+    pub async fn approve(
+        &self,
+        id: i64,
+        approver_name: &str,
+    ) -> Result<tokio::task::JoinHandle<()>, DecideError> {
+        let approver = approver(approver_name)?;
+        let ttl = {
+            let policy = self.server.policy.current();
+            let cfg = policy
+                .proposals()
+                .filter(|c| c.enabled)
+                .ok_or(DecideError::Disabled)?;
+            cfg.pending_ttl.duration()
+        };
+        let p = self.pending(id, Some(ttl)).await?;
+        self.store
+            .transition(
+                id,
+                ProposalState::Pending,
+                ProposalState::Approved,
+                Settle {
+                    decided_by: Some(approver.clone()),
+                    ..Settle::default()
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                ProposalError::StateChanged { actual, .. } => {
+                    DecideError::NotPending { id, state: actual }
+                }
+                e => e.into(),
+            })?;
+        self.audit_decision(&p, &approver, true, "proposal approved".to_string())
+            .await;
+        self.emit_id(ProposalEvent::Approved, id).await;
+        Ok(self.spawn_run(id, approver))
+    }
+
+    // The owner's dashboard is the caller (no MCP tool denies).
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The owner `approver` denies pending proposal `id`, with an optional
+    /// `reason` the proposer reads. Exactly one of racing decisions wins.
+    pub async fn deny(
+        &self,
+        id: i64,
+        approver_name: &str,
+        reason: Option<&str>,
+    ) -> Result<(), DecideError> {
+        let approver = approver(approver_name)?;
+        let reason = reason.map(deny_reason).transpose()?;
+        let p = self.pending(id, None).await?;
+        self.store
+            .transition(
+                id,
+                ProposalState::Pending,
+                ProposalState::Denied,
+                Settle {
+                    decided_by: Some(approver.clone()),
+                    deny_reason: reason,
+                    ..Settle::default()
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                ProposalError::StateChanged { actual, .. } => {
+                    DecideError::NotPending { id, state: actual }
+                }
+                e => e.into(),
+            })?;
+        self.audit_decision(&p, &approver, false, "proposal denied".to_string())
+            .await;
+        self.emit_id(ProposalEvent::Denied, id).await;
+        Ok(())
+    }
+
+    /// Spawn the replay of approved proposal `id`, watched: a replay that
+    /// panics or cannot record its end leaves no proposal `executing`.
+    fn spawn_run(&self, id: i64, approver: String) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let inner = tokio::spawn({
+                let this = this.clone();
+                async move { this.run(id, &approver).await }
+            });
+            let end = match inner.await {
+                Ok(Ok(())) => return this.emit_id(ProposalEvent::Finished, id).await,
+                Ok(Err(e)) => format!("the replay could not record its progress: {e}"),
+                Err(e) => format!("the replay stopped: {e}"),
+            };
+            tracing::error!(id, error = %end, "a proposal replay failed");
+            this.fail_stranded(id, &end).await;
+            this.emit_id(ProposalEvent::Finished, id).await;
+        })
+    }
+
+    /// Fail proposal `id` if a replay left it `approved` or `executing`: the
+    /// step it was on (whose outcome is unknown) `failed`, every step not
+    /// reached `skipped`.
+    async fn fail_stranded(&self, id: i64, why: &str) {
+        let Ok(Some(p)) = self.store.get(id).await else {
+            return;
+        };
+        if !matches!(p.state, ProposalState::Approved | ProposalState::Executing) {
+            return;
+        }
+        let mut failed_step = None;
+        for s in &p.steps {
+            let to = match s.state {
+                StepState::Running => {
+                    failed_step = Some(s.idx);
+                    StepState::Failed
+                }
+                StepState::Pending => StepState::Skipped,
+                _ => continue,
+            };
+            let note = (to == StepState::Failed)
+                .then(|| json!({"error": "replay_failed", "message": why}));
+            let _ = self.store.set_step_state(id, s.idx, to, note).await;
+        }
+        let result = json!({"outcome": "failed", "reason": "replay_failed", "message": why});
+        let _ = self
+            .store
+            .transition(
+                id,
+                p.state,
+                ProposalState::Failed,
+                Settle {
+                    failed_step,
+                    result: Some(result),
+                    ..Settle::default()
+                },
+            )
+            .await;
+    }
+
+    /// The grant of `p` as it is now, or why it may not replay anything.
+    async fn principal_of(&self, p: &Proposal) -> Result<Principal, Value> {
+        let id = GrantId::parse(&p.grant_id)
+            .map_err(|e| json!({"error": "grant_unavailable", "message": e.to_string()}))?;
+        let grant = self
+            .grants
+            .show(&id)
+            .await
+            .map_err(|e| json!({"error": "grant_unavailable", "message": e.to_string()}))?;
+        match grant.status(jiff::Timestamp::now()) {
+            GrantStatus::Active => Ok(Principal::Grant(Arc::new(grant))),
+            GrantStatus::Revoked => Err(json!({
+                "error": "grant_revoked",
+                "message": "the grant that proposed this was revoked; nothing more ran",
+            })),
+            GrantStatus::Expired => Err(json!({
+                "error": "grant_expired",
+                "message": "the grant that proposed this has expired; nothing more ran",
+            })),
+        }
+    }
+
+    /// Replay approved proposal `id` ([the module doc](self#replaying)).
+    async fn run(&self, id: i64, approver: &str) -> Result<(), ProposalError> {
+        let Some(p) = self.store.get(id).await? else {
+            return Ok(());
+        };
+        if p.state != ProposalState::Approved {
+            return Ok(());
+        }
+        // A grant gone, revoked or expired since the proposal: nothing runs.
+        if let Err(why) = self.principal_of(&p).await {
+            for s in &p.steps {
+                self.store
+                    .set_step_state(id, s.idx, StepState::Skipped, None)
+                    .await?;
+            }
+            let mut result = summary(&p.steps, "failed", None);
+            result["reason"] = why;
+            return self
+                .store
+                .transition(
+                    id,
+                    ProposalState::Approved,
+                    ProposalState::Failed,
+                    Settle {
+                        result: Some(result),
+                        ..Settle::default()
+                    },
+                )
+                .await;
+        }
+        match self
+            .store
+            .transition(
+                id,
+                ProposalState::Approved,
+                ProposalState::Executing,
+                Settle::default(),
+            )
+            .await
+        {
+            Ok(()) => {}
+            // Another hand moved it (a startup sweep of another server on
+            // the same store): it is not this replay's.
+            Err(ProposalError::StateChanged { .. }) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let mut failed: Option<(i64, Value)> = None;
+        for s in &p.steps {
+            if failed.is_some() {
+                self.store
+                    .set_step_state(id, s.idx, StepState::Skipped, None)
+                    .await?;
+                continue;
+            }
+            // Reloaded before every step: a revocation mid-run stops here.
+            let principal = match self.principal_of(&p).await {
+                Ok(pr) => pr,
+                Err(why) => {
+                    self.store
+                        .set_step_state(id, s.idx, StepState::Skipped, None)
+                        .await?;
+                    failed = Some((s.idx, why));
+                    continue;
+                }
+            };
+            self.store
+                .set_step_state(id, s.idx, StepState::Running, None)
+                .await?;
+            match self.replay_step(&p, s, principal, approver).await {
+                StepEnd::Done(body) => {
+                    self.store
+                        .set_step_state(id, s.idx, StepState::Done, Some(body))
+                        .await?;
+                }
+                StepEnd::Stale(body) => {
+                    self.store
+                        .set_step_state(id, s.idx, StepState::Stale, Some(body.clone()))
+                        .await?;
+                    failed = Some((s.idx, body));
+                }
+                StepEnd::Failed(body) => {
+                    self.store
+                        .set_step_state(id, s.idx, StepState::Failed, Some(body.clone()))
+                        .await?;
+                    failed = Some((s.idx, body));
+                }
+            }
+        }
+        let steps = self
+            .store
+            .get(id)
+            .await?
+            .map(|p| p.steps)
+            .unwrap_or_default();
+        let (to, settle) = match failed {
+            None => (
+                ProposalState::Done,
+                Settle {
+                    result: Some(summary(&steps, "done", None)),
+                    ..Settle::default()
+                },
+            ),
+            Some((idx, why)) => {
+                let mut result = summary(&steps, "failed", Some(idx));
+                result["reason"] = why
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!("step_failed"));
+                (
+                    ProposalState::Failed,
+                    Settle {
+                        failed_step: Some(idx),
+                        result: Some(result),
+                        ..Settle::default()
+                    },
+                )
+            }
+        };
+        self.store
+            .transition(id, ProposalState::Executing, to, settle)
+            .await
+    }
+
+    /// Run step `s` of `p` as `principal`, checked against its digest.
+    async fn replay_step(
+        &self,
+        p: &Proposal,
+        s: &Step,
+        principal: Principal,
+        approver: &str,
+    ) -> StepEnd {
+        let Value::Object(args) = &s.args else {
+            return StepEnd::Failed(json!({
+                "error": "invalid_step",
+                "message": "the stored arguments are not an object",
+            }));
+        };
+        let sink = Arc::new(ReplaySink::new(
+            p.id,
+            s.idx,
+            s.digest.clone(),
+            approver.to_string(),
+        ));
+        let out = dispatch::dispatch(
+            &self.server,
+            principal,
+            &s.tool,
+            Map::clone(args),
+            ProposalMode::Replay(Arc::clone(&sink)),
+        )
+        .await;
+        let verdict = sink.verdict();
+        if let Some(ReplayVerdict::Stale { current }) = &verdict {
+            return StepEnd::Stale(json!({
+                "error": "approval_stale",
+                "message": "what the step would do changed since the owner approved it; it did \
+                            not run",
+                "approved_digest": s.digest,
+                "current_digest": current,
+            }));
+        }
+        match out {
+            Err(e) => StepEnd::Failed(json!({
+                "error": "dispatch_failed",
+                "message": e.to_string(),
+            })),
+            // Refused before the tool ran: the tool is no longer the grant's
+            // to call, or its arguments no longer parse.
+            Ok(Outcome::Rejected { error }) => StepEnd::Failed(json!({
+                "error": "rejected",
+                "message": "the call was refused before its tool ran",
+                "cause": bounded(error),
+            })),
+            Ok(Outcome::Answered { body, is_error }) => {
+                if is_error || body.get("error").is_some() {
+                    return StepEnd::Failed(bounded(body));
+                }
+                if verdict != Some(ReplayVerdict::Matched) {
+                    // A proposable tool settles before it acts: one that
+                    // answered without its check is a defect, and what it
+                    // did is not what the owner approved.
+                    tracing::error!(
+                        proposal_id = p.id,
+                        step = s.idx,
+                        tool = %s.tool,
+                        "a replayed proposal step answered without reaching its approval point"
+                    );
+                    return StepEnd::Failed(json!({
+                        "error": "replay_unchecked",
+                        "message": "the step answered without its digest check; the proposal \
+                                    stops here",
+                        "body": bounded(body),
+                    }));
+                }
+                StepEnd::Done(bounded(body))
+            }
+        }
+    }
+
+    /// At startup: every proposal a stopped server held (`approved` or
+    /// `executing`) becomes `interrupted`, and nothing runs again. Returns
+    /// their ids.
+    pub async fn sweep_startup(&self) -> Result<Vec<i64>, ProposalError> {
+        let ids = self.store.mark_interrupted_on_startup().await?;
+        for id in &ids {
+            tracing::warn!(
+                id,
+                "proposal interrupted: the server stopped while holding it"
+            );
+            self.emit_id(ProposalEvent::Finished, *id).await;
+        }
+        Ok(ids)
+    }
+
+    /// One expiry round: with proposals enabled, every pending proposal
+    /// older than `pending_ttl` (read from the policy in force) expires.
+    /// Returns their ids.
+    pub async fn sweep_expired(&self) -> Result<Vec<i64>, ProposalError> {
+        let ttl = {
+            let policy = self.server.policy.current();
+            match policy.proposals().filter(|c| c.enabled) {
+                Some(cfg) => cfg.pending_ttl.duration(),
+                None => return Ok(Vec::new()),
+            }
+        };
+        let ids = self.store.expire_due(ttl).await?;
+        for id in &ids {
+            self.emit_id(ProposalEvent::Expired, *id).await;
+        }
+        Ok(ids)
+    }
+
+    /// Run [`Self::sweep_expired`] every [`EXPIRY_SWEEP_INTERVAL`] for as long
+    /// as the process lives; a failed round is logged and the next one
+    /// tried. Aborting the handle stops it between rounds.
+    pub fn spawn_expiry_sweep(self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(EXPIRY_SWEEP_INTERVAL);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if let Err(e) = self.sweep_expired().await {
+                    tracing::warn!(error = %e, "the proposal expiry sweep failed");
+                }
+            }
+        })
+    }
+}
+
+/// A replay's `result`: its outcome, each step's state and, when one
+/// failed, which.
+fn summary(steps: &[Step], outcome: &str, failed_step: Option<i64>) -> Value {
+    let steps: Vec<Value> = steps
+        .iter()
+        .map(|s| json!({"idx": s.idx, "tool": s.tool, "state": s.state}))
+        .collect();
+    let mut v = json!({"outcome": outcome, "steps": steps});
+    if let Some(idx) = failed_step {
+        v["failed_step"] = json!(idx);
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_values_are_refused_not_cleaned() {
+        assert_eq!(approver("owner").unwrap(), "owner");
+        for bad in ["", " owner", "owner\n", &"o".repeat(MAX_APPROVER_CHARS + 1)] {
+            assert!(approver(bad).is_err(), "{bad:?}");
+        }
+        assert!(deny_reason("not now:\n\tlater").is_ok());
+        for bad in [
+            String::new(),
+            "esc\u{1b}[1m".to_string(),
+            "x".repeat(MAX_DENY_REASON_CHARS + 1),
+        ] {
+            assert!(deny_reason(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_large_result_is_stored_as_its_size() {
+        let small = json!({"ok": true});
+        assert_eq!(bounded(small.clone()), small);
+        let big = json!({"stdout": "x".repeat(MAX_RESULT_BYTES)});
+        let b = bounded(big);
+        assert_eq!(b["truncated"], true);
+        assert!(b["bytes"].as_u64().unwrap() > MAX_RESULT_BYTES as u64);
+    }
+}

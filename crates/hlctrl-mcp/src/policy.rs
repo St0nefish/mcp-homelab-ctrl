@@ -444,7 +444,6 @@ impl ProposalDuration {
         Ok(Self(d))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // read by the expiry sweep, added after the store
     pub const fn duration(self) -> std::time::Duration {
         self.0
     }

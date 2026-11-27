@@ -4543,6 +4543,75 @@ not reach, so the CLI has no counterpart.
 - **Errors:** `not_found`, `forbidden_by_grant` (`op` `proposal.read`),
   `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
 
+### Deciding and running a proposal
+
+The owner (admin) approves or denies a pending proposal on the owner's
+proposals dashboard; no MCP tool approves or denies one, for an operator or a
+grant (`crates/hlctrl-mcp/src/proposals/executor.rs`, `ProposalExecutor`).
+Approval needs an enabled `proposals` section. A proposal past
+`proposals.pending_ttl` cannot be approved: it is `expired`, by the sweep that
+runs every minute or by the attempt itself. Each decision is a compare-and-swap
+on `pending`: of two decisions made at once on one proposal, exactly one takes
+effect, and the other is told the proposal was already decided. A denial may
+carry a reason (1-2000 characters, no control character other than a newline
+or a tab), which the proposer reads as `deny_reason`; `decided_by` and
+`decided_at` record who decided and when.
+
+An approval starts the run in the background and returns at once. The run,
+which no human takes part in, applies the grant (tenant) as it is at the time:
+
+- **The grant first.** The proposing grant is read again. A grant that was
+  revoked, has expired or is gone fails the proposal before any step runs
+  (`failed`, every step `skipped`, `result.reason` `grant_revoked`,
+  `grant_expired` or `grant_unavailable`). The grant is read again before each
+  later step, so a revocation during the run stops what remains.
+- **Steps in order, each as a call of the grant.** Each step is the stored
+  call, made as the grant through the same MCP service a client's call takes,
+  in a replay mode only the server's own dispatch can set. It resolves and
+  authorizes its target against the grant's rules and the nodes as they are
+  now: an op the grant's rules no longer give, or a tool it no longer sees,
+  fails the step. A propose-only op is admitted, because the owner approved
+  it.
+- **The digest check.** At the approval settle point where the step was
+  captured, the server recomputes the digest of what the call would do now and
+  compares it with the one captured at proposal time. If they differ (another
+  container, another node, other resolved arguments), the step stops before it
+  acts: it is `stale`, and nothing of it ran. The digest covers what the call
+  resolved to and the reasons it gathered. It does not cover the content of
+  the project's compose files: a file edited between the proposal and the
+  approval replays without going stale, judged as any call of the grant is
+  judged, since the replay is the grant's own call path.
+- **Stop at the first failure; no rollback.** The run stops at the first step
+  that is `stale` or `failed` (the tool refused or failed). The steps after it
+  are `skipped`, the proposal is `failed` with `failed_step` that step's index,
+  and nothing a step that ran did is undone. When every step succeeds, the
+  proposal is `done`.
+- **Results.** Each step's `result` is the tool's own answer as the grant
+  would read it from a direct call; a tenant's output is scrubbed of known
+  secret values by the node. An answer over 65536 bytes of JSON is stored as
+  `{ "truncated": true, "bytes": <n> }`. A stale step's result carries
+  `approved_digest` and `current_digest`. The proposal's `result` is
+  `{ "outcome": "done" | "failed", "steps": [{ "idx", "tool", "state" }],
+  "failed_step"?, "reason"? }`. All of these are written by tools and agents,
+  and are listed in `untrusted`.
+
+States: a proposal goes `pending` -> `approved` -> `executing` -> `done` or
+`failed`. It can also go `pending` -> `denied` or `expired`, and `approved` ->
+`failed` when the grant is no longer active. A step goes `pending` ->
+`running` -> `done`, `failed` or `stale`, or ends `skipped`. A server that
+stops during a run marks the proposal `interrupted` at its next start, with the
+step it was on left `running`, because that step's outcome is unknown. Nothing
+is run again. A run that crashes or cannot record its progress marks the
+proposal `failed`.
+
+Audit: each decision writes one `approval` row (tool `homelab_propose`, the
+proposing grant as principal, `approver` the owner, target the proposal id,
+source and each step's tool and digest). Each replayed call writes its own
+row, a refusal before the tool ran included: the grant's principal and
+`grant_id` (the proposer), and `approver` the owner who approved it. A stale
+step's row reads `allow, then stale: the
+approved proposal step did not run`.
+
 ---
 
 ## Administration tools — tier: admin

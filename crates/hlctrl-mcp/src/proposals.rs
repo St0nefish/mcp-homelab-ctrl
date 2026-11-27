@@ -54,12 +54,8 @@
 //! ([`ProposalStore::with_clock`]) so the expiry and the rate window are
 //! tested without sleeping.
 
-// The transitions, expiry and sweeps are not called outside the tests yet: the
-// executor and the dashboard that use them come in the commits that follow,
-// and each removes the need for this line as it lands.
-#![allow(dead_code)]
-
 pub mod dispatch;
+pub mod executor;
 pub mod tools;
 
 use std::collections::BTreeSet;
@@ -134,6 +130,8 @@ impl ProposalState {
     }
 
     /// Whether no further transition leaves this state.
+    // Read by the terminal-transition index and the dashboard, which follow.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_final(self) -> bool {
         !matches!(
             self,
@@ -539,7 +537,7 @@ impl ProposalStore {
     }
 
     /// The store's clock, whole seconds.
-    fn now(&self) -> Timestamp {
+    pub(crate) fn now(&self) -> Timestamp {
         let t = (self.clock)();
         Timestamp::from_second(t.as_second()).unwrap_or(t)
     }
@@ -842,6 +840,8 @@ impl ProposalStore {
     /// still open no longer has it. A proposal without a key is not the
     /// source's list to settle and is left alone. Returns the ids
     /// superseded, oldest first.
+    // Called by `homelab_proposal_sync`, which follows.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn supersede_missing(
         &self,
         source: &str,

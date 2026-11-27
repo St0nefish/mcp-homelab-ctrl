@@ -675,10 +675,11 @@ impl HomelabServer {
         op: &'static str,
         mut subject: T,
     ) -> Result<Authorized<T>, HlError> {
-        // A capture stopped at its settle point authorizes nothing more: no
-        // witness exists for an act after it.
-        if crate::approval::captured() {
-            return Err(HlError::ProposalCaptured);
+        // A capture stopped at its settle point, or a replay whose digest
+        // drifted, authorizes nothing more: no witness exists for an act
+        // after it.
+        if let Some(halt) = crate::approval::halted() {
+            return Err(halt);
         }
         let targets = subject.targets();
         if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
@@ -764,7 +765,9 @@ impl HomelabServer {
                 sink.mark_proposed();
                 Ok(())
             }
-            crate::approval::ProposalMode::Replay { .. } => Ok(()),
+            // The owner approved this proposal; its digest is judged at the
+            // call's first settle point.
+            crate::approval::ProposalMode::Replay(_) => Ok(()),
         }
     }
 

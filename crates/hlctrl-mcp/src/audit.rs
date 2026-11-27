@@ -250,7 +250,9 @@ pub struct AuditRecord {
     /// `allow (<n> filtered)`; for an allowed call whose tool then refused
     /// its content or could not scrub its Loki lines, `allow, then refused:
     /// <refusal>`; for a call captured as a proposal step, `allow, captured
-    /// for a proposal: not run` ([`Self::captured`]); otherwise `None`.
+    /// for a proposal: not run` ([`Self::captured`]); for a replayed proposal
+    /// step whose digest drifted, `allow, then stale: ...`
+    /// ([`Self::replay_stale`]); otherwise `None`.
     pub reason: Option<String>,
     /// Who approved the call, for a call that ran because someone other
     /// than its principal approved it (an approved proposal's replay: the
@@ -408,6 +410,34 @@ impl AuditRecord {
             target: Some(last.target.clone()),
             reason: refused_reason(&allow).or((filtered > 0).then_some(allow)),
             ..base
+        }
+    }
+
+    /// This row with `approver` (a replayed proposal step's: the owner who
+    /// approved it); `None` leaves it as it is.
+    pub fn approved_by(self, approver: Option<&str>) -> Self {
+        match approver {
+            Some(a) => Self {
+                approver: Some(a.to_string()),
+                ..self
+            },
+            None => self,
+        }
+    }
+
+    /// This row of a replayed proposal step whose digest drifted: what it
+    /// authorized stays as decided, and the reason says it did not run
+    /// (`allow, then stale: the approved proposal step did not run`).
+    pub fn replay_stale(self) -> Self {
+        const NOTE: &str = "then stale: the approved proposal step did not run";
+        let reason = match self.reason {
+            Some(r) => format!("{r}; {NOTE}"),
+            None if self.decision == AuditDecision::Allow => format!("allow, {NOTE}"),
+            None => NOTE.to_string(),
+        };
+        Self {
+            reason: Some(reason),
+            ..self
         }
     }
 

@@ -436,6 +436,16 @@ impl HomelabServer {
             )
             .await
             .map_err(|e| proposal_err_json(&e))?;
+        if !created.deduplicated {
+            match store.get(created.id).await {
+                Ok(Some(p)) => self
+                    .proposal_events
+                    .notify(super::executor::ProposalEvent::Created, &p),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(id = created.id, error = %e,
+                    "cannot read a new proposal to report it"),
+            }
+        }
         Ok(json!({
             "proposal_id": created.id,
             "state": ProposalState::Pending,

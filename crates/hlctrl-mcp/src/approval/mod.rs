@@ -82,6 +82,18 @@
 //!   before its first node mutation. The digest of a capture is that request's
 //!   ([`ApprovalRequest::digest`]), so a replay must judge it at the same first
 //!   settle point.
+//! - **Proposal replay:** a call in [`ProposalMode::Replay`] (a step of a
+//!   proposal the owner approved, dispatched by `crate::proposals::executor`
+//!   as the grant that proposed it) runs the same code from the top, so it
+//!   re-resolves its target against the world as it is now. It gathers as a
+//!   capture does, and at the same first settle point it judges the digest
+//!   of what it gathered (the call's arguments when nothing was, as in a
+//!   capture) against the one the step captured, raw: neither the tool's
+//!   mode nor a summary fit is applied, since the capture applied neither. A
+//!   match lets the call go on, and from then on it is an ordinary grant
+//!   call; a drift stops it with `approval_stale` before it acts, and every
+//!   later settle point or authorization of the call is refused the same way
+//!   ([`ReplaySink::verdict`]).
 //! - **Audit:** a row per approval asked, approved, declined, expired,
 //!   stale, mismatched, unavailable, let through with no gate
 //!   (`no_gate_available`) or approved upstream (`approved_upstream`, gate
@@ -545,17 +557,12 @@ pub enum ProposalMode {
     /// outside a gathering scope) it hands what it gathered to the sink and
     /// stops with [`HlError::ProposalCaptured`], before it acts.
     Capture(Arc<CaptureSink>),
-    /// The call is step `step_idx` of approved proposal `proposal_id`,
-    /// replayed under the grant that proposed it; `digest` is what the step
-    /// captured. A propose-only op is admitted.
-    // Constructed by the executor of approved proposals, which follows the
-    // tools that capture them; matched already where a mode is judged.
-    #[allow(dead_code)]
-    Replay {
-        proposal_id: i64,
-        step_idx: i64,
-        digest: String,
-    },
+    /// The call is a step of a proposal the owner approved, replayed under
+    /// the grant that proposed it ([`ReplaySink`]): a propose-only op is
+    /// admitted, and at its first settle point the digest of what it
+    /// resolved to now must equal the one the step captured, else it stops
+    /// with [`HlError::ApprovalStale`] before it acts.
+    Replay(Arc<ReplaySink>),
 }
 
 impl std::fmt::Debug for ProposalMode {
@@ -563,12 +570,65 @@ impl std::fmt::Debug for ProposalMode {
         match self {
             ProposalMode::None => f.write_str("None"),
             ProposalMode::Capture(_) => f.write_str("Capture"),
-            ProposalMode::Replay {
-                proposal_id,
-                step_idx,
-                ..
-            } => write!(f, "Replay({proposal_id}#{step_idx})"),
+            ProposalMode::Replay(s) => write!(f, "Replay({}#{})", s.proposal_id, s.step_idx),
         }
+    }
+}
+
+/// What a replay's digest check found ([`ReplaySink::verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayVerdict {
+    /// What the call would do is what the owner approved: it went on.
+    Matched,
+    /// It differs (`current` is its digest now): the call stopped, nothing
+    /// ran.
+    Stale { current: String },
+}
+
+/// One replayed proposal step: what it must reproduce, who approved it, and
+/// what its digest check found.
+#[derive(Debug)]
+pub struct ReplaySink {
+    pub proposal_id: i64,
+    pub step_idx: i64,
+    /// The digest the step captured when it was proposed.
+    pub digest: String,
+    /// Who approved the proposal (the audit row's `approver`).
+    pub approver: String,
+    verdict: Mutex<Option<ReplayVerdict>>,
+}
+
+impl ReplaySink {
+    pub fn new(proposal_id: i64, step_idx: i64, digest: String, approver: String) -> Self {
+        Self {
+            proposal_id,
+            step_idx,
+            digest,
+            approver,
+            verdict: Mutex::new(None),
+        }
+    }
+
+    /// What the digest check found; `None` while the call has not reached
+    /// its first settle point (or never did).
+    pub fn verdict(&self) -> Option<ReplayVerdict> {
+        self.verdict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set(&self, v: ReplayVerdict) {
+        *self.verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+}
+
+/// The refusal of a replayed step whose digest drifted.
+fn replay_stale() -> HlError {
+    HlError::ApprovalStale {
+        message: "what this proposal step would do changed since the owner approved it; \
+                  nothing ran. Propose it again to be decided again"
+            .to_string(),
     }
 }
 
@@ -621,18 +681,29 @@ pub fn proposal_mode() -> ProposalMode {
     CALL.try_with(|c| c.mode.clone()).unwrap_or_default()
 }
 
-/// Whether the call being served is a capture that has already been
-/// captured: nothing may be authorized or settled after that.
-pub fn captured() -> bool {
-    CALL.try_with(|c| c.state().captured).unwrap_or(false)
+/// Why the call being served may authorize and settle nothing more: a
+/// capture that was captured ([`HlError::ProposalCaptured`]), or a replay
+/// whose digest drifted ([`HlError::ApprovalStale`]). `None` for every other
+/// call.
+pub fn halted() -> Option<HlError> {
+    CALL.try_with(|c| match &c.mode {
+        ProposalMode::Capture(_) if c.state().captured => Some(HlError::ProposalCaptured),
+        ProposalMode::Replay(s) if matches!(s.verdict(), Some(ReplayVerdict::Stale { .. })) => {
+            Some(replay_stale())
+        }
+        _ => None,
+    })
+    .ok()
+    .flatten()
 }
 
-/// In a capture, gather `op` on `target` (what [`crate::HomelabServer::authorize`]
-/// admitted) into the call's one request, so the captured request names
-/// what the call resolved to. Nothing outside a capture.
+/// In a capture, or a replay before its digest check, gather `op` on
+/// `target` (what [`crate::HomelabServer::authorize`] admitted) into the
+/// call's one request, so the request names what the call resolved to.
+/// Nothing for any other call.
 pub(crate) fn capture_authorized(op: &str, target: Value) {
     let _ = CALL.try_with(|c| {
-        if !matches!(c.mode, ProposalMode::Capture(_)) {
+        if !judged_by_proposal(c) {
             return;
         }
         c.gather(ApprovalRequest {
@@ -652,34 +723,83 @@ pub(crate) fn capture_authorized(op: &str, target: Value) {
     });
 }
 
-/// The call being served, when it is a capture.
+/// Whether the settle points of `c` are a proposal's ([`proposal_settle`]):
+/// a capture, or a replay whose digest check has not passed. A replay that
+/// passed it is an ordinary grant call from then on.
+fn judged_by_proposal(c: &CallCtx) -> bool {
+    match &c.mode {
+        ProposalMode::None => false,
+        ProposalMode::Capture(_) => true,
+        ProposalMode::Replay(s) => s.verdict() != Some(ReplayVerdict::Matched),
+    }
+}
+
+/// The call being served, when its settle points are a proposal's
+/// ([`judged_by_proposal`]).
 fn capture_ctx() -> Option<Arc<CallCtx>> {
     CALL.try_with(Arc::clone)
         .ok()
-        .filter(|c| matches!(c.mode, ProposalMode::Capture(_)))
+        .filter(|c| judged_by_proposal(c))
 }
 
-/// A capture's settle point: inside a gathering scope the call goes on
-/// gathering (a scope must not act); outside one, what was gathered (the
-/// call's arguments when nothing was) goes to the sink and the call stops
-/// with [`HlError::ProposalCaptured`]. A call already captured stops again.
+/// A proposal call's settle point. Inside a gathering scope the call goes on
+/// gathering (a scope must not act). Outside one, the request is what was
+/// gathered (the call's arguments when nothing was):
+///
+/// - a capture hands it to the sink and stops with
+///   [`HlError::ProposalCaptured`]; a call already captured stops again;
+/// - a replay compares its digest with the one the step captured: a match
+///   lets the call go on (and its later settle points are a grant's), a
+///   drift stops it with [`HlError::ApprovalStale`], again at every later
+///   settle point.
 fn capture_settle(ctx: &CallCtx) -> Result<(), HlError> {
-    let ProposalMode::Capture(sink) = &ctx.mode else {
-        return Ok(());
-    };
-    let mut st = ctx.state();
-    if st.captured {
-        return Err(HlError::ProposalCaptured);
+    match &ctx.mode {
+        ProposalMode::None => Ok(()),
+        ProposalMode::Capture(sink) => {
+            let mut st = ctx.state();
+            if st.captured {
+                return Err(HlError::ProposalCaptured);
+            }
+            if ctx.gathering.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            let req = st.pending.take().unwrap_or_else(|| {
+                ApprovalRequest::always(&ctx.request.name, ctx.request.arguments.as_ref())
+            });
+            sink.store(req);
+            st.captured = true;
+            Err(HlError::ProposalCaptured)
+        }
+        ProposalMode::Replay(sink) => {
+            match sink.verdict() {
+                Some(ReplayVerdict::Matched) => return Ok(()),
+                Some(ReplayVerdict::Stale { .. }) => return Err(replay_stale()),
+                None => {}
+            }
+            if ctx.gathering.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
+            let req = ctx.state().pending.take().unwrap_or_else(|| {
+                ApprovalRequest::always(&ctx.request.name, ctx.request.arguments.as_ref())
+            });
+            let current = req.digest();
+            if current == sink.digest {
+                sink.set(ReplayVerdict::Matched);
+                Ok(())
+            } else {
+                tracing::warn!(
+                    proposal_id = sink.proposal_id,
+                    step = sink.step_idx,
+                    tool = %ctx.request.name,
+                    approved = %sink.digest,
+                    current = %current,
+                    "a replayed proposal step drifted from what was approved; it did not run"
+                );
+                sink.set(ReplayVerdict::Stale { current });
+                Err(replay_stale())
+            }
+        }
     }
-    if ctx.gathering.load(Ordering::SeqCst) > 0 {
-        return Ok(());
-    }
-    let req = st.pending.take().unwrap_or_else(|| {
-        ApprovalRequest::always(&ctx.request.name, ctx.request.arguments.as_ref())
-    });
-    sink.store(req);
-    st.captured = true;
-    Err(HlError::ProposalCaptured)
 }
 
 /// What the call being served gathered and was answered.
@@ -1036,8 +1156,9 @@ impl crate::HomelabServer {
         principal: &Principal,
         req: ApprovalRequest,
     ) -> Result<(), HlError> {
-        // A capture gathers whoever the caller is, and stops at the first
-        // settle: before the mode, the principal or a gate is looked at.
+        // A capture (or a replay not yet checked) gathers whoever the caller
+        // is, and is judged at the first settle: before the mode, the
+        // principal or a gate is looked at.
         if let Some(ctx) = capture_ctx() {
             ctx.gather(req);
             return capture_settle(&ctx);
@@ -1116,12 +1237,13 @@ impl crate::HomelabServer {
         self.ask_gathered(principal, &ctx).await
     }
 
-    /// In a capture, a settle point ([`capture_settle`]): `Some` with what
-    /// the gate point returns at once instead of judging anything. Every
-    /// gate point that would let a grant (or a `never` mode) through without
-    /// calling [`Self::require_approval`] calls this first, so a capture
-    /// stops there whatever the caller and the policy. `None` outside a
-    /// capture.
+    /// In a capture, or a replay not yet checked, a settle point
+    /// ([`capture_settle`]): `Some` with what the gate point returns at once
+    /// instead of judging anything. Every gate point that would let a grant
+    /// (or a `never` mode) through without calling [`Self::require_approval`]
+    /// calls this first, so a capture stops there and a replay is checked
+    /// there, whatever the caller and the policy. `None` for any other call
+    /// (a replay that passed its check included: it is a grant's call).
     pub(crate) fn capture_point(&self) -> Option<Result<(), HlError>> {
         capture_ctx().map(|ctx| capture_settle(&ctx))
     }
