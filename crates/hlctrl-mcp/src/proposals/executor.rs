@@ -68,6 +68,13 @@ pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 pub enum ProposalEvent {
     /// A new proposal was stored (not a dedupe update of a pending one).
     Created,
+    /// A proposal resolved within the flap window was reopened: pending
+    /// again, with the new rationale, evidence and priority.
+    Reopened,
+    /// The source reported the condition gone and the pending proposal was
+    /// resolved (`homelab_proposal_resolve`). Matrix only: the source that
+    /// made the call is not called back.
+    Resolved,
     /// The owner approved it; its replay has started.
     Approved,
     /// The owner denied it.

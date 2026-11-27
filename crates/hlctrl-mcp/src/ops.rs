@@ -781,6 +781,19 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Global,
         true,
     )),
+    // A source settles its own grant's proposals (a grant's own, as
+    // `homelab_propose`).
+    own_grant("homelab_proposal_sync", &[crate::proposals::tools::SYNC_OP]),
+    own_grant(
+        "homelab_proposal_resolve",
+        &[crate::proposals::tools::RESOLVE_OP],
+    ),
+    stored(entry(
+        "homelab_proposal_search",
+        &[crate::proposals::tools::SEARCH_OP],
+        Global,
+        true,
+    )),
     // Administration: OAuth operator principals only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
@@ -1626,7 +1639,15 @@ mod tests {
             .filter(|e| e.grant_only)
             .map(|e| e.tool)
             .collect();
-        assert_eq!(grant_only, ["homelab_report_status", "homelab_propose"]);
+        assert_eq!(
+            grant_only,
+            [
+                "homelab_report_status",
+                "homelab_propose",
+                "homelab_proposal_sync",
+                "homelab_proposal_resolve"
+            ]
+        );
         for e in TOOL_OPS {
             if e.grant_only {
                 assert!(e.grantable && !e.is_admin() && e.needs_store, "{}", e.tool);

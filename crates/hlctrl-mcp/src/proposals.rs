@@ -42,11 +42,54 @@
 //! the pending proposal holds. Only the grant that made the pending proposal
 //! may repeat it ([`ProposalError::KeyHeld`]).
 //!
+//! # Cool-off after a denial
+//!
+//! A proposal whose `(source, dedupe_key)` has a `denied` proposal of the
+//! same grant, decided within `deny_cooloff`, **for the same op** (the same
+//! tools, digests and arguments, in order, but for each step's `reason` and
+//! `changelog` arguments: an agent words its own reason afresh on every
+//! run, see [`same_op`]) is refused
+//! ([`ProposalError::DeniedRecently`]) and names the denied one, so the
+//! proposer sees the owner's reason and proposes something else. Other steps
+//! are proposed as usual, and so is the same op once the cool-off is over.
+//!
+//! # Resolving, and the flap guard
+//!
+//! A source whose condition cleared on its own settles its pending proposal
+//! `resolved` ([`ProposalStore::resolve`]), distinct from `superseded` (a
+//! newer snapshot replaced it, [`ProposalStore::supersede_missing`]) and
+//! `expired` (the TTL ran out). An `approved` or `executing` proposal is not
+//! touched: it runs to completion, and the note that its condition had
+//! cleared is kept with it ([`ConditionCleared`]) and added to its result
+//! when the run ends. When the same grant proposes the same steps for the
+//! same key within `flap_window` of such a resolution, the resolved proposal
+//! is **reopened** (back to `pending`, its rationale, evidence and priority
+//! replaced, its age restarted, [`Created::reopened`]) instead of a new one
+//! being created; its [`LogEntry`] history is kept. Other steps are a new
+//! proposal.
+//!
+//! # Log
+//!
+//! Every proposal has an append-only log (`proposal_log`): its creation,
+//! each change of state and each reopening, written in the transaction of
+//! the change ([`Proposal::log`]).
+//!
+//! # Search
+//!
+//! Every change into a final state writes the proposal's index document
+//! (`proposal_search`, an FTS5 table) in the same transaction, so no path
+//! to a final state misses it: [`ProposalStore::search`] ranks them. Free
+//! text in a document is stripped of control and invisible characters and
+//! cut to a size (there is no secret scrubber for controller-side text; the
+//! nodes scrub what they return before a proposal stores it). The query is
+//! untrusted: it is turned into quoted tokens, never passed on as FTS
+//! syntax.
+//!
 //! # Rate cap
 //!
 //! A grant may create at most `rate_cap` proposals in any hour
-//! ([`ProposalError::RateLimited`]). A repeat that only updates a pending
-//! proposal is not a creation and is not counted.
+//! ([`ProposalError::RateLimited`]); a reopening counts as one. A repeat that
+//! only updates a pending proposal is not a creation and is not counted.
 //!
 //! # Time
 //!
@@ -67,7 +110,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::grants::GrantId;
 use crate::store::{Store, StoreError};
@@ -80,6 +123,19 @@ pub const MAX_LIST: u32 = 200;
 
 /// The window the per-grant rate cap counts creations over.
 const RATE_WINDOW_SECS: i64 = 3600;
+
+/// The longest search query, in characters.
+pub const MAX_QUERY_CHARS: usize = 500;
+/// The most words of a search query that are searched.
+pub const MAX_QUERY_TOKENS: usize = 16;
+/// The longest word of a search query that is searched, in characters.
+pub const MAX_QUERY_TOKEN_CHARS: usize = 64;
+/// The most hits one [`ProposalStore::search`] returns.
+pub const MAX_SEARCH: u32 = 50;
+/// The characters of a rationale a search hit carries.
+const HIT_RATIONALE_CHARS: usize = 300;
+/// The characters of a result a search hit carries.
+const HIT_RESULT_CHARS: usize = 500;
 
 /// Where a proposal stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -258,6 +314,87 @@ pub struct Created {
     /// Only with `deduplicated`: the repeat asked for steps other than the
     /// pending proposal's, which were kept.
     pub steps_changed: bool,
+    /// `true`: the proposal named by `id` was `resolved` within the flap
+    /// window and asked for the same steps, so it is pending again
+    /// ([the module doc](self#resolving-and-the-flap-guard)).
+    pub reopened: bool,
+}
+
+/// What a creation is judged by besides the proposal itself.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateRules {
+    /// The most proposals the grant may create in an hour.
+    pub rate_cap: u32,
+    /// How long after a denial the same op is refused (zero: not at all).
+    pub deny_cooloff: Duration,
+    /// How long after a resolution the same op reopens it (zero: never).
+    pub flap_window: Duration,
+}
+
+/// The rate cap alone: no cool-off and no reopening.
+impl From<u32> for CreateRules {
+    fn from(rate_cap: u32) -> Self {
+        Self {
+            rate_cap,
+            deny_cooloff: Duration::ZERO,
+            flap_window: Duration::ZERO,
+        }
+    }
+}
+
+/// What [`ProposalStore::resolve`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resolution {
+    /// Pending proposals that are now `resolved`.
+    pub resolved: Vec<i64>,
+    /// `approved` or `executing` proposals of the key: left to finish, with
+    /// the note that their condition cleared.
+    pub running: Vec<i64>,
+}
+
+/// One entry of a proposal's log.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LogEntry {
+    pub at: Timestamp,
+    /// `created`, `reopened`, `condition_cleared`, or the state the proposal
+    /// moved to.
+    pub kind: String,
+    pub detail: Option<Value>,
+}
+
+/// A source's report, made while the proposal was being acted on, that its
+/// condition had cleared.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ConditionCleared {
+    pub reason: String,
+    pub at: Timestamp,
+}
+
+/// One hit of [`ProposalStore::search`]: a finished proposal and its
+/// outcome.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub state: ProposalState,
+    pub source: String,
+    pub dedupe_key: Option<String>,
+    /// The rationale, cut to a few hundred characters.
+    pub rationale: String,
+    /// `approved`, `denied`, or `none` (it expired, was superseded or
+    /// resolved: nobody decided it).
+    pub decision: &'static str,
+    pub approver: Option<String>,
+    pub deny_reason: Option<String>,
+    /// The proposal's result, as compact JSON cut to a few hundred
+    /// characters.
+    pub result: Option<String>,
+    pub created_at: Timestamp,
+    pub decided_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+    /// 1 for the best match.
+    pub rank: u32,
+    /// Higher is a better match.
+    pub score: f64,
 }
 
 /// One stored step.
@@ -292,7 +429,12 @@ pub struct Proposal {
     pub result: Option<Value>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    /// Set when the source reported the condition gone while the proposal
+    /// was `approved` or `executing`.
+    pub condition_cleared: Option<ConditionCleared>,
     pub steps: Vec<Step>,
+    /// Its creation and every change since, oldest first.
+    pub log: Vec<LogEntry>,
 }
 
 /// What a [`ProposalStore::list`] keeps. Every field narrows; the default
@@ -394,6 +536,14 @@ pub enum ProposalError {
         "proposal {id} for this source and dedupe key is pending and was made by another grant"
     )]
     KeyHeld { id: i64 },
+    #[error("proposal {id} for the same steps was denied; its cool-off is not over")]
+    DeniedRecently {
+        id: i64,
+        deny_reason: Option<String>,
+        decided_at: Timestamp,
+    },
+    #[error("{0}")]
+    BadQuery(String),
     #[error("stored proposal {id} cannot be read: {what}")]
     Corrupt { id: i64, what: &'static str },
     #[error("proposal {id} changed since it was read")]
@@ -423,7 +573,7 @@ impl std::fmt::Debug for ProposalStore {
 
 const COLUMNS: &str = "id, source, dedupe_key, grant_id, proposer, rationale, evidence, \
                        priority, state, failed_step, decided_by, decided_at, deny_reason, \
-                       result, created_at, updated_at";
+                       result, created_at, updated_at, cleared_reason, cleared_at";
 
 struct RawProposal {
     id: i64,
@@ -442,6 +592,8 @@ struct RawProposal {
     result: Option<String>,
     created_at: i64,
     updated_at: i64,
+    cleared_reason: Option<String>,
+    cleared_at: Option<i64>,
 }
 
 impl RawProposal {
@@ -463,10 +615,16 @@ impl RawProposal {
             result: r.get(13)?,
             created_at: r.get(14)?,
             updated_at: r.get(15)?,
+            cleared_reason: r.get(16)?,
+            cleared_at: r.get(17)?,
         })
     }
 
-    fn into_proposal(self, steps: Vec<Step>) -> Result<Proposal, ProposalError> {
+    fn into_proposal(
+        self,
+        steps: Vec<Step>,
+        log: Vec<LogEntry>,
+    ) -> Result<Proposal, ProposalError> {
         let id = self.id;
         let corrupt = |what| ProposalError::Corrupt { id, what };
         let ts = |s: i64| Timestamp::from_second(s).map_err(|_| corrupt("timestamp"));
@@ -487,7 +645,15 @@ impl RawProposal {
             result: json_opt(id, "result", self.result)?,
             created_at: ts(self.created_at)?,
             updated_at: ts(self.updated_at)?,
+            condition_cleared: match (self.cleared_reason, self.cleared_at) {
+                (Some(reason), Some(at)) => Some(ConditionCleared {
+                    reason,
+                    at: ts(at)?,
+                }),
+                _ => None,
+            },
             steps,
+            log,
         })
     }
 }
@@ -547,11 +713,53 @@ fn load(conn: &Connection, id: i64) -> Result<Option<Proposal>, ProposalError> {
             RawProposal::from_row,
         )
         .optional()?;
-    raw.map(|r| {
-        let steps = steps_of(conn, r.id)?;
-        r.into_proposal(steps)
-    })
-    .transpose()
+    raw.map(|r| hydrate(conn, r)).transpose()
+}
+
+/// `raw` with its steps and log.
+fn hydrate(conn: &Connection, raw: RawProposal) -> Result<Proposal, ProposalError> {
+    let steps = steps_of(conn, raw.id)?;
+    let log = log_of(conn, raw.id)?;
+    raw.into_proposal(steps, log)
+}
+
+fn log_of(conn: &Connection, id: i64) -> Result<Vec<LogEntry>, ProposalError> {
+    let corrupt = |what| ProposalError::Corrupt { id, what };
+    let mut stmt = conn
+        .prepare("SELECT at, kind, detail FROM proposal_log WHERE proposal_id = ?1 ORDER BY id")?;
+    let rows = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(at, kind, detail)| {
+            Ok(LogEntry {
+                at: Timestamp::from_second(at).map_err(|_| corrupt("log timestamp"))?,
+                kind,
+                detail: json_opt(id, "log detail", detail)?,
+            })
+        })
+        .collect()
+}
+
+/// Append one entry to proposal `id`'s log.
+fn log_event(
+    conn: &Connection,
+    id: i64,
+    at: i64,
+    kind: &str,
+    detail: Option<&Value>,
+) -> Result<(), ProposalError> {
+    conn.execute(
+        "INSERT INTO proposal_log (proposal_id, at, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+        params![id, at, kind, detail.map(json_text)],
+    )?;
+    Ok(())
 }
 
 /// Whether `new` asks for the steps `held` already holds: the same tools,
@@ -562,6 +770,33 @@ fn same_steps(held: &[Step], new: &[NewStep]) -> bool {
             .iter()
             .zip(new)
             .all(|(h, n)| h.tool == n.tool && h.args == n.args && h.digest == n.digest)
+}
+
+/// `args` without the keys that word a call rather than decide what it does:
+/// the agent's own `reason` and `changelog`.
+fn op_args(args: &Value) -> Value {
+    match args {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "reason" | "changelog"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Whether `new` asks for the same op as the steps `held` hold: the same
+/// tools, digests (what each call resolved to and would do) and arguments,
+/// in order, **ignoring the `reason` and `changelog` arguments**. Every step
+/// carries a free-text `reason` an agent words afresh on each run, so
+/// comparing it would let a rewording slip past the denial cool-off and the
+/// flap guard.
+fn same_op(held: &[Step], new: &[NewStep]) -> bool {
+    held.len() == new.len()
+        && held.iter().zip(new).all(|(h, n)| {
+            h.tool == n.tool && h.digest == n.digest && op_args(&h.args) == op_args(&n.args)
+        })
 }
 
 impl ProposalStore {
@@ -581,9 +816,17 @@ impl ProposalStore {
 
     /// Store `p`, its steps with it in one transaction, unless a proposal
     /// with its source and `dedupe_key` is pending ([the module doc](self#dedupe)),
-    /// in which case that one is updated. `rate_cap` is the most proposals
-    /// its grant may create in an hour.
-    pub async fn create(&self, p: NewProposal, rate_cap: u32) -> Result<Created, ProposalError> {
+    /// in which case that one is updated; refuse it while a denial of the
+    /// same steps is in its cool-off; or reopen the proposal resolved
+    /// within the flap window ([the module doc](self#resolving-and-the-flap-guard)).
+    /// `rules` is the rate cap, the cool-off and the flap window (a bare
+    /// `u32` is a rate cap alone).
+    pub async fn create(
+        &self,
+        p: NewProposal,
+        rules: impl Into<CreateRules>,
+    ) -> Result<Created, ProposalError> {
+        let rules = rules.into();
         if p.steps.is_empty() {
             return Err(ProposalError::NoSteps);
         }
@@ -591,6 +834,7 @@ impl ProposalStore {
             return Err(ProposalError::TooManySteps { got: p.steps.len() });
         }
         let now = self.now().as_second();
+        let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
         let grant = p.grant_id.as_str().to_string();
         let evidence = p.evidence.as_ref().map(json_text);
         self.store
@@ -620,7 +864,38 @@ impl ProposalStore {
                             id,
                             deduplicated: true,
                             steps_changed,
+                            reopened: false,
                         });
+                    }
+                }
+                if let Some(key) = &p.dedupe_key
+                    && !rules.deny_cooloff.is_zero()
+                {
+                    let since = now.saturating_sub(secs(rules.deny_cooloff));
+                    let denied: Vec<(i64, Option<String>, i64)> = tx
+                        .prepare(
+                            "SELECT id, deny_reason, coalesce(decided_at, updated_at) \
+                             FROM proposals WHERE source = ?1 AND dedupe_key = ?2 \
+                             AND grant_id = ?3 AND state = 'denied' \
+                             AND coalesce(decided_at, updated_at) >= ?4 ORDER BY id DESC",
+                        )?
+                        .query_map(params![p.source, key, grant, since], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for (id, deny_reason, decided_at) in denied {
+                        if same_op(&steps_of(&tx, id)?, &p.steps) {
+                            return Err(ProposalError::DeniedRecently {
+                                id,
+                                deny_reason,
+                                decided_at: Timestamp::from_second(decided_at).map_err(|_| {
+                                    ProposalError::Corrupt {
+                                        id,
+                                        what: "timestamp",
+                                    }
+                                })?,
+                            });
+                        }
                     }
                 }
                 let since = now - RATE_WINDOW_SECS;
@@ -630,12 +905,62 @@ impl ProposalStore {
                     params![grant, since],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                if recent >= i64::from(rate_cap) {
+                if recent >= i64::from(rules.rate_cap) {
                     let leaves = oldest.map_or(now, |o| o + RATE_WINDOW_SECS);
                     return Err(ProposalError::RateLimited {
-                        cap: rate_cap,
+                        cap: rules.rate_cap,
                         retry_after: (leaves - now).max(1) as u64,
                     });
+                }
+                if let Some(key) = &p.dedupe_key
+                    && !rules.flap_window.is_zero()
+                {
+                    // The grant's latest proposal of this key.
+                    let latest: Option<(i64, String, i64, i64)> = tx
+                        .query_row(
+                            "SELECT id, state, updated_at, created_at FROM proposals \
+                             WHERE source = ?1 AND dedupe_key = ?2 AND grant_id = ?3 \
+                             ORDER BY id DESC LIMIT 1",
+                            params![p.source, key, grant],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((id, state, resolved_at, created_at)) = latest
+                        && state == ProposalState::Resolved.as_str()
+                        && resolved_at >= now.saturating_sub(secs(rules.flap_window))
+                        && same_op(&steps_of(&tx, id)?, &p.steps)
+                    {
+                        // Back to pending as a fresh wait: its age (and so
+                        // its expiry and the rate window) starts now; what
+                        // the owner decides on is the new text.
+                        tx.execute(
+                            "UPDATE proposals SET state = 'pending', rationale = ?2, \
+                             evidence = ?3, priority = ?4, created_at = ?5, updated_at = ?5, \
+                             decided_by = NULL, decided_at = NULL, deny_reason = NULL, \
+                             failed_step = NULL, result = NULL, cleared_reason = NULL, \
+                             cleared_at = NULL WHERE id = ?1 AND state = 'resolved'",
+                            params![id, p.rationale, evidence, p.priority, now],
+                        )?;
+                        tx.execute("DELETE FROM proposal_search WHERE rowid = ?1", [id])?;
+                        log_event(
+                            &tx,
+                            id,
+                            now,
+                            "reopened",
+                            Some(&json!({
+                                "from": "resolved",
+                                "resolved_at": resolved_at,
+                                "created_at": created_at,
+                            })),
+                        )?;
+                        tx.commit()?;
+                        return Ok(Created {
+                            id,
+                            deduplicated: false,
+                            steps_changed: false,
+                            reopened: true,
+                        });
+                    }
                 }
                 tx.execute(
                     "INSERT INTO proposals (source, dedupe_key, grant_id, proposer, \
@@ -668,11 +993,13 @@ impl ProposalStore {
                         ],
                     )?;
                 }
+                log_event(&tx, id, now, "created", None)?;
                 tx.commit()?;
                 Ok(Created {
                     id,
                     deduplicated: false,
                     steps_changed: false,
+                    reopened: false,
                 })
             })
             .await
@@ -710,12 +1037,7 @@ impl ProposalStore {
                         RawProposal::from_row,
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                raws.into_iter()
-                    .map(|r| {
-                        let steps = steps_of(c, r.id)?;
-                        r.into_proposal(steps)
-                    })
-                    .collect()
+                raws.into_iter().map(|r| hydrate(c, r)).collect()
             })
             .await
     }
@@ -734,12 +1056,7 @@ impl ProposalStore {
                 let raws = stmt
                     .query_map([limit], RawProposal::from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                raws.into_iter()
-                    .map(|r| {
-                        let steps = steps_of(c, r.id)?;
-                        r.into_proposal(steps)
-                    })
-                    .collect()
+                raws.into_iter().map(|r| hydrate(c, r)).collect()
             })
             .await
     }
@@ -767,12 +1084,7 @@ impl ProposalStore {
                 let raws = stmt
                     .query_map(params![source, key, before, limit], RawProposal::from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                raws.into_iter()
-                    .map(|r| {
-                        let steps = steps_of(c, r.id)?;
-                        r.into_proposal(steps)
-                    })
-                    .collect()
+                raws.into_iter().map(|r| hydrate(c, r)).collect()
             })
             .await
     }
@@ -781,7 +1093,8 @@ impl ProposalStore {
     /// machine must allow it ([`ProposalState::can_become`]), and the proposal
     /// must still be in `from`: a proposal another decider already moved is
     /// [`ProposalError::StateChanged`], never overwritten. `decided_at` is
-    /// stamped when `settle` names who decided.
+    /// stamped when `settle` names who decided. The log entry and, for a
+    /// final state, the search document are written in the same transaction.
     pub async fn transition(
         &self,
         id: i64,
@@ -795,39 +1108,21 @@ impl ProposalStore {
         let now = self.now().as_second();
         self.store
             .call(move |c| {
-                let result = settle.result.as_ref().map(json_text);
+                let tx = c.transaction()?;
                 // One store call holds the connection: nothing writes between
                 // this read and the swap below.
                 if let Some(expected) = &settle.expect_revision
-                    && let Some(p) = load(c, id)?
+                    && let Some(p) = load(&tx, id)?
                     && p.state == from
                     && revision(&p) != *expected
                 {
                     return Err(ProposalError::Changed { id });
                 }
-                let changed = c.execute(
-                    "UPDATE proposals SET state = ?3, updated_at = ?4, \
-                     decided_by = coalesce(?5, decided_by), \
-                     decided_at = CASE WHEN ?5 IS NULL THEN decided_at ELSE ?4 END, \
-                     deny_reason = coalesce(?6, deny_reason), \
-                     failed_step = coalesce(?7, failed_step), \
-                     result = coalesce(?8, result) \
-                     WHERE id = ?1 AND state = ?2",
-                    params![
-                        id,
-                        from.as_str(),
-                        to.as_str(),
-                        now,
-                        settle.decided_by,
-                        settle.deny_reason,
-                        settle.failed_step,
-                        result
-                    ],
-                )?;
-                if changed == 1 {
+                if move_state(&tx, id, from, to, now, &settle, None)? {
+                    tx.commit()?;
                     return Ok(());
                 }
-                let actual: Option<String> = c
+                let actual: Option<String> = tx
                     .query_row("SELECT state FROM proposals WHERE id = ?1", [id], |r| {
                         r.get(0)
                     })
@@ -897,9 +1192,14 @@ impl ProposalStore {
                     .query_map([cutoff], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 for id in &ids {
-                    tx.execute(
-                        "UPDATE proposals SET state = 'expired', updated_at = ?2 WHERE id = ?1",
-                        params![id, now],
+                    move_state(
+                        &tx,
+                        *id,
+                        ProposalState::Pending,
+                        ProposalState::Expired,
+                        now,
+                        &Settle::default(),
+                        None,
                     )?;
                 }
                 tx.commit()?;
@@ -918,19 +1218,27 @@ impl ProposalStore {
         self.store
             .call(move |c| {
                 let tx = c.transaction()?;
-                let ids: Vec<i64> = tx
+                let held: Vec<(i64, String)> = tx
                     .prepare(
-                        "SELECT id FROM proposals WHERE state IN ('approved', 'executing') \
-                         ORDER BY id",
+                        "SELECT id, state FROM proposals \
+                         WHERE state IN ('approved', 'executing') ORDER BY id",
                     )?
-                    .query_map([], |r| r.get(0))?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
-                for id in &ids {
-                    tx.execute(
-                        "UPDATE proposals SET state = 'interrupted', updated_at = ?2 \
-                         WHERE id = ?1",
-                        params![id, now],
+                let mut ids = Vec::with_capacity(held.len());
+                for (id, state) in held {
+                    let from = ProposalState::parse(&state)
+                        .ok_or(ProposalError::Corrupt { id, what: "state" })?;
+                    move_state(
+                        &tx,
+                        id,
+                        from,
+                        ProposalState::Interrupted,
+                        now,
+                        &Settle::default(),
+                        None,
                     )?;
+                    ids.push(id);
                 }
                 tx.commit()?;
                 Ok(ids)
@@ -938,20 +1246,21 @@ impl ProposalStore {
             .await
     }
 
-    /// Supersede every pending proposal of `source` that carries a
-    /// `dedupe_key` not in `keys`: the source's own full list of what is
+    /// Supersede every pending proposal of `grant` and `source` that carries
+    /// a `dedupe_key` not in `keys`: the source's own full list of what is
     /// still open no longer has it. A proposal without a key is not the
-    /// source's list to settle and is left alone. Returns the ids
-    /// superseded, oldest first.
-    // Called by `homelab_proposal_sync`, which follows.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// source's list to settle and is left alone, and so is every proposal
+    /// of another grant, whatever its source: a grant settles only what it
+    /// proposed. Returns the ids superseded, oldest first.
     pub async fn supersede_missing(
         &self,
+        grant: &GrantId,
         source: &str,
         keys: &[String],
     ) -> Result<Vec<i64>, ProposalError> {
         let now = self.now().as_second();
         let source = source.to_string();
+        let grant = grant.as_str().to_string();
         let keep: BTreeSet<String> = keys.iter().cloned().collect();
         self.store
             .call(move |c| {
@@ -959,19 +1268,24 @@ impl ProposalStore {
                 let pending: Vec<(i64, String)> = tx
                     .prepare(
                         "SELECT id, dedupe_key FROM proposals WHERE source = ?1 \
-                         AND state = 'pending' AND dedupe_key IS NOT NULL ORDER BY id",
+                         AND grant_id = ?2 AND state = 'pending' AND dedupe_key IS NOT NULL \
+                         ORDER BY id",
                     )?
-                    .query_map([&source], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![source, grant], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 let mut gone = Vec::new();
                 for (id, key) in pending {
                     if keep.contains(&key) {
                         continue;
                     }
-                    tx.execute(
-                        "UPDATE proposals SET state = 'superseded', updated_at = ?2 \
-                         WHERE id = ?1",
-                        params![id, now],
+                    move_state(
+                        &tx,
+                        id,
+                        ProposalState::Pending,
+                        ProposalState::Superseded,
+                        now,
+                        &Settle::default(),
+                        None,
                     )?;
                     gone.push(id);
                 }
@@ -979,6 +1293,455 @@ impl ProposalStore {
                 Ok(gone)
             })
             .await
+    }
+
+    /// `grant`'s proposals of `source` with `dedupe_key`: the pending one
+    /// becomes `resolved` (its `reason` and `evidence` are its result), and
+    /// one `approved` or `executing` is left to finish with the note that
+    /// its condition cleared ([`ConditionCleared`]). A proposal of another
+    /// grant is never touched, whatever its source and key. Nothing found is
+    /// an empty [`Resolution`], so a source may report every clearing.
+    pub async fn resolve(
+        &self,
+        grant: &GrantId,
+        source: &str,
+        dedupe_key: &str,
+        reason: &str,
+        evidence: Option<Value>,
+    ) -> Result<Resolution, ProposalError> {
+        let now = self.now().as_second();
+        let (grant, source, key) = (
+            grant.as_str().to_string(),
+            source.to_string(),
+            dedupe_key.to_string(),
+        );
+        let reason = reason.to_string();
+        self.store
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let live: Vec<(i64, String)> = tx
+                    .prepare(
+                        "SELECT id, state FROM proposals WHERE grant_id = ?1 AND source = ?2 \
+                         AND dedupe_key = ?3 AND state IN ('pending', 'approved', 'executing') \
+                         ORDER BY id",
+                    )?
+                    .query_map(params![grant, source, key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut out = Resolution {
+                    resolved: Vec::new(),
+                    running: Vec::new(),
+                };
+                for (id, state) in live {
+                    let from = ProposalState::parse(&state)
+                        .ok_or(ProposalError::Corrupt { id, what: "state" })?;
+                    if from == ProposalState::Pending {
+                        let settle = Settle {
+                            result: Some(json!({"reason": reason, "evidence": evidence})),
+                            ..Settle::default()
+                        };
+                        let note = json!({"reason": reason});
+                        if move_state(
+                            &tx,
+                            id,
+                            from,
+                            ProposalState::Resolved,
+                            now,
+                            &settle,
+                            Some(note),
+                        )? {
+                            out.resolved.push(id);
+                        }
+                    } else {
+                        // It runs to completion; its end carries the note.
+                        let changed = tx.execute(
+                            "UPDATE proposals SET cleared_reason = ?2, cleared_at = ?3 \
+                             WHERE id = ?1 AND cleared_reason IS NULL",
+                            params![id, reason, now],
+                        )?;
+                        if changed == 1 {
+                            log_event(
+                                &tx,
+                                id,
+                                now,
+                                "condition_cleared",
+                                Some(&json!({"reason": reason, "state": state})),
+                            )?;
+                        }
+                        out.running.push(id);
+                    }
+                }
+                tx.commit()?;
+                Ok(out)
+            })
+            .await
+    }
+
+    /// The finished proposals that best match `query`, best first, at most
+    /// `limit` (clamped to [`MAX_SEARCH`]). With `grant` only that grant's
+    /// proposals are searched; without, every one. `query` is untrusted
+    /// text: its words (letters and digits, at most [`MAX_QUERY_TOKENS`] of
+    /// [`MAX_QUERY_TOKEN_CHARS`] characters each) are searched as quoted
+    /// terms, any of which may match, and nothing in it is read as search
+    /// syntax.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalError::BadQuery`] for a query over [`MAX_QUERY_CHARS`]
+    /// characters or with no word in it.
+    pub async fn search(
+        &self,
+        query: &str,
+        grant: Option<&GrantId>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, ProposalError> {
+        let expr = match_expression(query)?;
+        let limit = limit.clamp(1, MAX_SEARCH);
+        let grant = grant.map(|g| g.as_str().to_string());
+        self.store
+            .call(move |c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT p.id, p.state, p.source, p.dedupe_key, p.rationale, p.decided_by, \
+                            p.deny_reason, p.result, p.created_at, p.decided_at, p.updated_at, \
+                            bm25(proposal_search, 3.0, 5.0, 4.0, 3.0, 1.0, 1.0, 1.0, 1.0, 2.0, \
+                                 1.0) AS score \
+                     FROM proposal_search JOIN proposals p ON p.id = proposal_search.rowid \
+                     WHERE proposal_search MATCH ?1 AND p.state IN ({FINAL_STATES}) \
+                       AND (?2 IS NULL OR p.grant_id = ?2) \
+                     ORDER BY score, p.id DESC LIMIT ?3"
+                ))?;
+                let rows = stmt
+                    .query_map(params![expr, grant, limit], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, Option<i64>>(9)?,
+                            r.get::<_, i64>(10)?,
+                            r.get::<_, f64>(11)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut hits = Vec::with_capacity(rows.len());
+                for (i, row) in rows.into_iter().enumerate() {
+                    let (
+                        id,
+                        state,
+                        source,
+                        key,
+                        rationale,
+                        by,
+                        deny,
+                        result,
+                        created,
+                        decided,
+                        updated,
+                        score,
+                    ) = row;
+                    let corrupt = |what| ProposalError::Corrupt { id, what };
+                    let ts = |s: i64| Timestamp::from_second(s).map_err(|_| corrupt("timestamp"));
+                    let state = ProposalState::parse(&state).ok_or_else(|| corrupt("state"))?;
+                    hits.push(SearchHit {
+                        id,
+                        state,
+                        source,
+                        dedupe_key: key,
+                        rationale: cut_chars(&rationale, HIT_RATIONALE_CHARS),
+                        decision: decision_of(state),
+                        approver: by,
+                        deny_reason: deny,
+                        result: result.map(|r| cut_chars(&r, HIT_RESULT_CHARS)),
+                        created_at: ts(created)?,
+                        decided_at: decided.map(ts).transpose()?,
+                        updated_at: ts(updated)?,
+                        rank: i as u32 + 1,
+                        // bm25() is lower for a better match.
+                        score: -score,
+                    });
+                }
+                Ok(hits)
+            })
+            .await
+    }
+}
+
+/// The states [`ProposalState::is_final`] holds, as an SQL list (a static
+/// string: nothing from a caller reaches it).
+const FINAL_STATES: &str =
+    "'done', 'failed', 'denied', 'expired', 'superseded', 'resolved', 'interrupted'";
+
+/// What the owner decided, by where a final proposal ended.
+fn decision_of(state: ProposalState) -> &'static str {
+    match state {
+        ProposalState::Denied => "denied",
+        ProposalState::Done | ProposalState::Failed | ProposalState::Interrupted => "approved",
+        _ => "none",
+    }
+}
+
+/// `s` cut to `max` characters, a `…` marking the cut.
+fn cut_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The FTS5 `MATCH` expression for an untrusted `query`: each word of it
+/// (a run of letters and digits) as a double-quoted term, joined with `OR`.
+/// A quoted term holds no character that is syntax, and `OR`, `NEAR`, `*`,
+/// `^`, `:` or a column name in the query are words or separators like any
+/// other, so nothing in a query changes what is searched but which words.
+fn match_expression(query: &str) -> Result<String, ProposalError> {
+    let n = query.chars().count();
+    if n > MAX_QUERY_CHARS {
+        return Err(ProposalError::BadQuery(format!(
+            "a query is at most {MAX_QUERY_CHARS} characters, got {n}"
+        )));
+    }
+    let mut terms: Vec<String> = Vec::new();
+    for word in query.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        let word: String = word.chars().take(MAX_QUERY_TOKEN_CHARS).collect();
+        let term = format!("\"{word}\"");
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+        if terms.len() == MAX_QUERY_TOKENS {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        return Err(ProposalError::BadQuery(
+            "a query needs at least one word (letters or digits)".to_string(),
+        ));
+    }
+    Ok(terms.join(" OR "))
+}
+
+/// Move proposal `id` from `from` to `to` inside the caller's transaction:
+/// the state swap (a compare-and-swap on `from`), its [`LogEntry`] and, when
+/// `to` is final, the search document. Every path into any state but the
+/// first goes through here, so none misses the log or the index. `note` is
+/// merged into the log entry's detail. A proposal whose source reported its
+/// condition cleared during its run ([`ConditionCleared`]) has that added to
+/// its result when the run ends. `false`: the proposal was not in `from`,
+/// and nothing was written.
+fn move_state(
+    c: &Connection,
+    id: i64,
+    from: ProposalState,
+    to: ProposalState,
+    now: i64,
+    settle: &Settle,
+    note: Option<Value>,
+) -> Result<bool, ProposalError> {
+    let mut result = settle.result.clone();
+    if to.is_final() && matches!(from, ProposalState::Approved | ProposalState::Executing) {
+        let held: Option<(Option<String>, Option<i64>, Option<String>)> = c
+            .query_row(
+                "SELECT cleared_reason, cleared_at, result FROM proposals WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((Some(reason), Some(at), stored)) = held {
+            let mut body = match result.take() {
+                Some(v) => v,
+                None => json_opt(id, "result", stored)?.unwrap_or_else(|| json!({})),
+            };
+            if let Value::Object(m) = &mut body {
+                let at = Timestamp::from_second(at)
+                    .map_err(|_| ProposalError::Corrupt {
+                        id,
+                        what: "timestamp",
+                    })?
+                    .to_string();
+                m.insert(
+                    "condition_cleared".to_string(),
+                    json!({"reason": reason, "at": at}),
+                );
+            }
+            result = Some(body);
+        }
+    }
+    let changed = c.execute(
+        "UPDATE proposals SET state = ?3, updated_at = ?4, \
+         decided_by = coalesce(?5, decided_by), \
+         decided_at = CASE WHEN ?5 IS NULL THEN decided_at ELSE ?4 END, \
+         deny_reason = coalesce(?6, deny_reason), \
+         failed_step = coalesce(?7, failed_step), \
+         result = coalesce(?8, result) \
+         WHERE id = ?1 AND state = ?2",
+        params![
+            id,
+            from.as_str(),
+            to.as_str(),
+            now,
+            settle.decided_by,
+            settle.deny_reason,
+            settle.failed_step,
+            result.as_ref().map(json_text)
+        ],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    let mut detail = Map::new();
+    detail.insert("from".to_string(), json!(from.as_str()));
+    if let Some(by) = &settle.decided_by {
+        detail.insert("decided_by".to_string(), json!(by));
+    }
+    if let Some(why) = &settle.deny_reason {
+        detail.insert("deny_reason".to_string(), json!(why));
+    }
+    if let Some(step) = settle.failed_step {
+        detail.insert("failed_step".to_string(), json!(step));
+    }
+    if let Some(Value::Object(extra)) = note {
+        detail.extend(extra);
+    }
+    log_event(c, id, now, to.as_str(), Some(&Value::Object(detail)))?;
+    if to.is_final() {
+        index_proposal(c, id)?;
+    }
+    Ok(true)
+}
+
+/// Write proposal `id`'s search document, replacing an earlier one.
+fn index_proposal(c: &Connection, id: i64) -> Result<(), ProposalError> {
+    let Some(p) = load(c, id)? else {
+        return Ok(());
+    };
+    let doc = IndexDoc::of(&p);
+    c.execute("DELETE FROM proposal_search WHERE rowid = ?1", [id])?;
+    c.execute(
+        "INSERT INTO proposal_search (rowid, source, dedupe_key, target, rationale, \
+         evidence, steps, outcome, approver, deny_reason, result) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            doc.source,
+            doc.dedupe_key,
+            doc.target,
+            doc.rationale,
+            doc.evidence,
+            doc.steps,
+            doc.outcome,
+            doc.approver,
+            doc.deny_reason,
+            doc.result
+        ],
+    )?;
+    Ok(())
+}
+
+/// The longest field of a search document, in characters.
+const DOC_FIELD_CHARS: usize = 2000;
+/// The longest arguments of one step in a search document, in characters.
+const DOC_ARGS_CHARS: usize = 400;
+
+/// Free text as it goes into a search document: control and invisible
+/// formatting characters count as spaces, whitespace is collapsed, and the
+/// result is cut to `max` characters. (The nodes scrub secret values from
+/// what they answer before a proposal stores it; the controller holds no
+/// secret values to scrub in text of its own.)
+fn index_text(text: &str, max: usize) -> String {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c.is_control() || notify::is_invisible(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    cut_chars(&words.join(" "), max)
+}
+
+/// The node, project and service names a resolved target holds.
+fn target_names(target: &Value, out: &mut Vec<String>) {
+    for key in ["node", "project", "service"] {
+        match target.get(key) {
+            Some(Value::String(s)) => out.push(s.clone()),
+            Some(Value::Array(a)) => {
+                out.extend(a.iter().filter_map(Value::as_str).map(String::from))
+            }
+            _ => {}
+        }
+    }
+    if let Some(ts) = target.get("targets").and_then(Value::as_array) {
+        for t in ts {
+            target_names(t, out);
+        }
+    }
+}
+
+/// One proposal as the search index holds it.
+struct IndexDoc {
+    source: String,
+    dedupe_key: String,
+    target: String,
+    rationale: String,
+    evidence: String,
+    steps: String,
+    outcome: String,
+    approver: String,
+    deny_reason: String,
+    result: String,
+}
+
+impl IndexDoc {
+    fn of(p: &Proposal) -> Self {
+        let mut names = Vec::new();
+        for s in &p.steps {
+            target_names(&s.resolved_target, &mut names);
+            if let Some(svc) = s.args.get("service").and_then(Value::as_str) {
+                names.push(svc.to_string());
+            }
+        }
+        names.sort();
+        names.dedup();
+        let steps: Vec<String> = p
+            .steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {}",
+                    s.tool,
+                    index_text(&s.args.to_string(), DOC_ARGS_CHARS)
+                )
+            })
+            .collect();
+        let mut outcome = p.state.as_str().to_string();
+        if let Some(c) = &p.condition_cleared {
+            outcome.push_str(" condition cleared: ");
+            outcome.push_str(&c.reason);
+        }
+        let json_field = |v: &Option<Value>| {
+            v.as_ref()
+                .map(|v| index_text(&v.to_string(), DOC_FIELD_CHARS))
+                .unwrap_or_default()
+        };
+        Self {
+            source: index_text(&p.source, DOC_FIELD_CHARS),
+            dedupe_key: index_text(p.dedupe_key.as_deref().unwrap_or_default(), DOC_FIELD_CHARS),
+            target: index_text(&names.join(" "), DOC_FIELD_CHARS),
+            rationale: index_text(&p.rationale, DOC_FIELD_CHARS),
+            evidence: json_field(&p.evidence),
+            steps: index_text(&steps.join(" ; "), 2 * DOC_FIELD_CHARS),
+            outcome: index_text(&outcome, DOC_FIELD_CHARS),
+            approver: index_text(p.decided_by.as_deref().unwrap_or_default(), DOC_FIELD_CHARS),
+            deny_reason: index_text(
+                p.deny_reason.as_deref().unwrap_or_default(),
+                DOC_FIELD_CHARS,
+            ),
+            result: json_field(&p.result),
+        }
     }
 }
 
@@ -988,18 +1751,18 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
 
-    const GRANT: &str = "grt_00000000000000aa";
-    const OTHER: &str = "grt_00000000000000bb";
+    pub(super) const GRANT: &str = "grt_00000000000000aa";
+    pub(super) const OTHER: &str = "grt_00000000000000bb";
 
-    struct Fixture {
-        _dir: tempfile::TempDir,
-        store: Arc<Store>,
-        proposals: ProposalStore,
-        now: Arc<Mutex<Timestamp>>,
+    pub(super) struct Fixture {
+        pub(super) _dir: tempfile::TempDir,
+        pub(super) store: Arc<Store>,
+        pub(super) proposals: ProposalStore,
+        pub(super) now: Arc<Mutex<Timestamp>>,
     }
 
     impl Fixture {
-        async fn new() -> Self {
+        pub(super) async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::open(dir.path()).await.unwrap());
             for id in [GRANT, OTHER] {
@@ -1029,12 +1792,12 @@ mod tests {
             }
         }
 
-        fn advance(&self, secs: i64) {
+        pub(super) fn advance(&self, secs: i64) {
             let mut n = self.now.lock().unwrap();
             *n = Timestamp::from_second(n.as_second() + secs).unwrap();
         }
 
-        async fn make(&self, key: Option<&str>) -> i64 {
+        pub(super) async fn make(&self, key: Option<&str>) -> i64 {
             self.proposals
                 .create(proposal("triage", key, GRANT), 100)
                 .await
@@ -1042,12 +1805,12 @@ mod tests {
                 .id
         }
 
-        async fn state(&self, id: i64) -> ProposalState {
+        pub(super) async fn state(&self, id: i64) -> ProposalState {
             self.proposals.get(id).await.unwrap().unwrap().state
         }
     }
 
-    fn step(tool: &str, digest: &str) -> NewStep {
+    pub(super) fn step(tool: &str, digest: &str) -> NewStep {
         NewStep {
             tool: tool.into(),
             args: json!({"service": "web"}),
@@ -1056,7 +1819,7 @@ mod tests {
         }
     }
 
-    fn proposal(source: &str, key: Option<&str>, grant: &str) -> NewProposal {
+    pub(super) fn proposal(source: &str, key: Option<&str>, grant: &str) -> NewProposal {
         NewProposal {
             source: source.into(),
             dedupe_key: key.map(str::to_string),
@@ -1080,7 +1843,8 @@ mod tests {
             Created {
                 id: 1,
                 deduplicated: false,
-                steps_changed: false
+                steps_changed: false,
+                reopened: false
             }
         );
         let got = f.proposals.get(c.id).await.unwrap().unwrap();
@@ -1214,7 +1978,8 @@ mod tests {
             Created {
                 id: first,
                 deduplicated: true,
-                steps_changed: false
+                steps_changed: false,
+                reopened: false
             }
         );
         let got = f.proposals.get(first).await.unwrap().unwrap();
@@ -1816,14 +2581,27 @@ mod tests {
             .unwrap();
         let other_source = f
             .proposals
-            .create(proposal("backup", Some("gone"), OTHER), 100)
+            .create(proposal("backup", Some("gone"), GRANT), 100)
             .await
             .unwrap()
             .id;
+        // Another grant's proposal of the same source and a key the list
+        // does not hold is not this grant's to settle.
+        let other_grant = f
+            .proposals
+            .create(proposal("triage", Some("theirs"), OTHER), 100)
+            .await
+            .unwrap()
+            .id;
+        let grant = GrantId::parse(GRANT).unwrap();
 
         let superseded = f
             .proposals
-            .supersede_missing("triage", &["keep".to_string(), "unknown".to_string()])
+            .supersede_missing(
+                &grant,
+                "triage",
+                &["keep".to_string(), "unknown".to_string()],
+            )
             .await
             .unwrap();
         assert_eq!(superseded, [gone, gone_too]);
@@ -1833,19 +2611,24 @@ mod tests {
         assert_eq!(f.state(keyless).await, ProposalState::Pending);
         assert_eq!(f.state(approved).await, ProposalState::Approved);
         assert_eq!(f.state(other_source).await, ProposalState::Pending);
+        assert_eq!(f.state(other_grant).await, ProposalState::Pending);
         // Idempotent.
         assert!(
             f.proposals
-                .supersede_missing("triage", &["keep".to_string()])
+                .supersede_missing(&grant, "triage", &["keep".to_string()])
                 .await
                 .unwrap()
                 .is_empty()
         );
         // An empty list supersedes every keyed pending proposal of the source.
         assert_eq!(
-            f.proposals.supersede_missing("triage", &[]).await.unwrap(),
+            f.proposals
+                .supersede_missing(&grant, "triage", &[])
+                .await
+                .unwrap(),
             [keep]
         );
+        assert_eq!(f.state(other_grant).await, ProposalState::Pending);
         assert_eq!(f.state(keyless).await, ProposalState::Pending);
     }
 
@@ -1878,3 +2661,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod settling_tests;

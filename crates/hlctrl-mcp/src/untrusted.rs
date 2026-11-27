@@ -551,6 +551,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/proposals/*/steps/*/args",
             "/proposals/*/steps/*/resolved_target",
             "/proposals/*/steps/*/result",
+            "/proposals/*/condition_cleared/reason",
+            "/proposals/*/log/*/detail",
         ],
     ),
     (
@@ -565,6 +567,22 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/proposal/steps/*/args",
             "/proposal/steps/*/resolved_target",
             "/proposal/steps/*/result",
+            "/proposal/condition_cleared/reason",
+            "/proposal/log/*/detail",
+        ],
+    ),
+    // Settling a proposal answers ids only. A search hit holds what agents
+    // wrote and what the tools answered.
+    ("homelab_proposal_sync", &[]),
+    ("homelab_proposal_resolve", &[]),
+    (
+        "homelab_proposal_search",
+        &[
+            "/hits/*/source",
+            "/hits/*/dedupe_key",
+            "/hits/*/rationale",
+            "/hits/*/deny_reason",
+            "/hits/*/result",
         ],
     ),
     ("homelab_grant_create", &[]),

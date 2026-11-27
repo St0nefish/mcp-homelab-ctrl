@@ -31,8 +31,12 @@
 //!
 //! With `HL_PROPOSALS_MATRIX_WEBHOOK_URL` set (a hookshot generic-webhook
 //! URL; `_FILE` and `_OP_REF` accepted), the notifier POSTs `{"text": ...}`
-//! on a new proposal and on each end of one: denied, expired, done, failed,
-//! interrupted. An approval is not an end and posts nothing. The text holds
+//! on a new proposal, on a reopened one (its condition came back within the
+//! flap window), on each end of one (denied, expired, done, failed,
+//! interrupted) and when its source reports the condition gone (resolved on
+//! its own, with the reason the source gave). An approval is not an end and
+//! posts nothing. A reopening and a resolution are Matrix only: the callback
+//! carries a denial, an expiry and the outcome of a run. The text holds
 //! the id, source, priority, step count, the state and, when
 //! `proposals.public_base_url` is set, the link `<public_base_url>/proposals/<id>`.
 //! Text an agent wrote (the rationale, the source) is untrusted: control and
@@ -297,6 +301,8 @@ impl ProposalEvents for ProposalNotifier {
             && matches!(
                 event,
                 ProposalEvent::Created
+                    | ProposalEvent::Reopened
+                    | ProposalEvent::Resolved
                     | ProposalEvent::Denied
                     | ProposalEvent::Expired
                     | ProposalEvent::Finished
@@ -517,7 +523,7 @@ pub fn signature(key: &[u8], timestamp: i64, body: &[u8]) -> String {
 
 /// Invisible formatting characters a message must not carry: zero-width and
 /// directional marks and overrides, the byte-order mark.
-fn is_invisible(c: char) -> bool {
+pub(super) fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
@@ -562,6 +568,27 @@ pub fn matrix_text(event: ProposalEvent, p: &Proposal, link: Option<&str>) -> Op
             if p.steps.len() == 1 { "" } else { "s" },
             clean(&p.rationale, MAX_TEXT_CHARS),
         ),
+        ProposalEvent::Reopened => format!(
+            "Reopened proposal #{} from {source}, the condition is back (priority {}, {} step{}): {}",
+            p.id,
+            p.priority,
+            p.steps.len(),
+            if p.steps.len() == 1 { "" } else { "s" },
+            clean(&p.rationale, MAX_TEXT_CHARS),
+        ),
+        ProposalEvent::Resolved => {
+            let why = p
+                .result
+                .as_ref()
+                .and_then(|r| r.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("the condition cleared");
+            format!(
+                "Proposal #{} from {source} resolved on its own: {}",
+                p.id,
+                clean(why, MAX_TEXT_CHARS),
+            )
+        }
         ProposalEvent::Approved => return None,
         ProposalEvent::Denied | ProposalEvent::Expired | ProposalEvent::Finished => {
             let what = match (event, p.state) {

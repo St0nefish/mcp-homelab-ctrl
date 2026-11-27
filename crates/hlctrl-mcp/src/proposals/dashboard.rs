@@ -752,6 +752,12 @@ fn detail_body(
             p.label { "Deny reason" }
             (pre_text(reason, ""))
         }
+        @if let Some(c) = &p.condition_cleared {
+            p.notice {
+                "Its source reported the condition cleared at " (c.at.to_string()) ": "
+                (line(&c.reason, 400)) ". The run was not stopped."
+            }
+        }
         @if let Some(result) = &p.result {
             p.label { "Result" }
             (pre_json(result, ""))
@@ -797,6 +803,17 @@ fn detail_body(
             }
         } @else {
             p.notice { "This proposal is " (p.state.as_str()) "; it can no longer be decided." }
+        }
+        h2 { "Log" }
+        ul.log {
+            @for e in &p.log {
+                li {
+                    (e.at.to_string()) " " strong { (visible_line(&e.kind)) }
+                    @if let Some(d) = &e.detail {
+                        " " (line(&d.to_string(), 600))
+                    }
+                }
+            }
         }
         @if !history.is_empty() {
             h2 { "Earlier proposals for the same incident" }

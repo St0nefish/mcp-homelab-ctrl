@@ -72,7 +72,7 @@ impl Fixture {
         });
     }
 
-    fn executor(&self) -> crate::proposals::executor::ProposalExecutor {
+    pub(super) fn executor(&self) -> crate::proposals::executor::ProposalExecutor {
         self.server.proposal_executor().expect("a store")
     }
 
@@ -83,7 +83,7 @@ impl Fixture {
         out["proposal_id"].as_i64().unwrap()
     }
 
-    async fn read(&self, id: i64) -> crate::proposals::Proposal {
+    pub(super) async fn read(&self, id: i64) -> crate::proposals::Proposal {
         self.server
             .proposal_store()
             .unwrap()

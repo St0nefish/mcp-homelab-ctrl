@@ -19,6 +19,10 @@ mod replay;
 /// The owner's dashboard, on this module's fixture.
 mod dashboard;
 
+/// Cool-off, sync, resolve, the flap guard and search, on this module's
+/// fixture.
+mod settle;
+
 const NODE: &str = "nodeA";
 const PROJECT: &str = "jellyfin";
 
@@ -43,7 +47,8 @@ fn propose_spec() -> Value {
         {"ops": ops, "target": {"type": "project", "node": NODE, "project": PROJECT},
          "approval": approval},
         {"ops": ["compose.start"], "target": {"type": "project", "node": NODE, "project": PROJECT}},
-        {"ops": ["proposal.create", "proposal.list", "proposal.read"],
+        {"ops": ["proposal.create", "proposal.list", "proposal.read", "proposal.sync",
+                 "proposal.resolve", "proposal.search"],
          "target": {"type": "global"}},
     ]})
 }

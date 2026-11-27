@@ -219,9 +219,11 @@
 //! - `pending_ttl` (default `7d`): how long a proposal waits for the owner
 //!   before it expires.
 //! - `deny_cooloff` (default `24h`): how long after a denial the same
-//!   source and `dedupe_key` may not be proposed again.
+//!   steps for the same source and `dedupe_key` may not be proposed again
+//!   (other steps may).
 //! - `flap_window` (default `15m`): how long after a source reports a
-//!   proposal resolved a repeat reopens it with its history kept.
+//!   proposal resolved a repeat of the same steps reopens it with its
+//!   history kept.
 //! - `rate_cap` (default `20`, 1 to 1000): the most proposals one grant may
 //!   create in an hour.
 //! - `callback_allowlist`: `http` or `https` URL prefixes a proposal's
@@ -496,10 +498,11 @@ pub struct ProposalsSection {
     pub dashboard_users: Vec<String>,
     /// How long a proposal waits for the owner before it expires.
     pub pending_ttl: ProposalDuration,
-    /// How long after a denial the same source and key may not be proposed
-    /// again.
+    /// How long after a denial the same steps for the same source and key may
+    /// not be proposed again.
     pub deny_cooloff: ProposalDuration,
-    /// How long after a resolve a repeat reopens the proposal.
+    /// How long after a resolve a repeat of the same steps reopens the
+    /// proposal.
     pub flap_window: ProposalDuration,
     /// The most proposals one grant may create per hour.
     pub rate_cap: u32,

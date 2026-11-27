@@ -923,3 +923,74 @@ async fn arguments_within_the_propose_bound_are_never_cut() {
     assert_eq!(page.status, StatusCode::OK);
     assert!(!page.body.contains("bytes omitted"), "nothing is cut");
 }
+
+/// A resolved proposal is listed greyed out, and its page shows the log and,
+/// for one whose condition cleared during its run, the note saying so;
+/// agent-written text in either is escaped.
+#[tokio::test]
+async fn a_resolved_proposal_is_greyed_and_its_log_is_shown() {
+    let d = dash().await;
+    let mut p = proposal(json!([restart_step()]));
+    p["dedupe_key"] = json!("k");
+    let keyed = d.f.propose(&d.f.grant, p).await["proposal_id"]
+        .as_i64()
+        .unwrap();
+    let out =
+        d.f.resolve(
+            &d.f.grant,
+            json!({"dedupe_key": "k", "reason": "<script>alert(1)</script> is healthy"}),
+        )
+        .await;
+    assert_eq!(out["resolved"], json!([keyed]), "{out}");
+    let list = get(&d.app, "/proposals").await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(
+        list.body.contains("<tr class=\"dimmer\">"),
+        "a resolved proposal is greyed: {}",
+        list.body
+    );
+    let page = get(&d.app, &format!("/proposals/{keyed}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("<h2>Log</h2>"), "{}", page.body);
+    assert!(
+        !page.body.contains("<script>alert"),
+        "escaped: {}",
+        page.body
+    );
+    assert!(page.body.contains("&lt;script&gt;"), "{}", page.body);
+
+    // One approved when its condition cleared says the run goes on.
+    let mut run = proposal(json!([restart_step()]));
+    run["dedupe_key"] = json!("run");
+    let run = d.f.propose(&d.f.grant, run).await["proposal_id"]
+        .as_i64()
+        .unwrap();
+    d.f.server
+        .proposal_store()
+        .unwrap()
+        .transition(
+            run,
+            ProposalState::Pending,
+            ProposalState::Approved,
+            crate::proposals::Settle {
+                decided_by: Some(OWNER.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let out =
+        d.f.resolve(
+            &d.f.grant,
+            json!({"dedupe_key": "run", "reason": "it came back"}),
+        )
+        .await;
+    assert_eq!(out["running"], json!([run]), "{out}");
+    let page = get(&d.app, &format!("/proposals/{run}")).await;
+    assert!(
+        page.body.contains("The run was not stopped"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("it came back"), "{}", page.body);
+}

@@ -1,6 +1,8 @@
 //! The proposal tools a grant calls: `homelab_propose`, which captures each
-//! step and stores the proposal, and `homelab_proposal_list` /
-//! `homelab_proposal_get`, which read the store.
+//! step and stores the proposal, `homelab_proposal_sync` and
+//! `homelab_proposal_resolve`, with which a source settles its own pending
+//! proposals, and `homelab_proposal_list`, `homelab_proposal_get` and
+//! `homelab_proposal_search`, which read the store.
 //!
 //! # Capture
 //!
@@ -21,8 +23,10 @@
 //!
 //! # Who reads what
 //!
-//! A grant reads the proposals its own grant made; an operator reads every
-//! proposal. The tools are listed only when `server.yaml` has an enabled
+//! A grant reads and searches the proposals its own grant made; an operator
+//! reads every proposal. `homelab_propose`, `homelab_proposal_sync` and
+//! `homelab_proposal_resolve` act on the calling grant's own proposals only:
+//! a grant never settles another grant's, whatever source label it shares. The tools are listed only when `server.yaml` has an enabled
 //! `proposals` section and the state directory is configured.
 
 use std::sync::Arc;
@@ -32,9 +36,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::dispatch::{self, Outcome};
+use super::executor::ProposalEvent;
 use super::{
-    MAX_LIST, MAX_STEPS, NewProposal, NewStep, Proposal, ProposalError, ProposalFilter,
-    ProposalState, ProposalStore,
+    CreateRules, MAX_LIST, MAX_QUERY_CHARS, MAX_SEARCH, MAX_STEPS, NewProposal, NewStep, Proposal,
+    ProposalError, ProposalFilter, ProposalState, ProposalStore,
 };
 use crate::admin::{chain, invalid_input, state_unavailable};
 use crate::approval::{CaptureSink, ProposalMode};
@@ -47,12 +52,21 @@ pub const PROPOSE_OP: &str = "proposal.create";
 pub const LIST_OP: &str = "proposal.list";
 /// The op key of `homelab_proposal_get`.
 pub const READ_OP: &str = "proposal.read";
+/// The op key of `homelab_proposal_sync`.
+pub const SYNC_OP: &str = "proposal.sync";
+/// The op key of `homelab_proposal_resolve`.
+pub const RESOLVE_OP: &str = "proposal.resolve";
+/// The op key of `homelab_proposal_search`.
+pub const SEARCH_OP: &str = "proposal.search";
 
 /// The proposal tools, listed only when proposals are configured.
 pub const TOOLS: &[&str] = &[
     "homelab_propose",
     "homelab_proposal_list",
     "homelab_proposal_get",
+    "homelab_proposal_sync",
+    "homelab_proposal_resolve",
+    "homelab_proposal_search",
 ];
 
 /// Longest rationale, in characters.
@@ -65,6 +79,12 @@ pub const MAX_STEP_ARGS_BYTES: usize = 64 * 1024;
 pub const MAX_DEDUPE_KEY_LEN: usize = 200;
 /// Longest source, in characters (a grant label's limit, so a label is one).
 pub const MAX_SOURCE_CHARS: usize = 128;
+/// Longest reason a source gives for a resolution, in characters.
+pub const MAX_REASON_CHARS: usize = 1000;
+/// The most dedupe keys of one `homelab_proposal_sync`.
+pub const MAX_SYNC_KEYS: usize = 500;
+/// The hits `homelab_proposal_search` returns by default.
+pub const DEFAULT_SEARCH: u32 = 10;
 /// The highest priority.
 pub const MAX_PRIORITY: i64 = 100;
 /// The proposals `homelab_proposal_list` returns by default.
@@ -120,6 +140,32 @@ impl DedupeKey {
             return Err(format!(
                 "dedupe_key {value:?} may hold only letters, digits and . _ : / @ = + -"
             ));
+        }
+        Ok(Self(value.to_string()))
+    }
+}
+
+/// Why a condition cleared: 1 to [`MAX_REASON_CHARS`] characters, no control
+/// character other than a newline or a tab. Kept as given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason(String);
+
+impl Reason {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let n = value.chars().count();
+        if n == 0 || n > MAX_REASON_CHARS {
+            return Err(format!(
+                "reason must be 1 to {MAX_REASON_CHARS} characters, got {n}"
+            ));
+        }
+        if value
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(
+                "reason must contain no control character other than a newline or a tab"
+                    .to_string(),
+            );
         }
         Ok(Self(value.to_string()))
     }
@@ -242,6 +288,48 @@ pub struct ProposalGetParams {
     pub id: i64,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalSyncParams {
+    /// The stream of proposals the list is of; the grant's label when
+    /// omitted.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The dedupe keys still open at the source, 0 to 500 (each as for
+    /// homelab_propose). This grant's pending proposals of the source whose
+    /// key is not listed are superseded.
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalResolveParams {
+    /// The stream of proposals the condition belonged to; the grant's label
+    /// when omitted.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The dedupe key of the proposal whose condition cleared.
+    pub dedupe_key: String,
+    /// Why the condition is gone: 1-1000 characters.
+    pub reason: String,
+    /// What shows it (a resolved alert payload), any JSON of at most 65536
+    /// bytes.
+    #[serde(default)]
+    pub evidence: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalSearchParams {
+    /// What to look for, as words: at most 500 characters, the first 16
+    /// words (letters and digits) are searched, any of which may match.
+    /// Search syntax has no meaning in it.
+    pub query: String,
+    /// At most this many hits, 1-50 (default 10).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 // ---------------------------------------------------------------------------
 // Errors, as the tools answer them
 // ---------------------------------------------------------------------------
@@ -275,6 +363,25 @@ pub(crate) fn proposal_err_json(e: &ProposalError) -> Value {
             ),
             "cap": cap,
             "retry_after": retry_after,
+        }),
+        ProposalError::DeniedRecently {
+            id,
+            deny_reason,
+            decided_at,
+        } => json!({
+            "error": "denied_recently",
+            "message": format!(
+                "the owner denied proposal {id}, for the same steps with this source and \
+                 dedupe_key, at {decided_at}, and its cool-off (proposals.deny_cooloff) is not \
+                 over; propose something different, or nothing"
+            ),
+            "proposal_id": id,
+            "deny_reason": deny_reason,
+            "decided_at": decided_at.to_string(),
+        }),
+        ProposalError::BadQuery(_) => json!({
+            "error": "invalid_input",
+            "message": e.to_string(),
         }),
         ProposalError::KeyHeld { .. } => json!({
             "error": "proposal_key_held",
@@ -432,15 +539,22 @@ impl HomelabServer {
                     priority,
                     steps,
                 },
-                cfg.rate_cap,
+                CreateRules {
+                    rate_cap: cfg.rate_cap,
+                    deny_cooloff: cfg.deny_cooloff.duration(),
+                    flap_window: cfg.flap_window.duration(),
+                },
             )
             .await
             .map_err(|e| proposal_err_json(&e))?;
         if !created.deduplicated {
+            let event = if created.reopened {
+                ProposalEvent::Reopened
+            } else {
+                ProposalEvent::Created
+            };
             match store.get(created.id).await {
-                Ok(Some(p)) => self
-                    .proposal_events
-                    .notify(super::executor::ProposalEvent::Created, &p),
+                Ok(Some(p)) => self.proposal_events.notify(event, &p),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(id = created.id, error = %e,
                     "cannot read a new proposal to report it"),
@@ -451,6 +565,7 @@ impl HomelabServer {
             "state": ProposalState::Pending,
             "deduped": created.deduplicated,
             "steps_changed": created.steps_changed,
+            "reopened": created.reopened,
         }))
     }
 
@@ -616,6 +731,105 @@ impl HomelabServer {
             )))
         })?;
         Ok(json!({"proposal": prop}))
+    }
+
+    /// The calling grant, the proposal store and the source named (the
+    /// grant's label by default) of a tool that settles the grant's own
+    /// proposals.
+    fn own_proposals(
+        &self,
+        tool: &str,
+        op: &'static str,
+        source: Option<&str>,
+    ) -> Result<(Arc<crate::grants::Grant>, ProposalStore, Source), Value> {
+        let caller = Self::caller().map_err(|e| err_json(&e))?;
+        let Principal::Grant(grant) = &caller else {
+            return Err(not_a_grant(tool));
+        };
+        self.global(&caller, op).map_err(|e| err_json(&e))?;
+        self.require_proposals()?;
+        let store = self.proposal_store().ok_or_else(state_unavailable)?;
+        let source =
+            Source::parse(source.unwrap_or(grant.label.as_str())).map_err(invalid_input)?;
+        Ok((Arc::clone(grant), store, source))
+    }
+
+    /// `homelab_proposal_sync`.
+    pub(crate) async fn proposal_sync(&self, p: ProposalSyncParams) -> Result<Value, Value> {
+        let (grant, store, source) =
+            self.own_proposals("homelab_proposal_sync", SYNC_OP, p.source.as_deref())?;
+        if p.keys.len() > MAX_SYNC_KEYS {
+            return Err(invalid_input(format!(
+                "keys lists at most {MAX_SYNC_KEYS} dedupe keys, got {}",
+                p.keys.len()
+            )));
+        }
+        let keys = p
+            .keys
+            .iter()
+            .map(|k| DedupeKey::parse(k).map(|k| k.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid_input)?;
+        let superseded = store
+            .supersede_missing(&grant.id, &source.0, &keys)
+            .await
+            .map_err(|e| proposal_err_json(&e))?;
+        Ok(json!({"superseded": superseded}))
+    }
+
+    /// `homelab_proposal_resolve`.
+    pub(crate) async fn proposal_resolve(&self, p: ProposalResolveParams) -> Result<Value, Value> {
+        let (grant, store, source) =
+            self.own_proposals("homelab_proposal_resolve", RESOLVE_OP, p.source.as_deref())?;
+        let key = DedupeKey::parse(&p.dedupe_key).map_err(invalid_input)?;
+        let reason = Reason::parse(&p.reason).map_err(invalid_input)?;
+        if let Some(ev) = &p.evidence {
+            bounded_json("evidence", ev, MAX_EVIDENCE_BYTES).map_err(invalid_input)?;
+        }
+        let out = store
+            .resolve(&grant.id, &source.0, &key.0, &reason.0, p.evidence)
+            .await
+            .map_err(|e| proposal_err_json(&e))?;
+        for id in &out.resolved {
+            match store.get(*id).await {
+                Ok(Some(p)) => self.proposal_events.notify(ProposalEvent::Resolved, &p),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "cannot read a resolved proposal to report it")
+                }
+            }
+        }
+        Ok(json!({"resolved": out.resolved, "running": out.running}))
+    }
+
+    /// `homelab_proposal_search`.
+    pub(crate) async fn proposal_search(&self, p: ProposalSearchParams) -> Result<Value, Value> {
+        let caller = Self::caller().map_err(|e| err_json(&e))?;
+        self.global(&caller, SEARCH_OP).map_err(|e| err_json(&e))?;
+        self.require_proposals()?;
+        let limit = p.limit.unwrap_or(DEFAULT_SEARCH);
+        if !(1..=MAX_SEARCH).contains(&limit) {
+            return Err(invalid_input(format!(
+                "limit must be 1 to {MAX_SEARCH}, got {limit}"
+            )));
+        }
+        let n = p.query.chars().count();
+        if n > MAX_QUERY_CHARS {
+            return Err(invalid_input(format!(
+                "query must be at most {MAX_QUERY_CHARS} characters, got {n}"
+            )));
+        }
+        let store = self.proposal_store().ok_or_else(state_unavailable)?;
+        // A grant searches the proposals of its own grant, as it lists them.
+        let scope = match &caller {
+            Principal::Grant(g) => Some(g.id.clone()),
+            Principal::Operator { .. } => None,
+        };
+        let hits = store
+            .search(&p.query, scope.as_ref(), limit)
+            .await
+            .map_err(|e| proposal_err_json(&e))?;
+        Ok(json!({"count": hits.len(), "hits": hits}))
     }
 }
 

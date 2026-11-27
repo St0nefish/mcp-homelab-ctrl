@@ -179,6 +179,8 @@ fn proposal(id: i64, state: ProposalState) -> Proposal {
         result: Some(json!({"outcome": "done"})),
         created_at: ts(),
         updated_at: ts(),
+        condition_cleared: None,
+        log: Vec::new(),
         steps: vec![Step {
             idx: 0,
             tool: "homelab_compose".into(),
@@ -457,6 +459,72 @@ fn outcome_messages_name_the_state_and_carry_the_link() {
             .unwrap()
             .contains("http")
     );
+}
+
+#[test]
+fn a_resolution_and_a_reopening_are_announced_to_matrix() {
+    let mut p = proposal(3, ProposalState::Resolved);
+    p.result = Some(json!({"reason": "whoami running again since 14:08 <b>@room</b>"}));
+    let said = matrix_text(
+        ProposalEvent::Resolved,
+        &p,
+        Some("https://t.example/proposals/3"),
+    )
+    .unwrap();
+    assert!(
+        said.starts_with("Proposal #3 from triage resolved on its own: whoami running again"),
+        "{said}"
+    );
+    assert!(said.ends_with("https://t.example/proposals/3"), "{said}");
+    // The reason is agent text: no markup, no @room.
+    assert!(!said.contains('<') && !said.contains("@room"), "{said}");
+    // Without a reason on the result there is still a message.
+    p.result = None;
+    assert!(
+        matrix_text(ProposalEvent::Resolved, &p, None)
+            .unwrap()
+            .contains("resolved on its own")
+    );
+    let reopened = matrix_text(
+        ProposalEvent::Reopened,
+        &proposal(3, ProposalState::Pending),
+        None,
+    )
+    .unwrap();
+    assert!(
+        reopened.starts_with("Reopened proposal #3 from triage"),
+        "{reopened}"
+    );
+    assert!(reopened.contains("restart web"), "{reopened}");
+}
+
+/// A resolution and a reopening are Matrix notices only: the source that
+/// reported the clearing is not called back, nor is it called for a
+/// reopening.
+#[tokio::test]
+async fn a_resolution_and_a_reopening_post_to_matrix_and_never_call_back() {
+    let callbacks = Harness::new(&[], None, Some(KEY)).await;
+    callbacks.notifier.notify(
+        ProposalEvent::Resolved,
+        &proposal(1, ProposalState::Resolved),
+    );
+    callbacks.notifier.notify(
+        ProposalEvent::Reopened,
+        &proposal(1, ProposalState::Pending),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(callbacks.srv.hits(), 0);
+
+    let matrix = Harness::new(&[], Some("/matrix"), None).await;
+    matrix.notifier.notify(
+        ProposalEvent::Resolved,
+        &proposal(1, ProposalState::Resolved),
+    );
+    matrix.notifier.notify(
+        ProposalEvent::Reopened,
+        &proposal(1, ProposalState::Pending),
+    );
+    wait_for(&matrix.srv, 2).await;
 }
 
 #[test]

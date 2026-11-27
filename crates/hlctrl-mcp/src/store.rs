@@ -135,6 +135,11 @@ const MIGRATIONS: &[&str] = &[
         decided_at  INTEGER,
         deny_reason TEXT,
         result      TEXT,
+        -- Set when its source reported the condition gone while the owner's
+        -- approval was already being acted on (`approved`, `executing`): the
+        -- run goes on, and its result notes this when it ends.
+        cleared_reason TEXT,
+        cleared_at     INTEGER,
         created_at  INTEGER NOT NULL,
         updated_at  INTEGER NOT NULL
     ) STRICT;
@@ -157,6 +162,26 @@ const MIGRATIONS: &[&str] = &[
         result          TEXT,
         PRIMARY KEY (proposal_id, idx)
     ) STRICT;
+
+    -- The append-only log of one proposal: its creation, every change of
+    -- state and each reopening, written in the transaction of the change.
+    CREATE TABLE proposal_log (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        proposal_id INTEGER NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+        at          INTEGER NOT NULL,
+        kind        TEXT    NOT NULL,
+        detail      TEXT
+    ) STRICT;
+    CREATE INDEX proposal_log_proposal ON proposal_log(proposal_id, id);
+
+    -- The search index of finished proposals: one row per proposal, its
+    -- rowid the proposal's id, written in the transaction of the change that
+    -- finishes it (`proposals.rs`, `ProposalStore::search`).
+    CREATE VIRTUAL TABLE proposal_search USING fts5(
+        source, dedupe_key, target, rationale, evidence, steps, outcome,
+        approver, deny_reason, result,
+        tokenize = 'porter unicode61 remove_diacritics 2'
+    );
 
     ALTER TABLE audit ADD COLUMN approver TEXT;
     "#,
@@ -493,6 +518,8 @@ mod tests {
             "audit",
             "grant_reports",
             "grants",
+            "proposal_log",
+            "proposal_search",
             "proposal_steps",
             "proposals",
         ] {
