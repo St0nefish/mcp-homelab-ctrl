@@ -335,9 +335,10 @@ and disagree resolve to `required`.
     `{shell, curl, wget, busybox}` per image, read by the helper from the
     image's overlay2 layers, existence only; an image left out is not
     known and gets no suggestion): curl, wget or busybox wget against
-    `http://127.0.0.1:<port>/<path>`, a shell's `/proc/net/tcp` listen
-    check, or for a scratch-like image the `busybox:musl` image-mount
-    probe. `standards:port_bind_address` compares
+    `http://127.0.0.1:<port>/<path>`, or a shell's `/proc/net/tcp` listen
+    check. A scratch-like image gets no suggestion: a `type: image` probe
+    mount breaks after a dockerd restart on the zfs graph driver, so it is
+    never suggested (the check still accepts one). `standards:port_bind_address` compares
     a published port's address with the node's inventory `lan_ip`; without
     one it is not checked. Line comments (several rules' "with a comment")
     are read from the raw file: the item's own line or a comment-only line
@@ -8128,12 +8129,14 @@ pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
 container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
 scaffold service gives `healthcheck` (a string, run by the container's
 shell as `CMD-SHELL`; or an array, exec'd as `CMD` for an image without a
-shell, such as `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`)
+shell, such as `["/app", "healthcheck"]`, the app's own subcommand)
 or `no_healthcheck` (the reason it has none); neither is `denied`, rule
 `lifecycle:healthcheck_required`, with a hint to **standards**. `probe:
 true` mounts the static busybox of `busybox:musl` at `/probe` (an image
 mount, Docker Engine 28 or newer), for an argv healthcheck of an image
-without a shell or HTTP client (**standards**).
+without a shell or HTTP client (**standards**). The mounted container fails
+to start after a dockerd restart or a reboot on a node whose Docker uses the
+zfs graph driver, so use `probe` on overlayfs nodes only.
 
 The node needs exactly one projects root (else `invalid_input`); on ZFS it
 is the mountpoint of a dataset. On ZFS the node's

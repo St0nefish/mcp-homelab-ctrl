@@ -49,7 +49,7 @@ pub struct ScaffoldService {
     pub pin_reason: Option<String>,
     /// The healthcheck's test: a string runs in the container's shell
     /// (`CMD-SHELL`), an array is exec'd without one (`CMD`, for an image
-    /// with no shell: `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`).
+    /// with no shell: `["/app", "healthcheck"]`, the app's own subcommand).
     /// Each part one line, at most 512 characters. This or `no_healthcheck`
     /// is required.
     #[serde(default)]
@@ -61,7 +61,10 @@ pub struct ScaffoldService {
     pub no_healthcheck: Option<String>,
     /// Mount the static `busybox` of `busybox:musl` at `/probe` (an image
     /// mount, Docker Engine 28 or newer), for a healthcheck of an image with
-    /// no shell or HTTP client: `["/probe/busybox", "wget", ...]`.
+    /// no shell or HTTP client: `["/probe/busybox", "wget", ...]`. The
+    /// container fails to start after a dockerd restart or a reboot on a
+    /// node whose Docker uses the zfs graph driver: use it on overlayfs
+    /// nodes only.
     #[serde(default)]
     pub probe: bool,
     /// Ports published on the node's `lan_ip` (the node needs one).
