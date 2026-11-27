@@ -184,7 +184,7 @@
 //!
 //! ```yaml
 //! proposals:
-//!   dashboard_bind: 127.0.0.1:8081
+//!   dashboard_bind: 0.0.0.0:8081   # reachable from the proxy's network; publish no port
 //!   public_base_url: https://triage.example.org
 //!   dashboard_users: [owner]
 //!   pending_ttl: 7d
