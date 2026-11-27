@@ -509,6 +509,19 @@ pub enum HlError {
         message: String,
         config: Option<String>,
     },
+    /// The caller is a grant whose rules give `op` on what the call
+    /// resolved to as `approval: propose`: the grant may only propose the
+    /// call (`homelab_propose`), never make it. Raised only for a target the
+    /// grant's rules cover, so it tells the grant nothing it could not
+    /// already name. Nothing ran.
+    #[error("propose_only: the grant may only propose {op}: call homelab_propose with this call")]
+    ProposeOnly { op: String },
+    /// Internal to the MCP server: a call made to capture a proposal step
+    /// reached its approval point and was stopped there, before acting. The
+    /// proposal tool reads what the call would have asked; this error never
+    /// reaches an agent as such. Nothing ran.
+    #[error("proposal_captured: the call was captured for a proposal and not run")]
+    ProposalCaptured,
 }
 
 impl HlError {
@@ -1050,6 +1063,18 @@ fn body(e: &HlError) -> Value {
         HlError::ApprovalStale { message } => json!({
             "error": "approval_stale",
             "message": message,
+        }),
+        HlError::ProposeOnly { op } => json!({
+            "error": "propose_only",
+            "op": op,
+            "message": format!(
+                "the grant may only propose {op}, not call it: call homelab_propose with this \
+                 call as a step, and the owner's approval runs it; nothing ran"
+            ),
+        }),
+        HlError::ProposalCaptured => json!({
+            "error": "proposal_captured",
+            "message": "the call was captured for a proposal and not run",
         }),
         HlError::ApprovalMismatch { message, retry } => {
             let mut body = json!({

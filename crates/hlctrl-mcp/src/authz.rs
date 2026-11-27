@@ -675,6 +675,11 @@ impl HomelabServer {
         op: &'static str,
         mut subject: T,
     ) -> Result<Authorized<T>, HlError> {
+        // A capture stopped at its settle point authorizes nothing more: no
+        // witness exists for an act after it.
+        if crate::approval::captured() {
+            return Err(HlError::ProposalCaptured);
+        }
         let targets = subject.targets();
         if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
             if let Principal::Grant(g) = principal {
@@ -689,6 +694,11 @@ impl HomelabServer {
             };
             return Err(self.refuse(op, concerned, "out of scope"));
         }
+        let concerned = subject.audit().unwrap_or_else(|| match targets.as_slice() {
+            [one] => json!(one),
+            many => json!(many),
+        });
+        self.propose_gate(principal, op, &targets, &concerned)?;
         match subject.audit() {
             Some(v) => audit::note_allowed(op, v),
             None => {
@@ -697,6 +707,7 @@ impl HomelabServer {
                 }
             }
         }
+        crate::approval::capture_authorized(op, concerned);
         let caller = crate::role::caller_for(
             principal,
             &targets,
@@ -709,6 +720,52 @@ impl HomelabServer {
             subject,
             caller,
         })
+    }
+
+    /// A grant's `approval: propose` ([`grants::GrantSpec::proposes_only`]),
+    /// for `op` on `targets`, every one of them in its scope (none: a list
+    /// tool's op). An ordinary call of a propose-only op is refused
+    /// `propose_only`: the grant may only propose it (`homelab_propose`). A
+    /// capture of the call records that it met one (the proposal tool
+    /// refuses a step that met none), and the replay of an approved proposal
+    /// is admitted. An operator is never held to it.
+    pub(crate) fn propose_gate(
+        &self,
+        principal: &Principal,
+        op: &str,
+        targets: &[OpTarget],
+        concerned: &Value,
+    ) -> Result<(), HlError> {
+        let Principal::Grant(g) = principal else {
+            return Ok(());
+        };
+        let tool = crate::approval::current_tool();
+        let tool = tool.as_deref();
+        let proposes = if targets.is_empty() {
+            g.spec.proposes_only(op, tool, None)
+        } else {
+            targets
+                .iter()
+                .any(|t| g.spec.proposes_only(op, tool, Some(t)))
+        };
+        if !proposes {
+            return Ok(());
+        }
+        match crate::approval::proposal_mode() {
+            crate::approval::ProposalMode::None => {
+                audit::note_denied(
+                    op,
+                    concerned.clone(),
+                    "propose_only: the grant may only propose the op".to_string(),
+                );
+                Err(HlError::ProposeOnly { op: op.to_string() })
+            }
+            crate::approval::ProposalMode::Capture(sink) => {
+                sink.mark_proposed();
+                Ok(())
+            }
+            crate::approval::ProposalMode::Replay { .. } => Ok(()),
+        }
     }
 
     /// The uniform refusal: note the real reason and what the call named or
@@ -773,6 +830,7 @@ impl HomelabServer {
         {
             return Err(self.refuse(op, named, "no rule lists the op"));
         }
+        self.propose_gate(principal, op, &[], &named)?;
         Ok(ListGate {
             principal: principal.clone(),
             op,

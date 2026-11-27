@@ -534,6 +534,39 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         &["/issues/*/title", "/issues/*/labels/*"],
     ),
     ("homelab_report_status", &[]),
+    // A proposal holds what agents wrote (the rationale, evidence, source,
+    // dedupe key and each step's arguments), what the nodes named (each
+    // step's resolved target) and what the tools answered (its results), and
+    // the owner's deny reason.
+    ("homelab_propose", &[]),
+    (
+        "homelab_proposal_list",
+        &[
+            "/proposals/*/source",
+            "/proposals/*/dedupe_key",
+            "/proposals/*/rationale",
+            "/proposals/*/evidence",
+            "/proposals/*/deny_reason",
+            "/proposals/*/result",
+            "/proposals/*/steps/*/args",
+            "/proposals/*/steps/*/resolved_target",
+            "/proposals/*/steps/*/result",
+        ],
+    ),
+    (
+        "homelab_proposal_get",
+        &[
+            "/proposal/source",
+            "/proposal/dedupe_key",
+            "/proposal/rationale",
+            "/proposal/evidence",
+            "/proposal/deny_reason",
+            "/proposal/result",
+            "/proposal/steps/*/args",
+            "/proposal/steps/*/resolved_target",
+            "/proposal/steps/*/result",
+        ],
+    ),
     ("homelab_grant_create", &[]),
     (
         "homelab_grant_list",

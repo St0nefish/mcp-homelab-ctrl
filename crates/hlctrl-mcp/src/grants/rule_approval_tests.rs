@@ -410,3 +410,52 @@ fn propose_is_in_the_schema_and_the_description() {
         "{text}"
     );
 }
+
+/// `proposes_only`: per covering rule, op entry, then tool entry, then the
+/// grant-level entry; the stricter wins across covering rules, and a rule
+/// that does not cover the target has no say.
+#[test]
+fn proposes_only_folds_the_covering_rules() {
+    let at = |name: &str| OpTarget::Project {
+        node: "box4".into(),
+        project: name.into(),
+        root: None,
+    };
+    let tool = Some("homelab_compose");
+    let s = spec(json!({"allow": [
+        {"ops": ["compose.restart"], "target": project("a"),
+         "approval": {"compose.restart": "propose"}},
+        {"ops": ["compose.restart", "compose.up"], "target": project("b")}]}));
+    assert!(s.proposes_only("compose.restart", tool, Some(&at("a"))));
+    assert!(!s.proposes_only("compose.restart", tool, Some(&at("b"))));
+    assert!(!s.proposes_only("compose.up", tool, Some(&at("b"))));
+    // A list tool has no one target: any rule listing the op decides.
+    assert!(s.proposes_only("compose.restart", tool, None));
+
+    // The grant-level entry applies where a rule is silent, and a rule's
+    // own entry beats it.
+    let g = spec(json!({"allow": [
+        {"ops": ["compose.restart"], "target": project("a")},
+        {"ops": ["compose.restart"], "target": project("b"),
+         "approval": {"compose.restart": "not_required"}}],
+        "approval": {"homelab_compose": "propose"}}));
+    assert!(g.proposes_only("compose.restart", tool, Some(&at("a"))));
+    assert!(!g.proposes_only("compose.restart", tool, Some(&at("b"))));
+    // Outside a call (no tool), only the rules' op entries apply.
+    assert!(!g.proposes_only("compose.restart", None, Some(&at("a"))));
+
+    // Two rules cover one target and disagree: propose wins.
+    let both = spec(json!({"allow": [
+        {"ops": ["compose.restart"], "target": {"type": "node", "node": "box4"},
+         "approval": {"homelab_compose": "not_required"}},
+        {"ops": ["compose.restart"], "target": project("a"),
+         "approval": {"homelab_compose": "propose"}}]}));
+    assert!(both.proposes_only("compose.restart", tool, Some(&at("a"))));
+    assert!(!both.proposes_only("compose.restart", tool, Some(&at("c"))));
+
+    // `required` is not `propose`.
+    let req = spec(json!({"allow": [
+        {"ops": ["compose.restart"], "target": project("a"),
+         "approval": {"compose.restart": "required"}}]}));
+    assert!(!req.proposes_only("compose.restart", tool, Some(&at("a"))));
+}

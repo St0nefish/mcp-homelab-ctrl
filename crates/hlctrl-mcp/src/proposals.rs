@@ -54,10 +54,13 @@
 //! ([`ProposalStore::with_clock`]) so the expiry and the rate window are
 //! tested without sleeping.
 
-// Nothing outside the tests calls this module yet: the tools, the executor and
-// the dashboard that use it come in the commits that follow, and each removes
-// the need for this line as it lands.
+// The transitions, expiry and sweeps are not called outside the tests yet: the
+// executor and the dashboard that use them come in the commits that follow,
+// and each removes the need for this line as it lands.
 #![allow(dead_code)]
+
+pub mod dispatch;
+pub mod tools;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

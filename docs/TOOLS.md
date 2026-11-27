@@ -26,7 +26,9 @@ gate, per request. Tier is `base` for reads, `write` for the rest, and `admin` f
 the administration tools. The infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
-(§Grant status report). `homelab_changelog_search` is always listed; without
+(§Grant status report). The proposal tools are listed only with a state
+directory and an enabled `proposals` section in `server.yaml`, and
+`homelab_propose` only to a grant (§Proposals). `homelab_changelog_search` is always listed; without
 the wiki configuration (§Configuration, *Changelog search wiki*) a call
 is answered by the keyword fallback. `homelab_usage` is listed to every caller, every
 grant included (§Service usage). The server also serves prompts to
@@ -52,8 +54,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_proposal_list`, `homelab_proposal_get` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -199,7 +201,9 @@ and disagree resolve to the stricter (`propose` over `required` over
   call the op directly and may only propose it, so no flag is advertised for
   it (a `propose` value resolves to not flagged, as `not_required` does). Where
   two settings of one key meet, the stricter wins: `propose` over `required`
-  over `not_required`.
+  over `not_required`. A grant's direct call of a `propose` op is refused
+  `propose_only` (tenant only; an operator is never held to it), and
+  `homelab_propose` is how the grant asks the owner for it (§Proposals).
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
     (the tools marked `*`); `dynamic` asks when a trigger fires
@@ -948,6 +952,39 @@ and disagree resolve to the stricter (`propose` over `required` over
     reason and what the call named or resolved to. See §Routes and
     principals. An operator never gets this error.
 
+  - `propose_only` (+`op`) — the caller is a grant whose rules give `op` on
+    what the call resolved to as `approval: propose`: it may only propose
+    the call (`homelab_propose`), and the owner's approval of the proposal is
+    what runs it. Raised only for a target the grant's rules cover, after
+    the scope check, so it tells the grant nothing about what lies outside
+    its scope. Nothing ran. An operator never gets this error.
+
+  - `proposal_step_refused` (+`data`: `step`, `tool`, `reason`, `cause`) —
+    `homelab_propose` refused the whole proposal because of step `step`, and
+    stored nothing. `reason` is `not_proposable` (the tool cannot be a
+    step), `invalid_args` (its arguments are too large), `rejected` (the
+    call was refused before the tool ran: an unknown tool, invalid
+    arguments), `refused` (the tool refused it: out of scope, invalid, a
+    missing reason), `not_propose_only` (the grant may call the op itself,
+    so it calls it rather than proposing it), `capture_failed` or
+    `dispatch_failed` (a server fault). `cause` is the step's own error
+    envelope when it had one (`forbidden_by_grant`, `reason_required`, ...),
+    else `null`.
+
+  - `proposal_rate_limited` (+`cap`, `retry_after`) — the grant made `cap`
+    proposals in the last hour (`proposals.rate_cap`); `retry_after` is the
+    seconds until its oldest one leaves the window. A repeat that only
+    updates a pending proposal (its `dedupe_key`) is not counted. Nothing
+    was stored.
+
+  - `proposal_key_held` — a pending proposal with the same `source` and
+    `dedupe_key` was made by another grant; nothing was stored. Use another
+    source or key.
+
+  - `proposals_unavailable` — a proposal tool ran while `server.yaml` has no
+    enabled `proposals` section. (The tools are not listed then, so this is
+    reached only by a call that raced a reload.)
+
   - `grant_inactive` (+`id`, `status`: `revoked` | `expired`) — an admin
     tool was asked to change a grant that is no longer active
     (`homelab_grant_extend`, `homelab_grant_update`).
@@ -956,21 +993,21 @@ and disagree resolve to the stricter (`propose` over `required` over
     created without an expiry; it lasts until it is revoked, so there is
     nothing to extend. Nothing changed.
 
-  - `not_a_grant` — `homelab_report_status` was reached by a caller that is
-    not a grant principal. (The tool is not listed to an operator, so this is
-    reached only by a call that bypassed the list.)
+  - `not_a_grant` — `homelab_report_status` or `homelab_propose` was reached
+    by a caller that is not a grant principal. (The tools are not listed to
+    an operator, so this is reached only by a call that bypassed the list.)
 
   - `spec_changed` (+`id`, `current_spec_hash`) — `homelab_grant_update`
     named a spec (`expected_spec_hash`) that is no longer the grant's;
     nothing changed. Read the grant again and resubmit against
     `current_spec_hash`.
 
-  - `state_unavailable` — an admin tool or `homelab_report_status` ran
-    without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
+  - `state_unavailable` — an admin tool, `homelab_report_status` or a
+    proposal tool ran without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
     is reached only by a call that bypassed the list.)
 
   - `state_store_failed` — the state database failed, or a stored grant,
-    report or audit row no longer parses; `message` carries the whole cause
+    report, proposal or audit row no longer parses; `message` carries the whole cause
     chain.
 
   - `git` — a git command outside the retryable changelog push path failed to
@@ -4414,6 +4451,97 @@ so `hlctrl` has no counterpart.
 - **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `report.status`),
   `not_a_grant`, `state_unavailable`,
   `state_store_failed`.
+
+---
+
+## Proposals — tier: write (propose, grant only) / base (reads)
+
+How a grant asks the owner to run calls it may not make itself
+(`crates/hlctrl-mcp/src/proposals.rs`, `proposals/tools.rs`,
+`proposals/dispatch.rs`). A grant whose rule gives an op `approval: propose`
+may not call it (`propose_only`); it proposes the call instead, and the
+owner's approval of the proposal is what runs it. Listed only with
+`HOMELAB_MCP_STATE_DIR` set and an enabled `proposals` section in
+`server.yaml` (`crates/hlctrl-mcp/src/policy.rs` `ProposalsSection`); `homelab_propose` is listed to grant
+principals only, the reads to grants (their own grant's proposals) and
+operators (every proposal). None is flagged `requiresUserInteraction`.
+MCP-only: proposals live in the server's state database, which `hlctrl` does
+not reach, so the CLI has no counterpart.
+
+### `homelab_propose`
+
+- **Args:** `steps` (1-16, each `{tool, args}`: `tool` one of
+  `homelab_compose`, `homelab_compose_remove`, `homelab_compose_run`,
+  `homelab_job_start`, `homelab_job_remove`, `homelab_docker_exec`,
+  `homelab_docker_copy_in`; `args` the tool's arguments exactly as for a
+  direct call, its `reason` included, at most 65536 bytes of JSON),
+  `rationale` (1-4000 characters, no control character other than a
+  newline or a tab), `priority` (0-100, higher is more urgent), `evidence`
+  (any JSON, optional, at most 65536 bytes), `dedupe_key` (optional, 1-200
+  bytes of letters, digits and `. _ : / @ = + -`), `source` (optional, 1-128
+  characters, no control character or surrounding whitespace; the grant's
+  label when omitted). Unknown arguments are refused, and every value is
+  checked before any step is captured; nothing is cleaned.
+- **Behavior:** checks `proposal.create` against the global target first.
+  Each step is then *captured*: the server makes the step's call itself, as
+  the calling grant, through the same MCP service and `tools/call` path a
+  client's call takes (tool visibility, the grant's reason and changelog
+  refusals, the tool's own target resolution and authorization, the audit
+  row), in a capture mode that only the server's own dispatch can set: a
+  request's arguments, `_meta` or headers cannot. The call stops at its
+  first approval settle point, before it acts on a node, and leaves what it
+  would have asked: its ops, the target it resolved to (what each
+  authorization admitted) and that request's digest. Only the tools above
+  can be steps: each resolves, authorizes and settles in its handler, so
+  its capture is judged on what it resolved to and never runs. A step is
+  kept only if one op it authorized is one the grant may only propose; a
+  step whose op the grant may call itself is refused (`not_propose_only`).
+  Any refused step refuses the whole proposal and stores nothing. The
+  captured steps are stored in order, with their arguments, resolved target
+  and digest, as one `pending` proposal of the grant (`proposals.rate_cap`
+  proposals per grant per hour). A repeat with the `source` and `dedupe_key`
+  of a pending proposal of the same grant creates nothing: it updates that
+  proposal's rationale, evidence and priority and answers `deduped: true`;
+  its steps are kept (they are what the owner decides on), and
+  `steps_changed` says whether the repeat asked for other ones. Nothing
+  runs until the owner approves.
+- **Returns:** `{ "proposal_id": 12, "state": "pending", "deduped": false,
+  "steps_changed": false }`.
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `proposal.create`),
+  `proposal_step_refused`, `proposal_rate_limited`, `proposal_key_held`,
+  `not_a_grant`, `proposals_unavailable`, `state_unavailable`,
+  `state_store_failed`.
+
+### `homelab_proposal_list`
+
+- **Args:** `source`, `state` (`pending`, `approved`, `executing`, `done`,
+  `failed`, `denied`, `expired`, `superseded`, `resolved`, `interrupted`),
+  `dedupe_key`, `node`, `project` (each optional: only proposals a step of
+  which resolved to that node or project), `limit` (1-200, default 50).
+- **Behavior:** checks `proposal.list` against the global target. A grant
+  is answered its own grant's proposals, an operator every one; most urgent
+  first, oldest first within a priority. The `node` and `project` filters
+  read the stored steps, among the 200 proposals the other filters keep.
+- **Returns:** `{ "count": 1, "proposals": [<proposal>] }`, a proposal being
+  `{ "id", "source", "dedupe_key", "grant_id", "proposer", "rationale",
+  "evidence", "priority", "state", "failed_step", "decided_by", "decided_at",
+  "deny_reason", "result", "created_at", "updated_at", "steps": [{ "idx",
+  "tool", "args", "resolved_target", "digest", "state", "result" }] }`
+  (timestamps RFC 3339 UTC). The rationale, evidence, source, dedupe key,
+  deny reason, results and each step's arguments and resolved target are
+  listed in `untrusted`.
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `proposal.list`),
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
+
+### `homelab_proposal_get`
+
+- **Args:** `id` (the proposal's id).
+- **Behavior:** checks `proposal.read` against the global target. A grant
+  reads only its own grant's proposals: another grant's id is `not_found`,
+  as an unknown one is. An operator reads any.
+- **Returns:** `{ "proposal": <proposal> }` (as in `homelab_proposal_list`).
+- **Errors:** `not_found`, `forbidden_by_grant` (`op` `proposal.read`),
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
 
 ---
 
@@ -10180,7 +10308,7 @@ run`. A row:
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | "allow, captured for a proposal: not run" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -10257,6 +10385,10 @@ run`. A row:
   `secrets_interpolation`, or `capability:host_network` for a `network_mode:
   service:` chain that names no service or loops), whose row then reads the
   same.
+- A grant's proposal step captured by `homelab_propose` (§Proposals) has a
+  row of its own, under the step's tool, with what it authorized and the
+  reason `allow, captured for a proposal: not run` (appended after any other
+  reason): it authorized its target and stopped before acting.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
   each step of a webhook apply (the pull, the server-config and
@@ -10376,6 +10508,9 @@ registered tool has no entry or an entry names no tool.
 | `homelab_approve` | `approval.approve` | global | **no** (operators) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
+| `homelab_propose` | `proposal.create` | global | yes (grant only) |
+| `homelab_proposal_list` | `proposal.list` | global | yes |
+| `homelab_proposal_get` | `proposal.read` | global | yes |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update`, `grant.schema`, `grant.validate` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 

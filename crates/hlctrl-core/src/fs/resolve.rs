@@ -493,6 +493,8 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::ApprovalStale { .. }
         | HlError::ApprovalMismatch { .. }
         | HlError::ApprovalUnavailable { .. }
+        | HlError::ProposeOnly { .. }
+        | HlError::ProposalCaptured
         | HlError::NoMatchingContainers { .. }) => other,
     }
 }

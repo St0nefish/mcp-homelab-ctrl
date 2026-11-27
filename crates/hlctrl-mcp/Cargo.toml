@@ -53,6 +53,9 @@ http-body-util = "0.1"
 # `Buf` of the bytes it counts. Both are already in the tree through axum.
 http-body = "1"
 bytes = "1"
+# `ServiceExt::oneshot`: the proposal dispatcher sends a tool call to the MCP
+# service in-process (`proposals::dispatch`). Already in the tree through axum.
+tower = { version = "0.5", features = ["util"] }
 
 [[test]]
 name = "integration"

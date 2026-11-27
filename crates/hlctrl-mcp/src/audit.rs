@@ -249,7 +249,8 @@ pub struct AuditRecord {
     /// Why the call was refused; for an allowed list that dropped items,
     /// `allow (<n> filtered)`; for an allowed call whose tool then refused
     /// its content or could not scrub its Loki lines, `allow, then refused:
-    /// <refusal>`; otherwise `None`.
+    /// <refusal>`; for a call captured as a proposal step, `allow, captured
+    /// for a proposal: not run` ([`Self::captured`]); otherwise `None`.
     pub reason: Option<String>,
     /// Who approved the call, for a call that ran because someone other
     /// than its principal approved it (an approved proposal's replay: the
@@ -407,6 +408,23 @@ impl AuditRecord {
             target: Some(last.target.clone()),
             reason: refused_reason(&allow).or((filtered > 0).then_some(allow)),
             ..base
+        }
+    }
+
+    /// This row of a call captured as a proposal step: what it authorized
+    /// stays as decided, and the reason says it did not run
+    /// (`allow, captured for a proposal: not run`), so the row never reads
+    /// as an operation that happened.
+    pub fn captured(self) -> Self {
+        const NOTE: &str = "captured for a proposal: not run";
+        let reason = match self.reason {
+            Some(r) => format!("{r}; {NOTE}"),
+            None if self.decision == AuditDecision::Allow => format!("allow, {NOTE}"),
+            None => NOTE.to_string(),
+        };
+        Self {
+            reason: Some(reason),
+            ..self
         }
     }
 }

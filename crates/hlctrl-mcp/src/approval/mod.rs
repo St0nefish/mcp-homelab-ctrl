@@ -69,6 +69,19 @@
 //!   `approval_stale`. An elicitation's retry is the same: its `requestState`
 //!   is the held call's id, taken once for the caller that was asked and only
 //!   for the same tool and arguments ([`crate::HomelabServer::take_answered`]).
+//! - **Proposal capture:** a call in [`ProposalMode::Capture`] (a grant's
+//!   proposal step, dispatched by the server itself, `crate::proposals`)
+//!   asks no one and never acts. Each authorization it makes gathers the
+//!   target it admitted ([`capture_authorized`]); at its *first* settle point
+//!   (`settle_approval`, `require_approval` outside a gathering scope, or the
+//!   top of any `approve_*` gate point, [`crate::HomelabServer::capture_point`])
+//!   what it gathered goes to the sink and the call stops with
+//!   `HlError::ProposalCaptured`, before the tool's mode, the principal or a
+//!   gate is looked at; nothing is authorized or settled after it. Only the
+//!   handler-gated tools of [`PROPOSABLE`] are captured, each of which settles
+//!   before its first node mutation. The digest of a capture is that request's
+//!   ([`ApprovalRequest::digest`]), so a replay must judge it at the same first
+//!   settle point.
 //! - **Audit:** a row per approval asked, approved, declined, expired,
 //!   stale, mismatched, unavailable, let through with no gate
 //!   (`no_gate_available`) or approved upstream (`approved_upstream`, gate
@@ -204,6 +217,9 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_infra_issue_file", Never),
         ("homelab_infra_issue_search", Never),
         ("homelab_report_status", Never),
+        ("homelab_propose", Never),
+        ("homelab_proposal_list", Never),
+        ("homelab_proposal_get", Never),
         ("homelab_grant_create", Always),
         ("homelab_grant_list", Never),
         ("homelab_grant_show", Never),
@@ -490,6 +506,182 @@ impl Unasked {
     }
 }
 
+/// The tools a grant may name as a proposal step (`homelab_propose`). Each
+/// is handler-gated ([`HANDLER_GATED`]), so its call resolves and authorizes
+/// its target inside the handler and settles ([`crate::HomelabServer::settle_approval`],
+/// or one of the `approve_*` gate points) before it acts: a capture stops it
+/// there. Each was checked to reach such a point on every path before its
+/// first node mutation, and `crates/hlctrl-mcp` tests capture each one
+/// against a recording helper and assert nothing mutating was sent. A tool
+/// gated up front in `call_tool` is never proposable: its handler would not
+/// run, so its target would be neither resolved nor authorized.
+pub const PROPOSABLE: &[&str] = &[
+    "homelab_compose",
+    "homelab_compose_remove",
+    "homelab_compose_run",
+    "homelab_job_start",
+    "homelab_job_remove",
+    "homelab_docker_exec",
+    "homelab_docker_copy_in",
+];
+
+/// Whether a grant may name `tool` as a proposal step ([`PROPOSABLE`]).
+pub fn proposable(tool: &str) -> bool {
+    PROPOSABLE.contains(&tool)
+}
+
+/// How a call takes part in a proposal. Set only by this server's own code
+/// (the proposal dispatcher, `crate::proposals::dispatch`), as an extension
+/// of the request's HTTP parts, which nothing a client sends can write: it
+/// is never read from the request's arguments, `_meta` or headers.
+#[derive(Clone, Default)]
+pub enum ProposalMode {
+    /// An ordinary call.
+    #[default]
+    None,
+    /// The call is a proposal step being captured: it resolves and
+    /// authorizes its target as usual, and at its first settle point
+    /// ([`crate::HomelabServer::settle_approval`], or [`crate::HomelabServer::require_approval`]
+    /// outside a gathering scope) it hands what it gathered to the sink and
+    /// stops with [`HlError::ProposalCaptured`], before it acts.
+    Capture(Arc<CaptureSink>),
+    /// The call is step `step_idx` of approved proposal `proposal_id`,
+    /// replayed under the grant that proposed it; `digest` is what the step
+    /// captured. A propose-only op is admitted.
+    // Constructed by the executor of approved proposals, which follows the
+    // tools that capture them; matched already where a mode is judged.
+    #[allow(dead_code)]
+    Replay {
+        proposal_id: i64,
+        step_idx: i64,
+        digest: String,
+    },
+}
+
+impl std::fmt::Debug for ProposalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProposalMode::None => f.write_str("None"),
+            ProposalMode::Capture(_) => f.write_str("Capture"),
+            ProposalMode::Replay {
+                proposal_id,
+                step_idx,
+                ..
+            } => write!(f, "Replay({proposal_id}#{step_idx})"),
+        }
+    }
+}
+
+/// Where a captured call leaves what it would have asked.
+#[derive(Default)]
+pub struct CaptureSink {
+    request: Mutex<Option<ApprovalRequest>>,
+    /// Some op the call authorized resolved to `approval: propose`
+    /// ([`crate::grants::GrantSpec::proposes_only`]).
+    proposed: std::sync::atomic::AtomicBool,
+}
+
+impl CaptureSink {
+    /// What the call would have asked, once it was captured.
+    pub fn request(&self) -> Option<ApprovalRequest> {
+        self.request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether some op of the call resolved to `approval: propose`.
+    pub fn proposed(&self) -> bool {
+        self.proposed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_proposed(&self) {
+        self.proposed.store(true, Ordering::SeqCst);
+    }
+
+    fn store(&self, req: ApprovalRequest) {
+        *self.request.lock().unwrap_or_else(|e| e.into_inner()) = Some(req);
+    }
+}
+
+/// The proposal mode a request was dispatched in: the [`ProposalMode`]
+/// extension of its HTTP parts, which only the proposal dispatcher inserts;
+/// [`ProposalMode::None`] for every request that came over the wire.
+pub fn mode_from_context(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> ProposalMode {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<ProposalMode>())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The proposal mode of the call being served; [`ProposalMode::None`]
+/// outside a call.
+pub fn proposal_mode() -> ProposalMode {
+    CALL.try_with(|c| c.mode.clone()).unwrap_or_default()
+}
+
+/// Whether the call being served is a capture that has already been
+/// captured: nothing may be authorized or settled after that.
+pub fn captured() -> bool {
+    CALL.try_with(|c| c.state().captured).unwrap_or(false)
+}
+
+/// In a capture, gather `op` on `target` (what [`crate::HomelabServer::authorize`]
+/// admitted) into the call's one request, so the captured request names
+/// what the call resolved to. Nothing outside a capture.
+pub(crate) fn capture_authorized(op: &str, target: Value) {
+    let _ = CALL.try_with(|c| {
+        if !matches!(c.mode, ProposalMode::Capture(_)) {
+            return;
+        }
+        c.gather(ApprovalRequest {
+            tool: c.request.name.to_string(),
+            op: op.to_string(),
+            target_label: "Target",
+            target: match target {
+                Value::Object(m) => m,
+                other => {
+                    let mut m = Map::new();
+                    m.insert("targets".to_string(), other);
+                    m
+                }
+            },
+            reasons: Vec::new(),
+        });
+    });
+}
+
+/// The call being served, when it is a capture.
+fn capture_ctx() -> Option<Arc<CallCtx>> {
+    CALL.try_with(Arc::clone)
+        .ok()
+        .filter(|c| matches!(c.mode, ProposalMode::Capture(_)))
+}
+
+/// A capture's settle point: inside a gathering scope the call goes on
+/// gathering (a scope must not act); outside one, what was gathered (the
+/// call's arguments when nothing was) goes to the sink and the call stops
+/// with [`HlError::ProposalCaptured`]. A call already captured stops again.
+fn capture_settle(ctx: &CallCtx) -> Result<(), HlError> {
+    let ProposalMode::Capture(sink) = &ctx.mode else {
+        return Ok(());
+    };
+    let mut st = ctx.state();
+    if st.captured {
+        return Err(HlError::ProposalCaptured);
+    }
+    if ctx.gathering.load(Ordering::SeqCst) > 0 {
+        return Ok(());
+    }
+    let req = st.pending.take().unwrap_or_else(|| {
+        ApprovalRequest::always(&ctx.request.name, ctx.request.arguments.as_ref())
+    });
+    sink.store(req);
+    st.captured = true;
+    Err(HlError::ProposalCaptured)
+}
+
 /// What the call being served gathered and was answered.
 #[derive(Default)]
 struct CallState {
@@ -505,6 +697,9 @@ struct CallState {
     /// The ask a 2026-07-28 call returns in place of its result: its gate
     /// held the call and unwound the handler.
     input_required: Option<InputRequiredResult>,
+    /// A capture's request went to its sink: every later gate point and
+    /// authorization of the call is refused.
+    captured: bool,
 }
 
 /// The call being served, as the gates need it.
@@ -513,6 +708,8 @@ pub struct CallCtx {
     /// The call as received, held by the gate that asks.
     pub request: CallToolRequestParams,
     pub pre_approved: Option<PreApproved>,
+    /// How the call takes part in a proposal ([`ProposalMode`]).
+    pub mode: ProposalMode,
     /// How many gathering scopes ([`deferring`]) are open: a gate point
     /// inside one gathers its reasons instead of asking.
     gathering: AtomicUsize,
@@ -538,6 +735,7 @@ impl CallCtx {
             view,
             request,
             pre_approved,
+            mode: ProposalMode::None,
             gathering: AtomicUsize::new(0),
             state: Mutex::new(CallState::default()),
             #[cfg(test)]
@@ -545,6 +743,18 @@ impl CallCtx {
             #[cfg(test)]
             asked: Mutex::default(),
         }
+    }
+
+    /// This call in proposal mode `mode`.
+    pub fn with_mode(mut self, mode: ProposalMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Whether this call was captured as a proposal step (and so did not
+    /// run).
+    pub fn was_captured(&self) -> bool {
+        self.state().captured
     }
 
     /// Test hook: the human answers the asks of this call with `answers`.
@@ -826,6 +1036,12 @@ impl crate::HomelabServer {
         principal: &Principal,
         req: ApprovalRequest,
     ) -> Result<(), HlError> {
+        // A capture gathers whoever the caller is, and stops at the first
+        // settle: before the mode, the principal or a gate is looked at.
+        if let Some(ctx) = capture_ctx() {
+            ctx.gather(req);
+            return capture_settle(&ctx);
+        }
         // Tenants never prompt.
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
@@ -885,6 +1101,9 @@ impl crate::HomelabServer {
     /// scope is still open: where a call settles before it acts. Nothing
     /// to ask outside a call or for a grant.
     pub(crate) async fn settle_approval(&self, principal: &Principal) -> Result<(), HlError> {
+        if let Some(ctx) = capture_ctx() {
+            return capture_settle(&ctx);
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -895,6 +1114,16 @@ impl crate::HomelabServer {
             return Ok(());
         }
         self.ask_gathered(principal, &ctx).await
+    }
+
+    /// In a capture, a settle point ([`capture_settle`]): `Some` with what
+    /// the gate point returns at once instead of judging anything. Every
+    /// gate point that would let a grant (or a `never` mode) through without
+    /// calling [`Self::require_approval`] calls this first, so a capture
+    /// stops there whatever the caller and the policy. `None` outside a
+    /// capture.
+    pub(crate) fn capture_point(&self) -> Option<Result<(), HlError>> {
+        capture_ctx().map(|ctx| capture_settle(&ctx))
     }
 
     /// `fut` run gathering ([`deferring`]), then settled: a target
@@ -1233,6 +1462,9 @@ impl crate::HomelabServer {
         argv: &[String],
     ) -> Result<(), HlError> {
         const TOOL: &str = "homelab_docker_exec";
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1305,6 +1537,9 @@ impl crate::HomelabServer {
         req: &hlctrl_core::node_ops::CopyInRequest,
     ) -> Result<(), HlError> {
         const TOOL: &str = "homelab_docker_copy_in";
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1553,6 +1788,9 @@ impl crate::HomelabServer {
         target: Value,
         what: String,
     ) -> Result<(), HlError> {
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1602,6 +1840,9 @@ impl crate::HomelabServer {
         node: &str,
         paths: Vec<String>,
     ) -> Result<(), HlError> {
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1657,6 +1898,9 @@ impl crate::HomelabServer {
         path: &str,
         attrs: Map<String, Value>,
     ) -> Result<(), HlError> {
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1696,6 +1940,9 @@ impl crate::HomelabServer {
         key: Option<&str>,
     ) -> Result<(), HlError> {
         const TOOL: &str = "homelab_secret_delete";
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1746,6 +1993,9 @@ impl crate::HomelabServer {
         mountpoint: Option<&str>,
         props: Vec<String>,
     ) -> Result<(), HlError> {
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) || props.is_empty() {
             return Ok(());
         }
@@ -1791,6 +2041,9 @@ impl crate::HomelabServer {
         node: &str,
         dataset: &str,
     ) -> Result<(), HlError> {
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }
@@ -1843,6 +2096,9 @@ impl crate::HomelabServer {
         changes: &[hlctrl_priv::proto::docker_ops::BaselineChange],
     ) -> Result<(), HlError> {
         use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem};
+        if let Some(r) = self.capture_point() {
+            return r;
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(());
         }

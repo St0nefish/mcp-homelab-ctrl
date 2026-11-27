@@ -8652,6 +8652,62 @@ impl HomelabServer {
         settle(self.report_status(p).await)
     }
 
+    // ---- proposals (server.yaml `proposals`; see proposals/tools.rs) ----
+
+    #[tool(
+        name = "homelab_propose",
+        description = "Propose calls for the owner to approve: an ordered list of steps \
+                       (1-16), each {tool, args} exactly as the direct call (with its reason), \
+                       with one rationale (1-4000 characters), a priority 0-100 and optional \
+                       evidence (JSON). Each step must be an op this grant may only propose \
+                       (`approval: propose`) and is resolved and authorized now, without \
+                       running: a step out of scope, invalid or not proposable refuses the \
+                       whole proposal. Steps may use homelab_compose, homelab_compose_remove, \
+                       homelab_compose_run, homelab_job_start, homelab_job_remove, \
+                       homelab_docker_exec and homelab_docker_copy_in. A dedupe_key (with \
+                       source, the grant's label by default) that matches a pending proposal \
+                       updates its rationale, evidence and priority instead (deduped; its \
+                       steps are kept, steps_changed says whether these differ). Returns \
+                       proposal_id, state, deduped and steps_changed. Nothing runs until the \
+                       owner approves; read the outcome with homelab_proposal_get."
+    )]
+    async fn homelab_propose(
+        &self,
+        Parameters(p): Parameters<proposals::tools::ProposeParams>,
+    ) -> Json<ToolOutput> {
+        settle(self.propose(p).await)
+    }
+
+    #[tool(
+        name = "homelab_proposal_list",
+        description = "List proposals, most urgent first and oldest first within a priority, \
+                       each with its steps, state and outcome: a grant sees its own grant's \
+                       proposals, an operator every one. Filters: source, state (pending, \
+                       approved, executing, done, failed, denied, expired, superseded, \
+                       resolved, interrupted), dedupe_key, node and project (a step resolved \
+                       to it); limit 1-200 (default 50). Check here before proposing the same \
+                       thing again. Read-only."
+    )]
+    async fn homelab_proposal_list(
+        &self,
+        Parameters(p): Parameters<proposals::tools::ProposalListParams>,
+    ) -> Json<ToolOutput> {
+        settle(self.proposal_list(p).await)
+    }
+
+    #[tool(
+        name = "homelab_proposal_get",
+        description = "One proposal by id, with every step (tool, args, the target it \
+                       resolved to, its state and result), its state, who decided and any \
+                       deny reason. A grant reads only its own grant's proposals. Read-only."
+    )]
+    async fn homelab_proposal_get(
+        &self,
+        Parameters(p): Parameters<proposals::tools::ProposalGetParams>,
+    ) -> Json<ToolOutput> {
+        settle(self.proposal_get(p).await)
+    }
+
     // ---- administration (OAuth operators only; see admin.rs) ----
 
     #[tool(
@@ -9137,6 +9193,9 @@ impl HomelabServer {
         if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
             return Err("the state directory is not configured");
         }
+        if proposals::tools::TOOLS.contains(&tool) && !self.proposals_enabled() {
+            return Err("proposals are not enabled (server.yaml `proposals`)");
+        }
         if entry.is_some_and(|e| e.admin) && !principal.is_oauth_operator() {
             return Err(principal::ADMIN_REFUSAL);
         }
@@ -9455,7 +9514,35 @@ impl rmcp::ServerHandler for HomelabServer {
         let progress = progress::from_context(&context, &tool);
         let mut completion = CallCompletion::start(&tool);
         let cancel = context.ct.clone();
-        let call_ctx = Arc::new(approval::CallCtx::new(view, request.clone(), pre_approved));
+        // A proposal step (captured, or replayed once approved) is a grant's
+        // call of a proposable tool, which resolves, authorizes and settles in
+        // its handler; anything else is refused before it runs.
+        let mode = approval::mode_from_context(&context);
+        if !matches!(mode, approval::ProposalMode::None)
+            && !(matches!(principal, Principal::Grant(_)) && approval::proposable(&tool))
+        {
+            completion.finish(false, cancel.is_cancelled());
+            if let Some(audit) = &audit {
+                audit
+                    .record(audit::AuditRecord::refused(
+                        &principal,
+                        &tool,
+                        "not a proposable tool: the proposal step did not run",
+                    ))
+                    .await;
+            }
+            return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(Json(
+                ToolOutput::err(&HlError::InvalidInput {
+                    message: format!(
+                        "{tool} cannot be a proposal step; call it directly, or propose one of: \
+                         {}",
+                        approval::PROPOSABLE.join(", ")
+                    ),
+                }),
+            ));
+        }
+        let call_ctx =
+            Arc::new(approval::CallCtx::new(view, request.clone(), pre_approved).with_mode(mode));
         // An `always` tool asks before it runs, whatever it would resolve to.
         if !approval::HANDLER_GATED.contains(&tool.as_str()) {
             let mut req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
@@ -9564,9 +9651,15 @@ impl rmcp::ServerHandler for HomelabServer {
             audit::note_answer(&mut notes, answer);
         }
         if let Some(audit) = &audit {
-            audit
-                .record(audit::AuditRecord::for_call(&principal, &tool, &notes))
-                .await;
+            let row = audit::AuditRecord::for_call(&principal, &tool, &notes);
+            // A captured proposal step authorized its target and stopped:
+            // its row must not read as a call that ran.
+            let row = if call_ctx.was_captured() {
+                row.captured()
+            } else {
+                row
+            };
+            audit.record(row).await;
         }
         result
     }
@@ -31038,6 +31131,15 @@ nodes:
             ops::TOOL_OPS.iter().filter(|e| e.grant_only).count()
         }
 
+        /// The proposal tools an operator would be listed, hidden by the test
+        /// servers, which configure no `proposals` section.
+        fn proposal_tool_count() -> usize {
+            proposals::tools::TOOLS
+                .iter()
+                .filter(|t| ops::for_tool(t).is_some_and(|e| !e.grant_only))
+                .count()
+        }
+
         #[tokio::test]
         async fn the_mcp_service_filters_tools_and_gates_calls_per_principal() {
             let (_d, server, h) = server_with(vec![
@@ -31069,6 +31171,7 @@ nodes:
                     - admin_tool_count()
                     - grant_only_tool_count()
                     - infra_tool_count()
+                    - proposal_tool_count()
                     - 1
             );
             assert!(!all.iter().any(|t| t == approval::APPROVE_TOOL));
@@ -31457,6 +31560,11 @@ nodes:
                 "homelab_infra_issue_file",
                 "homelab_infra_issue_search",
                 "homelab_report_status",
+                // A proposal changes nothing on a node; each step is a call
+                // that carries its own reason, refused without one.
+                "homelab_propose",
+                "homelab_proposal_list",
+                "homelab_proposal_get",
             ];
             let router = HomelabServer::tool_router();
             let g = grant(json!({"allow": [{"ops": ["compose.restart"],
@@ -31670,6 +31778,7 @@ nodes:
                     HomelabServer::tool_router().list_all().len()
                         - infra_tool_count()
                         - grant_only_tool_count()
+                        - proposal_tool_count()
                         - 1 // homelab_approve: no approve_tool gate in a stateless session
                 );
                 let names = tool_names(&listed);
@@ -32963,6 +33072,11 @@ nodes:
                 "homelab_infra_issue_file" => json!({"title": "t", "body": "b"}),
                 "homelab_infra_issue_search" => json!({"query": "q"}),
                 "homelab_report_status" => json!({"status": "done", "message": "m"}),
+                "homelab_propose" => json!({"steps": [{"tool": "homelab_compose",
+                    "args": {"service": "jellyfin", "operation": "restart", "reason": "r"}}],
+                    "rationale": "r", "priority": 1}),
+                "homelab_proposal_list" => json!({}),
+                "homelab_proposal_get" => json!({"id": 1}),
                 "homelab_usage" => json!({}),
                 other => panic!("no deny-all arguments for {other}: add them"),
             }
@@ -33037,6 +33151,9 @@ nodes:
                 "homelab_infra_issue_file" => server.homelab_infra_issue_file(p(args)).await,
                 "homelab_infra_issue_search" => server.homelab_infra_issue_search(p(args)).await,
                 "homelab_report_status" => server.homelab_report_status(p(args)).await,
+                "homelab_propose" => server.homelab_propose(p(args)).await,
+                "homelab_proposal_list" => server.homelab_proposal_list(p(args)).await,
+                "homelab_proposal_get" => server.homelab_proposal_get(p(args)).await,
                 "homelab_usage" => server.homelab_usage(p(args)).await,
                 other => panic!("no invoker for {other}: add it"),
             };
@@ -38611,6 +38728,7 @@ nodes:
     mod explore_edge;
     mod file_write_edge;
     mod lifecycle_edge;
+    mod proposals_edge;
     mod service_edge;
 
     /// The MCP protocol revisions the server serves

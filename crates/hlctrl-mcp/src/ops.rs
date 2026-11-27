@@ -253,6 +253,14 @@ const fn every_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOp
     }
 }
 
+/// `e`, served only with the state directory ([`ToolOps::needs_store`]).
+const fn stored(e: ToolOps) -> ToolOps {
+    ToolOps {
+        needs_store: true,
+        ..e
+    }
+}
+
 /// `e`, whose ops a `node` rule may not list.
 const fn no_node_rule(e: ToolOps) -> ToolOps {
     ToolOps {
@@ -757,6 +765,22 @@ pub const TOOL_OPS: &[ToolOps] = &[
     infra("homelab_infra_issue_search", &["issue.infra_search"]),
     // The calling grant's own status report: grant principals only.
     own_grant("homelab_report_status", &[crate::grant_report::REPORT_OP]),
+    // Proposals (server.yaml `proposals`): a grant proposes on its own grant;
+    // the reads serve a grant its own grant's proposals and an operator every
+    // one.
+    own_grant("homelab_propose", &[crate::proposals::tools::PROPOSE_OP]),
+    stored(entry(
+        "homelab_proposal_list",
+        &[crate::proposals::tools::LIST_OP],
+        Global,
+        true,
+    )),
+    stored(entry(
+        "homelab_proposal_get",
+        &[crate::proposals::tools::READ_OP],
+        Global,
+        true,
+    )),
     // Administration: OAuth operator principals only.
     admin("homelab_grant_create", &["grant.create"]),
     admin("homelab_grant_list", &["grant.list"]),
@@ -1602,7 +1626,7 @@ mod tests {
             .filter(|e| e.grant_only)
             .map(|e| e.tool)
             .collect();
-        assert_eq!(grant_only, ["homelab_report_status"]);
+        assert_eq!(grant_only, ["homelab_report_status", "homelab_propose"]);
         for e in TOOL_OPS {
             if e.grant_only {
                 assert!(e.grantable && !e.is_admin() && e.needs_store, "{}", e.tool);

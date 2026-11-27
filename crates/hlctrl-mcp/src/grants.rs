@@ -1379,6 +1379,36 @@ impl GrantSpec {
         if listed { false } else { base }
     }
 
+    /// Whether the grant may only propose `op` of `tool` on `target`
+    /// ([`Approval::Propose`]), never call it. Each rule that lists `op` and
+    /// covers `target` (every rule listing `op` when `target` is `None`: a
+    /// list tool, which has no one target) resolves, in order, to its entry
+    /// for the op, its entry for the tool, then the grant-level entry for
+    /// the tool; the op is propose-only when any of them resolves to
+    /// `propose`: where covering rules disagree, the stricter wins, as it
+    /// does for the flag ([`Self::advertises_approval`]). With no such rule
+    /// (an every-grant op), the grant-level entry decides. `tool` is `None`
+    /// outside a tool call, when only the rules' op entries apply.
+    pub fn proposes_only(&self, op: &str, tool: Option<&str>, target: Option<&OpTarget>) -> bool {
+        let spec_level = tool.and_then(|t| self.approval(t));
+        let mut covering = self
+            .rules_for(op)
+            .filter(|r| target.is_none_or(|t| r.target.covers(t)))
+            .peekable();
+        if covering.peek().is_none() {
+            return spec_level == Some(Approval::Propose);
+        }
+        covering.any(|r| {
+            let resolved = r
+                .approval
+                .get(op)
+                .or_else(|| tool.and_then(|t| r.approval.get(t)))
+                .copied()
+                .or(spec_level);
+            resolved == Some(Approval::Propose)
+        })
+    }
+
     /// Whether some rule lists `op` and can take effect for it, whatever its
     /// target ([`Self::rules_for`]).
     pub fn has_op(&self, op: &str) -> bool {
