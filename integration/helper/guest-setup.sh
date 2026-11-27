@@ -188,6 +188,29 @@ project web 'services:
 '
 install -d -o root -g root -m 0755 /testpool/hl/apps/web/data
 
+# compose.drift (#417): a service with an env_file, one with a `type: image` volume
+# and a plain one. The test brings it up and drift must call each container current.
+project drifty 'services:
+  plain:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+  envf:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./app.env
+  imgvol:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - type: image
+        source: alpine:3.21
+        target: /probe
+        image:
+          subpath: bin
+'
+printf 'DRIFTY=1\n' >/testpool/hl/apps/drifty/app.env
+chmod 0644 /testpool/hl/apps/drifty/app.env
+
 # A project whose secrets/ the secret ops write into, and the lock tests lock.
 project db 'services:
   db:

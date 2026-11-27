@@ -24,7 +24,9 @@ use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::zfs::ZfsManager;
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
-use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
+use hlctrl_core::priv_client::proto::docker_ops::{
+    ComposeDrift, ComposePs, ComposeRun, DockerContainerDetail, DriftStatus,
+};
 use hlctrl_core::priv_client::proto::fs_ops::{
     DirCreate, DirList, FileRemove, SecretCopy, SecretDelete, SecretEnvKeys, SecretGenerate,
     SecretKind, SecretList, SecretSet,
@@ -513,6 +515,60 @@ async fn helper_compose_up_down() {
         String::from_utf8_lossy(&sink.err)
     );
     assert_eq!(compose_containers("web").trim(), "");
+}
+
+/// `compose.drift` right after `compose.run up` on project `drifty`: a plain
+/// service, one with an `env_file` and one with a `type: image` volume are
+/// each `current` (#417). The project is taken down after.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_drift_is_current_after_up() {
+    let client = helper::client();
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<ComposeRun>(
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "drifty", "verb": "up"}),
+            ),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect("compose.run up");
+    let up_stderr = String::from_utf8_lossy(&sink.err).into_owned();
+    // Drift is read and the project taken down before anything is asserted,
+    // so a failed `up` leaves no container behind.
+    let drift = call::<ComposeDrift>(&client, json!({"project": "drifty"})).await;
+    let mut sink = StreamBuffers::default();
+    client
+        .call_streaming::<ComposeRun>(
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "drifty", "verb": "down"}),
+            ),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect("compose.run down");
+    assert_eq!(r.exit_code, 0, "up stderr: {up_stderr}");
+    let drift = drift.expect("compose.drift");
+    let mut services: Vec<&str> = drift
+        .containers
+        .iter()
+        .map(|c| c.service.as_str())
+        .collect();
+    services.sort_unstable();
+    assert_eq!(services, ["envf", "imgvol", "plain"], "{drift:?}");
+    assert!(
+        drift
+            .containers
+            .iter()
+            .all(|c| c.status == DriftStatus::Current),
+        "{drift:?}"
+    );
+    assert!(drift.not_created.is_empty(), "{drift:?}");
 }
 
 /// ZFS through the helper: create with ids, mode and a property; snapshot,

@@ -583,7 +583,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   there leads. It returns only the lines that name a requested path or address, scrubbed;
   the floor's and the path policy's read refusals (the helper's own credentials among them)
   keep a file unread. No privilege beyond root's read.
-- `compose.drift` runs `docker compose config --hash` and `docker ps` as the other compose
+- `compose.drift` runs `docker compose config --services`, `config --hash <service>` (one call
+  per service) and `docker ps` as the other compose
   reads do; `secret.dir_ensure` creates a project's `secrets/` as `secret.set` does before
   its first write.
 - `docker.network_remove` is `docker network rm -- <id>` of a network the helper resolved
@@ -598,7 +599,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
 - `docker.container_remove` is `docker rm -- <id>` of a container the helper resolved from
   `docker ps -a`, under the labelled project's lock, and with `stop` also `docker stop -t 10
   -- <id>` of that same id first; the orphan check runs `docker compose config --profiles`
-  and `config --hash *` as the other compose reads do, and the job check one `docker inspect`.
+  and `config --hash <service>` as the other compose reads do, and the job check one `docker inspect`.
   All are root's docker, nothing beyond that privilege. It removes a container docker itself
   lists, never forces one, and never removes a volume.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
