@@ -192,6 +192,8 @@
 //!   rate_cap: 20
 //!   callback_allowlist:
 //!     - https://courier.example.org/hooks/
+//!   callbacks:
+//!     courier: https://courier.example.org/hooks/triage
 //! ```
 //!
 //! Without the section, proposals are off and their tools are not offered;
@@ -214,7 +216,20 @@
 //! - `rate_cap` (default `20`, 1 to 1000): the most proposals one grant may
 //!   create in an hour.
 //! - `callback_allowlist`: `http` or `https` URL prefixes a proposal's
-//!   outcome may be posted to.
+//!   outcome may be posted to. A prefix carries no credentials, query or
+//!   fragment.
+//! - `callbacks`: source name to the URL the outcome of that source's
+//!   proposals is posted to, signed (`proposals/notify.rs`). It is set here
+//!   and nowhere else: a grant does not carry one. Each URL must be an
+//!   `http` or `https` URL with a host and no credentials or fragment, and
+//!   must lie under an allowlist prefix: the same scheme, host and port,
+//!   and a path that begins with the prefix's path segments (a whole
+//!   segment, so `https://a.example/hooks/` admits `https://a.example/hooks/x`
+//!   but not `https://a.example/hooks-evil/` or `https://a.example.evil.com/`),
+//!   with no `.`, `..`, encoded slash or backslash in it. The same check
+//!   runs again at each send, so a reload that narrows the allowlist stops
+//!   a callback. It is checked when the file is read
+//!   ([`ProposalsSection::callback_url`]).
 //!
 //! The three durations are `<n>s`, `<n>m`, `<n>h` or `<n>d`, from 30 seconds
 //! to 90 days. They are not [`crate::approval::config::ApprovalTtl`]s, whose
@@ -479,6 +494,10 @@ pub struct ProposalsSection {
     /// URL prefixes a proposal's outcome may be posted to.
     #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     pub callback_allowlist: Vec<String>,
+    /// Source name to the URL its proposals' outcomes are posted to; each
+    /// must lie under a `callback_allowlist` prefix.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    pub callbacks: std::collections::BTreeMap<String, String>,
 }
 
 /// The most `rate_cap` may be.
@@ -495,15 +514,78 @@ impl Default for ProposalsSection {
             flap_window: ProposalDuration::from_secs(15 * 60),
             rate_cap: 20,
             callback_allowlist: Vec::new(),
+            callbacks: std::collections::BTreeMap::new(),
         }
     }
 }
 
+/// Whether `url` lies under `prefix`: the same scheme, host and port, and
+/// the prefix's path segments as the first segments of the URL's path. Both
+/// are parsed URLs, so the host is compared as the client will connect to
+/// it (lowercased, IDNA, IP literals normalized) and `..` segments are
+/// already resolved.
+fn under_prefix(url: &reqwest::Url, prefix: &reqwest::Url) -> bool {
+    fn segments(u: &reqwest::Url) -> Vec<&str> {
+        let mut s: Vec<&str> = u.path_segments().map(Iterator::collect).unwrap_or_default();
+        while s.last() == Some(&"") {
+            s.pop();
+        }
+        s
+    }
+    url.scheme() == prefix.scheme()
+        && url.host_str().is_some()
+        && url.host_str() == prefix.host_str()
+        && url.port_or_known_default() == prefix.port_or_known_default()
+        && segments(url).starts_with(&segments(prefix))
+}
+
 impl ProposalsSection {
+    /// The URL a proposal of `source` is posted to: `Ok(None)` when no
+    /// callback is configured for it, the parsed URL when it is valid and
+    /// allowed, and the reason when it is not. The one place a callback URL
+    /// is judged: [`Self::checked`] runs it for every entry when the file is
+    /// read, and the sender runs it again before each send, on the policy
+    /// then in force.
+    pub fn callback_url(&self, source: &str) -> Result<Option<reqwest::Url>, String> {
+        let Some(raw) = self.callbacks.get(source) else {
+            return Ok(None);
+        };
+        let bad = |why: &str| format!("proposals.callbacks[{source}] {raw:?}: {why}");
+        crate::grant_report::ReportLink::parse(raw)?;
+        // Fail closed on what a URL parser would normalize away or read
+        // differently from a person: a backslash or an encoded dot, slash or
+        // backslash in the path is refused, not resolved.
+        let lower = raw.to_ascii_lowercase();
+        if raw.contains('\\')
+            || lower.contains("%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
+            return Err(bad(
+                "a path must not hold a backslash or an encoded dot or slash",
+            ));
+        }
+        let url = reqwest::Url::parse(raw).map_err(|e| bad(&e.to_string()))?;
+        if url.fragment().is_some() {
+            return Err(bad("must not carry a fragment"));
+        }
+        let allowed = self
+            .callback_allowlist
+            .iter()
+            .filter_map(|p| reqwest::Url::parse(p).ok())
+            .any(|p| under_prefix(&url, &p));
+        if !allowed {
+            return Err(bad("is not under any proposals.callback_allowlist prefix"));
+        }
+        Ok(Some(url))
+    }
+
     /// The section, or why it is refused: a `public_base_url` or
     /// `callback_allowlist` entry that is not an `http` or `https` URL with a
     /// host and no credentials (a `public_base_url` also no query or
-    /// fragment), or a `rate_cap` outside 1 to 1000.
+    /// fragment, and an allowlist entry neither), a `callbacks` entry that is
+    /// not a valid URL under an allowlist prefix ([`Self::callback_url`]), or
+    /// a `rate_cap` outside 1 to 1000.
     pub fn checked(self) -> Result<Self, String> {
         if let Some(url) = &self.public_base_url {
             let parsed = http_url("proposals.public_base_url", url)?;
@@ -514,7 +596,17 @@ impl ProposalsSection {
             }
         }
         for prefix in &self.callback_allowlist {
-            http_url("proposals.callback_allowlist", prefix)?;
+            let parsed = http_url("proposals.callback_allowlist", prefix)?;
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(format!(
+                    "proposals.callback_allowlist {prefix:?} must not carry a query or fragment"
+                ));
+            }
+        }
+        for source in self.callbacks.keys() {
+            crate::proposals::tools::Source::parse(source)
+                .map_err(|why| format!("proposals.callbacks key {source:?}: {why}"))?;
+            self.callback_url(source)?;
         }
         if !(1..=MAX_PROPOSAL_RATE_CAP).contains(&self.rate_cap) {
             return Err(format!(
@@ -1298,6 +1390,15 @@ impl PolicyConfig {
         self.proposals.as_ref()
     }
 
+    /// This policy with `section` as its `proposals` section, not run
+    /// through [`ProposalsSection::checked`]: what a test uses to stand for a
+    /// policy whose section the send-time checks must still judge.
+    #[cfg(test)]
+    pub fn with_proposals_unchecked(mut self, section: ProposalsSection) -> Self {
+        self.proposals = Some(section);
+        self
+    }
+
     /// The `approval` section ([`crate::approval`]).
     pub fn approval(&self) -> &ApprovalSection {
         &self.approval
@@ -1899,6 +2000,154 @@ mod tests {
         assert!(
             matches!(e, PolicyError::Parse(ParseCause::Proposals(_))),
             "{e:?}"
+        );
+    }
+
+    /// A section with `allow` as its prefixes and `url` as the callback of
+    /// source `s`.
+    fn callback_section(allow: &[&str], url: &str) -> ProposalsSection {
+        ProposalsSection {
+            callback_allowlist: allow.iter().map(|s| s.to_string()).collect(),
+            callbacks: [("s".to_string(), url.to_string())].into(),
+            ..ProposalsSection::default()
+        }
+    }
+
+    /// The callback URL of source `s`, or why it is refused.
+    fn callback_ok(allow: &[&str], url: &str) -> Result<(), String> {
+        callback_section(allow, url)
+            .callback_url("s")
+            .map(|u| assert!(u.is_some()))
+    }
+
+    #[test]
+    fn a_callback_url_must_lie_under_an_allowlist_prefix() {
+        let allow = ["https://good.example/hooks/", "http://10.0.0.5:8080"];
+        for ok in [
+            "https://good.example/hooks/triage",
+            "https://good.example/hooks/",
+            "https://good.example/hooks",
+            "https://GOOD.example/hooks/a/b?x=1",
+            "https://good.example:443/hooks/a",
+            "http://10.0.0.5:8080/anything/at/all",
+        ] {
+            assert_eq!(callback_ok(&allow, ok), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            // The userinfo trick: the host is what follows the `@`.
+            ("https://good.example@evil.com/hooks/a", "user name"),
+            ("https://good.example:pw@good.example/hooks/a", "user name"),
+            // A longer host that merely starts with the allowed one.
+            ("https://good.example.evil.com/hooks/a", "allowlist"),
+            ("https://evil.com/good.example/hooks/a", "allowlist"),
+            ("https://notgood.example/hooks/a", "allowlist"),
+            // The port, the scheme, and the default port of the other one.
+            ("https://good.example:8443/hooks/a", "allowlist"),
+            ("http://good.example/hooks/a", "allowlist"),
+            ("http://10.0.0.5/x", "allowlist"),
+            ("https://10.0.0.5:8080/x", "allowlist"),
+            // Path prefixes stop at a segment.
+            ("https://good.example/hooks-evil/a", "allowlist"),
+            ("https://good.example/hooksevil", "allowlist"),
+            ("https://good.example/", "allowlist"),
+            ("https://good.example/other/hooks/a", "allowlist"),
+            // Dot segments, in the open and encoded.
+            ("https://good.example/hooks/../admin", "allowlist"),
+            ("https://good.example/hooks/%2e%2e/admin", "encoded"),
+            ("https://good.example/hooks/%2E%2E/admin", "encoded"),
+            ("https://good.example/hooks%2f..%2fadmin", "encoded"),
+            ("https://good.example/hooks/a%5cb", "encoded"),
+            ("https://good.example\\@evil.com/hooks/a", "encoded"),
+            ("https://good.example/hooks/a#frag", "fragment"),
+            // An IP literal that is not listed, in its other spellings.
+            ("http://127.0.0.1:8080/x", "allowlist"),
+            ("http://[::1]:8080/x", "allowlist"),
+            ("http://2130706433:8080/x", "allowlist"),
+            ("http://0x7f.1:8080/x", "allowlist"),
+            // Not a URL a callback may use.
+            ("file:///etc/passwd", "http or https"),
+            ("ftp://good.example/hooks/a", "http or https"),
+            ("https://good.example/hooks/a b", "whitespace"),
+            ("", "bytes"),
+        ] {
+            let e = callback_ok(&allow, bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        // No allowlist, no callback.
+        assert!(callback_ok(&[], "https://good.example/hooks/a").is_err());
+        // An IP-literal prefix admits only that IP.
+        assert_eq!(
+            callback_ok(&["http://10.0.0.5:8080/"], "http://10.0.0.5:8080/x"),
+            Ok(())
+        );
+        assert!(callback_ok(&["http://10.0.0.5:8080/"], "http://10.0.0.50:8080/x").is_err());
+        // A source with no entry has no callback.
+        assert_eq!(
+            callback_section(&allow, "https://good.example/hooks/a").callback_url("other"),
+            Ok(None)
+        );
+    }
+
+    /// `callbacks` is read from `server.yaml` only and judged when the file is
+    /// read: a URL the allowlist does not admit refuses the whole file.
+    #[test]
+    fn callbacks_are_validated_at_load() {
+        let ok = PolicyConfig::from_yaml(
+            "proposals:\n  callback_allowlist: ['https://courier.example.org/hooks/']\n  \
+             callbacks:\n    courier: https://courier.example.org/hooks/triage\n    \
+             'agent two': https://courier.example.org/hooks/two\n",
+        )
+        .unwrap();
+        let p = ok.proposals().unwrap();
+        assert_eq!(p.callbacks.len(), 2);
+        assert!(p.callback_url("courier").unwrap().is_some());
+        assert!(p.callback_url("agent two").unwrap().is_some());
+        let bare = PolicyConfig::from_yaml("proposals:\n  callbacks:\n").unwrap();
+        assert!(bare.proposals().unwrap().callbacks.is_empty());
+
+        for (bad, says) in [
+            (
+                "proposals:\n  callbacks:\n    s: https://courier.example.org/hooks/x\n",
+                "callback_allowlist prefix",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://courier.example.org/hooks/']\n  \
+                 callbacks:\n    s: https://courier.example.org.evil.com/hooks/x\n",
+                "callback_allowlist prefix",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  \
+                 callbacks:\n    s: https://u:p@h.example/x\n",
+                "user name or password",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  \
+                 callbacks:\n    ' s': https://h.example/x\n",
+                "leading or trailing whitespace",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/?q=1']\n",
+                "query or fragment",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  callbacks:\n    s: 7\n",
+                "",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  callbacks: [a]\n",
+                "",
+            ),
+        ] {
+            let e = PolicyConfig::from_yaml(bad).unwrap_err();
+            assert!(matches!(e, PolicyError::Parse(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(says), "{bad:?}: {e}");
+        }
+        // `enabled: false` does not skip the check.
+        assert!(
+            PolicyConfig::from_yaml(
+                "proposals:\n  enabled: false\n  callbacks:\n    s: https://x.example/y\n"
+            )
+            .is_err()
         );
     }
 

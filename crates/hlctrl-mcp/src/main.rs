@@ -10534,6 +10534,47 @@ fn secret_or_fetched(
     }
 }
 
+/// Build the proposal notifier from its two optional secrets
+/// (`proposals::notify`) and make it the server's proposal events. A channel
+/// whose secret is absent is off, said once here; a value that cannot be used
+/// stops the server, naming its variable and never the value. Without a state
+/// directory there are no proposals and nothing is built.
+fn wire_proposal_notices(
+    server: &mut HomelabServer,
+    fetched: &startup_secrets::Fetched,
+) -> anyhow::Result<()> {
+    use proposals::notify::{CALLBACK_SECRET_VAR, MATRIX_URL_VAR, ProposalNotifier};
+    let Some(store) = server.proposal_store() else {
+        return Ok(());
+    };
+    let matrix = secret_or_fetched(fetched, MATRIX_URL_VAR)?;
+    let secret = secret_or_fetched(fetched, CALLBACK_SECRET_VAR)?;
+    let notifier = ProposalNotifier::new(server.policy.clone(), store, matrix, secret)
+        .context("invalid proposal notification configuration")?;
+    if !notifier.matrix_enabled() {
+        info!("proposal Matrix notices are off: {MATRIX_URL_VAR} is not set");
+    }
+    if !notifier.callback_enabled() {
+        let configured = server
+            .policy
+            .current()
+            .proposals()
+            .is_some_and(|p| !p.callbacks.is_empty());
+        if configured {
+            warn!(
+                "proposal callbacks are off although proposals.callbacks is set: \
+                 {CALLBACK_SECRET_VAR} is not set"
+            );
+        } else {
+            info!("proposal callbacks are off: {CALLBACK_SECRET_VAR} is not set");
+        }
+    }
+    if notifier.matrix_enabled() || notifier.callback_enabled() {
+        server.proposal_events = Arc::new(notifier);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The clone
 // ---------------------------------------------------------------------------
@@ -11059,12 +11100,16 @@ async fn main() -> anyhow::Result<()> {
         infra_issues,
     )?;
     let loki = authz::LiveLoki::new(Arc::clone(&server.cfg), loki_token);
-    let server = server
+    let mut server = server
         .with_loki(loki)
         .with_wiki(wiki)
         .with_descriptions(descriptions)
         .with_audit(audit_log)
         .with_state_auth(state_auth);
+    // Proposal notices (Matrix, signed callback) go out through the events
+    // the executor and the propose tool report to, so they are set before the
+    // executor below is built.
+    wire_proposal_notices(&mut server, &fetched)?;
     // Proposals: a replay the last process left running is interrupted, never
     // resumed; pending proposals expire past `pending_ttl` (the sweep reads
     // the `proposals` section on every round, so a reload turns it on or off).

@@ -4612,6 +4612,94 @@ row, a refusal before the tool ran included: the grant's principal and
 step's row reads `allow, then stale: the
 approved proposal step did not run`.
 
+### Notifying and calling back
+
+The server reports proposal events to the outside from
+`crates/hlctrl-mcp/src/proposals/notify.rs`, on two optional channels. Each
+is off until its secret is configured (the secrets accept `_FILE` and
+`_OP_REF` like the other startup secrets); a channel that is off is logged
+once at startup. Nothing here is an MCP tool: it is outbound only, for the
+owner (Matrix) and for the agent system that proposed (the callback), and it
+applies to every proposal whichever grant made it.
+
+**Delivery is best effort and not durable.** Each notice is sent from its own
+task, so a slow or dead receiver never delays a tool call, a decision or a
+run. A failure that may pass (network error, timeout, `429`, `5xx`) is retried
+up to three tries in all, waiting 1 s then 2 s; any other failure is final.
+After the last one the server logs a single warning (the proposal id, the
+channel and a coarse kind such as `timeout`, `connect` or `status 502`; never
+a URL, a key or a response body) and drops the notice. A notice not yet sent
+when the server stops is lost, and nothing sends it at the next start: the
+dashboard and `homelab_proposal_get` stay the record. The client has a 5 s
+connect and a 20 s request timeout, uses rustls, **does not follow
+redirects** (a `3xx` is a failure) and does not read the response body.
+
+- **Matrix.** `HL_PROPOSALS_MATRIX_WEBHOOK_URL` is a hookshot generic-webhook
+  URL; the URL is the secret, so it is never logged or put in an error. The
+  server POSTs `{"text": "..."}` on a new proposal (not on a dedupe update of
+  a pending one) and when one ends: denied, expired, or its run finished
+  (`done`, `failed`, `interrupted`). An approval posts nothing. The text is
+  the proposal id, source, priority and step count (new) or the outcome and,
+  for a failure, the failed step, then a short cut of the rationale and, when
+  `proposals.public_base_url` is set, the link `<public_base_url>/proposals/<id>`.
+  The rationale and source are written by an agent: control and invisible
+  characters are removed, whitespace is collapsed, `<`, `>`, `[`, `]` and `*`
+  are dropped, `@` is followed by a zero-width space (no `@room`), and the
+  text is cut to 500 characters (120 in an outcome message). Arguments,
+  evidence and results never go to Matrix.
+
+- **Callback.** `proposals.callbacks.<source>` in `server.yaml` is the URL of
+  the proposals of that source; a grant carries none. It must be an `http` or
+  `https` URL with a host, no credentials and no fragment, under a
+  `proposals.callback_allowlist` prefix (same scheme, host and port; the
+  prefix's path segments are whole leading segments of the URL's path; no
+  backslash and no encoded dot, slash or backslash). The check runs when the
+  policy is read (a failing one refuses the whole file) and before every send,
+  on the policy then in force: a reload that narrows the allowlist or turns
+  proposals off stops the callback. `HL_PROPOSALS_CALLBACK_SECRET` is the HMAC
+  key (at least 32 bytes). The server POSTs when a proposal of that source is
+  denied, expires or its run ends.
+
+  The body is JSON (`Content-Type: application/json`):
+
+  ```json
+  { "id": 12, "source": "courier", "dedupe_key": "web-oom" | null,
+    "rationale": "...",
+    "steps": [ { "idx": 0, "tool": "homelab_compose", "args": { },
+                 "state": "done", "result": { } | null } ],
+    "outcome": "done" | "failed" | "denied" | "expired" | "interrupted",
+    "failed_step": 1 | null, "result": { } | null,
+    "deny_reason": "..." | null, "decided_by": "owner" | null,
+    "history": [ { "id": 7, "state": "denied", "rationale": "...",
+                   "deny_reason": "..." | null, "decided_at": "<RFC 3339>" | null } ],
+    "truncated": false }
+  ```
+
+  `result` is the proposal's `result` (§Deciding and running a proposal).
+  `history` is the earlier proposals with the same `source` and `dedupe_key`,
+  newest first, at most 10; it is empty without a `dedupe_key`. A receiver
+  that starts a fresh run from the callback has the whole case in it. Evidence
+  is not sent. A body over 256 KiB is cut down: step `args` and `result` values
+  over a bound (16 KiB, then 2 KiB, then any) become
+  `{ "truncated": true, "bytes": <n> }` and `truncated` is `true`; as a last
+  step `history` is dropped. `rationale`, `args` and the other agent-written
+  fields are untrusted data for the receiver as they are for the owner.
+
+  Headers:
+
+  | Header | Value |
+  |---|---|
+  | `X-Hlctrl-Timestamp` | the unix time in seconds when this try was made |
+  | `X-Hlctrl-Delivery` | 32 hex characters, one per event, the same on every retry of it |
+  | `X-Hlctrl-Signature` | `sha256=` and the lowercase hex HMAC-SHA256, keyed with the secret's bytes, of the ASCII decimal timestamp, a `.`, and the raw request body |
+
+  A receiver reads the body bytes as received, recomputes the HMAC over
+  `<X-Hlctrl-Timestamp>.<body>`, compares it with the header value in constant
+  time, refuses a timestamp more than a few minutes from its own clock, and
+  treats a repeated `X-Hlctrl-Delivery` as the same delivery (a try that timed
+  out may have reached it). Each try is signed afresh, so the timestamp and
+  signature differ between retries while the body and the delivery id do not.
+
 ---
 
 ## Administration tools — tier: admin

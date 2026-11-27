@@ -56,6 +56,7 @@
 
 pub mod dispatch;
 pub mod executor;
+pub mod notify;
 pub mod tools;
 
 use std::collections::BTreeSet;
@@ -683,6 +684,39 @@ impl ProposalStore {
             .await
     }
 
+    /// The proposals before `before` (an earlier id) of `source` with
+    /// `dedupe_key`, newest first, at most `limit` (clamped to
+    /// [`MAX_LIST`]): what an outcome callback reports as the history of
+    /// the same incident.
+    pub async fn history(
+        &self,
+        source: &str,
+        dedupe_key: &str,
+        before: i64,
+        limit: u32,
+    ) -> Result<Vec<Proposal>, ProposalError> {
+        let limit = limit.clamp(1, MAX_LIST);
+        let (source, key) = (source.to_string(), dedupe_key.to_string());
+        self.store
+            .call(move |c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {COLUMNS} FROM proposals \
+                     WHERE source = ?1 AND dedupe_key = ?2 AND id < ?3 \
+                     ORDER BY id DESC LIMIT ?4"
+                ))?;
+                let raws = stmt
+                    .query_map(params![source, key, before, limit], RawProposal::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                raws.into_iter()
+                    .map(|r| {
+                        let steps = steps_of(c, r.id)?;
+                        r.into_proposal(steps)
+                    })
+                    .collect()
+            })
+            .await
+    }
+
     /// Move proposal `id` from `from` to `to`, recording `settle`. The state
     /// machine must allow it ([`ProposalState::can_become`]), and the proposal
     /// must still be in `from`: a proposal another decider already moved is
@@ -999,6 +1033,69 @@ mod tests {
         let json = serde_json::to_value(&got).unwrap();
         assert_eq!(json["state"], "pending");
         assert_eq!(json["steps"][0]["state"], "pending");
+    }
+
+    #[tokio::test]
+    async fn history_is_the_earlier_proposals_of_one_incident_newest_first() {
+        let f = Fixture::new().await;
+        let mut ids = Vec::new();
+        for key in ["a", "b", "a", "a"] {
+            let id = f.make(Some(key)).await;
+            // Settle each so the next of its key is a new proposal.
+            f.proposals
+                .transition(
+                    id,
+                    ProposalState::Pending,
+                    ProposalState::Expired,
+                    Settle::default(),
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let other_source = f
+            .proposals
+            .create(proposal("elsewhere", Some("a"), GRANT), 100)
+            .await
+            .unwrap()
+            .id;
+        let ids_of = |v: Vec<Proposal>| v.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        // Before the last one of key `a`: the two before it, newest first.
+        assert_eq!(
+            ids_of(
+                f.proposals
+                    .history("triage", "a", ids[3], 10)
+                    .await
+                    .unwrap()
+            ),
+            [ids[2], ids[0]]
+        );
+        assert_eq!(
+            ids_of(f.proposals.history("triage", "a", ids[3], 1).await.unwrap()),
+            [ids[2]]
+        );
+        assert!(
+            f.proposals
+                .history("triage", "a", ids[0], 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            f.proposals
+                .history("triage", "none", 99, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Another source's proposal of the same key is not in it.
+        assert!(
+            !ids_of(f.proposals.history("triage", "a", 99, 10).await.unwrap())
+                .contains(&other_source)
+        );
+        // Steps come with each.
+        let h = f.proposals.history("triage", "b", 99, 10).await.unwrap();
+        assert_eq!(h[0].steps.len(), 1);
     }
 
     #[tokio::test]
