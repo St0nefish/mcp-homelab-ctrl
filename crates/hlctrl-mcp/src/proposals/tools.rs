@@ -832,13 +832,18 @@ impl HomelabServer {
                     // Short of `limit`, the wiki may have missed some of the
                     // caller's proposals: other grants' documents filled the
                     // chunks it ranks, or a document is not written yet. The
-                    // local index fills the rest, behind the wiki's hits.
+                    // local index fills the rest, behind the wiki's hits. The
+                    // wiki has answered, so a failure of the fill-in does not
+                    // cost its hits: they are returned alone.
                     if wiki_hits < limit as usize {
-                        let local = store
-                            .search(&p.query, scope.as_ref(), limit)
-                            .await
-                            .map_err(|e| proposal_err_json(&e))?;
-                        merge_hits(&mut hits, local, limit as usize);
+                        match store.search(&p.query, scope.as_ref(), limit).await {
+                            Ok(local) => merge_hits(&mut hits, local, limit as usize),
+                            Err(e) => tracing::warn!(
+                                error = %e,
+                                "proposal search: the local fill-in failed, answering with the \
+                                 wiki's hits alone"
+                            ),
+                        }
                     }
                     let source = if hits.len() > wiki_hits {
                         "wiki+local"

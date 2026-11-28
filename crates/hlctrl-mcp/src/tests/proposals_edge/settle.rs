@@ -866,6 +866,40 @@ async fn the_local_index_fills_what_the_wiki_ranking_misses() {
     assert_eq!(out["hits"][0]["id"], mine[1], "{out}");
 }
 
+/// A wiki that answered keeps its hits when the local fill-in then fails
+/// (here, its FTS table is gone): they are returned alone, `source` `wiki`.
+#[tokio::test]
+async fn a_failing_local_fill_in_keeps_the_wiki_hits() {
+    use hlctrl_core::changelog::search::fake as wiki_fake;
+    let mut f = fixture().await;
+    let mine = finished(&f, &f.grant, "a", "restart the proxy", None).await;
+    let wiki = wiki_fake::FakeWiki::start().await;
+    wiki.set_reply(wiki_fake::rows(&[(
+        &format!("proposals/{mine}.md"),
+        0.9,
+        "x",
+    )]));
+    f.server.wiki = authz::WikiSlot::on(wiki.wiki());
+    f.server.proposal_index = Some(Arc::new(tokio::sync::Notify::new()));
+    f.server
+        .store
+        .as_ref()
+        .unwrap()
+        .call(|c| {
+            c.execute_batch("DROP TABLE proposal_search")?;
+            Ok::<_, store::StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // Short of the limit, so the fill-in runs, and fails.
+    let out = f.search(&f.grant, json!({"query": "proxy"})).await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["source"], "wiki", "{out}");
+    assert_eq!(out["wiki_hits"], 1, "{out}");
+    assert_eq!(out["hits"][0]["id"], mine, "{out}");
+}
+
 /// A wiki on a server whose index is off (no state clone, so no documents of
 /// its own in the wiki) is not asked: the local index answers, `index_off`.
 #[tokio::test]

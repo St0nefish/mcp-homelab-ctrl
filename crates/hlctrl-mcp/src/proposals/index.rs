@@ -251,7 +251,10 @@ impl ProposalIndexer {
                     } else {
                         (ROW_RETRY, ROW_RETRY_MAX)
                     };
-                    let retry_in_secs = self.store.defer_index(id, now, base, cap).await?;
+                    let retry_in_secs = self
+                        .store
+                        .defer_index(id, generation, now, base, cap)
+                        .await?;
                     tracing::error!(
                         id,
                         %kind,

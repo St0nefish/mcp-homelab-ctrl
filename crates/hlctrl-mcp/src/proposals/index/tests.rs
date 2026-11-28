@@ -242,6 +242,67 @@ async fn a_newer_ending_is_not_marked_done_by_an_older_write() {
     assert_eq!(queue(&f, id).await.0, "done");
 }
 
+/// A failed write is deferred only at the generation it rendered: one that
+/// failed after its proposal was queued again leaves the requeue's schedule
+/// (due now, no failed attempts) alone.
+#[tokio::test]
+async fn a_stale_deferral_leaves_a_requeued_proposal_alone() {
+    let f = Fixture::new().await;
+    let rules = CreateRules {
+        rate_cap: 100,
+        deny_cooloff: Duration::ZERO,
+        flap_window: Duration::from_secs(15 * 60),
+    };
+    let grant = GrantId::parse(GRANT).unwrap();
+    let id = f
+        .proposals
+        .create(proposal("triage", Some("k"), GRANT), rules)
+        .await
+        .unwrap()
+        .id;
+    f.proposals
+        .resolve(&grant, "triage", "k", "cleared", None)
+        .await
+        .unwrap();
+    let (_, first) = queue(&f, id).await;
+    f.proposals
+        .create(proposal("triage", Some("k"), GRANT), rules)
+        .await
+        .unwrap();
+    f.proposals
+        .resolve(&grant, "triage", "k", "cleared again", None)
+        .await
+        .unwrap();
+    let (_, second) = queue(&f, id).await;
+    assert!(second > first);
+
+    let base = Duration::from_secs(60);
+    let cap = Duration::from_secs(3600);
+    // The write of the old generation fails late: the requeue is untouched,
+    // still due now.
+    f.proposals
+        .defer_index(id, first, 1000, base, cap)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.proposals.index_due(0, 10).await.unwrap(),
+        vec![(id, second)]
+    );
+    // Its attempts are untouched too: the first failure of the new
+    // generation waits the base delay, and puts it off.
+    let wait = f
+        .proposals
+        .defer_index(id, second, 1000, base, cap)
+        .await
+        .unwrap();
+    assert_eq!(wait, 60);
+    assert!(f.proposals.index_due(1000, 10).await.unwrap().is_empty());
+    assert_eq!(
+        f.proposals.index_due(1060, 10).await.unwrap(),
+        vec![(id, second)]
+    );
+}
+
 /// A store built without the index (no state clone) queues nothing.
 #[tokio::test]
 async fn without_the_index_nothing_is_queued() {

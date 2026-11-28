@@ -1643,9 +1643,13 @@ impl ProposalStore {
     /// Try proposal `id`'s document again later; it stays queued. The delay
     /// is `base` after its first failed write and doubles with each failure
     /// in a row ([`retry_delay`]), up to `cap`. The delay set, in seconds.
+    /// Only a proposal still queued at `index_gen` `generation` (the one the
+    /// failed write rendered) is deferred: one queued again since keeps the
+    /// fresh schedule its requeue gave it.
     pub async fn defer_index(
         &self,
         id: i64,
+        generation: i64,
         now: i64,
         base: Duration,
         cap: Duration,
@@ -1655,18 +1659,19 @@ impl ProposalStore {
                 let tx = c.transaction()?;
                 let attempts: i64 = tx
                     .query_row(
-                        "SELECT index_attempts FROM proposals WHERE id = ?1",
-                        [id],
+                        "SELECT index_attempts FROM proposals \
+                         WHERE id = ?1 AND index_gen = ?2",
+                        params![id, generation],
                         |r| r.get(0),
                     )
                     .optional()?
                     .unwrap_or(0);
                 let wait = retry_delay(base, cap, attempts);
                 tx.execute(
-                    "UPDATE proposals SET index_next_at = ?2, \
+                    "UPDATE proposals SET index_next_at = ?3, \
                      index_attempts = index_attempts + 1 \
-                     WHERE id = ?1 AND index_state = 'pending'",
-                    params![id, now.saturating_add(wait)],
+                     WHERE id = ?1 AND index_gen = ?2 AND index_state = 'pending'",
+                    params![id, generation, now.saturating_add(wait)],
                 )?;
                 tx.commit()?;
                 Ok(wait)
