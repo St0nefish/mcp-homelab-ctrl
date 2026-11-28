@@ -26,7 +26,7 @@
 //! entry landed first: the commit is rebuilt against the new tip and re-pushed,
 //! bounded to [`MAX_PUSH_RETRIES`] total attempts.
 
-mod frontmatter;
+pub(crate) mod frontmatter;
 pub mod mdfix;
 pub mod prune;
 pub mod search;

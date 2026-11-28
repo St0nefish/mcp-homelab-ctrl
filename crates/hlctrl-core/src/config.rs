@@ -74,8 +74,9 @@ pub const DEFAULT_LOKI_MAX_RANGE_HOURS: u32 = 168;
 pub struct Config {
     /// Path to the `homelab-state` clone / checkout: the inventory,
     /// `server.yaml`, `nodes/<host>/policy.yaml` (the human admin's, read-only
-    /// to every tool) and the tool-owned `changes/` and `baseline/`, the only
-    /// paths a tool commits to ([`crate::git::GitRepo::land_tool_commit`]).
+    /// to every tool) and the tool-owned `changes/`, `baseline/` and
+    /// `proposals/`, the only paths a tool commits to
+    /// ([`crate::git::GitRepo::land_tool_commit`]).
     pub state_root: PathBuf,
     /// Remote the standalone CLI clones `state_root` from when it does not
     /// exist (`HL_STATE_URL`; `None` when unset or empty, and then a missing

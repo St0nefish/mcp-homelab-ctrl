@@ -8,8 +8,8 @@
 //! [`GitRepo::land_tool_commit`]: an out-of-tree commit built on the freshly
 //! fetched tip, whose diff the write guard ([`judge_diff`]) must accept before
 //! the commit object is made — every changed path a regular file inside a
-//! tool-owned [`ToolArea`] (`changes/`, `baseline/`). Configuration in the same
-//! repository (`inventory/`, `server.yaml`, `nodes/`) is never written.
+//! tool-owned [`ToolArea`] (`changes/`, `baseline/`, `proposals/`).
+//! Configuration in the same repository (`inventory/`, `server.yaml`, `nodes/`) is never written.
 
 use std::path::PathBuf;
 
@@ -922,6 +922,13 @@ impl GitRepo {
 // The tool write guard
 // ---------------------------------------------------------------------------
 
+/// The one lock of every tool commit this process makes to the state clone
+/// outside the changelog (the baseline history, the proposal index), held
+/// across a commit's fetch and push so two writers in one process never
+/// race in one clone. Another process (the CLI beside the server) is
+/// handled by [`GitRepo::land_tool_commit`]'s non-fast-forward retry.
+pub static TOOL_COMMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A directory of the state repo that the tools own: the only places a
 /// commit made by this codebase may change. Everything else in the repo
 /// (`inventory/`, `server.yaml`, `nodes/`, anything added later) is the human
@@ -933,17 +940,22 @@ pub enum ToolArea {
     Changelog,
     /// `baseline/`: reserved for compose baselines (`baseline/<node>/<project>.json`).
     Baseline,
+    /// `proposals/`: the proposal index (`proposals/<id>.md`, one document per
+    /// proposal that reached a final state), which the wiki indexes for
+    /// `homelab_proposal_search`.
+    Proposals,
 }
 
 impl ToolArea {
     /// Every tool-owned area.
-    pub const ALL: [ToolArea; 2] = [ToolArea::Changelog, ToolArea::Baseline];
+    pub const ALL: [ToolArea; 3] = [ToolArea::Changelog, ToolArea::Baseline, ToolArea::Proposals];
 
     /// The area's directory, relative to the repository root.
     pub const fn dir(self) -> &'static str {
         match self {
             ToolArea::Changelog => "changes",
             ToolArea::Baseline => "baseline",
+            ToolArea::Proposals => "proposals",
         }
     }
 
@@ -2022,6 +2034,7 @@ mod tests {
             ("nodes/a/policy.yaml", "version: 1\n"),
             ("changes/old.md", "old entry\n"),
             ("baseline/a/app.json", "{}\n"),
+            ("proposals/p-old.md", "old proposal\n"),
         ] {
             let p = work.join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -2124,12 +2137,27 @@ mod tests {
         land(
             &repo,
             &ToolArea::ALL,
-            vec![put("changes/new.md", &b), put("baseline/a/new.json", &b)],
+            vec![
+                put("changes/new.md", &b),
+                put("baseline/a/new.json", &b),
+                put("proposals/p-new.md", &b),
+            ],
         )
         .await
         .unwrap();
         let files = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
         assert!(files.contains("changes/new.md") && files.contains("baseline/a/new.json"));
+        assert!(files.contains("proposals/p-new.md"));
+
+        // A proposal-index commit may write only `proposals/`.
+        let tip = tip_of(&bare);
+        let r = land(
+            &repo,
+            &[ToolArea::Proposals],
+            vec![put("proposals/p-2.md", &b), put("changes/x.md", &b)],
+        )
+        .await;
+        assert_refused(r, &bare, &tip, "changes/x.md", "outside_allowlist");
 
         // A changelog commit may not write the baseline area.
         let tip = tip_of(&bare);
@@ -2204,6 +2232,15 @@ mod tests {
             .unwrap();
         let files = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
         assert!(!files.contains("changes/old.md") && files.contains("nodes/a/policy.yaml"));
+        land(
+            &repo,
+            &[ToolArea::Proposals],
+            vec![remove("proposals/p-old.md")],
+        )
+        .await
+        .unwrap();
+        let files = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
+        assert!(!files.contains("proposals/p-old.md"));
     }
 
     /// A `..` path never reaches the index: the plumbing refuses it, and the
@@ -2214,7 +2251,13 @@ mod tests {
         let (bare, repo) = state_fixture(tmp.path());
         let tip = tip_of(&bare);
         let b = blob(&repo, "x\n").await;
-        for path in ["changes/../server.yaml", "../escape.md", "changes/./a.md"] {
+        for path in [
+            "changes/../server.yaml",
+            "../escape.md",
+            "changes/./a.md",
+            "proposals/../server.yaml",
+            "proposals/../nodes/a/policy.yaml",
+        ] {
             let r = land(&repo, &ToolArea::ALL, vec![put(path, &b)]).await;
             assert!(r.is_err(), "{path}: {r:?}");
             assert_eq!(tip_of(&bare), tip, "nothing may be pushed");
@@ -2234,22 +2277,24 @@ mod tests {
         let index = scratch.path().join("index");
         repo.fetch("master").await.unwrap();
         let tip = repo.rev_parse("origin/master").await.unwrap();
-        repo.read_tree_into(&index, &tip).await.unwrap();
-        let info = format!("120000,{target},changes/link");
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo.dir)
-            .args(["update-index", "--add", "--cacheinfo", &info])
-            .env("GIT_INDEX_FILE", &index)
-            .status()
-            .unwrap();
-        assert!(st.success());
-        match repo.commit_guarded(&index, &tip, "m", &ToolArea::ALL).await {
-            Err(HlError::WriteRefused(r)) => {
-                assert_eq!(r.path, "changes/link");
-                assert_eq!(r.reason.code(), "not_regular_file");
+        for link in ["changes/link", "proposals/link.md"] {
+            repo.read_tree_into(&index, &tip).await.unwrap();
+            let info = format!("120000,{target},{link}");
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo.dir)
+                .args(["update-index", "--add", "--cacheinfo", &info])
+                .env("GIT_INDEX_FILE", &index)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            match repo.commit_guarded(&index, &tip, "m", &ToolArea::ALL).await {
+                Err(HlError::WriteRefused(r)) => {
+                    assert_eq!(r.path, link);
+                    assert_eq!(r.reason.code(), "not_regular_file");
+                }
+                other => panic!("expected write_refused, got {other:?}"),
             }
-            other => panic!("expected write_refused, got {other:?}"),
         }
 
         // The admin replaces `baseline/` with a symlink to `nodes`.
@@ -2321,6 +2366,21 @@ mod tests {
         assert!(judge_diff("", all).is_ok());
         assert!(judge_diff(&rec("000000", "100644", "A", "changes/a.md"), all).is_ok());
         assert!(judge_diff(&rec("100644", "000000", "D", "baseline/n/p.json"), all).is_ok());
+        assert!(judge_diff(&rec("000000", "100644", "A", "proposals/p-1.md"), all).is_ok());
+        assert!(judge_diff(&rec("100644", "100644", "M", "proposals/p-1.md"), all).is_ok());
+        // Only the proposal area: the others are outside it.
+        let only = &[ToolArea::Proposals];
+        assert!(judge_diff(&rec("000000", "100644", "A", "proposals/p.md"), only).is_ok());
+        for path in ["changes/a.md", "baseline/n/p.json", "server.yaml"] {
+            assert_eq!(
+                judge_diff(&rec("000000", "100644", "A", path), only)
+                    .unwrap_err()
+                    .reason
+                    .code(),
+                "outside_allowlist",
+                "{path}"
+            );
+        }
         for path in [
             "changes/../server.yaml",
             "changes/./a.md",
@@ -2329,6 +2389,8 @@ mod tests {
             "changes/.git/config",
             "changes/.GIT/hooks/x",
             ".git/config",
+            "proposals/../server.yaml",
+            "proposals/.git/config",
         ] {
             assert_eq!(
                 code(&rec("000000", "100644", "A", path)),
@@ -2342,6 +2404,10 @@ mod tests {
             "baselines/a",
             "Changes/a.md",
             "nodes/a/p",
+            "proposals",
+            "proposal/a.md",
+            "proposals-old/a.md",
+            "Proposals/a.md",
         ] {
             assert_eq!(
                 code(&rec("000000", "100644", "A", path)),
@@ -2376,6 +2442,10 @@ mod tests {
     fn tool_owned_is_strictly_inside_an_area() {
         assert!(tool_owned("changes/a.md"));
         assert!(tool_owned("baseline/n/p.json"));
+        assert!(tool_owned("proposals/p-1.md"));
+        assert!(!tool_owned("proposals"));
+        assert!(!tool_owned("proposals/"));
+        assert!(!tool_owned("proposals-old/p.md"));
         assert!(!tool_owned("changes"));
         assert!(!tool_owned("changes/"));
         assert!(!tool_owned("server.yaml"));

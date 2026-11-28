@@ -60,7 +60,7 @@ use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::ProjectName;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use tokio::sync::{MutexGuard, RwLock, RwLockWriteGuard};
 
 use crate::compose_baseline;
 use crate::config::Config;
@@ -87,8 +87,10 @@ const PENDING_REASON_MAX_CHARS: usize = 240;
 /// The most item lines in a commit message's body.
 const BODY_ITEM_LINES_MAX: usize = 40;
 
-/// The one lock of every history git write in this process.
-static HISTORY_LOCK: Mutex<()> = Mutex::const_new(());
+// The one lock of every history git write in this process: the lock every
+// tool commit outside the changelog shares (`crate::git::TOOL_COMMIT_LOCK`),
+// so the proposal index never fetches or pushes beside it.
+use crate::git::TOOL_COMMIT_LOCK as HISTORY_LOCK;
 
 // ---------------------------------------------------------------------------
 // Types
