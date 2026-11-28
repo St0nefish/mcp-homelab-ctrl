@@ -254,9 +254,10 @@ async fn a_config_push_touching_no_node_pulls_and_contacts_no_node() {
 // A push of tool-owned paths only is pulled, never applied
 // ---------------------------------------------------------------------------
 
-/// A push that changed only `changes/` and `baseline/` (a tool's commit) is
-/// pulled and nothing else: no server policy reload, no inventory check, no
-/// node, no retry; it is kept as the last state pull, not the last apply.
+/// A push that changed only `changes/`, `baseline/` and `proposals/` (a
+/// tool's commit) is pulled and nothing else: no server policy reload, no
+/// inventory check, no node, no retry; it is kept as the last state pull,
+/// not the last apply.
 #[tokio::test]
 async fn a_tool_only_push_is_pulled_and_applies_nothing() {
     let repo = Repo::new();
@@ -265,6 +266,7 @@ async fn a_tool_only_push_is_pulled_and_applies_nothing() {
 
     repo.write("changes/second.md", "entry two\n");
     repo.write("baseline/box4/app.json", "{}\n");
+    repo.write("proposals/7.md", "---\nid: 7\n---\n");
     repo.commit("changelog");
 
     let report = p.apply("d-s1").await;
@@ -273,15 +275,26 @@ async fn a_tool_only_push_is_pulled_and_applies_nothing() {
     assert_eq!(report.actions[0].action, "pull");
     assert_ne!(report.old_head, report.new_head);
     assert!(repo.clone.join("changes/second.md").is_file(), "pulled");
+    assert!(repo.clone.join("proposals/7.md").is_file(), "pulled");
     assert!(
         h.calls().is_empty() && h.sessions().is_empty(),
         "no node was contacted"
     );
-    assert_eq!(p.last_state_pull().get(), Some(report));
+    assert_eq!(p.last_state_pull().get(), Some(report.clone()));
     assert!(
         p.last_apply().get().is_none(),
         "a tool-only pull is not an apply"
     );
+
+    // A push of the proposal index alone is pulled the same way.
+    repo.write("proposals/8.md", "---\nid: 8\n---\n");
+    repo.commit("proposal(8): done");
+    let report = p.apply("d-s2").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
+    assert_eq!(report.actions[0].action, "pull");
+    assert!(h.calls().is_empty(), "no node was contacted");
+    assert!(p.last_apply().get().is_none());
 }
 
 /// The server's own baseline-history commit (`hlctrl_core::baseline_history`,

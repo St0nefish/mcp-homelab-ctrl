@@ -108,7 +108,7 @@ pub fn render(entry: &ChangelogEntry) -> String {
 
 /// Build a YAML inline array of double-quoted, comma-separated strings.
 /// Format: `["a","b"]` — no space after comma, matching `_cl_yaml_list`.
-fn yaml_str_list(items: &[String]) -> String {
+pub(crate) fn yaml_str_list(items: &[String]) -> String {
     let inner = items
         .iter()
         .map(|s| format!("\"{}\"", escape_yaml_scalar(s)))
@@ -139,7 +139,7 @@ fn yaml_str_list(items: &[String]) -> String {
 /// (`\0`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\e`), `\uXXXX`
 /// otherwise. Everything else (non-breaking space, printable Unicode
 /// generally) is written raw.
-fn escape_yaml_scalar(s: &str) -> String {
+pub(crate) fn escape_yaml_scalar(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

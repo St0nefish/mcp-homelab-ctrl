@@ -1,6 +1,6 @@
 //! The server's persistent state: one SQLite database under
-//! `HOMELAB_MCP_STATE_DIR`, holding grants, the status reports grants make
-//! and the audit log.
+//! `HOMELAB_MCP_STATE_DIR`, holding grants, the status reports grants make,
+//! the audit log and the proposals agents make for the owner to decide.
 //!
 //! The database is opened once at startup and its schema brought up to date
 //! by [`MIGRATIONS`], tracked in `PRAGMA user_version`. A database whose
@@ -109,6 +109,98 @@ const MIGRATIONS: &[&str] = &[
     WHERE EXISTS (
         SELECT 1 FROM json_each(grants.spec, '$.allow') AS r
         WHERE json_type(r.value, '$.compose.socket_proxy') IS NOT NULL);
+    "#,
+    // 6: durable proposals (`proposals.rs`) and the approver behind an audit
+    // row. A proposal is one agent's request to run an ordered list of tool
+    // calls (`proposal_steps`), kept until the owner decides it; its
+    // timestamps are Unix seconds, as everywhere else in this schema. Its
+    // JSON columns are TEXT. At most one proposal per (source, dedupe_key)
+    // is pending at a time: the partial unique index is what makes a repeat
+    // proposal update the pending one rather than add another.
+    r#"
+    CREATE TABLE proposals (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        source      TEXT    NOT NULL,
+        dedupe_key  TEXT,
+        grant_id    TEXT    NOT NULL REFERENCES grants(id),
+        proposer    TEXT    NOT NULL,
+        rationale   TEXT    NOT NULL,
+        evidence    TEXT,
+        priority    INTEGER NOT NULL,
+        state       TEXT    NOT NULL CHECK (state IN (
+            'pending', 'approved', 'executing', 'done', 'failed', 'denied',
+            'expired', 'superseded', 'resolved', 'interrupted')),
+        failed_step INTEGER,
+        decided_by  TEXT,
+        decided_at  INTEGER,
+        deny_reason TEXT,
+        result      TEXT,
+        -- Set when its source reported the condition gone while the owner's
+        -- approval was already being acted on (`approved`, `executing`): the
+        -- run goes on, and its result notes this when it ends.
+        cleared_reason TEXT,
+        cleared_at     INTEGER,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        -- The wiki index queue (`proposals::index`): `pending` once the
+        -- proposal reached a final state and its document is not yet in the
+        -- state repo's `proposals/`, `done` once it is, `none` while there
+        -- is nothing to write (open and never written, or the index is off).
+        -- A proposal reopened after its document was written is queued
+        -- again, so the document stops saying it ended. `index_gen` counts
+        -- the times it was queued, so a document written for an earlier
+        -- ending never marks a later one done; `index_next_at` is when a
+        -- document whose write failed is tried again, and `index_attempts`
+        -- how many writes of it in a row failed (the retry delay grows with
+        -- it).
+        index_state    TEXT    NOT NULL DEFAULT 'none'
+            CHECK (index_state IN ('none', 'pending', 'done')),
+        index_gen      INTEGER NOT NULL DEFAULT 0,
+        index_next_at  INTEGER NOT NULL DEFAULT 0,
+        index_attempts INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE INDEX proposals_state ON proposals(state, priority DESC, created_at);
+    CREATE INDEX proposals_index_queue ON proposals(index_state, updated_at, id);
+    CREATE INDEX proposals_source_key ON proposals(source, dedupe_key);
+    CREATE INDEX proposals_grant ON proposals(grant_id, created_at);
+    CREATE UNIQUE INDEX proposals_one_pending_per_key
+        ON proposals(source, dedupe_key)
+        WHERE state = 'pending' AND dedupe_key IS NOT NULL;
+
+    CREATE TABLE proposal_steps (
+        proposal_id     INTEGER NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+        idx             INTEGER NOT NULL,
+        tool            TEXT    NOT NULL,
+        args            TEXT    NOT NULL,
+        resolved_target TEXT    NOT NULL,
+        digest          TEXT    NOT NULL,
+        state           TEXT    NOT NULL CHECK (state IN (
+            'pending', 'running', 'done', 'failed', 'stale', 'skipped')),
+        result          TEXT,
+        PRIMARY KEY (proposal_id, idx)
+    ) STRICT;
+
+    -- The append-only log of one proposal: its creation, every change of
+    -- state and each reopening, written in the transaction of the change.
+    CREATE TABLE proposal_log (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        proposal_id INTEGER NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+        at          INTEGER NOT NULL,
+        kind        TEXT    NOT NULL,
+        detail      TEXT
+    ) STRICT;
+    CREATE INDEX proposal_log_proposal ON proposal_log(proposal_id, id);
+
+    -- The search index of finished proposals: one row per proposal, its
+    -- rowid the proposal's id, written in the transaction of the change that
+    -- finishes it (`proposals.rs`, `ProposalStore::search`).
+    CREATE VIRTUAL TABLE proposal_search USING fts5(
+        source, dedupe_key, target, rationale, evidence, steps, outcome,
+        approver, deny_reason, result,
+        tokenize = 'porter unicode61 remove_diacritics 2'
+    );
+
+    ALTER TABLE audit ADD COLUMN approver TEXT;
     "#,
 ];
 
@@ -439,10 +531,18 @@ mod tests {
             .call(|c| Ok::<_, StoreError>(tables(c)))
             .await
             .unwrap();
-        for t in ["audit", "grant_reports", "grants"] {
+        for t in [
+            "audit",
+            "grant_reports",
+            "grants",
+            "proposal_log",
+            "proposal_search",
+            "proposal_steps",
+            "proposals",
+        ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
     }
 
     /// A fresh store enforces the schema's constraints: foreign keys are on,
@@ -492,6 +592,63 @@ mod tests {
                 c.execute(
                     "INSERT INTO grant_reports (grant_id, at, status, message) \
                      VALUES ('grt_00000000000000cc', 0, 'done', 'm')",
+                    [],
+                )?;
+
+                // Proposals: a known grant and state only, one pending per
+                // (source, dedupe_key), steps with a known state that go
+                // with their proposal.
+                let proposal = |grant: &str, key: &str, state: &str| {
+                    format!(
+                        "INSERT INTO proposals (source, dedupe_key, grant_id, proposer, \
+                         rationale, priority, state, created_at, updated_at) \
+                         VALUES ('triage', {key}, '{grant}', 'p', 'r', 1, '{state}', 0, 0)"
+                    )
+                };
+                for sql in [
+                    proposal("grt_ffffffffffffffff", "'k'", "pending"),
+                    proposal("grt_00000000000000cc", "'k'", "waiting"),
+                ] {
+                    assert!(c.execute(&sql, []).is_err(), "{sql}");
+                }
+                c.execute(&proposal("grt_00000000000000cc", "'k'", "pending"), [])?;
+                assert!(
+                    c.execute(&proposal("grt_00000000000000cc", "'k'", "pending"), [])
+                        .is_err(),
+                    "a second pending proposal for the same key"
+                );
+                // A key with no pending proposal, a different key and no key
+                // at all are free.
+                c.execute(&proposal("grt_00000000000000cc", "'k'", "denied"), [])?;
+                c.execute(&proposal("grt_00000000000000cc", "'other'", "pending"), [])?;
+                c.execute(&proposal("grt_00000000000000cc", "NULL", "pending"), [])?;
+                c.execute(&proposal("grt_00000000000000cc", "NULL", "pending"), [])?;
+
+                let step = |proposal_id: i64, idx: i64, state: &str| {
+                    format!(
+                        "INSERT INTO proposal_steps (proposal_id, idx, tool, args, \
+                         resolved_target, digest, state) \
+                         VALUES ({proposal_id}, {idx}, 't', '{{}}', '{{}}', 'd', '{state}')"
+                    )
+                };
+                for sql in [step(9999, 0, "pending"), step(1, 0, "queued")] {
+                    assert!(c.execute(&sql, []).is_err(), "{sql}");
+                }
+                c.execute(&step(1, 0, "pending"), [])?;
+                assert!(
+                    c.execute(&step(1, 0, "done"), []).is_err(),
+                    "a step index is unique within its proposal"
+                );
+                // Deleting a proposal takes its steps with it.
+                c.execute("DELETE FROM proposals WHERE id = 1", [])?;
+                let left: i64 =
+                    c.query_row("SELECT count(*) FROM proposal_steps", [], |r| r.get(0))?;
+                assert_eq!(left, 0);
+
+                // The audit approver is optional.
+                c.execute(
+                    "INSERT INTO audit (at, principal_kind, principal, tool, decision, \
+                     approver) VALUES (0, 'grant', 'x', 't', 'allow', 'owner')",
                     [],
                 )?;
                 Ok::<_, StoreError>(())

@@ -161,6 +161,9 @@ An image-based safety check is never the answer to a security finding. Contain t
   scrubbed again by `secret.scrub`) to the state repo after every change, best effort
   (`history`: `committed`, `unchanged`, `pending`), and `reconcile`s it (the server at start, `hlctrl
   state sync-baselines`); node records stay authoritative and nodes never push.
+  `proposal_index` renders a finished proposal as a wiki document under `proposals/` and
+  writes it the same best-effort way (`committed`, `unchanged`, `pending`); the server's
+  indexer queue retries it.
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
   reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
   changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check
@@ -199,7 +202,9 @@ An image-based safety check is never the answer to a security finding. Contain t
   `server.yaml`, `nodes/<host>/policy.yaml`; read-only to every tool, written
   only by the human admin) and the tool-owned `changes/` (the changelog) and
   `baseline/` (the history of every project's baseline record,
-  `baseline/<node>/<project>.json`, `hlctrl_core::baseline_history`). `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
+  `baseline/<node>/<project>.json`, `hlctrl_core::baseline_history`) and `proposals/` (the
+  proposal index: one wiki document per finished proposal, written best effort by the server only,
+  `hlctrl_core::proposal_index`). `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
   is unset. It clones/pulls before each command (`hlctrl_core::state`);
   `hlctrl state sync|path` for scripts. `hlctrl state sync-baselines [--node X |
   --all-nodes]` reconciles the baseline history (CLI only: a maintenance command for the
@@ -213,7 +218,7 @@ An image-based safety check is never the answer to a security finding. Contain t
   and the webhook keeps it current. **Every commit the server or the CLI makes
   goes through `hlctrl_core::git::GitRepo::land_tool_commit`**: built out of
   tree on the fetched tip, its diff judged by `judge_diff` (every changed path
-  a regular file strictly inside a `ToolArea`, `changes/` or `baseline/`),
+  a regular file strictly inside a `ToolArea`: `changes/`, `baseline/` or `proposals/`),
   else `write_refused` and nothing pushed; never forced. The plumbing that
   commits and pushes is private to `git.rs` and there is no working-tree
   commit: keep it that way.
@@ -236,7 +241,14 @@ An image-based safety check is never the answer to a security finding. Contain t
   (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
   automation: asked nothing, every would-be ask audited `approved_upstream`. A
   grant (tenant) is never asked: what its grant and `shared` do not cover is
-  refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  refused. The one durable ask is a proposal (`proposals.rs`, `proposals/{tools,dispatch,executor,notify,dashboard}.rs`;
+  `server.yaml` `proposals`): a grant op given `approval: propose` is refused
+  `propose_only` and proposed instead (`homelab_propose`, grant ops `proposal.*`); a store,
+  a capture/replay dispatcher (`approval::ProposalMode`: capture never runs the call,
+  replay is the grant's own call, digest-checked), an executor, a Matrix/callback notifier
+  and a dashboard on its own listener (`dashboard_bind`; `Remote-User` trusted only with
+  `HL_PROPOSALS_PROXY_SECRET`). The owner approves only on that dashboard: no MCP tool
+  approves or denies, and proposals are MCP-only (no CLI twin). A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
   (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the state clone, which it never writes (the push apply

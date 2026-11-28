@@ -28,6 +28,11 @@
 //! then the tool's default, and the tool is flagged when any resolves to
 //! required (the stricter wins). It cannot differ by target.
 //!
+//! [`Approval::Propose`] is a third value: the grant may not call the op
+//! directly and may only propose it through `homelab_propose`. It is stricter
+//! than `required` where two settings of one key merge, and it is not a flag:
+//! [`GrantSpec::advertises_approval`] resolves it to not flagged.
+//!
 //! A rule on a project, root, container or node may carry a `compose`
 //! allowance ([`ComposeAllowance`]): what a tenant may use outside its
 //! projects in the compose content of a project the rule covers, for every
@@ -174,6 +179,16 @@ pub enum InvalidGrant {
          nor a tool one of its ops belongs to"
     )]
     RuleApprovalNotInRule { index: usize, key: String },
+    /// `approval: propose` on a key whose tool is not one a proposal can hold
+    /// as a step ([`crate::approval::PROPOSABLE`]): the grant could never
+    /// call it and never propose it either. `index` is the rule, or `None`
+    /// for the grant-level `approval`.
+    #[error(
+        "approval `propose` names {key:?}, which is neither a tool a proposal can hold as a \
+         step nor one of its ops (the proposable tools are {})",
+        crate::approval::PROPOSABLE.join(", ")
+    )]
+    ProposeNotProposable { index: Option<usize>, key: String },
     #[error(
         "the patch changes nothing: give add_rules, remove_rules, set_approval or remove_approval"
     )]
@@ -230,6 +245,7 @@ impl InvalidGrant {
             InvalidGrant::UnknownTool { .. } => "unknown_tool",
             InvalidGrant::ApprovalForHiddenTool { .. } => "approval_for_hidden_tool",
             InvalidGrant::RuleApprovalNotInRule { .. } => "rule_approval_not_in_rule",
+            InvalidGrant::ProposeNotProposable { .. } => "propose_not_proposable",
             InvalidGrant::PatchEmpty => "patch_empty",
             InvalidGrant::PatchRuleNoOps { .. } => "patch_rule_no_ops",
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
@@ -273,6 +289,7 @@ impl InvalidGrant {
             | InvalidGrant::AllowanceEmpty { index }
             | InvalidGrant::ExecPrivilegedUnused { index }
             | InvalidGrant::SecretMountsRequired { index, .. } => Some(*index),
+            InvalidGrant::ProposeNotProposable { index, .. } => *index,
             _ => None,
         }
     }
@@ -298,6 +315,7 @@ pub const REFUSAL_CODES: &[&str] = &[
     "unknown_tool",
     "approval_for_hidden_tool",
     "rule_approval_not_in_rule",
+    "propose_not_proposable",
     "patch_empty",
     "patch_rule_no_ops",
     "patch_rule_not_found",
@@ -949,8 +967,9 @@ impl TryFrom<RawRule> for AllowRule {
 }
 
 /// Whether a tool is advertised to a grant as needing the user's approval
-/// (`_meta["anthropic/requiresUserInteraction"]`). The flag is honoured by
-/// the client; the server only advertises it.
+/// (`_meta["anthropic/requiresUserInteraction"]`), or whether the grant may
+/// only propose it. The flag is honoured by the client; the server only
+/// advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Approval {
@@ -958,6 +977,36 @@ pub enum Approval {
     Required,
     /// Advertise no flag, whatever the tool's default.
     NotRequired,
+    /// The grant may not call the op directly: it may only propose it
+    /// through `homelab_propose`, and the owner's approval of the proposal
+    /// is what runs it. It is not [`Approval::Required`]: the flag asks the
+    /// client's user before a call the grant makes, and a `propose` op is
+    /// never a call the grant makes, so
+    /// [`GrantSpec::advertises_approval`] does not count it as flagged. A
+    /// build that predates this value cannot read a spec that holds it.
+    Propose,
+}
+
+impl Approval {
+    /// How much this setting holds a call back, for merging two settings of
+    /// one key: the larger wins ([`Approval::Propose`] over
+    /// [`Approval::Required`] over [`Approval::NotRequired`]).
+    fn strictness(self) -> u8 {
+        match self {
+            Approval::NotRequired => 0,
+            Approval::Required => 1,
+            Approval::Propose => 2,
+        }
+    }
+
+    /// The stricter of two settings of one key.
+    fn stricter_of(self, other: Self) -> Self {
+        if other.strictness() > self.strictness() {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// A grant's permissions. Construct through [`GrantSpec::new`] (and
@@ -1011,13 +1060,13 @@ fn stored_spec(text: &str) -> Result<RawSpec, serde_json::Error> {
 /// ([`crate::ops::TOOL_ALIASES`]) is read as the tool that replaced it, so a
 /// grant stored under it keeps loading. The merged tool performs more ops
 /// than the former one did, so a former name never relaxes it on its own:
-/// its [`Approval::Required`] carries across, and its
-/// [`Approval::NotRequired`] applies only when the former names set to it
+/// its [`Approval::Required`] (or [`Approval::Propose`]) carries across, and
+/// its [`Approval::NotRequired`] applies only when the former names set to it
 /// together cover every op of the merged tool
 /// ([`crate::ops::former_tool_ops`]); otherwise it is dropped, leaving the
 /// tool's default, and returned as a [`DroppedApproval`]. Where two keys land
-/// on one tool and disagree, [`Approval::Required`] wins: the flag is the
-/// tool's.
+/// on one tool and disagree, the stricter wins ([`Approval::stricter_of`]):
+/// the setting is the tool's.
 fn current_approval_keys(
     approval: BTreeMap<String, Approval>,
 ) -> (BTreeMap<String, Approval>, Vec<DroppedApproval>) {
@@ -1027,16 +1076,12 @@ fn current_approval_keys(
     let mut relaxed: BTreeMap<String, (Vec<&'static str>, Vec<String>)> = BTreeMap::new();
     let merge = |out: &mut BTreeMap<String, Approval>, current: String, a: Approval| {
         out.entry(current)
-            .and_modify(|held| {
-                if a == Approval::Required {
-                    *held = Approval::Required;
-                }
-            })
+            .and_modify(|held| *held = held.stricter_of(a))
             .or_insert(a);
     };
     for (tool, a) in approval {
         let current = crate::ops::current_tool_name(&tool).to_string();
-        if current == tool || a == Approval::Required {
+        if current == tool || a != Approval::NotRequired {
             merge(&mut out, current, a);
         } else {
             let (ops, names) = relaxed.entry(current).or_default();
@@ -1181,6 +1226,18 @@ impl GrantSpec {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
             }
         }
+        // `propose` only where a proposal can hold the tool as a step. A
+        // stored grant keeps a value it could no longer be written with.
+        if check == Check::New
+            && let Some((key, _)) = approval
+                .iter()
+                .find(|(k, v)| **v == Approval::Propose && !crate::approval::proposable_key(k))
+        {
+            return Err(InvalidGrant::ProposeNotProposable {
+                index: None,
+                key: key.clone(),
+            });
+        }
         let (keys, dropped) = current_approval_keys(approval);
         for d in &dropped {
             d.log(check == Check::New, None);
@@ -1314,10 +1371,17 @@ impl GrantSpec {
     /// tool no rule lists (an every-grant tool) resolves as the grant-level
     /// entry or the default. With no rule-level entries this is the
     /// grant-level entry, else the default.
+    ///
+    /// [`Approval::Propose`] resolves to not flagged, as
+    /// [`Approval::NotRequired`] does: the flag asks the client's user
+    /// before a call the grant makes, and the grant makes no direct call of
+    /// a `propose` op (the owner's approval is of the proposal, not of a
+    /// call), so advertising the flag would promise a prompt that never
+    /// comes.
     pub fn advertises_approval(&self, tool: &str, default_required: bool) -> bool {
         let base = match self.approval(tool) {
             Some(Approval::Required) => true,
-            Some(Approval::NotRequired) => false,
+            Some(Approval::NotRequired | Approval::Propose) => false,
             None => default_required,
         };
         let Some(entry) = crate::ops::for_tool(tool) else {
@@ -1329,7 +1393,7 @@ impl GrantSpec {
                 listed = true;
                 let resolved = match rule.approval.get(*op).or_else(|| rule.approval.get(tool)) {
                     Some(Approval::Required) => true,
-                    Some(Approval::NotRequired) => false,
+                    Some(Approval::NotRequired | Approval::Propose) => false,
                     None => base,
                 };
                 if resolved {
@@ -1338,6 +1402,41 @@ impl GrantSpec {
             }
         }
         if listed { false } else { base }
+    }
+
+    /// Whether the grant may only propose `op` of `tool` on `target`
+    /// ([`Approval::Propose`]), never call it. Each rule that lists `op` and
+    /// covers `target` (every rule listing `op` when `target` is `None`: a
+    /// list tool, which has no one target) resolves, in order, to its entry
+    /// for the op, its entry for the tool, then the grant-level entry for
+    /// the tool; the op is propose-only when any of them resolves to
+    /// `propose`: where covering rules disagree, the stricter wins, as it
+    /// does for the flag ([`Self::advertises_approval`]). With no such rule
+    /// (an every-grant op), the grant-level entry decides. `tool` is `None`
+    /// outside a tool call, when only the rules' op entries apply.
+    pub fn proposes_only(&self, op: &str, tool: Option<&str>, target: Option<&OpTarget>) -> bool {
+        // A preflight changes nothing: it stays directly callable whatever
+        // its tool's approval is.
+        if crate::approval::PROPOSAL_PREFLIGHT_OPS.contains(&op) {
+            return false;
+        }
+        let spec_level = tool.and_then(|t| self.approval(t));
+        let mut covering = self
+            .rules_for(op)
+            .filter(|r| target.is_none_or(|t| r.target.covers(t)))
+            .peekable();
+        if covering.peek().is_none() {
+            return spec_level == Some(Approval::Propose);
+        }
+        covering.any(|r| {
+            let resolved = r
+                .approval
+                .get(op)
+                .or_else(|| tool.and_then(|t| r.approval.get(t)))
+                .copied()
+                .or(spec_level);
+            resolved == Some(Approval::Propose)
+        })
     }
 
     /// Whether some rule lists `op` and can take effect for it, whatever its
@@ -1515,8 +1614,8 @@ impl GrantSpec {
     }
 }
 
-/// Two sets of approval overrides as one: a key in both keeps
-/// [`Approval::Required`] if either says so; a key in only one is kept as
+/// Two sets of approval overrides as one: a key in both keeps the stricter
+/// setting ([`Approval::stricter_of`]); a key in only one is kept as
 /// written.
 fn stricter(
     a: &BTreeMap<String, Approval>,
@@ -1525,11 +1624,7 @@ fn stricter(
     let mut out = a.clone();
     for (key, value) in b {
         out.entry(key.clone())
-            .and_modify(|held| {
-                if *value == Approval::Required {
-                    *held = Approval::Required;
-                }
-            })
+            .and_modify(|held| *held = held.stricter_of(*value))
             .or_insert(*value);
     }
     out
@@ -2555,6 +2650,11 @@ pub fn describe(spec: &GrantSpec) -> String {
                      required (the stricter setting wins; the flag is one per tool, so it \
                      cannot differ by target)."
                 ),
+                Approval::Propose => format!(
+                    "Rule {n}: `{key}` is propose-only: the grant may not call it directly, it \
+                     may only propose it through `homelab_propose`, and the owner's approval \
+                     of the proposal runs it. No approval flag is advertised for it."
+                ),
             });
         }
     }
@@ -2567,6 +2667,11 @@ pub fn describe(spec: &GrantSpec) -> String {
             Approval::NotRequired => format!(
                 "Approval: `{tool}` is listed to this grant without the approval flag, so the \
                  client runs it without asking, whatever the tool's default."
+            ),
+            Approval::Propose => format!(
+                "Approval: `{tool}` is propose-only for this grant: it may not call the tool \
+                 directly, only propose it through `homelab_propose`, and the owner's approval \
+                 of the proposal runs it."
             ),
         });
     }
@@ -2672,7 +2777,8 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
 /// The check [`GrantSpec::new`] applies to the approval overrides of rule
 /// `index`: each key is an op the rule lists, or the tool one of those ops
 /// belongs to. A key naming anything else would govern nothing, so it is
-/// refused rather than kept.
+/// refused rather than kept; so is `propose` on a key that is not a
+/// proposable tool or one of its ops ([`InvalidGrant::ProposeNotProposable`]).
 fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGrant> {
     for key in rule.approval.keys() {
         let names_op = rule.ops.iter().any(|o| o.as_str() == key);
@@ -2683,6 +2789,14 @@ fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGran
         if !names_op && !names_tool {
             return Err(InvalidGrant::RuleApprovalNotInRule {
                 index,
+                key: key.clone(),
+            });
+        }
+    }
+    for (key, value) in &rule.approval {
+        if *value == Approval::Propose && !crate::approval::proposable_key(key) {
+            return Err(InvalidGrant::ProposeNotProposable {
+                index: Some(index),
                 key: key.clone(),
             });
         }
@@ -3201,14 +3315,19 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                       with at least one op; every op must accept the rule's target type \
                       (ops[].target_types)",
             "approval": "optional map tool -> approval value; every key a tool this grant can \
-                         call (some rule lists one of the tool's ops)",
+                         call (some rule lists one of the tool's ops). The value `propose` \
+                         means the grant may only propose the tool's ops through \
+                         homelab_propose and never call them directly; the owner's approval \
+                         of the proposal runs them. It advertises no approval flag",
             "rule_approval": "optional `approval` map on a rule: key an op the rule lists or \
                               a tool one of its ops belongs to (anything else is refused, \
                               rule_approval_not_in_rule), value an approval value. Resolved \
                               per op: the rule's op entry, its tool entry, the grant-level \
                               entry, the tool's default. The flag is one per tool, so a tool \
                               is advertised with it when any rule resolves it as required \
-                              (the stricter wins); it cannot differ by target",
+                              (the stricter wins); it cannot differ by target. The value \
+                              `propose` (stricter than required) means the grant may only \
+                              propose the op through homelab_propose, never call it directly",
             "compose": "optional object on a rule whose target type has allowance: true \
                         (allowance_target_mismatch otherwise): what a tenant may use outside \
                         its projects in the compose content of a project the rule covers, \
@@ -3282,7 +3401,7 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                 "no_expiry": "true: the grant has no expiry and lasts until it is revoked",
                 "rule": "give exactly one of ttl_minutes and no_expiry: true",
             },
-            "approval_values": [Approval::Required, Approval::NotRequired],
+            "approval_values": [Approval::Required, Approval::NotRequired, Approval::Propose],
             "refusal_codes": REFUSAL_CODES,
         },
     });

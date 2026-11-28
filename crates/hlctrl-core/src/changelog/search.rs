@@ -459,9 +459,66 @@ impl WikiSearch {
         Ok(resolve(rows, entries, filter.limit))
     }
 
+    /// The files under `path_prefix` that best match `query`, best score
+    /// first, one hit per file (its best chunk), from at most `chunks` of the
+    /// wiki's chunk rows (capped at the wiki's limit of 100): the ranking
+    /// alone, for a caller that resolves each path against records of its
+    /// own (`homelab_proposal_search` over `proposals/`). `query` is sent as
+    /// the wiki's query text; the caller passes words, never syntax. The
+    /// changelog search does not go through this.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::search_with_entries`].
+    pub async fn search_paths(
+        &self,
+        path_prefix: &str,
+        query: &str,
+        chunks: usize,
+    ) -> Result<Vec<PathHit>> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {
+                "query": query,
+                "granularity": "chunk",
+                "path_prefix": path_prefix,
+                "limit": chunks.clamp(1, MAX_WIKI_LIMIT),
+            }},
+        });
+        let rows = self.fetch_body(&body).await?;
+        let mut hits: Vec<PathHit> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            match index.get(&row.file_path) {
+                Some(&i) => {
+                    if row.score > hits[i].score {
+                        hits[i].score = row.score;
+                    }
+                }
+                None => {
+                    index.insert(row.file_path.clone(), hits.len());
+                    hits.push(PathHit {
+                        path: row.file_path,
+                        score: row.score,
+                    });
+                }
+            }
+        }
+        // Stable: equal scores keep the wiki's order.
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok(hits)
+    }
+
     /// One `tools/call` to the wiki: its chunk rows, in its order.
     async fn fetch(&self, filter: &ChangelogSearchFilter) -> Result<Vec<Row>> {
-        let body = serde_json::to_vec(&request_body(filter)).map_err(|e| {
+        self.fetch_body(&request_body(filter)).await
+    }
+
+    /// One `tools/call` of `request` to the wiki: its chunk rows, in its order.
+    async fn fetch_body(&self, request: &Value) -> Result<Vec<Row>> {
+        let body = serde_json::to_vec(request).map_err(|e| {
             wiki_error(
                 WikiKind::BadResponse,
                 None,
@@ -630,6 +687,14 @@ async fn read_bounded(mut resp: reqwest::Response, max: usize) -> Result<(Vec<u8
 // ---------------------------------------------------------------------------
 // Responses
 // ---------------------------------------------------------------------------
+
+/// One file of [`WikiSearch::search_paths`]: its wiki path, as the wiki
+/// wrote it, and its best chunk's score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathHit {
+    pub path: String,
+    pub score: f64,
+}
 
 /// One chunk row of the wiki's answer.
 #[derive(Debug, Clone, PartialEq)]
@@ -1443,6 +1508,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fake.requests()[0].arguments()["limit"], 100);
+    }
+
+    /// A path search names its own prefix, caps the chunks asked for at the
+    /// wiki's limit, and answers one hit per file at its best score, best
+    /// first; the changelog's request is not this one.
+    #[tokio::test]
+    async fn a_path_search_ranks_files_under_its_own_prefix() {
+        let fake = FakeWiki::start().await;
+        fake.set_reply(fake::rows(&[
+            ("proposals/3.md", 0.4, "a"),
+            ("proposals/9.md", 0.7, "b"),
+            ("proposals/3.md", 0.9, "c"),
+            ("proposals/5.md", 0.7, "d"),
+        ]));
+        let hits = fake
+            .wiki()
+            .search_paths("proposals/", "plex restart", 500)
+            .await
+            .unwrap();
+        let got: Vec<(&str, f64)> = hits.iter().map(|h| (h.path.as_str(), h.score)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("proposals/3.md", 0.9),
+                ("proposals/9.md", 0.7),
+                ("proposals/5.md", 0.7)
+            ]
+        );
+        let req = &fake.requests()[0];
+        let args = req.arguments();
+        assert_eq!(args["path_prefix"], "proposals/");
+        assert_eq!(args["query"], "plex restart");
+        assert_eq!(args["granularity"], "chunk");
+        assert_eq!(args["limit"], 100);
+        assert!(args.get("filters").is_none());
+        assert_eq!(req.header("authorization"), Some("Bearer wiki-test-token"));
+
+        // A wiki failure keeps its structure.
+        fake.set_reply(Reply::Status(503));
+        assert!(matches!(
+            fake.wiki().search_paths("proposals/", "q", 10).await,
+            Err(HlError::Wiki { .. })
+        ));
     }
 
     #[tokio::test]

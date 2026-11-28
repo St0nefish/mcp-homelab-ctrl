@@ -34,7 +34,7 @@
 //!
 //! 1. the node's directory has the same tree id in `fetched` as in
 //!    `installed`: nothing the node reads changed, whatever else did (the
-//!    controller's unsigned `changes/` and `baseline/` commits pass); or
+//!    controller's unsigned `changes/`, `baseline/` and `proposals/` commits pass); or
 //! 2. some commit `rev-list --no-merges --full-history installed..fetched --
 //!    <dir>/` lists (with no `installed`, at a first clone: every ancestor of
 //!    `fetched`) has the node directory's tree id of `fetched`, and carries a

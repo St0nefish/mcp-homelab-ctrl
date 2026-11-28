@@ -283,6 +283,9 @@ impl crate::HomelabServer {
         project_dir: Option<&str>,
         mut reasons: Vec<Reason>,
     ) -> Result<Vec<RenderItem>, HlError> {
+        if let Some(r) = self.capture_point() {
+            return r.map(|()| Vec::new());
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(Vec::new());
         }
@@ -341,6 +344,9 @@ impl crate::HomelabServer {
         mut reasons: Vec<Reason>,
         pre: Option<RenderCheck>,
     ) -> Result<Option<Approved>, HlError> {
+        if let Some(r) = self.capture_point() {
+            return r.map(|()| None);
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(None);
         }

@@ -176,6 +176,79 @@
 //! have is warned about at each load
 //! ([`PolicyConfig::unknown_trusted_nodes`]), not refused.
 //!
+//! # The `proposals` section
+//!
+//! The optional switch for durable proposals: a grant that may only
+//! *propose* an op (its rule's `approval: propose`) leaves a request for the
+//! owner to approve, which the server then replays.
+//!
+//! ```yaml
+//! proposals:
+//!   dashboard_bind: 0.0.0.0:8081   # reachable from the proxy's network; publish no port
+//!   public_base_url: https://triage.example.org
+//!   dashboard_users: [owner]
+//!   pending_ttl: 7d
+//!   deny_cooloff: 24h
+//!   flap_window: 15m
+//!   rate_cap: 20
+//!   callback_allowlist:
+//!     - https://courier.example.org/hooks/
+//!   callbacks:
+//!     courier: https://courier.example.org/hooks/triage
+//! ```
+//!
+//! Without the section, proposals are off and their tools are not offered;
+//! `proposals: {}` turns them on with every default below. Every key is
+//! optional and no other key is accepted ([`ProposalsSection`]):
+//!
+//! - `enabled` (default `true`): `false` keeps the section but turns
+//!   proposals off.
+//! - `dashboard_bind`: the `ip:port` the owner's dashboard listens on
+//!   (`proposals/dashboard.rs`); read once at startup (a listener cannot
+//!   move on a reload). With it set, the server refuses to start without
+//!   the reverse proxy's shared secret `HL_PROPOSALS_PROXY_SECRET`.
+//! - `public_base_url`: the `http` or `https` origin the owner reaches the
+//!   dashboard at, for links, the `Host` check and the `Origin` check of
+//!   its forms; no credentials, query or fragment. A dashboard behind TLS
+//!   must set it: without it the forms expect `Origin: http://<Host>`.
+//! - `dashboard_users`: the `Remote-User` names the dashboard admits, matched
+//!   exactly; empty or absent admits every user the proxy vouches for (so
+//!   the proxy's access rule must admit only the owner). Each name is 1 to
+//!   128 characters with no control character and no surrounding
+//!   whitespace. Read on every request, so a reload applies at once.
+//! - `pending_ttl` (default `7d`): how long a proposal waits for the owner
+//!   before it expires.
+//! - `deny_cooloff` (default `24h`): how long after a denial the same
+//!   steps for the same source and `dedupe_key` may not be proposed again
+//!   (other steps may).
+//! - `flap_window` (default `15m`): how long after a source reports a
+//!   proposal resolved a repeat of the same steps reopens it with its
+//!   history kept.
+//! - `rate_cap` (default `20`, 1 to 1000): the most proposals one grant may
+//!   create in an hour.
+//! - `callback_allowlist`: `http` or `https` URL prefixes a proposal's
+//!   outcome may be posted to. A prefix carries no credentials, query or
+//!   fragment.
+//! - `callbacks`: source name to the URL the outcome of that source's
+//!   proposals is posted to, signed (`proposals/notify.rs`). It is set here
+//!   and nowhere else: a grant does not carry one. Each URL must be an
+//!   `http` or `https` URL with a host and no credentials or fragment, and
+//!   must lie under an allowlist prefix: the same scheme, host and port,
+//!   and a path that begins with the prefix's path segments (a whole
+//!   segment, so `https://a.example/hooks/` admits `https://a.example/hooks/x`
+//!   but not `https://a.example/hooks-evil/` or `https://a.example.evil.com/`),
+//!   with no `.`, `..`, encoded slash or backslash in it. The same check
+//!   runs again at each send, so a reload that narrows the allowlist stops
+//!   a callback. It is checked when the file is read
+//!   ([`ProposalsSection::callback_url`]).
+//!
+//! The three durations are `<n>s`, `<n>m`, `<n>h` or `<n>d`, from 30 seconds
+//! to 90 days. They are not [`crate::approval::config::ApprovalTtl`]s, whose
+//! hour-long ceiling suits a prompt a person is looking at, not a request
+//! that waits days. Every value is checked when the file is read
+//! ([`ProposalsSection::checked`], [`ParseCause::Proposals`]); a bad one
+//! refuses the whole file.
+//!
 //! # Operation key scheme
 //!
 //! Keys are `"<category>.<action>"`, category-first for readability; one
@@ -357,6 +430,236 @@ struct RawPolicyConfig {
     file_rules: Option<FileRules>,
     #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
     trusted_projects: Vec<RawTrustedProject>,
+    proposals: Option<ProposalsSection>,
+}
+
+/// A span of time in the `proposals` section: `<n>s`, `<n>m`, `<n>h` or
+/// `<n>d`, from [`ProposalDuration::MIN`] to [`ProposalDuration::MAX`].
+/// Read exactly as written: no whitespace, no other unit, no sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProposalDuration(std::time::Duration);
+
+impl ProposalDuration {
+    pub const MIN: std::time::Duration = std::time::Duration::from_secs(30);
+    pub const MAX: std::time::Duration = std::time::Duration::from_secs(90 * 86_400);
+
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(std::time::Duration::from_secs(secs))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("{text:?} is not <n>s, <n>m, <n>h or <n>d");
+        let Some(unit) = text.chars().last() else {
+            return Err(bad());
+        };
+        let digits = &text[..text.len() - unit.len_utf8()];
+        let scale = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => return Err(bad()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let n: u64 = digits
+            .parse()
+            .map_err(|_| format!("{text:?} is out of range"))?;
+        let d = std::time::Duration::from_secs(n.saturating_mul(scale));
+        if !(Self::MIN..=Self::MAX).contains(&d) {
+            return Err(format!("{text:?} is outside 30s..90d"));
+        }
+        Ok(Self(d))
+    }
+
+    pub const fn duration(self) -> std::time::Duration {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ProposalDuration {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The `proposals` section (see the module doc). Its presence is what turns
+/// proposals on; every key is optional.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProposalsSection {
+    /// `false` keeps the section and turns proposals off.
+    pub enabled: bool,
+    /// Where the owner's dashboard listens. Startup-only.
+    pub dashboard_bind: Option<std::net::SocketAddr>,
+    /// The origin the owner reaches the dashboard at.
+    pub public_base_url: Option<String>,
+    /// The `Remote-User` names the dashboard admits; empty admits any.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    pub dashboard_users: Vec<String>,
+    /// How long a proposal waits for the owner before it expires.
+    pub pending_ttl: ProposalDuration,
+    /// How long after a denial the same steps for the same source and key may
+    /// not be proposed again.
+    pub deny_cooloff: ProposalDuration,
+    /// How long after a resolve a repeat of the same steps reopens the
+    /// proposal.
+    pub flap_window: ProposalDuration,
+    /// The most proposals one grant may create per hour.
+    pub rate_cap: u32,
+    /// URL prefixes a proposal's outcome may be posted to.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    pub callback_allowlist: Vec<String>,
+    /// Source name to the URL its proposals' outcomes are posted to; each
+    /// must lie under a `callback_allowlist` prefix.
+    #[serde(deserialize_with = "hlctrl_priv::yaml::null_default")]
+    pub callbacks: std::collections::BTreeMap<String, String>,
+}
+
+/// The most `rate_cap` may be.
+const MAX_PROPOSAL_RATE_CAP: u32 = 1000;
+
+impl Default for ProposalsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dashboard_bind: None,
+            public_base_url: None,
+            dashboard_users: Vec::new(),
+            pending_ttl: ProposalDuration::from_secs(7 * 86_400),
+            deny_cooloff: ProposalDuration::from_secs(86_400),
+            flap_window: ProposalDuration::from_secs(15 * 60),
+            rate_cap: 20,
+            callback_allowlist: Vec::new(),
+            callbacks: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Whether `url` lies under `prefix`: the same scheme, host and port, and
+/// the prefix's path segments as the first segments of the URL's path. Both
+/// are parsed URLs, so the host is compared as the client will connect to
+/// it (lowercased, IDNA, IP literals normalized) and `..` segments are
+/// already resolved.
+fn under_prefix(url: &reqwest::Url, prefix: &reqwest::Url) -> bool {
+    fn segments(u: &reqwest::Url) -> Vec<&str> {
+        let mut s: Vec<&str> = u.path_segments().map(Iterator::collect).unwrap_or_default();
+        while s.last() == Some(&"") {
+            s.pop();
+        }
+        s
+    }
+    url.scheme() == prefix.scheme()
+        && url.host_str().is_some()
+        && url.host_str() == prefix.host_str()
+        && url.port_or_known_default() == prefix.port_or_known_default()
+        && segments(url).starts_with(&segments(prefix))
+}
+
+impl ProposalsSection {
+    /// The URL a proposal of `source` is posted to: `Ok(None)` when no
+    /// callback is configured for it, the parsed URL when it is valid and
+    /// allowed, and the reason when it is not. The one place a callback URL
+    /// is judged: [`Self::checked`] runs it for every entry when the file is
+    /// read, and the sender runs it again before each send, on the policy
+    /// then in force.
+    pub fn callback_url(&self, source: &str) -> Result<Option<reqwest::Url>, String> {
+        let Some(raw) = self.callbacks.get(source) else {
+            return Ok(None);
+        };
+        let bad = |why: &str| format!("proposals.callbacks[{source}] {raw:?}: {why}");
+        crate::grant_report::ReportLink::parse(raw)?;
+        // Fail closed on what a URL parser would normalize away or read
+        // differently from a person: a backslash or an encoded dot, slash or
+        // backslash in the path is refused, not resolved.
+        let lower = raw.to_ascii_lowercase();
+        if raw.contains('\\')
+            || lower.contains("%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
+            return Err(bad(
+                "a path must not hold a backslash or an encoded dot or slash",
+            ));
+        }
+        let url = reqwest::Url::parse(raw).map_err(|e| bad(&e.to_string()))?;
+        if url.fragment().is_some() {
+            return Err(bad("must not carry a fragment"));
+        }
+        let allowed = self
+            .callback_allowlist
+            .iter()
+            .filter_map(|p| reqwest::Url::parse(p).ok())
+            .any(|p| under_prefix(&url, &p));
+        if !allowed {
+            return Err(bad("is not under any proposals.callback_allowlist prefix"));
+        }
+        Ok(Some(url))
+    }
+
+    /// The section, or why it is refused: a `public_base_url` or
+    /// `callback_allowlist` entry that is not an `http` or `https` URL with a
+    /// host and no credentials (a `public_base_url` also no query or
+    /// fragment, and an allowlist entry neither), a `callbacks` entry that is
+    /// not a valid URL under an allowlist prefix ([`Self::callback_url`]), a
+    /// `dashboard_users` entry that is not a valid approver name, or a
+    /// `rate_cap` outside 1 to 1000.
+    pub fn checked(self) -> Result<Self, String> {
+        for user in &self.dashboard_users {
+            crate::proposals::executor::approver(user)
+                .map_err(|e| format!("proposals.dashboard_users {user:?}: {e}"))?;
+        }
+        if let Some(url) = &self.public_base_url {
+            let parsed = http_url("proposals.public_base_url", url)?;
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(format!(
+                    "proposals.public_base_url {url:?} must not carry a query or fragment"
+                ));
+            }
+        }
+        for prefix in &self.callback_allowlist {
+            let parsed = http_url("proposals.callback_allowlist", prefix)?;
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(format!(
+                    "proposals.callback_allowlist {prefix:?} must not carry a query or fragment"
+                ));
+            }
+        }
+        for source in self.callbacks.keys() {
+            crate::proposals::tools::Source::parse(source)
+                .map_err(|why| format!("proposals.callbacks key {source:?}: {why}"))?;
+            self.callback_url(source)?;
+        }
+        if !(1..=MAX_PROPOSAL_RATE_CAP).contains(&self.rate_cap) {
+            return Err(format!(
+                "proposals.rate_cap {} is outside 1..={MAX_PROPOSAL_RATE_CAP}",
+                self.rate_cap
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// `value` as an absolute `http` or `https` URL with a host and no user name
+/// or password, or why `key` refuses it.
+fn http_url(key: &str, value: &str) -> Result<reqwest::Url, String> {
+    let bad = |why: &str| format!("{key} {value:?} is invalid: {why}");
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad("contains whitespace or a control character"));
+    }
+    let url = reqwest::Url::parse(value).map_err(|e| bad(&e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(bad("the scheme must be http or https"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(bad("no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(bad("must not carry a user name or password"));
+    }
+    Ok(url)
 }
 
 /// One `trusted_projects` entry as written.
@@ -483,6 +786,9 @@ pub struct PolicyConfig {
     /// The `trusted_projects` section, expired entries included: expiry is
     /// judged per call ([`Self::trusted`]).
     trusted_projects: Vec<TrustedProject>,
+    /// The `proposals` section: `None` when the file has none (proposals
+    /// are off).
+    proposals: Option<ProposalsSection>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -503,6 +809,9 @@ pub enum ParseCause {
     Principals(String),
     /// A `trusted_projects` entry that does not validate.
     TrustedProjects(String),
+    /// A `proposals` value the section's own checks refuse
+    /// ([`ProposalsSection::checked`]).
+    Proposals(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -518,7 +827,8 @@ impl fmt::Display for ParseCause {
             ),
             ParseCause::Approval(why)
             | ParseCause::Principals(why)
-            | ParseCause::TrustedProjects(why) => f.write_str(why),
+            | ParseCause::TrustedProjects(why)
+            | ParseCause::Proposals(why) => f.write_str(why),
         }
     }
 }
@@ -532,7 +842,8 @@ impl std::error::Error for ParseCause {
             | ParseCause::Shared(_)
             | ParseCause::Approval(_)
             | ParseCause::Principals(_)
-            | ParseCause::TrustedProjects(_) => None,
+            | ParseCause::TrustedProjects(_)
+            | ParseCause::Proposals(_) => None,
         }
     }
 }
@@ -993,6 +1304,7 @@ impl PolicyConfig {
             standards: None,
             file_rules: None,
             trusted_projects: Vec::new(),
+            proposals: None,
         }
     }
 
@@ -1025,6 +1337,12 @@ impl PolicyConfig {
         raw.principals = std::mem::take(&mut raw.principals)
             .checked()
             .map_err(|why| PolicyError::Parse(ParseCause::Principals(why)))?;
+        raw.proposals = raw
+            .proposals
+            .take()
+            .map(ProposalsSection::checked)
+            .transpose()
+            .map_err(|why| PolicyError::Parse(ParseCause::Proposals(why)))?;
         let trusted = trusted_projects(std::mem::take(&mut raw.trusted_projects))
             .map_err(|why| PolicyError::Parse(ParseCause::TrustedProjects(why)))?;
         let mut policy = Self::from_raw(raw);
@@ -1061,6 +1379,7 @@ impl PolicyConfig {
             standards: raw.standards,
             file_rules: raw.file_rules,
             trusted_projects: Vec::new(),
+            proposals: raw.proposals,
         }
     }
 
@@ -1086,6 +1405,21 @@ impl PolicyConfig {
     /// The `file_rules` section, when the file has one.
     pub fn file_rules(&self) -> Option<&FileRules> {
         self.file_rules.as_ref()
+    }
+
+    /// The `proposals` section, when the file has one (it may have
+    /// `enabled: false`; [`ProposalsSection::enabled`]).
+    pub fn proposals(&self) -> Option<&ProposalsSection> {
+        self.proposals.as_ref()
+    }
+
+    /// This policy with `section` as its `proposals` section, not run
+    /// through [`ProposalsSection::checked`]: what a test uses to stand for a
+    /// policy whose section the send-time checks must still judge.
+    #[cfg(test)]
+    pub fn with_proposals_unchecked(mut self, section: ProposalsSection) -> Self {
+        self.proposals = Some(section);
+        self
     }
 
     /// The `approval` section ([`crate::approval`]).
@@ -1552,6 +1886,329 @@ mod tests {
                 "{bad:?} must not parse"
             );
         }
+    }
+
+    /// No `proposals` section is no proposals; a bare or empty one is the
+    /// defaults, and a full one is read as written.
+    #[test]
+    fn the_proposals_section_is_absent_empty_or_full() {
+        assert!(PolicyConfig::defaults().proposals().is_none());
+        assert!(PolicyConfig::from_yaml("{}").unwrap().proposals().is_none());
+        assert!(
+            PolicyConfig::from_yaml("proposals:\n")
+                .unwrap()
+                .proposals()
+                .is_none(),
+            "a null section is an absent one"
+        );
+
+        let day = |n: u64| std::time::Duration::from_secs(n * 86_400);
+        let d = PolicyConfig::from_yaml("proposals: {}\n").unwrap();
+        let d = d.proposals().unwrap();
+        assert_eq!(d, &ProposalsSection::default());
+        assert!(d.enabled);
+        assert_eq!(d.dashboard_bind, None);
+        assert_eq!(d.public_base_url, None);
+        assert_eq!(d.pending_ttl.duration(), day(7));
+        assert_eq!(d.deny_cooloff.duration(), day(1));
+        assert_eq!(
+            d.flap_window.duration(),
+            std::time::Duration::from_secs(900)
+        );
+        assert_eq!(d.rate_cap, 20);
+        assert!(d.callback_allowlist.is_empty());
+
+        let full = PolicyConfig::from_yaml(
+            "proposals:\n  enabled: false\n  dashboard_bind: 127.0.0.1:8081\n  \
+             public_base_url: https://triage.example.org\n  pending_ttl: 3d\n  \
+             deny_cooloff: 2h\n  flap_window: 90s\n  rate_cap: 5\n  \
+             callback_allowlist:\n    - https://courier.example.org/hooks/\n    - http://10.0.0.2:8080\n",
+        )
+        .unwrap();
+        let p = full.proposals().unwrap();
+        assert!(!p.enabled);
+        assert_eq!(p.dashboard_bind, Some("127.0.0.1:8081".parse().unwrap()));
+        assert_eq!(
+            p.public_base_url.as_deref(),
+            Some("https://triage.example.org")
+        );
+        assert_eq!(p.pending_ttl.duration(), day(3));
+        assert_eq!(
+            p.deny_cooloff.duration(),
+            std::time::Duration::from_secs(7200)
+        );
+        assert_eq!(p.flap_window.duration(), std::time::Duration::from_secs(90));
+        assert_eq!(p.rate_cap, 5);
+        assert_eq!(
+            p.callback_allowlist,
+            ["https://courier.example.org/hooks/", "http://10.0.0.2:8080"]
+        );
+        // A bare list key is empty.
+        let bare = PolicyConfig::from_yaml("proposals:\n  callback_allowlist:\n").unwrap();
+        assert!(bare.proposals().unwrap().callback_allowlist.is_empty());
+        assert!(d.dashboard_users.is_empty());
+        let users =
+            PolicyConfig::from_yaml("proposals:\n  dashboard_users: [owner, 'a b']\n").unwrap();
+        assert_eq!(users.proposals().unwrap().dashboard_users, ["owner", "a b"]);
+    }
+
+    /// A duration ending in a multibyte character is an error, not a panic.
+    #[test]
+    fn a_duration_ending_in_a_multibyte_character_is_refused() {
+        for text in ["7日", "日", "5é", "", "d"] {
+            assert!(ProposalDuration::parse(text).is_err(), "{text:?}");
+        }
+        assert_eq!(
+            ProposalDuration::parse("7d").unwrap().duration().as_secs(),
+            7 * 86_400
+        );
+    }
+
+    /// An unknown key or a bad value in `proposals` refuses the whole file,
+    /// with the key named for the owner.
+    #[test]
+    fn a_bad_proposals_section_refuses_the_file() {
+        for (bad, says) in [
+            ("proposals:\n  enabeld: true\n", "enabeld"),
+            (
+                "proposals:\n  dashboard_bind: localhost\n",
+                "socket address",
+            ),
+            (
+                "proposals:\n  dashboard_bind: 127.0.0.1\n",
+                "socket address",
+            ),
+            ("proposals:\n  pending_ttl: 7\n", "<n>s, <n>m, <n>h or <n>d"),
+            (
+                "proposals:\n  pending_ttl: 7w\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  pending_ttl: ' 7d'\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  pending_ttl: -1d\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            ("proposals:\n  deny_cooloff: 10s\n", "outside 30s..90d"),
+            ("proposals:\n  flap_window: 91d\n", "outside 30s..90d"),
+            ("proposals:\n  rate_cap: 0\n", "rate_cap"),
+            ("proposals:\n  rate_cap: 1001\n", "rate_cap"),
+            ("proposals:\n  rate_cap: -1\n", "invalid u32"),
+            (
+                "proposals:\n  public_base_url: ftp://triage.example.org\n",
+                "http or https",
+            ),
+            (
+                "proposals:\n  public_base_url: https://u:p@triage.example.org\n",
+                "user name or password",
+            ),
+            (
+                "proposals:\n  public_base_url: https://triage.example.org/?a=1\n",
+                "query or fragment",
+            ),
+            (
+                "proposals:\n  public_base_url: https://triage.example.org/#x\n",
+                "query or fragment",
+            ),
+            (
+                "proposals:\n  public_base_url: not a url\n",
+                "public_base_url",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['file:///etc/passwd']\n",
+                "callback_allowlist",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://u:p@h.example.org/']\n",
+                "user name or password",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['']\n",
+                "callback_allowlist",
+            ),
+            (
+                "proposals:\n  dashboard_users: [' owner']\n",
+                "dashboard_users",
+            ),
+            ("proposals:\n  dashboard_users: ['']\n", "dashboard_users"),
+            (
+                "proposals:\n  dashboard_users: [\"own\\ter\"]\n",
+                "dashboard_users",
+            ),
+            (
+                "proposals:\n  pending_ttl: 7日\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  pending_ttl: 日\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  flap_window: 5é\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            ("proposals: yes\n", ""),
+        ] {
+            let e = PolicyConfig::from_yaml(bad).unwrap_err();
+            assert!(matches!(e, PolicyError::Parse(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(says), "{bad:?}: {e}");
+        }
+        // The values `checked` refuses surface as the typed cause.
+        let e = PolicyConfig::from_yaml("proposals:\n  rate_cap: 0\n").unwrap_err();
+        assert!(
+            matches!(e, PolicyError::Parse(ParseCause::Proposals(_))),
+            "{e:?}"
+        );
+    }
+
+    /// A section with `allow` as its prefixes and `url` as the callback of
+    /// source `s`.
+    fn callback_section(allow: &[&str], url: &str) -> ProposalsSection {
+        ProposalsSection {
+            callback_allowlist: allow.iter().map(|s| s.to_string()).collect(),
+            callbacks: [("s".to_string(), url.to_string())].into(),
+            ..ProposalsSection::default()
+        }
+    }
+
+    /// The callback URL of source `s`, or why it is refused.
+    fn callback_ok(allow: &[&str], url: &str) -> Result<(), String> {
+        callback_section(allow, url)
+            .callback_url("s")
+            .map(|u| assert!(u.is_some()))
+    }
+
+    #[test]
+    fn a_callback_url_must_lie_under_an_allowlist_prefix() {
+        let allow = ["https://good.example/hooks/", "http://10.0.0.5:8080"];
+        for ok in [
+            "https://good.example/hooks/triage",
+            "https://good.example/hooks/",
+            "https://good.example/hooks",
+            "https://GOOD.example/hooks/a/b?x=1",
+            "https://good.example:443/hooks/a",
+            "http://10.0.0.5:8080/anything/at/all",
+        ] {
+            assert_eq!(callback_ok(&allow, ok), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            // The userinfo trick: the host is what follows the `@`.
+            ("https://good.example@evil.com/hooks/a", "user name"),
+            ("https://good.example:pw@good.example/hooks/a", "user name"),
+            // A longer host that merely starts with the allowed one.
+            ("https://good.example.evil.com/hooks/a", "allowlist"),
+            ("https://evil.com/good.example/hooks/a", "allowlist"),
+            ("https://notgood.example/hooks/a", "allowlist"),
+            // The port, the scheme, and the default port of the other one.
+            ("https://good.example:8443/hooks/a", "allowlist"),
+            ("http://good.example/hooks/a", "allowlist"),
+            ("http://10.0.0.5/x", "allowlist"),
+            ("https://10.0.0.5:8080/x", "allowlist"),
+            // Path prefixes stop at a segment.
+            ("https://good.example/hooks-evil/a", "allowlist"),
+            ("https://good.example/hooksevil", "allowlist"),
+            ("https://good.example/", "allowlist"),
+            ("https://good.example/other/hooks/a", "allowlist"),
+            // Dot segments, in the open and encoded.
+            ("https://good.example/hooks/../admin", "allowlist"),
+            ("https://good.example/hooks/%2e%2e/admin", "encoded"),
+            ("https://good.example/hooks/%2E%2E/admin", "encoded"),
+            ("https://good.example/hooks%2f..%2fadmin", "encoded"),
+            ("https://good.example/hooks/a%5cb", "encoded"),
+            ("https://good.example\\@evil.com/hooks/a", "encoded"),
+            ("https://good.example/hooks/a#frag", "fragment"),
+            // An IP literal that is not listed, in its other spellings.
+            ("http://127.0.0.1:8080/x", "allowlist"),
+            ("http://[::1]:8080/x", "allowlist"),
+            ("http://2130706433:8080/x", "allowlist"),
+            ("http://0x7f.1:8080/x", "allowlist"),
+            // Not a URL a callback may use.
+            ("file:///etc/passwd", "http or https"),
+            ("ftp://good.example/hooks/a", "http or https"),
+            ("https://good.example/hooks/a b", "whitespace"),
+            ("", "bytes"),
+        ] {
+            let e = callback_ok(&allow, bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        // No allowlist, no callback.
+        assert!(callback_ok(&[], "https://good.example/hooks/a").is_err());
+        // An IP-literal prefix admits only that IP.
+        assert_eq!(
+            callback_ok(&["http://10.0.0.5:8080/"], "http://10.0.0.5:8080/x"),
+            Ok(())
+        );
+        assert!(callback_ok(&["http://10.0.0.5:8080/"], "http://10.0.0.50:8080/x").is_err());
+        // A source with no entry has no callback.
+        assert_eq!(
+            callback_section(&allow, "https://good.example/hooks/a").callback_url("other"),
+            Ok(None)
+        );
+    }
+
+    /// `callbacks` is read from `server.yaml` only and judged when the file is
+    /// read: a URL the allowlist does not admit refuses the whole file.
+    #[test]
+    fn callbacks_are_validated_at_load() {
+        let ok = PolicyConfig::from_yaml(
+            "proposals:\n  callback_allowlist: ['https://courier.example.org/hooks/']\n  \
+             callbacks:\n    courier: https://courier.example.org/hooks/triage\n    \
+             'agent two': https://courier.example.org/hooks/two\n",
+        )
+        .unwrap();
+        let p = ok.proposals().unwrap();
+        assert_eq!(p.callbacks.len(), 2);
+        assert!(p.callback_url("courier").unwrap().is_some());
+        assert!(p.callback_url("agent two").unwrap().is_some());
+        let bare = PolicyConfig::from_yaml("proposals:\n  callbacks:\n").unwrap();
+        assert!(bare.proposals().unwrap().callbacks.is_empty());
+
+        for (bad, says) in [
+            (
+                "proposals:\n  callbacks:\n    s: https://courier.example.org/hooks/x\n",
+                "callback_allowlist prefix",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://courier.example.org/hooks/']\n  \
+                 callbacks:\n    s: https://courier.example.org.evil.com/hooks/x\n",
+                "callback_allowlist prefix",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  \
+                 callbacks:\n    s: https://u:p@h.example/x\n",
+                "user name or password",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  \
+                 callbacks:\n    ' s': https://h.example/x\n",
+                "leading or trailing whitespace",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/?q=1']\n",
+                "query or fragment",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  callbacks:\n    s: 7\n",
+                "",
+            ),
+            (
+                "proposals:\n  callback_allowlist: ['https://h.example/']\n  callbacks: [a]\n",
+                "",
+            ),
+        ] {
+            let e = PolicyConfig::from_yaml(bad).unwrap_err();
+            assert!(matches!(e, PolicyError::Parse(_)), "{bad:?}: {e:?}");
+            assert!(e.to_string().contains(says), "{bad:?}: {e}");
+        }
+        // `enabled: false` does not skip the check.
+        assert!(
+            PolicyConfig::from_yaml(
+                "proposals:\n  enabled: false\n  callbacks:\n    s: https://x.example/y\n"
+            )
+            .is_err()
+        );
     }
 
     /// `trusted_projects` is keyed by node and project, needs a reason, and

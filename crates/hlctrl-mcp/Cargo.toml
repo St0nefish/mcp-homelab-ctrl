@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 hlctrl-core = { workspace = true }
-rmcp = { version = "3.11", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
 tokio        = { workspace = true }
@@ -53,6 +53,15 @@ http-body-util = "0.1"
 # `Buf` of the bytes it counts. Both are already in the tree through axum.
 http-body = "1"
 bytes = "1"
+# `ServiceExt::oneshot`: the proposal dispatcher sends a tool call to the MCP
+# service in-process (`proposals::dispatch`). Already in the tree through axum.
+tower = { version = "0.5", features = ["util"] }
+# The proposals dashboard (`proposals::dashboard`): HTML rendered on the
+# server with compile-time escaping (rendered to a `String`, so no web
+# framework feature), and constant-time comparison of the proxy's shared
+# secret (`subtle` is already in the tree through the crypto crates).
+maud = "0.27"
+subtle = "2.6"
 
 [[test]]
 name = "integration"
@@ -75,7 +84,7 @@ reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 # An rmcp client over an in-memory transport, for the approval tests
 # (elicitation answers, `homelab_approve`).
-rmcp = { version = "3.11", features = ["client"] }
+rmcp = { version = "3.12", features = ["client"] }
 serial_test = "4"
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }

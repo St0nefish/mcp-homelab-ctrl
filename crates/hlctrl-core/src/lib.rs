@@ -42,6 +42,7 @@ pub mod logs;
 pub mod loki;
 pub mod node_ops;
 pub mod op_target;
+pub mod proposal_index;
 pub mod resolver;
 pub mod self_network;
 pub mod standards;

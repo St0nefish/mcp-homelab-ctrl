@@ -119,6 +119,9 @@ impl HomelabServer {
         tool: &str,
         ask: &ApprovalAsk,
     ) -> Result<Vec<RenderItem>, HlError> {
+        if let Some(r) = self.capture_point() {
+            return r.map(|()| Vec::new());
+        }
         if matches!(principal, Principal::Grant(_)) {
             return Ok(Vec::new());
         }

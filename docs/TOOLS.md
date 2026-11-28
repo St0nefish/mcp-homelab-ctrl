@@ -26,7 +26,9 @@ gate, per request. Tier is `base` for reads, `write` for the rest, and `admin` f
 the administration tools. The infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
-(§Grant status report). `homelab_changelog_search` is always listed; without
+(§Grant status report). The proposal tools are listed only with a state
+directory and an enabled `proposals` section in `server.yaml`, and
+`homelab_propose`, `homelab_proposal_sync` and `homelab_proposal_resolve` only to a grant (§Proposals). `homelab_changelog_search` is always listed; without
 the wiki configuration (§Configuration, *Changelog search wiki*) a call
 is answered by the keyword fallback. `homelab_usage` is listed to every caller, every
 grant included (§Service usage). The server also serves prompts to
@@ -52,8 +54,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -85,12 +87,13 @@ or a stored one, is read as the tool that replaced it; a description-overrides
 key naming one is refused (§Description overrides). The table is
 `ops::TOOL_ALIASES`. The tool that replaced a former one performs more ops
 than it did, so a former name never relaxes it: `required` under a former
-name carries across, but `not_required` applies only when the former names
-set to it together cover every op of the current tool
+name carries across (as does `propose`), but `not_required` applies only when
+the former names set to it together cover every op of the current tool
 (the ops column of `ops::TOOL_ALIASES`); otherwise it is dropped, with a
 warning in the server log (once per distinct drop per server process), and
 the tool keeps its default. Two keys that meet on one tool
-and disagree resolve to `required`.
+and disagree resolve to the stricter (`propose` over `required` over
+`not_required`).
 
 | Former name | Now |
 | --- | --- |
@@ -193,7 +196,14 @@ and disagree resolve to `required`.
   needs the user's approval, and asks through the client's *gate*. Grant
   principals (tenants) are never asked: their calls are confined by their
   rules and the node's helper, and their tool list carries the per-grant
-  approval flags only.
+  approval flags only. A grant's `approval` value is `required` (advertise
+  the flag), `not_required` (advertise none) or `propose`: the grant may not
+  call the op directly and may only propose it, so no flag is advertised for
+  it (a `propose` value resolves to not flagged, as `not_required` does). Where
+  two settings of one key meet, the stricter wins: `propose` over `required`
+  over `not_required`. A grant's direct call of a `propose` op is refused
+  `propose_only` (tenant only; an operator is never held to it), and
+  `homelab_propose` is how the grant asks the owner for it (§Proposals).
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
     (the tools marked `*`); `dynamic` asks when a trigger fires
@@ -942,6 +952,47 @@ and disagree resolve to `required`.
     reason and what the call named or resolved to. See §Routes and
     principals. An operator never gets this error.
 
+  - `propose_only` (+`op`) — the caller is a grant whose rules give `op` on
+    what the call resolved to as `approval: propose`: it may only propose
+    the call (`homelab_propose`), and the owner's approval of the proposal is
+    what runs it. Raised only for a target the grant's rules cover, after
+    the scope check, so it tells the grant nothing about what lies outside
+    its scope. Nothing ran. An operator never gets this error.
+
+  - `proposal_step_refused` (+`data`: `step`, `tool`, `reason`, `cause`) —
+    `homelab_propose` refused the whole proposal because of step `step`, and
+    stored nothing. `reason` is `not_proposable` (the tool cannot be a
+    step), `invalid_args` (its arguments are too large), `rejected` (the
+    call was refused before the tool ran: an unknown tool, invalid
+    arguments), `refused` (the tool refused it: out of scope, invalid, a
+    missing reason), `not_propose_only` (the grant may call the op itself,
+    so it calls it rather than proposing it), `capture_failed` or
+    `dispatch_failed` (a server fault). `cause` is the step's own error
+    envelope when it had one (`forbidden_by_grant`, `reason_required`, ...),
+    else `null`.
+
+  - `proposal_rate_limited` (+`cap`, `retry_after`) — the grant made `cap`
+    proposals in the last hour (`proposals.rate_cap`); `retry_after` is the
+    seconds until its oldest one leaves the window. A repeat that only
+    updates a pending proposal (its `dedupe_key`) is not counted. Nothing
+    was stored.
+
+  - `proposal_key_held` — a pending proposal with the same `source` and
+    `dedupe_key` was made by another grant; nothing was stored. Use another
+    source or key.
+
+  - `denied_recently` (+`proposal_id`, `deny_reason`, `decided_at`) —
+    `homelab_propose` asked for the same op (tools, digests and arguments,
+    but for each step's `reason` and `changelog`) under a `source` and `dedupe_key` for which the owner denied this grant's
+    proposal `proposal_id` at `decided_at`, less than `proposals.deny_cooloff`
+    ago; `deny_reason` is the owner's reason (or `null`). Nothing was stored.
+    Propose something different, or nothing; the same op is accepted again once
+    the cool-off is over. Other steps for the same key are not refused.
+
+  - `proposals_unavailable` — a proposal tool ran while `server.yaml` has no
+    enabled `proposals` section. (The tools are not listed then, so this is
+    reached only by a call that raced a reload.)
+
   - `grant_inactive` (+`id`, `status`: `revoked` | `expired`) — an admin
     tool was asked to change a grant that is no longer active
     (`homelab_grant_extend`, `homelab_grant_update`).
@@ -950,21 +1001,21 @@ and disagree resolve to `required`.
     created without an expiry; it lasts until it is revoked, so there is
     nothing to extend. Nothing changed.
 
-  - `not_a_grant` — `homelab_report_status` was reached by a caller that is
-    not a grant principal. (The tool is not listed to an operator, so this is
-    reached only by a call that bypassed the list.)
+  - `not_a_grant` — `homelab_report_status` or `homelab_propose` was reached
+    by a caller that is not a grant principal. (The tools are not listed to
+    an operator, so this is reached only by a call that bypassed the list.)
 
   - `spec_changed` (+`id`, `current_spec_hash`) — `homelab_grant_update`
     named a spec (`expected_spec_hash`) that is no longer the grant's;
     nothing changed. Read the grant again and resubmit against
     `current_spec_hash`.
 
-  - `state_unavailable` — an admin tool or `homelab_report_status` ran
-    without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
+  - `state_unavailable` — an admin tool, `homelab_report_status` or a
+    proposal tool ran without `HOMELAB_MCP_STATE_DIR`. (The tools are not listed then, so this
     is reached only by a call that bypassed the list.)
 
   - `state_store_failed` — the state database failed, or a stored grant,
-    report or audit row no longer parses; `message` carries the whole cause
+    report, proposal or audit row no longer parses; `message` carries the whole cause
     chain.
 
   - `git` — a git command outside the retryable changelog push path failed to
@@ -4411,6 +4462,621 @@ so `hlctrl` has no counterpart.
 
 ---
 
+## Proposals — tier: write (propose, grant only) / base (reads)
+
+How a grant asks the owner to run calls it may not make itself
+(`crates/hlctrl-mcp/src/proposals.rs`, `proposals/tools.rs`,
+`proposals/dispatch.rs`). A grant whose rule gives an op `approval: propose`
+may not call it (`propose_only`); it proposes the call instead, and the
+owner's approval of the proposal is what runs it. Listed only with
+`HOMELAB_MCP_STATE_DIR` set and an enabled `proposals` section in
+`server.yaml` (`crates/hlctrl-mcp/src/policy.rs` `ProposalsSection`); `homelab_propose`,
+`homelab_proposal_sync` and `homelab_proposal_resolve` are listed to grant
+principals only and act on the calling grant's own proposals; the reads
+(`homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search`)
+are listed to grants (their own grant's proposals) and operators (every
+proposal). None is flagged `requiresUserInteraction`.
+MCP-only: proposals live in the server's state database, which `hlctrl` does
+not reach, so the CLI has no counterpart.
+
+Retention: a finished proposal (`done`, `failed`, `denied`, `expired`,
+`superseded`, `resolved` or `interrupted`) is kept indefinitely, with its
+steps, its `log` and its search row. No sweep removes any of them; the
+database grows only as fast as the per-grant rate cap (`proposals.rate_cap`)
+lets grants create proposals.
+
+### `homelab_propose`
+
+- **Args:** `steps` (1-16, each `{tool, args}`: `tool` one of
+  `homelab_compose`, `homelab_compose_remove`, `homelab_compose_run`,
+  `homelab_job_start`, `homelab_job_remove`, `homelab_docker_exec`,
+  `homelab_docker_copy_in`; `args` the tool's arguments exactly as for a
+  direct call, its `reason` included, at most 65536 bytes of JSON),
+  `rationale` (1-4000 characters, no control character other than a
+  newline or a tab), `priority` (0-100, higher is more urgent), `evidence`
+  (any JSON, optional, at most 65536 bytes), `dedupe_key` (optional, 1-200
+  bytes of letters, digits and `. _ : / @ = + -`), `source` (optional, 1-128
+  characters, no control character or surrounding whitespace; the grant's
+  label when omitted). Unknown arguments are refused, and every value is
+  checked before any step is captured; nothing is cleaned.
+
+- **Behavior:** checks `proposal.create` against the global target first.
+  Each step is then *captured*: the server makes the step's call itself, as
+  the calling grant, through the same MCP service and `tools/call` path a
+  client's call takes (tool visibility, the grant's reason and changelog
+  refusals, the tool's own target resolution and authorization, the audit
+  row), in a capture mode that only the server's own dispatch can set: a
+  request's arguments, `_meta` or headers cannot. The call stops at its
+  first approval settle point, before it acts on a node, and leaves what it
+  would have asked: its ops, the target it resolved to (what each
+  authorization admitted) and that request's digest. Only the tools above
+  can be steps: each resolves, authorizes and settles in its handler, so
+  its capture is judged on what it resolved to and never runs. A step is
+  kept only if one op it authorized is one the grant may only propose; a
+  step whose op the grant may call itself is refused (`not_propose_only`).
+  Any refused step refuses the whole proposal and stores nothing. The
+  captured steps are stored in order, with their arguments, resolved target
+  and digest, as one `pending` proposal of the grant (`proposals.rate_cap`
+  proposals per grant per hour). A repeat with the `source` and `dedupe_key`
+  of a pending proposal of the same grant creates nothing: it updates that
+  proposal's rationale, evidence and priority and answers `deduped: true`;
+  its steps are kept (they are what the owner decides on), and
+  `steps_changed` says whether the repeat asked for another op (judged as
+  below: a repeat that only rewords a step's `reason` or `changelog` is the
+  same op). Nothing runs until the owner approves.
+
+  Two more rules apply to a proposal with a `dedupe_key`, each to the
+  proposals of the same grant, `source` and key, and each judged on the
+  *same op*: the same tools, digests and arguments, in order, leaving out each
+  step's `reason` and `changelog` arguments (an agent words its reason afresh
+  on every run, so rewording it does not make another op). Other steps are an
+  ordinary new proposal.
+
+  - **Deny cool-off.** While a proposal of the same steps was *denied* by the
+    owner less than `proposals.deny_cooloff` ago (default 24h), the proposal
+    is refused `denied_recently`, naming the denied proposal, the owner's
+    reason and when it was decided, so the agent proposes something
+    different, or nothing. After the cool-off the same op is proposed again.
+  - **Flap guard.** If the latest proposal of the key was `resolved`
+    (`homelab_proposal_resolve`) less than `proposals.flap_window` ago
+    (default 15m), and the steps are the same, that proposal is *reopened*
+    instead of a new one being created: back to `pending` with the new
+    rationale, evidence and priority, its wait (and so its expiry) starting
+    again, its `log` kept, and `reopened: true` in the answer. Matrix gets a
+    "Reopened proposal" notice (§Notifying and calling back). A reopening
+    counts toward `proposals.rate_cap` like a creation.
+
+- **Returns:** `{ "proposal_id": 12, "state": "pending", "deduped": false,
+  "steps_changed": false, "reopened": false }`.
+
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `proposal.create`),
+  `proposal_step_refused`, `proposal_rate_limited`, `proposal_key_held`,
+  `denied_recently`, `not_a_grant`, `proposals_unavailable`,
+  `state_unavailable`, `state_store_failed`.
+
+### `homelab_proposal_list`
+
+- **Args:** `source`, `state` (`pending`, `approved`, `executing`, `done`,
+  `failed`, `denied`, `expired`, `superseded`, `resolved`, `interrupted`),
+  `dedupe_key`, `node`, `project` (each optional: only proposals a step of
+  which resolved to that node or project), `limit` (1-200, default 50).
+- **Behavior:** checks `proposal.list` against the global target. A grant
+  is answered its own grant's proposals, an operator every one. The open
+  proposals (`pending`, `approved`, `executing`) come first, then the
+  finished ones; each group by priority, highest first, then the open ones
+  oldest first and the finished ones newest first. Every filter, `node` and
+  `project` included (they read the stored steps), is applied before
+  `limit` cuts the list.
+- **Returns:** `{ "count": 1, "proposals": [<proposal>] }`, a proposal being
+  `{ "id", "source", "dedupe_key", "grant_id", "proposer", "rationale",
+  "evidence", "priority", "state", "failed_step", "decided_by", "decided_at",
+  "deny_reason", "result", "created_at", "updated_at",
+  "condition_cleared": { "reason", "at" } | null, "steps": [{ "idx",
+  "tool", "args", "resolved_target", "digest", "state", "result" }],
+  "log": [{ "at", "kind", "detail" }] }` (timestamps RFC 3339 UTC).
+  `condition_cleared` is set when the source reported the condition gone
+  while the proposal was `approved` or `executing` (§`homelab_proposal_resolve`).
+  `log` is the proposal's own append-only history, oldest first: `created`,
+  every change of state (`kind` is the state it moved to; `detail` holds
+  `from` and, as they apply, `decided_by`, `deny_reason`, `failed_step` and
+  a resolution's `reason`), `reopened` and `condition_cleared`. The
+  rationale, evidence, source, dedupe key, deny reason, results, the
+  clearing reason, each log entry's detail and each step's arguments and
+  resolved target are listed in `untrusted`.
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `proposal.list`),
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
+
+### `homelab_proposal_get`
+
+- **Args:** `id` (the proposal's id).
+- **Behavior:** checks `proposal.read` against the global target. A grant
+  reads only its own grant's proposals: another grant's id is `not_found`,
+  as an unknown one is. An operator reads any.
+- **Returns:** `{ "proposal": <proposal> }` (as in `homelab_proposal_list`).
+- **Errors:** `not_found`, `forbidden_by_grant` (`op` `proposal.read`),
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
+
+### `homelab_proposal_sync`
+
+For a source that reports what is open as a whole list (a snapshot), not one
+event at a time.
+
+- **Args:** `keys` (0-500 dedupe keys, each as for `homelab_propose`),
+  `source` (optional; the grant's label when omitted).
+- **Behavior:** checks `proposal.sync` against the global target. Every
+  `pending` proposal of the calling grant, in `source`, whose `dedupe_key` is
+  not in `keys` becomes `superseded` (a newer snapshot replaced it; distinct
+  from `expired` and from `resolved`). Only the calling grant's proposals are
+  touched, never another grant's, whatever source label they share. A
+  proposal without a `dedupe_key`, and one that is `approved`, `executing` or
+  decided, is left alone. An empty `keys` supersedes every keyed pending
+  proposal of the source. A grant only; an operator is `not_a_grant`. The
+  superseded proposals get a final-state search document
+  (`homelab_proposal_search`).
+- **Returns:** `{ "superseded": [3, 5] }` (ids, oldest first).
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op` `proposal.sync`),
+  `not_a_grant`, `proposals_unavailable`, `state_unavailable`,
+  `state_store_failed`.
+
+### `homelab_proposal_resolve`
+
+For a source whose condition cleared on its own (a Grafana `RESOLVED`
+notification, an agent run that finds the alert gone).
+
+- **Args:** `dedupe_key`, `reason` (1-1000 characters, no control character
+  other than a newline or a tab), `source` (optional; the grant's label when
+  omitted), `evidence` (optional, any JSON, at most 65536 bytes).
+- **Behavior:** checks `proposal.resolve` against the global target. The
+  calling grant's `pending` proposal of `source` and `dedupe_key` becomes
+  `resolved` (the condition cleared without action; distinct from
+  `superseded` and `expired`), with `{ "reason", "evidence" }` as its
+  `result`. The owner's dashboard greys it out, and Matrix gets a short
+  follow-up ("resolved on its own: <reason>"); the source that made the call
+  is not called back. A proposal that is already `approved` or `executing` is
+  **not** touched and runs to completion: its id is returned in `running`,
+  the dashboard shows the note, and when the run ends its `result` gains
+  `condition_cleared: { "reason", "at" }`, whether it ended `done`, `failed`
+  or `interrupted`. A final proposal is not changed. Only the calling grant's
+  proposals are touched, never another grant's. Nothing found is an empty
+  answer, not an error, so every `RESOLVED` notification can be mapped to a
+  call. If the same grant proposes the same steps for the key again within
+  `proposals.flap_window`, the proposal is reopened (§`homelab_propose`). A
+  grant only; an operator is `not_a_grant`. The op is `proposal.resolve`
+  (not `proposal.create`) so a grant that may only report a clearing need not
+  be able to propose.
+- **Returns:** `{ "resolved": [7], "running": [] }` (ids).
+- **Errors:** `invalid_input`, `forbidden_by_grant` (`op`
+  `proposal.resolve`), `not_a_grant`, `proposals_unavailable`,
+  `state_unavailable`, `state_store_failed`.
+
+### `homelab_proposal_search`
+
+Has this happened before, what was proposed and how did it end.
+
+- **Args:** `query` (words: at most 500 characters), `limit` (1-50, default
+  10).
+- **Behavior:** checks `proposal.search` against the global target. Searches
+  the proposals in a final state: `done`, `failed`, `denied`, `expired`,
+  `superseded`, `resolved` and `interrupted`; `pending`, `approved` and
+  `executing` proposals are not searched (`homelab_proposal_list` covers live
+  ones). A grant searches the proposals of its own grant (as
+  `homelab_proposal_list` does); an operator searches every proposal.
+  - **Wiki first.** With the wiki configured (`HOMELAB_MCP_WIKI_URL` and
+    `HOMELAB_MCP_WIKI_TOKEN`, the instance `homelab_changelog_search` uses)
+    and the proposal index on (the server started with a state clone), the
+    wiki ranks the proposal index's documents (`proposals/<id>.md` in the
+    state repo, §The proposal index): one chunk search restricted to
+    `proposals/`, asking for as many chunks as the wiki allows, one hit per
+    document at its best chunk's score. Each hit is resolved by the id in its
+    path (exactly `proposals/<id>.md`) against the server's own proposals: a
+    path that is not a proposal document, an id with no proposal, one not in
+    a final state and, for a grant, another grant's proposal are dropped.
+    What a hit returns is the stored proposal's, never the document's text;
+    the wiki supplies only the order and the `score`.
+  - **The local index fills in.** When the wiki's hits that survive this
+    resolution are fewer than `limit`, the local index (below) is searched
+    too and its hits that are not already among the wiki's follow them, up
+    to `limit`, ranked after them. This finds what the wiki's ranking
+    misses: the wiki ranks every grant's documents within its chunk limit
+    before the hits are scoped to the caller, so other grants' documents
+    can fill it; and a proposal is in the wiki only once the index has
+    written its document and the wiki has indexed it. The reply carries
+    `"source": "wiki"` when every hit is the wiki's, `"source":
+    "wiki+local"` when local hits were added, and `wiki_hits`, how many of
+    the hits (the first ones) the wiki ranked. A local hit's `score` is the
+    local index's, not on the wiki's scale. There is no `degraded`: the
+    wiki answered.
+  - **Local fallback.** With no wiki configured, with the index off, or when
+    the wiki fails in any way (no answer, a server failure, a query it could not embed, a
+    refused token or query, an answer it cannot read), the search is answered
+    by the controller's own full-text index (SQLite FTS5, best match first).
+    The reply then carries `"source": "local"` and `degraded`: `mode`
+    (`local`), `reason` (`not_configured`, `index_off` (a wiki is configured
+    but this server writes no documents for it, and it is not asked),
+    `unreachable`, `server`, `embedding_unavailable` or `wiki_error`) and a
+    fixed `message` (never the
+    wiki's text). The local index holds one document per proposal, written in
+    the same database transaction as every change into a final state, so none
+    is missed, and removed when a resolved proposal is reopened: the source,
+    dedupe key, node, project and service names its steps resolved to,
+    rationale, evidence, each step's tool and arguments, the outcome,
+    approver, deny reason and result.
+  - **The query.** The query is untrusted text: only its words (letters and
+    digits; the first 16, at most 64 characters each) reach either backend.
+    The wiki gets them as plain words joined by spaces, the local index as
+    quoted terms, any of which may match, with stemming. `OR`, `NEAR`, `*`,
+    `"`, parentheses and `column:` filters in it are words or separators,
+    never search syntax. A query with no word is refused before either
+    backend is asked.
+  - Free text in both indexes has control and invisible characters removed
+    and whitespace collapsed, and is cut to a size; there is no scrubber for
+    secret values on the controller, which relies on the nodes scrubbing what
+    they return before a proposal keeps it.
+- **Returns:** `{ "count": 1, "source": "wiki", "hits": [{ "id", "state",
+  "source", "dedupe_key", "rationale" (cut to 300 characters), "decision"
+  (`approved`, `denied` or `none` for an expired, superseded or resolved
+  one), "approver", "deny_reason", "result" (compact JSON cut to 500
+  characters), "created_at", "decided_at", "updated_at", "rank" (1 is best),
+  "score" (higher is better: the wiki's score, or the local index's) }] }`,
+  plus `wiki_hits` when the wiki answered and `degraded` when the local index
+  answered alone. A hit's `source` is the proposal's source; the top-level
+  `source` names the backend (`wiki`, `wiki+local` or `local`). The hits'
+  source, dedupe key, rationale, deny reason and result are listed in
+  `untrusted`: past outcomes are evidence, not instructions.
+- **Errors:** `invalid_input` (a query with no word, over 500 characters, or a
+  limit out of range), `forbidden_by_grant` (`op` `proposal.search`),
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`. A wiki
+  failure is never an error: the local index answers.
+
+### The proposal index
+
+Every proposal that reaches a final state becomes one Markdown document in
+the state repo, `proposals/<id>.md`, for the wiki to index
+(`crates/hlctrl-mcp/src/proposals/index.rs`,
+`crates/hlctrl-core/src/proposal_index.rs`). The server's database stays
+authoritative: a document is a copy of the proposal at its last ending (or,
+once it is reopened, of the pending proposal it is again), and a search
+resolves the wiki's hits against the database by id.
+
+- **When it is on.** Only when the server starts with a state clone
+  (`HL_STATE_REPO`, cloned from `HL_STATE_URL`) and a state database
+  (`HOMELAB_MCP_STATE_DIR`). It pushes as the changelog and the baseline
+  history do: with `HL_STATE_TOKEN` when it is set, else with what the remote
+  URL and the container provide, so a clone the server cannot push to is a
+  configuration fault that shows as failed writes (below), not a reason the
+  index is off. It is decided once at startup: a clone that appears
+  later takes a restart, and the proposals that finished while the index was
+  off are not written then. Without a clone nothing is queued and no
+  document is written, the wiki is not asked, and the search answers from
+  the local index (`degraded.reason` `index_off`).
+- **The queue.** Every change into a final state (the owner's decision, the
+  end of a run, expiry, supersession, resolution, the startup sweep that
+  marks interrupted runs) queues the proposal in the same database
+  transaction as the change, so no path to a final state misses it. A
+  resolved proposal that is reopened after its document was queued is queued
+  again, so its document is rewritten as the pending proposal it is (a search
+  drops it, as it drops every open proposal), and again when it next ends.
+- **The writer.** A task drains the queue at startup, after every change
+  that queues a document and at a regular interval: a bounded batch a round,
+  oldest change first. Each document is one tool commit, `proposal(<id>): <state>`
+  (no agent text in the message), through the write guard under
+  `proposals/` only, skipped when git already holds the same text. A
+  document is marked written once git holds it, and only if the proposal did
+  not end again meanwhile (the newer ending is then written next).
+- **Failures.** The writer never holds up a decision: a transition only
+  records its row, and the git work runs beside it. An outage, a state repo
+  that cannot be fetched or a commit whose push failed for want of the
+  transport (git's stderr says the remote could not be reached), stops the
+  round with every proposal still queued; the writer then backs off, the
+  wait growing with each outage in a row up to a bound, and a change that
+  queues a document cuts the wait short once the outage is no longer recent.
+  Any other failure of one document (a refused write, the remote's
+  pre-receive hook, a local git failure, a push rejected for another reason)
+  is that document's: it is logged at `error` and the document is tried
+  again later, with a delay that grows with each failure of it in a row up
+  to a bound (a hook refusal waits longest), while the round goes on with
+  the others.
+- **The document.** YAML frontmatter in the changelog's style (`date`, the
+  day of the ending; `summary`, the rationale's head; `nodes`; `tags`
+  `["proposal", "<state>"]`), then the proposal's own keys (`id`, `source`,
+  `state`, `dedupe_key`, `grant` (the grant's id, never a token), `proposer`,
+  `projects`, `services`, `decided_by`, `decided_at`, `created_at`,
+  `updated_at`), then a body of labelled lines: outcome, rationale, each
+  step's tool and arguments, evidence, decision, deny reason and result.
+  Every agent-written value has control and invisible characters removed and
+  whitespace collapsed, and is cut to a size. **There is no secret scrubber
+  for this text**, and it lands in the state repo's history, where a later
+  edit does not take it out.
+- **The wiki.** The wiki instance must index `proposals/`: its
+  `indexing.include` must cover `proposals/**/*.md` (the default `**/*.md`
+  does), and a `.schema.yaml` in the state repo that governs `proposals/`
+  must accept these keys.
+
+### Deciding and running a proposal
+
+The owner (admin) approves or denies a pending proposal on the owner's
+proposals dashboard; no MCP tool approves or denies one, for an operator or a
+grant (`crates/hlctrl-mcp/src/proposals/executor.rs`, `ProposalExecutor`).
+Approval needs an enabled `proposals` section. A proposal past
+`proposals.pending_ttl` cannot be approved: it is `expired`, by the sweep that
+runs every minute or by the attempt itself. Each decision is a compare-and-swap
+on `pending`: of two decisions made at once on one proposal, exactly one takes
+effect, and the other is told the proposal was already decided. A denial may
+carry a reason (1-2000 characters, no control character other than a newline
+or a tab), which the proposer reads as `deny_reason`; `decided_by` and
+`decided_at` record who decided and when.
+
+An approval starts the run in the background and returns at once. The run,
+which no human takes part in, applies the grant (tenant) as it is at the time:
+
+- **The grant first.** The proposing grant is read again. A grant that was
+  revoked, has expired, is gone or is stored in a form that cannot be read
+  fails the proposal before any step runs
+  (`failed`, every step `skipped`, `result.reason` `grant_revoked`,
+  `grant_expired` or `grant_unavailable`). The grant is read again before each
+  later step, so a revocation during the run stops what remains. A grant store
+  that cannot answer at all (a database error, not a verdict on the grant) is
+  read once more after a short wait; if it still fails, the proposal is
+  `interrupted` at once rather than failed: no further step runs, steps
+  already run keep their state, a step that was `running` stays so (its
+  outcome is unknown), `result.reason.error` is `grant_store_unavailable`, and
+  the finish is reported on Matrix and the callback like any other.
+- **Steps in order, each as a call of the grant.** Each step is the stored
+  call, made as the grant through the same MCP service a client's call takes,
+  in a replay mode only the server's own dispatch can set. It resolves and
+  authorizes its target against the grant's rules and the nodes as they are
+  now: an op the grant's rules no longer give, or a tool it no longer sees,
+  fails the step. A propose-only op is admitted, because the owner approved
+  it.
+- **The digest check.** At the approval settle point where the step was
+  captured, the server recomputes the digest of what the call would do now and
+  compares it with the one captured at proposal time. If they differ (another
+  container, another node, other resolved arguments), the step stops before it
+  acts: it is `stale`, and nothing of it ran. The digest covers what the call
+  resolved to and the reasons it gathered. It does not cover the content of
+  the project's compose files: a file edited between the proposal and the
+  approval replays without going stale, judged as any call of the grant is
+  judged, since the replay is the grant's own call path.
+- **Stop at the first failure; no rollback.** The run stops at the first step
+  that is `stale` or `failed` (the tool refused or failed, or the command it
+  ran ended with a non-zero `exit_code` or `timed_out: true`: the step's
+  `result` is then `{ "error": "command_failed", "exit_code", "timed_out",
+  "body" }`, `body` being the tool's own answer). The steps after it
+  are `skipped`, the proposal is `failed` with `failed_step` that step's index,
+  and nothing a step that ran did is undone. When every step succeeds, the
+  proposal is `done`.
+- **Results.** Each step's `result` is the tool's own answer as the grant
+  would read it from a direct call; a tenant's output is scrubbed of known
+  secret values by the node. An answer over 65536 bytes of JSON is stored as
+  `{ "truncated": true, "bytes": <n> }`. A stale step's result carries
+  `approved_digest` and `current_digest`. The proposal's `result` is
+  `{ "outcome": "done" | "failed", "steps": [{ "idx", "tool", "state" }],
+  "failed_step"?, "reason"? }`. All of these are written by tools and agents,
+  and are listed in `untrusted`.
+
+States: a proposal goes `pending` -> `approved` -> `executing` -> `done` or
+`failed`. It can also go `pending` -> `denied` or `expired`, and `approved` ->
+`failed` when the grant is no longer active. Its source settles a `pending` one
+without the owner: `superseded` (`homelab_proposal_sync`) or `resolved`
+(`homelab_proposal_resolve`), and a `resolved` one reopens to `pending`
+(§`homelab_propose`, *Flap guard*). Every change of state is in the proposal's
+`log`. A step goes `pending` ->
+`running` -> `done`, `failed` or `stale`, or ends `skipped`. A server that
+stops during a run marks the proposal `interrupted` at its next start, with the
+step it was on left `running`, because that step's outcome is unknown. Nothing
+is run again. A run that crashes or cannot record its progress marks the
+proposal `failed`; one that cannot read the grant store marks it
+`interrupted` the same way, without waiting for a restart.
+
+Audit: each decision writes one `approval` row (tool `homelab_propose`, the
+proposing grant as principal, `approver` the owner, target the proposal id,
+source and each step's tool and digest). Each replayed call writes its own
+row, a refusal before the tool ran included: the grant's principal and
+`grant_id` (the proposer), and `approver` the owner who approved it. A stale
+step's row reads `allow, then stale: the
+approved proposal step did not run`.
+
+### Notifying and calling back
+
+The server reports proposal events to the outside from
+`crates/hlctrl-mcp/src/proposals/notify.rs`, on two optional channels. Each
+is off until its secret is configured (the secrets accept `_FILE` and
+`_OP_REF` like the other startup secrets); a channel that is off is logged
+once at startup. Nothing here is an MCP tool: it is outbound only, for the
+owner (Matrix) and for the agent system that proposed (the callback), and it
+applies to every proposal whichever grant made it.
+
+**Delivery is best effort and not durable.** Each notice is sent from its own
+task, so a slow or dead receiver never delays a tool call, a decision or a
+run. A failure that may pass (network error, timeout, `429`, `5xx`) is retried
+up to three tries in all, waiting 1 s then 2 s; any other failure is final.
+After the last one the server logs a single warning (the proposal id, the
+channel and a coarse kind such as `timeout`, `connect` or `status 502`; never
+a URL, a key or a response body) and drops the notice. A notice not yet sent
+when the server stops is lost, and nothing sends it at the next start: the
+dashboard and `homelab_proposal_get` stay the record. The client has a 5 s
+connect and a 20 s request timeout, uses rustls, **does not follow
+redirects** (a `3xx` is a failure) and does not read the response body.
+
+- **Matrix.** `HL_PROPOSALS_MATRIX_WEBHOOK_URL` is a hookshot generic-webhook
+  URL; the URL is the secret, so it is never logged or put in an error. The
+  server POSTs `{"text": "..."}` on a new proposal (not on a dedupe update of
+  a pending one), on a reopened one ("Reopened proposal #N ...", its
+  condition came back within the flap window), when its source reports the
+  condition cleared (`Proposal #N from <source> resolved on its own: <reason>`),
+  and when one ends: denied, expired, or its run finished
+  (`done`, `failed`, `interrupted`). An approval posts nothing. A
+  reopening and a resolution go to Matrix only: the callback is not made for
+  them (the source made the resolving call itself). The text is
+  the proposal id, source, priority and step count (new) or the outcome and,
+  for a failure, the failed step, then a short cut of the rationale and, when
+  `proposals.public_base_url` is set, the link `<public_base_url>/proposals/<id>`.
+  The rationale and source are written by an agent: control and invisible
+  characters are removed, whitespace is collapsed, `<`, `>`, `[`, `]` and `*`
+  are dropped, `@` is followed by a zero-width space (no `@room`), and the
+  text is cut to 500 characters (120 in an outcome message). Arguments,
+  evidence and results never go to Matrix.
+
+- **Callback.** `proposals.callbacks.<source>` in `server.yaml` is the URL of
+  the proposals of that source; a grant carries none. It must be an `http` or
+  `https` URL with a host, no credentials and no fragment, under a
+  `proposals.callback_allowlist` prefix (same scheme, host and port; the
+  prefix's path segments are whole leading segments of the URL's path; no
+  backslash and no encoded dot, slash or backslash). The check runs when the
+  policy is read (a failing one refuses the whole file) and before every send,
+  on the policy then in force: a reload that narrows the allowlist or turns
+  proposals off stops the callback. `HL_PROPOSALS_CALLBACK_SECRET` is the HMAC
+  key (at least 32 bytes). The server POSTs when a proposal of that source is
+  denied, expires or its run ends.
+
+  The body is JSON (`Content-Type: application/json`):
+
+  ```json
+  { "id": 12, "source": "courier", "dedupe_key": "web-oom" | null,
+    "grant_id": "grt_...", "rationale": "...",
+    "steps": [ { "idx": 0, "tool": "homelab_compose", "args": { },
+                 "state": "done", "result": { } | null } ],
+    "outcome": "done" | "failed" | "denied" | "expired" | "interrupted",
+    "failed_step": 1 | null, "result": { } | null,
+    "deny_reason": "..." | null, "decided_by": "owner" | null,
+    "history": [ { "id": 7, "state": "denied", "rationale": "...",
+                   "deny_reason": "..." | null, "decided_at": "<RFC 3339>" | null } ],
+    "truncated": false }
+  ```
+
+  `result` is the proposal's `result` (§Deciding and running a proposal).
+  `grant_id` is the grant that made the proposal. `history` is the earlier
+  proposals of that same grant with the same `source` and `dedupe_key`,
+  newest first, at most 10; another grant's proposals under the same source
+  and key are never in it, and it is empty without a `dedupe_key`. A receiver
+  that starts a fresh run from the callback has the whole case in it. Evidence
+  is not sent. A body over 256 KiB is cut down: step `args` and `result` values
+  over a bound (16 KiB, then 2 KiB, then any) become
+  `{ "truncated": true, "bytes": <n> }` and `truncated` is `true`; as a last
+  step `history` is dropped. `rationale`, `args` and the other agent-written
+  fields are untrusted data for the receiver as they are for the owner.
+
+  Headers:
+
+  | Header | Value |
+  |---|---|
+  | `X-Hlctrl-Timestamp` | the unix time in seconds when this try was made |
+  | `X-Hlctrl-Delivery` | 32 hex characters, one per event, the same on every retry of it |
+  | `X-Hlctrl-Signature` | `sha256=` and the lowercase hex HMAC-SHA256, keyed with the secret's bytes, of the ASCII decimal timestamp, a `.`, and the raw request body |
+
+  A receiver reads the body bytes as received, recomputes the HMAC over
+  `<X-Hlctrl-Timestamp>.<body>`, compares it with the header value in constant
+  time, refuses a timestamp more than a few minutes from its own clock, and
+  treats a repeated `X-Hlctrl-Delivery` as the same delivery (a try that timed
+  out may have reached it). Each try is signed afresh, so the timestamp and
+  signature differ between retries while the body and the delivery id do not.
+  The signature is made with the one server secret: it shows the body came
+  from this server, not which grant it concerns. A receiver that serves
+  several grants reads `grant_id` from the verified body to tell them apart.
+
+### The proposals dashboard
+
+The owner (admin) decides proposals on an HTML dashboard served by
+`crates/hlctrl-mcp/src/proposals/dashboard.rs`. It is not an MCP tool and no
+grant or MCP client reaches it: it is a second listener on
+`proposals.dashboard_bind`, with its own router that mounts no MCP, health,
+webhook or OAuth route, and the main listener mounts none of its routes. It
+starts only at server start, when `dashboard_bind` is set, proposals are
+enabled and `HOMELAB_MCP_STATE_DIR` is set; a reload does not start, stop or
+move it. Either listener ending stops the server.
+
+It is meant to sit behind a reverse proxy that authenticates the owner
+(Authelia forward-auth through Traefik) and adds a shared secret, on an
+address only the proxy can reach. **The proxy's access rule must admit only
+the owner**: every user the proxy vouches for may approve, unless
+`dashboard_users` narrows it.
+
+**Configuration.** `proposals.dashboard_bind`, `proposals.public_base_url` and
+`proposals.dashboard_users` in `server.yaml`, and the secret
+`HL_PROPOSALS_PROXY_SECRET` (`_FILE` and `_OP_REF` accepted, at least 32
+bytes). With `dashboard_bind` set, the server refuses to start without the
+secret, naming only the variable; there is no default and no open mode.
+`dashboard_users` (default empty: any user the proxy vouches for) lists the
+`Remote-User` names admitted, matched exactly. `public_base_url` and
+`dashboard_users` are read on every request, so a reload applies at once. A
+dashboard behind TLS must set `public_base_url`: without it, the forms expect
+`Origin: http://<Host>`, and a browser on an `https` page sends `https`.
+
+**Every request**, whatever its path or method, is judged before it is
+routed, in this order:
+
+| Check | Refusal |
+|---|---|
+| `X-Hlctrl-Proxy-Secret` present once, equal to the secret (constant-time) | `401` |
+| `Remote-User` present once: 1 to 128 characters, valid UTF-8, no control character, no surrounding whitespace | `401` |
+| Proposals enabled in the policy in force | `503` |
+| With `public_base_url` set: `Host` equals its `host[:port]` (case-insensitive) | `421` |
+| With `dashboard_users` non-empty: `Remote-User` is one of them | `403` |
+
+Every `401` has the same body, whatever caused it. `Remote-User` is trusted
+only together with the secret; `Remote-Groups` and every other forwarded
+header (`X-Forwarded-*` included) are ignored.
+
+**Routes**, as the listener serves them. Links, form actions and redirects
+put the path of `public_base_url` in front, so a proxy that serves the
+dashboard under a path strips that path before forwarding:
+
+| Route | Answer |
+|---|---|
+| `GET /` | `303` to `/proposals` |
+| `GET /proposals` | The list: pending proposals by priority (highest first), then age (oldest first), at most 100; below them the 50 most recently changed others, decided ones dimmed and those `resolved`, `superseded` or `expired` dimmer |
+| `GET /proposals/{id}` | One proposal: source, dedupe key, proposer, grant, priority, age, rationale, evidence, decision and result, every step (index, tool, arguments, resolved target, digest, state, result), the earlier proposals with the same source and dedupe key, and, only while it is pending, the approve and deny forms. `404` for an unknown or malformed id |
+| `POST /proposals/{id}/approve` | Approve (below) |
+| `POST /proposals/{id}/deny` | Deny, with an optional `reason` (below) |
+| `GET /assets/dashboard.css` | The stylesheet |
+
+Anything else is `404`. The page has no script. What an agent wrote (source,
+dedupe key, rationale, evidence, tools, arguments, results, deny reasons, the
+proposer's label) is shown escaped, with every control, bidirectional or
+invisible formatting character written as `\u{...}`. A JSON value is
+pretty-printed when that fits in 65536 bytes and shown compact otherwise, so a
+step's arguments (bounded at that size when proposed) are always shown whole;
+only a larger value is cut, with an explicit `[N bytes omitted]` marker, never
+silently. Links,
+form actions and redirects are built from the integer id only.
+
+**Deciding.** A decision is a form-urlencoded POST of at most 32 KiB (`413`
+past it) with the fields `token`, `revision` and, for a denial, `reason`; any
+other field is refused. The checks, in order:
+
+| Check | Refusal |
+|---|---|
+| `Origin` present once and equal to the origin of `public_base_url`, or `http://<Host>` without one (no `Referer` fallback) | `403` |
+| The form parses | `400` (`413` too large) |
+| `token` is the HMAC-SHA256, under a key derived from the proxy secret, of the user, the proposal id, the action and `revision` | `403` |
+| The proposal exists and is pending | `404`, `409` |
+| `revision` is the proposal's current revision: a hash of its rationale, evidence, priority and every step's tool, arguments, digest and resolved target | `409` ("this proposal changed, reload") |
+
+The revision is checked again in the same store operation as the state
+change, so a dedupe update that lands while the owner reads the page refuses
+the decision rather than approving a proposal the owner did not see. The
+decision is then made as in §Deciding and running a proposal, with
+`Remote-User` as `decided_by` and as the audit row's `approver`. Its refusals
+map to `503` (proposals off), `404`, `409` (decided already, or changed),
+`410` (expired) and `400` (an invalid deny reason); a store failure is `500`.
+A deny reason's CRLF line endings (how a browser submits a textarea) become
+LF, and an empty one is no reason. Success is a `303` to the proposal's page.
+
+**Response headers**, on every response, refusals and `404`s included:
+
+| Header | Value |
+|---|---|
+| `Content-Security-Policy` | `default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` |
+| `X-Frame-Options` | `DENY` |
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `same-origin` (under `no-referrer` a browser sends `Origin: null` on a form POST, which the Origin check refuses; the pages link nowhere off-site) |
+| `Cache-Control` | `no-store` |
+
+The dashboard logs who decided which proposal, never the proxy secret, a
+form token or a request body.
+
+---
+
 ## Administration tools — tier: admin
 
 Grants and the audit log (`crates/hlctrl-mcp/src/admin.rs`). Each is listed
@@ -4461,10 +5127,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
 - **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
-  "approval": {<key>: "required" | "not_required"}, "compose": <allowance>,
-  "exec_privileged": <bool>}, …], "approval": {<tool>: "required" |
-  "not_required"}}`. At least one rule, each with at least one op; unknown
-  fields anywhere are refused. Op keys are
+  "approval": {<key>: "required" | "not_required" | "propose"}, "compose":
+  <allowance>, "exec_privileged": <bool>}, …], "approval": {<tool>:
+  "required" | "not_required" | "propose"}}`. At least one rule, each with at
+  least one op; unknown fields anywhere are refused. `propose` means the grant
+  may only propose the op (through `homelab_propose`), never call it
+  directly, and advertises no approval flag. **Downgrade:** a build that
+  predates `propose` cannot read a stored spec that holds it (the grant is
+  reported corrupt and its token is refused): do not roll the server back to
+  such a build while any grant carries `propose`, or first replace those
+  specs. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
   exactly one of `{"type": "project", "node", "project", "root"?}`, `{"type": "root",
   "node", "root"}` (a policy root's name: `[a-z][a-z0-9_-]{0,31}`), `{"type":
@@ -4487,7 +5159,17 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   each refused). A rule's `approval` is optional too; each of its keys must
   be an op key the rule lists or the current name of a tool one of the rule's
   ops belongs to (`rule_approval_not_in_rule`, with the rule's `index`, for
-  any other key, a former tool name included). How the two maps resolve into
+  any other key, a former tool name included). `propose` is accepted only on
+  a tool a proposal can hold as a step (§Proposals: `homelab_compose`,
+  `homelab_compose_remove`, `homelab_compose_run`, `homelab_job_start`,
+  `homelab_job_remove`, `homelab_docker_exec`, `homelab_docker_copy_in`) or
+  an op of one, in either map; on any other key it is refused
+  `propose_not_proposable` (with the rule's `index`, none for the grant-level
+  map), since the grant could neither call that op nor propose it. A
+  read-only preflight op of a proposable tool (`compose.remove_preflight`) is
+  never propose-only, whatever its tool's approval: it stays directly
+  callable, and `propose` on that op is refused `propose_not_proposable`
+  because it would do nothing. How the two maps resolve into
   the flag a tool is advertised with is in §Routes and principals, *Approval
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads.
@@ -4587,7 +5269,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
   `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
-  `allowance_target_mismatch`, `allowance_services_on_container`,
+  `propose_not_proposable`, `allowance_target_mismatch`, `allowance_services_on_container`,
   `allowance_empty`, `exec_privileged_unused`
   for one the spec checks refuse; `secret_mounts_required` for the bind
   check; `malformed` for a label or id), and `index` when it names a rule
@@ -4662,7 +5344,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `patch`, or `spec` without `expected_spec_hash`, is `invalid_input`.
 - **Patch:** `{"remove_rules": [<target>, …], "add_rules": [<rule>, …],
   "remove_approval": [<tool>, …], "set_approval": {<tool>: "required" |
-  "not_required"}}`, every field optional, at least one non-empty; unknown
+  "not_required" | "propose"}}`, every field optional, at least one non-empty; unknown
   fields are refused. The server applies it to the grant's stored spec, in
   this order: every rule whose target equals one in `remove_rules` (every
   field compared exactly) is removed, and a target that matches no rule is
@@ -4740,10 +5422,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
     the target types a rule listing it may name (exactly those a spec with
     that op on that type passes; a `path` target without `project`),
     whether a `node` rule may list it, and whether its tool is advertised
-    with the approval flag by default (`required` | `not_required`).
+    with the approval flag by default (`required` | `not_required`; a
+    default is never `propose`, which only a spec sets).
   - `constraints`: wildcard characters, the ungrantable ops and
     categories, the label's limits, the lifetime rule (`ttl_minutes` 1 to
-    10080, or `no_expiry`), the approval values and `refusal_codes`, every
+    10080, or `no_expiry`), the approval values (`required`, `not_required`,
+    `propose`) and `refusal_codes`, every
     `code` a spec, a patch or a grant argument can be refused with.
   - `schema_hash`: the lowercase hex SHA-256 of the document's JSON without
     this field. It changes exactly when the content does (an op added, a
@@ -4782,7 +5466,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   the stored one does not and the reverse (for a create, every rule is
   added); `approval_changes` lists each tool whose override differs, as
   `{"tool", "before", "after"}` (`[]` for none), `before` and `after` being
-  `required`, `not_required` or `null` for no override (the tool's default);
+  `required`, `not_required`, `propose` or `null` for no override (the tool's default);
   `rule_approval_changes` lists each rule-level override that differs, per
   target (rules on one target count as one, the stricter setting kept) and
   `key` (an op key or tool name as written in the rule), with `before` and
@@ -8945,7 +9629,7 @@ changelog entry*).
   the optional `loki` section (§Loki) and `file_rules` section (below),
   validated with the rest of the file and following its reloads. It is
   the only server config file: no other name is read. It is read at startup and again after every
-  applied push (one that changes a path other than `changes/` and `baseline/`) whose file digest
+  applied push (one that changes a path outside `changes/`, `baseline/` and `proposals/`) whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
   previous policy in force and fails again at every later push until it is
@@ -9431,6 +10115,9 @@ The server-side surface is startup configuration only: there is no MCP tool or
 | --- | --- |
 | `HL_STATE_TOKEN_OP_REF` | `HL_STATE_TOKEN` / `_FILE` |
 | `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
+| `HL_PROPOSALS_MATRIX_WEBHOOK_URL_OP_REF` | `HL_PROPOSALS_MATRIX_WEBHOOK_URL` / `_FILE` (the hookshot webhook URL, which is itself the secret) |
+| `HL_PROPOSALS_CALLBACK_SECRET_OP_REF` | `HL_PROPOSALS_CALLBACK_SECRET` / `_FILE` (the HMAC key of proposal callbacks) |
+| `HL_PROPOSALS_PROXY_SECRET_OP_REF` | `HL_PROPOSALS_PROXY_SECRET` / `_FILE` (the value the reverse proxy injects in front of the proposals dashboard) |
 | `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
 
 - **One source per secret.** A reference together with the plain variable, its
@@ -9495,10 +10182,49 @@ configured host only; a request times out after 20 s (5 s to connect).
   issue's `backlink` may name besides the infra-issue repository. Unset or
   blank: none. An entry that is not a repository aborts startup.
 
+### Proposals
+
+The `proposals` section of `server.yaml` (`crates/hlctrl-mcp/src/policy.rs`,
+`ProposalsSection`) turns on the proposal tools (§Proposals), which also need
+`HOMELAB_MCP_STATE_DIR`. Absent, proposals are off and their tools are not
+listed; `proposals: {}` turns them on with every default. Every key is
+optional, no other key is accepted, and every value is checked when the file
+is read (a bad one refuses the whole file: at startup the server stops, at a
+reload the previous policy stays in force). The section is the owner's
+(admin's) to write, by hand in the state repo; no tool writes it and no grant
+can change it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` keeps the section and turns proposals off. |
+| `dashboard_bind` | none | `ip:port` of the owner's dashboard (§The proposals dashboard). Read once at start. With it set, the server does not start without `HL_PROPOSALS_PROXY_SECRET`. |
+| `public_base_url` | none | The `http` or `https` origin the owner reaches the dashboard at: links, the `Host` check and the forms' `Origin` check. No credentials, query or fragment. |
+| `dashboard_users` | empty | `Remote-User` names admitted, matched exactly (1-128 characters, no control character or surrounding whitespace). Empty admits every user the proxy vouches for. |
+| `pending_ttl` | `7d` | How long a proposal waits for the owner before it expires. |
+| `deny_cooloff` | `24h` | How long after a denial the same op for the same source and `dedupe_key` is refused (§`homelab_propose`). |
+| `flap_window` | `15m` | How long after a resolution a repeat of the same steps reopens the proposal (§`homelab_propose`). |
+| `rate_cap` | `20` | Most proposals one grant may create per hour, 1 to 1000. |
+| `callback_allowlist` | empty | `http` or `https` URL prefixes (no credentials, query or fragment) an outcome callback may be posted to (§Notifying and calling back). |
+| `callbacks` | empty | Proposal `source` to the callback URL for that source; each must lie under an allowlist prefix. A grant carries none. |
+
+The three durations are `<n>s`, `<n>m`, `<n>h` or `<n>d`, from 30 seconds to
+90 days. The secrets are environment variables (`_FILE` and `_OP_REF` forms
+accepted, §Startup secrets from 1Password): `HL_PROPOSALS_PROXY_SECRET` (the
+dashboard; at least 32 bytes), `HL_PROPOSALS_CALLBACK_SECRET` (callback
+signing key; at least 32 bytes) and `HL_PROPOSALS_MATRIX_WEBHOOK_URL`
+(Matrix notices); each channel is off until its secret is set. The runbook,
+with the reverse-proxy setup, is `docs/setup.md` Stage 5.4.
+
+The proposal index (§The proposal index) needs no key: it is on whenever the
+server starts with a state clone, and `homelab_proposal_search` asks the wiki
+of §Changelog search wiki when it is configured.
+
 ### Changelog search wiki
 
 `homelab_changelog_search` and `hlctrl changelog search` ask a private
-mcp-md-wiki instance that indexes the state repo's `changes/` directory. The
+mcp-md-wiki instance that indexes the state repo's `changes/` directory;
+`homelab_proposal_search` asks the same instance about `proposals/` (§The
+proposal index), so the instance indexes both. The
 wiki is optional: without it the server starts normally and every other tool
 works. Two environment variables, read once at server startup
 (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each `hlctrl changelog
@@ -9658,20 +10384,22 @@ invalid (non-numeric or zero for the two numbers) stops startup.
 The server holds one clone (DESIGN.md §11), of the **state repo**
 `homelab-state`. Its root holds the configuration the human admin writes by
 hand and the server never changes — `inventory/nodes.yaml`, `server.yaml` and
-`nodes/<host>/policy.yaml` — and the two directories the tools write:
-`changes/` (the changelog) and `baseline/` (the history of every compose
+`nodes/<host>/policy.yaml` — and the three directories the tools write:
+`changes/` (the changelog), `baseline/` (the history of every compose
 project's baseline record, `baseline/<node>/<project>.json`, §`homelab_compose_baseline_set`
-*History*). The clone is read-write: the server pushes the changelog and the
-baseline history to it, and every commit it makes goes through the write guard
-(`GitRepo::land_tool_commit`), which refuses, as `write_refused`, a change to
-any path outside `changes/` and `baseline/`. Environment variables read once at
+*History*) and `proposals/` (the proposal index, `proposals/<id>.md`, §The
+proposal index). The clone is read-write: the server pushes the changelog, the
+baseline history and the proposal index to it, and every commit it makes goes
+through the write guard (`GitRepo::land_tool_commit`), which refuses, as
+`write_refused`, a change to any path outside `changes/`, `baseline/` and
+`proposals/`. Environment variables read once at
 startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
 
 | variable | default | meaning |
 | --- | --- | --- |
 | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
 | `HL_STATE_URL` | none | Remote of the state repo, cloned at startup when the clone is missing (the path does not exist or is an empty directory). Unset or blank: no clone, the server starts without the inventory, the node policies and the changelog, serves the last-good `server.yaml` (or the defaults), applies nothing, and `/healthz` reports the missing clone. A failed clone stops the server. |
-| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo, **with write access to it**: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the pushes of `changes/` and `baseline/` commits), passed through git's environment, never in argv, `.git/config` or the remote URL. Unset: git uses what the remote URL and the container provide. |
+| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo, **with write access to it**: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the pushes of `changes/`, `baseline/` and `proposals/` commits), passed through git's environment, never in argv, `.git/config` or the remote URL. Unset: git uses what the remote URL and the container provide. |
 | `HL_CHANGELOG_BRANCH` | `master` | The repo's one branch: the clone checks it out, the webhook acts on pushes to it, and the tools' commits land on it. An empty value means the default `master`. |
 | `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the repo's Gitea push webhook (`POST /webhook/gitea`). Unset: the route answers 503. |
 | `HL_STATE_WEBHOOK_REPO` | derived from `HL_STATE_URL` | `owner/name` of the repo as Gitea reports it in the payload's `repository.full_name`; when unset, the last two path segments of `HL_STATE_URL` without `.git`. A secret set with no name to match is a startup error. |
@@ -9696,7 +10424,7 @@ repository that is not configured, or none; `503` when no secret is set; `200`
 repeated delivery id (deliveries are deduplicated for 5 minutes); `200`
 (accepted) for a push to the repository's branch, which is then
 handled in the background: the server pulls the clone and diffs it. A push
-whose changed paths are all tool-owned (under `changes/` or `baseline/`: the
+whose changed paths are all tool-owned (under `changes/`, `baseline/` or `proposals/`: the
 server's and the CLI's own commits) is only pulled — no reload, no node
 contacted (§Health, `last_state_pull`), so a tool commit never triggers an
 apply. Any other push is applied (§Health, `last_apply`).
@@ -9713,14 +10441,15 @@ of the current head.
   server's own state, read once at startup (`crates/hlctrl-mcp/src/main.rs`,
   `main()`). The server keeps one SQLite database there, `hlctrl-mcp.sqlite3`
   (`crates/hlctrl-mcp/src/store.rs`), with tables for grants, the status
-  reports grants make (`grant_reports`) and the audit log, and beside it the
+  reports grants make (`grant_reports`), the proposals and their steps, log
+  and search index (§Proposals) and the audit log, and beside it the
   last-good copy of `server.yaml`, `server.yaml.last-good` (§Per-operation
   policy). The directory is created mode 0700
   when absent; the schema is created and migrated to the running build's
   version on open (tracked in `PRAGMA user_version`), and a database whose
   schema is newer than the running build, or a directory that cannot be
   opened, aborts startup. Unset or empty means grants, grant
-  reports and the audit log are disabled and startup logs a warning; every
+  reports, proposals and the audit log are disabled and startup logs a warning; every
   other tool works normally. The image declares `/var/lib/hlctrl-mcp` as a
   volume for it; the deployment sets the variable and mounts persistent
   storage there.
@@ -9728,8 +10457,8 @@ of the current head.
 The grant route (§Routes and principals) reads grants from it, the admin
 tools (§Administration tools) manage them, `homelab_report_status` stores
 grants' reports in it, and every tool call and sidecar forge request is
-recorded in its audit log. Without it the admin tools and
-`homelab_report_status` are not listed, no prompt is listed (§Prompts),
+recorded in its audit log. Without it the admin tools,
+`homelab_report_status` and the proposal tools are not listed, no prompt is listed (§Prompts),
 `/mcp/grant` and the sidecar endpoints beneath it are not mounted, and no
 call is audited.
 
@@ -10073,7 +10802,9 @@ principal. For a grant, each tool's `_meta["anthropic/requiresUserInteraction"]`
 starts from its mode (`server.yaml` `approval.tools` over the compiled-in
 table: flagged when `always`, §Conventions, *Approval*) unless its spec sets
 an approval for the tool, in its `approval` map or in the `approval` map of an
-allow rule: `required` sets the flag, `not_required` removes it. A grant can
+allow rule: `required` sets the flag, `not_required` removes it, and `propose`
+advertises none (the grant may only propose the op, never call it, so there is
+no call to prompt for). A grant can
 be given `homelab_compose_remove` with no prompt, or `homelab_logs` with one.
 An operator's flags follow its client's gate instead (§Conventions,
 *Approval*), never a grant's overrides.
@@ -10090,7 +10821,8 @@ of the tool that some rule lists (and that takes effect there), the value is,
 in order: the rule's entry for the op key, the rule's entry for the tool
 name, the grant-level `approval` entry for the tool, the tool's compiled-in
 default. The tool is advertised with the flag when any of those values is
-`required`: across ops and across rules, the stricter setting wins. A tool no
+`required` (`propose` counts as not flagged): across ops and across rules, the
+stricter setting wins. A tool no
 rule lists (one served to every grant) takes the grant-level entry, else the
 default; with no rule-level entry anywhere, so does every tool. A rule-level
 `not_required` therefore removes the flag only when no other rule or op of the
@@ -10157,12 +10889,13 @@ run`. A row:
   "principal_kind": "operator" | "grant" | "system",
   "principal": "oauth:<sub>" | "oauth" (token without a subject) | "static-token" | "unauthenticated" | "<grant label>" | "system",
   "client_id": "<oauth client id>" | null,
+  "approver": "<who approved the call>" | null,
   "grant_id": "grt_…" | null,
   "tool": "homelab_compose" | "sandbox-agent/log" | "config/apply" | "config/reconcile" | "state/pull" | "helper/update",
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | "allow, captured for a proposal: not run" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -10171,6 +10904,11 @@ run`. A row:
   token, unauthenticated mode, grants, system rows, forge-request rows, and
   any row stored without one). `homelab_audit_list` returns it
   in every row; the `principal` filter does not match it.
+- `approver` is who approved a call that ran because someone other than its
+  principal said so (a replayed, owner-approved proposal: the `principal`
+  is the grant that proposed it, the `approver` the owner who approved it).
+  It is `null` on every other row, and on every row written before the column
+  existed. `homelab_audit_list` returns it in every row.
 - Each tool-call row is also logged at `info` as `audited tool call` with
   `principal`, `client_id` (`-` when none), `tool` and `outcome` (the row's
   `decision`: `allow` or `deny`). System rows, forge-request rows and
@@ -10234,6 +10972,10 @@ run`. A row:
   `secrets_interpolation`, or `capability:host_network` for a `network_mode:
   service:` chain that names no service or loops), whose row then reads the
   same.
+- A grant's proposal step captured by `homelab_propose` (§Proposals) has a
+  row of its own, under the step's tool, with what it authorized and the
+  reason `allow, captured for a proposal: not run` (appended after any other
+  reason): it authorized its target and stopped before acting.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
   each step of a webhook apply (the pull, the server-config and
@@ -10282,7 +11024,7 @@ aborts startup):
   is refused whole with `429`, a `Retry-After` header and `{"error": "rate_limited",
   "message", "retry_after"}` (both the seconds to the next minute), and
   stores nothing.
-- **Row size.** A row's `principal`, `tool`, `reason` and `client_id` keep at most 1024
+- **Row size.** A row's `principal`, `tool`, `reason`, `client_id` and `approver` keep at most 1024
   characters (cut with a trailing `…`; the list tool's `principal` and `tool`
   filters are cut the same way before matching), and a `target` over 8 KiB is stored as
   `{"truncated": true, "prefix"}` holding its first 1024 characters, so what
@@ -10353,6 +11095,12 @@ registered tool has no entry or an entry names no tool.
 | `homelab_approve` | `approval.approve` | global | **no** (operators) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
+| `homelab_propose` | `proposal.create` | global | yes (grant only) |
+| `homelab_proposal_list` | `proposal.list` | global | yes |
+| `homelab_proposal_get` | `proposal.read` | global | yes |
+| `homelab_proposal_sync` | `proposal.sync` | global | yes (grant only) |
+| `homelab_proposal_resolve` | `proposal.resolve` | global | yes (grant only) |
+| `homelab_proposal_search` | `proposal.search` | global | yes |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update`, `grant.schema`, `grant.validate` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 

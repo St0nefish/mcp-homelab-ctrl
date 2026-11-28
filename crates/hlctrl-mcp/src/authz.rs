@@ -675,6 +675,12 @@ impl HomelabServer {
         op: &'static str,
         mut subject: T,
     ) -> Result<Authorized<T>, HlError> {
+        // A capture stopped at its settle point, or a replay whose digest
+        // drifted, authorizes nothing more: no witness exists for an act
+        // after it.
+        if let Some(halt) = crate::approval::halted() {
+            return Err(halt);
+        }
         let targets = subject.targets();
         if let Some(out) = targets.iter().find(|t| !permits(principal, op, t)) {
             if let Principal::Grant(g) = principal {
@@ -689,6 +695,11 @@ impl HomelabServer {
             };
             return Err(self.refuse(op, concerned, "out of scope"));
         }
+        let concerned = subject.audit().unwrap_or_else(|| match targets.as_slice() {
+            [one] => json!(one),
+            many => json!(many),
+        });
+        self.propose_gate(principal, op, &targets, &concerned)?;
         match subject.audit() {
             Some(v) => audit::note_allowed(op, v),
             None => {
@@ -697,6 +708,7 @@ impl HomelabServer {
                 }
             }
         }
+        crate::approval::capture_authorized(op, concerned);
         let caller = crate::role::caller_for(
             principal,
             &targets,
@@ -709,6 +721,54 @@ impl HomelabServer {
             subject,
             caller,
         })
+    }
+
+    /// A grant's `approval: propose` ([`grants::GrantSpec::proposes_only`]),
+    /// for `op` on `targets`, every one of them in its scope (none: a list
+    /// tool's op). An ordinary call of a propose-only op is refused
+    /// `propose_only`: the grant may only propose it (`homelab_propose`). A
+    /// capture of the call records that it met one (the proposal tool
+    /// refuses a step that met none), and the replay of an approved proposal
+    /// is admitted. An operator is never held to it.
+    pub(crate) fn propose_gate(
+        &self,
+        principal: &Principal,
+        op: &str,
+        targets: &[OpTarget],
+        concerned: &Value,
+    ) -> Result<(), HlError> {
+        let Principal::Grant(g) = principal else {
+            return Ok(());
+        };
+        let tool = crate::approval::current_tool();
+        let tool = tool.as_deref();
+        let proposes = if targets.is_empty() {
+            g.spec.proposes_only(op, tool, None)
+        } else {
+            targets
+                .iter()
+                .any(|t| g.spec.proposes_only(op, tool, Some(t)))
+        };
+        if !proposes {
+            return Ok(());
+        }
+        match crate::approval::proposal_mode() {
+            crate::approval::ProposalMode::None => {
+                audit::note_denied(
+                    op,
+                    concerned.clone(),
+                    "propose_only: the grant may only propose the op".to_string(),
+                );
+                Err(HlError::ProposeOnly { op: op.to_string() })
+            }
+            crate::approval::ProposalMode::Capture(sink) => {
+                sink.mark_proposed();
+                Ok(())
+            }
+            // The owner approved this proposal; its digest is judged at the
+            // call's first settle point.
+            crate::approval::ProposalMode::Replay(_) => Ok(()),
+        }
     }
 
     /// The uniform refusal: note the real reason and what the call named or
@@ -773,6 +833,7 @@ impl HomelabServer {
         {
             return Err(self.refuse(op, named, "no rule lists the op"));
         }
+        self.propose_gate(principal, op, &[], &named)?;
         Ok(ListGate {
             principal: principal.clone(),
             op,
@@ -4263,6 +4324,35 @@ impl HomelabServer {
                 None => Err(e),
             },
             ok => ok,
+        }
+    }
+
+    /// Whether a wiki is configured (`HOMELAB_MCP_WIKI_URL` and its token).
+    pub(crate) fn wiki_configured(&self) -> bool {
+        matches!(self.wiki, WikiSlot::On(_))
+    }
+
+    /// Rank the proposal index's documents (`proposals/`) through the wiki
+    /// for `words`, for the caller `auth` authorizes for `proposal.search`:
+    /// the wiki's files, best first, from at most `chunks` chunk rows.
+    /// `None` when no wiki is configured. Holds no guard or store lock while
+    /// the wiki is asked. The hits are a ranking only: the caller resolves
+    /// each against its own records.
+    pub(crate) async fn proposal_wiki_rank(
+        &self,
+        auth: &Authorized<Global>,
+        words: &str,
+        chunks: usize,
+    ) -> Option<Result<Vec<hlctrl_core::changelog::search::PathHit>, HlError>> {
+        if let Err(e) = auth.require(crate::proposals::tools::SEARCH_OP) {
+            return Some(Err(e));
+        }
+        match &self.wiki {
+            WikiSlot::On(w) => Some(
+                w.0.search_paths(hlctrl_core::proposal_index::PATH_PREFIX, words, chunks)
+                    .await,
+            ),
+            WikiSlot::Off => None,
         }
     }
 }

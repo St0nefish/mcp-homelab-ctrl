@@ -1,0 +1,69 @@
+/* The proposals dashboard (proposals/dashboard.rs). Served from the
+   dashboard's own origin so its CSP needs no inline style. */
+:root {
+  color-scheme: light dark;
+  --fg: #1d1f23;
+  --muted: #5b616b;
+  --bg: #fbfbfc;
+  --panel: #ffffff;
+  --line: #d9dce1;
+  --agent: #fff8e6;
+  --approve: #1f7a3a;
+  --deny: #a3261c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e8eb;
+    --muted: #9aa1ab;
+    --bg: #15171a;
+    --panel: #1d2024;
+    --line: #353a41;
+    --agent: #2b2615;
+    --approve: #3fae62;
+    --deny: #e0675c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 16px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.45 system-ui, sans-serif;
+}
+main { max-width: 1100px; margin: 0 auto; }
+a { color: inherit; }
+header.top { display: flex; gap: 16px; align-items: baseline; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+header.top h1 { font-size: 18px; margin: 8px 0; }
+.who { color: var(--muted); margin-left: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); }
+tr.dim td { opacity: 0.7; }
+tr.dimmer td { opacity: 0.45; }
+.wrap { overflow-x: auto; }
+pre {
+  margin: 4px 0 12px;
+  padding: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/1.4 ui-monospace, monospace;
+}
+pre.agent { background: var(--agent); }
+.omitted { display: block; font-weight: 700; color: var(--deny); }
+.label { color: var(--muted); font-size: 13px; }
+dl.fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
+dl.fields dt { color: var(--muted); }
+dl.fields dd { margin: 0; overflow-wrap: anywhere; }
+section.step { border: 1px solid var(--line); padding: 8px 12px; margin: 12px 0; background: var(--panel); }
+section.step h3 { margin: 4px 0 8px; font-size: 15px; }
+.decide { display: flex; flex-wrap: wrap; gap: 24px; margin: 16px 0; padding: 12px; border: 2px solid var(--line); }
+.decide form { display: flex; flex-direction: column; gap: 8px; }
+textarea { width: min(480px, 100%); min-height: 80px; font: inherit; }
+button { font: inherit; padding: 6px 16px; cursor: pointer; border-radius: 4px; border: 1px solid var(--line); }
+button.approve { background: var(--approve); color: #fff; border-color: var(--approve); }
+button.deny { background: var(--deny); color: #fff; border-color: var(--deny); }
+.state { font-weight: 600; }
+.notice { padding: 12px; border: 1px solid var(--line); background: var(--panel); }

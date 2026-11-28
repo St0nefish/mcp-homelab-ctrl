@@ -124,6 +124,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
     and callback port live in a 1Password item. The plugin's setup skill reads
     them through `secrets-agent` and registers the server at user scope with
     `claude mcp add --transport http --client-id … --callback-port …`.
+
 - **Trusted automation (agent-sandbox's `dbm`)** is an unattended operator: it
   authenticates as its own OAuth client with the client-credentials grant (a
   provider-side setting, unverified for Authelia here), mints, updates, revokes,
@@ -139,6 +140,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   denied), so an unattended client is `none` or its asking calls fail. The
   static bearer token can take the same gate (`approval.gate.static_token:
   none`) but never reaches the administration tools.
+
 - **claude.ai / Desktop / mobile** use a custom connector with the
   `https://claude.ai/api/mcp/auth_callback` redirect. The `mcp-hl-ctrl` client
   registers no such callback: the server is LAN-only and Anthropic's cloud
@@ -184,6 +186,7 @@ operator token (an OAuth access token whose client is `owner` in the
 `principals` section of `server.yaml`, or any valid OAuth access token while
 that section is not configured, or the static token; the admin role) is full
 access to every tool on `/mcp` except `homelab_report_status`,
+`homelab_propose`, `homelab_proposal_sync` and `homelab_proposal_resolve`,
 which only a grant can call, and the administration tools
 (`homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`,
 `_schema`, `_validate`, `homelab_audit_list`), which need an OAuth sign-in. What
