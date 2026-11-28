@@ -234,7 +234,7 @@ no file, `policy.sync` does not verify. With the file, `policy.sync` accepts the
 fetched commit only if its `nodes/<host>/` tree equals the installed one, or equals the
 `nodes/<host>/` tree of a non-merge commit in `installed..fetched` that touches
 `nodes/<host>/` and carries an SSH signature from a pinned key, so the controller's own
-unsigned `changes/` and `baseline/` commits pass. Each check runs `ssh-keygen -Y
+unsigned `changes/`, `baseline/` and `proposals/` commits pass. Each check runs `ssh-keygen -Y
 find-principals`, then `ssh-keygen -Y verify -n git`, as a resolved `exec::Cmd` program
 (`Program::SshKeygen`, cleared environment). The commit's signature reaches `ssh-keygen` as
 `/proc/self/fd/N` of a sealed, close-on-exec in-memory file, and the signers file as the
@@ -300,7 +300,7 @@ repo, because the server pushes the changelog (`changes/`) and the compose basel
 (`baseline/`); the boundary that keeps it off the configuration is the controller's write
 guard (`GitRepo::land_tool_commit` in `hlctrl-core`, the only code that writes to the
 repo, server and CLI alike): it refuses, as `write_refused` and before anything is pushed,
-any change to a path outside `changes/` and `baseline/`, and never force-pushes or rewrites
+any change to a path outside `changes/`, `baseline/` and `proposals/`, and never force-pushes or rewrites
 a human commit. The guard is a property of the controller's code, not of the token: a
 process that holds `HL_STATE_TOKEN` and does not use the guard can push anywhere in the
 repo, and a node that does not pin signing keys would apply a valid policy it pushed (one

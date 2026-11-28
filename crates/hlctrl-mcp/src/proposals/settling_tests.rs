@@ -64,6 +64,11 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Whether proposal `id` is queued for the wiki index.
+    async fn queued(&self, id: i64) -> bool {
+        self.proposals.index_state(id).await.unwrap().unwrap().0 == "pending"
+    }
+
     async fn kinds(&self, id: i64) -> Vec<String> {
         self.proposals
             .get(id)
@@ -569,6 +574,7 @@ async fn the_index_document_is_written_on_every_transition_into_a_final_state() 
                 other => panic!("{other} is not a state to move from"),
             }
             assert!(!f.indexed(id).await, "{from} is live");
+            assert!(!f.queued(id).await, "{from} is live");
             f.proposals
                 .transition(
                     id,
@@ -582,6 +588,7 @@ async fn the_index_document_is_written_on_every_transition_into_a_final_state() 
                 .await
                 .unwrap();
             assert_eq!(f.indexed(id).await, to.is_final(), "{from} -> {to}");
+            assert_eq!(f.queued(id).await, to.is_final(), "{from} -> {to}");
             if to.is_final() {
                 reached.insert(to.as_str());
             }
@@ -602,6 +609,7 @@ async fn the_index_document_is_written_on_every_transition_into_a_final_state() 
     let expired = f.proposals.expire_due(HOUR).await.unwrap();
     assert!(expired.contains(&expiring), "{expired:?}");
     assert!(f.indexed(expiring).await);
+    assert!(f.queued(expiring).await);
 
     let gone = f.created("sync", "gone", GRANT, rules()).await.id;
     let kept = f.created("sync", "kept", GRANT, rules()).await.id;
@@ -609,21 +617,21 @@ async fn the_index_document_is_written_on_every_transition_into_a_final_state() 
         .supersede_missing(&grant(), "sync", &["kept".to_string()])
         .await
         .unwrap();
-    assert!(f.indexed(gone).await);
-    assert!(!f.indexed(kept).await);
+    assert!(f.indexed(gone).await && f.queued(gone).await);
+    assert!(!f.indexed(kept).await && !f.queued(kept).await);
 
     let resolved = f.created("res", "k", GRANT, rules()).await.id;
     f.proposals
         .resolve(&grant(), "res", "k", "cleared", None)
         .await
         .unwrap();
-    assert!(f.indexed(resolved).await);
+    assert!(f.indexed(resolved).await && f.queued(resolved).await);
 
     let held = f.created("held", "k", GRANT, rules()).await.id;
     f.drive(held, Executing).await;
-    assert!(!f.indexed(held).await);
+    assert!(!f.indexed(held).await && !f.queued(held).await);
     f.proposals.mark_interrupted_on_startup().await.unwrap();
-    assert!(f.indexed(held).await);
+    assert!(f.indexed(held).await && f.queued(held).await);
 }
 
 async fn finished(f: &Fixture, key: &str, rationale: &str, to: ProposalState) -> i64 {

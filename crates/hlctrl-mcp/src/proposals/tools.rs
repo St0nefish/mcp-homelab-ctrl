@@ -424,7 +424,7 @@ impl HomelabServer {
     pub(crate) fn proposal_store(&self) -> Option<ProposalStore> {
         self.store
             .as_ref()
-            .map(|s| ProposalStore::new(Arc::clone(s)))
+            .map(|s| ProposalStore::new(Arc::clone(s)).with_index(self.proposal_index.clone()))
     }
 
     /// Whether proposals are on: an enabled `proposals` section and a state
@@ -778,7 +778,7 @@ impl HomelabServer {
     /// `homelab_proposal_search`.
     pub(crate) async fn proposal_search(&self, p: ProposalSearchParams) -> Result<Value, Value> {
         let caller = Self::caller().map_err(|e| err_json(&e))?;
-        self.global(&caller, SEARCH_OP).map_err(|e| err_json(&e))?;
+        let auth = self.global(&caller, SEARCH_OP).map_err(|e| err_json(&e))?;
         self.require_proposals()?;
         let limit = p.limit.unwrap_or(DEFAULT_SEARCH);
         if !(1..=MAX_SEARCH).contains(&limit) {
@@ -792,17 +792,126 @@ impl HomelabServer {
                 "query must be at most {MAX_QUERY_CHARS} characters, got {n}"
             )));
         }
+        // Only the query's words reach either backend, never its syntax.
+        let words = super::query_words(&p.query).map_err(|e| proposal_err_json(&e))?;
         let store = self.proposal_store().ok_or_else(state_unavailable)?;
         // A grant searches the proposals of its own grant, as it lists them.
         let scope = match &caller {
             Principal::Grant(g) => Some(g.id.clone()),
             Principal::Operator { .. } => None,
         };
+        // Without the index this server writes no documents to `proposals/`,
+        // so the wiki has none of this server's to rank: the local index
+        // answers, and the wiki is not asked.
+        let ranked = if self.proposal_index.is_none() && self.wiki_configured() {
+            Err(index_off())
+        } else {
+            Ok(self
+                .proposal_wiki_rank(&auth, &words.join(" "), WIKI_CHUNKS)
+                .await)
+        };
+        let degraded = match ranked {
+            Err(notice) => notice,
+            Ok(ranked) => match ranked {
+                Some(Ok(ranked)) => {
+                    // The wiki ranks; the store answers. A hit is resolved by
+                    // the id in its path against the local rows (scoped to the
+                    // caller, final proposals only), so nothing of the document
+                    // is returned and a document with no row is dropped.
+                    let ids: Vec<(i64, f64)> = ranked
+                        .iter()
+                        .filter_map(|h| {
+                            hlctrl_core::proposal_index::parse_id(&h.path).map(|id| (id, h.score))
+                        })
+                        .collect();
+                    let hits = store
+                        .hits_by_ids(ids, scope.as_ref(), limit)
+                        .await
+                        .map_err(|e| proposal_err_json(&e))?;
+                    return Ok(json!({"count": hits.len(), "hits": hits, "source": "wiki"}));
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        error = %e,
+                        "proposal search: wiki failed, answering from the local index"
+                    );
+                    wiki_degraded(Some(&e))
+                }
+                None => wiki_degraded(None),
+            },
+        };
         let hits = store
             .search(&p.query, scope.as_ref(), limit)
             .await
             .map_err(|e| proposal_err_json(&e))?;
-        Ok(json!({"count": hits.len(), "hits": hits}))
+        Ok(json!({
+            "count": hits.len(),
+            "hits": hits,
+            "source": "local",
+            "degraded": degraded,
+        }))
+    }
+}
+
+/// The chunks the wiki is asked for: its maximum, since a grant's own
+/// proposals may be a small share of every grant's documents, and several
+/// chunks of one document collapse into one hit.
+const WIKI_CHUNKS: usize = 100;
+
+/// The `degraded` notice of a search the local index answered: why the wiki
+/// did not (`None`: no wiki is configured). The reason is a fixed code and
+/// the message fixed text, never the wiki's own: `not_configured`,
+/// `unreachable`, `embedding_unavailable`, `server` as the changelog search
+/// names them, and `wiki_error` for any other failure; [`index_off`] is the
+/// notice of a wiki this server writes no documents for (a refused token or
+/// query, an unreadable answer: the configuration's to fix).
+fn wiki_degraded(e: Option<&hlctrl_core::HlError>) -> Value {
+    let (reason, why) = degraded_reason(e);
+    degraded_notice(reason, why)
+}
+
+/// The `degraded` notice of a search with a wiki configured but the index
+/// off (the server started without a state clone, so it writes no
+/// documents for the wiki to rank).
+fn index_off() -> Value {
+    degraded_notice(
+        "index_off",
+        "the proposal index is off (the server started without a state clone), so the wiki \
+         holds no proposals of this server",
+    )
+}
+
+fn degraded_notice(reason: &str, why: &str) -> Value {
+    json!({
+        "mode": "local",
+        "reason": reason,
+        "message": format!(
+            "{why}; these hits are the controller's own keyword index of finished proposals, \
+             not ranked by meaning"
+        ),
+    })
+}
+
+fn degraded_reason(e: Option<&hlctrl_core::HlError>) -> (&'static str, &'static str) {
+    use hlctrl_core::types::DegradedReason;
+    match e {
+        None => (
+            "not_configured",
+            "no wiki is configured (HOMELAB_MCP_WIKI_URL and HOMELAB_MCP_WIKI_TOKEN)",
+        ),
+        Some(e) => match hlctrl_core::changelog::search::degrade_reason(e) {
+            Some(DegradedReason::Unreachable) => ("unreachable", "the wiki did not answer"),
+            Some(DegradedReason::EmbeddingUnavailable) => (
+                "embedding_unavailable",
+                "the wiki could not embed the query",
+            ),
+            Some(DegradedReason::Server) => ("server", "the wiki failed"),
+            Some(DegradedReason::NotConfigured) => ("not_configured", "no wiki is configured"),
+            None => (
+                "wiki_error",
+                "the wiki refused the search or answered something unreadable",
+            ),
+        },
     }
 }
 

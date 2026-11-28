@@ -341,7 +341,7 @@ On every managed node:
   with no `hlctrl` counterpart, since the state lives in the server's database).
   A grant whose rule gives an op `approval: propose` may not call it; it
   proposes the call, and the owner's approval of the proposal runs it (§6.2).
-  Five parts, all behind a `proposals` section in `server.yaml` and a state
+  Six parts, all behind a `proposals` section in `server.yaml` and a state
   directory:
   - **Store** (`ProposalStore`): proposals, their ordered steps, an append-only
     log per proposal and an FTS5 index of the ones in a final state, in the
@@ -366,6 +366,13 @@ On every managed node:
     callbacks to the agent system that proposed.
   - **Dashboard** (`proposals/dashboard.rs`): the HTML page on which the owner
     decides, on a listener of its own (§6.1).
+  - **Wiki index** (`proposals/index.rs`, `hlctrl_core::proposal_index`): with a
+    state clone, every change into a final state queues the proposal in its own
+    transaction, and a background drain writes one document per proposal to the
+    state repo's `proposals/<id>.md` through the write guard, best effort (an
+    unreachable remote leaves the queue to a later round). `homelab_proposal_search`
+    ranks those documents through the wiki, resolves each hit by id against the
+    store, and answers from the FTS5 index when the wiki is unconfigured or fails.
 
 ---
 
@@ -425,8 +432,9 @@ What the container holds (the standing credentials of §6.5):
   the CLI's `infra-issue-file` / `infra-issue-search` read the same variables),
   and, when `homelab_changelog_search` is configured, a **wiki bearer token**
   (`HOMELAB_MCP_WIKI_TOKEN`) for the private mcp-md-wiki instance at
-  `HOMELAB_MCP_WIKI_URL` that indexes the state repo's `changes/` directory
-  (TOOLS.md §Configuration, Changelog search wiki; `hlctrl changelog search`
+  `HOMELAB_MCP_WIKI_URL` that indexes the state repo's `changes/` and `proposals/`
+  directories (TOOLS.md §Configuration, Changelog search wiki; `homelab_proposal_search`
+  ranks the proposal index through it; `hlctrl changelog search`
   reads the same variables; the wiki is optional, and without it that tool
   answers from the keyword fallback; the controller calls it directly over HTTP,
   read-only, not through the node helper, and sends the token to the
@@ -477,7 +485,7 @@ No NFS mounts, no docker contexts, no socket bind — just SSH out as `hlctrl`.
 
 The container holds one local clone (`state_root`, §11) of `homelab-state`: the
 inventory, `server.yaml` and the node policies (the human admin's, never written
-by the server), and the tool-owned `changes/` and `baseline/`. It is kept current
+by the server), and the tool-owned `changes/`, `baseline/` and `proposals/`. It is kept current
 by one Gitea push-webhook route, `POST /webhook/gitea`, with one hook on the repo.
 It verifies the `X-Gitea-Signature` HMAC under the webhook secret (`401` on a
 missing or bad signature; a signed payload whose `repository.full_name` names
@@ -488,7 +496,7 @@ answers 200, and then handles the push in a
 spawned task. Under the lock that guards reads it records HEAD, runs
 `git pull --ff-only` on the clone and diffs the changed paths. A push whose
 changed paths are **all** tool-owned (`hlctrl_core::git::tool_owned`: under
-`changes/` or `baseline/`, which is what the server's own and the CLI's commits
+`changes/`, `baseline/` or `proposals/`, which is what the server's own and the CLI's commits
 are) is only pulled — nothing is reloaded and no node is contacted, so a tool
 commit never triggers an apply. Any other push is **applied**, as is one that
 changed nothing because an earlier delivery already pulled it. Those pulls, and
@@ -2307,8 +2315,14 @@ The MCP server and the CLI are backed by one git repo, never used directly:
   `baseline/<node>/<project>.json` (below). The node's own record
   (`/var/lib/hlctrl-priv/baseline/<project>.json`) stays authoritative for
   enforcement; this is a copy for reading how a ceiling came to be.
+- **`proposals/`** — the proposal index, `proposals/<id>.md`: one Markdown document per
+  proposal that reached a final state, written by the server only (never the CLI), for the
+  wiki behind `homelab_proposal_search` to index (TOOLS.md §The proposal index). The
+  server's state database stays authoritative; a search resolves the wiki's hits against it
+  by id.
 
-`changes/` and `baseline/` are the **tool-owned areas** (`hlctrl_core::git::ToolArea`).
+`changes/`, `baseline/` and `proposals/` are the **tool-owned areas**
+(`hlctrl_core::git::ToolArea`).
 The repo has one branch, `HL_CHANGELOG_BRANCH` (default `master`): the clone's,
 the webhook's and the tools' commits'.
 
@@ -2388,7 +2402,7 @@ helper): `policy.sync` then installs a fetched commit only if its `nodes/<host>/
 equals the installed one or the tree of a non-merge commit in `installed..fetched` that
 touches `nodes/<host>/` and is signed by a pinned key, so a push by anyone but the holder of
 a pinned key does not change a node's policy, whatever Gitea holds. The controller's own
-`changes/` and `baseline/` commits are unsigned and pass because they change nothing under
+`changes/`, `baseline/` and `proposals/` commits are unsigned and pass because they change nothing under
 `nodes/<host>/`. A refusal (`validation_failed`, reason `commit_signature`) binds both
 roles and is cleared by pushing a commit that touches `nodes/<host>/`, signed by a pinned
 key; a node with no file does not verify

@@ -704,6 +704,166 @@ async fn search_text_is_words_and_what_is_indexed_is_cleaned() {
     }
 }
 
+/// Without a wiki the search is the local index's, marked degraded.
+#[tokio::test]
+async fn without_a_wiki_the_search_is_local_and_degraded() {
+    let f = fixture().await;
+    let id = finished(&f, &f.grant, "k", "restart jellyfin", None).await;
+    let out = f.search(&f.grant, json!({"query": "jellyfin"})).await;
+    assert_eq!(out["source"], "local", "{out}");
+    assert_eq!(out["degraded"]["mode"], "local", "{out}");
+    assert_eq!(out["degraded"]["reason"], "not_configured", "{out}");
+    assert_eq!(out["hits"][0]["id"], id, "{out}");
+}
+
+/// With a wiki the wiki ranks and the store answers: each hit is resolved
+/// by the id in its path against the local rows, scoped to the caller and
+/// to finished proposals; a document with no row, any other path and a
+/// malformed id are dropped; the score is the wiki's; only the query's
+/// words are sent, and the wiki is asked for its maximum.
+#[tokio::test]
+async fn with_a_wiki_hits_are_ranked_by_it_and_resolved_locally() {
+    use hlctrl_core::changelog::search::fake as wiki_fake;
+    let mut f = fixture().await;
+    let mine = finished(&f, &f.grant, "a", "restart the proxy", None).await;
+    let denied = finished(&f, &f.grant, "b", "the proxy oom", Some("no")).await;
+    let theirs = finished(&f, &f.other, "c", "restart their proxy", None).await;
+    let mut live = proposal(json!([restart_step()]));
+    live["dedupe_key"] = json!("live");
+    let live = id_of(&f.propose(&f.grant, live).await);
+    let wiki = wiki_fake::FakeWiki::start().await;
+    let p = |id: i64| format!("proposals/{id}.md");
+    let rows = [
+        (p(theirs), 0.95, "x".to_string()),
+        (p(live), 0.94, "x".to_string()),
+        ("proposals/999999.md".to_string(), 0.93, "x".to_string()),
+        (format!("proposals/0{mine}.md"), 0.92, "x".to_string()),
+        ("changes/2026-01-01-x.md".to_string(), 0.91, "x".to_string()),
+        (p(denied), 0.5, "the wiki's own text".to_string()),
+        (p(mine), 0.8, "x".to_string()),
+        (p(mine), 0.3, "x".to_string()),
+    ];
+    wiki.set_reply(wiki_fake::Reply::Search(rows.to_vec()));
+    f.server.wiki = authz::WikiSlot::on(wiki.wiki());
+    // The index is on, as on a server with a state clone.
+    f.server.proposal_index = Some(Arc::new(tokio::sync::Notify::new()));
+
+    let out = f
+        .search(
+            &f.grant,
+            json!({"query": "NEAR(\"proxy\" OR restart*) rationale:x"}),
+        )
+        .await;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["source"], "wiki", "{out}");
+    assert!(out.get("degraded").is_none(), "{out}");
+    let hits = out["hits"].as_array().unwrap();
+    let found: Vec<i64> = hits.iter().map(|h| h["id"].as_i64().unwrap()).collect();
+    assert_eq!(found, vec![mine, denied], "{out}");
+    assert_eq!(hits[0]["rank"], 1);
+    assert_eq!(hits[0]["score"], 0.8);
+    assert_eq!(hits[1]["rank"], 2);
+    assert_eq!(hits[1]["decision"], "denied");
+    assert_eq!(hits[1]["deny_reason"], "no");
+    // Nothing of the document is returned: the rationale is the row's.
+    assert_eq!(hits[1]["rationale"], "the proxy oom");
+    assert!(!out.to_string().contains("the wiki's own text"), "{out}");
+
+    let req = &wiki.requests()[0];
+    let args = req.arguments();
+    assert_eq!(args["path_prefix"], "proposals/");
+    assert_eq!(args["limit"], 100);
+    assert_eq!(args["query"], "NEAR proxy OR restart rationale x");
+
+    // An operator sees every grant's, still only finished ones.
+    let out = f.search(&operator(), json!({"query": "proxy"})).await;
+    let found: Vec<i64> = out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(found, vec![theirs, mine, denied], "{out}");
+
+    // The limit cuts the resolved hits.
+    let out = f
+        .search(&operator(), json!({"query": "proxy", "limit": 1}))
+        .await;
+    assert_eq!(out["count"], 1, "{out}");
+    assert_eq!(out["hits"][0]["id"], theirs, "{out}");
+
+    // A query with no word sends nothing.
+    let before = wiki.requests().len();
+    let out = f.search(&f.grant, json!({"query": "*** ()"})).await;
+    assert_eq!(out["error"], "invalid_input", "{out}");
+    assert_eq!(wiki.requests().len(), before);
+}
+
+/// A wiki on a server whose index is off (no state clone, so no documents of
+/// its own in the wiki) is not asked: the local index answers, `index_off`.
+#[tokio::test]
+async fn with_the_index_off_the_wiki_is_not_asked() {
+    use hlctrl_core::changelog::search::fake as wiki_fake;
+    let mut f = fixture().await;
+    let id = finished(&f, &f.grant, "k", "restart jellyfin", None).await;
+    let wiki = wiki_fake::FakeWiki::start().await;
+    wiki.set_reply(wiki_fake::rows(&[(
+        &format!("proposals/{id}.md"),
+        0.9,
+        "x",
+    )]));
+    f.server.wiki = authz::WikiSlot::on(wiki.wiki());
+    assert!(f.server.proposal_index.is_none());
+    let out = f.search(&f.grant, json!({"query": "jellyfin"})).await;
+    assert_eq!(out["source"], "local", "{out}");
+    assert_eq!(out["degraded"]["reason"], "index_off", "{out}");
+    assert_eq!(out["hits"][0]["id"], id, "{out}");
+    assert!(wiki.requests().is_empty(), "the wiki was asked");
+}
+
+/// A wiki that does not answer, or answers a failure, leaves the search to
+/// the local index, marked degraded with the reason.
+#[tokio::test]
+async fn a_failing_wiki_falls_back_to_the_local_index() {
+    use hlctrl_core::changelog::search::fake as wiki_fake;
+    let mut f = fixture().await;
+    f.server.proposal_index = Some(Arc::new(tokio::sync::Notify::new()));
+    let id = finished(&f, &f.grant, "k", "restart jellyfin", None).await;
+
+    let refused = wiki_fake::refused_base();
+    f.server.wiki = authz::WikiSlot::on(wiki_fake::client(&refused.base(), wiki_fake::TOKEN));
+    let out = f.search(&f.grant, json!({"query": "jellyfin"})).await;
+    assert_eq!(out["source"], "local", "{out}");
+    assert_eq!(out["degraded"]["reason"], "unreachable", "{out}");
+    assert_eq!(out["hits"][0]["id"], id, "{out}");
+
+    let wiki = wiki_fake::FakeWiki::start().await;
+    for (reply, reason) in [
+        (wiki_fake::Reply::Status(503), "server"),
+        (wiki_fake::Reply::Status(401), "wiki_error"),
+        (
+            wiki_fake::Reply::JsonRpcError(-32603, "Failed to generate query embedding".into()),
+            "embedding_unavailable",
+        ),
+        (wiki_fake::Reply::Body("not json".into()), "wiki_error"),
+    ] {
+        wiki.set_reply(reply);
+        f.server.wiki = authz::WikiSlot::on(wiki.wiki());
+        let out = f.search(&f.grant, json!({"query": "jellyfin"})).await;
+        assert_eq!(out["source"], "local", "{out}");
+        assert_eq!(out["degraded"]["reason"], reason, "{out}");
+        assert_eq!(out["hits"][0]["id"], id, "{out}");
+        // The notice is fixed text, never the wiki's.
+        assert!(
+            !out["degraded"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("says no"),
+            "{out}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_new_tools_are_listed_with_proposals_and_only_then() {
     let on = fixture().await;

@@ -50,7 +50,7 @@ links to it instead of copying it:
         v
  hlctrl-mcp  ----- git ----->  state repo (homelab-state):
  (container)                    inventory, server.yaml, node policies  (the admin writes, the server reads)
-                                changes/, baseline/                    (the server writes)
+                                changes/, baseline/, proposals/        (the server writes)
         |  SSH, one shared key, user `hlctrl`, forced command `hlctrl-priv relay`
         v
  node: sshd -> hlctrl-priv relay -> /run/hlctrl-priv.sock -> hlctrl-priv serve (root)
@@ -133,10 +133,10 @@ NixOS), root-owned. A snap or `/usr/local/bin` Docker is not found.
 | `baseline/` | the tools | the history of every compose project's baseline record: `baseline/<node>/<project>.json`, one commit per change (below) |
 
 The configuration (everything but the last two rows) is written only by people, by hand and a
-push. The server and the CLI hold clones and commit only under `changes/` and `baseline/`:
-every commit they make passes a write guard that refuses (`write_refused`) a change to any
-other path, so they never commit a configuration file and never rewrite or revert a human
-commit.
+push. The server and the CLI hold clones and commit only under `changes/` and `baseline/`
+(and the server under `proposals/`, the proposal index): every commit they make passes a write
+guard that refuses (`write_refused`) a change to any other path, so they never commit a
+configuration file and never rewrite or revert a human commit.
 
 `inventory/nodes.yaml`: a top-level `nodes:` map, one entry per node. Fields are parsed by
 `NodeEntry` in `crates/hlctrl-core/src/inventory.rs`.
@@ -605,12 +605,23 @@ Commit and push to `master`: the repo has one branch, `HL_CHANGELOG_BRANCH` (def
 set it for a repo on another branch. The operator also keeps the controller's **public** key
 here as `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
 
-`changes/` and `baseline/` need no content; the server writes them. The remote must accept
+`changes/`, `baseline/` and `proposals/` need no content; the server writes them. The remote must accept
 pushes from the server's token, and a pre-receive hook on the repo (the Markdown validation of
 changelog entries) must accept pushes that touch paths outside `changes/`: the admin's
 configuration pushes are exactly that. It must accept pushes that touch `baseline/` as well
 (`baseline/<node>/<project>.json` is JSON, not Markdown): a hook that validates every pushed
 file as a changelog entry refuses the baseline history, which then stays `pending`.
+The same holds for `proposals/` (`proposals/<id>.md`, Markdown with its own frontmatter keys,
+not a changelog entry): a hook that refuses it leaves each proposal's document queued, retried
+every six hours and logged at `error` (TOOLS.md §The proposal index).
+
+**The proposal index.** With a state clone, the server writes one document per finished
+proposal to `proposals/<id>.md` (one commit per ending, `proposal(<id>): <state>`), for the wiki
+behind `homelab_proposal_search` to index; the wiki must index `proposals/` as well as
+`changes/`. Without a state clone (decided at startup) nothing is written, the wiki is not
+asked, and the search answers from the server's local index. The documents hold what agents
+wrote in their proposals (rationale, evidence, step arguments, results), cleaned of control
+characters but **not scrubbed for secrets**, and that text stays in this repo's history.
 
 **The baseline history.** The node keeps each project's baseline record
 (`/var/lib/hlctrl-priv/baseline/<project>.json`) and enforces it; that stays authoritative. The
@@ -629,8 +640,9 @@ is created for baselines that have none yet.
 Credential rules (three roles, one repo):
 
 - The server's `HL_STATE_TOKEN` has **write** access to `homelab-state`: it pushes the
-  `changes/` and `baseline/` commits (the baseline history needs this write access too: with a
-  read-only token every history commit is `pending`). It is repo-wide, so what keeps the server off the
+  `changes/`, `baseline/` and `proposals/` commits (the baseline history and the proposal index
+  need this write access too: with a read-only token every history commit is `pending` and
+  every proposal document stays queued). It is repo-wide, so what keeps the server off the
   configuration files is the controller's write guard, not the token; give it no other repo.
 - Each node in policy-repo mode (Stage 2.1) gets a **read-only** token on `homelab-state`.
 - The human admin pushes the configuration (`inventory/`, `server.yaml`, `nodes/`) with their
@@ -661,7 +673,7 @@ git config commit.gpgsign true
 ```
 
 Every commit that touches `nodes/<host>/` is then signed when made. Commits elsewhere (the
-server's and the CLI's own `changes/` and `baseline/` commits) stay unsigned and are accepted,
+server's and the CLI's own `changes/`, `baseline/` and `proposals/` commits) stay unsigned and are accepted,
 since they change nothing under `nodes/<host>/`. A signature endorses the whole `nodes/<host>/`
 directory as it is in that commit, not only the lines the commit changed: read what is
 in the tree before signing on top of someone else's commit. Day-to-day practice (a push
@@ -1062,8 +1074,9 @@ Notes:
   `HOMELAB_MCP_WIKI_TOKEN(_FILE)`, both or neither (the tool stays listed and answers
   from the controller's keyword fallback until both are set, and a value that is set but invalid stops startup).
   The wiki is deployed outside this project and must serve stateless MCP over HTTP at `/mcp`
-  with bearer authentication and index the state repo's `changes/` directory, refreshed by a
-  push webhook; the `node`, `tag` and `since` filters also need a root `.schema.yaml` in the
+  with bearer authentication and index the state repo's `changes/` and `proposals/`
+  directories (`homelab_proposal_search` ranks `proposals/` through it; its `indexing.include`
+  must cover both, as the default `**/*.md` does), refreshed by a push webhook; the `node`, `tag` and `since` filters also need a root `.schema.yaml` in the
   state repo declaring `date`, `nodes` and `tags` as `indexed: true` (TOOLS.md,
   *Changelog search wiki*). `hlctrl changelog search` reads the same variables from its own
   environment. `HOMELAB_MCP_DESCRIPTIONS_FILE` overrides tool descriptions.
@@ -1136,9 +1149,9 @@ the state repo, restart the container. With Gitea, add one push webhook on `home
 verifies the `X-Gitea-Signature` HMAC-SHA256 (`401` on a bad one; `503` while the secret is
 unset). The payload's repository name must match the last two path segments of `HL_STATE_URL`,
 or be set in `HL_STATE_WEBHOOK_REPO`; a payload naming another repository is `403`. The
-server pulls the clone and diffs it. A push that changed only `changes/` and `baseline/` (the
-server's and the CLI's own commits) is only pulled: nothing is reloaded and no node is
-contacted. Any other push reloads `server.yaml`, re-reads the inventory and, for nodes that
+server pulls the clone and diffs it. A push that changed only `changes/`, `baseline/` and
+`proposals/` (the server's and the CLI's own commits) is only pulled: nothing is reloaded and
+no node is contacted. Any other push reloads `server.yaml`, re-reads the inventory and, for nodes that
 run in policy-repo mode, syncs their policies to the helpers. GitHub-style
 signatures are not supported; Forgejo compatibility is **Untested**.
 

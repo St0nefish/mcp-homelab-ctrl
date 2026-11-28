@@ -77,14 +77,20 @@
 //!
 //! # Search
 //!
-//! Every change into a final state writes the proposal's index document
-//! (`proposal_search`, an FTS5 table) in the same transaction, so no path
-//! to a final state misses it: [`ProposalStore::search`] ranks them. Free
-//! text in a document is stripped of control and invisible characters and
-//! cut to a size (there is no secret scrubber for controller-side text; the
-//! nodes scrub what they return before a proposal stores it). The query is
-//! untrusted: it is turned into quoted tokens, never passed on as FTS
-//! syntax.
+//! Every change into a final state writes the proposal's local index
+//! document (`proposal_search`, an FTS5 table) in the same transaction, so
+//! no path to a final state misses it: [`ProposalStore::search`] ranks them.
+//! With the wiki index on ([`ProposalStore::with_index`]: the server has a
+//! state clone) the same transaction queues the proposal's wiki document
+//! ([`index`]), and `homelab_proposal_search` asks the wiki first: its
+//! hits are resolved by id against the stored rows
+//! ([`ProposalStore::hits_by_ids`]), and the FTS5 table answers when the
+//! wiki is not configured or fails. Free text in either document is
+//! stripped of control and invisible characters and cut to a size (there is
+//! no secret scrubber for controller-side text; the nodes scrub what they
+//! return before a proposal stores it). The query is untrusted: only its
+//! words ([`query_words`]) reach either backend, as quoted tokens for FTS5
+//! and plain words for the wiki, never as search syntax.
 //!
 //! # Rate cap
 //!
@@ -101,6 +107,7 @@
 pub mod dashboard;
 pub mod dispatch;
 pub mod executor;
+pub mod index;
 pub mod notify;
 pub mod tools;
 
@@ -590,6 +597,11 @@ type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 pub struct ProposalStore {
     store: Arc<Store>,
     clock: Clock,
+    /// The wiki index queue's wake-up, when the index is on (a state clone
+    /// to write it to): every change into a final state queues the proposal
+    /// (`index_state = 'pending'`) and wakes the indexer. `None`: nothing is
+    /// queued (`index_state` stays `none`).
+    index: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl std::fmt::Debug for ProposalStore {
@@ -822,7 +834,30 @@ impl ProposalStore {
     }
 
     pub(crate) fn with_clock(store: Arc<Store>, clock: Clock) -> Self {
-        Self { store, clock }
+        Self {
+            store,
+            clock,
+            index: None,
+        }
+    }
+
+    /// This store queuing every proposal that reaches a final state for the
+    /// wiki index, and waking `nudge` after each change that queued one.
+    pub fn with_index(mut self, nudge: Option<Arc<tokio::sync::Notify>>) -> Self {
+        self.index = nudge;
+        self
+    }
+
+    /// Whether proposals are queued for the wiki index.
+    pub fn indexing(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Wake the indexer, if there is one, after a change into a final state.
+    fn nudge(&self) {
+        if let Some(n) = &self.index {
+            n.notify_one();
+        }
     }
 
     /// The store's clock, whole seconds.
@@ -955,7 +990,8 @@ impl ProposalStore {
                              evidence = ?3, priority = ?4, created_at = ?5, updated_at = ?5, \
                              decided_by = NULL, decided_at = NULL, deny_reason = NULL, \
                              failed_step = NULL, result = NULL, cleared_reason = NULL, \
-                             cleared_at = NULL WHERE id = ?1 AND state = 'resolved'",
+                             cleared_at = NULL, index_state = 'none' \
+                             WHERE id = ?1 AND state = 'resolved'",
                             params![id, p.rationale, evidence, p.priority, now],
                         )?;
                         tx.execute("DELETE FROM proposal_search WHERE rowid = ?1", [id])?;
@@ -1159,7 +1195,9 @@ impl ProposalStore {
             return Err(ProposalError::IllegalTransition { from, to });
         }
         let now = self.now().as_second();
-        self.store
+        let index = self.indexing();
+        let moved = self
+            .store
             .call(move |c| {
                 let tx = c.transaction()?;
                 // One store call holds the connection: nothing writes between
@@ -1171,7 +1209,7 @@ impl ProposalStore {
                 {
                     return Err(ProposalError::Changed { id });
                 }
-                if move_state(&tx, id, from, to, now, &settle, None)? {
+                if move_state(&tx, id, from, to, now, &settle, None, index)? {
                     tx.commit()?;
                     return Ok(());
                 }
@@ -1190,7 +1228,11 @@ impl ProposalStore {
                     }),
                 }
             })
-            .await
+            .await;
+        if moved.is_ok() && to.is_final() {
+            self.nudge();
+        }
+        moved
     }
 
     /// Move step `idx` of proposal `id` to `to`, recording `result`, when the
@@ -1234,6 +1276,7 @@ impl ProposalStore {
     pub async fn expire_due(&self, ttl: Duration) -> Result<Vec<i64>, ProposalError> {
         let now = self.now().as_second();
         let cutoff = now.saturating_sub(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX));
+        let index = self.indexing();
         self.store
             .call(move |c| {
                 let tx = c.transaction()?;
@@ -1253,12 +1296,18 @@ impl ProposalStore {
                         now,
                         &Settle::default(),
                         None,
+                        index,
                     )?;
                 }
                 tx.commit()?;
                 Ok(ids)
             })
             .await
+            .inspect(|done| {
+                if !done.is_empty() {
+                    self.nudge();
+                }
+            })
     }
 
     /// At startup, mark every proposal the server stopped holding as
@@ -1268,6 +1317,7 @@ impl ProposalStore {
     /// with an interrupted proposal. Returns their ids.
     pub async fn mark_interrupted_on_startup(&self) -> Result<Vec<i64>, ProposalError> {
         let now = self.now().as_second();
+        let index = self.indexing();
         self.store
             .call(move |c| {
                 let tx = c.transaction()?;
@@ -1290,6 +1340,7 @@ impl ProposalStore {
                         now,
                         &Settle::default(),
                         None,
+                        index,
                     )?;
                     ids.push(id);
                 }
@@ -1297,6 +1348,11 @@ impl ProposalStore {
                 Ok(ids)
             })
             .await
+            .inspect(|done| {
+                if !done.is_empty() {
+                    self.nudge();
+                }
+            })
     }
 
     /// Supersede every pending proposal of `grant` and `source` that carries
@@ -1315,6 +1371,7 @@ impl ProposalStore {
         let source = source.to_string();
         let grant = grant.as_str().to_string();
         let keep: BTreeSet<String> = keys.iter().cloned().collect();
+        let index = self.indexing();
         self.store
             .call(move |c| {
                 let tx = c.transaction()?;
@@ -1339,6 +1396,7 @@ impl ProposalStore {
                         now,
                         &Settle::default(),
                         None,
+                        index,
                     )?;
                     gone.push(id);
                 }
@@ -1346,6 +1404,11 @@ impl ProposalStore {
                 Ok(gone)
             })
             .await
+            .inspect(|done| {
+                if !done.is_empty() {
+                    self.nudge();
+                }
+            })
     }
 
     /// `grant`'s proposals of `source` with `dedupe_key`: the pending one
@@ -1369,6 +1432,7 @@ impl ProposalStore {
             dedupe_key.to_string(),
         );
         let reason = reason.to_string();
+        let index = self.indexing();
         self.store
             .call(move |c| {
                 let tx = c.transaction()?;
@@ -1401,6 +1465,7 @@ impl ProposalStore {
                             now,
                             &settle,
                             Some(note),
+                            index,
                         )? {
                             out.resolved.push(id);
                         }
@@ -1427,6 +1492,11 @@ impl ProposalStore {
                 Ok(out)
             })
             .await
+            .inspect(|out| {
+                if !out.resolved.is_empty() {
+                    self.nudge();
+                }
+            })
     }
 
     /// The finished proposals that best match `query`, best first, at most
@@ -1453,8 +1523,7 @@ impl ProposalStore {
         self.store
             .call(move |c| {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT p.id, p.state, p.source, p.dedupe_key, p.rationale, p.decided_by, \
-                            p.deny_reason, p.result, p.created_at, p.decided_at, p.updated_at, \
+                    "SELECT {HIT_COLUMNS}, \
                             bm25(proposal_search, 3.0, 5.0, 4.0, 3.0, 1.0, 1.0, 1.0, 1.0, 2.0, \
                                  1.0) AS score \
                      FROM proposal_search JOIN proposals p ON p.id = proposal_search.rowid \
@@ -1464,62 +1533,192 @@ impl ProposalStore {
                 ))?;
                 let rows = stmt
                     .query_map(params![expr, grant, limit], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, Option<String>>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                            r.get::<_, i64>(8)?,
-                            r.get::<_, Option<i64>>(9)?,
-                            r.get::<_, i64>(10)?,
-                            r.get::<_, f64>(11)?,
-                        ))
+                        Ok((HitRow::from_row(r)?, r.get::<_, f64>(HIT_ROW_LEN)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut hits = Vec::with_capacity(rows.len());
-                for (i, row) in rows.into_iter().enumerate() {
-                    let (
-                        id,
-                        state,
-                        source,
-                        key,
-                        rationale,
-                        by,
-                        deny,
-                        result,
-                        created,
-                        decided,
-                        updated,
-                        score,
-                    ) = row;
-                    let corrupt = |what| ProposalError::Corrupt { id, what };
-                    let ts = |s: i64| Timestamp::from_second(s).map_err(|_| corrupt("timestamp"));
-                    let state = ProposalState::parse(&state).ok_or_else(|| corrupt("state"))?;
-                    hits.push(SearchHit {
-                        id,
-                        state,
-                        source,
-                        dedupe_key: key,
-                        rationale: cut_chars(&rationale, HIT_RATIONALE_CHARS),
-                        decision: decision_of(state),
-                        approver: by,
-                        deny_reason: deny,
-                        result: result.map(|r| cut_chars(&r, HIT_RESULT_CHARS)),
-                        created_at: ts(created)?,
-                        decided_at: decided.map(ts).transpose()?,
-                        updated_at: ts(updated)?,
-                        rank: i as u32 + 1,
-                        // bm25() is lower for a better match.
-                        score: -score,
-                    });
+                rows.into_iter()
+                    .enumerate()
+                    // bm25() is lower for a better match.
+                    .map(|(i, (row, score))| row.into_hit(i as u32 + 1, -score))
+                    .collect()
+            })
+            .await
+    }
+
+    /// The finished proposals among `ranked` (proposal ids, best first, each
+    /// with its score), in that order: what the wiki's hits resolve to. An
+    /// id with no row, a proposal that is not final and, with `grant`,
+    /// another grant's proposal are dropped; at most `limit` (clamped to
+    /// [`MAX_SEARCH`]) are kept, ranked from 1. A repeated id counts once.
+    pub async fn hits_by_ids(
+        &self,
+        ranked: Vec<(i64, f64)>,
+        grant: Option<&GrantId>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, ProposalError> {
+        let limit = limit.clamp(1, MAX_SEARCH) as usize;
+        let grant = grant.map(|g| g.as_str().to_string());
+        self.store
+            .call(move |c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {HIT_COLUMNS} FROM proposals p \
+                     WHERE p.id = ?1 AND p.state IN ({FINAL_STATES}) \
+                       AND (?2 IS NULL OR p.grant_id = ?2)"
+                ))?;
+                let mut seen = BTreeSet::new();
+                let mut hits = Vec::new();
+                for (id, score) in ranked {
+                    if hits.len() == limit {
+                        break;
+                    }
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let row = stmt
+                        .query_row(params![id, grant], HitRow::from_row)
+                        .optional()?;
+                    if let Some(row) = row {
+                        let rank = hits.len() as u32 + 1;
+                        hits.push(row.into_hit(rank, score)?);
+                    }
                 }
                 Ok(hits)
             })
             .await
+    }
+
+    // -----------------------------------------------------------------------
+    // The wiki index queue
+    // -----------------------------------------------------------------------
+
+    /// The queued proposals whose document is due at `now`, oldest change
+    /// first, at most `limit`: each id with the `index_gen` it was queued
+    /// at. Only final proposals: one reopened since it was queued waits for
+    /// its next ending.
+    pub async fn index_due(&self, now: i64, limit: u32) -> Result<Vec<(i64, i64)>, ProposalError> {
+        self.store
+            .call(move |c| {
+                let mut stmt = c.prepare(&format!(
+                    "SELECT id, index_gen FROM proposals \
+                     WHERE index_state = 'pending' AND state IN ({FINAL_STATES}) \
+                       AND index_next_at <= ?1 \
+                     ORDER BY updated_at, id LIMIT ?2"
+                ))?;
+                let rows = stmt
+                    .query_map(params![now, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Mark proposal `id`'s document written, if it is still queued at
+    /// `index_gen` `generation`: a proposal queued again since (it reopened
+    /// and ended again) stays queued for its new document. Whether it was
+    /// marked.
+    pub async fn mark_indexed(&self, id: i64, generation: i64) -> Result<bool, ProposalError> {
+        self.store
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE proposals SET index_state = 'done' \
+                     WHERE id = ?1 AND index_gen = ?2 AND index_state = 'pending'",
+                    params![id, generation],
+                )? == 1)
+            })
+            .await
+    }
+
+    /// Try proposal `id`'s document again no earlier than `next_at`; it
+    /// stays queued.
+    pub async fn defer_index(&self, id: i64, next_at: i64) -> Result<(), ProposalError> {
+        self.store
+            .call(move |c| {
+                c.execute(
+                    "UPDATE proposals SET index_next_at = ?2 \
+                     WHERE id = ?1 AND index_state = 'pending'",
+                    params![id, next_at],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Proposal `id`'s place in the index queue (`none`, `pending` or
+    /// `done`) and its `index_gen`.
+    #[cfg(test)]
+    pub async fn index_state(&self, id: i64) -> Result<Option<(String, i64)>, ProposalError> {
+        self.store
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT index_state, index_gen FROM proposals WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })
+            .await
+    }
+}
+
+/// The columns a [`SearchHit`] is read from ([`HitRow`]), on `proposals p`.
+const HIT_COLUMNS: &str = "p.id, p.state, p.source, p.dedupe_key, p.rationale, p.decided_by, \
+                           p.deny_reason, p.result, p.created_at, p.decided_at, p.updated_at";
+/// How many columns [`HIT_COLUMNS`] names.
+const HIT_ROW_LEN: usize = 11;
+
+/// One proposal as a search reads it ([`HIT_COLUMNS`]).
+struct HitRow {
+    id: i64,
+    state: String,
+    source: String,
+    dedupe_key: Option<String>,
+    rationale: String,
+    decided_by: Option<String>,
+    deny_reason: Option<String>,
+    result: Option<String>,
+    created_at: i64,
+    decided_at: Option<i64>,
+    updated_at: i64,
+}
+
+impl HitRow {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            state: r.get(1)?,
+            source: r.get(2)?,
+            dedupe_key: r.get(3)?,
+            rationale: r.get(4)?,
+            decided_by: r.get(5)?,
+            deny_reason: r.get(6)?,
+            result: r.get(7)?,
+            created_at: r.get(8)?,
+            decided_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    }
+
+    fn into_hit(self, rank: u32, score: f64) -> Result<SearchHit, ProposalError> {
+        let id = self.id;
+        let corrupt = |what| ProposalError::Corrupt { id, what };
+        let ts = |s: i64| Timestamp::from_second(s).map_err(|_| corrupt("timestamp"));
+        let state = ProposalState::parse(&self.state).ok_or_else(|| corrupt("state"))?;
+        Ok(SearchHit {
+            id,
+            state,
+            source: self.source,
+            dedupe_key: self.dedupe_key,
+            rationale: cut_chars(&self.rationale, HIT_RATIONALE_CHARS),
+            decision: decision_of(state),
+            approver: self.decided_by,
+            deny_reason: self.deny_reason,
+            result: self.result.map(|r| cut_chars(&r, HIT_RESULT_CHARS)),
+            created_at: ts(self.created_at)?,
+            decided_at: self.decided_at.map(ts).transpose()?,
+            updated_at: ts(self.updated_at)?,
+            rank,
+            score,
+        })
     }
 }
 
@@ -1553,6 +1752,24 @@ fn cut_chars(s: &str, max: usize) -> String {
 /// `^`, `:` or a column name in the query are words or separators like any
 /// other, so nothing in a query changes what is searched but which words.
 fn match_expression(query: &str) -> Result<String, ProposalError> {
+    Ok(query_words(query)?
+        .iter()
+        .map(|w| format!("\"{w}\""))
+        .collect::<Vec<_>>()
+        .join(" OR "))
+}
+
+/// The words of an untrusted search `query`: its runs of letters and digits,
+/// each cut to [`MAX_QUERY_TOKEN_CHARS`], without repeats, the first
+/// [`MAX_QUERY_TOKENS`] of them. What both search backends are given, so
+/// nothing of the query but its words reaches either: the local FTS5 table
+/// (as quoted terms, [`match_expression`]) and the wiki (as plain words).
+///
+/// # Errors
+///
+/// [`ProposalError::BadQuery`] for a query over [`MAX_QUERY_CHARS`]
+/// characters or with no word in it.
+pub fn query_words(query: &str) -> Result<Vec<String>, ProposalError> {
     let n = query.chars().count();
     if n > MAX_QUERY_CHARS {
         return Err(ProposalError::BadQuery(format!(
@@ -1565,9 +1782,8 @@ fn match_expression(query: &str) -> Result<String, ProposalError> {
             continue;
         }
         let word: String = word.chars().take(MAX_QUERY_TOKEN_CHARS).collect();
-        let term = format!("\"{word}\"");
-        if !terms.contains(&term) {
-            terms.push(term);
+        if !terms.contains(&word) {
+            terms.push(word);
         }
         if terms.len() == MAX_QUERY_TOKENS {
             break;
@@ -1578,7 +1794,7 @@ fn match_expression(query: &str) -> Result<String, ProposalError> {
             "a query needs at least one word (letters or digits)".to_string(),
         ));
     }
-    Ok(terms.join(" OR "))
+    Ok(terms)
 }
 
 /// Move proposal `id` from `from` to `to` inside the caller's transaction:
@@ -1589,6 +1805,12 @@ fn match_expression(query: &str) -> Result<String, ProposalError> {
 /// condition cleared during its run ([`ConditionCleared`]) has that added to
 /// its result when the run ends. `false`: the proposal was not in `from`,
 /// and nothing was written.
+///
+/// With `index` (the wiki index is on), a change into a final state also
+/// queues the proposal's wiki document (`index_state = 'pending'`, a new
+/// `index_gen`), in the same transaction, so no path to a final state misses
+/// the queue either.
+#[allow(clippy::too_many_arguments)] // One call site per path into a state; a struct would only rename them.
 fn move_state(
     c: &Connection,
     id: i64,
@@ -1597,6 +1819,7 @@ fn move_state(
     now: i64,
     settle: &Settle,
     note: Option<Value>,
+    index: bool,
 ) -> Result<bool, ProposalError> {
     let mut result = settle.result.clone();
     if to.is_final() && matches!(from, ProposalState::Approved | ProposalState::Executing) {
@@ -1666,6 +1889,13 @@ fn move_state(
     log_event(c, id, now, to.as_str(), Some(&Value::Object(detail)))?;
     if to.is_final() {
         index_proposal(c, id)?;
+        if index {
+            c.execute(
+                "UPDATE proposals SET index_state = 'pending', index_gen = index_gen + 1, \
+                 index_next_at = 0 WHERE id = ?1",
+                [id],
+            )?;
+        }
     }
     Ok(true)
 }
@@ -1710,7 +1940,9 @@ const DOC_ARGS_CHARS: usize = 400;
 /// secret values to scrub in text of its own.)
 fn index_text(text: &str, max: usize) -> String {
     let words: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || c.is_control() || notify::is_invisible(c))
+        .split(|c: char| {
+            c.is_whitespace() || c.is_control() || hlctrl_core::proposal_index::is_invisible(c)
+        })
         .filter(|w| !w.is_empty())
         .collect();
     cut_chars(&words.join(" "), max)
@@ -1836,7 +2068,9 @@ mod tests {
             let proposals = ProposalStore::with_clock(
                 Arc::clone(&store),
                 Arc::new(move || *clock.lock().unwrap()),
-            );
+            )
+            // Queued for the wiki index, as a server with a state clone does.
+            .with_index(Some(Arc::new(tokio::sync::Notify::new())));
             Self {
                 _dir: dir,
                 store,

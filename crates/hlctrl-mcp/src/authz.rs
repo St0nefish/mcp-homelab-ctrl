@@ -4326,6 +4326,35 @@ impl HomelabServer {
             ok => ok,
         }
     }
+
+    /// Whether a wiki is configured (`HOMELAB_MCP_WIKI_URL` and its token).
+    pub(crate) fn wiki_configured(&self) -> bool {
+        matches!(self.wiki, WikiSlot::On(_))
+    }
+
+    /// Rank the proposal index's documents (`proposals/`) through the wiki
+    /// for `words`, for the caller `auth` authorizes for `proposal.search`:
+    /// the wiki's files, best first, from at most `chunks` chunk rows.
+    /// `None` when no wiki is configured. Holds no guard or store lock while
+    /// the wiki is asked. The hits are a ranking only: the caller resolves
+    /// each against its own records.
+    pub(crate) async fn proposal_wiki_rank(
+        &self,
+        auth: &Authorized<Global>,
+        words: &str,
+        chunks: usize,
+    ) -> Option<Result<Vec<hlctrl_core::changelog::search::PathHit>, HlError>> {
+        if let Err(e) = auth.require(crate::proposals::tools::SEARCH_OP) {
+            return Some(Err(e));
+        }
+        match &self.wiki {
+            WikiSlot::On(w) => Some(
+                w.0.search_paths(hlctrl_core::proposal_index::PATH_PREFIX, words, chunks)
+                    .await,
+            ),
+            WikiSlot::Off => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

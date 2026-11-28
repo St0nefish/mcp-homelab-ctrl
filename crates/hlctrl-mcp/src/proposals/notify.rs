@@ -524,11 +524,7 @@ pub fn signature(key: &[u8], timestamp: i64, body: &[u8]) -> String {
 /// Invisible formatting characters a message must not carry: zero-width and
 /// directional marks and overrides, the byte-order mark.
 pub(super) fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
+    hlctrl_core::proposal_index::is_invisible(c)
 }
 
 /// Agent-written `text` as it may appear in a Matrix message: control and

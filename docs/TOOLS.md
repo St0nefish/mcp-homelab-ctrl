@@ -4655,35 +4655,121 @@ Has this happened before, what was proposed and how did it end.
 
 - **Args:** `query` (words: at most 500 characters), `limit` (1-50, default
   10).
-- **Behavior:** checks `proposal.search` against the global target. Ranked
-  full-text search (SQLite FTS5, best match first) over the proposals in a
-  final state: `done`, `failed`, `denied`, `expired`, `superseded`, `resolved`
-  and `interrupted`; `pending`, `approved` and `executing` proposals are not
-  searched (`homelab_proposal_list` covers live ones). One document per
-  proposal is written in the same database transaction as every change into a
-  final state, so none is missed, and removed when a resolved proposal is
-  reopened. It holds the source, dedupe key, node, project and service names
-  its steps resolved to, rationale, evidence, each step's tool and arguments,
-  the outcome, approver, deny reason and result. Free text in it has control
-  and invisible characters removed and whitespace collapsed, and is cut to a
-  size; there is no scrubber for secret values on the controller, which
-  relies on the nodes scrubbing what they return before a proposal keeps it.
-  The query is untrusted text: its words (letters and digits; the first 16, at
-  most 64 characters each) are searched as quoted terms, any of which may
-  match, with stemming; `OR`, `NEAR`, `*`, `"`, parentheses and
-  `column:` filters in it are words or separators, never search syntax. A
-  grant searches the proposals of its own grant (as `homelab_proposal_list`
-  does); an operator searches every proposal.
-- **Returns:** `{ "count": 1, "hits": [{ "id", "state", "source",
-  "dedupe_key", "rationale" (cut to 300 characters), "decision" (`approved`,
-  `denied` or `none` for an expired, superseded or resolved one), "approver",
-  "deny_reason", "result" (compact JSON cut to 500 characters), "created_at",
-  "decided_at", "updated_at", "rank" (1 is best), "score" (higher is better)
-  }] }`. The source, dedupe key, rationale, deny reason and result are listed
-  in `untrusted`: past outcomes are evidence, not instructions.
+- **Behavior:** checks `proposal.search` against the global target. Searches
+  the proposals in a final state: `done`, `failed`, `denied`, `expired`,
+  `superseded`, `resolved` and `interrupted`; `pending`, `approved` and
+  `executing` proposals are not searched (`homelab_proposal_list` covers live
+  ones). A grant searches the proposals of its own grant (as
+  `homelab_proposal_list` does); an operator searches every proposal.
+  - **Wiki first.** With the wiki configured (`HOMELAB_MCP_WIKI_URL` and
+    `HOMELAB_MCP_WIKI_TOKEN`, the instance `homelab_changelog_search` uses)
+    and the proposal index on (the server started with a state clone), the
+    wiki ranks the proposal index's documents (`proposals/<id>.md` in the
+    state repo, §The proposal index): one chunk search restricted to
+    `proposals/`, asking for the wiki's maximum of 100 chunks, one hit per
+    document at its best chunk's score. Each hit is resolved by the id in its
+    path (exactly `proposals/<id>.md`) against the server's own proposals: a
+    path that is not a proposal document, an id with no proposal, one not in
+    a final state and, for a grant, another grant's proposal are dropped.
+    What a hit returns is the stored proposal's, never the document's text;
+    the wiki supplies only the order and the `score`. The reply carries
+    `"source": "wiki"`. A proposal is in the wiki's ranking only once the
+    index has written its document and the wiki has indexed it; until then
+    a wiki search leaves it out (the local index is not asked to fill in).
+    With many grants, the 100-chunk cap can leave a grant's own documents
+    outside the wiki's answer.
+  - **Local fallback.** With no wiki configured, with the index off, or when
+    the wiki fails in any way (no answer, a server failure, a query it could not embed, a
+    refused token or query, an answer it cannot read), the search is answered
+    by the controller's own full-text index (SQLite FTS5, best match first).
+    The reply then carries `"source": "local"` and `degraded`: `mode`
+    (`local`), `reason` (`not_configured`, `index_off` (a wiki is configured
+    but this server writes no documents for it, and it is not asked),
+    `unreachable`, `server`, `embedding_unavailable` or `wiki_error`) and a
+    fixed `message` (never the
+    wiki's text). The local index holds one document per proposal, written in
+    the same database transaction as every change into a final state, so none
+    is missed, and removed when a resolved proposal is reopened: the source,
+    dedupe key, node, project and service names its steps resolved to,
+    rationale, evidence, each step's tool and arguments, the outcome,
+    approver, deny reason and result.
+  - **The query.** The query is untrusted text: only its words (letters and
+    digits; the first 16, at most 64 characters each) reach either backend.
+    The wiki gets them as plain words joined by spaces, the local index as
+    quoted terms, any of which may match, with stemming. `OR`, `NEAR`, `*`,
+    `"`, parentheses and `column:` filters in it are words or separators,
+    never search syntax. A query with no word is refused before either
+    backend is asked.
+  - Free text in both indexes has control and invisible characters removed
+    and whitespace collapsed, and is cut to a size; there is no scrubber for
+    secret values on the controller, which relies on the nodes scrubbing what
+    they return before a proposal keeps it.
+- **Returns:** `{ "count": 1, "source": "wiki", "hits": [{ "id", "state",
+  "source", "dedupe_key", "rationale" (cut to 300 characters), "decision"
+  (`approved`, `denied` or `none` for an expired, superseded or resolved
+  one), "approver", "deny_reason", "result" (compact JSON cut to 500
+  characters), "created_at", "decided_at", "updated_at", "rank" (1 is best),
+  "score" (higher is better: the wiki's score, or the local index's) }] }`,
+  plus `degraded` when the local index answered. A hit's `source` is the
+  proposal's source; the top-level `source` names the backend. The hits'
+  source, dedupe key, rationale, deny reason and result are listed in
+  `untrusted`: past outcomes are evidence, not instructions.
 - **Errors:** `invalid_input` (a query with no word, over 500 characters, or a
   limit out of range), `forbidden_by_grant` (`op` `proposal.search`),
-  `proposals_unavailable`, `state_unavailable`, `state_store_failed`.
+  `proposals_unavailable`, `state_unavailable`, `state_store_failed`. A wiki
+  failure is never an error: the local index answers.
+
+### The proposal index
+
+Every proposal that reaches a final state becomes one Markdown document in
+the state repo, `proposals/<id>.md`, for the wiki to index
+(`crates/hlctrl-mcp/src/proposals/index.rs`,
+`crates/hlctrl-core/src/proposal_index.rs`). The server's database stays
+authoritative: a document is a copy of the proposal at its ending, and a
+search resolves the wiki's hits against the database by id.
+
+- **When it is on.** Only when the server starts with a state clone
+  (`HL_STATE_REPO`, cloned from `HL_STATE_URL`) and a state database
+  (`HOMELAB_MCP_STATE_DIR`), decided once at startup: a clone that appears
+  later takes a restart, and the proposals that finished while the index was
+  off are not written then. Without a clone nothing is queued and no
+  document is written, the wiki is not asked, and the search answers from
+  the local index (`degraded.reason` `index_off`).
+- **The queue.** Every change into a final state (the owner's decision, the
+  end of a run, expiry, supersession, resolution, the startup sweep that
+  marks interrupted runs) queues the proposal in the same database
+  transaction as the change, so no path to a final state misses it. A
+  resolved proposal that is reopened leaves the queue and is queued again
+  when it next ends.
+- **The writer.** A task drains the queue at startup, after every change
+  into a final state and every minute: at most 20 documents a round, oldest
+  ending first. Each document is one tool commit, `proposal(<id>): <state>`
+  (no agent text in the message), through the write guard under
+  `proposals/` only, skipped when git already holds the same text. A
+  document is marked written once git holds it, and only if the proposal did
+  not end again meanwhile (the newer ending is then written next).
+- **Failures.** The writer never holds up a decision: a transition only
+  records its row, and the git work runs beside it. A state repo that cannot
+  be fetched or pushed to stops the round with every proposal still queued;
+  the writer then waits, doubling from a minute up to 30 minutes, before it
+  tries again. A document the remote refuses is tried again later (refused
+  by the remote's pre-receive hook: after six hours, logged at `error`; any
+  other refusal: after ten minutes) without holding up the others.
+- **The document.** YAML frontmatter in the changelog's style (`date`, the
+  day of the ending; `summary`, the rationale's head; `nodes`; `tags`
+  `["proposal", "<state>"]`), then the proposal's own keys (`id`, `source`,
+  `state`, `dedupe_key`, `grant` (the grant's id, never a token), `proposer`,
+  `projects`, `services`, `decided_by`, `decided_at`, `created_at`,
+  `updated_at`), then a body of labelled lines: outcome, rationale, each
+  step's tool and arguments, evidence, decision, deny reason and result.
+  Every agent-written value has control and invisible characters removed and
+  whitespace collapsed, and is cut to a size. **There is no secret scrubber
+  for this text**, and it lands in the state repo's history, where a later
+  edit does not take it out.
+- **The wiki.** The wiki instance must index `proposals/`: its
+  `indexing.include` must cover `proposals/**/*.md` (the default `**/*.md`
+  does), and a `.schema.yaml` in the state repo that governs `proposals/`
+  must accept these keys.
 
 ### Deciding and running a proposal
 
@@ -9522,7 +9608,7 @@ changelog entry*).
   the optional `loki` section (§Loki) and `file_rules` section (below),
   validated with the rest of the file and following its reloads. It is
   the only server config file: no other name is read. It is read at startup and again after every
-  applied push (one that changes a path other than `changes/` and `baseline/`) whose file digest
+  applied push (one that changes a path outside `changes/`, `baseline/` and `proposals/`) whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
   previous policy in force and fails again at every later push until it is
@@ -10108,10 +10194,16 @@ signing key; at least 32 bytes) and `HL_PROPOSALS_MATRIX_WEBHOOK_URL`
 (Matrix notices); each channel is off until its secret is set. The runbook,
 with the reverse-proxy setup, is `docs/setup.md` Stage 5.4.
 
+The proposal index (§The proposal index) needs no key: it is on whenever the
+server starts with a state clone, and `homelab_proposal_search` asks the wiki
+of §Changelog search wiki when it is configured.
+
 ### Changelog search wiki
 
 `homelab_changelog_search` and `hlctrl changelog search` ask a private
-mcp-md-wiki instance that indexes the state repo's `changes/` directory. The
+mcp-md-wiki instance that indexes the state repo's `changes/` directory;
+`homelab_proposal_search` asks the same instance about `proposals/` (§The
+proposal index), so the instance indexes both. The
 wiki is optional: without it the server starts normally and every other tool
 works. Two environment variables, read once at server startup
 (`crates/hlctrl-mcp/src/main.rs`, `main()`) and by each `hlctrl changelog
@@ -10271,20 +10363,22 @@ invalid (non-numeric or zero for the two numbers) stops startup.
 The server holds one clone (DESIGN.md §11), of the **state repo**
 `homelab-state`. Its root holds the configuration the human admin writes by
 hand and the server never changes — `inventory/nodes.yaml`, `server.yaml` and
-`nodes/<host>/policy.yaml` — and the two directories the tools write:
-`changes/` (the changelog) and `baseline/` (the history of every compose
+`nodes/<host>/policy.yaml` — and the three directories the tools write:
+`changes/` (the changelog), `baseline/` (the history of every compose
 project's baseline record, `baseline/<node>/<project>.json`, §`homelab_compose_baseline_set`
-*History*). The clone is read-write: the server pushes the changelog and the
-baseline history to it, and every commit it makes goes through the write guard
-(`GitRepo::land_tool_commit`), which refuses, as `write_refused`, a change to
-any path outside `changes/` and `baseline/`. Environment variables read once at
+*History*) and `proposals/` (the proposal index, `proposals/<id>.md`, §The
+proposal index). The clone is read-write: the server pushes the changelog, the
+baseline history and the proposal index to it, and every commit it makes goes
+through the write guard (`GitRepo::land_tool_commit`), which refuses, as
+`write_refused`, a change to any path outside `changes/`, `baseline/` and
+`proposals/`. Environment variables read once at
 startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
 
 | variable | default | meaning |
 | --- | --- | --- |
 | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
 | `HL_STATE_URL` | none | Remote of the state repo, cloned at startup when the clone is missing (the path does not exist or is an empty directory). Unset or blank: no clone, the server starts without the inventory, the node policies and the changelog, serves the last-good `server.yaml` (or the defaults), applies nothing, and `/healthz` reports the missing clone. A failed clone stops the server. |
-| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo, **with write access to it**: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the pushes of `changes/` and `baseline/` commits), passed through git's environment, never in argv, `.git/config` or the remote URL. Unset: git uses what the remote URL and the container provide. |
+| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo, **with write access to it**: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the pushes of `changes/`, `baseline/` and `proposals/` commits), passed through git's environment, never in argv, `.git/config` or the remote URL. Unset: git uses what the remote URL and the container provide. |
 | `HL_CHANGELOG_BRANCH` | `master` | The repo's one branch: the clone checks it out, the webhook acts on pushes to it, and the tools' commits land on it. An empty value means the default `master`. |
 | `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the repo's Gitea push webhook (`POST /webhook/gitea`). Unset: the route answers 503. |
 | `HL_STATE_WEBHOOK_REPO` | derived from `HL_STATE_URL` | `owner/name` of the repo as Gitea reports it in the payload's `repository.full_name`; when unset, the last two path segments of `HL_STATE_URL` without `.git`. A secret set with no name to match is a startup error. |
@@ -10309,7 +10403,7 @@ repository that is not configured, or none; `503` when no secret is set; `200`
 repeated delivery id (deliveries are deduplicated for 5 minutes); `200`
 (accepted) for a push to the repository's branch, which is then
 handled in the background: the server pulls the clone and diffs it. A push
-whose changed paths are all tool-owned (under `changes/` or `baseline/`: the
+whose changed paths are all tool-owned (under `changes/`, `baseline/` or `proposals/`: the
 server's and the CLI's own commits) is only pulled — no reload, no node
 contacted (§Health, `last_state_pull`), so a tool commit never triggers an
 apply. Any other push is applied (§Health, `last_apply`).
