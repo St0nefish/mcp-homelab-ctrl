@@ -378,3 +378,53 @@ async fn a_hook_refusal_is_pending_but_not_an_outage() {
     }
     assert!(s.remote_file("proposals/42.md").is_none());
 }
+
+/// A local failure inside the commit (here git refusing an empty committer
+/// name) is this document's, not an outage: the queue defers the one row
+/// instead of stopping every later one behind it.
+#[tokio::test]
+async fn a_local_commit_failure_is_pending_but_not_an_outage() {
+    let s = State::new();
+    let git = s.git();
+    run_git(&s.clone, &["config", "user.name", ""]);
+    match record(&s.store(&git), &doc()).await {
+        Indexed::Pending { outage, kind, .. } => {
+            assert!(!outage);
+            assert_eq!(kind, "git");
+        }
+        other => panic!("expected pending, got {other:?}"),
+    }
+    assert!(s.remote_file("proposals/42.md").is_none());
+}
+
+/// Only a transport failure of the commit is an outage.
+#[test]
+fn only_a_transport_failure_of_the_commit_is_an_outage() {
+    for outage in [
+        "git [\"push\", \"origin\", \"x\"] failed: fatal: unable to access \
+         'https://git.example.org/o/s.git/': Could not resolve host: git.example.org",
+        "git [\"fetch\", \"origin\", \"master\"] failed: ssh: connect to host x port 22: \
+         Connection refused",
+        "git [\"push\"] failed: fatal: the remote end hung up unexpectedly",
+    ] {
+        assert!(
+            commit_failure_is_outage(&HlError::Git(outage.into())),
+            "{outage}"
+        );
+    }
+    for own in [
+        HlError::Git("git [\"commit-tree\"] failed: fatal: empty ident name not allowed".into()),
+        HlError::Git(
+            "git [\"push\"] failed: remote: error: denied by policy\n\
+             error: failed to push some refs"
+                .into(),
+        ),
+        HlError::Git("git [\"push\"] failed: ! [rejected] x -> master (fetch first)".into()),
+        HlError::Schema {
+            field: "pre-receive".into(),
+            message: "hook".into(),
+        },
+    ] {
+        assert!(!commit_failure_is_outage(&own), "{own:?}");
+    }
+}

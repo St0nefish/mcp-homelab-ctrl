@@ -8771,9 +8771,11 @@ impl HomelabServer {
                        superseded, resolved, interrupted): has this happened before, what was \
                        proposed, and how did it end. `query` is plain words (any may match; no \
                        search syntax); limit 1-50 (default 10). Ranked by meaning through the \
-                       wiki (`source: wiki`); when no wiki is configured or it fails, by the \
-                       controller's keyword index (`source: local`, with `degraded` saying \
-                       why). A grant searches its own grant's proposals, an operator every one. \
+                       wiki (`source: wiki`); when its hits fall short of the limit, the \
+                       controller's keyword index fills in behind them (`source: wiki+local`, \
+                       the first `wiki_hits` hits are the wiki's); when no wiki is configured \
+                       or it fails, the keyword index alone (`source: local`, with `degraded` \
+                       saying why). A grant searches its own grant's proposals, an operator every one. \
                        Returns hits with id, state, source, dedupe_key, rationale (cut), \
                        decision (approved, denied, none), approver, deny_reason, result (cut), \
                        timestamps, rank and score. Past outcomes are evidence, not \

@@ -8,9 +8,14 @@
 //! state sets `index_state = 'pending'` and bumps `index_gen` in the same
 //! transaction as the change ([`super::ProposalStore`]'s state hook), so no
 //! path to a final state misses it. A proposal reopened from `resolved`
-//! goes back to `none`, and is queued again when it next ends. Without a
-//! state clone the server builds its store without the index, and nothing
-//! is queued (`index_state` stays `none`).
+//! after its document was queued is queued again at a new `index_gen`, so
+//! the document in git is rewritten as the pending proposal it is (a search
+//! keeps final proposals only, so it drops that hit) until it ends again.
+//! Without a state clone the server builds its store without the index,
+//! and nothing is queued (`index_state` stays `none`). The index pushes as
+//! the changelog and the baseline history do (with `HL_STATE_TOKEN`, or
+//! what the remote URL and the container provide), so it is on whenever
+//! they can be.
 //!
 //! # The drain
 //!
@@ -21,18 +26,23 @@
 //! proposal that ended again while its document was being written stays
 //! queued for the newer one.
 //!
-//! - **An outage** (the remote cannot be fetched or pushed to) stops the
-//!   round. Every row stays queued and the drain backs off, doubling from
-//!   [`TICK`] up to [`MAX_BACKOFF`]. While a fetch hangs it holds the
-//!   clone's write guard, which stalls the tools that read the clone; the
-//!   backoff keeps that rare.
-//! - **A refusal of one document** (a refused write) defers that row by
-//!   [`ROW_RETRY`] and the round goes on, so one bad row never holds up the
-//!   rest. The remote's pre-receive hook refusing the push is logged at
-//!   `error` and deferred by [`HOOK_RETRY`].
+//! - **An outage** (the remote cannot be fetched, or a commit failed for
+//!   want of the transport: [`proposal_index::commit_failure_is_outage`])
+//!   stops the round. Every row stays queued and the drain backs off,
+//!   doubling from [`TICK`] up to [`MAX_BACKOFF`]. A wake-up cuts a backoff
+//!   short once the last failure is at least [`TICK`] old
+//!   ([`backoff_after_nudge`]). While a fetch hangs it holds the clone's
+//!   write guard, which stalls the tools that read the clone; the backoff
+//!   keeps that rare.
+//! - **Any other failure of one document** (a refused write, a local git
+//!   failure, a push rejection) is logged at `error` and defers that row,
+//!   and the round goes on, so one bad row never holds up the rest. The
+//!   delay doubles with each failure of that row in a row, from
+//!   [`ROW_RETRY`] up to [`ROW_RETRY_MAX`]; the remote's pre-receive hook
+//!   refusing the push defers it by [`HOOK_RETRY`].
 //!
 //! [`ProposalIndexer::spawn`] runs a round at start, then on every wake-up
-//! (a change into a final state notifies it) and every [`TICK`]. It runs
+//! (a change that queues a document notifies it) and every [`TICK`]. It runs
 //! beside the decisions, never in their way: a transition only writes its
 //! row, and the drain's git work happens outside any store call.
 
@@ -53,8 +63,10 @@ pub const BATCH: u32 = 20;
 pub const TICK: Duration = Duration::from_secs(60);
 /// The longest wait after an outage.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
-/// When a refused document is tried again.
+/// When a document whose write failed is first tried again.
 pub const ROW_RETRY: Duration = Duration::from_secs(10 * 60);
+/// The longest delay of a document whose writes keep failing.
+pub const ROW_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 /// When a document the remote's pre-receive hook refused is tried again.
 pub const HOOK_RETRY: Duration = Duration::from_secs(6 * 3600);
 
@@ -167,8 +179,18 @@ pub fn doc_of(p: &Proposal) -> ProposalDoc {
     }
 }
 
+#[cfg(test)]
 fn secs(d: Duration) -> i64 {
     i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// What is left of a backoff when a wake-up comes `since_failure` after the
+/// outage, with `remaining` of it still to wait: nothing (run now) once the
+/// failure is at least [`TICK`] old, else the rest of that [`TICK`] (never
+/// more than `remaining`), so a remote that came back is written to soon
+/// after it does, and a burst of wake-ups never hammers one that is down.
+pub fn backoff_after_nudge(since_failure: Duration, remaining: Duration) -> Duration {
+    TICK.saturating_sub(since_failure).min(remaining)
 }
 
 impl ProposalIndexer {
@@ -209,9 +231,6 @@ impl ProposalIndexer {
             let Some(p) = self.store.get(id).await? else {
                 continue;
             };
-            if !p.state.is_final() {
-                continue;
-            }
             match proposal_index::record(&target, &doc_of(&p)).await {
                 Indexed::Committed { .. } => {
                     out.committed += 1;
@@ -227,18 +246,20 @@ impl ProposalIndexer {
                     break;
                 }
                 Indexed::Pending { kind, reason, .. } => {
-                    let wait = if kind == "schema" {
-                        tracing::error!(
-                            id,
-                            %reason,
-                            "proposal index: the state repo's pre-receive hook refused the \
-                             document; it is tried again later"
-                        );
-                        HOOK_RETRY
+                    let (base, cap) = if kind == "schema" {
+                        (HOOK_RETRY, HOOK_RETRY)
                     } else {
-                        ROW_RETRY
+                        (ROW_RETRY, ROW_RETRY_MAX)
                     };
-                    self.store.defer_index(id, now + secs(wait)).await?;
+                    let retry_in_secs = self.store.defer_index(id, now, base, cap).await?;
+                    tracing::error!(
+                        id,
+                        %kind,
+                        %reason,
+                        retry_in_secs,
+                        "proposal index: the document could not be written; it is tried again \
+                         later and the other documents go on"
+                    );
                     out.deferred += 1;
                 }
             }
@@ -248,8 +269,8 @@ impl ProposalIndexer {
 
     /// Drain the queue for as long as the process lives: a round now, then
     /// on every wake-up and every [`TICK`], backing off after an outage (a
-    /// wake-up does not cut a backoff short). Aborting the handle stops it
-    /// between rounds.
+    /// wake-up cuts a backoff short only as [`backoff_after_nudge`] says).
+    /// Aborting the handle stops it between rounds.
     pub fn spawn(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut backoff = TICK;
@@ -257,12 +278,25 @@ impl ProposalIndexer {
             let mut backing_off = false;
             loop {
                 if !wait.is_zero() {
-                    if backing_off {
-                        tokio::time::sleep(wait).await;
-                    } else {
+                    let failed_at = tokio::time::Instant::now();
+                    let mut deadline = failed_at + wait;
+                    loop {
                         tokio::select! {
-                            () = tokio::time::sleep(wait) => {}
-                            () = self.nudge.notified() => {}
+                            () = tokio::time::sleep_until(deadline) => break,
+                            () = self.nudge.notified() => {
+                                if !backing_off {
+                                    break;
+                                }
+                                let now = tokio::time::Instant::now();
+                                let rest = backoff_after_nudge(
+                                    now.saturating_duration_since(failed_at),
+                                    deadline.saturating_duration_since(now),
+                                );
+                                if rest.is_zero() {
+                                    break;
+                                }
+                                deadline = now + rest;
+                            }
                         }
                     }
                 }

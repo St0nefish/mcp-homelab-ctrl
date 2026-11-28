@@ -824,11 +824,33 @@ impl HomelabServer {
                             hlctrl_core::proposal_index::parse_id(&h.path).map(|id| (id, h.score))
                         })
                         .collect();
-                    let hits = store
+                    let mut hits = store
                         .hits_by_ids(ids, scope.as_ref(), limit)
                         .await
                         .map_err(|e| proposal_err_json(&e))?;
-                    return Ok(json!({"count": hits.len(), "hits": hits, "source": "wiki"}));
+                    let wiki_hits = hits.len();
+                    // Short of `limit`, the wiki may have missed some of the
+                    // caller's proposals: other grants' documents filled the
+                    // chunks it ranks, or a document is not written yet. The
+                    // local index fills the rest, behind the wiki's hits.
+                    if wiki_hits < limit as usize {
+                        let local = store
+                            .search(&p.query, scope.as_ref(), limit)
+                            .await
+                            .map_err(|e| proposal_err_json(&e))?;
+                        merge_hits(&mut hits, local, limit as usize);
+                    }
+                    let source = if hits.len() > wiki_hits {
+                        "wiki+local"
+                    } else {
+                        "wiki"
+                    };
+                    return Ok(json!({
+                        "count": hits.len(),
+                        "hits": hits,
+                        "source": source,
+                        "wiki_hits": wiki_hits,
+                    }));
                 }
                 Some(Err(e)) => {
                     tracing::warn!(
@@ -850,6 +872,24 @@ impl HomelabServer {
             "source": "local",
             "degraded": degraded,
         }))
+    }
+}
+
+/// Append to `hits` (the wiki's, best first) the hits of `local` (the local
+/// index's, best first) whose proposal is not among them, up to `limit` in
+/// all, and number the appended ones' `rank` after the wiki's. A local hit
+/// keeps its own `score`, which is not on the wiki's scale.
+fn merge_hits(hits: &mut Vec<super::SearchHit>, local: Vec<super::SearchHit>, limit: usize) {
+    let seen: std::collections::BTreeSet<i64> = hits.iter().map(|h| h.id).collect();
+    for mut h in local {
+        if hits.len() >= limit {
+            break;
+        }
+        if seen.contains(&h.id) {
+            continue;
+        }
+        h.rank = u32::try_from(hits.len() + 1).unwrap_or(u32::MAX);
+        hits.push(h);
     }
 }
 

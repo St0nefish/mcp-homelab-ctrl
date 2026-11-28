@@ -211,31 +211,32 @@ async fn a_newer_ending_is_not_marked_done_by_an_older_write() {
     let (state, first) = queue(&f, id).await;
     assert_eq!(state, "pending");
 
-    // It reopens: out of the queue while it is open.
+    // It reopens: queued again, at a newer generation, so its document is
+    // rewritten as the open proposal it is.
     let again = f
         .proposals
         .create(proposal("triage", Some("k"), GRANT), rules)
         .await
         .unwrap();
     assert!(again.reopened && again.id == id);
-    assert_eq!(queue(&f, id).await.0, "none");
-    assert!(
-        f.proposals
-            .index_due(i64::MAX, 10)
-            .await
-            .unwrap()
-            .is_empty()
+    let (state, reopened) = queue(&f, id).await;
+    assert_eq!(state, "pending");
+    assert!(reopened > first);
+    assert_eq!(
+        f.proposals.index_due(i64::MAX, 10).await.unwrap(),
+        vec![(id, reopened)]
     );
 
-    // It ends again: queued at a newer generation.
+    // It ends again: queued at a newer generation still.
     f.proposals
         .resolve(&grant, "triage", "k", "cleared again", None)
         .await
         .unwrap();
     let (state, second) = queue(&f, id).await;
     assert_eq!(state, "pending");
-    assert!(second > first);
+    assert!(second > reopened);
     assert!(!f.proposals.mark_indexed(id, first).await.unwrap());
+    assert!(!f.proposals.mark_indexed(id, reopened).await.unwrap());
     assert_eq!(queue(&f, id).await.0, "pending");
     assert!(f.proposals.mark_indexed(id, second).await.unwrap());
     assert_eq!(queue(&f, id).await.0, "done");
@@ -296,6 +297,136 @@ async fn a_transition_never_waits_for_the_index() {
     tokio::time::timeout(Duration::from_secs(5), nudge.notified())
         .await
         .expect("the drain was woken");
+}
+
+/// A proposal reopened after its document was written has the document
+/// rewritten as the pending proposal it is, and rewritten final once it ends
+/// again; with the index off a reopening queues nothing.
+#[tokio::test]
+async fn a_reopened_proposal_rewrites_its_document() {
+    let f = Fixture::new().await;
+    let r = Remote::new();
+    let rules = CreateRules {
+        rate_cap: 100,
+        deny_cooloff: Duration::ZERO,
+        flap_window: Duration::from_secs(15 * 60),
+    };
+    let grant = GrantId::parse(GRANT).unwrap();
+    let id = f
+        .proposals
+        .create(proposal("triage", Some("k"), GRANT), rules)
+        .await
+        .unwrap()
+        .id;
+    f.proposals
+        .resolve(&grant, "triage", "k", "cleared", None)
+        .await
+        .unwrap();
+    let ix = indexer(&f, &r, Arc::new(RwLock::new(())));
+    assert_eq!(ix.drain_once().await.unwrap().committed, 1);
+    let path = format!("proposals/{id}.md");
+    assert!(r.file(&path).unwrap().contains("state: \"resolved\""));
+
+    let again = f
+        .proposals
+        .create(proposal("triage", Some("k"), GRANT), rules)
+        .await
+        .unwrap();
+    assert!(again.reopened);
+    assert_eq!(ix.drain_once().await.unwrap().committed, 1);
+    assert_eq!(queue(&f, id).await.0, "done");
+    let doc = r.file(&path).unwrap();
+    assert!(doc.contains("state: \"pending\""), "{doc}");
+    // A search keeps final proposals only: the open one is not a hit.
+    assert!(
+        f.proposals
+            .hits_by_ids(vec![(id, 1.0)], None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    f.proposals
+        .resolve(&grant, "triage", "k", "cleared again", None)
+        .await
+        .unwrap();
+    assert_eq!(ix.drain_once().await.unwrap().committed, 1);
+    assert!(r.file(&path).unwrap().contains("state: \"resolved\""));
+
+    // The index off: a reopening queues nothing.
+    let off = f.proposals.clone().with_index(None);
+    let other = off
+        .create(proposal("triage", Some("k2"), GRANT), rules)
+        .await
+        .unwrap()
+        .id;
+    off.resolve(&grant, "triage", "k2", "cleared", None)
+        .await
+        .unwrap();
+    assert!(
+        off.create(proposal("triage", Some("k2"), GRANT), rules)
+            .await
+            .unwrap()
+            .reopened
+    );
+    assert_eq!(queue(&f, other).await.0, "none");
+}
+
+/// A document whose commit fails for a reason of its own (here a local git
+/// failure, not the remote's transport) is deferred and the round goes on:
+/// it is not an outage, so it blocks no later row. Its delay grows with
+/// each failure in a row, and it lands once the cause is gone.
+#[tokio::test]
+async fn a_failing_document_does_not_block_the_queue() {
+    let f = Fixture::new().await;
+    let r = Remote::new();
+    run_git(&r.clone, &["config", "user.name", ""]);
+    let a = denied(&f, "a").await;
+    let b = denied(&f, "b").await;
+    let ix = indexer(&f, &r, Arc::new(RwLock::new(())));
+    let d = ix.drain_once().await.unwrap();
+    assert_eq!((d.deferred, d.outage), (2, false), "{d:?}");
+    assert_eq!(ix.drain_once().await.unwrap(), Drained::default());
+    // Due again after the first delay, deferred longer the second time.
+    f.advance(secs(ROW_RETRY) + 1);
+    let d = ix.drain_once().await.unwrap();
+    assert_eq!(d.deferred, 2, "{d:?}");
+    f.advance(secs(ROW_RETRY) + 1);
+    assert_eq!(ix.drain_once().await.unwrap(), Drained::default());
+    run_git(&r.clone, &["config", "user.name", "Tools"]);
+    f.advance(secs(ROW_RETRY) + 1);
+    let d = ix.drain_once().await.unwrap();
+    assert_eq!(d.committed, 2, "{d:?}");
+    for id in [a, b] {
+        assert_eq!(queue(&f, id).await.0, "done");
+    }
+}
+
+/// The retry delay doubles per failure in a row, up to its cap.
+#[test]
+fn the_retry_delay_doubles_to_its_cap() {
+    use crate::proposals::retry_delay;
+    let base = Duration::from_secs(10);
+    let cap = Duration::from_secs(60);
+    let got: Vec<i64> = (0..6).map(|n| retry_delay(base, cap, n)).collect();
+    assert_eq!(got, vec![10, 20, 40, 60, 60, 60]);
+    assert_eq!(retry_delay(base, cap, i64::MAX), 60);
+    assert_eq!(retry_delay(base, cap, -1), 10);
+}
+
+/// A wake-up during a backoff runs the drain at once when the outage is a
+/// tick old, else after the rest of that tick; never later than the backoff.
+#[test]
+fn a_wake_up_cuts_a_backoff_short_after_a_tick() {
+    let long = Duration::from_secs(3600);
+    assert_eq!(backoff_after_nudge(TICK, long), Duration::ZERO);
+    assert_eq!(backoff_after_nudge(TICK * 5, long), Duration::ZERO);
+    let early = Duration::from_secs(1);
+    assert_eq!(backoff_after_nudge(early, long), TICK - early);
+    assert_eq!(
+        backoff_after_nudge(early, Duration::from_secs(2)),
+        Duration::from_secs(2)
+    );
 }
 
 /// The document is built from the stored proposal: its names from the

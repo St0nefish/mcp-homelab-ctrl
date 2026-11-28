@@ -370,9 +370,11 @@ On every managed node:
     state clone, every change into a final state queues the proposal in its own
     transaction, and a background drain writes one document per proposal to the
     state repo's `proposals/<id>.md` through the write guard, best effort (an
-    unreachable remote leaves the queue to a later round). `homelab_proposal_search`
+    unreachable remote leaves the queue to a later round; a document that fails
+    on its own is deferred without holding up the rest). `homelab_proposal_search`
     ranks those documents through the wiki, resolves each hit by id against the
-    store, and answers from the FTS5 index when the wiki is unconfigured or fails.
+    store and, short of the limit, fills in from the FTS5 index behind the wiki's
+    hits; the FTS5 index answers alone when the wiki is unconfigured or fails.
 
 ---
 
@@ -2316,7 +2318,8 @@ The MCP server and the CLI are backed by one git repo, never used directly:
   (`/var/lib/hlctrl-priv/baseline/<project>.json`) stays authoritative for
   enforcement; this is a copy for reading how a ceiling came to be.
 - **`proposals/`** — the proposal index, `proposals/<id>.md`: one Markdown document per
-  proposal that reached a final state, written by the server only (never the CLI), for the
+  proposal that reached a final state (rewritten while one is reopened), written by the
+  server only (never the CLI), for the
   wiki behind `homelab_proposal_search` to index (TOOLS.md §The proposal index). The
   server's state database stays authoritative; a search resolves the wiki's hits against it
   by id.

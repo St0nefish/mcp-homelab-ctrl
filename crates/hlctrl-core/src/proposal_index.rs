@@ -3,7 +3,8 @@
 //! `homelab_proposal_search` can rank proposals by meaning.
 //!
 //! The server's state database stays authoritative: a document is a copy of
-//! what a proposal was when it reached a final state, and a search resolves
+//! what a proposal was when it last ended (or, once reopened, of the pending
+//! proposal it is again, until it ends anew), and a search resolves
 //! each wiki hit against the database by the id in its path ([`parse_id`]),
 //! never against the document's text. This module renders a [`ProposalDoc`]
 //! ([`render`]: deterministic frontmatter in the changelog's style, then a
@@ -33,7 +34,9 @@ use tokio::sync::RwLock;
 
 use crate::changelog::frontmatter::{escape_yaml_scalar, yaml_str_list};
 use crate::error::{HlError, envelope, error_chain};
-use crate::git::{GitRepo, StagedChange, TOOL_COMMIT_LOCK, ToolArea};
+use crate::git::{
+    GitRepo, PullFailureKind, StagedChange, TOOL_COMMIT_LOCK, ToolArea, classify_pull_stderr,
+};
 
 /// The directory of the index in the state repo.
 pub const AREA: &str = ToolArea::Proposals.dir();
@@ -424,11 +427,23 @@ async fn land(store: &IndexStore<'_>, doc: &ProposalDoc, path: &str) -> Indexed 
         Ok(()) => Indexed::Committed {
             path: path.to_string(),
         },
-        // A refused write or the remote's hook is this write's; any other
-        // failure (the push's transport, a lost race past the retries) is
-        // the remote's.
-        Err(e @ (HlError::WriteRefused(_) | HlError::Schema { .. })) => Indexed::pending(&e, false),
-        Err(e) => Indexed::pending(&e, true),
+        Err(e) => Indexed::pending(&e, commit_failure_is_outage(&e)),
+    }
+}
+
+/// Whether a failed [`GitRepo::land_tool_commit`] of one document is an
+/// outage of the remote (every document would fail the same way, so the
+/// round stops) rather than this document's own failure (the row is
+/// deferred and the round goes on). Only a transport failure, git's own
+/// stderr classified as [`PullFailureKind::Unreachable`] by
+/// [`classify_pull_stderr`], is an outage. A refused write, the remote's
+/// hook, a local plumbing failure, a push rejection of any other kind and
+/// a lost race past the retries are the document's: treating one of them
+/// as an outage would stop every later row behind it for good.
+pub fn commit_failure_is_outage(e: &HlError) -> bool {
+    match e {
+        HlError::Git(msg) => classify_pull_stderr(msg) == PullFailureKind::Unreachable,
+        _ => false,
     }
 }
 

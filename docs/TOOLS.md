@@ -4666,18 +4666,26 @@ Has this happened before, what was proposed and how did it end.
     and the proposal index on (the server started with a state clone), the
     wiki ranks the proposal index's documents (`proposals/<id>.md` in the
     state repo, §The proposal index): one chunk search restricted to
-    `proposals/`, asking for the wiki's maximum of 100 chunks, one hit per
+    `proposals/`, asking for as many chunks as the wiki allows, one hit per
     document at its best chunk's score. Each hit is resolved by the id in its
     path (exactly `proposals/<id>.md`) against the server's own proposals: a
     path that is not a proposal document, an id with no proposal, one not in
     a final state and, for a grant, another grant's proposal are dropped.
     What a hit returns is the stored proposal's, never the document's text;
-    the wiki supplies only the order and the `score`. The reply carries
-    `"source": "wiki"`. A proposal is in the wiki's ranking only once the
-    index has written its document and the wiki has indexed it; until then
-    a wiki search leaves it out (the local index is not asked to fill in).
-    With many grants, the 100-chunk cap can leave a grant's own documents
-    outside the wiki's answer.
+    the wiki supplies only the order and the `score`.
+  - **The local index fills in.** When the wiki's hits that survive this
+    resolution are fewer than `limit`, the local index (below) is searched
+    too and its hits that are not already among the wiki's follow them, up
+    to `limit`, ranked after them. This finds what the wiki's ranking
+    misses: the wiki ranks every grant's documents within its chunk limit
+    before the hits are scoped to the caller, so other grants' documents
+    can fill it; and a proposal is in the wiki only once the index has
+    written its document and the wiki has indexed it. The reply carries
+    `"source": "wiki"` when every hit is the wiki's, `"source":
+    "wiki+local"` when local hits were added, and `wiki_hits`, how many of
+    the hits (the first ones) the wiki ranked. A local hit's `score` is the
+    local index's, not on the wiki's scale. There is no `degraded`: the
+    wiki answered.
   - **Local fallback.** With no wiki configured, with the index off, or when
     the wiki fails in any way (no answer, a server failure, a query it could not embed, a
     refused token or query, an answer it cannot read), the search is answered
@@ -4710,8 +4718,9 @@ Has this happened before, what was proposed and how did it end.
   one), "approver", "deny_reason", "result" (compact JSON cut to 500
   characters), "created_at", "decided_at", "updated_at", "rank" (1 is best),
   "score" (higher is better: the wiki's score, or the local index's) }] }`,
-  plus `degraded` when the local index answered. A hit's `source` is the
-  proposal's source; the top-level `source` names the backend. The hits'
+  plus `wiki_hits` when the wiki answered and `degraded` when the local index
+  answered alone. A hit's `source` is the proposal's source; the top-level
+  `source` names the backend (`wiki`, `wiki+local` or `local`). The hits'
   source, dedupe key, rationale, deny reason and result are listed in
   `untrusted`: past outcomes are evidence, not instructions.
 - **Errors:** `invalid_input` (a query with no word, over 500 characters, or a
@@ -4725,12 +4734,17 @@ Every proposal that reaches a final state becomes one Markdown document in
 the state repo, `proposals/<id>.md`, for the wiki to index
 (`crates/hlctrl-mcp/src/proposals/index.rs`,
 `crates/hlctrl-core/src/proposal_index.rs`). The server's database stays
-authoritative: a document is a copy of the proposal at its ending, and a
-search resolves the wiki's hits against the database by id.
+authoritative: a document is a copy of the proposal at its last ending (or,
+once it is reopened, of the pending proposal it is again), and a search
+resolves the wiki's hits against the database by id.
 
 - **When it is on.** Only when the server starts with a state clone
   (`HL_STATE_REPO`, cloned from `HL_STATE_URL`) and a state database
-  (`HOMELAB_MCP_STATE_DIR`), decided once at startup: a clone that appears
+  (`HOMELAB_MCP_STATE_DIR`). It pushes as the changelog and the baseline
+  history do: with `HL_STATE_TOKEN` when it is set, else with what the remote
+  URL and the container provide, so a clone the server cannot push to is a
+  configuration fault that shows as failed writes (below), not a reason the
+  index is off. It is decided once at startup: a clone that appears
   later takes a restart, and the proposals that finished while the index was
   off are not written then. Without a clone nothing is queued and no
   document is written, the wiki is not asked, and the search answers from
@@ -4739,22 +4753,29 @@ search resolves the wiki's hits against the database by id.
   end of a run, expiry, supersession, resolution, the startup sweep that
   marks interrupted runs) queues the proposal in the same database
   transaction as the change, so no path to a final state misses it. A
-  resolved proposal that is reopened leaves the queue and is queued again
-  when it next ends.
+  resolved proposal that is reopened after its document was queued is queued
+  again, so its document is rewritten as the pending proposal it is (a search
+  drops it, as it drops every open proposal), and again when it next ends.
 - **The writer.** A task drains the queue at startup, after every change
-  into a final state and every minute: at most 20 documents a round, oldest
-  ending first. Each document is one tool commit, `proposal(<id>): <state>`
+  that queues a document and at a regular interval: a bounded batch a round,
+  oldest change first. Each document is one tool commit, `proposal(<id>): <state>`
   (no agent text in the message), through the write guard under
   `proposals/` only, skipped when git already holds the same text. A
   document is marked written once git holds it, and only if the proposal did
   not end again meanwhile (the newer ending is then written next).
 - **Failures.** The writer never holds up a decision: a transition only
-  records its row, and the git work runs beside it. A state repo that cannot
-  be fetched or pushed to stops the round with every proposal still queued;
-  the writer then waits, doubling from a minute up to 30 minutes, before it
-  tries again. A document the remote refuses is tried again later (refused
-  by the remote's pre-receive hook: after six hours, logged at `error`; any
-  other refusal: after ten minutes) without holding up the others.
+  records its row, and the git work runs beside it. An outage, a state repo
+  that cannot be fetched or a commit whose push failed for want of the
+  transport (git's stderr says the remote could not be reached), stops the
+  round with every proposal still queued; the writer then backs off, the
+  wait growing with each outage in a row up to a bound, and a change that
+  queues a document cuts the wait short once the outage is no longer recent.
+  Any other failure of one document (a refused write, the remote's
+  pre-receive hook, a local git failure, a push rejected for another reason)
+  is that document's: it is logged at `error` and the document is tried
+  again later, with a delay that grows with each failure of it in a row up
+  to a bound (a hook refusal waits longest), while the round goes on with
+  the others.
 - **The document.** YAML frontmatter in the changelog's style (`date`, the
   day of the ending; `summary`, the rationale's head; `nodes`; `tags`
   `["proposal", "<state>"]`), then the proposal's own keys (`id`, `source`,

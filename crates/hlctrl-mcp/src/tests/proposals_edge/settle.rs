@@ -799,6 +799,73 @@ async fn with_a_wiki_hits_are_ranked_by_it_and_resolved_locally() {
     assert_eq!(wiki.requests().len(), before);
 }
 
+/// A wiki whose ranking holds none of the caller's proposals (another
+/// grant's documents filled it) or misses one not yet written still finds
+/// the caller's own: the local index fills the hits behind the wiki's,
+/// de-duplicated by id, `source` `wiki+local`.
+#[tokio::test]
+async fn the_local_index_fills_what_the_wiki_ranking_misses() {
+    use hlctrl_core::changelog::search::fake as wiki_fake;
+    let mut f = fixture().await;
+    let mut mine = Vec::new();
+    for k in ["a1", "a2", "a3"] {
+        mine.push(finished(&f, &f.grant, k, "restart the proxy", None).await);
+    }
+    let mut theirs = Vec::new();
+    for k in ["b1", "b2", "b3", "b4", "b5"] {
+        theirs.push(finished(&f, &f.other, k, "restart their proxy", None).await);
+    }
+    let wiki = wiki_fake::FakeWiki::start().await;
+    f.server.wiki = authz::WikiSlot::on(wiki.wiki());
+    f.server.proposal_index = Some(Arc::new(tokio::sync::Notify::new()));
+    let rows = |ids: &[i64]| -> Vec<(String, f64, String)> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (
+                    format!("proposals/{id}.md"),
+                    0.9 - i as f64 / 100.0,
+                    "x".into(),
+                )
+            })
+            .collect()
+    };
+
+    // Crowded out: the wiki ranks only the other grant's documents.
+    wiki.set_reply(wiki_fake::Reply::Search(rows(&theirs)));
+    let out = f.search(&f.grant, json!({"query": "proxy"})).await;
+    assert_eq!(out["source"], "wiki+local", "{out}");
+    assert_eq!(out["wiki_hits"], 0, "{out}");
+    let mut found: Vec<i64> = out["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_i64().unwrap())
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, mine, "{out}");
+    assert!(out.get("degraded").is_none(), "{out}");
+
+    // Not yet written: the wiki holds one of the caller's documents; the
+    // others follow it, each once, ranked after it.
+    wiki.set_reply(wiki_fake::Reply::Search(rows(&[mine[1], theirs[0]])));
+    let out = f.search(&f.grant, json!({"query": "proxy"})).await;
+    assert_eq!(out["source"], "wiki+local", "{out}");
+    assert_eq!(out["wiki_hits"], 1, "{out}");
+    let hits = out["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3, "{out}");
+    assert_eq!(hits[0]["id"], mine[1], "{out}");
+    let ranks: Vec<u64> = hits.iter().map(|h| h["rank"].as_u64().unwrap()).collect();
+    assert_eq!(ranks, vec![1, 2, 3], "{out}");
+
+    // Enough of the wiki's own: the local index adds nothing.
+    let out = f
+        .search(&f.grant, json!({"query": "proxy", "limit": 1}))
+        .await;
+    assert_eq!(out["source"], "wiki", "{out}");
+    assert_eq!(out["hits"][0]["id"], mine[1], "{out}");
+}
+
 /// A wiki on a server whose index is off (no state clone, so no documents of
 /// its own in the wiki) is not asked: the local index answers, `index_off`.
 #[tokio::test]

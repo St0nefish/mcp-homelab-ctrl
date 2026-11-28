@@ -145,14 +145,19 @@ const MIGRATIONS: &[&str] = &[
         -- The wiki index queue (`proposals::index`): `pending` once the
         -- proposal reached a final state and its document is not yet in the
         -- state repo's `proposals/`, `done` once it is, `none` while there
-        -- is nothing to write (open, or the index is off). `index_gen` counts
+        -- is nothing to write (open and never written, or the index is off).
+        -- A proposal reopened after its document was written is queued
+        -- again, so the document stops saying it ended. `index_gen` counts
         -- the times it was queued, so a document written for an earlier
         -- ending never marks a later one done; `index_next_at` is when a
-        -- document whose write failed is tried again.
-        index_state   TEXT    NOT NULL DEFAULT 'none'
+        -- document whose write failed is tried again, and `index_attempts`
+        -- how many writes of it in a row failed (the retry delay grows with
+        -- it).
+        index_state    TEXT    NOT NULL DEFAULT 'none'
             CHECK (index_state IN ('none', 'pending', 'done')),
-        index_gen     INTEGER NOT NULL DEFAULT 0,
-        index_next_at INTEGER NOT NULL DEFAULT 0
+        index_gen      INTEGER NOT NULL DEFAULT 0,
+        index_next_at  INTEGER NOT NULL DEFAULT 0,
+        index_attempts INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE INDEX proposals_state ON proposals(state, priority DESC, created_at);
     CREATE INDEX proposals_index_queue ON proposals(index_state, updated_at, id);

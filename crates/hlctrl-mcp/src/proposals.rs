@@ -889,7 +889,9 @@ impl ProposalStore {
         let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
         let grant = p.grant_id.as_str().to_string();
         let evidence = p.evidence.as_ref().map(json_text);
-        self.store
+        let index = self.indexing();
+        let created = self
+            .store
             .call(move |c| {
                 let tx = c.transaction()?;
                 if let Some(key) = &p.dedupe_key {
@@ -985,14 +987,21 @@ impl ProposalStore {
                         // Back to pending as a fresh wait: its age (and so
                         // its expiry and the rate window) starts now; what
                         // the owner decides on is the new text.
+                        // A document already queued or written for its
+                        // ending is queued again (the index on), so the one
+                        // in git stops saying the proposal ended; one never
+                        // queued stays out of the queue.
                         tx.execute(
                             "UPDATE proposals SET state = 'pending', rationale = ?2, \
                              evidence = ?3, priority = ?4, created_at = ?5, updated_at = ?5, \
                              decided_by = NULL, decided_at = NULL, deny_reason = NULL, \
                              failed_step = NULL, result = NULL, cleared_reason = NULL, \
-                             cleared_at = NULL, index_state = 'none' \
+                             cleared_at = NULL, \
+                             index_state = CASE WHEN ?6 AND index_state <> 'none' \
+                                 THEN 'pending' ELSE 'none' END, \
+                             index_gen = index_gen + 1, index_next_at = 0, index_attempts = 0 \
                              WHERE id = ?1 AND state = 'resolved'",
-                            params![id, p.rationale, evidence, p.priority, now],
+                            params![id, p.rationale, evidence, p.priority, now, index],
                         )?;
                         tx.execute("DELETE FROM proposal_search WHERE rowid = ?1", [id])?;
                         log_event(
@@ -1055,7 +1064,11 @@ impl ProposalStore {
                     reopened: false,
                 })
             })
-            .await
+            .await?;
+        if created.reopened {
+            self.nudge();
+        }
+        Ok(created)
     }
 
     /// Proposal `id` with its steps, if there is one.
@@ -1593,17 +1606,16 @@ impl ProposalStore {
 
     /// The queued proposals whose document is due at `now`, oldest change
     /// first, at most `limit`: each id with the `index_gen` it was queued
-    /// at. Only final proposals: one reopened since it was queued waits for
-    /// its next ending.
+    /// at. A queued proposal is final, or one reopened after its document
+    /// was queued (its document is rewritten as the open proposal it is).
     pub async fn index_due(&self, now: i64, limit: u32) -> Result<Vec<(i64, i64)>, ProposalError> {
         self.store
             .call(move |c| {
-                let mut stmt = c.prepare(&format!(
+                let mut stmt = c.prepare(
                     "SELECT id, index_gen FROM proposals \
-                     WHERE index_state = 'pending' AND state IN ({FINAL_STATES}) \
-                       AND index_next_at <= ?1 \
-                     ORDER BY updated_at, id LIMIT ?2"
-                ))?;
+                     WHERE index_state = 'pending' AND index_next_at <= ?1 \
+                     ORDER BY updated_at, id LIMIT ?2",
+                )?;
                 let rows = stmt
                     .query_map(params![now, limit], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1620,7 +1632,7 @@ impl ProposalStore {
         self.store
             .call(move |c| {
                 Ok(c.execute(
-                    "UPDATE proposals SET index_state = 'done' \
+                    "UPDATE proposals SET index_state = 'done', index_attempts = 0 \
                      WHERE id = ?1 AND index_gen = ?2 AND index_state = 'pending'",
                     params![id, generation],
                 )? == 1)
@@ -1628,17 +1640,36 @@ impl ProposalStore {
             .await
     }
 
-    /// Try proposal `id`'s document again no earlier than `next_at`; it
-    /// stays queued.
-    pub async fn defer_index(&self, id: i64, next_at: i64) -> Result<(), ProposalError> {
+    /// Try proposal `id`'s document again later; it stays queued. The delay
+    /// is `base` after its first failed write and doubles with each failure
+    /// in a row ([`retry_delay`]), up to `cap`. The delay set, in seconds.
+    pub async fn defer_index(
+        &self,
+        id: i64,
+        now: i64,
+        base: Duration,
+        cap: Duration,
+    ) -> Result<i64, ProposalError> {
         self.store
             .call(move |c| {
-                c.execute(
-                    "UPDATE proposals SET index_next_at = ?2 \
+                let tx = c.transaction()?;
+                let attempts: i64 = tx
+                    .query_row(
+                        "SELECT index_attempts FROM proposals WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let wait = retry_delay(base, cap, attempts);
+                tx.execute(
+                    "UPDATE proposals SET index_next_at = ?2, \
+                     index_attempts = index_attempts + 1 \
                      WHERE id = ?1 AND index_state = 'pending'",
-                    params![id, next_at],
+                    params![id, now.saturating_add(wait)],
                 )?;
-                Ok(())
+                tx.commit()?;
+                Ok(wait)
             })
             .await
     }
@@ -1658,6 +1689,18 @@ impl ProposalStore {
             })
             .await
     }
+}
+
+/// The delay, in seconds, before the next write of a document whose last
+/// `attempts` writes in a row failed: `base` doubled `attempts` times, at
+/// most `cap`.
+pub fn retry_delay(base: Duration, cap: Duration, attempts: i64) -> i64 {
+    let shift = u32::try_from(attempts.clamp(0, 32)).unwrap_or(32);
+    let wait = base
+        .checked_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
+        .unwrap_or(cap)
+        .min(cap);
+    i64::try_from(wait.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// The columns a [`SearchHit`] is read from ([`HitRow`]), on `proposals p`.
@@ -1892,7 +1935,7 @@ fn move_state(
         if index {
             c.execute(
                 "UPDATE proposals SET index_state = 'pending', index_gen = index_gen + 1, \
-                 index_next_at = 0 WHERE id = ?1",
+                 index_next_at = 0, index_attempts = 0 WHERE id = ?1",
                 [id],
             )?;
         }

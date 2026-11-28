@@ -613,13 +613,19 @@ configuration pushes are exactly that. It must accept pushes that touch `baselin
 file as a changelog entry refuses the baseline history, which then stays `pending`.
 The same holds for `proposals/` (`proposals/<id>.md`, Markdown with its own frontmatter keys,
 not a changelog entry): a hook that refuses it leaves each proposal's document queued, retried
-every six hours and logged at `error` (TOOLS.md §The proposal index).
+after a long delay and logged at `error` (TOOLS.md §The proposal index).
 
 **The proposal index.** With a state clone, the server writes one document per finished
 proposal to `proposals/<id>.md` (one commit per ending, `proposal(<id>): <state>`), for the wiki
 behind `homelab_proposal_search` to index; the wiki must index `proposals/` as well as
 `changes/`. Without a state clone (decided at startup) nothing is written, the wiki is not
-asked, and the search answers from the server's local index. The documents hold what agents
+asked, and the search answers from the server's local index. With a clone the index is on and
+pushes as the changelog does, so the server must be able to push (below): a clone it cannot push
+to leaves every document queued, the writer either backing off (a failure git reports as the
+remote being unreachable, such as an HTTP error status) or deferring each document with a
+growing delay (any other failure, such as a missing credential), the reason logged either way;
+the search finds those proposals through the local index, which fills in behind the wiki's
+hits. A reopened proposal's document is rewritten while it is open. The documents hold what agents
 wrote in their proposals (rationale, evidence, step arguments, results), cleaned of control
 characters but **not scrubbed for secrets**, and that text stays in this repo's history.
 
