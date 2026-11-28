@@ -4479,6 +4479,12 @@ proposal). None is flagged `requiresUserInteraction`.
 MCP-only: proposals live in the server's state database, which `hlctrl` does
 not reach, so the CLI has no counterpart.
 
+Retention: a finished proposal (`done`, `failed`, `denied`, `expired`,
+`superseded`, `resolved` or `interrupted`) is kept indefinitely, with its
+steps, its `log` and its search row. No sweep removes any of them; the
+database grows only as fast as the per-grant rate cap (`proposals.rate_cap`)
+lets grants create proposals.
+
 ### `homelab_propose`
 
 - **Args:** `steps` (1-16, each `{tool, args}`: `tool` one of
@@ -4515,8 +4521,9 @@ not reach, so the CLI has no counterpart.
   of a pending proposal of the same grant creates nothing: it updates that
   proposal's rationale, evidence and priority and answers `deduped: true`;
   its steps are kept (they are what the owner decides on), and
-  `steps_changed` says whether the repeat asked for other ones. Nothing
-  runs until the owner approves.
+  `steps_changed` says whether the repeat asked for another op (judged as
+  below: a repeat that only rewords a step's `reason` or `changelog` is the
+  same op). Nothing runs until the owner approves.
 
   Two more rules apply to a proposal with a `dedupe_key`, each to the
   proposals of the same grant, `source` and key, and each judged on the
@@ -4554,9 +4561,12 @@ not reach, so the CLI has no counterpart.
   `dedupe_key`, `node`, `project` (each optional: only proposals a step of
   which resolved to that node or project), `limit` (1-200, default 50).
 - **Behavior:** checks `proposal.list` against the global target. A grant
-  is answered its own grant's proposals, an operator every one; most urgent
-  first, oldest first within a priority. The `node` and `project` filters
-  read the stored steps, among the 200 proposals the other filters keep.
+  is answered its own grant's proposals, an operator every one. The open
+  proposals (`pending`, `approved`, `executing`) come first, then the
+  finished ones; each group by priority, highest first, then the open ones
+  oldest first and the finished ones newest first. Every filter, `node` and
+  `project` included (they read the stored steps), is applied before
+  `limit` cuts the list.
 - **Returns:** `{ "count": 1, "proposals": [<proposal>] }`, a proposal being
   `{ "id", "source", "dedupe_key", "grant_id", "proposer", "rationale",
   "evidence", "priority", "state", "failed_step", "decided_by", "decided_at",
@@ -4714,7 +4724,10 @@ which no human takes part in, applies the grant (tenant) as it is at the time:
   approval replays without going stale, judged as any call of the grant is
   judged, since the replay is the grant's own call path.
 - **Stop at the first failure; no rollback.** The run stops at the first step
-  that is `stale` or `failed` (the tool refused or failed). The steps after it
+  that is `stale` or `failed` (the tool refused or failed, or the command it
+  ran ended with a non-zero `exit_code` or `timed_out: true`: the step's
+  `result` is then `{ "error": "command_failed", "exit_code", "timed_out",
+  "body" }`, `body` being the tool's own answer). The steps after it
   are `skipped`, the proposal is `failed` with `failed_step` that step's index,
   and nothing a step that ran did is undone. When every step succeeds, the
   proposal is `done`.
@@ -4805,7 +4818,7 @@ redirects** (a `3xx` is a failure) and does not read the response body.
 
   ```json
   { "id": 12, "source": "courier", "dedupe_key": "web-oom" | null,
-    "rationale": "...",
+    "grant_id": "grt_...", "rationale": "...",
     "steps": [ { "idx": 0, "tool": "homelab_compose", "args": { },
                  "state": "done", "result": { } | null } ],
     "outcome": "done" | "failed" | "denied" | "expired" | "interrupted",
@@ -4817,8 +4830,10 @@ redirects** (a `3xx` is a failure) and does not read the response body.
   ```
 
   `result` is the proposal's `result` (§Deciding and running a proposal).
-  `history` is the earlier proposals with the same `source` and `dedupe_key`,
-  newest first, at most 10; it is empty without a `dedupe_key`. A receiver
+  `grant_id` is the grant that made the proposal. `history` is the earlier
+  proposals of that same grant with the same `source` and `dedupe_key`,
+  newest first, at most 10; another grant's proposals under the same source
+  and key are never in it, and it is empty without a `dedupe_key`. A receiver
   that starts a fresh run from the callback has the whole case in it. Evidence
   is not sent. A body over 256 KiB is cut down: step `args` and `result` values
   over a bound (16 KiB, then 2 KiB, then any) become
@@ -4840,6 +4855,9 @@ redirects** (a `3xx` is a failure) and does not read the response body.
   treats a repeated `X-Hlctrl-Delivery` as the same delivery (a try that timed
   out may have reached it). Each try is signed afresh, so the timestamp and
   signature differ between retries while the body and the delivery id do not.
+  The signature is made with the one server secret: it shows the body came
+  from this server, not which grant it concerns. A receiver that serves
+  several grants reads `grant_id` from the verified body to tell them apart.
 
 ### The proposals dashboard
 
@@ -4907,7 +4925,7 @@ only a larger value is cut, with an explicit `[N bytes omitted]` marker, never
 silently. Links,
 form actions and redirects are built from the integer id only.
 
-**Deciding.** A decision is a form-urlencoded POST of at most 16 KiB (`413`
+**Deciding.** A decision is a form-urlencoded POST of at most 32 KiB (`413`
 past it) with the fields `token`, `revision` and, for a denial, `reason`; any
 other field is refused. The checks, in order:
 
@@ -5026,7 +5044,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   each refused). A rule's `approval` is optional too; each of its keys must
   be an op key the rule lists or the current name of a tool one of the rule's
   ops belongs to (`rule_approval_not_in_rule`, with the rule's `index`, for
-  any other key, a former tool name included). How the two maps resolve into
+  any other key, a former tool name included). `propose` is accepted only on
+  a tool a proposal can hold as a step (§Proposals: `homelab_compose`,
+  `homelab_compose_remove`, `homelab_compose_run`, `homelab_job_start`,
+  `homelab_job_remove`, `homelab_docker_exec`, `homelab_docker_copy_in`) or
+  an op of one, in either map; on any other key it is refused
+  `propose_not_proposable` (with the rule's `index`, none for the grant-level
+  map), since the grant could neither call that op nor propose it. A
+  read-only preflight op of a proposable tool (`compose.remove_preflight`) is
+  never propose-only, whatever its tool's approval: it stays directly
+  callable. How the two maps resolve into
   the flag a tool is advertised with is in §Routes and principals, *Approval
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads.
@@ -5126,7 +5153,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
   `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
-  `allowance_target_mismatch`, `allowance_services_on_container`,
+  `propose_not_proposable`, `allowance_target_mismatch`, `allowance_services_on_container`,
   `allowance_empty`, `exec_privileged_unused`
   for one the spec checks refuse; `secret_mounts_required` for the bind
   check; `malformed` for a label or id), and `index` when it names a rule

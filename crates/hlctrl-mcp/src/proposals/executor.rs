@@ -27,7 +27,8 @@
 //!    digest of what it would do must equal the one the owner approved, or
 //!    it stops before it acts (step `stale`). The grant is reloaded before
 //!    each step, so a revocation during a run stops what remains;
-//! 3. stops at the first step that does not succeed (`stale` or `failed`),
+//! 3. stops at the first step that does not succeed (`stale` or `failed`;
+//!    a command that exited non-zero or timed out is `failed`),
 //!    marks the rest `skipped` and the proposal `failed` with its
 //!    `failed_step`; nothing is rolled back. When every step succeeded the
 //!    proposal is `done`.
@@ -50,7 +51,7 @@ use super::{Proposal, ProposalError, ProposalState, ProposalStore, Settle, Step,
 use crate::HomelabServer;
 use crate::approval::{ProposalMode, ReplaySink, ReplayVerdict};
 use crate::audit::{AuditRecord, PrincipalKind};
-use crate::grants::{GrantId, GrantStatus, GrantStore};
+use crate::grants::{GrantError, GrantId, GrantStatus, GrantStore};
 use crate::principal::Principal;
 
 /// The largest result stored for one step, as compact JSON, in bytes.
@@ -385,6 +386,14 @@ impl ProposalExecutor {
             });
             let end = match inner.await {
                 Ok(Ok(())) => return this.emit_id(ProposalEvent::Finished, id).await,
+                // The grant store could not be read: nothing is known of the
+                // grant, so the proposal is not failed. It stays as it is
+                // and the startup sweep marks it `interrupted`.
+                Ok(Err(e @ ProposalError::Grant(_))) => {
+                    tracing::error!(id, error = %crate::admin::chain(&e),
+                        "a proposal replay could not read its grant; left for the startup sweep");
+                    return;
+                }
                 Ok(Err(e)) => format!("the replay could not record its progress: {e}"),
                 Err(e) => format!("the replay stopped: {e}"),
             };
@@ -434,25 +443,30 @@ impl ProposalExecutor {
             .await;
     }
 
-    /// The grant of `p` as it is now, or why it may not replay anything.
-    async fn principal_of(&self, p: &Proposal) -> Result<Principal, Value> {
-        let id = GrantId::parse(&p.grant_id)
-            .map_err(|e| json!({"error": "grant_unavailable", "message": e.to_string()}))?;
-        let grant = self
-            .grants
-            .show(&id)
-            .await
-            .map_err(|e| json!({"error": "grant_unavailable", "message": e.to_string()}))?;
+    /// The grant of `p` as it is now, or why it may not replay anything: a
+    /// grant that is gone, revoked or expired is the proposal's failure
+    /// ([`PrincipalError::Unavailable`]); a store that cannot answer is
+    /// not ([`PrincipalError::Store`]).
+    async fn principal_of(&self, p: &Proposal) -> Result<Principal, PrincipalError> {
+        let unavailable = |message: String| {
+            PrincipalError::Unavailable(json!({"error": "grant_unavailable", "message": message}))
+        };
+        let id = GrantId::parse(&p.grant_id).map_err(|e| unavailable(e.to_string()))?;
+        let grant = match self.grants.show(&id).await {
+            Ok(g) => g,
+            Err(e @ GrantError::NotFound { .. }) => return Err(unavailable(e.to_string())),
+            Err(e) => return Err(PrincipalError::Store(e)),
+        };
         match grant.status(jiff::Timestamp::now()) {
             GrantStatus::Active => Ok(Principal::Grant(Arc::new(grant))),
-            GrantStatus::Revoked => Err(json!({
+            GrantStatus::Revoked => Err(PrincipalError::Unavailable(json!({
                 "error": "grant_revoked",
                 "message": "the grant that proposed this was revoked; nothing more ran",
-            })),
-            GrantStatus::Expired => Err(json!({
+            }))),
+            GrantStatus::Expired => Err(PrincipalError::Unavailable(json!({
                 "error": "grant_expired",
                 "message": "the grant that proposed this has expired; nothing more ran",
-            })),
+            }))),
         }
     }
 
@@ -465,7 +479,14 @@ impl ProposalExecutor {
             return Ok(());
         }
         // A grant gone, revoked or expired since the proposal: nothing runs.
-        if let Err(why) = self.principal_of(&p).await {
+        // A store that cannot answer is not that: the proposal stays
+        // `approved` and the startup sweep marks it `interrupted`.
+        let gone = match self.principal_of(&p).await {
+            Ok(_) => None,
+            Err(PrincipalError::Unavailable(why)) => Some(why),
+            Err(PrincipalError::Store(e)) => return Err(ProposalError::Grant(e)),
+        };
+        if let Some(why) = gone {
             for s in &p.steps {
                 self.store
                     .set_step_state(id, s.idx, StepState::Skipped, None)
@@ -513,7 +534,8 @@ impl ProposalExecutor {
             // Reloaded before every step: a revocation mid-run stops here.
             let principal = match self.principal_of(&p).await {
                 Ok(pr) => pr,
-                Err(why) => {
+                Err(PrincipalError::Store(e)) => return Err(ProposalError::Grant(e)),
+                Err(PrincipalError::Unavailable(why)) => {
                     self.store
                         .set_step_state(id, s.idx, StepState::Skipped, None)
                         .await?;
@@ -633,6 +655,19 @@ impl ProposalExecutor {
                 if is_error || body.get("error").is_some() {
                     return StepEnd::Failed(bounded(body));
                 }
+                // A command that ran and did not succeed: the tool answered,
+                // but the step did not do what the owner approved.
+                let exit_code = body.get("exit_code").and_then(Value::as_i64);
+                let timed_out = body.get("timed_out").and_then(Value::as_bool) == Some(true);
+                if timed_out || exit_code.is_some_and(|c| c != 0) {
+                    return StepEnd::Failed(json!({
+                        "error": "command_failed",
+                        "message": "the command exited non-zero or timed out",
+                        "exit_code": exit_code,
+                        "timed_out": timed_out,
+                        "body": bounded(body),
+                    }));
+                }
                 if verdict != Some(ReplayVerdict::Matched) {
                     // A proposable tool settles before it acts: one that
                     // answered without its check is a defect, and what it
@@ -712,6 +747,14 @@ fn decide_err(id: i64, e: ProposalError) -> DecideError {
         ProposalError::Changed { .. } => DecideError::Changed { id },
         e => e.into(),
     }
+}
+
+/// Why [`ProposalExecutor::principal_of`] has no principal.
+enum PrincipalError {
+    /// The grant is gone, revoked or expired: the proposal fails with this.
+    Unavailable(Value),
+    /// The grants store could not answer: the proposal is left as it is.
+    Store(GrantError),
 }
 
 /// A replay's `result`: its outcome, each step's state and, when one

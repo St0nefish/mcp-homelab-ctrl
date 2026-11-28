@@ -545,6 +545,19 @@ pub fn proposable(tool: &str) -> bool {
     PROPOSABLE.contains(&tool)
 }
 
+/// The read-only preflight ops of the [`PROPOSABLE`] tools. A preflight
+/// changes nothing, so it is never propose-only: a grant whose tool is
+/// `approval: propose` still calls its preflight directly
+/// ([`crate::grants::GrantSpec::proposes_only`]).
+pub const PROPOSAL_PREFLIGHT_OPS: &[&str] = &["compose.remove_preflight"];
+
+/// Whether `key`, an approval key (a tool, or an op), may be set to
+/// `approval: propose`: a [`PROPOSABLE`] tool, or an op that tool performs.
+pub fn proposable_key(key: &str) -> bool {
+    proposable(crate::ops::current_tool_name(key))
+        || crate::ops::for_op(key).is_some_and(|e| proposable(e.tool))
+}
+
 /// How a call takes part in a proposal. Set only by this server's own code
 /// (the proposal dispatcher, `crate::proposals::dispatch`), as an extension
 /// of the request's HTTP parts, which nothing a client sends can write: it

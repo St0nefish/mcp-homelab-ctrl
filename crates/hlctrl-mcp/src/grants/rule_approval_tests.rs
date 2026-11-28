@@ -399,14 +399,14 @@ fn propose_is_in_the_schema_and_the_description() {
     let proposed = spec(json!({"allow": [
         {"ops": ["compose.restart", "logs.read"], "target": project("a"),
          "approval": {"compose.restart": "propose"}}],
-        "approval": {"homelab_logs": "propose"}}));
+        "approval": {"homelab_compose": "propose"}}));
     let text = describe(&proposed);
     assert!(
         text.contains("Rule 1: `compose.restart` is propose-only"),
         "{text}"
     );
     assert!(
-        text.contains("Approval: `homelab_logs` is propose-only"),
+        text.contains("Approval: `homelab_compose` is propose-only"),
         "{text}"
     );
 }
@@ -458,4 +458,63 @@ fn proposes_only_folds_the_covering_rules() {
         {"ops": ["compose.restart"], "target": project("a"),
          "approval": {"compose.restart": "required"}}]}));
     assert!(!req.proposes_only("compose.restart", tool, Some(&at("a"))));
+}
+
+/// `propose` is only for a tool a proposal can hold as a step, or one of its
+/// ops: anywhere else it would make the op uncallable and unproposable.
+#[test]
+fn propose_is_refused_on_a_tool_a_proposal_cannot_hold() {
+    let at_rule = GrantSpec::parse(json!({"allow": [
+        {"ops": ["file.write"], "target": project("a"),
+         "approval": {"homelab_file_write": "propose"}}]}))
+    .unwrap_err();
+    assert_eq!(at_rule.code(), "propose_not_proposable", "{at_rule}");
+    assert_eq!(at_rule.index(), Some(0));
+    let at_op = GrantSpec::parse(json!({"allow": [
+        {"ops": ["compose.restart", "file.write"], "target": project("a")},
+        {"ops": ["file.write"], "target": project("b"),
+         "approval": {"file.write": "propose"}}]}))
+    .unwrap_err();
+    assert_eq!(at_op.code(), "propose_not_proposable", "{at_op}");
+    assert_eq!(at_op.index(), Some(1));
+    let at_grant = GrantSpec::parse(json!({"allow": [
+        {"ops": ["file.write"], "target": project("a")}],
+        "approval": {"homelab_file_write": "propose"}}))
+    .unwrap_err();
+    assert_eq!(at_grant.code(), "propose_not_proposable", "{at_grant}");
+    assert_eq!(at_grant.index(), None);
+    assert!(REFUSAL_CODES.contains(&"propose_not_proposable"));
+    // `required` on the same key is still fine, and a proposable tool or op
+    // takes `propose` at either level.
+    spec(json!({"allow": [
+        {"ops": ["file.write"], "target": project("a"),
+         "approval": {"homelab_file_write": "required"}}]}));
+    spec(json!({"allow": [
+        {"ops": ["compose.restart"], "target": project("a"),
+         "approval": {"homelab_compose": "propose"}}],
+        "approval": {"homelab_compose": "propose"}}));
+}
+
+/// A tool-level `propose` on `homelab_compose_remove` leaves its read-only
+/// preflight directly callable; the ops that change something stay
+/// propose-only.
+#[test]
+fn a_proposed_tool_keeps_its_preflight_callable() {
+    let s = spec(json!({"allow": [
+        {"ops": ["compose.down", "compose.remove_preflight"], "target": project("a"),
+         "approval": {"homelab_compose_remove": "propose"}}]}));
+    let tool = Some("homelab_compose_remove");
+    let at = |name: &str| OpTarget::Project {
+        node: "box4".into(),
+        project: name.into(),
+        root: None,
+    };
+    assert!(s.proposes_only("compose.down", tool, Some(&at("a"))));
+    assert!(!s.proposes_only("compose.remove_preflight", tool, Some(&at("a"))));
+    assert!(!s.proposes_only("compose.remove_preflight", tool, None));
+    let g = spec(json!({"allow": [
+        {"ops": ["compose.down", "compose.remove_preflight"], "target": project("a")}],
+        "approval": {"homelab_compose_remove": "propose"}}));
+    assert!(g.proposes_only("compose.down", tool, Some(&at("a"))));
+    assert!(!g.proposes_only("compose.remove_preflight", tool, Some(&at("a"))));
 }

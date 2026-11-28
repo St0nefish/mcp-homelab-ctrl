@@ -95,7 +95,7 @@ pub const REMOTE_USER_HEADER: &str = "remote-user";
 /// The shortest proxy secret accepted, in bytes.
 pub const MIN_PROXY_SECRET_BYTES: usize = 32;
 /// The largest decision form accepted, in bytes.
-pub const MAX_FORM_BYTES: usize = 16 * 1024;
+pub const MAX_FORM_BYTES: usize = 32 * 1024;
 /// The most pending proposals the list shows.
 pub const PENDING_PAGE: u32 = 100;
 /// The most decided proposals the list shows below the pending ones.
@@ -696,7 +696,7 @@ async fn detail(
         Some(key) => match d
             .inner
             .store
-            .history(&p.source, key, p.id, HISTORY_PAGE)
+            .history(&p.source, key, &p.grant_id, p.id, HISTORY_PAGE)
             .await
         {
             Ok(h) => h,
@@ -915,7 +915,7 @@ async fn decide(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &prefix,
                 "Too large",
-                "The form is too large; a deny reason is at most 2000 characters.",
+                "The form is too large (at most 32 KiB); a deny reason is at most 2000 characters.",
             );
         }
         Err(_) => {

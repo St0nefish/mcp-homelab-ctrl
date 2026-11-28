@@ -38,8 +38,9 @@
 //! is pending creates nothing: it updates the pending one's rationale,
 //! evidence and priority and answers with its id ([`Created::deduplicated`]).
 //! Its steps are never replaced, since they are what the owner is deciding
-//! on; [`Created::steps_changed`] says the repeat asked for other steps than
-//! the pending proposal holds. Only the grant that made the pending proposal
+//! on; [`Created::steps_changed`] says the repeat asked for another op than
+//! the pending proposal holds (judged as the cool-off is: a step's `reason`
+//! and `changelog` do not count). Only the grant that made the pending proposal
 //! may repeat it ([`ProposalError::KeyHeld`]).
 //!
 //! # Cool-off after a denial
@@ -445,8 +446,29 @@ pub struct ProposalFilter {
     pub state: Option<ProposalState>,
     pub dedupe_key: Option<String>,
     pub grant_id: Option<GrantId>,
+    /// Only proposals with a step whose resolved target names this node
+    /// ([`names`]).
+    pub node: Option<String>,
+    /// Only proposals with a step whose resolved target names this project;
+    /// with `node`, one step must name both.
+    pub project: Option<String>,
     /// At most this many (default and ceiling [`MAX_LIST`]).
     pub limit: Option<u32>,
+}
+
+/// Whether a stored step's resolved target names `key` = `value`, at its top
+/// or in one of several targets it holds.
+pub(crate) fn names(target: &Value, key: &str, value: &str) -> bool {
+    let at = |v: &Value| match v.get(key) {
+        Some(Value::String(s)) => s == value,
+        Some(Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(value)),
+        _ => false,
+    };
+    at(target)
+        || target
+            .get("targets")
+            .and_then(Value::as_array)
+            .is_some_and(|ts| ts.iter().any(at))
 }
 
 /// What a transition records besides the new state. Every field is optional
@@ -548,6 +570,10 @@ pub enum ProposalError {
     Corrupt { id: i64, what: &'static str },
     #[error("proposal {id} changed since it was read")]
     Changed { id: i64 },
+    /// The grants store could not answer (not "the grant is gone": that is
+    /// the proposal's own failure). The proposal is left as it was.
+    #[error("the grant store could not be read")]
+    Grant(#[source] crate::grants::GrantError),
 }
 
 impl From<rusqlite::Error> for ProposalError {
@@ -762,16 +788,6 @@ fn log_event(
     Ok(())
 }
 
-/// Whether `new` asks for the steps `held` already holds: the same tools,
-/// arguments and digests, in order.
-fn same_steps(held: &[Step], new: &[NewStep]) -> bool {
-    held.len() == new.len()
-        && held
-            .iter()
-            .zip(new)
-            .all(|(h, n)| h.tool == n.tool && h.args == n.args && h.digest == n.digest)
-}
-
 /// `args` without the keys that word a call rather than decide what it does:
 /// the agent's own `reason` and `changelog`.
 fn op_args(args: &Value) -> Value {
@@ -853,7 +869,7 @@ impl ProposalStore {
                         if holder != grant {
                             return Err(ProposalError::KeyHeld { id });
                         }
-                        let steps_changed = !same_steps(&steps_of(&tx, id)?, &p.steps);
+                        let steps_changed = !same_op(&steps_of(&tx, id)?, &p.steps);
                         tx.execute(
                             "UPDATE proposals SET rationale = ?2, evidence = ?3, \
                              priority = ?4, updated_at = ?5 WHERE id = ?1",
@@ -1010,11 +1026,15 @@ impl ProposalStore {
         self.store.call(move |c| load(c, id)).await
     }
 
-    /// The proposals `filter` keeps, most urgent first and oldest first
-    /// within a priority, each with its steps.
+    /// The proposals `filter` keeps, each with its steps: the open ones
+    /// (`pending`, `approved`, `executing`) first, then the finished; by
+    /// priority within each; then the open ones oldest first and the
+    /// finished newest first. The `node` and `project` filters are applied
+    /// before the `limit`, so a match is never past a cut.
     pub async fn list(&self, filter: ProposalFilter) -> Result<Vec<Proposal>, ProposalError> {
-        let limit = filter.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST);
+        let limit = filter.limit.unwrap_or(MAX_LIST).clamp(1, MAX_LIST) as usize;
         let grant = filter.grant_id.as_ref().map(|g| g.as_str().to_string());
+        let (node, project) = (filter.node.clone(), filter.project.clone());
         self.store
             .call(move |c| {
                 let mut stmt = c.prepare(&format!(
@@ -1023,21 +1043,43 @@ impl ProposalStore {
                        AND (?2 IS NULL OR state = ?2) \
                        AND (?3 IS NULL OR dedupe_key = ?3) \
                        AND (?4 IS NULL OR grant_id = ?4) \
-                     ORDER BY priority DESC, id ASC LIMIT ?5"
+                     ORDER BY CASE WHEN state IN ('pending', 'approved', 'executing') \
+                                   THEN 0 ELSE 1 END, \
+                              priority DESC, \
+                              CASE WHEN state IN ('pending', 'approved', 'executing') \
+                                   THEN id ELSE -id END"
                 ))?;
-                let raws = stmt
-                    .query_map(
-                        params![
-                            filter.source,
-                            filter.state.map(ProposalState::as_str),
-                            filter.dedupe_key,
-                            grant,
-                            limit
-                        ],
-                        RawProposal::from_row,
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                raws.into_iter().map(|r| hydrate(c, r)).collect()
+                let mut rows = stmt.query(params![
+                    filter.source,
+                    filter.state.map(ProposalState::as_str),
+                    filter.dedupe_key,
+                    grant
+                ])?;
+                // The node and project filters read the steps, so they are
+                // applied here, row by row in listing order, until `limit`
+                // proposals are kept: a filter never sees only the first
+                // rows of the listing.
+                let narrowing = node.is_some() || project.is_some();
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let raw = RawProposal::from_row(row)?;
+                    if narrowing
+                        && !steps_of(c, raw.id)?.iter().any(|s| {
+                            node.as_deref()
+                                .is_none_or(|n| names(&s.resolved_target, "node", n))
+                                && project
+                                    .as_deref()
+                                    .is_none_or(|n| names(&s.resolved_target, "project", n))
+                        })
+                    {
+                        continue;
+                    }
+                    out.push(hydrate(c, raw)?);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+                Ok(out)
             })
             .await
     }
@@ -1062,27 +1104,37 @@ impl ProposalStore {
     }
 
     /// The proposals before `before` (an earlier id) of `source` with
-    /// `dedupe_key`, newest first, at most `limit` (clamped to
-    /// [`MAX_LIST`]): what an outcome callback reports as the history of
-    /// the same incident.
+    /// `dedupe_key` made by grant `grant_id`, newest first, at most `limit`
+    /// (clamped to [`MAX_LIST`]): what an outcome callback reports as the
+    /// history of the same incident. Another grant's proposals under the
+    /// same source and key are never in it: a callback carries what its own
+    /// grant proposed.
     pub async fn history(
         &self,
         source: &str,
         dedupe_key: &str,
+        grant_id: &str,
         before: i64,
         limit: u32,
     ) -> Result<Vec<Proposal>, ProposalError> {
         let limit = limit.clamp(1, MAX_LIST);
-        let (source, key) = (source.to_string(), dedupe_key.to_string());
+        let (source, key, grant) = (
+            source.to_string(),
+            dedupe_key.to_string(),
+            grant_id.to_string(),
+        );
         self.store
             .call(move |c| {
                 let mut stmt = c.prepare(&format!(
                     "SELECT {COLUMNS} FROM proposals \
-                     WHERE source = ?1 AND dedupe_key = ?2 AND id < ?3 \
-                     ORDER BY id DESC LIMIT ?4"
+                     WHERE source = ?1 AND dedupe_key = ?2 AND grant_id = ?3 AND id < ?4 \
+                     ORDER BY id DESC LIMIT ?5"
                 ))?;
                 let raws = stmt
-                    .query_map(params![source, key, before, limit], RawProposal::from_row)?
+                    .query_map(
+                        params![source, key, grant, before, limit],
+                        RawProposal::from_row,
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 raws.into_iter().map(|r| hydrate(c, r)).collect()
             })
@@ -1897,38 +1949,99 @@ mod tests {
         assert_eq!(
             ids_of(
                 f.proposals
-                    .history("triage", "a", ids[3], 10)
+                    .history("triage", "a", GRANT, ids[3], 10)
                     .await
                     .unwrap()
             ),
             [ids[2], ids[0]]
         );
         assert_eq!(
-            ids_of(f.proposals.history("triage", "a", ids[3], 1).await.unwrap()),
+            ids_of(
+                f.proposals
+                    .history("triage", "a", GRANT, ids[3], 1)
+                    .await
+                    .unwrap()
+            ),
             [ids[2]]
         );
         assert!(
             f.proposals
-                .history("triage", "a", ids[0], 10)
+                .history("triage", "a", GRANT, ids[0], 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             f.proposals
-                .history("triage", "none", 99, 10)
+                .history("triage", "none", GRANT, 99, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         // Another source's proposal of the same key is not in it.
         assert!(
-            !ids_of(f.proposals.history("triage", "a", 99, 10).await.unwrap())
-                .contains(&other_source)
+            !ids_of(
+                f.proposals
+                    .history("triage", "a", GRANT, 99, 10)
+                    .await
+                    .unwrap()
+            )
+            .contains(&other_source)
         );
         // Steps come with each.
-        let h = f.proposals.history("triage", "b", 99, 10).await.unwrap();
+        let h = f
+            .proposals
+            .history("triage", "b", GRANT, 99, 10)
+            .await
+            .unwrap();
         assert_eq!(h[0].steps.len(), 1);
+    }
+
+    /// Another grant's proposals under the same source and key are not in a
+    /// grant's history: a callback never carries them.
+    #[tokio::test]
+    async fn history_holds_only_the_asking_grants_proposals() {
+        let f = Fixture::new().await;
+        let settle = |id: i64| {
+            let proposals = f.proposals.clone();
+            async move {
+                proposals
+                    .transition(
+                        id,
+                        ProposalState::Pending,
+                        ProposalState::Expired,
+                        Settle::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let mine = f.make(Some("k")).await;
+        settle(mine).await;
+        let theirs = f
+            .proposals
+            .create(proposal("triage", Some("k"), OTHER), 100)
+            .await
+            .unwrap()
+            .id;
+        settle(theirs).await;
+        let ids = |v: Vec<Proposal>| v.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(f
+                .proposals
+                .history("triage", "k", GRANT, 99, 10)
+                .await
+                .unwrap()),
+            [mine]
+        );
+        assert_eq!(
+            ids(f
+                .proposals
+                .history("triage", "k", OTHER, 99, 10)
+                .await
+                .unwrap()),
+            [theirs]
+        );
     }
 
     #[tokio::test]
@@ -2375,6 +2488,76 @@ mod tests {
             matches!(err, ProposalError::NoSuchStep { idx: 7, .. }),
             "{err:?}"
         );
+    }
+
+    /// Finished proposals do not crowd the open ones out of a short list, and
+    /// the node and project filters look at every proposal, not only the
+    /// first ones listed.
+    #[tokio::test]
+    async fn list_puts_open_proposals_first_and_filters_before_its_limit() {
+        let f = Fixture::new().await;
+        let on = |node: &str| {
+            let mut p = proposal("triage", None, GRANT);
+            p.steps[0].resolved_target = json!({"type": "project", "node": node, "project": "web"});
+            p
+        };
+        let finish = |id: i64| {
+            let proposals = f.proposals.clone();
+            async move {
+                proposals
+                    .transition(
+                        id,
+                        ProposalState::Pending,
+                        ProposalState::Expired,
+                        Settle::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        // The oldest finished proposal is the only one on `box9`.
+        let old = f.proposals.create(on("box9"), 1000).await.unwrap().id;
+        finish(old).await;
+        let mut last = old;
+        for _ in 0..210 {
+            last = f.proposals.create(on("box4"), 1000).await.unwrap().id;
+            finish(last).await;
+        }
+        let first_open = f.proposals.create(on("box4"), 1000).await.unwrap().id;
+        let second_open = f.proposals.create(on("box4"), 1000).await.unwrap().id;
+        let ids = |v: Vec<Proposal>| v.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        let first = ids(f
+            .proposals
+            .list(ProposalFilter {
+                limit: Some(50),
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        assert_eq!(first.len(), 50);
+        // Open ones lead, oldest first; then the finished, newest first.
+        assert_eq!(first[..3], [first_open, second_open, last]);
+        // A node filter finds the proposal that is past the 200 cap.
+        let found = ids(f
+            .proposals
+            .list(ProposalFilter {
+                node: Some("box9".into()),
+                limit: Some(5),
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+        assert_eq!(found, [old]);
+        let none = f
+            .proposals
+            .list(ProposalFilter {
+                node: Some("box9".into()),
+                project: Some("nope".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(none.is_empty());
     }
 
     #[tokio::test]

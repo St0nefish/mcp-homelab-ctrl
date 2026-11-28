@@ -128,6 +128,11 @@ impl Harness {
                  VALUES ('grt_00000000000000aa', 'g', 'g', '{}', 0, 'op')",
                 [],
             )?;
+            c.execute(
+                "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by) \
+                 VALUES ('grt_00000000000000bb', 'other', 'o', '{}', 0, 'op')",
+                [],
+            )?;
             Ok::<_, StoreError>(())
         })
         .await
@@ -556,10 +561,10 @@ fn agent_text_is_cut_and_stripped() {
 async fn a_terminal_outcome_is_posted_signed_with_the_history() {
     let h = Harness::new(&[], None, Some(KEY)).await;
     // Two earlier denied proposals of the incident, then the one that ends.
-    let make = |rationale: &str| NewProposal {
+    let make_as = |grant: &str, rationale: &str| NewProposal {
         source: "triage".into(),
         dedupe_key: Some("web-oom".into()),
-        grant_id: GrantId::parse("grt_00000000000000aa").unwrap(),
+        grant_id: GrantId::parse(grant).unwrap(),
         proposer: "grant:x".into(),
         rationale: rationale.into(),
         evidence: None,
@@ -571,7 +576,30 @@ async fn a_terminal_outcome_is_posted_signed_with_the_history() {
             digest: "d".into(),
         }],
     };
-    for (n, why) in [(1, "first"), (2, "second")] {
+    let make = |rationale: &str| make_as("grt_00000000000000aa", rationale);
+    // Another grant's proposal of the same source and key comes first: the
+    // callback of the grant that ends below must not carry it.
+    let theirs = h
+        .store
+        .create(make_as("grt_00000000000000bb", "theirs"), 100)
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(theirs, 1);
+    h.store
+        .transition(
+            theirs,
+            ProposalState::Pending,
+            ProposalState::Denied,
+            Settle {
+                decided_by: Some("owner".into()),
+                deny_reason: Some("not yours".into()),
+                ..Settle::default()
+            },
+        )
+        .await
+        .unwrap();
+    for (n, why) in [(2, "first"), (3, "second")] {
         let id = h.store.create(make(why), 100).await.unwrap().id;
         assert_eq!(id, n);
         h.store
@@ -610,9 +638,10 @@ async fn a_terminal_outcome_is_posted_signed_with_the_history() {
     assert!(verify(KEY.as_bytes(), stamp, &r.body, sig), "{sig}");
 
     let body: Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(body["id"], 3);
+    assert_eq!(body["id"], 4);
     assert_eq!(body["source"], "triage");
     assert_eq!(body["dedupe_key"], "web-oom");
+    assert_eq!(body["grant_id"], "grt_00000000000000aa");
     assert_eq!(body["rationale"], "third");
     assert_eq!(body["outcome"], "done");
     assert_eq!(body["decided_by"], "owner");
@@ -626,7 +655,11 @@ async fn a_terminal_outcome_is_posted_signed_with_the_history() {
         .iter()
         .map(|h| h["id"].as_i64().unwrap())
         .collect();
-    assert_eq!(ids, [2, 1], "earlier ones, newest first");
+    assert_eq!(
+        ids,
+        [3, 2],
+        "earlier ones of this grant, newest first; the other grant's is not there"
+    );
     assert_eq!(body["history"][0]["state"], "denied");
     assert_eq!(body["history"][0]["rationale"], "second");
     assert_eq!(body["history"][0]["deny_reason"], "no second");

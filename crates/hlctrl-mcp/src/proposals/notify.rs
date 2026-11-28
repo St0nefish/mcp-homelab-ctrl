@@ -430,7 +430,7 @@ impl Inner {
         let history = match &p.dedupe_key {
             Some(k) => self
                 .store
-                .history(&p.source, k, p.id, HISTORY_LIMIT)
+                .history(&p.source, k, &p.grant_id, p.id, HISTORY_LIMIT)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(id = p.id, error = %e, "cannot read the history of a proposal for its callback");
@@ -627,7 +627,8 @@ pub fn matrix_text(event: ProposalEvent, p: &Proposal, link: Option<&str>) -> Op
 /// of the same source and `dedupe_key`, newest first):
 ///
 /// ```json
-/// { "id": 12, "source": "...", "dedupe_key": "..." | null, "rationale": "...",
+/// { "id": 12, "source": "...", "dedupe_key": "..." | null, "grant_id": "...",
+///   "rationale": "...",
 ///   "steps": [ { "idx": 0, "tool": "...", "args": {}, "state": "done",
 ///                "result": {} | null } ],
 ///   "outcome": "done" | "failed" | "denied" | "expired" | "interrupted",
@@ -667,6 +668,7 @@ pub fn callback_payload(p: &Proposal, history: &[Proposal]) -> Value {
         "id": p.id,
         "source": p.source,
         "dedupe_key": p.dedupe_key,
+        "grant_id": p.grant_id,
         "rationale": p.rationale,
         "steps": steps,
         "outcome": p.state.as_str(),

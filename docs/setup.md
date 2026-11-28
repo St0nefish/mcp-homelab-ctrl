@@ -1583,8 +1583,10 @@ propose; a grant given the op without `propose` calls it itself and its step is 
 `proposal.sync` and `proposal.resolve` can be left out of a grant that should only report
 what it sees. The tools a step may name are `homelab_compose`, `homelab_compose_remove`,
 `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`, `homelab_docker_exec` and
-`homelab_docker_copy_in`. A grant is never asked: its scope is final, and a proposal adds
-nothing to it.
+`homelab_docker_copy_in`. `approval: propose` on any other tool or op is refused
+(`propose_not_proposable`), since the grant could neither call it nor propose it; the
+read-only `compose.remove_preflight` stays callable even when `homelab_compose_remove` is
+`propose`. A grant is never asked: its scope is final, and a proposal adds nothing to it.
 
 **5. Notices and callbacks.** Matrix gets a short notice for a new, reopened, resolved,
 denied, expired or finished proposal, with a link to the dashboard page when `public_base_url`
@@ -1611,6 +1613,10 @@ is set. A callback receiver verifies `X-Hlctrl-Signature` (HMAC-SHA256 over
   expire while a proposal is pending and unchanged. The dashboard has no rate limit on failed
   requests (the `401`s): the 32-byte secret is the only bound on guessing it, so keep
   `dashboard_bind` on networks only the proxy shares.
+- **Finished proposals are kept indefinitely.** A proposal that is `done`, `failed`, `denied`,
+  `expired`, `superseded`, `resolved` or `interrupted` stays in the state database with its
+  steps, log and search row; no sweep removes them. The database grows only as fast as the
+  per-grant `rate_cap` allows proposals to be created.
 - **Matrix and callback delivery is best effort.** A failed send is retried up to three tries
   in all, then logged and dropped; a notice not yet sent when the server stops is not sent at
   the next start. The dashboard and `homelab_proposal_get` are the record.

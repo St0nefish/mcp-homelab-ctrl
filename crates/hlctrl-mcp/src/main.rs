@@ -8671,7 +8671,8 @@ impl HomelabServer {
                        homelab_docker_exec and homelab_docker_copy_in. A dedupe_key (with \
                        source, the grant's label by default) that matches a pending proposal \
                        updates its rationale, evidence and priority instead (deduped; its \
-                       steps are kept, steps_changed says whether these differ). Returns \
+                       steps are kept, steps_changed says whether the repeat asked for another \
+                       op; rewording a step's reason does not count). Returns \
                        proposal_id, state, deduped, steps_changed and reopened (a proposal \
                        resolved within the flap window, for the same steps, is reopened). The \
                        same steps for a key the owner denied recently are refused \
@@ -8688,8 +8689,9 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_proposal_list",
-        description = "List proposals, most urgent first and oldest first within a priority, \
-                       each with its steps, state and outcome: a grant sees its own grant's \
+        description = "List proposals, open ones (pending, approved, executing) first, then \
+                       finished ones, each by priority, open oldest first and finished newest \
+                       first, each with its steps, state and outcome: a grant sees its own grant's \
                        proposals, an operator every one. Filters: source, state (pending, \
                        approved, executing, done, failed, denied, expired, superseded, \
                        resolved, interrupted), dedupe_key, node and project (a step resolved \

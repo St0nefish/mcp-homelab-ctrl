@@ -739,15 +739,32 @@ async fn a_denial_with_and_without_a_reason() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-    // A body past the form limit is refused before it is read.
+    // A reason at its limit in characters is accepted whatever those
+    // characters weigh once form-encoded (a 4-byte character is 12 bytes).
+    let emoji = "%F0%9F%98%80".repeat(2000);
+    assert!(emoji.len() < dash::MAX_FORM_BYTES);
     let r = post(
         &d.app,
         &format!("/proposals/{third}/deny"),
+        &format!("{deny}&reason={emoji}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        d.read(third).await.deny_reason,
+        Some("\u{1F600}".repeat(2000))
+    );
+    let fourth = d.proposed(json!([restart_step()])).await;
+    let (_, deny) = forms(&d.app, fourth).await;
+    // A body past the form limit is refused before it is read.
+    let r = post(
+        &d.app,
+        &format!("/proposals/{fourth}/deny"),
         &format!("{deny}&reason={}", "x".repeat(dash::MAX_FORM_BYTES)),
     )
     .await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
-    assert_eq!(d.state(third).await, ProposalState::Pending);
+    assert_eq!(d.state(fourth).await, ProposalState::Pending);
 }
 
 /// A proposal that is not pending shows no form, and a decision posted for

@@ -449,12 +449,15 @@ impl ProposalDuration {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let bad = || format!("{text:?} is not <n>s, <n>m, <n>h or <n>d");
-        let (digits, unit) = text.split_at(text.len().saturating_sub(1));
+        let Some(unit) = text.chars().last() else {
+            return Err(bad());
+        };
+        let digits = &text[..text.len() - unit.len_utf8()];
         let scale = match unit {
-            "s" => 1,
-            "m" => 60,
-            "h" => 3600,
-            "d" => 86_400,
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
             _ => return Err(bad()),
         };
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -1406,7 +1409,6 @@ impl PolicyConfig {
 
     /// The `proposals` section, when the file has one (it may have
     /// `enabled: false`; [`ProposalsSection::enabled`]).
-    #[cfg_attr(not(test), allow(dead_code))] // read by the proposal tools, added after the store
     pub fn proposals(&self) -> Option<&ProposalsSection> {
         self.proposals.as_ref()
     }
@@ -1950,6 +1952,18 @@ mod tests {
         assert_eq!(users.proposals().unwrap().dashboard_users, ["owner", "a b"]);
     }
 
+    /// A duration ending in a multibyte character is an error, not a panic.
+    #[test]
+    fn a_duration_ending_in_a_multibyte_character_is_refused() {
+        for text in ["7日", "日", "5é", "", "d"] {
+            assert!(ProposalDuration::parse(text).is_err(), "{text:?}");
+        }
+        assert_eq!(
+            ProposalDuration::parse("7d").unwrap().duration().as_secs(),
+            7 * 86_400
+        );
+    }
+
     /// An unknown key or a bad value in `proposals` refuses the whole file,
     /// with the key named for the owner.
     #[test]
@@ -2022,6 +2036,18 @@ mod tests {
             (
                 "proposals:\n  dashboard_users: [\"own\\ter\"]\n",
                 "dashboard_users",
+            ),
+            (
+                "proposals:\n  pending_ttl: 7日\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  pending_ttl: 日\n",
+                "<n>s, <n>m, <n>h or <n>d",
+            ),
+            (
+                "proposals:\n  flap_window: 5é\n",
+                "<n>s, <n>m, <n>h or <n>d",
             ),
             ("proposals: yes\n", ""),
         ] {

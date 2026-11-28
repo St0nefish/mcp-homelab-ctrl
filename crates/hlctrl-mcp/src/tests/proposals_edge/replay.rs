@@ -72,6 +72,23 @@ impl Fixture {
         });
     }
 
+    /// `docker.exec` runs and ends with `exit_code` (and `timed_out`).
+    fn exec_ends(&self, exit_code: i32, timed_out: bool) {
+        use hlctrl_priv::proto::docker_ops::ExecResult;
+        self.h
+            .with_container_env(&[])
+            .with_container_privileged(false);
+        self.h.on_ctx::<DockerExec, _>(move |_, _| {
+            Ok(ExecResult {
+                exit_code,
+                timed_out,
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        });
+    }
+
     pub(super) fn executor(&self) -> crate::proposals::executor::ProposalExecutor {
         self.server.proposal_executor().expect("a store")
     }
@@ -299,6 +316,54 @@ async fn a_failure_in_the_middle_skips_the_rest_and_rolls_nothing_back() {
     assert_eq!(result["failed_step"], 1);
     // The restart ran once, the up never, and nothing undid the restart.
     assert_eq!(f.mutations(), [Method::ComposeRun, Method::DockerExec]);
+}
+
+/// A command that ran and exited non-zero, or timed out, fails its step: the
+/// later steps are skipped and never sent.
+#[tokio::test]
+async fn a_command_that_exits_non_zero_or_times_out_fails_its_step() {
+    for (exit_code, timed_out) in [(1, false), (0, true)] {
+        let f = fixture().await;
+        f.exec_ends(exit_code, timed_out);
+        let id = f
+            .proposed(json!([exec_step(&["/fix.sh"]), restart_step()]))
+            .await;
+        let p = f.approve_and_run(id).await;
+        assert_eq!(p.state, ProposalState::Failed, "{exit_code} {p:?}");
+        assert_eq!(p.failed_step, Some(0), "{exit_code}");
+        assert_eq!(step_states(&p), [StepState::Failed, StepState::Skipped]);
+        let r = p.steps[0].result.as_ref().unwrap();
+        assert_eq!(r["error"], "command_failed", "{r}");
+        assert_eq!(r["exit_code"], exit_code, "{r}");
+        assert_eq!(r["timed_out"], timed_out, "{r}");
+        assert_eq!(p.result.unwrap()["reason"], "command_failed");
+        assert_eq!(f.mutations(), [Method::DockerExec], "the restart never ran");
+    }
+}
+
+/// A store that cannot answer is not a grant that is gone: the proposal is
+/// left `approved` (the startup sweep marks it `interrupted`), nothing runs.
+#[tokio::test]
+async fn a_grant_store_error_leaves_the_proposal_approved() {
+    let f = fixture().await;
+    let id = f.proposed(json!([restart_step()])).await;
+    let db = Arc::clone(f.server.store.as_ref().unwrap());
+    db.call(|c| {
+        c.execute(
+            "ALTER TABLE grants RENAME COLUMN revoke_reason TO revoke_note",
+            [],
+        )?;
+        Ok::<_, store::StoreError>(())
+    })
+    .await
+    .unwrap();
+    let p = f.approve_and_run(id).await;
+    assert_eq!(p.state, ProposalState::Approved, "{p:?}");
+    assert_eq!(step_states(&p), [StepState::Pending]);
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+    let swept = f.executor().sweep_startup().await.unwrap();
+    assert_eq!(swept, [id]);
+    assert_eq!(f.read(id).await.state, ProposalState::Interrupted);
 }
 
 /// The world moved after the proposal (the container the exec resolves to

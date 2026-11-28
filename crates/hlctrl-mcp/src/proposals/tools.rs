@@ -419,21 +419,6 @@ fn step_refused(
 // The tools
 // ---------------------------------------------------------------------------
 
-/// Whether a stored step's resolved target names `key` = `value`, at its top
-/// or in one of several targets it holds.
-fn names(target: &Value, key: &str, value: &str) -> bool {
-    let at = |v: &Value| match v.get(key) {
-        Some(Value::String(s)) => s == value,
-        Some(Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(value)),
-        _ => false,
-    };
-    at(target)
-        || target
-            .get("targets")
-            .and_then(Value::as_array)
-            .is_some_and(|ts| ts.iter().any(at))
-}
-
 impl HomelabServer {
     /// The proposal store; `None` without a state directory.
     pub(crate) fn proposal_store(&self) -> Option<ProposalStore> {
@@ -680,10 +665,7 @@ impl HomelabServer {
                 "limit must be 1 to {MAX_LIST}, got {limit}"
             )));
         }
-        // The node and project filters read the steps, so the store is asked
-        // for its most it returns and the filtered list is cut to `limit`.
-        let narrowing = p.node.is_some() || p.project.is_some();
-        let mut found = self
+        let found = self
             .readable(
                 &caller,
                 ProposalFilter {
@@ -691,21 +673,12 @@ impl HomelabServer {
                     state,
                     dedupe_key: p.dedupe_key,
                     grant_id: None,
-                    limit: Some(if narrowing { MAX_LIST } else { limit }),
+                    node: p.node,
+                    project: p.project,
+                    limit: Some(limit),
                 },
             )
             .await?;
-        found.retain(|prop| {
-            prop.steps.iter().any(|s| {
-                p.node
-                    .as_deref()
-                    .is_none_or(|n| names(&s.resolved_target, "node", n))
-                    && p.project
-                        .as_deref()
-                        .is_none_or(|n| names(&s.resolved_target, "project", n))
-            })
-        });
-        found.truncate(limit as usize);
         Ok(json!({"count": found.len(), "proposals": found}))
     }
 
@@ -836,6 +809,7 @@ impl HomelabServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proposals::names;
 
     #[test]
     fn values_are_bounded_and_refused_not_cleaned() {

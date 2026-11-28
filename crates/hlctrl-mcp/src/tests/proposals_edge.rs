@@ -562,6 +562,13 @@ async fn a_repeat_with_the_same_dedupe_key_updates_the_pending_proposal() {
     assert_eq!(b["proposal_id"], a["proposal_id"], "{b}");
     assert_eq!(b["deduped"], true, "{b}");
     assert_eq!(b["steps_changed"], false, "{b}");
+    // The same op worded afresh (its `reason`) is not other steps.
+    let mut reworded = first.clone();
+    reworded["steps"] = json!([{"tool": "homelab_compose",
+        "args": {"service": PROJECT, "operation": "restart", "reason": "worded afresh"}}]);
+    let r = f.propose(&f.grant, reworded).await;
+    assert_eq!(r["deduped"], true, "{r}");
+    assert_eq!(r["steps_changed"], false, "{r}");
     let mut other = first.clone();
     other["steps"] = json!([{"tool": "homelab_compose",
                              "args": {"service": PROJECT, "operation": "up", "reason": "r"}}]);

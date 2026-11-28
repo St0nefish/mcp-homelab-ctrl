@@ -179,6 +179,15 @@ pub enum InvalidGrant {
          nor a tool one of its ops belongs to"
     )]
     RuleApprovalNotInRule { index: usize, key: String },
+    /// `approval: propose` on a key whose tool is not one a proposal can hold
+    /// as a step ([`crate::approval::PROPOSABLE`]): the grant could never
+    /// call it and never propose it either. `index` is the rule, or `None`
+    /// for the grant-level `approval`.
+    #[error(
+        "approval `propose` names {key:?}, which is neither a tool a proposal can hold as a          step nor one of its ops (the proposable tools are {})",
+        crate::approval::PROPOSABLE.join(", ")
+    )]
+    ProposeNotProposable { index: Option<usize>, key: String },
     #[error(
         "the patch changes nothing: give add_rules, remove_rules, set_approval or remove_approval"
     )]
@@ -235,6 +244,7 @@ impl InvalidGrant {
             InvalidGrant::UnknownTool { .. } => "unknown_tool",
             InvalidGrant::ApprovalForHiddenTool { .. } => "approval_for_hidden_tool",
             InvalidGrant::RuleApprovalNotInRule { .. } => "rule_approval_not_in_rule",
+            InvalidGrant::ProposeNotProposable { .. } => "propose_not_proposable",
             InvalidGrant::PatchEmpty => "patch_empty",
             InvalidGrant::PatchRuleNoOps { .. } => "patch_rule_no_ops",
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
@@ -278,6 +288,7 @@ impl InvalidGrant {
             | InvalidGrant::AllowanceEmpty { index }
             | InvalidGrant::ExecPrivilegedUnused { index }
             | InvalidGrant::SecretMountsRequired { index, .. } => Some(*index),
+            InvalidGrant::ProposeNotProposable { index, .. } => *index,
             _ => None,
         }
     }
@@ -303,6 +314,7 @@ pub const REFUSAL_CODES: &[&str] = &[
     "unknown_tool",
     "approval_for_hidden_tool",
     "rule_approval_not_in_rule",
+    "propose_not_proposable",
     "patch_empty",
     "patch_rule_no_ops",
     "patch_rule_not_found",
@@ -1213,6 +1225,18 @@ impl GrantSpec {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
             }
         }
+        // `propose` only where a proposal can hold the tool as a step. A
+        // stored grant keeps a value it could no longer be written with.
+        if check == Check::New
+            && let Some((key, _)) = approval
+                .iter()
+                .find(|(k, v)| **v == Approval::Propose && !crate::approval::proposable_key(k))
+        {
+            return Err(InvalidGrant::ProposeNotProposable {
+                index: None,
+                key: key.clone(),
+            });
+        }
         let (keys, dropped) = current_approval_keys(approval);
         for d in &dropped {
             d.log(check == Check::New, None);
@@ -1390,6 +1414,11 @@ impl GrantSpec {
     /// (an every-grant op), the grant-level entry decides. `tool` is `None`
     /// outside a tool call, when only the rules' op entries apply.
     pub fn proposes_only(&self, op: &str, tool: Option<&str>, target: Option<&OpTarget>) -> bool {
+        // A preflight changes nothing: it stays directly callable whatever
+        // its tool's approval is.
+        if crate::approval::PROPOSAL_PREFLIGHT_OPS.contains(&op) {
+            return false;
+        }
         let spec_level = tool.and_then(|t| self.approval(t));
         let mut covering = self
             .rules_for(op)
@@ -2747,7 +2776,8 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
 /// The check [`GrantSpec::new`] applies to the approval overrides of rule
 /// `index`: each key is an op the rule lists, or the tool one of those ops
 /// belongs to. A key naming anything else would govern nothing, so it is
-/// refused rather than kept.
+/// refused rather than kept; so is `propose` on a key that is not a
+/// proposable tool or one of its ops ([`InvalidGrant::ProposeNotProposable`]).
 fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGrant> {
     for key in rule.approval.keys() {
         let names_op = rule.ops.iter().any(|o| o.as_str() == key);
@@ -2758,6 +2788,14 @@ fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGran
         if !names_op && !names_tool {
             return Err(InvalidGrant::RuleApprovalNotInRule {
                 index,
+                key: key.clone(),
+            });
+        }
+    }
+    for (key, value) in &rule.approval {
+        if *value == Approval::Propose && !crate::approval::proposable_key(key) {
+            return Err(InvalidGrant::ProposeNotProposable {
+                index: Some(index),
                 key: key.clone(),
             });
         }
