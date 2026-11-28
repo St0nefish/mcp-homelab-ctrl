@@ -552,8 +552,13 @@ pub fn proposable(tool: &str) -> bool {
 pub const PROPOSAL_PREFLIGHT_OPS: &[&str] = &["compose.remove_preflight"];
 
 /// Whether `key`, an approval key (a tool, or an op), may be set to
-/// `approval: propose`: a [`PROPOSABLE`] tool, or an op that tool performs.
+/// `approval: propose`: a [`PROPOSABLE`] tool, or an op that tool performs
+/// and changes something. A [`PROPOSAL_PREFLIGHT_OPS`] op is never
+/// propose-only, so `propose` on it would do nothing and is refused.
 pub fn proposable_key(key: &str) -> bool {
+    if PROPOSAL_PREFLIGHT_OPS.contains(&key) {
+        return false;
+    }
     proposable(crate::ops::current_tool_name(key))
         || crate::ops::for_op(key).is_some_and(|e| proposable(e.tool))
 }

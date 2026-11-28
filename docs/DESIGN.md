@@ -2017,7 +2017,9 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   - **Restart during a run.** A server that stops while a proposal runs marks
     it `interrupted` at its next start, leaves the step it was on `running`
     (its outcome is unknown) and runs nothing again; the owner reads the
-    record and proposes again if needed.
+    record and proposes again if needed. A run that cannot read the grant
+    store (after one retry) is marked `interrupted` the same way at once and
+    reported, not left for the restart.
 
 ### 6.6 SSH host-key trust
 

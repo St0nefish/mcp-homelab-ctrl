@@ -4703,10 +4703,17 @@ An approval starts the run in the background and returns at once. The run,
 which no human takes part in, applies the grant (tenant) as it is at the time:
 
 - **The grant first.** The proposing grant is read again. A grant that was
-  revoked, has expired or is gone fails the proposal before any step runs
+  revoked, has expired, is gone or is stored in a form that cannot be read
+  fails the proposal before any step runs
   (`failed`, every step `skipped`, `result.reason` `grant_revoked`,
   `grant_expired` or `grant_unavailable`). The grant is read again before each
-  later step, so a revocation during the run stops what remains.
+  later step, so a revocation during the run stops what remains. A grant store
+  that cannot answer at all (a database error, not a verdict on the grant) is
+  read once more after a short wait; if it still fails, the proposal is
+  `interrupted` at once rather than failed: no further step runs, steps
+  already run keep their state, a step that was `running` stays so (its
+  outcome is unknown), `result.reason.error` is `grant_store_unavailable`, and
+  the finish is reported on Matrix and the callback like any other.
 - **Steps in order, each as a call of the grant.** Each step is the stored
   call, made as the grant through the same MCP service a client's call takes,
   in a replay mode only the server's own dispatch can set. It resolves and
@@ -4751,7 +4758,8 @@ without the owner: `superseded` (`homelab_proposal_sync`) or `resolved`
 stops during a run marks the proposal `interrupted` at its next start, with the
 step it was on left `running`, because that step's outcome is unknown. Nothing
 is run again. A run that crashes or cannot record its progress marks the
-proposal `failed`.
+proposal `failed`; one that cannot read the grant store marks it
+`interrupted` the same way, without waiting for a restart.
 
 Audit: each decision writes one `approval` row (tool `homelab_propose`, the
 proposing grant as principal, `approver` the owner, target the proposal id,
@@ -5053,7 +5061,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   map), since the grant could neither call that op nor propose it. A
   read-only preflight op of a proposable tool (`compose.remove_preflight`) is
   never propose-only, whatever its tool's approval: it stays directly
-  callable. How the two maps resolve into
+  callable, and `propose` on that op is refused `propose_not_proposable`
+  because it would do nothing. How the two maps resolve into
   the flag a tool is advertised with is in §Routes and principals, *Approval
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads.

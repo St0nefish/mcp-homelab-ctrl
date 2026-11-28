@@ -38,8 +38,11 @@
 //! the node), cut to [`MAX_RESULT_BYTES`].
 //!
 //! A replay never leaves a proposal `executing` on its own: a panic or a
-//! store failure fails it, and a server stopped mid-run marks it
-//! `interrupted` at the next start ([`ProposalExecutor::sweep_startup`]).
+//! store failure fails it. When the grant store itself cannot be read (after
+//! one retry) the proposal is `interrupted`, with steps already run as they
+//! are and a step that was `running` left so, and the finish is reported; a
+//! server stopped mid-run marks it `interrupted` at the next start
+//! ([`ProposalExecutor::sweep_startup`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +63,9 @@ pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_DENY_REASON_CHARS: usize = 2000;
 /// The longest approver name, in characters.
 pub const MAX_APPROVER_CHARS: usize = 128;
+/// How long a replay waits before it reads a grant once more after the grant
+/// store failed.
+pub const GRANT_READ_RETRY: Duration = Duration::from_millis(250);
 /// How often the expiry sweep runs.
 pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -386,13 +392,16 @@ impl ProposalExecutor {
             });
             let end = match inner.await {
                 Ok(Ok(())) => return this.emit_id(ProposalEvent::Finished, id).await,
-                // The grant store could not be read: nothing is known of the
-                // grant, so the proposal is not failed. It stays as it is
-                // and the startup sweep marks it `interrupted`.
+                // The grant store could not be read (after a retry): nothing
+                // is known of the grant, so the proposal is not failed. It
+                // is settled `interrupted`, as a restart would, and reported.
                 Ok(Err(e @ ProposalError::Grant(_))) => {
                     tracing::error!(id, error = %crate::admin::chain(&e),
-                        "a proposal replay could not read its grant; left for the startup sweep");
-                    return;
+                        "a proposal replay could not read its grant; interrupted");
+                    match this.interrupt(id, &crate::admin::chain(&e)).await {
+                        Ok(()) => return this.emit_id(ProposalEvent::Finished, id).await,
+                        Err(e) => format!("the replay could not record its interruption: {e}"),
+                    }
                 }
                 Ok(Err(e)) => format!("the replay could not record its progress: {e}"),
                 Err(e) => format!("the replay stopped: {e}"),
@@ -401,6 +410,46 @@ impl ProposalExecutor {
             this.fail_stranded(id, &end).await;
             this.emit_id(ProposalEvent::Finished, id).await;
         })
+    }
+
+    /// Mark proposal `id` `interrupted` if its replay was left `approved` or
+    /// `executing` by a failure that says nothing of what the grant allows
+    /// (the grant store could not be read). The same transition as the
+    /// startup sweep's, for this one proposal: steps already run stay as
+    /// they are, and a step left `running` keeps that state, its outcome
+    /// being unknown. `why` is stored in the result.
+    async fn interrupt(&self, id: i64, why: &str) -> Result<(), ProposalError> {
+        let Some(p) = self.store.get(id).await? else {
+            return Ok(());
+        };
+        if !matches!(p.state, ProposalState::Approved | ProposalState::Executing) {
+            return Ok(());
+        }
+        let mut result = summary(&p.steps, "interrupted", None);
+        result["reason"] = json!({
+            "error": "grant_store_unavailable",
+            "message": format!(
+                "the grant store could not be read, so the proposal stopped; the steps shown \
+                 as running have an unknown outcome: {why}"
+            ),
+        });
+        match self
+            .store
+            .transition(
+                id,
+                p.state,
+                ProposalState::Interrupted,
+                Settle {
+                    result: Some(result),
+                    ..Settle::default()
+                },
+            )
+            .await
+        {
+            // Another hand settled it first.
+            Err(ProposalError::StateChanged { .. }) => Ok(()),
+            other => other,
+        }
     }
 
     /// Fail proposal `id` if a replay left it `approved` or `executing`: the
@@ -443,19 +492,36 @@ impl ProposalExecutor {
             .await;
     }
 
+    /// Read grant `id`, once more after [`GRANT_READ_RETRY`] when the store
+    /// itself could not answer.
+    async fn read_grant(&self, id: &GrantId) -> Result<crate::grants::Grant, GrantError> {
+        match self.grants.show(id).await {
+            Err(GrantError::Store(e)) => {
+                tracing::warn!(error = %crate::admin::chain(&e), "the grant store could not be read; retrying");
+                tokio::time::sleep(GRANT_READ_RETRY).await;
+                self.grants.show(id).await
+            }
+            other => other,
+        }
+    }
+
     /// The grant of `p` as it is now, or why it may not replay anything: a
-    /// grant that is gone, revoked or expired is the proposal's failure
-    /// ([`PrincipalError::Unavailable`]); a store that cannot answer is
-    /// not ([`PrincipalError::Store`]).
+    /// grant that is gone, revoked, expired or unreadable for good is the
+    /// proposal's failure ([`PrincipalError::Unavailable`]); a store that
+    /// cannot answer is an outage, not the grant's doing
+    /// ([`PrincipalError::Store`]).
     async fn principal_of(&self, p: &Proposal) -> Result<Principal, PrincipalError> {
         let unavailable = |message: String| {
             PrincipalError::Unavailable(json!({"error": "grant_unavailable", "message": message}))
         };
         let id = GrantId::parse(&p.grant_id).map_err(|e| unavailable(e.to_string()))?;
-        let grant = match self.grants.show(&id).await {
+        let grant = match self.read_grant(&id).await {
             Ok(g) => g,
-            Err(e @ GrantError::NotFound { .. }) => return Err(unavailable(e.to_string())),
-            Err(e) => return Err(PrincipalError::Store(e)),
+            // Only a store that cannot answer is an outage; every other
+            // refusal (no such grant, a stored spec that cannot be read) is
+            // permanent and the proposal's own failure.
+            Err(e @ GrantError::Store(_)) => return Err(PrincipalError::Store(e)),
+            Err(e) => return Err(unavailable(crate::admin::chain(&e))),
         };
         match grant.status(jiff::Timestamp::now()) {
             GrantStatus::Active => Ok(Principal::Grant(Arc::new(grant))),
@@ -478,9 +544,9 @@ impl ProposalExecutor {
         if p.state != ProposalState::Approved {
             return Ok(());
         }
-        // A grant gone, revoked or expired since the proposal: nothing runs.
-        // A store that cannot answer is not that: the proposal stays
-        // `approved` and the startup sweep marks it `interrupted`.
+        // A grant gone, revoked, expired or unreadable for good since the
+        // proposal: nothing runs. A store that cannot answer is not that:
+        // the error goes up and the proposal is settled `interrupted`.
         let gone = match self.principal_of(&p).await {
             Ok(_) => None,
             Err(PrincipalError::Unavailable(why)) => Some(why),
@@ -652,40 +718,7 @@ impl ProposalExecutor {
                 "cause": bounded(error),
             })),
             Ok(Outcome::Answered { body, is_error }) => {
-                if is_error || body.get("error").is_some() {
-                    return StepEnd::Failed(bounded(body));
-                }
-                // A command that ran and did not succeed: the tool answered,
-                // but the step did not do what the owner approved.
-                let exit_code = body.get("exit_code").and_then(Value::as_i64);
-                let timed_out = body.get("timed_out").and_then(Value::as_bool) == Some(true);
-                if timed_out || exit_code.is_some_and(|c| c != 0) {
-                    return StepEnd::Failed(json!({
-                        "error": "command_failed",
-                        "message": "the command exited non-zero or timed out",
-                        "exit_code": exit_code,
-                        "timed_out": timed_out,
-                        "body": bounded(body),
-                    }));
-                }
-                if verdict != Some(ReplayVerdict::Matched) {
-                    // A proposable tool settles before it acts: one that
-                    // answered without its check is a defect, and what it
-                    // did is not what the owner approved.
-                    tracing::error!(
-                        proposal_id = p.id,
-                        step = s.idx,
-                        tool = %s.tool,
-                        "a replayed proposal step answered without reaching its approval point"
-                    );
-                    return StepEnd::Failed(json!({
-                        "error": "replay_unchecked",
-                        "message": "the step answered without its digest check; the proposal \
-                                    stops here",
-                        "body": bounded(body),
-                    }));
-                }
-                StepEnd::Done(bounded(body))
+                judge_answer(p.id, s.idx, &s.tool, verdict.as_ref(), body, is_error)
             }
         }
     }
@@ -749,11 +782,58 @@ fn decide_err(id: i64, e: ProposalError) -> DecideError {
     }
 }
 
+/// How a step ended, given the tool's answer `body` and the digest check's
+/// `verdict`. The verdict is judged before the command's own result: a
+/// proposable tool settles before it acts, so one that answered without
+/// reaching its check is a defect whatever its body says (a non-zero exit
+/// must not hide it), and what it did is not what the owner approved.
+fn judge_answer(
+    proposal_id: i64,
+    idx: i64,
+    tool: &str,
+    verdict: Option<&ReplayVerdict>,
+    body: Value,
+    is_error: bool,
+) -> StepEnd {
+    if is_error || body.get("error").is_some() {
+        return StepEnd::Failed(bounded(body));
+    }
+    if verdict != Some(&ReplayVerdict::Matched) {
+        tracing::error!(
+            proposal_id,
+            step = idx,
+            tool,
+            "a replayed proposal step answered without reaching its approval point"
+        );
+        return StepEnd::Failed(json!({
+            "error": "replay_unchecked",
+            "message": "the step answered without its digest check; the proposal stops here",
+            "body": bounded(body),
+        }));
+    }
+    // A command that ran and did not succeed: the tool answered, but the
+    // step did not do what the owner approved.
+    let exit_code = body.get("exit_code").and_then(Value::as_i64);
+    let timed_out = body.get("timed_out").and_then(Value::as_bool) == Some(true);
+    if timed_out || exit_code.is_some_and(|c| c != 0) {
+        return StepEnd::Failed(json!({
+            "error": "command_failed",
+            "message": "the command exited non-zero or timed out",
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "body": bounded(body),
+        }));
+    }
+    StepEnd::Done(bounded(body))
+}
+
 /// Why [`ProposalExecutor::principal_of`] has no principal.
 enum PrincipalError {
-    /// The grant is gone, revoked or expired: the proposal fails with this.
+    /// The grant is gone, revoked, expired or unreadable for good: the
+    /// proposal fails with this.
     Unavailable(Value),
-    /// The grants store could not answer: the proposal is left as it is.
+    /// The grants store could not answer (an I/O or lock error): the
+    /// proposal is settled `interrupted`.
     Store(GrantError),
 }
 
@@ -789,6 +869,54 @@ mod tests {
         ] {
             assert!(deny_reason(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// An answer without its digest check is `replay_unchecked` even when its
+    /// body also says the command failed: the verdict is judged first.
+    #[test]
+    fn an_unchecked_answer_is_reported_before_a_non_zero_exit() {
+        let body = json!({"exit_code": 3, "stdout": "x"});
+        for verdict in [
+            None,
+            Some(ReplayVerdict::Stale {
+                current: "d".into(),
+            }),
+        ] {
+            let StepEnd::Failed(v) = judge_answer(
+                1,
+                0,
+                "homelab_docker_exec",
+                verdict.as_ref(),
+                body.clone(),
+                false,
+            ) else {
+                panic!("not failed");
+            };
+            assert_eq!(v["error"], "replay_unchecked", "{v}");
+        }
+        // Checked, the exit code is what fails it.
+        let StepEnd::Failed(v) = judge_answer(
+            1,
+            0,
+            "homelab_docker_exec",
+            Some(&ReplayVerdict::Matched),
+            body,
+            false,
+        ) else {
+            panic!("not failed");
+        };
+        assert_eq!(v["error"], "command_failed", "{v}");
+        assert!(matches!(
+            judge_answer(
+                1,
+                0,
+                "homelab_docker_exec",
+                Some(&ReplayVerdict::Matched),
+                json!({"exit_code": 0}),
+                false
+            ),
+            StepEnd::Done(_)
+        ));
     }
 
     #[test]

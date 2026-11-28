@@ -341,11 +341,42 @@ async fn a_command_that_exits_non_zero_or_times_out_fails_its_step() {
     }
 }
 
-/// A store that cannot answer is not a grant that is gone: the proposal is
-/// left `approved` (the startup sweep marks it `interrupted`), nothing runs.
+/// A stored spec that cannot be read is permanent, not an outage: the
+/// proposal fails cleanly, every step skipped.
 #[tokio::test]
-async fn a_grant_store_error_leaves_the_proposal_approved() {
+async fn an_unreadable_grant_fails_the_proposal_and_is_not_an_outage() {
     let f = fixture().await;
+    let id = f.proposed(json!([restart_step()])).await;
+    let db = Arc::clone(f.server.store.as_ref().unwrap());
+    db.call(|c| {
+        c.execute("UPDATE grants SET spec = 'not json'", [])?;
+        Ok::<_, store::StoreError>(())
+    })
+    .await
+    .unwrap();
+    let p = f.approve_and_run(id).await;
+    assert_eq!(p.state, ProposalState::Failed, "{p:?}");
+    assert_eq!(step_states(&p), [StepState::Skipped]);
+    assert_eq!(p.result.unwrap()["reason"]["error"], "grant_unavailable");
+    assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+}
+
+/// A store that cannot answer is not a grant that is gone: after one retry
+/// the proposal is settled `interrupted` (nothing ran, the steps are as they
+/// were) and its finish is reported.
+#[tokio::test]
+async fn a_grant_store_error_interrupts_the_proposal_and_reports_it() {
+    use crate::proposals::executor::{ProposalEvent, ProposalEvents};
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<(ProposalEvent, ProposalState)>>);
+    impl ProposalEvents for Heard {
+        fn notify(&self, event: ProposalEvent, p: &crate::proposals::Proposal) {
+            self.0.lock().unwrap().push((event, p.state));
+        }
+    }
+    let mut f = fixture().await;
+    let heard = Arc::new(Heard::default());
+    f.server.proposal_events = heard.clone();
     let id = f.proposed(json!([restart_step()])).await;
     let db = Arc::clone(f.server.store.as_ref().unwrap());
     db.call(|c| {
@@ -358,12 +389,18 @@ async fn a_grant_store_error_leaves_the_proposal_approved() {
     .await
     .unwrap();
     let p = f.approve_and_run(id).await;
-    assert_eq!(p.state, ProposalState::Approved, "{p:?}");
+    assert_eq!(p.state, ProposalState::Interrupted, "{p:?}");
     assert_eq!(step_states(&p), [StepState::Pending]);
+    let result = p.result.unwrap();
+    assert_eq!(result["outcome"], "interrupted", "{result}");
+    assert_eq!(result["reason"]["error"], "grant_store_unavailable");
     assert!(f.mutations().is_empty(), "{:?}", f.mutations());
-    let swept = f.executor().sweep_startup().await.unwrap();
-    assert_eq!(swept, [id]);
-    assert_eq!(f.read(id).await.state, ProposalState::Interrupted);
+    assert_eq!(
+        heard.0.lock().unwrap().last().copied(),
+        Some((ProposalEvent::Finished, ProposalState::Interrupted))
+    );
+    // Nothing is left for the startup sweep.
+    assert!(f.executor().sweep_startup().await.unwrap().is_empty());
 }
 
 /// The world moved after the proposal (the container the exec resolves to

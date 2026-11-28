@@ -484,6 +484,20 @@ fn propose_is_refused_on_a_tool_a_proposal_cannot_hold() {
     assert_eq!(at_grant.code(), "propose_not_proposable", "{at_grant}");
     assert_eq!(at_grant.index(), None);
     assert!(REFUSAL_CODES.contains(&"propose_not_proposable"));
+    // The message is one sentence: no run of spaces from a lost line
+    // continuation.
+    assert!(!at_rule.to_string().contains("  "), "{at_rule}");
+    // A preflight op is never propose-only, so `propose` on it is refused.
+    let at_preflight = GrantSpec::parse(json!({"allow": [
+        {"ops": ["compose.down", "compose.remove_preflight"], "target": project("a"),
+         "approval": {"compose.remove_preflight": "propose"}}]}))
+    .unwrap_err();
+    assert_eq!(
+        at_preflight.code(),
+        "propose_not_proposable",
+        "{at_preflight}"
+    );
+    assert_eq!(at_preflight.index(), Some(0));
     // `required` on the same key is still fine, and a proposable tool or op
     // takes `propose` at either level.
     spec(json!({"allow": [

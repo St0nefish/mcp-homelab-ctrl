@@ -571,7 +571,8 @@ pub enum ProposalError {
     #[error("proposal {id} changed since it was read")]
     Changed { id: i64 },
     /// The grants store could not answer (not "the grant is gone": that is
-    /// the proposal's own failure). The proposal is left as it was.
+    /// the proposal's own failure). The replay settles the proposal
+    /// `interrupted`.
     #[error("the grant store could not be read")]
     Grant(#[source] crate::grants::GrantError),
 }

@@ -184,7 +184,8 @@ pub enum InvalidGrant {
     /// call it and never propose it either. `index` is the rule, or `None`
     /// for the grant-level `approval`.
     #[error(
-        "approval `propose` names {key:?}, which is neither a tool a proposal can hold as a          step nor one of its ops (the proposable tools are {})",
+        "approval `propose` names {key:?}, which is neither a tool a proposal can hold as a \
+         step nor one of its ops (the proposable tools are {})",
         crate::approval::PROPOSABLE.join(", ")
     )]
     ProposeNotProposable { index: Option<usize>, key: String },
