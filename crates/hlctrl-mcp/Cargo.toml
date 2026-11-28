@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 hlctrl-core = { workspace = true }
-rmcp = { version = "3.11", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
 tokio        = { workspace = true }
@@ -84,7 +84,7 @@ reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 # An rmcp client over an in-memory transport, for the approval tests
 # (elicitation answers, `homelab_approve`).
-rmcp = { version = "3.11", features = ["client"] }
+rmcp = { version = "3.12", features = ["client"] }
 serial_test = "4"
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }
