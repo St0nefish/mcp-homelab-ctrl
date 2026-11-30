@@ -1,7 +1,12 @@
-# actionlint configuration (ci.yml passes it with -config-file). No suppressions:
-# every actionlint rule and every shellcheck finding in a `run:` script fails the job.
+# actionlint configuration (ci.yml passes it with -config-file). No suppressions beyond the
+# one below: every actionlint rule and every shellcheck finding in a `run:` script fails the job.
 # Standalone scripts are checked by the separate `shellcheck -x` step.
 self-hosted-runner:
   labels:
     - heavy
-paths: {}
+paths:
+  # Gitea runs actions by full URL (the shared St0nefish/ci-tools actions on GitHub);
+  # actionlint only knows the {owner}/{repo}@{ref} form.
+  .gitea/workflows/**/*.yml:
+    ignore:
+      - 'specifying action "https://github\.com/St0nefish/ci-tools/[^"]*" in invalid format'

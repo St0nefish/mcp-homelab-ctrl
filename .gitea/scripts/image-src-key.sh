@@ -2,8 +2,9 @@
 # Prints the key under which a tested hlctrl-mcp image can be reused: a hash of everything
 # that decides the bytes of the compiled `hlctrl-mcp` and of the image around it. Two trees
 # with the same key build the same image apart from its revision label and the
-# HLCTRL_MCP_GIT_SHA the runtime stage sets (relabel-image.sh puts those on a copy), so
-# build-tested-image.sh reuses the earlier, already tested image instead of compiling again.
+# HLCTRL_MCP_GIT_SHA the runtime stage sets, so the workflows pass it to the ci-tools
+# image-build action (`src-key`), which relabels the earlier, already tested `:src-<key>`
+# image with those two (`relabel-lines`) instead of compiling again.
 #
 # The inputs, each as a git tree/blob id at <tree-ish> (so a rename or mode change counts):
 #   - the crates hlctrl-mcp is compiled from (check-image-inputs.sh proves this list covers

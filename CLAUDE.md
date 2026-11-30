@@ -373,8 +373,8 @@ armed PR that touches a code path, on the PR merged onto master
   `channel` in `rust-toolchain.toml`. Bumping it means
   editing that line and nothing else: the workflows read it with
   `.gitea/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
-  (`toolchain:`), and `.gitea/scripts/build-image.sh` passes it to the
-  Dockerfile as `--build-arg RUST_VERSION=` (the arg has no default, so a
+  (`toolchain:`), and the image jobs pass it to the Dockerfile as the
+  `RUST_VERSION` build arg (image-build `build-args`; the arg has no default, so a
   build without it fails at `FROM`; the image's COPY list excludes the file).
   `.gitea/scripts/check-rust-pins.sh` runs in CI and fails on any other file
   that hard-codes a Rust version, so never write one in a workflow,
@@ -750,10 +750,12 @@ labeled; concurrency `pr-<n>`), with these jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
-  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
+  no suppressions but the ci-tools URL form), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
   release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
   (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check, the action pin check
   (`check-action-pins.sh`: every `uses:` in a workflow is `owner/repo@vX.Y.Z`, an exact release tag,
+  a shared ci-tools action by URL at an exact tag (`https://github.com/<owner>/ci-tools/actions/<name>@vX.Y.Z`,
+  the form Gitea needs; `.gitea/actionlint.yaml` ignores actionlint's complaint about that form),
   or a local `./` path; a floating major tag or a branch fails, so a bump is a visible edit. An action
   with no release tags (`dtolnay/rust-toolchain`) is pinned to a full commit SHA with a comment instead.
   An exact tag can still be moved by its publisher; the owner accepted that for readability. This is
@@ -801,12 +803,17 @@ labeled; concurrency `pr-<n>`), with these jobs:
   cargo cache that unarmed jobs can write), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
   `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
-  smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`; relabelled
-  from an earlier image when its `:src-<key>` exists).
+  smoke-tested as `:build-tree-<tree>` by the shared ci-tools `image-build` action
+  with `tag-tree: "false"`; relabelled from an earlier image when its
+  `:src-<key>` exists, `src-key` computed by `image-src-key.sh`; the smoke script
+  and the key come from the merged tree's `.gitea/scripts`, kept aside in
+  `$RUNNER_TEMP/ci-scripts`).
   `ci-slow` is the gate: `needs` all of them, `if: always()`, so it **fails,
   never skips**, unless ci-fast, prepare and (code path changed) test, vm and
-  image succeeded; then it retags the staged digest `:tree-<tree>`
-  (`--promote`). No code path → green without a build.
+  image succeeded; then it checks that the image job's digest is what
+  `:build-tree-<tree>` (or an existing `:tree-<tree>`) names and tags it with the
+  job's `promote-tags` (`:tree-<tree>`, plus `:src-<key>` for a build from
+  source) through the ci-tools `retag-image` action. No code path → green without a build.
 - **`merge`** — merge commit as the CI bot (`GIT_PUSH_TOKEN`), pinned to the tested head.
 
 Required checks: exactly `CI / ci-fast (pull_request)` and
@@ -826,7 +833,8 @@ the run only warns and still fails on the finding.
 `tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
 and `:<x.y.z>-dev.<n>`, move `:dev` if still master's tip, no rebuild; `build` —
 the FALLBACK for an untested tree (master moved after ci-slow): everything
-ci-fast and ci-slow run, VM suite included, then the same tags; `inherit` — a
+ci-fast and ci-slow run, VM suite included, then `image-build` (which tags
+`:tree-<tree>` itself, the tests having passed) and the same tags; `inherit` — a
 docs-only commit reuses its parent's digest; `none` — a version-only commit
 (roll PR, hand bump) gets nothing. Its `verified` commit status is what a
 release requires. It also rebuilds the `ci-test` image and the VM base image
@@ -836,13 +844,15 @@ release requires. It also rebuilds the `ci-test` image and the VM base image
 newest tested master commit (moves on every code merge); **`:latest`** is the
 current release (moves only when the owner releases); `:vX.Y.Z` is immutable
 (pin it to roll back); `:sha-<commit>` is what a release promotes;
-`:<x.y.z>-dev.<n>`, `:tree-<tree>` and `:src-<key>` are CI's. `/healthz` reports
+`:<x.y.z>-dev.<n>`, `:tree-<tree>`, `:build-tree-<tree>` (staging, before the
+smoke test) and `:src-<key>` are CI's. `/healthz` reports
 `version` and `sha` = the first 7 characters of the image's git **tree** (its
 `org.opencontainers.image.revision` label). `<key>` hashes everything that decides
 the `hlctrl-mcp` binary and its image (`image-src-key.sh`: the crates it is built
 from, `Cargo.toml`/`Cargo.lock`, the toolchain, the Dockerfile, the ISO week): a tree
 with the key of an already tested image gets that image relabelled with its own
-revision and sha (`relabel-image.sh`, seconds) instead of a compile;
+revision and sha (the ci-tools `image-build` action's `src-key` and
+`relabel-lines`, seconds) instead of a compile;
 `check-image-inputs.sh` (ci-fast) fails when the crate list misses one `hlctrl-mcp`
 depends on.
 
