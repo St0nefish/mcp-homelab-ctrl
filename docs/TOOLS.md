@@ -10417,7 +10417,7 @@ the status code. Any other method gets axum's 405. Body:
 
 - **`sha`** is `HLCTRL_MCP_GIT_SHA`, read from the environment at startup. The
   image's runtime stage sets it from a build-arg: the first 7 characters of the
-  git **tree** hash the image was built from (`.gitea/scripts/build-image.sh`;
+  git **tree** hash the image was built from (the image jobs in `.gitea/workflows/`;
   CI builds a PR merged onto master before that merge commit exists, so a tree,
   not a commit, names the build). Unset, empty, and the Dockerfile's `unknown`
   default all serialize as `null`.

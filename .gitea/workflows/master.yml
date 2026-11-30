@@ -15,7 +15,8 @@ name: Master
 #   test      build only: everything ci-fast and ci-slow run, on the commit — fmt,
 #             clippy, workspace tests, the static node helper, the VM suite with it, and
 #             the helper kept for the release (stash-tested-priv.sh)
-#   image     (module: image) build only: build-tested-image.sh; then add :sha-<commit>
+#   image     (module: image) build only: the ci-tools image-build action (relabels
+#             :src-<key> when hlctrl-mcp's inputs are unchanged); then add :sha-<commit>
 #             and :<x.y.z>-dev.<n> to the digest, move :dev if the commit is still master's
 #             tip, prune
 #   verified  posts commit status VERIFIED_CONTEXT: success once the commit has a tested
@@ -29,12 +30,13 @@ name: Master
 #
 # Image tags (<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp), all naming one digest per tree:
 #   :tree-<tree>        ci-slow (or the fallback); the tested build of that tree
-#   :build-<tree>       staging, before the smoke test
+#   :build-tree-<tree>  staging, before the smoke test (ci.yml's image job leaves it there)
+#   :src-<key>          the build from source of hlctrl-mcp's inputs (image-src-key.sh)
 #   :sha-<commit>       immutable; what a release promotes
 #   :<x.y.z>-dev.<n>    immutable (.gitea/scripts/dev-version.sh)
 #   :dev                the newest master commit with an image; only master's tip moves it
 #   :buildcache         layer cache, not an image
-# tree- tags are pruned to the newest KEEP_VERSIONS (sha-, build- and -dev. are not
+# tree- and src- tags are pruned to the newest KEEP_VERSIONS (sha-, build- and -dev. are not
 # pruned: older ones predate this pipeline). The tested helper binaries
 # (generic package hlctrl-priv-tree) are pruned to KEEP_HELPERS.
 #
@@ -237,30 +239,71 @@ jobs:
       - name: Use a job-local docker config
         run: .gitea/scripts/docker-config.sh setup
 
+      # In build mode image-build sets up its own builder.
       - name: Pick buildx driver
+        if: needs.prepare.outputs.mode != 'build'
         id: buildx-driver
         # dind (DOCKER_HOST set) refuses --privileged, so docker-container cannot boot there
         run: |
           if [ -n "${DOCKER_HOST:-}" ]; then echo "driver=docker" >> "$GITHUB_OUTPUT"; else echo "driver=docker-container" >> "$GITHUB_OUTPUT"; fi
 
       - name: Set up builder
+        if: needs.prepare.outputs.mode != 'build'
         uses: docker/setup-buildx-action@v3.12.0
         with:
           driver: ${{ steps.buildx-driver.outputs.driver }}
           name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
 
+      # Every mode: the retags below need it, so image-build is given no credentials.
       - name: Login to registry
         run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
 
+      # The checkout is the merge commit itself; its scripts are kept where image-build runs
+      # the smoke script from.
+      - name: Read the build inputs (fallback)
+        id: args
+        if: needs.prepare.outputs.mode == 'build'
+        shell: bash
+        env:
+          TREE: ${{ needs.prepare.outputs.tree }}
+        run: |
+          set -euo pipefail
+          echo "::warning::FALLBACK build of ${COMMIT}: ${{ needs.prepare.outputs.reason }}"
+          if [ "$(git rev-parse 'HEAD^{tree}')" != "${TREE}" ]; then
+            echo "::error::the checkout's tree is $(git rev-parse 'HEAD^{tree}'), not ${TREE}"; exit 1
+          fi
+          scripts="${RUNNER_TEMP}/ci-scripts"
+          rm -rf "${scripts}"
+          cp -r .gitea/scripts "${scripts}"
+          # Empty on any doubt (image-src-key.sh fails closed): then it builds from source.
+          key=$("${scripts}/image-src-key.sh" HEAD || true)
+          {
+            echo "rust=$("${scripts}/rust-version.sh")"
+            echo "short=${TREE:0:7}"
+            echo "src_key=${key}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # The test job already passed, so image-build tags :tree-<tree> (and :src-<key> for a
+      # build from source) itself, right after its smoke test.
       - name: Build the untested tree (fallback)
         id: build
         if: needs.prepare.outputs.mode == 'build'
-        env:
-          INITIALISED: ${{ needs.prepare.outputs.initialised }}
-        run: |
-          echo "::warning::FALLBACK build of ${COMMIT}: ${{ needs.prepare.outputs.reason }}"
-          .gitea/scripts/build-tested-image.sh "${IMAGE}" \
-            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.manifest }}"
+        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.5.0
+        with:
+          image: ${{ env.IMAGE }}
+          tree: ${{ needs.prepare.outputs.tree }}
+          version: ${{ needs.prepare.outputs.manifest }}
+          cache: registry
+          builder-name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+          file: docker/mcp/Dockerfile
+          build-args: |
+            RUST_VERSION=${{ steps.args.outputs.rust }}
+            REVISION=${{ needs.prepare.outputs.tree }}
+            HLCTRL_MCP_GIT_SHA=${{ steps.args.outputs.short }}
+          src-key: ${{ steps.args.outputs.src_key }}
+          relabel-lines: ENV HLCTRL_MCP_GIT_SHA=${{ steps.args.outputs.short }}
+          smoke-script: smoke-test-image.sh
+          smoke-args: ${{ needs.prepare.outputs.manifest }} ${{ needs.prepare.outputs.tree }}
 
       - name: Tag the tested build for this commit
         id: tag

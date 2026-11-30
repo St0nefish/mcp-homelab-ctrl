@@ -73,7 +73,7 @@ fi
 : "${SHORT_SHA:?}" "${VERSION:?}"
 
 # GET /healthz answers {"status", "version", "sha", "checks"}; `sha` is the 7-character
-# HLCTRL_MCP_GIT_SHA build-image.sh baked in, the built tree's short hash (null when unknown). 404/502/503 are expected
+# HLCTRL_MCP_GIT_SHA build arg baked in, the built tree's short hash (null when unknown). 404/502/503 are expected
 # while Traefik drops a container that is starting.
 start=$SECONDS
 repoked=false

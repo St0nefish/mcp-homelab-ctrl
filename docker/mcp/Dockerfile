@@ -127,7 +127,7 @@
 # Rust version is written, so the compiler that ships these binaries is the one CI
 # validates against, and a build that does not pass it fails at FROM. The image
 # builds from an explicit COPY list that excludes rust-toolchain.toml, so the value
-# arrives as a build arg. CI passes it (.gitea/scripts/build-image.sh); locally:
+# arrives as a build arg. CI passes it (the image jobs' image-build `build-args`); locally:
 #   docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
 #     -f docker/mcp/Dockerfile .
 ARG RUST_VERSION
@@ -236,7 +236,7 @@ RUN mkdir -p \
 
 # target/ is part of this layer, NOT a --mount=type=cache: a cache mount lives in the
 # builder's own state, which CI creates fresh for every run, whereas a layer is exported
-# to and restored from the registry cache (build-image.sh, :buildcache). The compiled
+# to and restored from the registry cache (image-build `cache: registry`, :buildcache). The compiled
 # dependencies (about 280s of the build) are therefore reused until a dependency changes.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release -p hlctrl-mcp && \
@@ -371,7 +371,8 @@ COPY --chmod=0755 docker/mcp/entrypoint.sh /usr/local/bin/hlctrl-mcp-entrypoint
 
 WORKDIR /workspace
 
-# Both after the COPY so they never bust the build cache (build-image.sh passes them).
+# Both after the COPY so they never bust the build cache (the image jobs pass them; a
+# relabel of a :src-<key> image sets the revision label and HLCTRL_MCP_GIT_SHA anew).
 # REVISION: the git tree hash built; release.yml proves a promoted image's label is the
 # released commit's code. HLCTRL_MCP_GIT_SHA: its first 7 characters, reported as `sha`
 # on /healthz and compared by the release's deploy gate.
