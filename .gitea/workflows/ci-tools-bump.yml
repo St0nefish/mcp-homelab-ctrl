@@ -20,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4.4.0
 
-      - uses: https://github.com/St0nefish/ci-tools/actions/bump-pins@v0.7.0
+      - uses: https://github.com/St0nefish/ci-tools/actions/bump-pins@v0.7.1
         with:
           token: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: pushes the branch and opens the PR
+          author: ci-bot # the token has no user scope to look itself up
+          author-email: ${{ vars.CI_COMMIT_EMAIL }}
