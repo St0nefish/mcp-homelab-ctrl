@@ -288,7 +288,7 @@ jobs:
       - name: Build the untested tree (fallback)
         id: build
         if: needs.prepare.outputs.mode == 'build'
-        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.6.0
+        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.7.1
         with:
           image: ${{ env.IMAGE }}
           tree: ${{ needs.prepare.outputs.tree }}
