@@ -11,6 +11,12 @@
 //!
 //! # Reading
 //!
+//! A comment is read as syntax and never captured, so how many a file holds,
+//! or where, does not decide whether it is valid: the parser's cap on
+//! buffered comments (a run of comments between a key and its block value
+//! counts against it) never applies. This holds in every build, whichever
+//! crate turns the library's `comments` feature on.
+//!
 //! A read names a [`Profile`]:
 //!
 //! - [`Profile::Config`]: a typed configuration file (node policy, the
@@ -257,6 +263,10 @@ impl Profile {
     /// `Sync`).
     fn options(self) -> serde_saphyr::Options {
         let mut options = serde_saphyr::options! {
+            // No comment is captured, so none is buffered and no run of them
+            // can hit the parser's buffered-comment cap (`too many buffered
+            // comments`). Comments are still read as syntax.
+            emit_comments: false,
             // One-line messages: no source snippet is ever rendered.
             with_snippet: false,
             duplicate_keys: DuplicateKeyPolicy::Error,

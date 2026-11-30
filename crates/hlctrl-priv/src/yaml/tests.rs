@@ -899,3 +899,70 @@ fn a_tag_site_exists_in_a_value_that_has_its_node() {
     assert!(site("1: !t x\n").exists_in(&v("1: y\n")));
     assert!(!site("1: !t x\n").exists_in(&v("'1': y\n")));
 }
+
+// ------------------------------------------------------------ comments
+
+/// `count` comment lines, each indented by `indent`.
+fn comment_run(count: usize, indent: &str) -> String {
+    (0..count)
+        .map(|i| format!("{indent}# note {i}\n"))
+        .collect()
+}
+
+/// More comment lines than the parser's cap on buffered comments, which is a
+/// default of the library and may change on an upgrade: re-check that this
+/// stays above it.
+const LONG_RUN: usize = 250;
+
+/// Documents holding a long run of comments where the parser looks ahead:
+/// between a key and its block value, before a key, between entries, between
+/// a nested block and the next key, and at the end.
+fn commented_documents() -> Vec<String> {
+    let run = |indent| comment_run(LONG_RUN, indent);
+    vec![
+        format!("a:\n{}  b: 2\n", run("  ")),
+        format!("a:\n{}  - x\n", run("  ")),
+        format!("a:\n  - x\n{}  - y\n", run("  ")),
+        format!("a:\n  - x\n{}b: 2\n", run("")),
+        format!("a: 1\n{}b: 2\n", run("")),
+        format!("{}a: 1\n", run("")),
+        format!("a:\n  b:\n    c: x\n{}  d: 2\n", run("    ")),
+        format!("a: 1\n{}", run("")),
+        format!("a:\n- x\n{}- y\n", run("")),
+        format!("a: [1,\n{}  2]\n", run("  ")),
+    ]
+}
+
+#[test]
+fn a_long_run_of_comments_never_refuses_a_document() {
+    for text in commented_documents() {
+        for profile in [
+            Profile::Config,
+            Profile::Document,
+            Profile::DocumentMerged,
+            Profile::Generic,
+        ] {
+            parse_value(&text, profile, &Rules::default())
+                .unwrap_or_else(|e| panic!("{profile:?} {}: {e}", &text[..text.len().min(40)]));
+        }
+    }
+}
+
+#[test]
+fn a_document_with_a_long_run_of_comments_reads_as_without_them() {
+    let run = comment_run(LONG_RUN, "  ");
+    assert_eq!(
+        v(&format!("a:\n{run}  b: 2\n")),
+        v("a:\n  b: 2\n"),
+        "between a key and its block mapping"
+    );
+    assert_eq!(v(&format!("a:\n{run}  - x\n")), v("a:\n  - x\n"));
+    assert_eq!(
+        conf(&format!("n: 1\n{}s: x\n", comment_run(LONG_RUN, ""))).unwrap(),
+        Conf {
+            n: 1,
+            s: Some("x".into()),
+            b: None
+        }
+    );
+}

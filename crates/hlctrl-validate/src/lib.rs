@@ -259,6 +259,17 @@ mod tests {
     }
 
     #[test]
+    fn yaml_with_a_long_run_of_comments_is_valid() {
+        // The shape of a compose file with tuning notes between a key and its
+        // block, past the parser's cap on buffered comments (re-check that
+        // 250 stays above it when the library is upgraded).
+        let notes: String = (0..250).map(|i| format!("    # note {i}\n")).collect();
+        yaml_accepts(&format!(
+            "services:\n  llama:\n    image: x\n    command:\n{notes}      - --flag\n    labels:\n{notes}      a: b\n"
+        ));
+    }
+
+    #[test]
     fn yaml_tab_indentation_is_refused_but_a_tab_in_a_flow_is_not() {
         yaml_refuses("a:\n\tb: 1\n");
         yaml_refuses("a:\n\t- b\n");

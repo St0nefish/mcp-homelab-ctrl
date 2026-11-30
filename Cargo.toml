@@ -37,8 +37,11 @@ serde_json   = "1"
 # The YAML library behind `hlctrl_priv::yaml`, the one module that may name it.
 # Pinned exactly: its option defaults and scalar resolution decide how every
 # YAML file the tools read is understood, so an upgrade is a reviewed commit.
-# Default features off: no comment capture, only (de)serialization.
-serde-saphyr = { version = "=2.2.0", default-features = false, features = ["serialize", "deserialize"] }
+# Default features off, but `comments` on: another dependency (rumdl) turns it on for
+# any build that includes `hlctrl-core`, so naming it here keeps `hlctrl-priv` the same
+# in every build. `hlctrl_priv::yaml` never captures a comment (`emit_comments` is
+# off at every parse), so no comment count can refuse a file.
+serde-saphyr = { version = "=2.2.0", default-features = false, features = ["serialize", "deserialize", "comments"] }
 thiserror    = "2"
 anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
