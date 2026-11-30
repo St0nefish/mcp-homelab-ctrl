@@ -21,12 +21,15 @@ name: CI
 #   vm       the static node helper (build-priv-binary.sh), the VM suite with that helper
 #            installed in a fresh VM (vm-suite.sh), the helper kept for the release
 #            (stash-tested-priv.sh)                          (when a code path changed)
-#   image    the hlctrl-mcp image built and smoke-tested as :build-<tree>
+#   image    the hlctrl-mcp image built (or relabelled from :src-<key>) and smoke-tested
+#            as :build-tree-<tree> by the ci-tools image-build action (tag-tree false)
 #                                                            (when a code path changed)
 #   ci-slow  the gate: needs everything above, runs even when they failed, so it FAILS
 #            rather than skips (a skipped required check counts as passing). Succeeds only
 #            when ci-fast, prepare and, if a code path changed, test, vm and image did;
-#            then tags the staged image :tree-<tree> — the marker that the tree passed
+#            then checks the staged digest and tags it with the image job's promote-tags
+#            (ci-tools retag-image): :tree-<tree> — the marker that the tree passed — and,
+#            for a build from source, :src-<key>
 #   merge    after ci-slow: merge commit as ci-bot, title "<PR title> (#N)", head
 #            branch deleted, pinned to the tested head (head_commit_id)
 #
@@ -524,10 +527,12 @@ jobs:
 
   # ── module: image ──
   # Builds (or, when hlctrl-mcp's inputs are those of an already tested image, relabels
-  # that image: image-src-key.sh) and smoke-tests the image and leaves it as :build-<tree>. It is not tagged
-  # :tree-<tree> here: that tag is what master.yml reads as "this exact tree passed", so
-  # the ci-slow gate adds it once test, vm and ci-fast have passed too. A code change
-  # makes this a ~14 minute job, so it takes a heavy slot, not one of the general pool.
+  # that image: image-src-key.sh, the :src-<key> tag) and smoke-tests the image with the
+  # ci-tools image-build action, and leaves it as :build-tree-<tree> (tag-tree false). It is
+  # not tagged :tree-<tree> here: that tag is what master.yml reads as "this exact tree
+  # passed", so the ci-slow gate adds it (promote-tags) once test, vm and ci-fast have
+  # passed too. A code change makes this a ~14 minute job, so it takes a heavy slot, not
+  # one of the general pool.
   image:
     needs: [prepare]
     if: needs.prepare.outputs.code == 'true'
@@ -536,6 +541,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       reused: ${{ steps.build.outputs.reused }}
+      promote-tags: ${{ steps.build.outputs.promote-tags }}
     env:
       IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
       TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }} # owner-scoped; the bot token gets 401 on packages
@@ -553,28 +559,50 @@ jobs:
       - name: Use a job-local docker config
         run: .gitea/scripts/docker-config.sh setup
 
-      - name: Pick buildx driver
-        id: buildx-driver
-        # dind (DOCKER_HOST set) refuses --privileged, so docker-container cannot boot there
-        run: |
-          if [ -n "${DOCKER_HOST:-}" ]; then echo "driver=docker" >> "$GITHUB_OUTPUT"; else echo "driver=docker-container" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Set up builder
-        uses: docker/setup-buildx-action@v3.12.0
-        with:
-          driver: ${{ steps.buildx-driver.outputs.driver }}
-          name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
-
-      - name: Login to registry
-        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
-
-      - name: Build and smoke-test the image
-        id: build
+      # The merged tree's scripts, kept where image-build runs the smoke script from. The
+      # merged tree's, not master's: this workflow file is the PR head's anyway, and the
+      # key must use the head's IMAGE_INPUTS (check-image-inputs.sh checked that list).
+      - name: Read the build inputs
+        id: args
+        shell: bash
         env:
-          INITIALISED: ${{ needs.prepare.outputs.initialised }}
+          TREE: ${{ needs.prepare.outputs.tree }}
         run: |
-          .gitea/scripts/build-tested-image.sh --stage "${IMAGE}" \
-            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}"
+          set -euo pipefail
+          scripts="${RUNNER_TEMP}/ci-scripts"
+          rm -rf "${scripts}"
+          cp -r .gitea/scripts "${scripts}"
+          # Empty on any doubt (image-src-key.sh fails closed): then it builds from source.
+          key=$("${scripts}/image-src-key.sh" HEAD || true)
+          {
+            echo "rust=$("${scripts}/rust-version.sh")"
+            echo "short=${TREE:0:7}"
+            echo "src_key=${key}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Build and smoke-test the image (:build-tree-<tree>)
+        id: build
+        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.5.0
+        with:
+          image: ${{ env.IMAGE }}
+          tree: ${{ needs.prepare.outputs.tree }}
+          version: ${{ needs.prepare.outputs.version }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.OWNER }}
+          password: ${{ env.TOKEN }}
+          push: ${{ needs.prepare.outputs.initialised }}
+          tag-tree: "false"
+          cache: registry
+          builder-name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+          file: docker/mcp/Dockerfile
+          build-args: |
+            RUST_VERSION=${{ steps.args.outputs.rust }}
+            REVISION=${{ needs.prepare.outputs.tree }}
+            HLCTRL_MCP_GIT_SHA=${{ steps.args.outputs.short }}
+          src-key: ${{ steps.args.outputs.src_key }}
+          relabel-lines: ENV HLCTRL_MCP_GIT_SHA=${{ steps.args.outputs.short }}
+          smoke-script: smoke-test-image.sh
+          smoke-args: ${{ needs.prepare.outputs.version }} ${{ needs.prepare.outputs.tree }}
 
       - name: Remove the registry credentials
         if: always()
@@ -583,7 +611,8 @@ jobs:
 
   # The required check. Never skipped, and it fails unless every stage it ran succeeded:
   # ci-fast and prepare always, test, vm and image when a code path changed. Then it tags
-  # the staged image :tree-<tree>.
+  # the staged :build-tree-<tree> digest with the image job's promote-tags (:tree-<tree>,
+  # plus :src-<key> for a build from source).
   ci-slow:
     needs: [ci-fast, prepare, test, vm, image]
     # Runs whatever the stages concluded, and fails unless they succeeded: never skipped.
@@ -656,20 +685,60 @@ jobs:
         if: needs.prepare.outputs.code == 'true'
         run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
 
-      # Last: :tree-<tree> is what master.yml reads as "this exact tree passed".
-      - name: Tag :tree-<tree>
+      # The image job's digest must be what :build-tree-<tree> (or an existing :tree-<tree>)
+      # names. An existing :tree-<tree> is never moved, and a :src-<key> another run took
+      # since the build is left alone.
+      - name: Check the staged digest
+        id: promote
         if: needs.prepare.outputs.code == 'true'
+        shell: bash
         env:
           INITIALISED: ${{ needs.prepare.outputs.initialised }}
+          TREE: ${{ needs.prepare.outputs.tree }}
           DIGEST: ${{ needs.image.outputs.digest }}
-          REUSED: ${{ needs.image.outputs.reused }}
+          PROMOTE_TAGS: ${{ needs.image.outputs.promote-tags }}
         run: |
+          set -euo pipefail
           if [ "${INITIALISED}" != true ]; then
             echo "uninitialised copy: nothing was pushed, nothing to tag"
+            echo "tags=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          .gitea/scripts/build-tested-image.sh --promote "${IMAGE}" \
-            "${{ needs.prepare.outputs.tree }}" "${{ needs.prepare.outputs.version }}" "${DIGEST}"
+          source .gitea/scripts/lib/registry.sh
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the image job gave no usable digest: '${DIGEST}'"; exit 1
+          fi
+          staged=$(registry_digest "${IMAGE}:build-tree-${TREE}")
+          tested=$(registry_digest "${IMAGE}:tree-${TREE}")
+          if [ "${DIGEST}" != "${staged}" ] && [ "${DIGEST}" != "${tested}" ]; then
+            echo "::error::${DIGEST} is neither :build-tree-${TREE} ('${staged}') nor :tree-${TREE} ('${tested}')"; exit 1
+          fi
+          tags=""
+          if [ -n "${tested}" ]; then
+            echo ":tree-${TREE} already exists (${tested}): nothing to promote"
+          else
+            read -ra want <<<"${PROMOTE_TAGS}"
+            for t in "${want[@]}"; do
+              if [[ "${t}" == src-* ]] && [ -n "$(registry_digest "${IMAGE}:${t}")" ]; then
+                echo ":${t} was taken since the build: leaving it"
+                continue
+              fi
+              tags+="${tags:+ }${t}"
+            done
+            if [[ " ${tags} " != *" tree-${TREE} "* ]]; then
+              echo "::error::promote-tags '${PROMOTE_TAGS}' does not name tree-${TREE}"; exit 1
+            fi
+          fi
+          echo "tags=${tags}" | tee -a "$GITHUB_OUTPUT"
+
+      # Last: :tree-<tree> is what master.yml reads as "this exact tree passed".
+      - name: Tag :tree-<tree>
+        if: needs.prepare.outputs.code == 'true' && steps.promote.outputs.tags != ''
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.5.0
+        with:
+          image: ${{ env.IMAGE }}
+          digest: ${{ needs.image.outputs.digest }}
+          tags: ${{ steps.promote.outputs.tags }}
 
       - name: Remove the registry credentials
         if: always()

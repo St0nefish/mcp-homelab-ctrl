@@ -378,7 +378,7 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.commit }}
 
-      # /healthz reports the build's short tree (HLCTRL_MCP_GIT_SHA, build-image.sh), which
+      # /healthz reports the build's short tree (the HLCTRL_MCP_GIT_SHA build arg), which
       # is the promoted image's revision label.
       - name: Redeploy and verify
         shell: bash

@@ -14,8 +14,8 @@
 # edit `channel` below and nothing else:
 #   - the workflows read it with .gitea/scripts/rust-version.sh and pass it to
 #     `dtolnay/rust-toolchain` as `toolchain:`
-#   - .gitea/scripts/build-image.sh passes it to the Dockerfiles as
-#     `--build-arg RUST_VERSION=`; the images build from an explicit COPY list that
+#   - the image jobs pass it to the Dockerfiles as the `RUST_VERSION` build arg
+#     (the image-build action's `build-args`); the images build from an explicit COPY list that
 #     excludes this file, so it arrives as a build arg rather than by file
 #   - CI runs .gitea/scripts/check-rust-pins.sh, which fails on any other file that
 #     hard-codes a Rust version

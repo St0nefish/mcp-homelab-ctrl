@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Smoke-tests the hlctrl-mcp image before any tag a consumer reads is put on it
-# (build-tested-image.sh, for ci.yml `ci-slow` and master.yml's fallback), and again on the
-# digest a release promotes (release.yml `image`).
+# Smoke-tests the hlctrl-mcp image before any tag a consumer reads is put on it (the
+# ci-tools image-build action's smoke script, in ci.yml `image` and master.yml's fallback),
+# and again on the digest a release promotes (release.yml `image`).
 #
 # Usage:
 #   smoke-test-image.sh <image ref> <expected version> <expected revision>
 # (the image is pulled by `docker run` if not present; <revision> is the git tree hash the
-# image was built from, build-image.sh)
+# image was built from, its REVISION build arg)
 #
 # Starts `hlctrl-mcp` with nothing but a throwaway static bearer token
 #   (HOMELAB_MCP_TOKEN; with it set the server binds 0.0.0.0:8080 and enforces auth) and
