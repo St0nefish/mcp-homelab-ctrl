@@ -1381,11 +1381,17 @@ that validates it), draft the spec, check it with `homelab_grant_validate`, then
 `always` tools: each call asks the owner. The token (`hlg_` + 64 hex digits) is returned once;
 only its hash is stored.
 
-A spec is `{"allow": [rule, ...], "approval": {tool: ...}}`. Each rule names `ops` and one
-`target` (`project`, `root`, `container`, `path`, `dataset`, `node` or `global`); every name is
-exact, no wildcards, and must exist now, except a `project` target that names its `root` (a
-project that does not exist yet). Inside the grant's projects the tenant may do everything its
-ops list. Outside them it gets only:
+A spec is `{"allow": [rule, ...], "deny": [rule, ...], "approval": {tool: ...}}`. Each rule
+names `ops` and one `target` (`project`, `root`, `container`, `path`, `dataset`, `node` or
+`global`); every name is exact, no wildcards, and must exist now, except a `project` target
+that names its `root` (a project that does not exist yet). An op in `ops` is an op key or a
+class: `"@read"` is every op that changes nothing, resolved at each call, so a read op added
+later reaches the grant. `deny` is optional: rules `{"ops": [...], "target": ...}` (`ops`
+omitted: every op) on a node, project, root, container, path or dataset, refused whatever an
+allow rule says; a deny wins, never needs to name something that exists, and is the same
+`forbidden_by_grant` to the tenant as anything outside its scope. Its limits (what a deny does
+not reach) are in [`TOOLS.md`](TOOLS.md), *Grant enforcement*. Inside the grant's projects the
+tenant may do everything its ops list. Outside them it gets only:
 
 - **`compose`** (on a `project`, `root`, `container` or `node` rule): the allowance, what the
   tenant may use outside its projects in the compose content of a project the rule covers,
@@ -1419,6 +1425,17 @@ ops list. Outside them it gets only:
 Each allow rule's `compose` allowance stands alone: a rule's `secret_mounts` applies to that
 rule's own `binds` only, so give a backup service's bind and its `secret_mounts` on the same
 rule.
+
+A read-only grant for a whole node that keeps one subtree out of reach:
+
+```json
+{"allow": [
+  {"ops": ["@read"], "target": {"type": "node", "node": "node1"}}
+ ],
+ "deny": [
+  {"target": {"type": "path", "node": "node1", "path": "/tank/data/private"}}
+ ]}
+```
 
 Give the token to the sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox
 repository, covers the rest, including registering the `controller` MCP route in the box.
@@ -1643,8 +1660,9 @@ is set. A callback receiver verifies `X-Hlctrl-Signature` (HMAC-SHA256 over
   and is stopped if what it resolved to changed, but a compose file edited between the proposal
   and the approval is replayed as it is by then ([`DESIGN.md`](DESIGN.md) 6.2). Read the file
   before approving when that matters.
-- **A grant that holds `propose` cannot be read by an older build.** Do not roll the server
-  back to a build that predates it while any grant carries it; replace those specs first.
+- **A grant that holds `propose`, a `deny` or an op class cannot be read by an older build.**
+  Do not roll the server back to a build that predates one while any grant carries it; replace
+  those specs first.
 - **Gitea assumptions.** The live-reload webhook and the infra-issue tools speak Gitea. Cloning
   and pushing the state repo accept any git remote.
 - **x86_64 Linux nodes only** for the helper. The Ansible role supports Ubuntu only; the NixOS
