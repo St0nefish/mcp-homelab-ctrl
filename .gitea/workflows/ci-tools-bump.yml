@@ -1,0 +1,25 @@
+name: ci-tools bump
+
+# Gitea has no Dependabot: this moves the St0nefish/ci-tools action pins to the newest tag and
+# opens a PR from ci-tools-<version> as the CI bot, whose PRs are armed on open, so the bump
+# merges once ci-fast and ci-slow pass. A schedule runs from the default branch.
+
+on:
+  schedule:
+    - cron: "41 5 * * 1" # Mondays, 05:41 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ci-tools-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - uses: https://github.com/St0nefish/ci-tools/actions/bump-pins@v0.7.0
+        with:
+          token: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: pushes the branch and opens the PR

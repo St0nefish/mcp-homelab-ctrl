@@ -829,6 +829,11 @@ or updates the one issue "deps: outdated or advised dependencies" with the list,
 when both are clean. Filing needs the bot token to carry `write:issue`; if the API refuses,
 the run only warns and still fails on the finding.
 
+**`.gitea/workflows/ci-tools-bump.yml`** (`schedule`, Mondays 05:41 UTC, and
+`workflow_dispatch`): the ci-tools `bump-pins` action moves every St0nefish/ci-tools pin to
+the newest tag and, as the CI bot (`GIT_PUSH_TOKEN`), opens a PR from `ci-tools-<version>`.
+The bot's PRs are armed on open, so the bump merges once ci-fast and ci-slow pass.
+
 **`.gitea/workflows/master.yml`** (every push to master; `master-plan.sh`):
 `tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
 and `:<x.y.z>-dev.<n>`, move `:dev` if still master's tip, no rebuild; `build` —
