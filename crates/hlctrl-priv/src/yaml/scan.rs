@@ -18,6 +18,20 @@ use serde_saphyr::granit_parser::{Event, Options, Parser, ScalarStyle, Span, Tag
 use super::Error;
 use crate::yaml_guard::AnchorAt;
 
+/// The options of every walk in this module: the parser's defaults, with
+/// comment emission off.
+///
+/// No walk reads a comment, and a parser that emits them buffers a run of
+/// them while it looks ahead (before a block value, say) and refuses the file
+/// past a fixed count (`too many buffered comments`). A comment is still
+/// scanned and checked as syntax; it is just not captured, so how many a file
+/// holds cannot decide whether it is valid.
+fn parser_options() -> Options {
+    let mut options = Options::default();
+    options.emit_comments = false;
+    options
+}
+
 /// What the pre-pass refuses, beyond reading the document's shape.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rules<'a> {
@@ -131,7 +145,7 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
     let mut stack: Vec<Frame> = Vec::new();
     // The anchors defined on scalars, for a merge of an alias.
     let mut scalar_anchors = std::collections::HashSet::new();
-    for item in Parser::new_from_str(text) {
+    for item in Parser::new_from_str_with_options(text, parser_options()) {
         // A syntax error is the deserializer's to report: it counts as
         // content, so that the parse runs (`[` is not an empty document).
         let Ok((event, span)) = item else {
@@ -281,7 +295,7 @@ pub fn leading_zero_ints(text: &str) -> Result<(), Error> {
 /// reports the error.
 #[must_use]
 pub fn anchor_or_alias(text: &str) -> Option<AnchorAt> {
-    let mut options = Options::default();
+    let mut options = parser_options();
     options.emit_anchor_events = true;
     options.emit_unresolved_aliases = true;
     for item in Parser::new_from_str_with_options(text, options) {
@@ -335,7 +349,7 @@ pub fn duplicate_key(text: &str) -> Option<String> {
             .cloned()
             .unwrap_or_else(|| format!("\u{0}*{id}"))
     };
-    for item in Parser::new_from_str(text) {
+    for item in Parser::new_from_str_with_options(text, parser_options()) {
         let Ok((event, _)) = item else { break };
         if let Some(c) = capture.as_mut() {
             match &event {
@@ -609,7 +623,7 @@ pub fn tag_sites(text: &str) -> Vec<TagSite> {
     let mut stack: Vec<Frame> = Vec::new();
     // The depth inside a collection used as a key, whose nodes are skipped.
     let mut skip = 0usize;
-    for item in Parser::new_from_str(text) {
+    for item in Parser::new_from_str_with_options(text, parser_options()) {
         let Ok((event, _)) = item else { break };
         if skip > 0 {
             match event {
@@ -1054,5 +1068,40 @@ mod tests {
         ] {
             check(text, &rules).unwrap_or_else(|e| panic!("{text:?}: {e}"));
         }
+    }
+
+    /// A syntax error ends a walk quietly, so a walk that stopped at a
+    /// comment cap would miss what it looks for instead of failing: every
+    /// finding below sits after a run of comments the parser looks ahead
+    /// through (a run past the parser's cap on buffered comments; re-check
+    /// that 250 stays above it when the library is upgraded).
+    fn after_comments(first: &str, rest: &str) -> String {
+        let run: String = (0..250).map(|i| format!("  # note {i}\n")).collect();
+        format!("{first}{run}{rest}")
+    }
+
+    #[test]
+    fn every_walk_reads_past_a_long_run_of_comments() {
+        let anchored = after_comments("a:\n", "  b: &x 1\n");
+        assert_eq!(anchor_or_alias(&anchored).map(|a| a.mark), Some('&'));
+
+        let repeated = after_comments("a:\n", "  b: 1\n  b: 2\n");
+        assert_eq!(duplicate_key(&repeated).as_deref(), Some("b"));
+
+        let tagged = after_comments("a:\n", "  b: !t x\n");
+        assert_eq!(tag_sites(&tagged).len(), 1);
+        assert!(tags(&tagged, &[]).is_err());
+
+        let octal = after_comments("a:\n", "  mode: 0644\n");
+        assert!(leading_zero_ints(&octal).is_err());
+
+        let plain = after_comments("a:\n", "  b: 1\n");
+        assert!(anchor_or_alias(&plain).is_none());
+        assert!(duplicate_key(&plain).is_none());
+        assert!(
+            check(&plain, &Rules::default())
+                .expect("no rule")
+                .has_content
+        );
     }
 }
