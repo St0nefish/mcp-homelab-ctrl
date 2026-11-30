@@ -582,7 +582,7 @@ jobs:
 
       - name: Build and smoke-test the image (:build-tree-<tree>)
         id: build
-        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.5.0
+        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.6.0
         with:
           image: ${{ env.IMAGE }}
           tree: ${{ needs.prepare.outputs.tree }}
@@ -734,7 +734,7 @@ jobs:
       # Last: :tree-<tree> is what master.yml reads as "this exact tree passed".
       - name: Tag :tree-<tree>
         if: needs.prepare.outputs.code == 'true' && steps.promote.outputs.tags != ''
-        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.5.0
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.6.0
         with:
           image: ${{ env.IMAGE }}
           digest: ${{ needs.image.outputs.digest }}
