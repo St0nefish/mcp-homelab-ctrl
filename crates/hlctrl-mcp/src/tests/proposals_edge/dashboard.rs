@@ -631,6 +631,14 @@ async fn an_approval_runs_the_stored_steps_once() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert!(r.body.contains("Already decided"), "{}", r.body);
     assert_eq!(d.f.mutations(), [Method::DockerExec]);
+    // The replay settles the state first and reports `Finished` after it, so the
+    // state being final does not mean the owner has been told yet.
+    for _ in 0..500 {
+        if heard.0.lock().unwrap().contains(&ProposalEvent::Finished) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(
         *heard.0.lock().unwrap(),
         [
