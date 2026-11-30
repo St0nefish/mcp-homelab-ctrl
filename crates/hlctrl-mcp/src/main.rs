@@ -3611,6 +3611,7 @@ impl HomelabServer {
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
+            self.destroy_reach_gate(&principal, OP, &auth)?;
             let pre = self.dataset_preflight_of(&auth).await?;
             // The report carries no node; this tool adds the inventory
             // name, as `homelab_dataset_destroy` does.
@@ -3709,7 +3710,7 @@ impl HomelabServer {
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
-            let diff = self.dataset_diff_of(&auth, &req).await?;
+            let diff = self.dataset_diff_of(&principal, &auth, &req).await?;
             let mut body = serde_json::to_value(&diff).unwrap_or_else(|_| json!({}));
             if let Value::Object(m) = &mut body {
                 m.insert("node".to_string(), json!(auth.node));
@@ -3756,8 +3757,11 @@ impl HomelabServer {
         let auth = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let principal = Self::caller()?;
-            self.dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
-                .await
+            let auth = self
+                .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
+                .await?;
+            self.destroy_reach_gate(&principal, OP, &auth)?;
+            Ok::<_, HlError>(auth)
         }
         .await;
         let auth = match auth {
@@ -3992,7 +3996,7 @@ impl HomelabServer {
                 Ok(t) => t,
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
-            return reply(self.list_dir_of(&resolved, p.depth).await);
+            return reply(self.list_dir_of(&principal, &resolved, p.depth).await);
         }
         let selector = match file_selector(p.path, p.target) {
             Ok(s) => s,
@@ -5017,7 +5021,7 @@ impl HomelabServer {
                 Err(e) => return Err(e),
             };
             let pre = self
-                .preflight_removal_of(&resolved, op, core_kind, recursive)
+                .preflight_removal_of(&principal, &resolved, op, core_kind, recursive)
                 .await?;
             Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
         }
@@ -6018,9 +6022,10 @@ impl HomelabServer {
         const OP: &str = "node.dataset_for_path";
         let result = async {
             resolve::reject_wildcard("node", &p.node)?;
-            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            let principal = Self::caller()?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
             self.enforce_policy(OP, None, None)?;
-            let owner = self.dataset_for_path_on(&auth, &p.path).await?;
+            let owner = self.dataset_for_path_on(&principal, &auth, &p.path).await?;
             Ok(node_body(&p.node, &owner, None))
         }
         .await;
@@ -8867,7 +8872,8 @@ impl HomelabServer {
                        place; its id, token and expiry are unchanged and the new spec applies \
                        from the grant's next request. Give either spec (the whole new spec, \
                        with expected_spec_hash, the spec_hash homelab_grant_show returned) or \
-                       patch (add_rules, remove_rules, set_approval, remove_approval, applied \
+                       patch (add_rules, remove_rules, add_deny, remove_deny, set_approval, \
+                       remove_approval, applied \
                        by the server to the stored spec; expected_spec_hash optional). A grant \
                        whose spec has changed since is refused (spec_changed). The result is \
                        validated and checked as for homelab_grant_create; \
@@ -17885,6 +17891,52 @@ mod tests {
                 .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert!(out.0.to_string().contains("case-1"), "{:?}", out.0);
+        }
+
+        /// A listing of the projects root names entries of many projects and
+        /// knows none of them: a `project` deny that names no root still
+        /// hides the entries below that project's directory (#416).
+        #[tokio::test]
+        async fn a_project_deny_hides_its_entries_in_a_listing_of_the_root() {
+            let Some(n) = node() else { return };
+            let me = |deny: Value| {
+                let now = jiff::Timestamp::now();
+                Principal::Grant(Arc::new(grants::Grant {
+                    id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
+                    label: grants::GrantLabel::parse("test").unwrap(),
+                    spec: serde_json::from_value(json!({
+                        "allow": [{"ops": ["@read"],
+                                   "target": {"type": "node", "node": "box4"}}],
+                        "deny": deny,
+                    }))
+                    .expect("spec"),
+                    spec_hash: String::new(),
+                    created_at: now,
+                    created_by: "operator".into(),
+                    expires_at: Some(now + jiff::SignedDuration::from_hours(1)),
+                    revoked: None,
+                }))
+            };
+            let list = |me: Principal| {
+                let mut p = read(".");
+                p.depth = Some(3);
+                principal::scope(me, n.server.homelab_file_read(Parameters(p)))
+            };
+            let Json(all) = list(me(json!([]))).await;
+            assert!(all.0["entries"].to_string().contains("case-1"), "{}", all.0);
+            let Json(some) = list(me(
+                json!([{"target": {"type": "project", "node": "box4", "project": "corpus"}}]),
+            ))
+            .await;
+            let entries = some.0["entries"].to_string();
+            assert!(!entries.contains("corpus"), "{}", some.0);
+            assert!(!entries.contains("case-1"), "{}", some.0);
+            assert!(entries.contains("myapp"), "{}", some.0);
+            assert!(
+                some.0["hidden_count"].as_u64().unwrap_or(0) > 0,
+                "{}",
+                some.0
+            );
         }
 
         /// A write takes the lock the helper takes for the path: its
@@ -27275,6 +27327,148 @@ nodes:
             assert_eq!(n.helper.calls_of(Method::FileRead).len(), reads_before);
         }
 
+        /// `@read` on a node with a deny on one path (#416): other paths read,
+        /// the denied subtree is the uniform `forbidden_by_grant` with no helper
+        /// read, and only the audit row says it was a deny.
+        #[tokio::test]
+        async fn a_node_wide_read_grant_with_a_path_deny_refuses_the_denied_subtree() {
+            let Some(n) = FileNode::new(
+                |app| {
+                    for d in ["conf", "secret"] {
+                        std::fs::create_dir(app.join(d)).unwrap();
+                        std::fs::write(app.join(d).join("a.yml"), "a: 1\n").unwrap();
+                    }
+                },
+                "",
+            ) else {
+                return;
+            };
+            let secret = n.app("secret").display().to_string();
+            let me = grant(json!({
+                "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box4"}}],
+                "deny": [{"target": {"type": "path", "node": "box4", "path": secret}}],
+            }));
+
+            let Json(out) = principal::scope(
+                me.clone(),
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("conf/a.yml"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+
+            let reads = n.helper.calls_of(Method::FileRead).len();
+            let (Json(denied), notes) = audit::collect(principal::scope(
+                me.clone(),
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("secret/a.yml"))),
+            ))
+            .await;
+            assert_eq!(denied.0["error"], "forbidden_by_grant", "{}", denied.0);
+            assert!(denied.0.get("target").is_none(), "{}", denied.0);
+            assert_eq!(n.helper.calls_of(Method::FileRead).len(), reads);
+
+            // The same refusal as a grant with no rule for the call: a deny is
+            // not told apart by the caller.
+            let outside = grant(json!({"allow": [{"ops": ["@read"],
+                "target": {"type": "node", "node": "elsewhere"}}]}));
+            let Json(not_covered) = principal::scope(
+                outside,
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("secret/a.yml"))),
+            )
+            .await;
+            assert_eq!(denied.0, not_covered.0);
+
+            // The audit row names the deny.
+            let row = audit::AuditRecord::for_call(&me, "homelab_file_read", &notes);
+            let reason = row.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("denied by deny rule"), "{row:?}");
+        }
+
+        /// Listing a directory above a denied subtree shows the rest and
+        /// neither names nor sizes what the deny covers; the entry is counted
+        /// among the hidden ones.
+        #[tokio::test]
+        async fn a_listing_above_a_denied_subtree_hides_what_is_inside_it() {
+            let Some(n) = FileNode::new(
+                |app| {
+                    for d in ["conf", "secret"] {
+                        std::fs::create_dir(app.join(d)).unwrap();
+                        std::fs::write(app.join(d).join("a.yml"), "a: 1\n").unwrap();
+                    }
+                },
+                "",
+            ) else {
+                return;
+            };
+            let secret = n.app("secret").display().to_string();
+            let spec = |deny: Value| {
+                grant(json!({
+                    "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box4"}}],
+                    "deny": deny,
+                }))
+            };
+            let list = |me: Principal| {
+                let mut p = file_read_params(".");
+                p.depth = Some(3);
+                principal::scope(me, n.server.homelab_file_read(Parameters(p)))
+            };
+
+            let Json(all) = list(spec(json!([]))).await;
+            let all_entries = all.0["entries"].to_string();
+            assert!(all_entries.contains("secret"), "{}", all.0);
+            let hidden_before = all.0["hidden_count"].as_u64().unwrap_or(0);
+
+            let Json(some) = list(spec(
+                json!([{"target": {"type": "path", "node": "box4", "path": secret}}]),
+            ))
+            .await;
+            let entries = some.0["entries"].to_string();
+            assert!(entries.contains("conf"), "{}", some.0);
+            assert!(!entries.contains("secret"), "{}", some.0);
+            // `secret`, and `secret/a.yml`, are counted and not named.
+            assert_eq!(
+                some.0["hidden_count"].as_u64().unwrap(),
+                hidden_before + 2,
+                "{}",
+                some.0
+            );
+        }
+
+        /// A grant's deny and an operator: an operator is never held to a
+        /// grant's rules, so the denied path reads for it.
+        #[tokio::test]
+        async fn an_operator_is_not_held_to_a_grants_deny() {
+            let Some(n) = FileNode::new(
+                |app| {
+                    std::fs::create_dir(app.join("secret")).unwrap();
+                    std::fs::write(app.join("secret/a.yml"), "a: 1\n").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            let secret = n.app("secret").display().to_string();
+            let held = grant(json!({
+                "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box4"}}],
+                "deny": [{"target": {"type": "path", "node": "box4", "path": secret}}],
+            }));
+            let Json(out) = principal::scope(
+                held,
+                n.server
+                    .homelab_file_read(Parameters(file_read_params("secret/a.yml"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            // The same call, as the operator.
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(file_read_params("secret/a.yml")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+        }
+
         /// A grant's rename resolves the service once and must cover both
         /// sides: a destination outside its path rule is the one refusal,
         /// and nothing is locked or moved.
@@ -27810,6 +28004,49 @@ nodes:
             // The path carries its root: the node is never asked for every
             // project's.
             assert!(h.calls_of(Method::ComposeDiscover).is_empty());
+        }
+
+        /// A deny on a project refuses the logs of its containers, a deny on a
+        /// container that one only; the rest of the node's `@read` still
+        /// reads, and a refused call asks the node for no logs (#416).
+        #[tokio::test]
+        async fn a_project_or_container_deny_refuses_logs_and_the_rest_still_reads() {
+            let (_d, server, h) = authelia();
+            let spec = |deny: Value| {
+                grant(json!({
+                    "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box1"}}],
+                    "deny": deny,
+                }))
+            };
+            let by_project = spec(json!([
+                {"target": {"type": "project", "node": "box1", "project": "authelia"}}
+            ]));
+            let Json(out) =
+                principal::scope(by_project.clone(), server.homelab_logs(logs("auth-a"))).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let asked = logs_asked(&h);
+            for container in ["authelia-whoami", "authelia-session-redis", "authelia"] {
+                let Json(out) =
+                    principal::scope(by_project.clone(), server.homelab_logs(logs(container)))
+                        .await;
+                assert_eq!(
+                    out.0["error"], "forbidden_by_grant",
+                    "{container}: {}",
+                    out.0
+                );
+                assert!(out.0.get("target").is_none(), "{}", out.0);
+            }
+            assert_eq!(logs_asked(&h), asked, "a refused call asks for no logs");
+
+            let by_container = spec(json!([
+                {"target": {"type": "container", "node": "box1", "container": "auth-b"}}
+            ]));
+            let Json(out) =
+                principal::scope(by_container.clone(), server.homelab_logs(logs("auth-b"))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            let Json(out) =
+                principal::scope(by_container, server.homelab_logs(logs("auth-a"))).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
         }
 
         /// A mutation of a root-addressed path on this server's own node is
@@ -35259,6 +35496,167 @@ nodes:
             assert_eq!(h.calls_of(Method::ZfsDiff).len(), 1);
         }
 
+        /// A diff names the paths that changed inside a dataset, which the
+        /// dataset's own authorization does not judge: a path deny drops the
+        /// entries under it (counted in `hidden`), and a project deny, which a
+        /// path cannot be matched against, refuses the diff (#416).
+        #[tokio::test]
+        async fn a_dataset_diff_drops_the_entries_a_path_deny_covers() {
+            use hlctrl_priv::proto::zfs_ops::{
+                DiffChange, DiffEntry, DiffKind, SnapshotName, SnapshotRow, ZfsDiff, ZfsDiffResult,
+                ZfsSnapshotsResult,
+            };
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsSnapshots, _>(|p| {
+                let row = |s: &str, txg| SnapshotRow {
+                    name: SnapshotName::parse(&format!("{}@{s}", p.root)).unwrap(),
+                    userrefs: 0,
+                    clones: vec![],
+                    clones_hidden: 0,
+                    creation: txg,
+                    createtxg: txg,
+                    guid: None,
+                };
+                Ok(ZfsSnapshotsResult {
+                    snapshots: vec![row("golden", 1), row("now", 2)],
+                    hidden: 0,
+                })
+            });
+            h.on::<ZfsDiff, _>(|_| {
+                let entry = |path: &str, new_path: Option<&str>| DiffEntry {
+                    change: if new_path.is_some() {
+                        DiffChange::Renamed
+                    } else {
+                        DiffChange::Modified
+                    },
+                    kind: DiffKind::File,
+                    path: path.into(),
+                    new_path: new_path.map(Into::into),
+                    link_delta: None,
+                };
+                Ok(ZfsDiffResult {
+                    entries: vec![
+                        entry("/pool3/docker/devbox-a/conf/a.yml", None),
+                        entry("/pool3/docker/devbox-a/secret/key", None),
+                        // Renamed into the denied subtree: the new name is named too.
+                        entry(
+                            "/pool3/docker/devbox-a/tmp",
+                            Some("/pool3/docker/devbox-a/secret/x"),
+                        ),
+                    ],
+                    truncated: false,
+                    hidden: 0,
+                })
+            });
+            let params = || {
+                Parameters(DatasetDiffParams {
+                    dataset: "pool3/test/devbox-a".into(),
+                    from: "golden".into(),
+                    to: "now".into(),
+                    node: None,
+                    limit: None,
+                })
+            };
+            let me = |deny: Value| {
+                grant(json!({
+                    "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box4"}}],
+                    "deny": deny,
+                }))
+            };
+            let Json(out) = principal::scope(
+                me(json!([{"target": {"type": "path", "node": "box4",
+                                      "path": "/pool3/docker/devbox-a/secret"}}])),
+                server.homelab_dataset_diff(params()),
+            )
+            .await;
+            let entries = out.0["entries"].to_string();
+            assert!(entries.contains("conf/a.yml"), "{}", out.0);
+            assert!(!entries.contains("secret"), "{}", out.0);
+            assert_eq!(out.0["hidden"], 2, "{}", out.0);
+
+            let before = h.calls_of(Method::ZfsDiff).len();
+            let Json(out) = principal::scope(
+                me(json!([{"target": {"type": "project", "node": "box4",
+                                      "project": "courier"}}])),
+                server.homelab_dataset_diff(params()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert_eq!(
+                h.calls_of(Method::ZfsDiff).len(),
+                before,
+                "the node is not asked"
+            );
+        }
+
+        /// A `dataset` deny refuses the dataset where a call would name it
+        /// without being addressed to it: `dataset_for_path` answers with the
+        /// owning dataset, and a recursive destroy of an ancestor reaches it
+        /// (#416). The refusal is the uniform one and the node is not asked.
+        #[tokio::test]
+        async fn a_dataset_deny_refuses_dataset_for_path_and_a_destroy_above_it() {
+            use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsResolvePath, _>(|_| {
+                Ok(ZfsResolvePathResult {
+                    dataset: Some(Dataset::parse("pool3/test/devbox-a").unwrap()),
+                    snapshot: None,
+                    mountpoint: Some("/pool3/docker/devbox-a".into()),
+                })
+            });
+            let me = grant(json!({
+                "allow": [
+                    {"ops": ["@read"], "target": {"type": "node", "node": "box4"}},
+                    {"ops": ["dataset.destroy", "dataset.destroy_preflight"],
+                     "target": {"type": "dataset", "node": "box4", "prefix": "pool3/test"}},
+                ],
+                "deny": [{"target": {"type": "dataset", "node": "box4",
+                                     "prefix": "pool3/test/devbox-a/data"}}],
+            }));
+            let ask = |path: &str| {
+                Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: path.into(),
+                })
+            };
+            // The path's owner is `pool3/test/devbox-a`, which is not denied.
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_dataset_for_path(ask("/pool3/docker/devbox-a/x")),
+            )
+            .await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+
+            h.on::<ZfsResolvePath, _>(|_| {
+                Ok(ZfsResolvePathResult {
+                    dataset: Some(Dataset::parse("pool3/test/devbox-a/data").unwrap()),
+                    snapshot: None,
+                    mountpoint: Some("/pool3/docker/devbox-a/data".into()),
+                })
+            });
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_dataset_for_path(ask("/pool3/docker/devbox-a/data/x")),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(!out.0.to_string().contains("devbox-a/data"), "{}", out.0);
+
+            // An ancestor's destroy would reach the denied dataset: refused,
+            // preflight included, and nothing is asked of the node.
+            let Json(out) = principal::scope(
+                me,
+                server.homelab_dataset_destroy_preflight(Parameters(
+                    DatasetDestroyPreflightParams {
+                        dataset: "pool3/test/devbox-a".into(),
+                        node: None,
+                    },
+                )),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
         /// `homelab_dataset_list` shows a dataset rule only the datasets it
         /// covers; a node rule sees everything; a grant with no rule on the
         /// node is refused before the node is asked.
@@ -35588,6 +35986,56 @@ nodes:
                 }))
                 .await;
             assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+        }
+
+        /// `homelab_dataset_for_path` is authorized on the node, not the path, so
+        /// a deny on a path is checked against the path the call names: it
+        /// answers for a path beside the denied one, and is the uniform refusal
+        /// for the denied one, with the node never asked (#416).
+        #[tokio::test]
+        async fn dataset_for_path_refuses_a_path_a_deny_covers() {
+            use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsResolvePath, _>(|_| {
+                Ok(ZfsResolvePathResult {
+                    dataset: Some(Dataset::parse("pool3/test/devbox-a").unwrap()),
+                    snapshot: None,
+                    mountpoint: Some("/pool3/docker/devbox-a".into()),
+                })
+            });
+            let me = grant(json!({
+                "allow": [{"ops": ["@read"], "target": {"type": "node", "node": "box4"}}],
+                "deny": [{"target": {"type": "path", "node": "box4",
+                                     "path": "/pool3/docker/devbox-a/secret"}}],
+            }));
+            let ask = |path: &str| {
+                Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: path.into(),
+                })
+            };
+            let Json(out) = principal::scope(
+                me.clone(),
+                server.homelab_dataset_for_path(ask("/pool3/docker/devbox-a/conf/x.yml")),
+            )
+            .await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+            let asked = h.calls_of(Method::ZfsResolvePath).len();
+            for denied in [
+                "/pool3/docker/devbox-a/secret",
+                "/pool3/docker/devbox-a/secret/key",
+                // Spelled so the node reads the same path.
+                "/pool3/docker/devbox-a//secret",
+                "/pool3/docker/devbox-a/./secret/",
+                "//pool3/docker/devbox-a/secret",
+            ] {
+                let Json(out) =
+                    principal::scope(me.clone(), server.homelab_dataset_for_path(ask(denied)))
+                        .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{denied}: {}", out.0);
+                assert!(!out.0.to_string().contains("secret"), "{}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::ZfsResolvePath).len(), asked);
         }
 
         /// A dataset rule's prefix must name a dataset the node lists, exactly.
@@ -36266,7 +36714,8 @@ nodes:
             let a = as_admin(server.grant_schema(admin::GrantSchemaParams {})).await;
             let b = as_admin(server.grant_schema(admin::GrantSchemaParams {})).await;
             assert_eq!(a["schema_hash"], b["schema_hash"]);
-            assert_eq!(a["schema_version"], 1);
+            assert_eq!(a["schema_version"], 2);
+            assert_eq!(a["op_classes"][0]["class"], "@read");
             let op = |name: &str| {
                 a["ops"]
                     .as_array()

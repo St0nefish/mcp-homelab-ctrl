@@ -249,7 +249,11 @@ An image-based safety check is never the answer to a security finding. Contain t
   and a dashboard on its own listener (`dashboard_bind`; `Remote-User` trusted only with
   `HL_PROPOSALS_PROXY_SECRET`). The owner approves only on that dashboard: no MCP tool
   approves or denies, and proposals are MCP-only (no CLI twin). A new grantable tool needs an `ops::TOOL_OPS` entry and an
-  `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
+  `Authorized` witness from `HomelabServer::authorize` before it acts, and a decision on
+  `@read` membership: op classes live in `ops::OpClass` beside `TOOL_OPS`, and the test
+  `every_grantable_op_is_classified_or_deliberately_not` forces that decision. A grant spec
+  also carries `deny` rules, evaluated after the allow rules in `GrantSpec::decide`; a deny
+  always wins. The server's policy
   (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the state clone, which it never writes (the push apply
   holds a `hlctrl_core::git::ReadOnlyClone` view; the tools' commits go through

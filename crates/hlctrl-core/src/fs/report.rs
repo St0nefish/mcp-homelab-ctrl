@@ -452,10 +452,12 @@ fn descendant_counts<'a>(
 /// read: a grant's prefix filter. `keep` is asked once per row the scan
 /// reached (at most [`ListScope::max_rows`]), in listing order; at most `cap`
 /// kept rows per pool are returned, and the pool is `truncated` when the scan
-/// or the cap cut it short.
+/// or the cap cut it short. `keep` is given the dataset's name and, when it
+/// is mounted at a path, that path (so a rule on a path can refuse a dataset
+/// that is mounted there).
 #[derive(Clone, Copy)]
 pub struct RowFilter<'a> {
-    pub keep: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    pub keep: &'a (dyn Fn(&str, Option<&str>) -> bool + Send + Sync),
     pub cap: usize,
 }
 
@@ -520,7 +522,13 @@ async fn zfs_report(
         // The caller's filter and cap come before the per-row reads, so a
         // row it does not keep costs no `zfs get`.
         if let Some(f) = filter {
-            children.retain(|d| (f.keep)(&d.name));
+            children.retain(|d| {
+                let path = match &d.mountpoint {
+                    Mountpoint::Path(p) => Some(p.as_str()),
+                    _ => None,
+                };
+                (f.keep)(&d.name, path)
+            });
             truncated |= children.len() > f.cap;
             children.truncate(f.cap);
         }

@@ -1358,6 +1358,22 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   node lists (`fs::resolve::lookup_dataset`; for a create, the parent) and
   matched against a `dataset` rule's prefix component-wise, descendants
   included; a `node` rule covers every dataset on its node.
+- **Op classes and deny rules** (a grant, and an OAuth operator's restricted
+  `principals` entry; never the unrestricted operator). A rule's op may be a
+  class (`ops::OpClass`, `@read`: the grantable ops that change nothing). A
+  class is expanded at each check, never when the spec is written, so an op
+  added to it reaches grants already minted; it can never contain an op the
+  grant may not carry. A spec may also hold `deny` rules (an op list, or every
+  op, on a node, project, root, container, path or dataset target).
+  `GrantSpec::decide` evaluates the allow rules and then the deny rules; a
+  deny always wins and only narrows. `authorize` and the list and path gates
+  of `authz.rs` (`permits`, `denied_by_rule`, `deny_gate`, `path_denied`)
+  apply it, including to the entries of a listing, and a refusal is the same
+  uniform `forbidden_by_grant`: only the audit row's reason tells a deny
+  (`denied by deny rule`) from an out-of-scope target. A deny covers what its
+  target names and has stated limits (the node-scoped and global ops,
+  project-level reads, a path as a string): TOOLS.md, *Routes and principals*, *Grant
+  enforcement*.
 - A grant's names are matched exactly (`discovery::NameMatch::Exact`): a
   substring never resolves to a project it was not granted. List tools drop,
   per item, what the grant may not see, through a `ListGate` that notes the

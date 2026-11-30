@@ -536,9 +536,12 @@ and disagree resolve to the stricter (`propose` over `required` over
     target's `attrs` key `{owner?, group?, mode?}` is covered by the
     approval's digest), `Properties:`
     (`name=value`, as written), `Rules:` and `Approval overrides:`
-    (`homelab_grant_create`: one bullet per rule, its ops, target and
-    allowance), `Rule changes (stored spec -> new spec):`
-    (`homelab_grant_update`: `+` and `-` per target's ops, `~` per approval
+    (`homelab_grant_create`: one bullet per rule, its ops (a class by its
+    `@name`), target and allowance), `Deny rules (refused whatever an allow
+    rule says):` (`homelab_grant_create`: one bullet per deny rule, its ops
+    or `every op`, and target), `Rule changes (stored spec -> new spec):`
+    (`homelab_grant_update`: `+` and `-` per target's ops, `+ deny` and `-
+    deny` per deny rule, `~` per approval
     or allowance change, computed from the stored spec as the update
     would write it, so a spec changed since is `approval_stale` on replay,
     and an update the handler would refuse is refused before anything is
@@ -5091,7 +5094,8 @@ tools has an `hlctrl` command. A grant, as every tool shows it:
 
 ```json
 { "id": "grt_0123456789abcdef", "label": "devbox jellyfin-fix",
-  "spec": { "allow": [ … ], "approval": { "homelab_compose": "not_required" } },
+  "spec": { "allow": [ … ], "approval": { "homelab_compose": "not_required" },
+            "deny": [ … ] },
   "spec_hash": "<64 hex>",
   "created_at": "<RFC 3339 UTC>", "created_by": "oauth:<sub>",
   "expires_at": "<RFC 3339 UTC>" | null,
@@ -5102,14 +5106,19 @@ tools has an `hlctrl` command. A grant, as every tool shows it:
 `expires_at` is `null` for a grant created with `no_expiry`, which lasts until
 it is revoked. `revoked` is present only on a revoked grant (`revoked.reason`
 only when a reason was given); `approval` only
-when the spec sets one; `status` is `active`, `expired` or `revoked`
+when the spec sets one and `deny` only when the spec has a deny rule;
+`status` is `active`, `expired` or `revoked`
 (revocation wins) at the time of the call; a grant without an expiry is never
 `expired`. `created_by` and `revoked.by` are the operator's
 principal name (`oauth:<sub>`). `spec_hash` is the lowercase hex SHA-256 of
 the spec's canonical JSON, the server's own serialization as stored (fields
-in the order shown, the approval map sorted by tool, a rule's fields in the
+in the order shown (`allow`, `approval`, `deny`), the approval map sorted by
+tool, a rule's fields in the
 order `ops`, `target`, `approval` with the rule's `approval` map sorted by key
-and written only when it is not empty, no whitespace);
+and written only when it is not empty, a deny rule's in the order `ops`
+(written only when it lists some), `target`; `deny` is written only when the
+spec has a deny rule, so a spec without one keeps its text and hash; an op
+class is written as its `@name`; no whitespace);
 `homelab_grant_update` takes it back as `expected_spec_hash`. The `spec`
 shown is exactly the input shape of `homelab_grant_create` and
 `homelab_grant_update`, and is accepted back unchanged.
@@ -5126,11 +5135,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   exactly one of `ttl_minutes` (int, 1 to 10080) and `no_expiry` (`true`: the
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
-- **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
+- **Spec:** `{"allow": [{"ops": [<op key or class>, …], "target": <target>,
   "approval": {<key>: "required" | "not_required" | "propose"}, "compose":
   <allowance>, "exec_privileged": <bool>}, …], "approval": {<tool>:
-  "required" | "not_required" | "propose"}}`. At least one rule, each with at
-  least one op; unknown fields anywhere are refused. `propose` means the grant
+  "required" | "not_required" | "propose"}, "deny": [{"ops": [<op key or
+  class>, …], "target": <target>}, …]}`. At least one rule, each with at
+  least one op or class; unknown fields anywhere are refused. `propose` means the grant
   may only propose the op (through `homelab_propose`), never call it
   directly, and advertises no approval flag. **Downgrade:** a build that
   predates `propose` cannot read a stored spec that holds it (the grant is
@@ -5173,6 +5183,34 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   the flag a tool is advertised with is in §Routes and principals, *Approval
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads.
+- **Op classes and deny rules (grant tenants).** An `ops` entry of an allow
+  or a deny rule is an op key or a class spelled `@name`. The classes and
+  their members are `homelab_grant_schema` `op_classes`; `@read` is every
+  grantable op that changes nothing. A class is resolved at each call, not
+  when the grant is written, so an op later added to the class reaches every
+  grant that lists it; a grant that needs a fixed set names its ops. A class
+  never reaches an ungrantable op, an operator-only op or an op of a tool no
+  grant may call. On an allow rule a class takes effect only for the members
+  its target can act on; a class none of whose members the target can act on
+  is refused `class_covers_nothing`, and an `@name` that is no class is
+  refused `unknown_op_class` (`malformed_spec` when it arrives as JSON that
+  does not deserialize). `deny` is optional (omitted, and not stored, when
+  empty). A deny rule's `ops` is optional too: omitted or empty, it refuses
+  every op. Its `target` is a node, project, root, container, path or dataset
+  (same shapes and name rules as an allow rule's); a `global` target is
+  refused `deny_target_global`, an op key no tool performs
+  `deny_unknown_op`. A deny target is not looked up: `homelab_grant_create`
+  does not check that it exists, so a deny may name what does not exist yet.
+  A deny is evaluated after the allow rules and always wins; it only narrows,
+  and never makes a call allowed. The grant's holder gets the uniform
+  `forbidden_by_grant` for a denied call, nothing in it tells that a deny
+  exists, and the audit row says `denied by deny rule`; what a deny covers
+  and where it stops is in §Routes and principals, *Grant enforcement*. An
+  operator is never held to a grant's deny rules. **Downgrade:** a build that
+  predates classes and deny rules cannot read a stored spec that holds a
+  `deny` or a `@class` (the grant is reported corrupt and its token is
+  refused, which fails closed): do not roll the server back to such a build
+  while any grant carries one, or first replace those specs.
 - **Allowances (what the grant's tenant may use outside its projects).** A
   grant's calls run as a tenant: inside a project its rules cover it may put
   anything in the compose content, and what a service uses outside its
@@ -5270,10 +5308,11 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
   `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
   `propose_not_proposable`, `allowance_target_mismatch`, `allowance_services_on_container`,
-  `allowance_empty`, `exec_privileged_unused`
+  `allowance_empty`, `exec_privileged_unused`, `unknown_op_class`,
+  `class_covers_nothing`, `deny_target_global`, `deny_unknown_op`
   for one the spec checks refuse; `secret_mounts_required` for the bind
   check; `malformed` for a label or id), and `index` when it names a rule
-  (0-based, in `allow`).
+  (0-based, in `allow`, or in `deny` for a deny rule's refusal).
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_list`
@@ -5296,7 +5335,13 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   entry a rule of the grant covers (a project rule on that project, a node
   rule on its node; a rule that takes effect nowhere covers nothing), as
   `{"node", "project", "reason", "until": <RFC 3339> | null, "active":
-  <bool>}` (`active`: unexpired now), in file order; `[]` when none. A root
+  <bool>}` (`active`: unexpired now), in file order; `[]` when none. The grant
+  also carries `effective`, what the spec allows and refuses as of this call:
+  `{"allow": [{"ops": […], "target": <target>}, …], "deny": [{"ops": […] |
+  null, "target": <target>}, …]}`, each allow rule's `ops` with every class
+  expanded to the members that take effect on its target, each deny rule's
+  `ops` likewise (`null`: every op). A class is resolved at each call, so it
+  can differ from one call to the next when an op joins a class. A root
   or container rule is not matched against the entries (an entry names no
   root, a container rule no project): for a call through one, trusted mode
   applies when the call's project is listed, and the refusal summary says so.
@@ -5344,7 +5389,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `patch`, or `spec` without `expected_spec_hash`, is `invalid_input`.
 - **Patch:** `{"remove_rules": [<target>, …], "add_rules": [<rule>, …],
   "remove_approval": [<tool>, …], "set_approval": {<tool>: "required" |
-  "not_required" | "propose"}}`, every field optional, at least one non-empty; unknown
+  "not_required" | "propose"}, "remove_deny": [<target>, …], "add_deny":
+  [<deny rule>, …]}`, every field optional, at least one non-empty; unknown
   fields are refused. The server applies it to the grant's stored spec, in
   this order: every rule whose target equals one in `remove_rules` (every
   field compared exactly) is removed, and a target that matches no rule is
@@ -5364,13 +5410,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   no ops is `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
   the spec does not set is `patch_approval_not_found`; one also in
   `set_approval` is `patch_approval_conflict`); then `set_approval` is
-  applied. An empty patch is `patch_empty`. The patched spec is then checked
+  applied; last, every deny rule whose target equals one in `remove_deny` is
+  removed (a target that matches no deny rule is `patch_deny_not_found`,
+  `index` into `remove_deny`) and each rule of `add_deny` is appended (one
+  already present is kept once). An empty patch is `patch_empty`. The patched spec is then checked
   exactly as a whole spec is, with the same refusals (`index` then names the
   rule of the patched spec; a rule-level key naming nothing the rule lists is
   `rule_approval_not_in_rule`, not a `patch_*` refusal), and the names it
   holds are looked up.
-- **Behavior:** replaces the spec of an active grant, allow rules and
-  approval map together. The id, token, label and expiry are unchanged, and
+- **Behavior:** replaces the spec of an active grant, allow rules, approval
+  map and deny rules together. The id, token, label and expiry are unchanged, and
   the grant's next request is held to the new spec (every request reads the
   grant afresh). The grant is read first: it must exist and be active, and
   its spec's hash must be `expected_spec_hash` when given. The spec (or the
@@ -5404,7 +5453,11 @@ it is written with `type`. A spec given to `homelab_grant_create` or
     patch is applied in. `spec.rule_approval` describes a rule's `approval`
     map: its keys, and how it resolves into the tool's flag (the stricter
     setting wins, and the flag cannot differ by target). `spec.compose` and
-    `spec.exec_privileged` describe a rule's allowance and its refusals.
+    `spec.exec_privileged` describe a rule's allowance and its refusals;
+    `spec.deny` describes the deny rules, and `patch.add_deny` and
+    `patch.remove_deny` their patch fields.
+  - `op_classes`: each op class as `{class, members}` (`class` its `@name`,
+    `members` the grantable ops in it now, in `TOOL_OPS` order).
   - `compose_fields`: every key a rule's `compose` may hold beside
     `services`, each with what it admits (the helper's `AllowanceFields`).
   - `target_types`: each of `project`, `root`, `container`, `path`,
@@ -5415,7 +5468,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
     rule may carry `compose`.
   - `values`: the grammar of each value type: `name` (`max_len` 255),
     `root` (`pattern`), `path` (`max_len` 4096), `dataset`, `op`
-    (`pattern`).
+    (`pattern`), `op_or_class` (`pattern`: an op key or an `@name`).
   - `ops`: every grantable op key, in `TOOL_OPS` order, each `{op, tool,
     acts_on, target_types, node_rule, approval_default, every_grant,
     grant_only}`: the tool that performs it, the kinds a call resolves to,
@@ -5461,6 +5514,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   "rule_approval_changes": [{"target", "key", "before", "after"}, …],
   "allowance_changes": [{"target", "before", "after"}, …],
   "advertised_approval_changes": [{"tool", "before", "after"}, …],
+  "effective": {"allow": […], "deny": […]}, "deny_added": [<deny rule>, …],
+  "deny_removed": [<deny rule>, …],
   "description": "<plain language>", "base_spec_hash": "<64 hex>" }`:
   `added` and `removed` are, per target, the ops the new spec allows that
   the stored one does not and the reverse (for a create, every rule is
@@ -5475,8 +5530,13 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   different beyond their ops, `before` and `after` each `{"compose":
   [<allowance>, …], "exec_privileged": true}` (the rules' allowances on that
   target in rule order, either member omitted when empty; `{}` for none),
-  `[]` for none; `added` and `removed` list ops only, not rule approval or
-  allowances; `advertised_approval_changes` is the
+  `[]` for none; `added` and `removed` list ops only, not rule approval,
+  allowances or deny rules; `effective` is the new spec's allow and deny
+  rules with every class expanded to its members now, as
+  `homelab_grant_show` returns it; `deny_added` and `deny_removed` are the
+  deny rules the new spec has that the stored one does not and the reverse
+  (for a create, every deny rule is added), each present only when not empty;
+  `advertised_approval_changes` is the
   resolved effect: each tool the new spec shows the grant whose approval flag
   the grant's `tools/list` carries differently from the stored spec's (for a
   create, from the tool's default), as `{"tool", "before", "after"}` with
@@ -5485,7 +5545,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `sandbox_plan` (`grants::describe`), with one line per rule-level entry
   and per allowance (`Rule n: + compose: networks [net-a]; binds
   [/mnt/media:ro] (services web)`, `Rule n: + exec into privileged
-  containers`); `base_spec_hash` (update only) is the hash of the
+  containers`), the ops of a class listed under its `@name`, and one `Deny
+  n:` line per deny rule; `base_spec_hash` (update only) is the hash of the
   spec the preview was made against. An update made with the same `id`,
   `patch` and that hash as `expected_spec_hash` stores exactly `spec`.
 - **Errors:** `invalid_input` for a call that is no draft: neither or both
@@ -9719,6 +9780,10 @@ changelog entry*).
         allow:                # a grant's `allow` rules: same shape, same matching
           - ops: [compose.up, compose.restart]
             target: {type: project, node: charlie, project: dbm}
+          - ops: ['@read']  # an op class: every grantable op that changes nothing
+            target: {type: node, node: charlie}
+        deny:                 # a grant's `deny` rules: same shape, same matching; always wins
+          - target: {type: path, node: charlie, path: /fast/docker/data/courier}
   ```
 
   A restricted client is listed the tools whose ops its `allow` names (and
@@ -9727,7 +9792,14 @@ changelog entry*).
   grant's rule list, it can never name an op only the owner may perform
   (`secret.set` and the like), and a rule may not name a `root` (a `root`
   target, or a project target with a `root`); either refuses the whole
-  file. **A restricted client is an operator with a narrower scope, not a
+  file. `deny` is a grant's `deny` list (§`homelab_grant_create`, *Op
+  classes and deny rules*) and `@read` a class in `allow` or `deny`: the
+  client's calls are judged by the same evaluation, a deny always wins and a
+  refused call is the same `forbidden_by_grant`. A deny rule may not name a
+  `root` either (a `root` target, or a project target with a `root`: it would
+  never match, since roots are resolved for grants only), and refuses the
+  whole file; a `global` target or an unknown op in a deny refuses it too.
+  **A restricted client is an operator with a narrower scope, not a
   tenant**: the helper judges its changes as the owner's (compose binds,
   capabilities and the like are not contained by its rules), approvals
   follow its gate, and a grant's other guards (a required `reason`, the
@@ -10595,7 +10667,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
 - **The tool list.** `tools/list` returns only the tools that are grantable
   and have at least one operation key some allow rule of the grant lists
-  (table below), plus `homelab_usage`, which every grant sees and may call
+  (table below; a class lists its members, whether or not the rule's
+  target can act on them; deny rules do not change the list), plus `homelab_usage`, which every grant sees and may call
   without a rule listing `usage.read` (§Service usage). `tools/call` of any
   other tool is refused as an unknown tool (JSON-RPC `invalid_params`, "tool
   not found") before anything resolves. The same answer is given to an
@@ -10685,11 +10758,82 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   ambiguity among matches not all in scope, which is refused before it is
   resolved), is the same `forbidden_by_grant` (+`op`) with no target
   (§Conventions, *Error model*). An out-of-scope target and a nonexistent one cannot be told
-  apart. Once a call is authorized, the action's own errors reach the grant
+  apart. A call a deny rule refuses is the same refusal: nothing in it
+  tells the grant that a deny exists. Once a call is authorized, the action's own errors reach the grant
   as they are. Every action of a grantable tool takes the authorization's
   witness (`authz::Authorized`), which only the authorization makes; a test
   calls every grantable tool but `homelab_usage` as a grant that may not act
   and checks it gets the one refusal and the node's helper is asked nothing.
+
+- **Op classes.** A rule's op may be a class (`@read`, §`homelab_grant_create`,
+  *Op classes and deny rules*). The class is expanded at each call: the call's
+  op is covered when it is a member of the class now and the rule's target can
+  act on it. A member added to the class later is covered by every grant that
+  lists the class, and a class never covers an op a grant may not carry.
+
+- **Deny rules.** A call is allowed when some allow rule covers it and no
+  deny rule of the grant does; a deny always wins and never makes a call
+  allowed. A deny rule applies to the ops it lists (a class by membership),
+  or to every op when it lists none. Operators are never held to a grant's
+  deny rules; a restricted `principals` client is held to its own. What a
+  deny covers, by its target:
+  - `node`: every target on that node; the only deny that refuses the
+    node-scoped ops listed under the limits below.
+  - `project`: the project, its containers and compose services, and paths
+    inside its directory.
+  - `container`: that container (`homelab_logs` of it, `homelab_inspect`, and
+    its row in `homelab_which` and `homelab_status`).
+  - `path`: a resolved file path at or beneath it (`homelab_file_read` and
+    the file tools), and a path named in `homelab_dataset_for_path` or in a
+    `homelab_which` path query, normalized as the call reads it (`//`, `/./`
+    and a trailing `/` collapse). A `homelab_file_read` listing of a directory
+    above the denied subtree omits the denied entries and counts them in
+    `hidden_count`, so it neither names nor sizes what is beneath; the entries
+    of a `homelab_dataset_diff` under it are dropped and counted in `hidden`
+    the same way. A dataset
+    mounted at or beneath it is dropped from `homelab_dataset_list`; every
+    other dataset op reaches a dataset by its name, so pair a `path` deny with
+    a `dataset` deny to protect the dataset itself.
+  - `dataset`: the dataset `prefix` names and its descendants: a refused row
+    is dropped from `homelab_dataset_list` and `homelab_snapshot_list`, and
+    `homelab_dataset_diff` and the other dataset ops refuse the dataset itself.
+    `homelab_dataset_for_path` refuses a path that lies on such a dataset. A
+    `homelab_dataset_destroy` or its preflight of a dataset is refused while a
+    `dataset` deny names one beneath it, since the destroy reaches every
+    descendant. A `homelab_dataset_diff` is also refused while a deny tied to
+    a project (a `project` or `root` deny, or a `path` deny with a `project`)
+    names the node, since a changed path cannot be tied to a project.
+  - `root`: what a `root` allow rule covers for that root.
+  A `homelab_dataset_list` of the whole node that a deny narrows is filtered
+  by mountpoint under a `path` deny as well as by name under a `dataset`
+  deny; on a btrfs node, whose listing cannot be filtered per row, it is
+  refused while a `dataset` deny or a `path` deny with no project names the
+  node; and a `parent` the deny covers is refused. A call addressed by `root`
+  whose project cannot be resolved (in either the root-relative or the
+  absolute form) is refused while the grant has a deny tied to a project (as
+  above) on that node (it fails closed: the deny cannot be judged). The
+  entries a `homelab_file_remove` preflight of a directory names are filtered
+  as a listing's are.
+  Stated limits of a deny:
+  - The ops whose only target is the node (`logs.host_read`, `docker.df`,
+    `docker.image_ls`, `lock.status`, `helper.status`) are refused only by a
+    `node` deny, not by a project, container or path deny. The global ops
+    (the changelog ops, `issue.infra_search`) are refused by no deny: a deny
+    cannot name the global scope, so withhold them by not granting them (list
+    the ops of a `@read` rule instead of the class, or put the class on
+    narrower rules).
+  - The project-level reads (`describe.read`, `service.list`, drift, and the
+    project detail of `homelab_which`) are refused only by a `project` deny,
+    not by a container or path deny inside the project.
+  - A `container` deny does not stop a project-wide compose operation.
+  - An operation on a whole subtree is judged on the one target it names: a
+    `path` deny does not stop the destroy of a dataset mounted above it, or a
+    `homelab_service_remove` of a project that holds the path. Pair the `path`
+    deny with a `dataset` deny, or do not grant the destructive op.
+  - A `path` deny names a path as a string. Another route to the same bytes (a
+    hard link, a second bind mount of the same directory) is not covered.
+  - A dataset listing's `child_count` still counts the descendants a deny
+    hides.
 
 - **Which rule covers which target.** A rule covers a target when it lists
   the operation and its target covers the resolved one, every name compared
@@ -10916,7 +11060,9 @@ run`. A row:
 - `at` is whole seconds. `op` and `target` come from the authorization
   decisions the tool took: the first refused one makes the row a `deny`
   whose `reason` is `forbidden_by_grant:` followed by the real reason (out
-  of scope; no rule lists the op on that node; `not_found: …`,
+  of scope; `denied by deny rule` for a call a deny rule of the grant (or of
+  a restricted client's `principals` entry) refused, which the caller never
+  sees; no rule lists the op on that node; `not_found: …`,
   `unknown_node: …` and the like for a failure concealed from the grant),
   and whose `target` is what the call resolved to, or what it named when
   nothing resolved; a resolved project, container or path target carries

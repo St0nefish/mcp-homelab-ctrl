@@ -318,6 +318,23 @@ fn rule_text(r: &Value) -> String {
     s
 }
 
+/// A grant deny rule: its ops (every op when it names none) on its target.
+fn deny_text(r: &Value) -> String {
+    let Some(m) = r.as_object() else {
+        return shown(r);
+    };
+    let ops = match m.get("ops") {
+        Some(Value::Array(a)) if !a.is_empty() => shown(&Value::Array(a.clone())),
+        _ => "every op".to_string(),
+    };
+    format!(
+        "{ops} on {}",
+        m.get("target")
+            .map(target_text)
+            .unwrap_or_else(|| "?".into())
+    )
+}
+
 /// An approval setting before or after (`null`: the default).
 fn setting(v: Option<&Value>) -> String {
     match v {
@@ -340,6 +357,12 @@ fn rule_change_lines(c: &Value) -> Vec<String> {
     }
     for r in list("removed") {
         out.extend(wrapped("  - ", &rule_text(&r)));
+    }
+    for r in list("deny_added") {
+        out.extend(wrapped("  + deny ", &deny_text(&r)));
+    }
+    for r in list("deny_removed") {
+        out.extend(wrapped("  - deny ", &deny_text(&r)));
     }
     for a in list("approval_changes") {
         out.extend(wrapped(
@@ -779,12 +802,20 @@ fn gist(req: &ApprovalRequest) -> Option<String> {
     }
     if let Some(c) = t.get(RULE_CHANGES) {
         let n = |k: &str| c.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-        parts.push(format!(
+        let mut changes = format!(
             "rule changes: +{} -{} ~{}",
             n("added"),
             n("removed"),
             n("approval_changes") + n("rule_approval_changes") + n("allowance_changes")
-        ));
+        );
+        if n("deny_added") + n("deny_removed") > 0 {
+            changes.push_str(&format!(
+                ", deny +{} -{}",
+                n("deny_added"),
+                n("deny_removed")
+            ));
+        }
+        parts.push(changes);
     } else if req.tool == "homelab_grant_create"
         && let Some(rules) = t
             .get("spec")
@@ -845,10 +876,18 @@ fn grant_create_lines(spec: &Value) -> Option<Vec<String>> {
             ));
         }
     }
+    if let Some(Value::Array(d)) = spec.get("deny")
+        && !d.is_empty()
+    {
+        out.push("Deny rules (refused whatever an allow rule says):".to_string());
+        for r in d {
+            out.extend(wrapped("  - ", &deny_text(r)));
+        }
+    }
     if let Value::Object(m) = spec {
         for (k, v) in m
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "allow" | "approval"))
+            .filter(|(k, _)| !matches!(k.as_str(), "allow" | "approval" | "deny"))
         {
             out.extend(wrapped("  ", &format!("{}: {}", escape_line(k), shown(v))));
         }

@@ -95,6 +95,18 @@ fn names_a_root(rule: &AllowRule) -> bool {
     }
 }
 
+/// [`names_a_root`] for a deny rule: its root could not be resolved for a
+/// client either, so the deny would never match.
+fn deny_names_a_root(rule: &crate::grants::DenyRule) -> bool {
+    match serde_json::to_value(rule) {
+        Ok(v) => {
+            let target = &v["target"];
+            target["type"] == "root" || target.get("root").is_some_and(|r| !r.is_null())
+        }
+        Err(_) => true,
+    }
+}
+
 /// An entry is the word `owner` or a map of `allow` and `admin_tools`. Read
 /// by a visitor rather than an untagged enum, so a bad rule is reported as
 /// itself.
@@ -104,7 +116,7 @@ impl<'de> Visitor<'de> for EntryVisitor {
     type Value = ClientEntry;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("`owner`, or a map with `allow` (and optionally `admin_tools`)")
+        f.write_str("`owner`, or a map with `allow` (and optionally `deny`, `admin_tools`)")
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<ClientEntry, E> {
@@ -120,12 +132,15 @@ impl<'de> Visitor<'de> for EntryVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ClientEntry, A::Error> {
         let mut allow: Option<Vec<AllowRule>> = None;
+        let mut deny: Option<Vec<crate::grants::DenyRule>> = None;
         let mut admin_tools = false;
         let mut admin_tools_seen = false;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "allow" if allow.is_some() => return Err(de::Error::duplicate_field("allow")),
                 "allow" => allow = Some(map.next_value()?),
+                "deny" if deny.is_some() => return Err(de::Error::duplicate_field("deny")),
+                "deny" => deny = Some(map.next_value()?),
                 "admin_tools" if admin_tools_seen => {
                     return Err(de::Error::duplicate_field("admin_tools"));
                 }
@@ -134,18 +149,24 @@ impl<'de> Visitor<'de> for EntryVisitor {
                     admin_tools_seen = true;
                 }
                 other => {
-                    return Err(de::Error::unknown_field(other, &["allow", "admin_tools"]));
+                    return Err(de::Error::unknown_field(
+                        other,
+                        &["allow", "deny", "admin_tools"],
+                    ));
                 }
             }
         }
         let allow = allow.ok_or_else(|| de::Error::missing_field("allow"))?;
-        if allow.iter().any(names_a_root) {
+        let deny = deny.unwrap_or_default();
+        if allow.iter().any(names_a_root) || deny.iter().any(deny_names_a_root) {
             return Err(de::Error::custom(
                 "a rule may not name a `root` (a `root` target, or a project target with a \
                  `root`): root rules are resolved for grants only",
             ));
         }
-        let allow = GrantSpec::new(allow).map_err(|e| de::Error::custom(e.to_string()))?;
+        let allow = GrantSpec::new(allow)
+            .and_then(|s| s.with_deny(deny))
+            .map_err(|e| de::Error::custom(e.to_string()))?;
         Ok(ClientEntry::Restricted {
             allow: Arc::new(allow),
             admin_tools,
@@ -286,6 +307,60 @@ clients:
         ));
         // Exact match only.
         assert_eq!(s.verdict(Some("MCP-HL-CTRL")), Verdict::Unlisted);
+    }
+
+    /// A restricted client may carry an op class and `deny` rules, which its
+    /// calls are judged by as a grant's are; a deny naming a root is refused,
+    /// because a root is resolved for grants only and the deny would never
+    /// match.
+    #[test]
+    fn a_restricted_client_takes_a_class_and_deny_rules() {
+        let s = parse(
+            "
+clients:
+  boss: owner
+  reader:
+    allow:
+      - ops: ['@read']
+        target: {type: node, node: charlie}
+    deny:
+      - target: {type: path, node: charlie, path: /fast/docker/data/courier}
+",
+        )
+        .unwrap();
+        let Verdict::Restricted { allow, .. } = s.verdict(Some("reader")) else {
+            panic!("restricted");
+        };
+        let target = |p: &str| hlctrl_core::op_target::OpTarget::Path {
+            node: "charlie".into(),
+            project: None,
+            path: p.into(),
+            root: None,
+            rel_in_root: None,
+        };
+        assert!(allow.allows("file.read", &target("/fast/docker/apps/a/compose.yaml")));
+        assert!(!allow.allows("file.read", &target("/fast/docker/data/courier/.env")));
+        assert!(!allow.allows("file.edit", &target("/fast/docker/apps/a/compose.yaml")));
+
+        for bad in [
+            "{type: root, node: charlie, root: docker}",
+            "{type: project, node: charlie, project: p, root: docker}",
+            "{type: global}",
+        ] {
+            let e = parse(&format!(
+                "clients:\n  boss: owner\n  c:\n    allow:\n      - ops: ['@read']\n        \
+                 target: {{type: node, node: charlie}}\n    deny:\n      - target: {bad}\n"
+            ))
+            .unwrap_err();
+            assert!(!e.is_empty(), "{bad}");
+        }
+        assert!(
+            parse(
+                "clients:\n  boss: owner\n  c:\n    allow:\n      - ops: ['@read']\n        \
+                 target: {type: node, node: charlie}\n    deny: []\n    deny2: []\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

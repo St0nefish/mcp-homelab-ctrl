@@ -37,7 +37,7 @@ use serde_json::json;
 use crate::error::{HlError, Result, envelope};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
 use crate::files::attrs::AttrRequest;
-use crate::files::list::list_dir;
+use crate::files::list::list_dir_filtered;
 use crate::files::model::{self, EntryKind};
 use crate::files::read::read_file;
 use crate::files::snapshot::{capture_pre_write, no_snapshot_warning};
@@ -511,6 +511,20 @@ pub async fn preflight(
     kind: EntryKind,
     recursive: bool,
 ) -> Result<Preflight> {
+    preflight_filtered(runner, resolved, kind, recursive, &|_, _| true).await
+}
+
+/// [`preflight`] for a caller that may not see every entry: an entry `keep`
+/// (given the entry's absolute path and its path relative to the directory)
+/// refuses is not named in the result, and counts as hidden, so the
+/// directory still reads as not empty.
+pub async fn preflight_filtered(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+    kind: EntryKind,
+    recursive: bool,
+    keep: &(dyn Fn(&str, &str) -> bool + Send + Sync),
+) -> Result<Preflight> {
     let mut pre = Preflight::new(Some(&resolved.node), &resolved.path, kind);
     let st = match stat_of(runner, resolved).await {
         Ok(st) => st,
@@ -564,7 +578,7 @@ pub async fn preflight(
             Err(e) => refused(pre, e),
         };
     }
-    let listed = match list_dir(runner, resolved, None).await {
+    let listed = match list_dir_filtered(runner, resolved, None, keep).await {
         Ok(listed) => listed,
         Err(e) => return refused(pre, e),
     };

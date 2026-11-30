@@ -30,6 +30,20 @@ pub async fn list_dir(
     resolved: &ResolvedFile,
     depth: Option<u32>,
 ) -> Result<ListResult> {
+    list_dir_filtered(runner, resolved, depth, &|_, _| true).await
+}
+
+/// [`list_dir`], showing only the entries `keep` admits. `keep` is given an
+/// entry's absolute path and its path relative to the listed directory; one
+/// it refuses is hidden and counted with the entries the guard hid, never
+/// named. The caller's own scope (a grant's deny rules) is applied here so
+/// that listing a directory above a refused subtree does not show it.
+pub async fn list_dir_filtered(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+    depth: Option<u32>,
+    keep: &(dyn Fn(&str, &str) -> bool + Send + Sync),
+) -> Result<ListResult> {
     let depth = depth
         .unwrap_or(DEFAULT_DEPTH)
         .clamp(ListDepth::MIN, ListDepth::MAX);
@@ -60,7 +74,7 @@ pub async fn list_dir(
             resolved.caller.kind(),
         )
         .is_err();
-        if hidden {
+        if hidden || !keep(&path, &e.rel) {
             hidden_count += 1;
             continue;
         }
@@ -219,6 +233,49 @@ mod tests {
             "{paths:?}"
         );
         assert!(paths[1].ends_with("/ok.yaml"), "{paths:?}");
+    }
+
+    /// An entry the caller's own filter refuses is hidden and counted with
+    /// the guard's, never named; the filter is given the absolute path and the
+    /// path relative to the directory.
+    #[tokio::test]
+    async fn a_caller_filter_hides_and_counts_what_it_refuses() {
+        let h = testing::canned_helper();
+        h.on::<DirList, _>(|_| {
+            Ok(DirListResult {
+                entries: vec![
+                    entry("conf", Kind::Dir, 4096),
+                    entry("conf/a.yml", Kind::File, 5),
+                    entry("keep.yaml", Kind::File, 2),
+                ],
+                hidden: 1,
+                truncated: false,
+            })
+        });
+        let r = testing::resolve_canned(&h, &dir_selector(None), Operation::Enumerate)
+            .await
+            .unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let result = list_dir_filtered(&h, &r, Some(2), &|path, rel| {
+            seen.lock()
+                .unwrap()
+                .push((path.to_string(), rel.to_string()));
+            !rel.starts_with("conf")
+        })
+        .await
+        .expect("list");
+        let paths: Vec<&str> = result.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, [format!("{CANNED_ROOT}/myapp/keep.yaml")]);
+        // The helper's one and the filter's two.
+        assert_eq!(result.hidden_count, 3);
+        assert!(seen.lock().unwrap().contains(&(
+            format!("{CANNED_ROOT}/myapp/conf/a.yml"),
+            "conf/a.yml".into()
+        )));
+        // `list_dir` is the same listing with a filter that keeps everything.
+        let all = list_dir(&h, &r, Some(2)).await.expect("list");
+        assert_eq!(all.entries.len(), 3);
+        assert_eq!(all.hidden_count, 1);
     }
 
     #[tokio::test]

@@ -64,7 +64,7 @@ use hlctrl_core::discovery::{self, NameMatch, StatusScope};
 use hlctrl_core::files::apply::FileEdit;
 use hlctrl_core::files::attrs::AttrRequest;
 use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_file, write_whole};
-use hlctrl_core::files::list::list_dir;
+use hlctrl_core::files::list::list_dir_filtered;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
@@ -579,6 +579,21 @@ impl ListGate {
         &self.principal
     }
 
+    /// Whether a deny rule of the caller's refusing this gate's op is on `node`.
+    fn denies_on_node(&self, node: &str) -> bool {
+        match &self.principal {
+            Principal::Grant(g) => g.spec.denies_on_node(self.op, node),
+            Principal::Operator { .. } => {
+                match principal::client_limit().filter(|_| self.principal.is_oauth_operator()) {
+                    Some(principal::ClientLimit::Rules(rules)) => {
+                        rules.denies_on_node(self.op, node)
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
     fn grant(&self) -> Option<&grants::Grant> {
         match &self.principal {
             Principal::Grant(g) => Some(g),
@@ -649,6 +664,106 @@ pub(crate) fn permits(principal: &Principal, op: &str, target: &OpTarget) -> boo
     }
 }
 
+/// Whether a deny rule of the grant (or of a restricted client's `principals`
+/// rules) refuses `op` on `target`, whatever the allow rules say. Never true
+/// for an unrestricted operator. Where a call is already authorized and only
+/// part of what it returns may be refused (the entries of a listing).
+pub(crate) fn denied_by_rule(principal: &Principal, op: &str, target: &OpTarget) -> bool {
+    match principal {
+        Principal::Grant(g) => g.spec.denies(op, target),
+        Principal::Operator { .. } => {
+            match principal::client_limit().filter(|_| principal.is_oauth_operator()) {
+                Some(principal::ClientLimit::Rules(rules)) => rules.denies(op, target),
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Whether the caller may see an entry of the directory `dir` lists: `path`
+/// is the entry's absolute path, `rel` its path relative to `dir`. A deny rule
+/// that covers it hides it (judged as `op`).
+fn entry_visible(
+    principal: &Principal,
+    op: &str,
+    dir: &Authorized<ResolvedFile>,
+    path: &str,
+    rel: &str,
+) -> bool {
+    let dir_rel = dir.path_ref.as_root().map(|r| r.rel.to_string());
+    let rel_in_root = dir_rel.as_ref().map(|d| match d.as_str() {
+        "" | "." => rel.to_string(),
+        d => format!("{d}/{rel}"),
+    });
+    let entry = |project: Option<String>| OpTarget::Path {
+        node: dir.node.clone(),
+        project,
+        path: path.to_string(),
+        root: dir.path_ref.as_root().map(|r| r.root.to_string()),
+        rel_in_root: rel_in_root.clone(),
+    };
+    let listed_project = dir.project.as_ref().map(|p| p.as_str().to_string());
+    // A directory above the projects (a policy root) lists entries of several
+    // projects, and the listing knows none of them: an entry's project is the
+    // first component below the root, as a root-named project rule reads a
+    // path there ([`grants::Target::covers`]).
+    let by_name = match (&listed_project, &rel_in_root) {
+        (None, Some(rel)) => rel
+            .split('/')
+            .next()
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(|c| entry(Some(c.to_string()))),
+        _ => None,
+    };
+    !denied_by_rule(principal, op, &entry(listed_project))
+        && !by_name
+            .as_ref()
+            .is_some_and(|t| denied_by_rule(principal, op, t))
+}
+
+/// Whether a deny rule of the caller's refusing `op` on `node` names a project
+/// or a policy root (a grant's, or a restricted client's): what a call that
+/// can name only a path cannot judge, and is refused for rather than guessed.
+fn project_scope_denied(principal: &Principal, op: &str, node: &str) -> bool {
+    match principal {
+        Principal::Grant(g) => g.spec.denies_project_scope_on_node(op, node),
+        Principal::Operator { .. } => {
+            match principal::client_limit().filter(|_| principal.is_oauth_operator()) {
+                Some(principal::ClientLimit::Rules(rules)) => {
+                    rules.denies_project_scope_on_node(op, node)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Why [`permits`] refused `op` on `target`, for the audit row: a deny rule
+/// of the grant (or of a restricted client's `principals` rules) covers it,
+/// or no allow rule does. The caller is told neither: both are the uniform
+/// `forbidden_by_grant`.
+pub(crate) fn refusal_reason(principal: &Principal, op: &str, target: &OpTarget) -> &'static str {
+    // A deny that covers the target is the reason when an allow rule would
+    // have admitted it; a target no allow rule covers is out of scope either
+    // way.
+    let denied = match principal {
+        Principal::Grant(g) => g.spec.decide(op, target) == grants::Decision::Denied,
+        Principal::Operator { .. } => {
+            match principal::client_limit().filter(|_| principal.is_oauth_operator()) {
+                Some(principal::ClientLimit::Rules(rules)) => {
+                    rules.decide(op, target) == grants::Decision::Denied
+                }
+                _ => false,
+            }
+        }
+    };
+    if denied {
+        "denied by deny rule"
+    } else {
+        "out of scope"
+    }
+}
+
 /// The error code of an [`HlError`], for the audit reason of a concealed
 /// failure.
 fn code_of(e: &HlError) -> String {
@@ -693,7 +808,7 @@ impl HomelabServer {
                 }
                 None => json!(out),
             };
-            return Err(self.refuse(op, concerned, "out of scope"));
+            return Err(self.refuse(op, concerned, refusal_reason(principal, op, out)));
         }
         let concerned = subject.audit().unwrap_or_else(|| match targets.as_slice() {
             [one] => json!(one),
@@ -2145,6 +2260,7 @@ impl HomelabServer {
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
             let auth = self.authorize(principal, op, resolved)?;
+            self.deny_gate(principal, op, &auth.subject)?;
             self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
         }
@@ -2152,6 +2268,60 @@ impl HomelabServer {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
         }
         Ok((inv, targets))
+    }
+
+    /// Whether a deny rule of `principal`'s refuses `op` on the path `path`
+    /// of `node` as the caller spelled it: for the ops that take a raw path
+    /// and are authorized on the node (`node.dataset_for_path`, `service.which`
+    /// with a path), where no resolved path target exists to be judged.
+    ///
+    /// The path is normalized first (`//`, `/./` and a trailing `/` collapse),
+    /// as the call itself will read it: a deny on `/a/b` must refuse
+    /// `/a//b`, which the node resolves to the same path. A path that does not
+    /// normalize (relative, or holding `..`) is matched as written; the call
+    /// refuses such input itself.
+    fn path_denied(&self, principal: &Principal, op: &str, node: &str, path: &str) -> bool {
+        let spelled = hlctrl_core::fs::path::NormPath::parse(path)
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| path.to_string());
+        denied_by_rule(
+            principal,
+            op,
+            &OpTarget::Path {
+                node: node.to_string(),
+                project: None,
+                path: spelled,
+                root: None,
+                rel_in_root: None,
+            },
+        )
+    }
+
+    /// A root-addressed path whose enclosing project the node could not say
+    /// (`ResolvedFile::project_unknown`), or that several projects claim
+    /// equally (`ResolvedFile::project_claimants`), is a path in an unknown
+    /// project. A deny rule naming a project or a policy root on its node
+    /// might cover it, and a deny must not be missed for want of an answer, so
+    /// such a path is refused (the uniform `forbidden_by_grant`) while any
+    /// such deny refuses `op` on the node. Only a grant or restricted client is
+    /// held to it; a path with a resolved project, or in none, is decided by
+    /// [`permits`] as usual.
+    fn deny_gate(
+        &self,
+        principal: &Principal,
+        op: &str,
+        target: &ResolvedFile,
+    ) -> Result<(), HlError> {
+        let uncertain = target.project.is_none()
+            && (target.project_unknown.is_some() || !target.project_claimants.is_empty());
+        if uncertain && project_scope_denied(principal, op, &target.node) {
+            return Err(self.refuse(
+                op,
+                json!({"type": "path", "node": target.node, "path": target.path}),
+                "denied by deny rule: the path's project is unknown",
+            ));
+        }
+        Ok(())
     }
 
     /// [`Self::file_targets`] for absolute paths on `node`, the operator's
@@ -2193,6 +2363,7 @@ impl HomelabServer {
             )
             .await;
             let auth = self.authorize(principal, op, resolved?)?;
+            self.deny_gate(principal, op, &auth.subject)?;
             self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
         }
@@ -3201,13 +3372,20 @@ impl HomelabServer {
 
     // ---- files -------------------------------------------------------------
 
+    /// List the authorized directory (`file.list`). The directory itself was
+    /// authorized as one path; an entry up to the listing depth below it is
+    /// shown unless one of the `principal`'s deny rules covers it, so that
+    /// listing a directory above a refused subtree neither names nor sizes
+    /// what is inside it. A refused entry is counted among the hidden ones.
     pub(crate) async fn list_dir_of(
         &self,
+        principal: &Principal,
         auth: &Authorized<ResolvedFile>,
         depth: Option<u32>,
     ) -> Result<hlctrl_core::files::model::ListResult, HlError> {
         auth.require("file.list")?;
-        list_dir(self.runner.as_ref(), auth, depth).await
+        let keep = |path: &str, rel: &str| entry_visible(principal, "file.list", auth, path, rel);
+        list_dir_filtered(self.runner.as_ref(), auth, depth, &keep).await
     }
 
     pub(crate) async fn read_file_of(
@@ -3322,13 +3500,21 @@ impl HomelabServer {
     /// a tenant may not list — stays the admin's.
     pub(crate) async fn preflight_removal_of(
         &self,
+        principal: &Principal,
         auth: &Authorized<ResolvedFile>,
         op: &str,
         kind: hlctrl_core::files::model::EntryKind,
         recursive: bool,
     ) -> Result<file_remove::Preflight, HlError> {
         auth.require(op)?;
-        file_remove::preflight(self.runner.as_ref(), auth, kind, recursive).await
+        // The entries it names are the directory's own: one a deny rule
+        // covers is counted, not named, as in a listing: judged as the
+        // preflight's op and as `file.list`, which a deny on `@read` names.
+        let keep = |path: &str, rel: &str| {
+            entry_visible(principal, op, auth, path, rel)
+                && entry_visible(principal, "file.list", auth, path, rel)
+        };
+        file_remove::preflight_filtered(self.runner.as_ref(), auth, kind, recursive, &keep).await
     }
 
     pub(crate) async fn remove_dir_tree_of(
@@ -3656,6 +3842,38 @@ impl HomelabServer {
 
     // ---- datasets ----------------------------------------------------------
 
+    /// A recursive destroy of the authorized dataset (and its preflight)
+    /// reaches every descendant, which the dataset's own authorization does
+    /// not judge: it is refused while a `dataset` deny of the caller's names
+    /// one beneath it. Only the call's `principal` is held to it.
+    pub(crate) fn destroy_reach_gate(
+        &self,
+        principal: &Principal,
+        op: &str,
+        auth: &Authorized<ZfsDataset>,
+    ) -> Result<(), HlError> {
+        let name = auth.name.to_string();
+        let beneath = match principal {
+            Principal::Grant(g) => g.spec.denies_dataset_beneath(op, &auth.node, &name),
+            Principal::Operator { .. } => {
+                match principal::client_limit().filter(|_| principal.is_oauth_operator()) {
+                    Some(principal::ClientLimit::Rules(rules)) => {
+                        rules.denies_dataset_beneath(op, &auth.node, &name)
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if beneath {
+            return Err(self.refuse(
+                op,
+                json!({"type": "dataset", "node": auth.node, "dataset": name}),
+                "denied by deny rule: a dataset beneath it is denied",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn dataset_preflight_of(
         &self,
         auth: &Authorized<ZfsDataset>,
@@ -3685,13 +3903,46 @@ impl HomelabServer {
     /// What changed in the authorized dataset between two of its snapshots.
     /// The request's snapshots are resolved against that dataset's own
     /// listing, so a grant scoped to the dataset reads nothing outside it.
+    /// A diff names the absolute paths that changed inside the dataset, which
+    /// the dataset's authorization does not judge: an entry a deny rule
+    /// covers by path is dropped and counted in `hidden`, as a file listing
+    /// does. A project or root deny cannot be judged from a path string, so
+    /// while one names the node the diff is refused (fail closed).
     pub(crate) async fn dataset_diff_of(
         &self,
+        principal: &Principal,
         auth: &Authorized<ZfsDataset>,
         req: &hlctrl_core::fs::dataset_diff::DiffRequest,
     ) -> Result<hlctrl_core::fs::dataset_diff::DatasetDiff, HlError> {
-        auth.require("dataset.diff")?;
-        auth.mgr.dataset_diff(&auth.name, req).await
+        const OP: &str = "dataset.diff";
+        auth.require(OP)?;
+        let node = auth.node.clone();
+        if project_scope_denied(principal, OP, &node) {
+            return Err(self.refuse(
+                OP,
+                json!({"type": "node", "node": node}),
+                "denied by deny rule",
+            ));
+        }
+        let mut diff = auth.mgr.dataset_diff(&auth.name, req).await?;
+        let denied = |path: &str| {
+            denied_by_rule(
+                principal,
+                OP,
+                &OpTarget::Path {
+                    node: node.clone(),
+                    project: None,
+                    path: path.to_string(),
+                    root: None,
+                    rel_in_root: None,
+                },
+            )
+        };
+        let before = diff.entries.len();
+        diff.entries
+            .retain(|e| !denied(&e.path) && !e.new_path.as_deref().is_some_and(&denied));
+        diff.hidden += (before - diff.entries.len()) as u64;
+        Ok(diff)
     }
 
     pub(crate) async fn dataset_destroy_of(
@@ -3970,12 +4221,22 @@ impl HomelabServer {
     /// `path`, judged as the principal's role would read the path.
     pub(crate) async fn dataset_for_path_on(
         &self,
+        principal: &Principal,
         auth: &Authorized<Node>,
         path: &str,
     ) -> Result<hlctrl_core::fs::dataset_owner::DatasetOwner, HlError> {
         auth.require("node.dataset_for_path")?;
+        // The call is authorized on the node, not on the path; a deny rule on
+        // a path still refuses naming it.
+        if self.path_denied(principal, auth.op(), &auth.0, path) {
+            return Err(self.refuse(
+                auth.op(),
+                json!({"type": "path", "node": auth.0, "path": path}),
+                "denied by deny rule",
+            ));
+        }
         let inv = self.load_inventory().await?;
-        hlctrl_core::fs::dataset_owner::dataset_for_path(
+        let owner = hlctrl_core::fs::dataset_owner::dataset_for_path(
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
@@ -3983,7 +4244,20 @@ impl HomelabServer {
             &auth.0,
             path,
         )
-        .await
+        .await?;
+        // The answer names the owning dataset: one a deny rule covers is
+        // refused, as the other dataset reads refuse it (and the refusal does
+        // not name the dataset).
+        if let Some(dataset) = owner.dataset.as_deref()
+            && denied_by_rule(principal, auth.op(), &dataset_of(&auth.0, dataset))
+        {
+            return Err(self.refuse(
+                auth.op(),
+                json!({"type": "path", "node": auth.0, "path": path}),
+                "denied by deny rule",
+            ));
+        }
+        Ok(owner)
     }
 
     pub(crate) async fn docker_df_on(
@@ -4795,6 +5069,11 @@ impl HomelabServer {
         // project" for a path the grant may own.
         let mut unreachable = Vec::new();
         for n in names {
+            // A path a deny rule covers is not classified: what project it
+            // is in, or none, would say what is there.
+            if self.path_denied(principal, gate.op, &n, path) {
+                return Err(self.refuse(gate.op, named, "denied by deny rule"));
+            }
             let projects = match gate.grant() {
                 None => None,
                 Some(_) => Some(
@@ -5174,7 +5453,30 @@ impl HomelabServer {
             ));
         }
         let cap = scope.max_rows();
-        let list_scope = if node_wide {
+        // A deny rule on this node means some row of a node-wide listing may
+        // be refused: the rows are filtered (and capped after it), though the
+        // listing keeps the shape of a node-wide one.
+        let denies = node_wide && gate.denies_on_node(&target_node);
+        // A `parent` a deny refuses is refused like any dataset out of scope,
+        // not answered with an empty listing that a missing parent would not
+        // get.
+        if denies
+            && let Some(parent) = scope.parent()
+            && denied_by_rule(
+                principal,
+                op,
+                &dataset_of(&target_node, &parent.to_string()),
+            )
+        {
+            return Err(self.refuse(
+                op,
+                json!({"type": "dataset", "node": target_node, "dataset": parent.to_string()}),
+                "denied by deny rule",
+            ));
+        }
+        let list_scope = if node_wide && denies {
+            scope.clone().with_max_rows(report::FILTER_SCAN_ROWS)
+        } else if node_wide {
             scope.clone()
         } else {
             // Read deep and wide enough to reach the covered datasets, then
@@ -5195,7 +5497,28 @@ impl HomelabServer {
         // by the prefixes. A row of another pool than `pool` (dropped below)
         // is neither kept nor counted.
         let by_prefix_depth = scope.parent().is_none() && !scope.recursive();
-        let keep = |name: &str| {
+        // A deny rule on a path refuses a dataset mounted at or beneath it,
+        // whatever the dataset's name.
+        let mount_denied = |mount: Option<&str>| {
+            mount.is_some_and(|m| {
+                denied_by_rule(
+                    principal,
+                    op,
+                    &OpTarget::Mountpoint {
+                        node: target_node.clone(),
+                        path: m.to_string(),
+                    },
+                )
+            })
+        };
+        let keep = |name: &str, mount: Option<&str>| {
+            if mount_denied(mount) {
+                return false;
+            }
+            if node_wide {
+                // Only a deny rule narrows a listing of the whole node.
+                return gate.keep(&dataset_of(&target_node, name));
+            }
             if pool.is_some_and(|pool| name.split('/').next() != Some(pool)) {
                 return false;
             }
@@ -5204,7 +5527,7 @@ impl HomelabServer {
                 _ => gate.keep(&dataset_of(&target_node, name)),
             }
         };
-        let filter = (!node_wide).then_some(report::RowFilter { keep: &keep, cap });
+        let filter = (!node_wide || denies).then_some(report::RowFilter { keep: &keep, cap });
         let report = report::build_storage_report_filtered(
             std::sync::Arc::clone(&self.runner),
             &inv,
@@ -5226,6 +5549,17 @@ impl HomelabServer {
         // a single targeted node it is this call's error.
         if let report::NodeVolumesResult::Error { message } = &volume.result {
             return Err(HlError::Fs(message.clone()));
+        }
+
+        // A btrfs listing has no per-row filter, so a node rule with a deny
+        // rule on the node cannot be answered without listing what the deny
+        // names: refused.
+        if denies && matches!(volume.result, report::NodeVolumesResult::Btrfs { .. }) {
+            return Err(self.refuse(
+                op,
+                json!({"type": "node", "node": target_node}),
+                "a deny rule on a btrfs node: its listing cannot be filtered",
+            ));
         }
 
         // A pool the node does not list is concealed from a grant like any
