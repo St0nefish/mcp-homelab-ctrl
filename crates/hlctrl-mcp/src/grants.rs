@@ -71,6 +71,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::ops::OpClass;
 use crate::store::{Store, StoreError};
 
 /// Prefix of every grant token.
@@ -190,7 +191,8 @@ pub enum InvalidGrant {
     )]
     ProposeNotProposable { index: Option<usize>, key: String },
     #[error(
-        "the patch changes nothing: give add_rules, remove_rules, set_approval or remove_approval"
+        "the patch changes nothing: give add_rules, remove_rules, add_deny, remove_deny, \
+         set_approval or remove_approval"
     )]
     PatchEmpty,
     #[error("patch add_rules[{index}] lists no ops")]
@@ -201,6 +203,34 @@ pub enum InvalidGrant {
     PatchApprovalNotFound { tool: String },
     #[error("patch both sets and removes the approval of {tool:?}")]
     PatchApprovalConflict { tool: String },
+    /// An `@name` that names no op class ([`crate::ops::OpClass`]).
+    #[error(
+        "op class {class:?} does not exist; the classes are {}",
+        op_class_names()
+    )]
+    UnknownOpClass { class: String },
+    /// A class on a rule none of whose members can take effect on the rule's
+    /// target: the rule would never let anything through.
+    #[error(
+        "allow rule {index} lists op class {class}, but no op of the class can act on a \
+         {rule_kind} target"
+    )]
+    ClassCoversNothing {
+        index: usize,
+        class: String,
+        rule_kind: &'static str,
+    },
+    /// A deny rule on the `global` target, which no resolved target the
+    /// grant could be denied on is (a global call names nothing to exclude).
+    #[error(
+        "deny rule {index} has a global target; a deny excludes a node, project, container, path, dataset or root"
+    )]
+    DenyTargetGlobal { index: usize },
+    /// A deny rule listing an op no tool performs.
+    #[error("deny rule {index} lists op {op:?}, which no tool performs")]
+    DenyUnknownOp { index: usize, op: String },
+    #[error("patch remove_deny[{index}] matches no deny rule's target")]
+    PatchDenyNotFound { index: usize },
     #[error(
         "allow rule {index} carries a compose allowance on a {rule_kind} target; only a \
          project, root, container or node rule may"
@@ -251,6 +281,11 @@ impl InvalidGrant {
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
             InvalidGrant::PatchApprovalNotFound { .. } => "patch_approval_not_found",
             InvalidGrant::PatchApprovalConflict { .. } => "patch_approval_conflict",
+            InvalidGrant::UnknownOpClass { .. } => "unknown_op_class",
+            InvalidGrant::ClassCoversNothing { .. } => "class_covers_nothing",
+            InvalidGrant::DenyTargetGlobal { .. } => "deny_target_global",
+            InvalidGrant::DenyUnknownOp { .. } => "deny_unknown_op",
+            InvalidGrant::PatchDenyNotFound { .. } => "patch_deny_not_found",
             InvalidGrant::AllowanceTargetMismatch { .. } => "allowance_target_mismatch",
             InvalidGrant::AllowanceServicesOnContainer { .. } => "allowance_services_on_container",
             InvalidGrant::AllowanceEmpty { .. } => "allowance_empty",
@@ -269,6 +304,7 @@ impl InvalidGrant {
                 | InvalidGrant::PatchRuleNotFound { .. }
                 | InvalidGrant::PatchApprovalNotFound { .. }
                 | InvalidGrant::PatchApprovalConflict { .. }
+                | InvalidGrant::PatchDenyNotFound { .. }
         )
     }
 
@@ -284,6 +320,10 @@ impl InvalidGrant {
             | InvalidGrant::RuleApprovalNotInRule { index, .. }
             | InvalidGrant::PatchRuleNoOps { index }
             | InvalidGrant::PatchRuleNotFound { index }
+            | InvalidGrant::ClassCoversNothing { index, .. }
+            | InvalidGrant::DenyTargetGlobal { index }
+            | InvalidGrant::DenyUnknownOp { index, .. }
+            | InvalidGrant::PatchDenyNotFound { index }
             | InvalidGrant::AllowanceTargetMismatch { index, .. }
             | InvalidGrant::AllowanceServicesOnContainer { index }
             | InvalidGrant::AllowanceEmpty { index }
@@ -321,6 +361,11 @@ pub const REFUSAL_CODES: &[&str] = &[
     "patch_rule_not_found",
     "patch_approval_not_found",
     "patch_approval_conflict",
+    "unknown_op_class",
+    "class_covers_nothing",
+    "deny_target_global",
+    "deny_unknown_op",
+    "patch_deny_not_found",
     "allowance_target_mismatch",
     "allowance_services_on_container",
     "allowance_empty",
@@ -572,6 +617,92 @@ impl fmt::Display for OpKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// What an `ops` entry of a rule names: one op ([`OpKey`]) or a class of ops
+/// (`@read`, [`OpClass`]). A class is resolved when a call is checked
+/// ([`OpSel::matches`]), so an op added to it reaches every grant listing it;
+/// it can reach only ops a grant may carry ([`OpClass::contains`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum OpSel {
+    Op(OpKey),
+    Class(OpClass),
+}
+
+impl OpSel {
+    /// An op key, or a class spelled `@name`. A name that starts with `@`
+    /// and is no class is [`InvalidGrant::UnknownOpClass`]; wildcards are
+    /// refused as for an op.
+    pub fn parse(value: &str) -> Result<Self, InvalidGrant> {
+        reject_wildcards("op", value)?;
+        if value.starts_with('@') {
+            return OpClass::parse(value).map(OpSel::Class).ok_or_else(|| {
+                InvalidGrant::UnknownOpClass {
+                    class: value.to_string(),
+                }
+            });
+        }
+        OpKey::parse(value).map(OpSel::Op)
+    }
+
+    /// The spelling in a spec: the op key or `@class`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            OpSel::Op(k) => k.as_str(),
+            OpSel::Class(c) => c.name(),
+        }
+    }
+
+    /// Whether this names `op`: the key itself, or a class containing it now.
+    pub fn matches(&self, op: &str) -> bool {
+        match self {
+            OpSel::Op(k) => k.as_str() == op,
+            OpSel::Class(c) => c.contains(op),
+        }
+    }
+
+    /// The ops this names now: the key, or the class's members.
+    pub fn op_names(&self) -> Vec<&str> {
+        match self {
+            OpSel::Op(k) => vec![k.as_str()],
+            OpSel::Class(c) => c.members().collect(),
+        }
+    }
+}
+
+impl TryFrom<String> for OpSel {
+    type Error = InvalidGrant;
+    fn try_from(value: String) -> Result<Self, InvalidGrant> {
+        Self::parse(&value)
+    }
+}
+
+impl From<OpSel> for String {
+    fn from(v: OpSel) -> String {
+        v.as_str().to_string()
+    }
+}
+
+impl From<OpKey> for OpSel {
+    fn from(k: OpKey) -> Self {
+        OpSel::Op(k)
+    }
+}
+
+impl fmt::Display for OpSel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The classes a spec may name, for a message.
+fn op_class_names() -> String {
+    OpClass::ALL
+        .iter()
+        .map(|c| c.name())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// An absolute path in normal form: starts with `/`, no empty, `.` or `..`
@@ -881,7 +1012,7 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawRule")]
 pub struct AllowRule {
-    pub ops: Vec<OpKey>,
+    pub ops: Vec<OpSel>,
     pub target: Target,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub approval: BTreeMap<String, Approval>,
@@ -893,7 +1024,7 @@ pub struct AllowRule {
 
 impl AllowRule {
     /// A rule of `ops` on `target`, with nothing else set.
-    pub fn new(ops: Vec<OpKey>, target: Target) -> Self {
+    pub fn new(ops: Vec<OpSel>, target: Target) -> Self {
         Self {
             ops,
             target,
@@ -903,16 +1034,43 @@ impl AllowRule {
         }
     }
 
-    /// Whether at least one of the rule's ops takes effect on its target
-    /// ([`takes_effect`]): a stored node rule whose every op refuses one
-    /// authorizes nothing, and allows nothing either.
+    /// Whether at least one of the rule's ops (a class's current members
+    /// included) takes effect on its target ([`takes_effect`]): a stored node
+    /// rule whose every op refuses one authorizes nothing, and allows
+    /// nothing either.
     pub fn takes_effect_somewhere(&self) -> bool {
-        self.ops.iter().any(|o| takes_effect(self, o.as_str()))
+        self.ops
+            .iter()
+            .any(|o| o.op_names().into_iter().any(|op| takes_effect(self, op)))
     }
 
     /// Whether the rule lists an op that runs a command in a container.
     pub fn lists_exec(&self) -> bool {
-        self.ops.iter().any(|o| EXEC_OPS.contains(&o.as_str()))
+        self.ops
+            .iter()
+            .any(|o| EXEC_OPS.iter().any(|exec| o.matches(exec)))
+    }
+}
+
+/// One deny rule: these ops (every op, when `ops` is empty) are refused on
+/// this target, whatever an allow rule says. A deny is evaluated after the
+/// allow rules and always wins ([`GrantSpec::decide`]). The target may be a
+/// node, project, root, container, path or dataset; `global` is refused
+/// ([`InvalidGrant::DenyTargetGlobal`]). Not written when the spec has none,
+/// so a spec without one keeps its text and `spec_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenyRule {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<OpSel>,
+    pub target: Target,
+}
+
+impl DenyRule {
+    /// Whether the rule refuses `op`: it lists it (a class by membership),
+    /// or lists no op, which refuses every op.
+    pub fn matches_op(&self, op: &str) -> bool {
+        self.ops.is_empty() || self.ops.iter().any(|o| o.matches(op))
     }
 }
 
@@ -933,7 +1091,7 @@ pub const EXEC_OPS: &[&str] = &[
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRule {
-    ops: Vec<OpKey>,
+    ops: Vec<OpSel>,
     target: serde_json::Value,
     #[serde(default)]
     approval: BTreeMap<String, Approval>,
@@ -1018,6 +1176,11 @@ pub struct GrantSpec {
     /// Per-tool approval overrides; keys are tools this grant can call.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     approval: BTreeMap<String, Approval>,
+    /// Deny rules, evaluated after the allow rules; a deny always wins.
+    /// Declared last and not written when empty, so a spec without one
+    /// keeps its stored text and `spec_hash`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deny: Vec<DenyRule>,
 }
 
 #[derive(Deserialize)]
@@ -1026,12 +1189,16 @@ struct RawSpec {
     allow: Vec<AllowRule>,
     #[serde(default)]
     approval: BTreeMap<String, Approval>,
+    #[serde(default)]
+    deny: Vec<DenyRule>,
 }
 
 impl TryFrom<RawSpec> for GrantSpec {
     type Error = InvalidGrant;
     fn try_from(raw: RawSpec) -> Result<Self, InvalidGrant> {
-        Self::new(raw.allow)?.with_approval(raw.approval)
+        Self::new(raw.allow)?
+            .with_approval(raw.approval)?
+            .with_deny(raw.deny)
     }
 }
 
@@ -1154,6 +1321,7 @@ impl GrantSpec {
         let raw = stored_spec(text).map_err(CorruptGrant::Spec)?;
         Self::checked(raw.allow, Check::Stored)
             .and_then(|s| s.approval_checked(raw.approval, Check::Stored))
+            .and_then(|s| s.deny_checked(raw.deny, Check::Stored))
             .map_err(CorruptGrant::Rules)
     }
 
@@ -1177,8 +1345,8 @@ impl GrantSpec {
             return Err(InvalidGrant::NoOps { index });
         }
         for (index, rule) in allow.iter().enumerate() {
-            for op in &rule.ops {
-                check_rule_op(index, &rule.target, op.as_str(), check)?;
+            for sel in &rule.ops {
+                check_rule_sel(index, &rule.target, sel, check)?;
             }
             // A stored rule keeps a key it could no longer be written with,
             // so a grant stored with one still loads; it resolves nothing.
@@ -1190,7 +1358,40 @@ impl GrantSpec {
         Ok(Self {
             allow,
             approval: BTreeMap::new(),
+            deny: Vec::new(),
         })
+    }
+
+    /// Set the deny rules. Each op a deny lists must be performed by some
+    /// tool ([`InvalidGrant::DenyUnknownOp`]) or be a class, and no deny may
+    /// have a `global` target ([`InvalidGrant::DenyTargetGlobal`]). A deny
+    /// may name a node, project, path or anything else that does not exist
+    /// (yet): it only ever narrows. A stored spec keeps what it holds
+    /// ([`Check::Stored`]).
+    pub fn with_deny(self, deny: Vec<DenyRule>) -> Result<Self, InvalidGrant> {
+        self.deny_checked(deny, Check::New)
+    }
+
+    fn deny_checked(mut self, deny: Vec<DenyRule>, check: Check) -> Result<Self, InvalidGrant> {
+        if check == Check::New {
+            for (index, rule) in deny.iter().enumerate() {
+                if matches!(rule.target, Target::Global {}) {
+                    return Err(InvalidGrant::DenyTargetGlobal { index });
+                }
+                for sel in &rule.ops {
+                    if let OpSel::Op(k) = sel
+                        && crate::ops::for_op(k.as_str()).is_none()
+                    {
+                        return Err(InvalidGrant::DenyUnknownOp {
+                            index,
+                            op: k.as_str().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        self.deny = deny;
+        Ok(self)
     }
 
     /// Set the per-tool approval overrides. Every key must name a tool of
@@ -1219,8 +1420,11 @@ impl GrantSpec {
             }
             let named = check == Check::Stored
                 && self.allow.iter().any(|r| {
-                    crate::ops::for_tool(tool)
-                        .is_some_and(|e| r.ops.iter().any(|o| e.ops.contains(&o.as_str())))
+                    crate::ops::for_tool(tool).is_some_and(|e| {
+                        r.ops
+                            .iter()
+                            .any(|o| o.op_names().iter().any(|n| e.ops.contains(n)))
+                    })
                 });
             if !crate::ops::grant_sees(tool, &self) && !named {
                 return Err(InvalidGrant::ApprovalForHiddenTool { tool: tool.clone() });
@@ -1252,7 +1456,9 @@ impl GrantSpec {
     /// refused it kept apart ([`SpecRefusal`]).
     pub fn parse(value: serde_json::Value) -> Result<Self, SpecRefusal> {
         let raw: RawSpec = serde_json::from_value(value)?;
-        Ok(Self::new(raw.allow)?.with_approval(raw.approval)?)
+        Ok(Self::new(raw.allow)?
+            .with_approval(raw.approval)?
+            .with_deny(raw.deny)?)
     }
 
     /// This spec with `patch` applied, checked as a new spec
@@ -1277,11 +1483,28 @@ impl GrantSpec {
     ///    ([`InvalidGrant::PatchApprovalConflict`]), and removing an
     ///    override the spec does not set is refused
     ///    ([`InvalidGrant::PatchApprovalNotFound`]).
+    /// 4. `remove_deny`: every deny rule whose target equals the given one
+    ///    is removed; a target matching none is refused
+    ///    ([`InvalidGrant::PatchDenyNotFound`]). Then `add_deny` appends
+    ///    each rule not already present.
     ///
     /// An empty patch is refused ([`InvalidGrant::PatchEmpty`]).
     pub fn patched(&self, patch: GrantPatch) -> Result<Self, InvalidGrant> {
         if patch.is_empty() {
             return Err(InvalidGrant::PatchEmpty);
+        }
+        let mut deny = self.deny.clone();
+        for (index, target) in patch.remove_deny.iter().enumerate() {
+            let before = deny.len();
+            deny.retain(|d| d.target != *target);
+            if deny.len() == before {
+                return Err(InvalidGrant::PatchDenyNotFound { index });
+            }
+        }
+        for rule in patch.add_deny {
+            if !deny.contains(&rule) {
+                deny.push(rule);
+            }
         }
         let mut allow = self.allow.clone();
         for (index, target) in patch.remove_rules.iter().enumerate() {
@@ -1313,7 +1536,7 @@ impl GrantSpec {
                     };
                 }
                 _ => {
-                    let mut ops: Vec<OpKey> = Vec::with_capacity(rule.ops.len());
+                    let mut ops: Vec<OpSel> = Vec::with_capacity(rule.ops.len());
                     for op in rule.ops {
                         if !ops.contains(&op) {
                             ops.push(op);
@@ -1341,7 +1564,7 @@ impl GrantSpec {
             }
         }
         approval.extend(patch.set_approval);
-        Self::new(allow)?.with_approval(approval)
+        Self::new(allow)?.with_approval(approval)?.with_deny(deny)
     }
 
     /// [`spec_sha256`] of this spec's canonical JSON: the `spec_hash` a
@@ -1352,6 +1575,54 @@ impl GrantSpec {
 
     pub fn rules(&self) -> &[AllowRule] {
         &self.allow
+    }
+
+    /// What the spec allows and refuses now, with every class expanded to
+    /// its current members: for each allow rule the ops that take effect on
+    /// its target, and for each deny rule its ops (`null` for every op) and
+    /// target. A class is resolved at each call, so this is the answer at the
+    /// time it is asked; it changes when an op joins a class.
+    pub fn effective(&self) -> serde_json::Value {
+        let allow: Vec<serde_json::Value> = self
+            .allow
+            .iter()
+            .map(|r| {
+                let mut ops: Vec<&str> = Vec::new();
+                for sel in &r.ops {
+                    for op in sel.op_names() {
+                        let acts = match sel {
+                            OpSel::Op(_) => true,
+                            // A class's member the target cannot act on is not
+                            // among the rule's ops.
+                            OpSel::Class(_) => check_rule_op(0, &r.target, op, Check::New).is_ok(),
+                        };
+                        if acts && takes_effect(r, op) && !ops.contains(&op) {
+                            ops.push(op);
+                        }
+                    }
+                }
+                serde_json::json!({"ops": ops, "target": r.target})
+            })
+            .collect();
+        let deny: Vec<serde_json::Value> = self
+            .deny
+            .iter()
+            .map(|d| {
+                let ops: Option<Vec<&str>> = (!d.ops.is_empty()).then(|| {
+                    let mut ops: Vec<&str> = Vec::new();
+                    for sel in &d.ops {
+                        for op in sel.op_names() {
+                            if !ops.contains(&op) {
+                                ops.push(op);
+                            }
+                        }
+                    }
+                    ops
+                });
+                serde_json::json!({"ops": ops, "target": d.target})
+            })
+            .collect();
+        serde_json::json!({"allow": allow, "deny": deny})
     }
 
     /// The approval override for `tool`, if the spec sets one.
@@ -1445,10 +1716,85 @@ impl GrantSpec {
         self.rules_for(op).next().is_some()
     }
 
-    /// Whether some rule allows `op` on the resolved `target`; see
-    /// [`Target::covers`].
+    /// Whether some rule allows `op` on the resolved `target` and no deny
+    /// rule refuses it ([`Self::decide`]); see [`Target::covers`].
     pub fn allows(&self, op: &str, target: &OpTarget) -> bool {
-        self.rules_for(op).any(|r| r.target.covers(target))
+        self.decide(op, target) == Decision::Allowed
+    }
+
+    /// What the spec decides for `op` on the resolved `target`: no allow
+    /// rule covers it ([`Decision::NoRule`]); one does and a deny rule
+    /// covers it too ([`Decision::Denied`], deny always wins); or one does
+    /// and none denies ([`Decision::Allowed`]). A class in either kind of
+    /// rule is resolved here, at check time.
+    pub fn decide(&self, op: &str, target: &OpTarget) -> Decision {
+        if !self.rules_for(op).any(|r| r.target.covers(target)) {
+            Decision::NoRule
+        } else if self.denies(op, target) {
+            Decision::Denied
+        } else {
+            Decision::Allowed
+        }
+    }
+
+    /// Whether some deny rule refuses `op` on `target`, whatever the allow
+    /// rules say.
+    pub fn denies(&self, op: &str, target: &OpTarget) -> bool {
+        self.deny
+            .iter()
+            .any(|d| d.matches_op(op) && d.target.covers(target))
+    }
+
+    /// Whether some deny rule refusing `op` is on `node`, whatever its
+    /// target: where a listing cannot take a rule on the whole node as
+    /// covering every row of it.
+    pub fn denies_on_node(&self, op: &str, node: &str) -> bool {
+        self.deny.iter().any(|d| {
+            d.matches_op(op)
+                && d.target.node() == Some(node)
+                // Only these can cover a dataset row (by name, or by where it
+                // is mounted); a project's or a container's deny cannot.
+                && matches!(
+                    d.target,
+                    Target::Dataset { .. } | Target::Path { project: None, .. }
+                )
+        })
+    }
+
+    /// Whether some `dataset` deny refusing `op` is on `node` and names a
+    /// strict descendant of `dataset`: an op that acts on the whole hierarchy
+    /// (a recursive destroy) would reach it though the call names only the
+    /// ancestor, so the call is refused rather than let through.
+    pub fn denies_dataset_beneath(&self, op: &str, node: &str, dataset: &str) -> bool {
+        self.deny.iter().any(|d| {
+            d.matches_op(op)
+                && matches!(&d.target, Target::Dataset { node: n, prefix }
+                    if n.as_str() == node
+                        && prefix
+                            .as_str()
+                            .strip_prefix(dataset)
+                            .is_some_and(|rest| rest.starts_with('/')))
+        })
+    }
+
+    /// Whether some deny rule refusing `op` is on `node` and is tied to a
+    /// project: it names a project or a policy root, or it is a path deny
+    /// inside one. A path whose project could not be resolved might fall
+    /// under it, so the call is refused rather than guessed.
+    pub fn denies_project_scope_on_node(&self, op: &str, node: &str) -> bool {
+        self.deny.iter().any(|d| {
+            d.matches_op(op)
+                && matches!(
+                    d.target,
+                    Target::Project { .. }
+                        | Target::Root { .. }
+                        | Target::Path {
+                            project: Some(_),
+                            ..
+                        }
+                )
+                && d.target.node() == Some(node)
+        })
     }
 
     // ---- name-level pre-checks: what a call could reach, before any node
@@ -1550,8 +1896,8 @@ impl GrantSpec {
     /// call's allowance, can be decided. A root rule, or a project rule with
     /// a `root`.
     pub fn root_rule_nodes(&self, op: &str) -> std::collections::BTreeSet<&str> {
-        fn names_root(r: &AllowRule) -> Option<&str> {
-            match &r.target {
+        fn names_root(t: &Target) -> Option<&str> {
+            match t {
                 Target::Root { node, .. }
                 | Target::Project {
                     node,
@@ -1565,10 +1911,18 @@ impl GrantSpec {
             .allow
             .iter()
             .filter(|r| r.compose.is_some() || r.exec_privileged)
-            .filter_map(names_root);
+            .filter_map(|r| names_root(&r.target));
+        // A deny rule naming a root is judged by the project's resolved root
+        // just as an allow rule is, so the root must be known there too.
+        let denied = self
+            .deny
+            .iter()
+            .filter(|d| d.matches_op(op))
+            .filter_map(|d| names_root(&d.target));
         self.rules_for(op)
-            .filter_map(names_root)
+            .filter_map(|r| names_root(&r.target))
             .chain(allowance)
+            .chain(denied)
             .collect()
     }
 
@@ -1583,7 +1937,9 @@ impl GrantSpec {
     }
 
     /// Whether some rule listing `op` covers the whole of `node` (a node
-    /// rule), rather than only some of what is on it.
+    /// rule), rather than only some of what is on it. A deny rule on the node
+    /// that does not cover the node as a whole leaves this true: a listing
+    /// then drops the rows it covers ([`Self::denies_on_node`]).
     pub fn covers_node(&self, op: &str, node: &str) -> bool {
         self.allows(
             op,
@@ -1600,18 +1956,31 @@ impl GrantSpec {
     pub fn named_nodes(&self) -> std::collections::BTreeSet<&str> {
         self.allow
             .iter()
-            .filter(|r| r.ops.iter().any(|o| takes_effect(r, o.as_str())))
+            .filter(|r| r.takes_effect_somewhere())
             .filter_map(|r| r.target.node())
             .collect()
     }
 
-    /// The rules that list `op` and take effect for it ([`takes_effect`]).
-    /// Every rule lookup of this type goes through here.
+    /// The rules that list `op` (a class by membership) and take effect for
+    /// it ([`takes_effect`]). Every rule lookup of this type goes through
+    /// here, so a class is resolved at the time of the check.
     fn rules_for<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
         self.allow
             .iter()
-            .filter(move |r| r.ops.iter().any(|o| o.as_str() == op) && takes_effect(r, op))
+            .filter(move |r| r.ops.iter().any(|o| o.matches(op)) && takes_effect(r, op))
     }
+}
+
+/// What a spec decides for one op on one resolved target
+/// ([`GrantSpec::decide`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// An allow rule covers it and no deny rule does.
+    Allowed,
+    /// An allow rule covers it and a deny rule does too.
+    Denied,
+    /// No allow rule covers it.
+    NoRule,
 }
 
 /// Two sets of approval overrides as one: a key in both keeps the stricter
@@ -1843,6 +2212,13 @@ pub struct GrantPatch {
     /// Tools whose approval override is removed.
     #[serde(default)]
     pub remove_approval: Vec<String>,
+    /// Deny rules to add (one already present is kept once).
+    #[serde(default)]
+    pub add_deny: Vec<DenyRule>,
+    /// Targets whose deny rules are removed, compared exactly (every
+    /// field).
+    #[serde(default)]
+    pub remove_deny: Vec<Target>,
 }
 
 impl GrantPatch {
@@ -1856,6 +2232,8 @@ impl GrantPatch {
             && self.remove_rules.is_empty()
             && self.set_approval.is_empty()
             && self.remove_approval.is_empty()
+            && self.add_deny.is_empty()
+            && self.remove_deny.is_empty()
     }
 }
 
@@ -2556,8 +2934,26 @@ pub fn describe(spec: &GrantSpec) -> String {
     let mut lines = Vec::new();
     for (i, rule) in spec.rules().iter().enumerate() {
         let target = describe_target(&rule.target);
-        for op in &rule.ops {
+        for sel in &rule.ops {
             let n = i + 1;
+            let op = match sel {
+                OpSel::Op(k) => k,
+                OpSel::Class(c) => {
+                    lines.push(format!(
+                        "Rule {n}: may every op of class `{class}` that can act on {target}: {ops}. \
+                         The class is resolved at each call, so an op added to it later is \
+                         allowed here too.",
+                        class = c.name(),
+                        ops = c
+                            .members()
+                            .filter(|m| check_rule_op(i, &rule.target, m, Check::New).is_ok())
+                            .map(|m| format!("`{m}`"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ));
+                    continue;
+                }
+            };
             let line = match crate::ops::for_op(op.as_str()) {
                 Some(e)
                     if matches!(rule.target, Target::Path { .. })
@@ -2657,6 +3053,23 @@ pub fn describe(spec: &GrantSpec) -> String {
                 ),
             });
         }
+    }
+    for (i, rule) in spec.deny.iter().enumerate() {
+        let n = i + 1;
+        let ops = if rule.ops.is_empty() {
+            "every op".to_string()
+        } else {
+            rule.ops
+                .iter()
+                .map(|o| format!("`{o}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!(
+            "Deny {n}: refuses {ops} on {target}, whatever an allow rule says. A deny always \
+             wins; the refusal is the same `forbidden_by_grant` as for anything outside the grant.",
+            target = describe_target(&rule.target),
+        ));
     }
     for (tool, approval) in &spec.approval {
         lines.push(match approval {
@@ -2781,11 +3194,12 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
 /// proposable tool or one of its ops ([`InvalidGrant::ProposeNotProposable`]).
 fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGrant> {
     for key in rule.approval.keys() {
-        let names_op = rule.ops.iter().any(|o| o.as_str() == key);
-        let names_tool = rule
-            .ops
-            .iter()
-            .any(|o| crate::ops::for_op(o.as_str()).is_some_and(|e| e.tool == key));
+        let names_op = rule.ops.iter().any(|o| o.matches(key));
+        let names_tool = rule.ops.iter().any(|o| {
+            o.op_names()
+                .into_iter()
+                .any(|op| crate::ops::for_op(op).is_some_and(|e| e.tool == key))
+        });
         if !names_op && !names_tool {
             return Err(InvalidGrant::RuleApprovalNotInRule {
                 index,
@@ -2833,6 +3247,37 @@ fn check_rule_allowance(index: usize, rule: &AllowRule) -> Result<(), InvalidGra
         return Err(InvalidGrant::ExecPrivilegedUnused { index });
     }
     Ok(())
+}
+
+/// The check [`GrantSpec::new`] applies to each `ops` entry of rule `index`:
+/// an op key is checked by [`check_rule_op`]; a class must have at least one
+/// member that `target` can act on ([`InvalidGrant::ClassCoversNothing`]),
+/// and its other members, which the target cannot reach, simply take no
+/// effect there. A stored class is not checked: the class can gain a member
+/// after the grant is written, and a grant that loaded must keep loading.
+fn check_rule_sel(
+    index: usize,
+    target: &Target,
+    sel: &OpSel,
+    check: Check,
+) -> Result<(), InvalidGrant> {
+    match sel {
+        OpSel::Op(k) => check_rule_op(index, target, k.as_str(), check),
+        OpSel::Class(_) if check == Check::Stored => Ok(()),
+        OpSel::Class(c) => {
+            if c.members()
+                .any(|op| check_rule_op(index, target, op, Check::New).is_ok())
+            {
+                Ok(())
+            } else {
+                Err(InvalidGrant::ClassCoversNothing {
+                    index,
+                    class: c.name().to_string(),
+                    rule_kind: rule_kind_name(target),
+                })
+            }
+        }
+    }
 }
 
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some
@@ -2905,6 +3350,12 @@ pub struct SpecDiff {
     /// allowances and `exec_privileged`, before and after.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowance_changes: Vec<AllowanceChange>,
+    /// The deny rules `after` has that `before` does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_added: Vec<DenyRule>,
+    /// The deny rules `before` had that `after` does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny_removed: Vec<DenyRule>,
 }
 
 /// What the rules on one target allow beyond their ops: their `compose`
@@ -3076,9 +3527,21 @@ pub fn diff_specs(before: Option<&GrantSpec>, after: &GrantSpec) -> SpecDiff {
             });
         }
     }
+    let b_deny: &[DenyRule] = before.map_or(&[], |s| &s.deny);
+    let a_deny: &[DenyRule] = &after.deny;
     SpecDiff {
         rule_approval_changes,
         allowance_changes,
+        deny_added: a_deny
+            .iter()
+            .filter(|d| !b_deny.contains(d))
+            .cloned()
+            .collect(),
+        deny_removed: b_deny
+            .iter()
+            .filter(|d| !a_deny.contains(d))
+            .cloned()
+            .collect(),
         added: ops_missing(&a_rules, &b_rules),
         removed: ops_missing(&b_rules, &a_rules),
         approval_changes: tools
@@ -3099,8 +3562,8 @@ pub fn diff_specs(before: Option<&GrantSpec>, after: &GrantSpec) -> SpecDiff {
 }
 
 /// `spec`'s ops grouped by target, in first-appearance order, each op once.
-fn by_target(spec: &GrantSpec) -> Vec<(&Target, Vec<&OpKey>)> {
-    let mut out: Vec<(&Target, Vec<&OpKey>)> = Vec::new();
+fn by_target(spec: &GrantSpec) -> Vec<(&Target, Vec<&OpSel>)> {
+    let mut out: Vec<(&Target, Vec<&OpSel>)> = Vec::new();
     for rule in &spec.allow {
         let i = match out.iter().position(|(t, _)| **t == rule.target) {
             Some(i) => i,
@@ -3135,13 +3598,13 @@ fn rule_approval_by_target(spec: &GrantSpec) -> Vec<(&Target, BTreeMap<String, A
 
 /// Per target of `from`, the ops `other` does not list on that target.
 fn ops_missing(
-    from: &[(&Target, Vec<&OpKey>)],
-    other: &[(&Target, Vec<&OpKey>)],
+    from: &[(&Target, Vec<&OpSel>)],
+    other: &[(&Target, Vec<&OpSel>)],
 ) -> Vec<AllowRule> {
     from.iter()
         .filter_map(|(target, ops)| {
             let there = other.iter().find(|(t, _)| t == target).map(|(_, o)| o);
-            let missing: Vec<OpKey> = ops
+            let missing: Vec<OpSel> = ops
                 .iter()
                 .filter(|op| there.is_none_or(|o| !o.contains(op)))
                 .map(|op| (*op).clone())
@@ -3160,7 +3623,7 @@ fn ops_missing(
 
 /// The version of [`schema`]'s document layout. Its content (the ops, the
 /// limits) is fingerprinted by `schema_hash` instead.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// One target of every type, its values placeholders: what [`schema`]
 /// describes. A path target here has no project, the form that covers the
@@ -3304,6 +3767,15 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
             })
         })
         .collect();
+    let op_classes: Vec<serde_json::Value> = OpClass::ALL
+        .iter()
+        .map(|c| {
+            json!({
+                "class": c.name(),
+                "members": c.members().collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let compose_fields: serde_json::Map<String, serde_json::Value> = allowance::FIELD_DOCS
         .iter()
         .map(|(k, v)| ((*k).to_string(), json!(v)))
@@ -3311,9 +3783,27 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
     let mut doc = json!({
         "schema_version": SCHEMA_VERSION,
         "spec": {
-            "allow": "array of rules {ops: [op], target: target}; at least one rule, each \
-                      with at least one op; every op must accept the rule's target type \
-                      (ops[].target_types)",
+            "allow": "array of rules {ops: [op or class], target: target}; at least one \
+                      rule, each with at least one op or class; every op must accept the \
+                      rule's target type (ops[].target_types), and a class must have at \
+                      least one member that does (class_covers_nothing). A class (`@read`, \
+                      see op_classes) is resolved at every call, so an op added to it \
+                      reaches every grant that lists it",
+            "deny": "optional array of deny rules {ops?: [op or class], target: target}, \
+                     evaluated after the allow rules; a deny always wins. `ops` omitted or \
+                     empty refuses every op. The target is a node, project, root, \
+                     container, path or dataset (a global target is refused, \
+                     deny_target_global); it is not checked to exist, so a deny may name \
+                     what does not exist yet. A refused call is the same \
+                     forbidden_by_grant as any call outside the grant; the deny is named \
+                     only in the audit log. A deny refuses a call whose resolved target it \
+                     covers: node-level reads (host journal, docker usage, locks, helper \
+                     status) are refused only by a node deny; a project's own description, \
+                     service list and `which` detail only by a project deny; a path deny \
+                     drops a dataset mounted beneath it from dataset listings but does not \
+                     refuse other dataset ops (pair it with a dataset deny); and no deny \
+                     refuses a global op (changelog, infra issues): withhold those by not \
+                     granting them",
             "approval": "optional map tool -> approval value; every key a tool this grant can \
                          call (some rule lists one of the tool's ops). The value `propose` \
                          means the grant may only propose the tool's ops through \
@@ -3361,8 +3851,14 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                                 not set is refused (patch_approval_not_found)",
             "set_approval": "map tool -> approval value, applied last; a tool also in \
                              remove_approval is refused (patch_approval_conflict)",
+            "remove_deny": "array of targets; every deny rule whose target equals one is \
+                            removed; a target matching no deny rule is refused \
+                            (patch_deny_not_found)",
+            "add_deny": "array of deny rules, appended (one already present is kept once), \
+                         after remove_deny",
             "result": "the patched spec is checked exactly as a whole spec",
         },
+        "op_classes": op_classes,
         "target_types": target_types,
         "values": {
             "name": {
@@ -3383,11 +3879,13 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                           starting with '-'; matched component-wise with descendants",
             },
             "op": {"pattern": "^[a-z0-9_]+\\.[a-z0-9_]+$"},
+            "op_or_class": {"pattern": "^([a-z0-9_]+\\.[a-z0-9_]+|@[a-z0-9_]+)$"},
         },
         "ops": ops,
         "constraints": {
-            "names_exact": "every name is exact and is checked to exist when the spec is \
-                            written; wildcard characters are refused, never expanded",
+            "names_exact": "every name is exact; an allow rule's names are checked to \
+                            exist when the spec is written, a deny rule's are not; wildcard \
+                            characters are refused, never expanded",
             "wildcard_characters": ["*", "?", "["],
             "ungrantable_ops": UNGRANTABLE_OPS,
             "ungrantable_categories": UNGRANTABLE_CATEGORIES,
@@ -4231,6 +4729,7 @@ mod tests {
         let unchecked = GrantSpec {
             allow: vec![rule],
             approval: BTreeMap::new(),
+            deny: Vec::new(),
         };
         assert!(unchecked.has_op("no_such.op"));
         assert!(!unchecked.has_op("docker.exec"));
@@ -4719,7 +5218,12 @@ mod tests {
             assert!(e.contains("never covers"), "{op}: {e}");
         }
         // The same checks through the constructor, typed.
-        let rule = |op: &str| AllowRule::new(vec![OpKey::parse(op).unwrap()], Target::Global {});
+        let rule = |op: &str| {
+            AllowRule::new(
+                vec![OpSel::Op(OpKey::parse(op).unwrap())],
+                Target::Global {},
+            )
+        };
         assert!(matches!(
             GrantSpec::new(vec![rule("made.up")]),
             Err(InvalidGrant::UnknownOp { index: 0, .. })
@@ -5360,7 +5864,7 @@ mod patch_tests {
                 let name = rule_kind_name(&t);
                 let accepted = o["target_types"].as_array().unwrap().contains(&json!(name));
                 let spec = GrantSpec::new(vec![AllowRule::new(
-                    vec![OpKey::parse(op).unwrap()],
+                    vec![OpSel::Op(OpKey::parse(op).unwrap())],
                     t.clone(),
                 )]);
                 assert_eq!(accepted, spec.is_ok(), "{op} on {name}: {spec:?}");
@@ -5415,9 +5919,32 @@ mod patch_tests {
             InvalidGrant::PatchRuleNotFound { index: 0 },
             InvalidGrant::PatchApprovalNotFound { tool: "t".into() },
             InvalidGrant::PatchApprovalConflict { tool: "t".into() },
+            InvalidGrant::UnknownOpClass { class: "@x".into() },
+            InvalidGrant::ClassCoversNothing {
+                index: 0,
+                class: "@read".into(),
+                rule_kind: "global",
+            },
+            InvalidGrant::DenyTargetGlobal { index: 0 },
+            InvalidGrant::DenyUnknownOp {
+                index: 0,
+                op: "x".into(),
+            },
+            InvalidGrant::PatchDenyNotFound { index: 0 },
         ] {
             assert!(codes.contains(&e.code()), "{}", e.code());
         }
+        // Every class and what it holds now, so a reader sees the expansion.
+        let classes = doc["op_classes"].as_array().unwrap();
+        assert_eq!(classes.len(), OpClass::ALL.len());
+        assert_eq!(classes[0]["class"], "@read");
+        assert!(
+            classes[0]["members"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("file.read"))
+        );
+        assert_eq!(doc["schema_version"], 2);
         assert_eq!(codes.len(), REFUSAL_CODES.len());
         assert!(codes.contains(&MALFORMED_SPEC));
 
@@ -5460,5 +5987,7 @@ mod patch_tests {
 
 #[cfg(test)]
 mod allowance_rule_tests;
+#[cfg(test)]
+mod deny_tests;
 #[cfg(test)]
 mod rule_approval_tests;

@@ -378,6 +378,54 @@ fn a_grant_update_shows_its_rule_changes_not_its_patch() {
     assert_eq!(s.lines().nth(2), Some("rule changes: +1 -1 ~1"));
 }
 
+/// The owner approving a grant sees its classes and deny rules: a create
+/// lists each deny (every op when it names none), an update counts and lists
+/// the denies it adds and removes.
+#[test]
+fn a_grant_shows_its_classes_and_deny_rules() {
+    let mut r = example("always-grant-create");
+    r.target["spec"]["allow"][0]["ops"] = json!(["@read"]);
+    r.target["spec"]["deny"] = json!([
+        {"target": {"type": "path", "node": "box1", "path": "/fast/docker/data/courier"}},
+        {"ops": ["file.read", "@read"], "target": {"type": "project", "node": "box1", "project": "courier"}},
+    ]);
+    fit(&mut r).unwrap();
+    let s = build(&r);
+    assert!(s.contains("@read on "), "{s}");
+    assert!(
+        s.contains("Deny rules (refused whatever an allow rule says):"),
+        "{s}"
+    );
+    let flat: String = s.lines().map(str::trim_start).collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("every op on path node=box1 path=/fast/docker/data/courier"),
+        "{s}"
+    );
+    assert!(flat.contains("on project node=box1 project=courier"), "{s}");
+    // Not repeated as a bare `deny:` field.
+    assert!(!s.contains("deny: "), "{s}");
+
+    let mut r = example("always-grant-update");
+    r.target["rule_changes"]["deny_added"] = json!([
+        {"target": {"type": "path", "node": "box1", "path": "/fast/docker/data/courier"}}
+    ]);
+    r.target["rule_changes"]["deny_removed"] = json!([
+        {"ops": ["file.read"], "target": {"type": "node", "node": "box2"}}
+    ]);
+    fit(&mut r).unwrap();
+    let s = build(&r);
+    assert!(
+        s.contains("  + deny every op on path node=box1 path=/fast/docker/data/courier\n"),
+        "{s}"
+    );
+    assert!(s.contains("  - deny file.read on node node=box2\n"), "{s}");
+    assert_eq!(
+        s.lines().nth(2),
+        Some("rule changes: +1 -1 ~1, deny +1 -1"),
+        "{s}"
+    );
+}
+
 /// Secret ops show names and keys: the summary has no value field to show.
 #[test]
 fn secret_ops_show_names_only() {

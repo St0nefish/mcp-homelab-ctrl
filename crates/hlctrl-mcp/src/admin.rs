@@ -91,6 +91,13 @@ pub struct GrantCreateParams {
     /// source at or above a projects root needs `secret_mounts: true`. A
     /// rule listing `docker.exec`, `docker.copy_in` or `compose.oneshot` may
     /// set `exec_privileged: true` to reach a privileged container.
+    /// An `ops` entry may also be a class, `"@read"`: every grantable op
+    /// that changes nothing, resolved at each call (so a read op added later
+    /// reaches the grant). The spec may carry `deny`: `[{"ops": [...],
+    /// "target": {...}}]`, refused whatever an allow rule says (`ops`
+    /// omitted: every op; target types node, project, root, container, path,
+    /// dataset; never global). A deny target is not looked up and need not
+    /// exist, so a misspelt name matches nothing: see homelab_grant_schema.
     pub spec: serde_json::Map<String, Value>,
     /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
     /// `ttl_minutes` and `no_expiry: true`.
@@ -116,7 +123,9 @@ pub struct GrantUpdateParams {
     /// A change to the stored spec, applied by the server: `{"remove_rules":
     /// [target], "add_rules": [{"ops": [...], "target": {...}}],
     /// "remove_approval": [tool], "set_approval": {tool: "required" |
-    /// "not_required"}}`, every field optional, applied in that order. An
+    /// "not_required"}, "remove_deny": [target], "add_deny": [{"ops":
+    /// [...], "target": {...}}]}`, every field optional, applied in that
+    /// order (the deny rules last, `remove_deny` first). An
     /// added rule on a target a rule already names joins it: its `compose`
     /// allowance is unioned in and `exec_privileged` OR-ed (an allowance
     /// item is removed by removing the rule and adding it again).
@@ -784,6 +793,7 @@ impl HomelabServer {
         let mut v = grant_json(&g, now);
         v["reports"] = json!(reports);
         v["trusted_projects"] = trusted_projects_json(&g, &self.policy.current(), now);
+        v["effective"] = g.spec.effective();
         Ok(json!({ "grant": v }))
     }
 
@@ -1064,8 +1074,15 @@ impl HomelabServer {
                     "rule_approval_changes": diff.rule_approval_changes,
                     "allowance_changes": diff.allowance_changes,
                     "advertised_approval_changes": advertised,
+                    "effective": spec.effective(),
                     "description": grants::describe(&spec),
                 });
+                if !diff.deny_added.is_empty() {
+                    v["deny_added"] = json!(diff.deny_added);
+                }
+                if !diff.deny_removed.is_empty() {
+                    v["deny_removed"] = json!(diff.deny_removed);
+                }
                 if let Some(b) = &base {
                     v["base_spec_hash"] = json!(b.spec_hash);
                 }

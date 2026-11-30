@@ -922,6 +922,90 @@ pub fn every_grant_op(op: &str) -> bool {
     for_op(op).is_some_and(|e| e.every_grant)
 }
 
+/// A named set of ops a grant rule may list in place of the ops themselves
+/// (`"@read"`). A class is resolved when a call is checked, never when the
+/// grant is written, so an op added to a class reaches every grant that
+/// lists it. Its members are an explicit list ([`READ_OPS`]) intersected with
+/// the ops a grant may carry ([`ToolOps::grantable_ops`]): an ungrantable
+/// op, an operator-only op of a grantable tool and an op of a tool that is
+/// not grantable are never members, whatever a list says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpClass {
+    /// Every grantable op that changes nothing.
+    Read,
+}
+
+/// The ops of [`OpClass::Read`]: reads of the homelab, of its state and of
+/// the changelog. Left out on purpose, each a decision the
+/// `every_grantable_op_is_classified_or_deliberately_not` test forces for a
+/// new op: the preflights (each reads what the write it precedes would
+/// touch), `secret.*`, the ops that run or write something (`docker.exec`,
+/// `compose.oneshot`, `changelog.add`, `report.status`), `job.read` (it
+/// returns the output of a command a grant ran), `usage.read` (every grant
+/// has it) and the grant's own proposal ops.
+const READ_OPS: &[&str] = &[
+    "service.which",
+    "service.status",
+    "service.list",
+    "describe.read",
+    "container.inspect",
+    "logs.read",
+    "logs.host_read",
+    "drift.read",
+    "compose.check",
+    "compose.baseline",
+    "compose.standards",
+    "file.read",
+    "file.list",
+    "dataset.list",
+    "dataset.diff",
+    "node.dataset_for_path",
+    "node.list",
+    "snapshot.list",
+    "sanoid.get",
+    "docker.df",
+    "docker.image_ls",
+    "helper.status",
+    "lock.status",
+    "changelog.list",
+    "changelog.show",
+    "changelog.search",
+    "issue.infra_search",
+];
+
+impl OpClass {
+    /// Every class.
+    pub const ALL: &'static [OpClass] = &[OpClass::Read];
+
+    /// The class's spelling in a grant spec.
+    pub const fn name(self) -> &'static str {
+        match self {
+            OpClass::Read => "@read",
+        }
+    }
+
+    /// The class `name` spells, if it spells one.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.name() == name)
+    }
+
+    /// Whether `op` is a member now.
+    pub fn contains(self, op: &str) -> bool {
+        let listed = match self {
+            OpClass::Read => READ_OPS.contains(&op),
+        };
+        listed && for_op(op).is_some_and(|e| e.grantable_ops().any(|o| o == op))
+    }
+
+    /// The members now, in [`TOOL_OPS`] order.
+    pub fn members(self) -> impl Iterator<Item = &'static str> {
+        TOOL_OPS
+            .iter()
+            .flat_map(|e| e.grantable_ops())
+            .filter(move |op| self.contains(op))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1662,5 +1746,143 @@ mod tests {
         }))
         .unwrap();
         assert!(grant_sees("homelab_report_status", &spec));
+    }
+
+    /// Every grantable op is a member of `@read` or is listed here as one that
+    /// is not, so an op added to the table forces a decision about the class.
+    /// A read left out of the class on purpose says why in [`READ_OPS`]'s
+    /// docs.
+    #[test]
+    fn every_grantable_op_is_classified_or_deliberately_not() {
+        let not_read: BTreeSet<&str> = [
+            "compose.up",
+            "compose.start",
+            "compose.stop",
+            "compose.restart",
+            "compose.pull",
+            "compose.rebuild",
+            "compose.kill",
+            "compose.down",
+            "compose.rm",
+            "compose.rmi",
+            "compose.remove_preflight",
+            "project.create",
+            "project.create_preflight",
+            "service.create",
+            "service.create_preflight",
+            "service.update",
+            "service.update_preflight",
+            "service.remove",
+            "service.remove_preflight",
+            "file.edit",
+            "file.write",
+            "dir.create",
+            "file.attrs",
+            "file.remove",
+            "dir.remove",
+            "file.remove_preflight",
+            "dir.remove_preflight",
+            "file.rename",
+            "secret.list",
+            "secret.generate",
+            "secret.copy",
+            "secret.wire",
+            "secret.delete",
+            "secret.delete_preflight",
+            "dataset.destroy_preflight",
+            "dataset.destroy",
+            "dataset.create",
+            "dataset.set",
+            "dataset.inherit",
+            "dataset.share",
+            "sanoid.set",
+            "sanoid.remove",
+            "dataset.rollback",
+            "snapshot.create",
+            "snapshot.hold",
+            "snapshot.destroy",
+            "snapshot.release",
+            "docker.image_prune",
+            "helper.update",
+            "docker.exec",
+            "docker.copy_in",
+            "compose.oneshot",
+            "compose.job",
+            "job.read",
+            "job.remove",
+            "usage.read",
+            "changelog.add",
+            "issue.infra_file",
+            crate::grant_report::REPORT_OP,
+            crate::proposals::tools::PROPOSE_OP,
+            crate::proposals::tools::LIST_OP,
+            crate::proposals::tools::READ_OP,
+            crate::proposals::tools::SYNC_OP,
+            crate::proposals::tools::RESOLVE_OP,
+            crate::proposals::tools::SEARCH_OP,
+        ]
+        .into_iter()
+        .collect();
+        for e in TOOL_OPS {
+            for op in e.grantable_ops() {
+                assert!(
+                    OpClass::Read.contains(op) != not_read.contains(op),
+                    "{op} ({}) must be a member of @read or listed as deliberately not, \
+                     not both and not neither",
+                    e.tool
+                );
+            }
+        }
+        for op in &not_read {
+            assert!(
+                for_op(op).is_some_and(|e| e.grantable_ops().any(|o| o == *op)),
+                "{op} is listed as not read but is not a grantable op"
+            );
+        }
+    }
+
+    /// A class reaches only what a grant may carry: every member is an op of
+    /// the table that `OpKey::parse` accepts, and no ungrantable op, operator
+    /// op or op of a tool a grant cannot call is one, whatever the member
+    /// list holds.
+    #[test]
+    fn a_class_never_reaches_an_ungrantable_op() {
+        for class in OpClass::ALL {
+            let members: Vec<&str> = class.members().collect();
+            assert!(!members.is_empty(), "{} has no member", class.name());
+            for op in &members {
+                let e = for_op(op).unwrap_or_else(|| panic!("{op} is no op of any tool"));
+                assert!(e.grantable && !e.operator_ops.contains(op), "{op}");
+                assert!(!e.is_admin(), "{op}");
+                assert!(OpKey::parse(op).is_ok(), "{op}");
+            }
+            for e in TOOL_OPS {
+                for op in e.ops {
+                    if !e.grantable || e.operator_ops.contains(op) {
+                        assert!(
+                            !class.contains(op),
+                            "{} reaches the ungrantable {op}",
+                            class.name()
+                        );
+                    }
+                }
+            }
+        }
+        // Operator-only reads are in no class.
+        for op in ["describe.dataset", "docker.volume_ls", "secret.check"] {
+            assert!(!OpClass::Read.contains(op), "{op}");
+        }
+    }
+
+    /// A class is spelled `@name`; a bare or unknown name is no class.
+    #[test]
+    fn a_class_parses_from_its_spelling_only() {
+        assert_eq!(OpClass::parse("@read"), Some(OpClass::Read));
+        assert_eq!(OpClass::parse("read"), None);
+        assert_eq!(OpClass::parse("@write"), None);
+        assert_eq!(OpClass::parse("@read "), None);
+        for class in OpClass::ALL {
+            assert_eq!(OpClass::parse(class.name()), Some(*class));
+        }
     }
 }
