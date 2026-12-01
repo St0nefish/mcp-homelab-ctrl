@@ -1,8 +1,7 @@
 //! Async SSH runner for homelab-ctrl.
 //!
-//! Mirrors the option set from homelab-deployer's sync `SshClient` but uses
-//! `tokio::process` and the `SshRunner` trait so callers are testable offline
-//! via `MockSshRunner`.
+//! Runs ssh through `tokio::process` behind the `SshRunner` trait so callers
+//! are testable offline via `MockSshRunner`.
 //!
 //! [`OpenSshRunner`] is backed by a [`SessionPool`] using the `openssh`
 //! crate's native-mux feature.
