@@ -3387,6 +3387,29 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                 let _ = writeln!(out, "{date} — {summary}  [{meta}]");
             }
         }
+        // Entries written while the state repo was unreachable, waiting in
+        // the outbox for a push.
+        if let Some(queued) = v
+            .get("queued")
+            .and_then(|q| q.as_array())
+            .filter(|q| !q.is_empty())
+        {
+            let _ = writeln!(out, "Queued, not yet pushed ({}):", queued.len());
+            for q in queued {
+                let date = str_field(q, "date");
+                let summary = str_field(q, "summary");
+                let attempts = q.get("attempts").and_then(|a| a.as_u64()).unwrap_or(0);
+                let _ = write!(out, "  {date} — {summary}  [{attempts} push attempt(s)");
+                match q.get("last_error").and_then(|e| e.as_str()) {
+                    Some(e) => {
+                        let _ = writeln!(out, "; last error: {e}]");
+                    }
+                    None => {
+                        let _ = writeln!(out, "]");
+                    }
+                }
+            }
+        }
         return out;
     }
 
@@ -3395,7 +3418,17 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         let landed = v.get("landed").and_then(|l| l.as_bool()).unwrap_or(false);
         let pr = v.get("pr_number").and_then(|p| p.as_u64());
         let url = v.get("url").and_then(|u| u.as_str()).unwrap_or("");
-        if landed {
+        if v.get("queued").and_then(|q| q.as_bool()) == Some(true) {
+            let id = str_field(v, "queue_id");
+            let _ = writeln!(
+                out,
+                "Queued: {file} (id {id}): the state repo could not be reached; \
+                 it is pushed when it answers"
+            );
+            if let Some(e) = v.get("queue_error").and_then(|e| e.as_str()) {
+                let _ = writeln!(out, "  {e}");
+            }
+        } else if landed {
             let _ = writeln!(out, "Landed: {file}");
             if let Some(n) = pr {
                 let _ = writeln!(out, "PR #{n}: {url}");
@@ -4469,6 +4502,50 @@ mod tests {
             rendered.contains("not landed"),
             "expected '(not landed)': {rendered:?}"
         );
+    }
+
+    /// ChangelogAddResult — an entry queued for a later push says so, with its
+    /// id and why, not "Written ... (not landed)".
+    #[test]
+    fn tg3_changelog_add_result_queued() {
+        let v = serde_json::json!({
+            "file": "changes/2026-01-15-traefik.md",
+            "landed": false,
+            "via": "queued",
+            "queued": true,
+            "queue_id": "0001-ab12cd",
+            "queue_error": "git fetch failed: 503"
+        });
+        let rendered = format_table_value(&v);
+        assert!(rendered.contains("Queued:"), "{rendered:?}");
+        assert!(rendered.contains("0001-ab12cd"), "{rendered:?}");
+        assert!(rendered.contains("503"), "{rendered:?}");
+        assert!(!rendered.contains("not landed"), "{rendered:?}");
+    }
+
+    /// ChangelogListResult — the outbox's entries are listed after the clone's.
+    #[test]
+    fn tg3_changelog_list_shows_the_queued_entries() {
+        let v = serde_json::json!({
+            "count": 0,
+            "entries": [],
+            "queued": [{
+                "id": "0001-ab12cd",
+                "date": "2026-01-15",
+                "summary": "Recreated traefik",
+                "queued_at": "2026-01-15T10:00:00Z",
+                "attempts": 2,
+                "last_error": "503"
+            }]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("Queued, not yet pushed (1)"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("Recreated traefik"), "{rendered:?}");
+        assert!(rendered.contains("2 push attempt(s)"), "{rendered:?}");
+        assert!(rendered.contains("last error: 503"), "{rendered:?}");
     }
 
     /// ComposeReadResult — has `content` field.

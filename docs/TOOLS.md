@@ -4289,8 +4289,9 @@ entry here.
   guard and never forced: by the server's background loop (at start, every
   minute, backing off to half an hour while the remote stays down, and
   at once when a push to the state repo reaches the webhook), by the next
-  successful `changelog_add` of that clone (the CLI has no loop), and a name that
-  collides on the remote gets a suffix. An entry the remote's pre-receive
+  successful `changelog_add` of that clone, which pushes at most a few queued
+  entries before it answers (the CLI has no loop, so this is how it catches up),
+  and a name that collides on the remote gets a suffix. An entry the remote's pre-receive
   hook refuses is permanent, as for a live entry: it is not queued when added,
   and one that the hook refuses on a later push is moved to `rejected/` in the
   outbox for the owner and never retried. The queue is listed by

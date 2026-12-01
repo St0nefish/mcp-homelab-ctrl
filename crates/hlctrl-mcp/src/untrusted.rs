@@ -334,6 +334,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/entries/*/summary",
             "/entries/*/tags/*",
             "/entries/*/nodes/*",
+            // An entry waiting in the outbox: its summary is the caller's
+            // text and its last error is the remote's.
+            "/queued/*/summary",
+            "/queued/*/last_error",
         ],
     ),
     // A hit's snippet is the wiki's text of the entry; the rest is the
@@ -519,7 +523,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/warnings/*",
         ],
     ),
-    ("homelab_changelog_add", &[]),
+    // Why a queued entry could not be pushed is the remote's own text.
+    ("homelab_changelog_add", &["/queue_error"]),
     (
         "homelab_infra_issue_file",
         &[
@@ -1336,10 +1341,36 @@ mod tests {
                 tags: vec![],
                 issues: vec![],
             }],
-            queued: vec![],
+            queued: vec![hlctrl_core::types::QueuedEntry {
+                id: s("0001-ab12cd"),
+                date: s("2026-01-01"),
+                summary: s("waiting"),
+                queued_at: s("2026-01-01T00:00:00Z"),
+                attempts: 1,
+                last_error: Some(s("503")),
+            }],
         };
         let v = serde_json::to_value(r).unwrap();
         assert!(!resolve("/entries/*/summary", &v).is_empty());
+        assert!(!resolve("/queued/*/summary", &v).is_empty());
+        assert!(!resolve("/queued/*/last_error", &v).is_empty());
+    }
+
+    #[test]
+    fn changelog_add_queue_error_path_matches_the_result() {
+        let r = hlctrl_core::types::ChangelogAddResult {
+            file: s("changes/f.md"),
+            landed: false,
+            via: s("queued"),
+            pr_number: None,
+            url: None,
+            rules_applied: vec![],
+            queued: true,
+            queue_id: Some(s("0001-ab12cd")),
+            queue_error: Some(s("503")),
+        };
+        let v = serde_json::to_value(r).unwrap();
+        assert!(!resolve("/queue_error", &v).is_empty());
     }
 
     #[test]

@@ -57,6 +57,10 @@ use crate::types::{ChangelogAddResult, ChangelogEntrySummary, ChangelogListResul
 /// a non-fast-forward rejection.
 const MAX_PUSH_RETRIES: u32 = 3;
 
+/// The most queued entries a successful [`changelog_add`] pushes before it
+/// returns.
+const INLINE_FLUSH_LIMIT: usize = 2;
+
 /// Directory, relative to the repository root, that holds changelog entries.
 const CHANGES_DIR: &str = ToolArea::Changelog.dir();
 
@@ -279,12 +283,16 @@ pub async fn changelog_add(
         Err(e) => return Err(e),
     };
 
-    // The remote answered: push whatever an earlier outage left queued. A
+    // The remote answered: push what an earlier outage left queued, a few
+    // entries at most (this call is answering a tool, often under the state
+    // guard; the server's retry loop and the next call take the rest). A
     // failure here leaves it queued and never fails this call.
     if let Some(ob) = outbox::Outbox::for_clone(git.dir())
         && !ob.is_empty()
     {
-        let report = ob.flush(git, &cfg.changelog_branch).await;
+        let report = ob
+            .flush_up_to(git, &cfg.changelog_branch, INLINE_FLUSH_LIMIT)
+            .await;
         if !report.landed.is_empty() {
             tracing::info!(
                 landed = report.landed.len(),
@@ -3266,6 +3274,35 @@ nodes:
                 .is_empty(),
             "the outbox is drained"
         );
+    }
+
+    /// A successful add answering a tool call pushes only a few queued
+    /// entries; the rest wait for the retry loop (or the next call).
+    #[tokio::test]
+    async fn a_successful_add_flushes_only_a_bounded_share_of_the_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        let inv = make_inv();
+        let git = GitRepo::new(&work);
+
+        let away = remote_away(&bare);
+        for n in 0..4 {
+            changelog_add(&cfg, &inv, &git, add_params(&format!("queued {n}")))
+                .await
+                .unwrap();
+        }
+        remote_back(&bare, &away);
+
+        let live = changelog_add(&cfg, &inv, &git, add_params("live"))
+            .await
+            .unwrap();
+        assert!(live.landed);
+        assert_eq!(remote_entries(&bare).len(), 1 + INLINE_FLUSH_LIMIT);
+        let left = outbox::Outbox::for_clone(&work).unwrap().queued();
+        assert_eq!(left.len(), 4 - INLINE_FLUSH_LIMIT);
+        // The rest go in order: the oldest first.
+        assert_eq!(left[0].summary, "queued 2");
     }
 
     /// A queued entry survives the process: a fresh handle on the same

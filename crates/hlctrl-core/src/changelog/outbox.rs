@@ -221,11 +221,21 @@ impl Outbox {
     /// the write guard refuses is permanent: moved to `rejected/` and the round
     /// goes on.
     pub async fn flush(&self, git: &GitRepo, branch: &str) -> FlushReport {
+        self.flush_up_to(git, branch, usize::MAX).await
+    }
+
+    /// [`flush`](Self::flush), but looking at no more than `limit` entries
+    /// (the rest stay queued and count in `remaining`): the bound a caller
+    /// that holds a lock, or is answering a tool call, puts on its share.
+    pub async fn flush_up_to(&self, git: &GitRepo, branch: &str, limit: usize) -> FlushReport {
         let _one = FLUSH_LOCK.lock().await;
         let mut report = FlushReport::default();
         let entries = self.load();
         let mut left = entries.len();
-        for mut entry in entries {
+        for (n, mut entry) in entries.into_iter().enumerate() {
+            if n >= limit {
+                break;
+            }
             match self.land_one(git, branch, &entry).await {
                 Ok(file) => {
                     if let Err(e) = std::fs::remove_file(self.path_of(&entry.id)) {
