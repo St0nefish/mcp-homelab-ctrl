@@ -343,6 +343,11 @@ impl GitRepo {
         }
     }
 
+    /// The directory this handle runs git in.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     /// This handle, with every command carrying `auth` (see [`GitAuth`]);
     /// `None` leaves the remote's own authentication.
     #[must_use]

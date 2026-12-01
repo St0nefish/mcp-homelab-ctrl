@@ -260,6 +260,7 @@ fn changelog_list() {
                 issues: vec![],
             },
         ],
+        queued: Vec::new(),
     };
 
     insta::assert_json_snapshot!("changelog_list", resp);
@@ -334,9 +335,49 @@ fn changelog_add() {
         pr_number: None,
         url: None,
         rules_applied: Vec::new(),
+        queued: false,
+        queue_id: None,
+        queue_error: None,
     };
 
     insta::assert_json_snapshot!("changelog_add", resp);
+}
+
+// An entry spooled to the outbox because the state repo was unreachable.
+#[test]
+fn changelog_add_queued() {
+    let resp = ChangelogAddResult {
+        file: "changes/2026-06-02-153000-traefik-tls-ab12cd.md".to_string(),
+        landed: false,
+        via: "queued".to_string(),
+        pr_number: None,
+        url: None,
+        rules_applied: Vec::new(),
+        queued: true,
+        queue_id: Some("0001780414200000-ab12cd".to_string()),
+        queue_error: Some("git fetch failed: The requested URL returned error: 503".to_string()),
+    };
+
+    insta::assert_json_snapshot!("changelog_add_queued", resp);
+}
+
+// A changelog list with an entry waiting in the outbox.
+#[test]
+fn changelog_list_with_queued() {
+    let resp = ChangelogListResult {
+        count: 0,
+        entries: Vec::new(),
+        queued: vec![hlctrl_core::types::QueuedEntry {
+            id: "0001780414200000-ab12cd".to_string(),
+            date: "2026-06-02".to_string(),
+            summary: "Recreated traefik".to_string(),
+            queued_at: "2026-06-02T15:30:00Z".to_string(),
+            attempts: 2,
+            last_error: Some("503".to_string()),
+        }],
+    };
+
+    insta::assert_json_snapshot!("changelog_list_with_queued", resp);
 }
 
 // An entry whose body was normalised on the way in. `rules_applied` is omitted
@@ -351,6 +392,9 @@ fn changelog_add_with_fixes() {
         pr_number: None,
         url: None,
         rules_applied: vec!["MD009".to_string(), "MD032".to_string()],
+        queued: false,
+        queue_id: None,
+        queue_error: None,
     };
 
     insta::assert_json_snapshot!("changelog_add_with_fixes", resp);

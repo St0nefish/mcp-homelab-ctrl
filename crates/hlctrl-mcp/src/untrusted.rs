@@ -1336,6 +1336,7 @@ mod tests {
                 tags: vec![],
                 issues: vec![],
             }],
+            queued: vec![],
         };
         let v = serde_json::to_value(r).unwrap();
         assert!(!resolve("/entries/*/summary", &v).is_empty());

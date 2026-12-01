@@ -28,6 +28,7 @@
 
 pub(crate) mod frontmatter;
 pub mod mdfix;
+pub mod outbox;
 pub mod prune;
 pub mod search;
 mod slug;
@@ -225,7 +226,59 @@ pub async fn changelog_add(
         entropy: &entropy,
         summary,
     };
-    let filename = land_entry(git, &cfg.changelog_branch, &pending, MAX_PUSH_RETRIES).await?;
+    let landed = land_entry(git, &cfg.changelog_branch, &pending, MAX_PUSH_RETRIES).await;
+    let filename = match landed {
+        Ok(filename) => filename,
+        // The remote could not be reached or refused the push for a reason
+        // that is not the entry's: the change this records already happened,
+        // so spool the entry and push it later (see [`outbox`]).
+        Err(HlError::Git(why)) => {
+            let queued = outbox::Outbox::for_clone(git.dir())
+                .ok_or_else(|| HlError::Git(why.clone()))?
+                .enqueue(
+                    &outbox::NewEntry {
+                        content: &content,
+                        date: &date_str,
+                        hms: &hms,
+                        slug: &slug,
+                        entropy: &entropy,
+                        summary,
+                    },
+                    &why,
+                )
+                // The entry could not even be spooled: report the push failure.
+                .map_err(|_| HlError::Git(why.clone()))?;
+            tracing::warn!(id = %queued, "changelog: state repo not reachable, entry queued: {why}");
+            let provisional =
+                slug::unique_filename(&date_str, &hms, &slug, &entropy, &HashSet::new());
+            return Ok(ChangelogAddResult {
+                file: format!("{CHANGES_DIR}/{provisional}"),
+                landed: false,
+                via: "queued".to_string(),
+                pr_number: None,
+                url: None,
+                rules_applied: fixed.rules_applied,
+                queued: true,
+                queue_id: Some(queued),
+                queue_error: Some(why),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    // The remote answered: push whatever an earlier outage left queued. A
+    // failure here leaves it queued and never fails this call.
+    if let Some(ob) = outbox::Outbox::for_clone(git.dir())
+        && !ob.is_empty()
+    {
+        let report = ob.flush(git, &cfg.changelog_branch).await;
+        if !report.landed.is_empty() {
+            tracing::info!(
+                landed = report.landed.len(),
+                "changelog: queued entries pushed"
+            );
+        }
+    }
 
     Ok(ChangelogAddResult {
         file: format!("{CHANGES_DIR}/{filename}"),
@@ -234,7 +287,32 @@ pub async fn changelog_add(
         pr_number: None,
         url: None,
         rules_applied: fixed.rules_applied,
+        queued: false,
+        queue_id: None,
+        queue_error: None,
     })
+}
+
+/// The `changelog` field a tool's result carries for an entry
+/// [`changelog_add`] wrote: `{"logged": true, "pushed": true, "file"}` when it
+/// is on the remote, `{"logged": true, "pushed": false, "queued": true, "file",
+/// "queue_id", "error"}` when it was spooled to the outbox for a later push
+/// (`error` is why it could not be pushed now; `file` is where it will land,
+/// unless a file of that name appears on the remote first).
+pub fn changelog_outcome(r: &ChangelogAddResult) -> serde_json::Value {
+    use serde_json::json;
+    if r.queued {
+        json!({
+            "logged": true,
+            "pushed": false,
+            "queued": true,
+            "file": r.file,
+            "queue_id": r.queue_id,
+            "error": r.queue_error,
+        })
+    } else {
+        json!({"logged": true, "pushed": true, "file": r.file})
+    }
 }
 
 /// An entry that has been rendered and is waiting to be committed.
@@ -684,7 +762,7 @@ async fn record_reason(
         date: None,
     };
     match changelog_add(cfg, &inv, git, params).await {
-        Ok(r) => json!({"logged": true, "file": r.file}),
+        Ok(r) => changelog_outcome(&r),
         Err(e) => {
             tracing::warn!("changelog: add failed: {e}");
             json!({"logged": false, "error": e.to_string()})
@@ -725,7 +803,7 @@ pub async fn log_lifecycle(
     };
     let params = lifecycle_entry(journal, reason, history);
     match changelog_add(cfg, &inv, git, params).await {
-        Ok(r) => json!({"logged": true, "file": r.file}),
+        Ok(r) => changelog_outcome(&r),
         Err(e) => {
             tracing::warn!("changelog: add failed: {e}");
             json!({"logged": false, "error": e.to_string()})
@@ -1051,7 +1129,15 @@ pub fn changelog_list(cfg: &Config, filter: &ChangelogFilter) -> Result<Changelo
     let entries: Vec<ChangelogEntrySummary> = summaries.into_iter().map(|(_, _, s)| s).collect();
     let count = entries.len();
 
-    Ok(ChangelogListResult { count, entries })
+    let queued = outbox::Outbox::for_clone(&cfg.state_root)
+        .map(|ob| ob.queued())
+        .unwrap_or_default();
+
+    Ok(ChangelogListResult {
+        count,
+        entries,
+        queued,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3069,6 +3155,291 @@ nodes:
             seen_distinct,
             "entropy_suffix must produce distinct values across calls (probabilistic)"
         );
+    }
+    // ── The outbox: an unreachable state repo ─────────────────────────────────
+
+    /// Take the remote away (as Gitea behind a recreating Traefik is), and
+    /// give it back.
+    fn remote_away(bare: &std::path::Path) -> std::path::PathBuf {
+        let away = bare.with_extension("away");
+        std::fs::rename(bare, &away).unwrap();
+        away
+    }
+
+    fn remote_back(bare: &std::path::Path, away: &std::path::Path) {
+        std::fs::rename(away, bare).unwrap();
+    }
+
+    fn add_params(summary: &str) -> ChangelogAddParams {
+        ChangelogAddParams {
+            summary: summary.to_string(),
+            nodes: vec!["box4".to_string()],
+            tags: vec!["media".to_string()],
+            issues: vec![],
+            body: None,
+            date: None,
+        }
+    }
+
+    /// The entry written while the remote is down is queued, not lost, is
+    /// listed as queued, and lands (beside the one that found the remote
+    /// back) with nobody asking for it.
+    #[tokio::test]
+    async fn an_unreachable_remote_queues_the_entry_and_the_next_add_pushes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        let inv = make_inv();
+        let git = GitRepo::new(&work);
+
+        let away = remote_away(&bare);
+        let queued = changelog_add(&cfg, &inv, &git, add_params("while it was down"))
+            .await
+            .expect("an outage queues, it does not fail");
+        assert!(queued.queued && !queued.landed, "{queued:?}");
+        assert_eq!(queued.via, "queued");
+        assert!(queued.queue_id.is_some());
+        assert!(queued.queue_error.is_some());
+        assert!(queued.file.starts_with("changes/"), "{}", queued.file);
+
+        // Visible, with the reason, and nothing is on the local tree.
+        let listed = changelog_list(&cfg, &ChangelogFilter::default()).unwrap();
+        assert_eq!(listed.queued.len(), 1);
+        assert_eq!(listed.queued[0].summary, "while it was down");
+        assert_eq!(listed.queued[0].id, queued.queue_id.clone().unwrap());
+        assert!(listed.queued[0].last_error.is_some());
+        let v = changelog_outcome(&queued);
+        assert_eq!(v["logged"], true);
+        assert_eq!(v["pushed"], false);
+        assert_eq!(v["queued"], true);
+
+        // Still down: a second one queues too, in order.
+        changelog_add(&cfg, &inv, &git, add_params("also while down"))
+            .await
+            .unwrap();
+        assert_eq!(
+            changelog_list(&cfg, &ChangelogFilter::default())
+                .unwrap()
+                .queued
+                .len(),
+            2
+        );
+
+        remote_back(&bare, &away);
+        let live = changelog_add(&cfg, &inv, &git, add_params("after it came back"))
+            .await
+            .unwrap();
+        assert!(live.landed && !live.queued, "{live:?}");
+        assert_eq!(changelog_outcome(&live)["pushed"], true);
+
+        let on_remote: Vec<String> = remote_entries(&bare)
+            .iter()
+            .map(|n| frontmatter::parse(&read_landed(&bare, &format!("changes/{n}"))).unwrap())
+            .map(|e| e.summary)
+            .collect();
+        assert_eq!(on_remote.len(), 3, "{on_remote:?}");
+        for want in ["while it was down", "also while down", "after it came back"] {
+            assert!(
+                on_remote.iter().any(|s| s == want),
+                "{want} in {on_remote:?}"
+            );
+        }
+        assert!(
+            changelog_list(&cfg, &ChangelogFilter::default())
+                .unwrap()
+                .queued
+                .is_empty(),
+            "the outbox is drained"
+        );
+    }
+
+    /// A queued entry survives the process: a fresh handle on the same
+    /// clone finds it and flushes it.
+    #[tokio::test]
+    async fn a_queued_entry_is_flushed_by_a_later_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        let git = GitRepo::new(&work);
+
+        let away = remote_away(&bare);
+        changelog_add(&cfg, &make_inv(), &git, add_params("survives a restart"))
+            .await
+            .unwrap();
+
+        // Still down: a flush changes nothing and says why.
+        let ob = outbox::Outbox::for_clone(&work).unwrap();
+        let report = ob.flush(&GitRepo::new(&work), "master").await;
+        assert!(report.landed.is_empty());
+        assert_eq!(report.remaining, 1);
+        assert!(report.error.is_some());
+        let row = &ob.queued()[0];
+        assert_eq!(row.attempts, 2, "the failed flush is counted");
+
+        remote_back(&bare, &away);
+        let ob = outbox::Outbox::for_clone(&work).unwrap();
+        let report = ob.flush(&GitRepo::new(&work), "master").await;
+        assert_eq!(report.landed.len(), 1, "{report:?}");
+        assert_eq!(report.remaining, 0);
+        assert!(report.error.is_none());
+        let parsed = frontmatter::parse(&read_landed(&bare, &report.landed[0])).unwrap();
+        assert_eq!(parsed.summary, "survives a restart");
+        assert!(ob.is_empty());
+    }
+
+    /// A flush that finds the entry already on the remote (the crash between
+    /// the push and the spool file's removal) clears it without a duplicate.
+    #[tokio::test]
+    async fn flushing_an_entry_already_on_the_remote_adds_no_duplicate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        let git = GitRepo::new(&work);
+
+        let away = remote_away(&bare);
+        let queued = changelog_add(&cfg, &make_inv(), &git, add_params("pushed once"))
+            .await
+            .unwrap();
+        remote_back(&bare, &away);
+
+        // Keep a copy of the spool file, flush, then put the copy back: the
+        // state a crash after the push would have left.
+        let ob = outbox::Outbox::for_clone(&work).unwrap();
+        let spool = work
+            .join(".git")
+            .join("hlctrl-outbox")
+            .join(format!("{}.json", queued.queue_id.unwrap()));
+        let copy = std::fs::read(&spool).unwrap();
+        assert_eq!(ob.flush(&git, "master").await.landed.len(), 1);
+        std::fs::write(&spool, copy).unwrap();
+
+        let report = ob.flush(&git, "master").await;
+        assert_eq!(report.landed.len(), 1);
+        assert_eq!(report.remaining, 0);
+        assert_eq!(remote_entries(&bare).len(), 1, "no duplicate");
+        assert!(ob.is_empty());
+    }
+
+    /// A hook rejection is the entry's own fault: it is an error, not a
+    /// queued entry (and a queued one the hook later refuses is set aside).
+    #[tokio::test]
+    async fn a_hook_rejection_is_not_queued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho refused by policy >&2\nexit 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_sync(
+            &bare,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+
+        let cfg = Config::with_state_root(&work);
+        let git = GitRepo::new(&work);
+        let err = changelog_add(&cfg, &make_inv(), &git, add_params("refused"))
+            .await
+            .expect_err("a hook rejection is an error");
+        assert!(matches!(err, HlError::Schema { .. }), "{err:?}");
+        assert!(
+            changelog_list(&cfg, &ChangelogFilter::default())
+                .unwrap()
+                .queued
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_the_hook_refuses_on_flush_is_set_aside_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        let git = GitRepo::new(&work);
+
+        let away = remote_away(&bare);
+        changelog_add(&cfg, &make_inv(), &git, add_params("will be refused"))
+            .await
+            .unwrap();
+        remote_back(&bare, &away);
+
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho refused by policy >&2\nexit 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_sync(
+            &bare,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+
+        let ob = outbox::Outbox::for_clone(&work).unwrap();
+        let report = ob.flush(&git, "master").await;
+        assert_eq!(report.rejected.len(), 1, "{report:?}");
+        assert_eq!(report.remaining, 0);
+        assert!(ob.is_empty());
+        assert!(
+            work.join(".git")
+                .join("hlctrl-outbox")
+                .join("rejected")
+                .read_dir()
+                .unwrap()
+                .count()
+                == 1
+        );
+    }
+
+    /// The result of a tool that records a change while the remote is down
+    /// says so: logged, not pushed, queued.
+    #[tokio::test]
+    async fn log_compose_reports_a_queued_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, work) = setup_git_repo(&tmp);
+        let cfg = Config::with_state_root(&work);
+        std::fs::create_dir_all(cfg.inventory_path().parent().unwrap()).unwrap();
+        std::fs::write(cfg.inventory_path(), INV_YAML).unwrap();
+        let git = GitRepo::new(&work);
+        let guard = tokio::sync::RwLock::new(());
+
+        let away = remote_away(&bare);
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("recreate traefik"),
+            EntryMode::DEFAULT,
+        )
+        .await;
+        assert_eq!(v["logged"], true, "{v}");
+        assert_eq!(v["pushed"], false, "{v}");
+        assert_eq!(v["queued"], true, "{v}");
+        assert!(v["queue_id"].is_string(), "{v}");
+        assert!(v["error"].is_string(), "{v}");
+
+        remote_back(&bare, &away);
+        let v = log_compose(
+            &cfg,
+            &git,
+            &guard,
+            "box4",
+            "up",
+            None,
+            Some("recreate again"),
+            EntryMode::DEFAULT,
+        )
+        .await;
+        assert_eq!(v["logged"], true, "{v}");
+        assert_eq!(v["pushed"], true, "{v}");
+        assert_eq!(remote_entries(&bare).len(), 2, "the queued entry followed");
     }
 }
 
