@@ -237,7 +237,7 @@ jobs:
           fi
           echo "${TAG} is the highest stable release tag."
 
-      - name: Promote to :vX.Y.Z and :latest
+      - name: Check :sha-<commit> is the pinned digest
         shell: bash
         env:
           COMMIT: ${{ needs.check.outputs.commit }}
@@ -249,7 +249,13 @@ jobs:
             echo "::error::${IMAGE}:sha-${COMMIT} is '${current}', not the pinned ${DIGEST}."
             exit 1
           fi
-          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" "${TAG}" latest
+
+      - name: Promote to :vX.Y.Z and :latest
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.7.1
+        with:
+          image: ${{ env.IMAGE }}
+          digest: ${{ env.DIGEST }}
+          tags: ${{ env.TAG }} latest
 
       - name: Remove the registry credentials
         if: always()
