@@ -359,6 +359,9 @@ pub struct Propagator {
     /// when a reload of the server policy changes its `approval` section.
     /// `None` tells no one.
     operator_sessions: Option<OperatorSessions>,
+    /// Woken by every push to the state repo (the remote answered, so what an
+    /// outage left behind can be pushed now).
+    state_retry: Option<Arc<crate::state_retry::StateRetry>>,
 }
 
 /// What [`Propagator::pull_and_route`] found: the two heads, the steps so
@@ -408,6 +411,7 @@ impl Propagator {
             update_opts: UpdateOpts::default(),
             fleet: None,
             operator_sessions: None,
+            state_retry: None,
         }
     }
 
@@ -415,6 +419,13 @@ impl Propagator {
     /// server policy's `approval` section.
     pub fn with_operator_sessions(mut self, sessions: OperatorSessions) -> Self {
         self.operator_sessions = Some(sessions);
+        self
+    }
+
+    /// This propagator waking the state retry loop (`crate::state_retry`) on
+    /// every push it is told of.
+    pub(crate) fn with_state_retry(mut self, retry: Arc<crate::state_retry::StateRetry>) -> Self {
+        self.state_retry = Some(retry);
         self
     }
 
@@ -501,6 +512,9 @@ impl Propagator {
     /// report is kept as the last apply and returned.
     pub async fn apply(&self, delivery: &str) -> ApplyReport {
         let at = Timestamp::now();
+        if let Some(retry) = &self.state_retry {
+            retry.nudge();
+        }
         let Routed {
             old_head,
             new_head,
