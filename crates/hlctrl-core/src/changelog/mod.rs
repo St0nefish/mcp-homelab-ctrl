@@ -15,10 +15,16 @@
 //! scratch space — the rendered entry and the index it is staged through —
 //! in a temp directory outside the repository.
 //!
-//! The consequence for a caller: when this returns, the entry is on the
-//! **remote**.  It appears in the local checkout only once that clone next
+//! The consequence for a caller: when this returns `landed`, the entry is on
+//! the **remote**.  It appears in the local checkout only once that clone next
 //! pulls, so [`changelog_list`] and [`changelog_show`], which read the working
 //! tree, will not report a just-added entry before then.
+//!
+//! When the remote cannot be reached the entry is not dropped: it is spooled
+//! to the clone's [`outbox`] and the result says `queued` (`landed` false).
+//! The outbox is pushed by the next successful [`changelog_add`] on that
+//! clone, or by the server's retry loop; [`changelog_list`] shows what is
+//! still queued.
 //!
 //! A server-side pre-receive hook validates the Markdown; if it rejects the
 //! push, `changelog_add` returns `HlError::Schema` without retry — there is
@@ -118,6 +124,13 @@ pub struct ChangelogAddParams {
 /// occupies **in the remote**, which is where it now is — see the module doc:
 /// nothing was written into the local checkout, so the entry will not be on
 /// disk here until this clone pulls.
+///
+/// When landing fails with a git failure (the remote unreachable, or the push
+/// lost the race on every attempt), the entry is queued in the [`outbox`]
+/// instead and the result is `{ file, landed: false, via: "queued", queued:
+/// true, queue_id, queue_error }`, `file` being the path it will take unless a
+/// file of that name appears on the remote first.  A pre-receive rejection
+/// stays an error.
 ///
 /// # Errors
 ///
@@ -649,7 +662,9 @@ pub struct ChangeRecord<'a> {
 /// changelog under the `area` and `op` tags, when a reason was given: the
 /// entry both ingress paths write for a tool's `reason`.
 ///
-/// Returns `{"logged": true, "file"}`, or `{"logged": false, "reason"}` when
+/// Returns `{"logged": true, "pushed": true, "file"}` (or the queued form,
+/// [`changelog_outcome`], when the state repo could not be reached), or
+/// `{"logged": false, "reason"}` when
 /// `mode` writes none, the first that applies of:
 ///
 /// - `"suppressed"`: the call asked for no entry ([`ChangelogRequest::Suppress`]);

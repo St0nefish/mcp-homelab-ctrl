@@ -2159,6 +2159,30 @@ node it meant to reach.
   is nothing local to roll back, and the unreferenced objects are reaped by
   `git gc`.
 
+- **An unreachable state repo queues the entry; it never drops it.** The change
+  an entry records has already happened, so a landing that fails with a git
+  failure (the remote down or answering 5xx, as while the Traefik in front of
+  Gitea is recreated by the very call being recorded, or a push that lost the
+  race on every attempt) writes the validated, rendered entry to the clone's
+  **outbox** (`changelog::outbox`: JSON files in `<git-dir>/hlctrl-outbox/`) and
+  answers `queued`. The outbox holds files, not commits: a tool commit never
+  moves HEAD, and a commit on the checked-out branch would make the next
+  fast-forward pull of the clone diverge. It lives in the clone's git directory,
+  so it is never tracked, survives a restart with the clone, and is gone with it.
+  An entry is landed from the outbox through the same path as a live one
+  (out-of-tree build, the write guard of §11, never forced) with its name chosen
+  from the remote listing at that time; the spool file is removed only after the
+  push, and an entry already on the remote under its own name and content is
+  cleared, not pushed again. The server's retry loop (`state_retry`) flushes
+  the outbox at start, every minute and on every push to the state repo
+  (webhook), backing off while the remote stays down; a successful
+  `changelog_add` also flushes the clone it ran on, which is how the CLI (no
+  loop) catches up. A pre-receive hook rejection stays permanent: it is an error
+  when the entry is added, and an entry the hook refuses later is moved to the
+  outbox's `rejected/` for the owner. The same loop re-runs the baseline history
+  reconcile while a call reported `history: pending`, so that outage is caught up
+  as well. `changelog_list` lists the queued entries beside the clone's own.
+
 - **User-visible consequence: a landed entry is on the remote, not in the local
   checkout.** It appears there when that clone next pulls — via the push-webhook
   (§3.1) on the MCP host, or a manual `git pull` for a CLI user. `changelog_list`
