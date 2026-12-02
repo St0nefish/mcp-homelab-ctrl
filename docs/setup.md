@@ -639,7 +639,11 @@ automatic catch-up says `reconcile`. The files hold the record's items (binds, n
 capabilities, devices, ...) and no secret value: they are scrubbed and masked before they are
 written. Nodes never push. A commit that could not be pushed (the remote unreachable, a hook
 refusing) does not fail the change; the tool reports `history.status: pending` and the next
-reconcile commits it. The server reconciles every node at start, in the background; `hlctrl
+reconcile commits it (the server re-runs one in the background while a `pending` is
+outstanding). A changelog entry that could not be pushed is queued in
+`<git-dir>/hlctrl-outbox/` of the state clone and pushed when the remote answers (see
+TOOLS.md, `homelab_changelog_add`): keep the clone on the server's persistent volume, because
+deleting it deletes the queue. The server reconciles every node at start, in the background; `hlctrl
 state sync-baselines [--node <name> | --all-nodes]` does it on demand and is how the history
 is created for baselines that have none yet.
 

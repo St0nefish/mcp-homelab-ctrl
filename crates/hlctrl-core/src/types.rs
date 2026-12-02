@@ -231,12 +231,47 @@ pub struct ChangelogAddResult {
     /// told it was rewritten rather than having to diff the file to find out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules_applied: Vec<String>,
+    /// `true` when the state repo could not be reached and the entry was
+    /// written to the local outbox instead (`landed` is then `false`, `via`
+    /// is `"queued"`, and `file` is the path the entry will take unless a
+    /// file of that name appears on the remote first). The outbox pushes it
+    /// when the remote is back; nothing is lost. Omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
+    /// The outbox id of a queued entry (`homelab_changelog_list`'s `queued`
+    /// rows carry the same id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    /// Why the entry could not be pushed now (the git failure), for a queued entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangelogListResult {
     pub count: usize,
     pub entries: Vec<ChangelogEntrySummary>,
+    /// Entries written to the local outbox that are not on the remote yet
+    /// (see [`ChangelogAddResult::queued`]); not part of `count` or `entries`,
+    /// which list the clone's `changes/`. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<QueuedEntry>,
+}
+
+/// One entry waiting in the changelog outbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedEntry {
+    /// The outbox id.
+    pub id: String,
+    pub date: String,
+    pub summary: String,
+    /// When it was queued (RFC 3339).
+    pub queued_at: String,
+    /// Pushes tried since it was queued.
+    pub attempts: u32,
+    /// The failure of the last push, if one was tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// One changelog entry a search matched: the entry's own fields from the
@@ -373,6 +408,9 @@ mod tests {
             pr_number: None,
             url: None,
             rules_applied: Vec::new(),
+            queued: false,
+            queue_id: None,
+            queue_error: None,
         };
         let json = serde_json::to_string(&r).expect("serialize");
         assert!(

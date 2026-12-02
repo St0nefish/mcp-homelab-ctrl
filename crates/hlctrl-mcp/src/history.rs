@@ -26,7 +26,7 @@ impl HomelabServer {
         reason: Option<&str>,
     ) -> Value {
         let git = self.state_git();
-        hlctrl_core::baseline_history::record(
+        let value = hlctrl_core::baseline_history::record(
             &self.history_store(&git),
             &hlctrl_core::baseline_history::HistoryNode {
                 runner: self.runner.as_ref(),
@@ -38,7 +38,17 @@ impl HomelabServer {
             &hlctrl_core::baseline_history::Cause::Tool { tool, reason },
         )
         .await
-        .to_value()
+        .to_value();
+        self.note_history(&value)
+    }
+
+    /// Have the state retry loop finish a `pending` history: `value` as the
+    /// call reports it, returned unchanged.
+    fn note_history(&self, value: &Value) -> Value {
+        if value.get("status").and_then(Value::as_str) == Some("pending") {
+            self.state_retry.history_pending();
+        }
+        value.clone()
     }
 
     /// Remove `project`'s copy on `node` from the baseline history in git,
@@ -55,14 +65,15 @@ impl HomelabServer {
         reason: Option<&str>,
     ) -> Value {
         let git = self.state_git();
-        hlctrl_core::baseline_history::remove(
+        let value = hlctrl_core::baseline_history::remove(
             &self.history_store(&git),
             node,
             project,
             &hlctrl_core::baseline_history::Cause::Tool { tool, reason },
         )
         .await
-        .to_value()
+        .to_value();
+        self.note_history(&value)
     }
 
     /// The state clone the history is committed through.

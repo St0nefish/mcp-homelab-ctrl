@@ -670,8 +670,16 @@ and disagree resolve to the stricter (`propose` over `required` over
     `server.yaml` setting of `record` or `on_request` replaces the built-in
     default for its op.
   - *Recorded.* Otherwise the entry is written:
-    `{"logged": true, "file": "..."}`, or `{"logged": false, "error": "..."}`
-    when it could not be, which never fails the change (it already happened).
+    `{"logged": true, "pushed": true, "file": "..."}` once it is on the state
+    repo. When the state repo cannot be reached (an outage, or the Traefik in
+    front of Gitea being recreated by the very call) the entry is not lost: it
+    is queued in the clone's outbox and the answer is `{"logged": true,
+    "pushed": false, "queued": true, "file": "...", "queue_id": "...",
+    "error": "<why it could not be pushed>"}` (`file` is where it will land
+    unless a file of that name appears on the remote first). The server pushes
+    a queued entry when the state repo answers again (§`homelab_changelog_add`,
+    *Outbox*). `{"logged": false, "error": "..."}` means it could not even be
+    queued; none of these fails the change (it already happened).
     A tool's section may add an outcome of its own (`unchanged`, `null`).
     Because the reason is checked before the routine rule, an operator's exec
     without a `reason` reports `no reason`; a grant always gives a reason
@@ -2503,8 +2511,9 @@ its owner, group and mode.
   compose file while the standards are on (§Conventions, *Compose
   standards*); a grant's edit with an error finding is refused `denied`
   (rule `standards`).
-  `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
-  "error": "..."}`, or `{"logged": false, "reason": ...}` (`suppressed`
+  `changelog` is `{"logged": true, "pushed": true, "file": "..."}`, the
+  queued form `{"logged": true, "pushed": false, "queued": true, ...}`,
+  `{"logged": false, "error": "..."}`, or `{"logged": false, "reason": ...}` (`suppressed`
   under `changelog: false`, `policy` under the owner's `never`, `no reason`
   when `reason` was omitted/blank, `routine` under an `on_request` setting
   without `changelog: true`; §Conventions, *The automatic changelog entry*)
@@ -4049,9 +4058,20 @@ Read the changelog: list entries, or with `id` show one.
       { "file": "changes/YYYY-MM-DD-foo.md", "date": "YYYY-MM-DD",
         "summary": "...", "nodes": ["box1"], "tags": ["docker"],
         "issues": [124] }
+    ],
+    "queued": [
+      { "id": "0001780414200000-a1b2c3", "date": "YYYY-MM-DD",
+        "summary": "...", "queued_at": "2026-06-02T15:30:00Z",
+        "attempts": 2, "last_error": "..." }
     ]
   }
   ```
+
+  `entries` and `count` list the clone's `changes/`. `queued` lists the entries
+  waiting in the outbox because the state repo could not be reached when they
+  were written (§`homelab_changelog_add`, *Outbox*): they are not in `entries`
+  until pushed and the clone has pulled them. `queued` is omitted when there
+  are none, and no filter applies to it.
 
 - **Returns**, with `id`: `{ "content": "..." }` — the raw Markdown file content
   (YAML frontmatter and body together, unparsed).
@@ -4259,12 +4279,35 @@ entry here.
   appear on disk until that clone next pulls, so a `homelab_changelog_list`
   immediately afterwards will not show it. See DESIGN.md.
 
+  **Outbox (both callers).** The change an entry records has already happened,
+  so an entry that cannot be pushed is kept, not dropped. When the push
+  fails with a git failure (the state repo is unreachable, answers 5xx, or the
+  push lost the race on every attempt), the validated, rendered entry is written
+  to the clone's outbox (`<git-dir>/hlctrl-outbox/`, inside the clone and never
+  tracked, so it survives a restart with the clone) and the call answers
+  `queued`. Each queued entry is pushed, oldest first, through the same write
+  guard and never forced: by the server's background loop (at start, every
+  minute, backing off to half an hour while the remote stays down, and
+  at once when a push to the state repo reaches the webhook), by the next
+  successful `changelog_add` of that clone, which pushes at most a few queued
+  entries before it answers (the CLI has no loop, so this is how it catches up),
+  and a name that collides on the remote gets a suffix. An entry the remote's pre-receive
+  hook refuses is permanent, as for a live entry: it is not queued when added,
+  and one that the hook refuses on a later push is moved to `rejected/` in the
+  outbox for the owner and never retried. The queue is listed by
+  `homelab_changelog_list` (`queued`). Deleting the state clone deletes its outbox.
+
 - **Returns:**
 
   ```json
   { "file": "changes/YYYY-MM-DD-HHMMSS-build-devbox-a1b2c3.md",
     "landed": true, "via": "push", "rules_applied": ["MD009", "MD032"] }
   ```
+
+  When the entry was queued instead (above): `"landed": false`, `"via":
+  "queued"`, `"queued": true`, `"queue_id"` (the id `homelab_changelog_list`
+  shows in `queued`) and `"queue_error"` (why the push failed); `file` is where
+  the entry will land.
 
   `rules_applied` lists the markdown rules that changed the submitted body, and
   is **omitted entirely** when nothing needed fixing. Read it: a non-empty list
@@ -4274,8 +4317,10 @@ entry here.
   auto-fix fails to converge, and a **server-side pre-receive hook rejection**
   (distinct from a retryable non-fast-forward) — plus `unknown_node`, and `git`
   (the push failed other than by a pre-receive rejection, or lost the
-  non-fast-forward race on all 3 attempts), and `write_refused` (the write
-  guard refused the commit; not reached by a well-formed entry).
+  non-fast-forward race on all 3 attempts) only when the entry could not be
+  queued either (the clone has no git directory to hold the outbox, or it is
+  not writable), and `write_refused` (the write guard refused the commit; not
+  reached by a well-formed entry).
 
 - **CLI.** `hlctrl changelog add --summary S [--node N]… [--tag T]…
   [--issue N]… [--body B | --body-file FILE] [--date YYYY-MM-DD]`: the same
@@ -5919,8 +5964,11 @@ digest.
     (`hlctrl compose pull`) carries it in its `--json` output and does not
     render it for a terminal.
 
-  `changelog` is one of: `{"logged": true, "file": "..."}` on a successful
-  changelog write, `{"logged": false, "error": "..."}` if it failed, or
+  `changelog` is one of: `{"logged": true, "pushed": true, "file": "..."}` on a
+  successful changelog write, `{"logged": true, "pushed": false, "queued": true,
+  "file": "...", "queue_id": "...", "error": "..."}` when the state repo could not
+  be reached and the entry was queued for a later push (§Conventions, *The
+  automatic changelog entry*), `{"logged": false, "error": "..."}` if it failed, or
   `{"logged": false, "reason": ...}` with `suppressed` (`changelog: false`),
   `policy` (the owner's `never`), `no reason` (`reason` omitted or blank) or
   `routine` (a routine op without `changelog: true`), the first that applies
@@ -6256,8 +6304,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   **reconcile** (a pending *removal* is not: a reconcile keeps the file of a
   project the node does not define; repeat the item-less
   `homelab_compose_baseline_remove`, which removes it); the server runs one in the background at start, after the
-  first pull and the node reconciles (it never delays or fails startup), and
-  `hlctrl state sync-baselines` runs one on demand. A tenant's own run
+  first pull and the node reconciles (it never delays or fails startup), runs
+  one again while a `pending` it reported is outstanding (every minute,
+  backing off to half an hour while the state repo stays unreachable, until a
+  reconcile commits everything), and `hlctrl state sync-baselines` runs one on
+  demand. A tenant's own run
   changes the node's record only by seeding it the first time; that copy
   also waits for a reconcile. The file's path and the commit go through
   `GitRepo::land_tool_commit` under the `baseline/` area alone (any other
@@ -6711,7 +6762,7 @@ emitted.
       { "step": "verified_gone", "dataset": "pool4/backup/syncoid/app" }
     ],
     "destroyed": ["pool4/backup/syncoid/app@s1", "pool4/backup/syncoid/app"],
-    "changelog": { "logged": true, "file": "changes/YYYY-MM-DD-....md" } }
+    "changelog": { "logged": true, "pushed": true, "file": "changes/YYYY-MM-DD-....md" } }
   ```
 
   `node` is the inventory node. `steps` lists the steps that ran, in the order
@@ -6724,7 +6775,8 @@ emitted.
   `verified_gone` (`dataset`). `destroyed` is what the preflight's dry run said
   would be destroyed, not a post-hoc listing; a name the guard hides is not in
   it. `changelog` is the shape `homelab_compose` uses:
-  `{"logged": true, "file": "..."}` on success,
+  `{"logged": true, "pushed": true, "file": "..."}` on success (or the queued
+  form, `"pushed": false, "queued": true`, when the state repo was unreachable),
   `{"logged": false, "error": "..."}` if the entry failed, or
   `{"logged": false, "reason": "no reason"}` when `reason` was omitted/blank
   (or `policy` / `routine` under the owner's `never` / `on_request` setting

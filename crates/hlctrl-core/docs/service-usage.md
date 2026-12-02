@@ -757,7 +757,10 @@ name, judged here.
   `rm` and `rmi` are routine: they are recorded only when you pass `changelog: true`,
   so pass it for an exec or restart that changes something. The owner's server policy
   can make an op or a project record by default, only on request, or never; the result's
-  `changelog` says which rule held (`routine`, `policy`, `no reason`, `suppressed`).
+  `changelog` says which rule held (`routine`, `policy`, `no reason`, `suppressed`). A
+  recorded entry says `pushed: true`; when the state repo could not be reached it says
+  `queued: true` (and `pushed: false`): the entry is kept and pushed when the repo
+  answers, so do not add it again.
   - **admin:** a reason is optional unless the server's policy asks for one, and
     without one nothing is recorded. `changelog: false` skips the entry of a change too
     small to record.
@@ -1005,7 +1008,8 @@ beyond it.
   the state repo (`baseline/<node>/<project>.json`, one commit with your `reason`), so the
   owner can read how the ceiling came to be; the result's `history` says `committed`,
   `unchanged`, or `pending` (git could not be reached: the change stands and the next
-  reconcile, `hlctrl state sync-baselines`, commits it). The node's record stays the
+  reconcile commits it; the server retries in the background, and
+  `hlctrl state sync-baselines` runs one on demand). The node's record stays the
   authority.
 - **Tenant:**
   - **What the owner set up stays usable.** An item the baseline holds for a service is

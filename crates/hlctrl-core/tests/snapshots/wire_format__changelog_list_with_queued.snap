@@ -1,0 +1,18 @@
+---
+source: crates/hlctrl-core/tests/wire_format.rs
+expression: resp
+---
+{
+  "count": 0,
+  "entries": [],
+  "queued": [
+    {
+      "id": "0001780414200000-ab12cd",
+      "date": "2026-06-02",
+      "summary": "Recreated traefik",
+      "queued_at": "2026-06-02T15:30:00Z",
+      "attempts": 2,
+      "last_error": "503"
+    }
+  ]
+}

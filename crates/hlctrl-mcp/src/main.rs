@@ -99,6 +99,7 @@ mod proposals;
 mod role;
 mod sessions;
 mod startup_secrets;
+mod state_retry;
 mod store;
 mod untrusted;
 mod webhook;
@@ -228,6 +229,9 @@ struct HomelabServer {
     runner: Arc<dyn SshRunner>,
     /// Protects concurrent access to the `state_root` working tree.
     state_guard: Arc<tokio::sync::RwLock<()>>,
+    /// What the state repo missed while it was unreachable (the changelog
+    /// outbox, a pending baseline history), and the loop that catches it up.
+    state_retry: Arc<state_retry::StateRetry>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
     /// The server policy (`server.yaml`): for every tool, whether it needs a
@@ -396,6 +400,7 @@ impl HomelabServer {
             cfg,
             runner: Arc::new(runner),
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
+            state_retry: Arc::default(),
             scheduler,
             policy,
             state_auth: None,
@@ -10737,6 +10742,9 @@ where
 {
     tokio::spawn(async move {
         after_pull.await;
+        // Entries an earlier run queued while the state repo was down: pushed
+        // first, as the clone has just been pulled and the remote answered.
+        server.flush_changelog_outbox().await;
         server.reconcile_baseline_history("server start").await;
     })
 }
@@ -11244,7 +11252,12 @@ async fn main() -> anyhow::Result<()> {
         server.audit.clone(),
     )
     .with_fleet(server.fleet.clone(), server.sessions.clone())
-    .with_operator_sessions(server.operator_sessions.clone());
+    .with_operator_sessions(server.operator_sessions.clone())
+    .with_state_retry(Arc::clone(&server.state_retry));
+    // What the state repo missed while it was unreachable (queued changelog
+    // entries, a pending baseline history) is caught up here, in the
+    // background, whenever the remote answers (`state_retry`).
+    server.spawn_state_retry();
     let health_state = Arc::new(
         health_state
             .with_last_apply(propagator.last_apply())
@@ -16003,6 +16016,7 @@ mod tests {
             cfg: Arc::new(Config::with_state_root(dir)),
             runner,
             state_guard: Arc::new(tokio::sync::RwLock::new(())),
+            state_retry: Arc::default(),
             scheduler: Arc::new(Scheduler::new(SchedulerConfig::default())),
             policy: policy::SharedPolicy::new(policy::PolicyConfig::defaults()),
             state_auth: None,
@@ -39503,6 +39517,7 @@ nodes:
     mod lifecycle_edge;
     mod proposals_edge;
     mod service_edge;
+    mod state_retry_edge;
 
     /// The MCP protocol revisions the server serves
     /// (`HomelabServer::supported_protocol_versions`): those without an
