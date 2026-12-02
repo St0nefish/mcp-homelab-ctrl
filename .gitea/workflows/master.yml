@@ -305,7 +305,7 @@ jobs:
           smoke-script: smoke-test-image.sh
           smoke-args: ${{ needs.prepare.outputs.manifest }} ${{ needs.prepare.outputs.tree }}
 
-      - name: Tag the tested build for this commit
+      - name: Pick the digest to tag
         id: tag
         shell: bash
         env:
@@ -313,15 +313,20 @@ jobs:
         run: |
           set -euo pipefail
           echo "mode ${MODE}: ${{ needs.prepare.outputs.reason }}"
-          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" "${SHA_TAG}" "${DEV_VERSION}"
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the tested build for this commit
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.7.1
+        with:
+          image: ${{ env.IMAGE }}
+          digest: ${{ steps.tag.outputs.digest }}
+          tags: ${{ env.SHA_TAG }} ${{ env.DEV_VERSION }}
 
       # Only master's tip moves :dev, so a slower run for an older commit never moves it
       # backwards.
-      - name: Move :dev
+      - name: Check this commit is master's tip
+        id: tip
         shell: bash
-        env:
-          DIGEST: ${{ steps.tag.outputs.digest }}
         run: |
           set -euo pipefail
           tip=$(git ls-remote origin refs/heads/master | cut -f1)
@@ -331,9 +336,18 @@ jobs:
           fi
           if [ "${tip}" != "${COMMIT}" ]; then
             echo "::notice::${COMMIT} is no longer master's tip (${tip}); leaving :dev alone."
-            exit 0
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
           fi
-          .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" dev
+
+      - name: Move :dev
+        if: steps.tip.outputs.current == 'true'
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.7.1
+        with:
+          image: ${{ env.IMAGE }}
+          digest: ${{ steps.tag.outputs.digest }}
+          tags: dev
 
       - name: Prune old tested builds (newest KEEP_VERSIONS tree- tags, KEEP_HELPERS helpers)
         run: |
@@ -426,36 +440,42 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         run: .gitea/scripts/docker-config.sh setup
 
-      - name: Pick buildx driver
+      # image-build runs its smoke script from $RUNNER_TEMP/ci-scripts and keys the build on a tree.
+      - name: Keep the scripts aside and read the tree
         if: steps.check.outputs.changed == 'true'
-        id: buildx-driver
-        # dind (DOCKER_HOST set) refuses --privileged, so docker-container cannot boot there
+        id: tree
+        shell: bash
         run: |
-          if [ -n "${DOCKER_HOST:-}" ]; then echo "driver=docker" >> "$GITHUB_OUTPUT"; else echo "driver=docker-container" >> "$GITHUB_OUTPUT"; fi
+          set -euo pipefail
+          scripts="${RUNNER_TEMP}/ci-scripts"
+          rm -rf "${scripts}"
+          cp -r .gitea/scripts "${scripts}"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
-      - name: Set up builder
+      # Left as :build-tree-<tree> (tag-tree false); :latest is what the VM suite reads.
+      - name: Build and smoke-test the ci-test image
+        id: build
         if: steps.check.outputs.changed == 'true'
-        uses: docker/setup-buildx-action@v3.12.0
+        uses: https://github.com/St0nefish/ci-tools/actions/image-build@v0.7.1
         with:
-          driver: ${{ steps.buildx-driver.outputs.driver }}
-          name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+          image: ${{ env.CI_TEST_IMAGE_REPO }}
+          tree: ${{ steps.tree.outputs.tree }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ env.OWNER }}
+          password: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
+          tag-tree: "false"
+          cache: registry
+          builder-name: ci-hlctrl-${{ github.job }}-buildx-${{ github.run_id }}
+          file: integration/ci-test-image/Dockerfile
+          smoke-script: smoke-test-ci-test-image.sh
 
-      - name: Login to registry
+      - name: Tag ci-test:latest
         if: steps.check.outputs.changed == 'true'
-        env:
-          TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
-        run: echo "${TOKEN}" | docker login "${REGISTRY}" -u "${OWNER}" --password-stdin
-
-      - name: Build and push ci-test:latest
-        if: steps.check.outputs.changed == 'true'
-        run: |
-          docker buildx build \
-            --push \
-            --cache-from "type=registry,ref=${CI_TEST_IMAGE_REPO}:buildcache" \
-            --cache-to "type=registry,ref=${CI_TEST_IMAGE_REPO}:buildcache,mode=max" \
-            --tag "${CI_TEST_IMAGE_REPO}:latest" \
-            --file integration/ci-test-image/Dockerfile \
-            .
+        uses: https://github.com/St0nefish/ci-tools/actions/retag-image@v0.7.1
+        with:
+          image: ${{ env.CI_TEST_IMAGE_REPO }}
+          digest: ${{ steps.build.outputs.digest }}
+          tags: latest
 
       - name: Remove the registry credentials
         if: always()
