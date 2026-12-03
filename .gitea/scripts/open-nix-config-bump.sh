@@ -79,11 +79,11 @@ gh_api() { # gh_api <method> <path> [json body]; prints the body, fails on non-2
     -H 'X-GitHub-Api-Version: 2022-11-28')
   [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data "$body")
   code=$(curl "${args[@]}" "${api}${path}") || {
-    echo "::error::${method} ${path}: transport error"
+    echo "::error::${method} ${path}: transport error" >&2
     return 1
   }
   if [[ "$code" != 2* ]]; then
-    echo "::error::${method} ${path}: HTTP ${code}: $(head -c 500 "${tmp}/resp")"
+    echo "::error::${method} ${path}: HTTP ${code}: $(head -c 500 "${tmp}/resp")" >&2
     return 1
   fi
   cat "${tmp}/resp"
