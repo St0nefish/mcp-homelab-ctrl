@@ -1474,7 +1474,7 @@ struct CreateScaffoldArg {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ProjectCreateParams {
-    /// The node (a ZFS node with one projects root).
+    /// The node (a ZFS node; with several projects roots, the one at its `docker_root`).
     node: String,
     /// `[a-z0-9][a-z0-9_-]*`: the name compose derives from the directory.
     project: String,
