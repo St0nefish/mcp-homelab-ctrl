@@ -925,6 +925,11 @@ mod root_tests {
             "docker_root beneath a root"
         );
         assert_eq!(pick(&r, Some("/pool1/docker"), None).unwrap().0, "a");
+        assert_eq!(
+            pick(&r, Some("/pool1/docker/"), None).unwrap().0,
+            "a",
+            "a trailing slash is no difference"
+        );
     }
 
     #[test]
