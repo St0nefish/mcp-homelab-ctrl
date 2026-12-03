@@ -8935,7 +8935,7 @@ without a shell or HTTP client (**standards**). The mounted container fails
 to start after a dockerd restart or a reboot on a node whose Docker uses the
 zfs graph driver, so use `probe` on overlayfs nodes only.
 
-The node needs exactly one projects root (else `invalid_input`); on ZFS it
+The create lands in the node's one projects root, or when the policy has several, the one at the node's inventory `docker_root` (else `invalid_input`); on ZFS it
 is the mountpoint of a dataset. On ZFS the node's
 `standards.nodes.<node>.datasets` give the properties (`props`) and the
 sanoid template (`sanoid_template`) of every create; they never ask.

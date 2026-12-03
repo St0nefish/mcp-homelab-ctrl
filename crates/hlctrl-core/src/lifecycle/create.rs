@@ -195,13 +195,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         .filter(|(_, r)| r.projects)
         .map(|(n, r)| (n.clone(), r.path.to_string()))
         .collect();
-    let [(root, root_path)] = roots.as_slice() else {
-        return Err(invalid(format!(
-            "{} has {} projects roots in its policy; a create needs exactly one",
-            req.node,
-            roots.len()
-        )));
-    };
+    let (root, root_path) = pick_root(&req.node, &roots, entry.docker_root.as_deref())?;
     let dir = format!("{root_path}/{project}");
     let at = |rel: &str| -> Result<PathRef> {
         Ok(PathRef {
@@ -747,18 +741,88 @@ pub async fn preflight(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal
 ///
 /// As [`plan`]'s root lookup.
 pub async fn projects_root(ctx: &LifecycleCtx<'_>, node: &str) -> Result<String> {
+    let entry = ctx.entry(node)?;
     let policy = ctx.client(node)?.policy().await?;
-    let roots: Vec<String> = policy
+    let roots: Vec<(RootName, String)> = policy
         .roots()
         .iter()
         .filter(|(_, r)| r.projects)
-        .map(|(n, _)| n.to_string())
+        .map(|(n, r)| (n.clone(), r.path.to_string()))
         .collect();
-    match roots.as_slice() {
-        [one] => Ok(one.clone()),
-        _ => Err(invalid(format!(
-            "{node} has {} projects roots in its policy; a create needs exactly one",
-            roots.len()
+    let (name, _) = pick_root(node, &roots, entry.docker_root.as_deref())?;
+    Ok(name.to_string())
+}
+
+/// The projects root a create lands in: the only one, or when the policy has
+/// several, the one at the node's inventory `docker_root`.
+///
+/// # Errors
+///
+/// `invalid_input` when there is none, or several and none is at
+/// `docker_root`.
+fn pick_root<'a>(
+    node: &str,
+    roots: &'a [(RootName, String)],
+    docker_root: Option<&str>,
+) -> Result<(&'a RootName, &'a String)> {
+    match roots {
+        [(n, p)] => Ok((n, p)),
+        [] => Err(invalid(format!(
+            "{node} has no projects root in its policy; a create needs one"
         ))),
+        many => {
+            let want = docker_root.map(|d| d.trim_end_matches('/'));
+            let mut at = many
+                .iter()
+                .filter(|(_, p)| Some(p.trim_end_matches('/')) == want);
+            match (at.next(), at.next()) {
+                (Some((n, p)), None) => Ok((n, p)),
+                _ => Err(invalid(format!(
+                    "{node} has {} projects roots in its policy and none is at its inventory \
+                     docker_root; a create needs one",
+                    many.len()
+                ))),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pick_root_tests {
+    use super::*;
+
+    fn roots(v: &[(&str, &str)]) -> Vec<(RootName, String)> {
+        v.iter()
+            .map(|(n, p)| (RootName::parse(n).unwrap(), (*p).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_only_root_wins_whatever_docker_root_is() {
+        let r = roots(&[("docker", "/d")]);
+        assert_eq!(pick_root("n", &r, None).unwrap().1, "/d");
+        assert_eq!(pick_root("n", &r, Some("/other")).unwrap().1, "/d");
+    }
+
+    #[test]
+    fn several_roots_pick_the_one_at_docker_root() {
+        let r = roots(&[
+            ("docker", "/fast/docker/data"),
+            ("mctest", "/scratch/tdarr/test"),
+        ]);
+        let (n, _) = pick_root("n", &r, Some("/fast/docker/data/")).unwrap();
+        assert_eq!(n.as_str(), "docker");
+    }
+
+    #[test]
+    fn several_roots_without_a_match_are_refused() {
+        let r = roots(&[("a", "/a"), ("b", "/b")]);
+        assert!(pick_root("n", &r, None).is_err());
+        assert!(pick_root("n", &r, Some("/c")).is_err());
+    }
+
+    #[test]
+    fn no_root_is_refused() {
+        assert!(pick_root("n", &[], Some("/d")).is_err());
     }
 }
