@@ -122,6 +122,14 @@ grant's allowance or the baseline. An admin is not affected.
 - A project is one directory directly under a node's projects root:
   `<projects root>/<project>/`. It holds the compose file, `.env`, `secrets/` and the
   service's bind-mounted data. Nothing outside that directory belongs to the project.
+- A node may have several projects roots (roots with `projects: true` in its policy).
+  A project is found by name in whichever holds it; a name held by two directories is
+  `ambiguous`. `homelab_project_create` takes `root` (a root name) to choose where the new
+  project goes; without it a node with one projects root uses it, a node with several uses
+  the one its inventory `docker_root` lies in when exactly one does, and otherwise the call
+  is `invalid_input` listing the roots. This holds for an operator session and a grant alike
+  (a grant is told the roots only for a project it is granted). A create is refused,
+  `lifecycle:project_exists`, when another projects root already holds that project name.
 - Compose file names recognised, first match wins: `docker-compose.yml`,
   `docker-compose.yaml`, `compose.yml`, `compose.yaml`. A matching
   `compose.override.yml|yaml` (or `docker-compose.override.*`) is read with it. One set

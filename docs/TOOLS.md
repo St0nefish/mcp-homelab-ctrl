@@ -8910,14 +8910,15 @@ attached: `lifecycle_incomplete` with the cause `conflict`, reason
 
 ### `homelab_project_create`
 
-A new compose project in the node's projects root, in the homelab's layout,
-on any node filesystem. Ops
+A new compose project in one of the node's projects roots, in the homelab's
+layout, on any node filesystem. Ops
 `project.create` and (with `preflight: true`) `project.create_preflight`;
 mode `dynamic`. Grantable on a root rule, or a project rule naming the new
 project; never on a node rule.
 
 **Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
-derives from the directory); `owner?`, `group?`, `mode?` (of the project
+derives from the directory); `root?` (the name of a root of the node's
+policy with `projects: true`; see below); `owner?`, `group?`, `mode?` (of the project
 directory, as `homelab_dataset_create`, on every backend); `props?` (ZFS
 properties beyond the node's configured ones; `invalid_input` on a btrfs or
 directory node); `route?: {slug?}` (slug default the project's
@@ -8935,8 +8936,25 @@ without a shell or HTTP client (**standards**). The mounted container fails
 to start after a dockerd restart or a reboot on a node whose Docker uses the
 zfs graph driver, so use `probe` on overlayfs nodes only.
 
-The node needs exactly one projects root (else `invalid_input`); on ZFS it
-is the mountpoint of a dataset. On ZFS the node's
+The node needs at least one projects root (else `invalid_input`); on ZFS
+the root is the mountpoint of a dataset. **Which root:** `root` names it;
+it must be a root with `projects: true` (a root without, or one the policy
+does not have, is `invalid_input` listing the node's projects roots). Left
+out, a node with one projects root uses it, and a node with several uses the
+one its inventory `docker_root` lies in, when exactly one does; otherwise the
+call is `invalid_input` naming every projects root and its path, and nothing
+is guessed. This applies to the operator and to a grant alike: a grant's root
+rule is checked against the root so chosen. A bad or missing `root` is
+`invalid_input` for a grant too, but only once the grant is authorized for the
+project; a call outside its scope is `forbidden_by_grant` and names no root. A
+grant whose rule names a root, on a node with several projects roots, passes
+`root` (a call without it cannot match the rule and is `forbidden_by_grant`).
+On a node with several projects roots a project of the same name already in
+another of them refuses the create (`denied`, rule `lifecycle:project_exists`),
+since a name held by two directories is `ambiguous` to every later lookup; the
+check sees what the helper's `compose.discover` finds (a directory with a
+compose file, or a project with containers), not a bare directory; when the
+helper cannot list projects the create goes ahead with a plan warning. On ZFS the node's
 `standards.nodes.<node>.datasets` give the properties (`props`) and the
 sanoid template (`sanoid_template`) of every create; they never ask.
 
@@ -8993,7 +9011,7 @@ beyond a grant's is given (`dataset_props`), or a route is added
 unasked. **Left for you:** router rules and host labels, the services'
 contents and the first `up`, DNS and authentication rules.
 
-**CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
+**CLI:** `hlctrl project-create <project> --node N [--root R] [--owner O] [--group G]
 [--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
 [,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
 [--health service=command]... [--health-exec 'service=["argv",...]']...

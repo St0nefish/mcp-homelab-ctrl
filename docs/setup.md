@@ -241,7 +241,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 |---|---|
 | `version` | must be `1` |
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
-| `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind |
+| `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind. A node may have several `projects: true` roots (they may not overlap); a project create names one with `root`, or takes the one holding the inventory `docker_root` when exactly one does |
 | `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's dataset change there asks (`block_datasets` binds both) |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |

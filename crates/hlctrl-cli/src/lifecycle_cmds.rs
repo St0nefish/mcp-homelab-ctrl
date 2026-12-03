@@ -174,6 +174,11 @@ pub enum LifecycleCmd {
         project: String,
         #[arg(long)]
         node: String,
+        /// The projects root to create in, by its name in the node's policy.
+        /// Optional on a node with one projects root, and on a node with
+        /// several when its inventory `docker_root` lies in exactly one.
+        #[arg(long)]
+        root: Option<String>,
         #[arg(long)]
         owner: Option<String>,
         #[arg(long)]
@@ -795,6 +800,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         LifecycleCmd::Create {
             project,
             node,
+            root,
             owner,
             group,
             mode,
@@ -873,6 +879,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             let req = CreateReq {
                 node,
                 project,
+                root,
                 owner,
                 group,
                 mode,
@@ -1883,6 +1890,43 @@ mod tests {
                 ])
                 .await;
             assert!(r.unwrap(), "{out:?}");
+        }
+
+        /// `--root` names the projects root a create lands in: the node's
+        /// own root is accepted, one it does not have is refused before
+        /// anything is made.
+        #[tokio::test]
+        async fn create_takes_a_root_and_refuses_one_the_node_does_not_have() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "project-create",
+                    "photos",
+                    "--node",
+                    "box4",
+                    "--root",
+                    "apps",
+                    "--preflight",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let (r, _) = t
+                .run(&[
+                    "project-create",
+                    "photos",
+                    "--node",
+                    "box4",
+                    "--root",
+                    "nowhere",
+                ])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("typed");
+            assert!(
+                matches!(e, HlError::InvalidInput { message } if message.contains("no root nowhere")),
+                "{e:?}"
+            );
+            assert!(!t.lab.apps().join("photos").exists());
         }
 
         const NON_ZFS: [Filesystem; 2] = [Filesystem::Btrfs, Filesystem::Directory];

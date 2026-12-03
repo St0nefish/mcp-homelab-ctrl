@@ -1474,10 +1474,17 @@ struct CreateScaffoldArg {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ProjectCreateParams {
-    /// The node (a ZFS node with one projects root).
+    /// The node.
     node: String,
     /// `[a-z0-9][a-z0-9_-]*`: the name compose derives from the directory.
     project: String,
+    /// The projects root to create in, by its name in the node's policy
+    /// (a root with `projects: true`). Optional on a node with one projects
+    /// root; on a node with several, optional only when the inventory
+    /// `docker_root` lies in exactly one of them, else `invalid_input`
+    /// naming the candidates.
+    #[serde(default)]
+    root: Option<String>,
     /// Owner of the project directory (optional).
     #[serde(default)]
     owner: Option<String>,
@@ -7197,7 +7204,10 @@ impl HomelabServer {
                        service on `net-<project>`, a routed one on `net-rp-<slug>` with the \
                        traefik labels, an egress one on `net-internet` with `gw_priority: \
                        -1`, each with its `healthcheck` or `no_healthcheck` reason), which \
-                       passes homelab_compose_standards clean. `preflight: true` \
+                       passes homelab_compose_standards clean. `root` names the projects \
+                       root to create in: optional on a node with one, and on a node with \
+                       several when its inventory `docker_root` lies in exactly one of them; \
+                       otherwise `invalid_input` lists the roots. `preflight: true` \
                        returns the plan and changes nothing. Refused before anything runs: a \
                        bad name, a directory that exists with content (`denied`, rule \
                        `lifecycle:project_exists` or `lifecycle:dataset_not_empty`). Asks the \
@@ -7231,7 +7241,12 @@ impl HomelabServer {
             // new project) is what the call's helper requests carry.
             if matches!(principal, Principal::Grant(_)) || principal::client_limit().is_some() {
                 // A node that cannot say is no root a rule can name: refused
-                // as any call outside the grant's scope.
+                // as any call outside the grant's scope. A root the caller
+                // got wrong, or left out where the node has several, is
+                // `invalid_input`, but only once the grant is authorized for
+                // the project: until then it is the scope refusal, so a call
+                // outside the grant learns nothing of the node's roots.
+                let mut bad_root = None;
                 let root = {
                     let ctx = self.lifecycle_ctx(
                         &principal,
@@ -7241,7 +7256,14 @@ impl HomelabServer {
                         &policy,
                         p.reason.clone(),
                     );
-                    lc_create::projects_root(&ctx, &p.node).await.ok()
+                    match lc_create::projects_root(&ctx, &p.node, p.root.as_deref()).await {
+                        Ok(root) => Some(root),
+                        Err(e @ HlError::InvalidInput { .. }) => {
+                            bad_root = Some(e);
+                            None
+                        }
+                        Err(_) => None,
+                    }
                 };
                 let auth = self.authorize(
                     &principal,
@@ -7259,6 +7281,9 @@ impl HomelabServer {
                         root,
                     }),
                 )?;
+                if let Some(e) = bad_root {
+                    return Err(e);
+                }
                 compose.caller = auth.caller();
             }
             let mut ctx = self.lifecycle_ctx(
@@ -7279,6 +7304,7 @@ impl HomelabServer {
                 props: p.props.clone(),
                 route: p.route.as_ref().map(|r| r.slug.clone().unwrap_or_default()),
                 scaffold: p.scaffold.as_ref().map(|s| s.services.clone()),
+                root: p.root.clone(),
             };
             if p.preflight {
                 lc_create::preflight(&ctx, req).await
@@ -33080,6 +33106,158 @@ nodes:
             .await;
             assert_eq!(out["ok"], false, "{out}");
             assert_eq!(out["refusal"]["code"], "secret_mounts_required", "{out}");
+        }
+
+        /// A node with several projects roots: a project create must name
+        /// one (`root`), and says which there are when it does not. A bad
+        /// root or an ambiguous omission is `invalid_input` for an operator
+        /// and for a grant alike, not a scope refusal.
+        #[tokio::test]
+        async fn project_create_on_a_node_with_two_projects_roots_asks_for_the_root() {
+            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            // The node's inventory `docker_root` (/tank/docker) lies in
+            // neither projects root, so nothing picks one for the caller.
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("stacks", "/tank/stacks", true),
+                    ("apps", "/tank/apps", true),
+                    ("data", "/tank/data", false),
+                ],
+                Default::default(),
+            ));
+            let params = |extra: Value| {
+                let mut v = json!({"node": "nodeA", "project": "newapp", "preflight": true});
+                v.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                Parameters(serde_json::from_value(v).unwrap())
+            };
+            let spec = json!({"allow": [{"ops": ["project.create_preflight"],
+                "target": {"type": "project", "node": "nodeA", "project": "newapp"}}]});
+            for (extra, want) in [
+                (json!({}), "name one with `root`"),
+                (json!({"root": "data"}), "does not hold projects"),
+                (json!({"root": "nowhere"}), "has no root nowhere"),
+            ] {
+                let Json(out) = server.homelab_project_create(params(extra.clone())).await;
+                assert_eq!(out.0["error"], "invalid_input", "{extra}: {:?}", out.0);
+                let m = out.0["message"].as_str().unwrap();
+                assert!(m.contains(want), "{extra}: {m}");
+                assert!(m.contains("stacks (/tank/stacks)"), "{m}");
+                assert!(m.contains("apps (/tank/apps)"), "{m}");
+                let Json(out) = principal::scope(
+                    super::grant_with(spec.clone()),
+                    server.homelab_project_create(params(extra.clone())),
+                )
+                .await;
+                assert_eq!(
+                    out.0["error"], "invalid_input",
+                    "grant {extra}: {:?}",
+                    out.0
+                );
+            }
+            // A call outside the grant's scope learns nothing of the roots.
+            let mut other = params(json!({}));
+            other.0.project = "someone-elses".into();
+            let Json(out) = principal::scope(
+                super::grant_with(spec),
+                server.homelab_project_create(other),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(!out.0.to_string().contains("/tank/stacks"), "{:?}", out.0);
+        }
+
+        /// A project name held by a directory in one projects root is not
+        /// created again in another: every later lookup would call it
+        /// ambiguous.
+        #[tokio::test]
+        async fn project_create_refuses_a_name_held_in_another_projects_root() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let (_d, server, h) = server_with(vec![]);
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("stacks", "/tank/stacks", true),
+                    ("apps", "/tank/apps", true),
+                ],
+                Default::default(),
+            ));
+            h.on::<ComposeDiscover, _>(|_| {
+                Ok(DiscoverResult {
+                    projects: vec![DiscoveredProject {
+                        project: ProjectName::parse("newapp").unwrap(),
+                        root: RootName::parse("apps").unwrap(),
+                        dir: PathRef {
+                            root: RootName::parse("apps").unwrap(),
+                            rel: RelPath::parse("newapp").unwrap(),
+                        },
+                        files: vec![RelPath::parse("compose.yaml").unwrap()],
+                        from: ProjectSource::Probe,
+                    }],
+                    skipped: vec![],
+                })
+            });
+            let Json(out) = server
+                .homelab_project_create(Parameters(
+                    serde_json::from_value(json!({"node": "nodeA", "project": "newapp",
+                        "root": "stacks", "preflight": true}))
+                    .unwrap(),
+                ))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["rule"], "lifecycle:project_exists", "{:?}", out.0);
+            assert!(
+                out.0["message"].as_str().unwrap().contains("root apps"),
+                "{:?}",
+                out.0
+            );
+        }
+
+        /// A name already held in two projects roots (ambiguous as it is) is
+        /// not created a third time.
+        #[tokio::test]
+        async fn project_create_refuses_a_name_already_held_in_two_roots() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let (_d, server, h) = server_with(vec![]);
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("stacks", "/tank/stacks", true),
+                    ("apps", "/tank/apps", true),
+                    ("media", "/tank/media", true),
+                ],
+                Default::default(),
+            ));
+            h.on::<ComposeDiscover, _>(|_| {
+                let held = |root: &str| DiscoveredProject {
+                    project: ProjectName::parse("newapp").unwrap(),
+                    root: RootName::parse(root).unwrap(),
+                    dir: PathRef {
+                        root: RootName::parse(root).unwrap(),
+                        rel: RelPath::parse("newapp").unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                };
+                Ok(DiscoverResult {
+                    projects: vec![held("apps"), held("media")],
+                    skipped: vec![],
+                })
+            });
+            let Json(out) = server
+                .homelab_project_create(Parameters(
+                    serde_json::from_value(json!({"node": "nodeA", "project": "newapp",
+                        "root": "stacks", "preflight": true}))
+                    .unwrap(),
+                ))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["rule"], "lifecycle:project_exists", "{:?}", out.0);
         }
 
         /// A project rule naming a root may name a project that does not
