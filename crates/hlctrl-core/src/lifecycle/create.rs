@@ -48,6 +48,9 @@ pub struct CreateReq {
     /// the slug is empty).
     pub route: Option<String>,
     pub scaffold: Option<Vec<ScaffoldService>>,
+    /// The projects root to create in (its policy name). Optional on a node
+    /// with one projects root; see [`select_projects_root`].
+    pub root: Option<String>,
 }
 
 /// A planned create.
@@ -189,13 +192,50 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
     let storage = Storage::of(entry);
     let client = ctx.client(&req.node)?;
     let policy = client.policy().await?;
-    let roots: Vec<(RootName, String)> = policy
-        .roots()
+    let all_roots = policy_roots(&policy);
+    let (root, root_path) = select_projects_root(
+        &req.node,
+        &all_roots,
+        entry.docker_root.as_deref(),
+        req.root.as_deref(),
+    )?;
+    let (root, root_path) = (&root, root_path.as_str());
+    // A name held by two directories is `ambiguous` to every later lookup, so
+    // a project of this name in another projects root stops the create.
+    let mut cross_root_unchecked = false;
+    if all_roots
         .iter()
-        .filter(|(_, r)| r.projects)
-        .map(|(n, r)| (n.clone(), r.path.to_string()))
-        .collect();
-    let (root, root_path) = pick_root(&req.node, &roots, entry.docker_root.as_deref())?;
+        .filter(|(_, _, projects)| *projects)
+        .count()
+        > 1
+    {
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::docker_ops::{ComposeDiscover, DiscoverParams};
+        let found = match client
+            .call::<ComposeDiscover>(&DiscoverParams { root: None })
+            .await
+        {
+            Ok(found) => found.projects,
+            Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
+                cross_root_unchecked = true;
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(other) = found
+            .iter()
+            .find(|p| p.project == project && p.root != *root)
+            .map(|p| p.root.to_string())
+        {
+            return Err(conflict(
+                "project_exists",
+                format!(
+                    "{project} already exists on {} in root {other}; a project name may be held by one directory only",
+                    req.node
+                ),
+            ));
+        }
+    }
     let dir = format!("{root_path}/{project}");
     let at = |rel: &str| -> Result<PathRef> {
         Ok(PathRef {
@@ -265,6 +305,13 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         },
     )];
     let mut warnings = Vec::new();
+    if cross_root_unchecked {
+        warnings.push(format!(
+            "{} has several projects roots and its helper could not list the projects in them: \
+             a project named {project} in another root was not looked for",
+            req.node
+        ));
+    }
     match (&zfs_plan, storage) {
         (Some((dataset, _)), _) => steps.push(PlannedStep::new(
             "sanoid",
@@ -734,95 +781,191 @@ pub async fn preflight(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal
     Ok(j)
 }
 
-/// The projects root a create on `node` lands in, by name: what a grant's
-/// root rule is checked against before anything else.
-///
-/// # Errors
-///
-/// As [`plan`]'s root lookup.
-pub async fn projects_root(ctx: &LifecycleCtx<'_>, node: &str) -> Result<String> {
-    let entry = ctx.entry(node)?;
-    let policy = ctx.client(node)?.policy().await?;
-    let roots: Vec<(RootName, String)> = policy
+/// Every root of a node's policy: its name, its path, and whether projects
+/// live in it.
+fn policy_roots(policy: &crate::node_policy::NodePolicy) -> Vec<(RootName, String, bool)> {
+    policy
         .roots()
         .iter()
-        .filter(|(_, r)| r.projects)
-        .map(|(n, r)| (n.clone(), r.path.to_string()))
-        .collect();
-    let (name, _) = pick_root(node, &roots, entry.docker_root.as_deref())?;
-    Ok(name.to_string())
+        .map(|(n, r)| (n.clone(), r.path.to_string(), r.projects))
+        .collect()
 }
 
-/// The projects root a create lands in: the only one, or when the policy has
-/// several, the one at the node's inventory `docker_root`.
+/// The projects root a create lands in.
+///
+/// A node may have several roots with `projects: true`. `requested` names
+/// one (it must be a projects root). Without it, a node with one projects
+/// root uses it, and a node with several uses the one its inventory
+/// `docker_root` lies in when exactly one of them holds it. Otherwise the
+/// caller is told which roots there are and to name one: nothing is guessed.
 ///
 /// # Errors
 ///
-/// `invalid_input` when there is none, or several and none is at
-/// `docker_root`.
-fn pick_root<'a>(
+/// `invalid_input`: no projects root, a `requested` root that is not a
+/// projects root of the node, or several candidates and no way to choose.
+fn select_projects_root(
     node: &str,
-    roots: &'a [(RootName, String)],
+    roots: &[(RootName, String, bool)],
     docker_root: Option<&str>,
-) -> Result<(&'a RootName, &'a String)> {
-    match roots {
-        [(n, p)] => Ok((n, p)),
+    requested: Option<&str>,
+) -> Result<(RootName, String)> {
+    let candidates: Vec<(&RootName, &String)> = roots
+        .iter()
+        .filter(|(_, _, projects)| *projects)
+        .map(|(n, p, _)| (n, p))
+        .collect();
+    let list = || {
+        candidates
+            .iter()
+            .map(|(n, p)| format!("{n} ({p})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(want) = requested {
+        return match roots.iter().find(|(n, _, _)| n.to_string() == want) {
+            Some((n, p, true)) => Ok((n.clone(), p.clone())),
+            Some(_) => Err(invalid(format!(
+                "root {want} of {node} does not hold projects (`projects: true`); its projects roots: {}",
+                list()
+            ))),
+            None => Err(invalid(format!(
+                "{node}'s policy has no root {want}; its projects roots: {}",
+                list()
+            ))),
+        };
+    }
+    match candidates.as_slice() {
         [] => Err(invalid(format!(
-            "{node} has no projects root in its policy; a create needs one"
+            "{node} has no projects root in its policy (a root with `projects: true`)"
         ))),
+        [(n, p)] => Ok(((*n).clone(), (*p).clone())),
         many => {
-            let want = docker_root.map(|d| d.trim_end_matches('/'));
-            let mut at = many
-                .iter()
-                .filter(|(_, p)| Some(p.trim_end_matches('/')) == want);
-            match (at.next(), at.next()) {
-                (Some((n, p)), None) => Ok((n, p)),
+            let primary: Vec<&(&RootName, &String)> = docker_root
+                .map(|d| {
+                    many.iter()
+                        .filter(|(_, p)| std::path::Path::new(d).starts_with(p.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match primary.as_slice() {
+                [(n, p)] => Ok(((*n).clone(), (*p).clone())),
                 _ => Err(invalid(format!(
-                    "{node} has {} projects roots in its policy and none is at its inventory \
-                     docker_root; a create needs one",
-                    many.len()
+                    "{node} has {} projects roots: {}; name one with `root`",
+                    many.len(),
+                    list()
                 ))),
             }
         }
     }
 }
 
+/// The projects root a create on `node` lands in, by name: what a grant's
+/// root rule is checked against before anything else.
+///
+/// # Errors
+///
+/// As [`plan`]'s root lookup.
+pub async fn projects_root(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    requested: Option<&str>,
+) -> Result<String> {
+    let entry = ctx.entry(node)?;
+    let policy = ctx.client(node)?.policy().await?;
+    select_projects_root(
+        node,
+        &policy_roots(&policy),
+        entry.docker_root.as_deref(),
+        requested,
+    )
+    .map(|(n, _)| n.to_string())
+}
+
 #[cfg(test)]
-mod pick_root_tests {
+mod root_tests {
     use super::*;
 
-    fn roots(v: &[(&str, &str)]) -> Vec<(RootName, String)> {
-        v.iter()
-            .map(|(n, p)| (RootName::parse(n).unwrap(), (*p).to_string()))
+    fn roots(spec: &[(&str, &str, bool)]) -> Vec<(RootName, String, bool)> {
+        spec.iter()
+            .map(|(n, p, projects)| (RootName::parse(n).unwrap(), (*p).to_string(), *projects))
             .collect()
     }
 
-    #[test]
-    fn the_only_root_wins_whatever_docker_root_is() {
-        let r = roots(&[("docker", "/d")]);
-        assert_eq!(pick_root("n", &r, None).unwrap().1, "/d");
-        assert_eq!(pick_root("n", &r, Some("/other")).unwrap().1, "/d");
+    fn pick(
+        roots: &[(RootName, String, bool)],
+        docker_root: Option<&str>,
+        requested: Option<&str>,
+    ) -> Result<(String, String)> {
+        select_projects_root("charlie", roots, docker_root, requested)
+            .map(|(n, p)| (n.to_string(), p))
+    }
+
+    fn message(e: HlError) -> String {
+        match e {
+            HlError::InvalidInput { message } => message,
+            other => panic!("expected invalid_input, got {other:?}"),
+        }
     }
 
     #[test]
-    fn several_roots_pick_the_one_at_docker_root() {
-        let r = roots(&[
-            ("docker", "/fast/docker/data"),
-            ("mctest", "/scratch/tdarr/test"),
-        ]);
-        let (n, _) = pick_root("n", &r, Some("/fast/docker/data/")).unwrap();
-        assert_eq!(n.as_str(), "docker");
+    fn one_projects_root_is_used_without_a_request() {
+        let r = roots(&[("apps", "/srv/apps", true), ("media", "/srv/media", false)]);
+        assert_eq!(
+            pick(&r, None, None).unwrap(),
+            ("apps".into(), "/srv/apps".into())
+        );
     }
 
     #[test]
-    fn several_roots_without_a_match_are_refused() {
-        let r = roots(&[("a", "/a"), ("b", "/b")]);
-        assert!(pick_root("n", &r, None).is_err());
-        assert!(pick_root("n", &r, Some("/c")).is_err());
+    fn several_projects_roots_take_the_one_holding_the_inventory_docker_root() {
+        let r = roots(&[("a", "/pool1/docker", true), ("b", "/pool2/apps", true)]);
+        assert_eq!(
+            pick(&r, Some("/pool2/apps/x"), None).unwrap().0,
+            "b",
+            "docker_root beneath a root"
+        );
+        assert_eq!(pick(&r, Some("/pool1/docker"), None).unwrap().0, "a");
+        assert_eq!(
+            pick(&r, Some("/pool1/docker/"), None).unwrap().0,
+            "a",
+            "a trailing slash is no difference"
+        );
     }
 
     #[test]
-    fn no_root_is_refused() {
-        assert!(pick_root("n", &[], Some("/d")).is_err());
+    fn several_projects_roots_without_a_primary_name_every_candidate() {
+        let r = roots(&[("a", "/pool1/docker", true), ("b", "/pool2/apps", true)]);
+        for docker_root in [None, Some("/elsewhere"), Some("/pool1/dockerish")] {
+            let m = message(pick(&r, docker_root, None).unwrap_err());
+            assert!(m.contains("a (/pool1/docker)"), "{m}");
+            assert!(m.contains("b (/pool2/apps)"), "{m}");
+            assert!(m.contains("name one with `root`"), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_requested_root_wins_over_the_docker_root() {
+        let r = roots(&[("a", "/pool1/docker", true), ("b", "/pool2/apps", true)]);
+        assert_eq!(
+            pick(&r, Some("/pool1/docker"), Some("b")).unwrap(),
+            ("b".into(), "/pool2/apps".into())
+        );
+    }
+
+    #[test]
+    fn a_requested_root_must_exist_and_hold_projects() {
+        let r = roots(&[("a", "/pool1/docker", true), ("data", "/tank/data", false)]);
+        let m = message(pick(&r, None, Some("data")).unwrap_err());
+        assert!(m.contains("does not hold projects"), "{m}");
+        assert!(m.contains("a (/pool1/docker)"), "{m}");
+        let m = message(pick(&r, None, Some("nowhere")).unwrap_err());
+        assert!(m.contains("has no root nowhere"), "{m}");
+    }
+
+    #[test]
+    fn a_node_without_a_projects_root_is_refused() {
+        let r = roots(&[("data", "/tank/data", false)]);
+        let m = message(pick(&r, None, None).unwrap_err());
+        assert!(m.contains("no projects root"), "{m}");
     }
 }
