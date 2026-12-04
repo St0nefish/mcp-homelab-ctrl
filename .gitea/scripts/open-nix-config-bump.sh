@@ -11,7 +11,7 @@
 #     (it touches no other input and needs no nix-secrets access). The run is refused if
 #     the lock's root inputs or its nix-secrets node moved.
 #
-# Idempotent: an open PR from the branch is reused; main already naming the tag, or a
+# Idempotent: an open PR from the branch is reused; master already naming the tag, or a
 # newer one, is a no-op; an existing branch is built on (and rebuilt if it lacks the
 # bump) rather than failing.
 #
@@ -29,7 +29,7 @@
 #   NIX_CONFIG_REPO  owner/name of the flake repo on GitHub (no default)
 #   FLAKE_SOURCE_URL this repo's URL as the flake input names it after `git+`
 #                    (default ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY})
-#   NIX_BASE_BRANCH  default main
+#   NIX_BASE_BRANCH  default master
 #   NIX_IMAGE        default nixos/nix:2.34.7
 #   BUMP_AUTHOR_NAME / BUMP_AUTHOR_EMAIL  commit identity
 set -euo pipefail
@@ -50,7 +50,7 @@ if [[ -z "${NIX_CONFIG_PAT:-}" ]]; then
 fi
 
 repo="$NIX_CONFIG_REPO"
-base="${NIX_BASE_BRANCH:-main}"
+base="${NIX_BASE_BRANCH:-master}"
 image="${NIX_IMAGE:-nixos/nix:2.34.7}"
 tag="v${VERSION}"
 branch="release/homelab-ctrl-${tag}"
