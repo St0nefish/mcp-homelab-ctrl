@@ -1281,23 +1281,14 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   `docker.container_detail`'s env values, health output, label values and
   mount sources; `compose.baseline`'s items; `file.read` content. Results
   report `redactions`.
-- **Loki.** History is read by the controller, not through a helper op, so it
-  sends the lines to the node's `secret.scrub` (with the container and its
-  project; a host journal, with none, uses the node-wide set, which the node
-  builds for the admin role only, so the server asks as itself for an operator
-  and a grant alike, after `logs.host_read` is authorized) and
-  returns none unless every batch came back scrubbed (`scrub_unavailable`
-  otherwise; for a grant also when the node-wide set is incomplete,
-  `scrub_incomplete`). A grant's host read can still tell whether text its own
-  processes wrote into the journal equals a value some project on the node
-  holds: the line comes back `<redacted>` or does not. No line filter reaches
-  Loki: one would run on the raw lines,
-  and which lines come back would tell any role whether a raw line holds a
-  guessed value, one byte at a time. A `grep` query fetches up to 4999 lines
-  of the window (`loki::GREP_FETCH_MAX`; `limit` never widens it), and the
-  controller matches the substring on the scrubbed lines, then cuts to
-  `limit` (`LokiLines::grep`); `truncated` says the window held more than the
-  fetch or more than `limit` matched.
+- **Loki.** History is read by the controller, not through a helper op, and
+  is not scrubbed there: Alloy redacts secrets before it ships a line to Loki,
+  so the lines are returned as Loki holds them (history from before that was
+  never filtered), and a node that is down does not stop the read. A `grep`
+  query fetches up to 4999 lines of the window (`loki::GREP_FETCH_MAX`;
+  `limit` never widens it), and the controller matches the substring on the
+  fetched lines, then cuts to `limit` (`LokiLines::grep`); `truncated` says the
+  window held more than the fetch or more than `limit` matched.
 - **`file.read`'s view.** It keeps a value shorter than 16 bytes only when it
   looks random (`secret_shape::value_looks_random`), so a short plain value
   does not lock every file that mentions it; a read that scrubbed anything is
@@ -2624,7 +2615,7 @@ describes what the code does.
 | File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service`, `root` + `node`, or (an admin's) `node` alone with an absolute path (`hlctrl_core::files::target::FileAddress`, `resolve_absolute_file`: a path inside a root resolves as the root's; one outside every root goes to the helper's `{abs}` form, `ops::check_fs`, with no lock and no snapshot, its writes behind `write_unlisted_path`; a grant is refused before resolution); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`/`list`/`delete`; `homelab_secret_list` returns names, kinds, sizes, times, owner, group, mode, value lengths and env key names with their value lengths, never content or a hash; `homelab_secret_delete` (`hlctrl secret-delete`) removes a secret or one env key after a `pre-` snapshot, asking an admin first. Unit-tested against the real helper ops over a tempdir and a canned helper; VM suite case `helper_secret_list_and_delete`. `homelab_secret_wire` (`hlctrl secret-wire`, `hlctrl_core::files::wire`) writes a secret's delivery into a compose file (`env_file`, or `secrets:` with a `*_FILE` variable) as a comment-keeping textual edit, verified by a parse against the intended additions and a render before and after, through the compose-file write path; unit-tested on golden YAML, against the real helper file ops with a canned render, and on both edges; no VM test exercises it. |
 | Baseline history in git | Done in code (`hlctrl_core::baseline_history`; not run against a live node or the real state repo's hook). Best-effort copy of a project's record to `baseline/<node>/<project>.json` after a baseline change (the baseline tools, an approved write that recorded items, an operator's `up`/`rebuild`, the CLI's equivalents), a reconcile at server start and `hlctrl state sync-baselines`; the only write is `land_tool_commit` under `ToolArea::Baseline`. |
-| Output scrub (§7.4) | Done in code. One set per op (`hlctrl_priv::ops::scrub::Secrets`) over `docker.logs`, `docker.container_detail`, `docker.exec`, the `compose.run`, `compose.build` and `compose.oneshot` streams, `compose.config` reports and every compose op's errors, and `file.read` (its 16-byte view); `secret.scrub` for Loki history (`hlctrl_core::logs::scrub_lines`, `scrub_unavailable` on failure); `scrubbed_file` refuses a write computed from a scrubbed read (`files::read::read_write_base`). Unit-tested against the real helper ops over a tempdir with a fake `docker`, and on the controller against canned helpers; no VM test exercises it. |
+| Output scrub (§7.4) | Done in code. One set per op (`hlctrl_priv::ops::scrub::Secrets`) over `docker.logs`, `docker.container_detail`, `docker.exec`, the `compose.run`, `compose.build` and `compose.oneshot` streams, `compose.config` reports and every compose op's errors, and `file.read` (its 16-byte view); `scrubbed_file` refuses a write computed from a scrubbed read (`files::read::read_write_base`). Unit-tested against the real helper ops over a tempdir with a fake `docker`, and on the controller against canned helpers; no VM test exercises it. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Caller roles | Done. Every helper request that judges or touches content carries a `role` (`hlctrl_priv::proto::role::Role`: `admin`, or `tenant` with its projects and `Allowance`), asserted by the controller (`hlctrl_core::caller::CallerRole`, no default): `admin` for operator sessions and the CLI, `tenant` with the grant's resolved allowance for grant tokens. The helper trusts it. The floor is one table of rule, direction and role (`hlctrl_priv::floor::refuses`); compose findings are classed and decided per role (§8.5); the baseline is per project on the node (§8.7). Node policy holds no per-role rule. |

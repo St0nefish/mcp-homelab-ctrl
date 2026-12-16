@@ -432,7 +432,7 @@ name, judged here.
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - No tool returns a secret value, for any caller, admin and tenant alike. The node
   replaces every value it knows is secret by `<redacted>` in everything it returns:
-  `homelab_logs` (Loki history included), `homelab_inspect` (env values, health output,
+  `homelab_logs`, `homelab_inspect` (env values, health output,
   labels, mount sources), compose output and errors, `homelab_docker_exec` and
   `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
   `redactions`. `homelab_inspect` additionally masks secret-looking text in health-probe
@@ -446,7 +446,7 @@ name, judged here.
   that way). The match is otherwise exact: re-encoded output (base64, hex, split) is not
   caught, so never print a secret on purpose.
 - A rotated or deleted value is no longer scrubbed: the node scrubs the values the
-  `secrets/` files hold now, so log history (Loki, or `docker` logs written before the
+  `secrets/` files hold now, so `docker` log history (written before the
   change) can return the old value in clear. Treat a value that was ever logged as
   exposed, and rotate it at its source.
 - `homelab_file_read` skips a secret value shorter than 16 bytes unless it looks random,
@@ -454,22 +454,20 @@ name, judged here.
   read was scrubbed cannot be edited, overwritten or wired (`denied`, rule
   `scrubbed_file`): an edit would write `<redacted>` over the secret. Move the value into
   `secrets/` with `homelab_secret_set` and deliver it with `homelab_secret_wire`.
-- A host journal (`homelab_logs` with a `node` and no `service`) is scrubbed with every
-  project's secrets. The server asks the node for that scrub as itself, so an operator
-  (admin) and a grant (tenant) with `logs.host_read` on the node both read the journal. The
-  set is built leniently: an operator's read carries `scrub_incomplete: true` when a value
-  may remain, and a grant's read is `scrub_unavailable` then. The node-wide set also serves
-  a container in no project, or in a project outside every projects root, and a
+- Loki lines (container history and host journals, `homelab_logs`) are not scrubbed by the
+  node: Alloy redacts secrets before it ships a line to Loki, so they come back as Loki
+  holds them, for an operator (admin) and a grant (tenant) alike, and a node that is down
+  does not stop the read. History from before that redaction was never filtered. The node-wide
+  set serves a container in no project, or in a project outside every projects root, and a
   `homelab_file_read` outside every project; a grant is refused there (`denied`, rule
-  `tenant_scope`; `scrub_unavailable` for a Loki read of such a container).
-  A Loki read whose lines the node cannot scrub returns none (`scrub_unavailable`).
+  `tenant_scope`) for `source=docker` and files, but not for Loki lines, which no node set
+  covers.
 - The set of every project is built leniently: a project whose `secrets/` cannot be read
   is skipped (a warning in the helper's log) instead of failing every read that needs the
   set, and so is what a container gets from another project that cannot be read. The
   result then carries `scrub_incomplete: true`: a value it held may be in the output in
   clear. Fix the entry the helper's log names.
-- `homelab_logs` `grep` is matched after the scrub, on the lines as returned, never by
-  Loki: a `<redacted>` value cannot be matched. It looks at most at the newest 4999 lines
+- `homelab_logs` `grep` is matched on the fetched lines, never by Loki. It looks at most at the newest 4999 lines
   of the window (the oldest with `direction=oldest`; `tail` never widens it) and keeps
   `tail` of the matches; `truncated` says there may be more. Narrow `since`/`until`,
   `level` or `stream` to see further.
@@ -1552,7 +1550,6 @@ for a `network_mode: service:` chain that names no service or loops.
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
-| `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A Loki read of a container in no project ends here for a grant (read it with `source=docker`); so does a host journal when the node's secret set is incomplete (the owner fixes the unreadable `secrets/` entry the helper's log names). |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
 | `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. | Same. |
 | `stale_read` | The file changed since your read. | Read again, redo the edit. | Same. |

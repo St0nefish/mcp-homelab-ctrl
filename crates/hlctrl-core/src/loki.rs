@@ -41,14 +41,10 @@
 //!   asked; [`Selector::Host`] renders `{job="journald",node="…"}`, with
 //!   `,unit="…"` for a validated [`Unit`]. `level` and `stream` are container
 //!   labels; on a host selector they are refused.
-//! - [`Grep`] is never sent to Loki. Loki would evaluate a line filter on
-//!   the raw lines, before the node scrubs them, and which lines come back
-//!   would then tell the caller whether a raw line holds the substring: a
-//!   scrubbed value could be learnt one byte at a time. A query with a
-//!   `grep` fetches up to [`GREP_FETCH_MAX`] lines of the window instead
-//!   ([`LokiQuery::fetch_limit`]); the caller scrubs them, then keeps the
-//!   scrubbed lines that hold the substring and cuts them to `limit`
-//!   ([`LokiLines::grep`]).
+//! - [`Grep`] is never sent to Loki. A query with a `grep` fetches up to
+//!   [`GREP_FETCH_MAX`] lines of the window instead ([`LokiQuery::fetch_limit`]);
+//!   the caller keeps the lines that hold the substring and cuts them to
+//!   `limit` ([`LokiLines::grep`]).
 //! - Every value spliced into the query passes through one function,
 //!   [`quote`]: a value with a control character, or empty, or too long, is
 //!   refused; `\` and `"` are escaped. Nothing is stripped or replaced, so a
@@ -143,8 +139,8 @@ pub const LOKI_MAX_ENTRIES: u32 = 5_000;
 /// The largest fetch limit: [`LOKI_MAX_ENTRIES`] less the one probe line.
 pub const MAX_FETCH_LIMIT: u32 = LOKI_MAX_ENTRIES - 1;
 /// How many lines of the window a query with a [`Grep`] fetches (its
-/// `limit` is held to this too): the substring is matched on the controller, on the
-/// scrubbed lines, never by Loki on the raw ones. With the probe line the
+/// `limit` is held to this too): the substring is matched on the controller, never
+/// by Loki. With the probe line the
 /// request is exactly [`LOKI_MAX_ENTRIES`].
 pub const GREP_FETCH_MAX: u32 = MAX_FETCH_LIMIT;
 /// Longest Loki message kept from an error body, in bytes.
@@ -258,8 +254,8 @@ impl Unit {
 }
 
 /// A line filter: a plain substring (never a pattern), 1 to
-/// [`MAX_GREP_BYTES`] bytes, no control character. Matched on the scrubbed
-/// lines ([`LokiLines::grep`]), never sent to Loki.
+/// [`MAX_GREP_BYTES`] bytes, no control character. Matched on the
+/// returned lines ([`LokiLines::grep`]), never sent to Loki.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grep(String);
 
@@ -561,7 +557,7 @@ impl LokiQuery {
         self.limit
     }
 
-    /// The line filter, matched on the scrubbed lines ([`LokiLines::grep`]).
+    /// The line filter, matched on the fetched lines ([`LokiLines::grep`]).
     pub fn grep(&self) -> Option<&str> {
         self.grep.as_ref().map(Grep::as_str)
     }
@@ -584,7 +580,7 @@ impl LokiQuery {
 }
 
 /// The LogQL of a selector and its optional label matchers. It has no line
-/// filter: a `grep` is matched after the scrub ([`LokiLines::grep`]).
+/// filter: a `grep` is matched on the fetched lines ([`LokiLines::grep`]).
 fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> Result<String> {
     let mut q = String::from("{");
     match selector {
@@ -643,8 +639,7 @@ pub struct LokiLines {
 
 impl LokiLines {
     /// The lines that hold `grep`, cut to `limit` from the end `direction`
-    /// keeps. Run on lines already scrubbed, so the filter sees what the
-    /// caller is shown. `truncated` when the fetch was cut or more than
+    /// keeps. `truncated` when the fetch was cut or more than
     /// `limit` lines match.
     #[must_use]
     pub fn grep(self, grep: &str, limit: u32, direction: Direction) -> Self {
@@ -1797,8 +1792,7 @@ mod tests {
         }
     }
 
-    /// MED-S2: a `grep` never reaches Loki, which would match it on the raw
-    /// lines before the scrub: the LogQL has no line filter, and the fetch
+    /// A `grep` never reaches Loki: the LogQL has no line filter, and the fetch
     /// takes up to `GREP_FETCH_MAX` lines for the match made afterwards.
     #[test]
     fn grep_is_never_sent_to_loki() {
@@ -1818,7 +1812,7 @@ mod tests {
         assert_eq!(grep.limit(), 10);
     }
 
-    /// The match runs on the lines as given (the scrubbed ones), keeps the
+    /// The match runs on the lines as given, keeps the
     /// direction's end, and says when it cut.
     #[test]
     fn grep_filters_the_lines_it_is_given() {

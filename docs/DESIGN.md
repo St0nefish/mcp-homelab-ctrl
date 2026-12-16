@@ -731,15 +731,11 @@ Gated only by base server auth (§6.1). No approval prompt.
   failure is never replaced by `docker.logs`. Loki is optional: `docker.logs`
   is the log path that always exists, and without Loki only a request that
   needs it is `loki_unavailable`. The controller queries Loki directly over
-  HTTP, read-only; no helper op is involved. For every caller the lines are
-  scrubbed of known secret values: the helper does it as `docker.logs`
-  streams, and the controller sends Loki lines through the node's
-  `secret.scrub` before returning any (`scrub_unavailable` when that cannot be
-  done). A host journal belongs to no project, so it is scrubbed with the
-  node-wide set, which the node builds for the admin role only; the server asks
-  for that scrub as itself, for an operator and a grant alike, after the ingress
-  has authorized `logs.host_read` on the node. A grant gets no line from an
-  incomplete (`scrub_incomplete`) scrub.
+  HTTP, read-only; no helper op is involved. Known secret values are scrubbed
+  from `docker.logs` by the helper as it streams. Loki lines are not scrubbed
+  by the controller or the node: Alloy redacts secrets before it ships a line
+  to Loki, so they are returned as Loki holds them, and a node that is down
+  does not stop the read.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
   dotenv file under the project's `secrets/` assigns are withheld by the

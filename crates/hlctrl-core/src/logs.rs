@@ -50,6 +50,14 @@
 //!   `source=docker` is the explicit way to read container logs while Loki
 //!   is down.
 //!
+//! # Scrubbing
+//!
+//! `docker.logs` is scrubbed of known secret values by the node's helper. Loki
+//! lines are not: Alloy redacts secrets before it ships them, so they are
+//! returned as Loki holds them (`redactions` 0, `scrub_incomplete` false), the
+//! node is not asked anything, and a node that is down does not stop a Loki
+//! read.
+//!
 //! The container a Loki selector names is the one discovery resolved
 //! ([`ServiceMatch::container`] on [`ServiceMatch::node`]), never the
 //! caller's string; a host selector's node is the inventory's name.
@@ -58,7 +66,6 @@ use crate::caller::CallerRole;
 use std::time::SystemTime;
 
 use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
-use hlctrl_priv::proto::role::Role;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -471,7 +478,7 @@ pub async fn logs(
             .await?;
             read_container_logs(runner, inv, cfg, caller, loki, m, &plan).await
         }
-        LogsPlan::Host(plan) => read_host_logs(runner, inv, cfg, caller, loki, &plan).await,
+        LogsPlan::Host(plan) => read_host_logs(loki, &plan).await,
     }
 }
 
@@ -544,23 +551,7 @@ async fn read_container_logs_at(
         now,
     )?;
     let out = loki.query(&query).await?;
-    // Loki history never passed through a helper op: the node scrubs it
-    // with the container's set (its project's, and what it gets from beyond
-    // it) before a line is returned, and only then is `grep` matched.
-    let project = hlctrl_priv::proto::types::ProjectName::parse(&m.project).ok();
-    let container = ContainerRef::parse(&m.container).ok();
-    let scrubbed = scrub_lines(
-        runner,
-        inv,
-        cfg,
-        &m.node,
-        project,
-        container,
-        caller.role_for_label(&m.project),
-        out,
-    )
-    .await?;
-    let (out, scrub) = filter_scrubbed(&query, scrubbed);
+    let out = grep_lines(&query, out);
     Ok(LogsResult {
         service: Some(m.service),
         node: m.node,
@@ -569,80 +560,37 @@ async fn read_container_logs_at(
         lines: out.lines,
         timestamps: out.timestamps,
         truncated: out.truncated,
-        redactions: scrub.redactions,
-        scrub_incomplete: scrub.incomplete,
+        redactions: 0,
+        scrub_incomplete: false,
     })
 }
 
 /// Read a node's host journal, or one unit's, from Loki. A Loki failure is the error.
 ///
-/// The journal belongs to no project, so the node scrubs it with the
-/// node-wide set, which its helper builds only for the admin role. The
-/// scrub is the server's own step on lines the caller was already authorized
-/// to read (the ingress authorizes `logs.host_read` on the node before this
-/// runs, and the CLI is the admin), so it is sent as [`Role::Admin`] for every
-/// caller, a grant included; `caller` decides only what is returned.
-///
-/// Residual exposure of a grant: the journal can hold text the grant's own
-/// processes wrote, so the grant can learn whether such text equals a value
-/// some project on the node holds in `secrets/` (it comes back `<redacted>`,
-/// or does not). A grant gets nothing from an incomplete scrub: the node-wide
-/// set is built leniently, and when the node says `scrub_incomplete` a value
-/// may remain in clear, so a grant's read is `scrub_unavailable` then. An
-/// operator or the CLI gets the lines with `scrub_incomplete: true`.
+/// Alloy redacts secrets before it ships a line to Loki, so a Loki line is
+/// returned as Loki holds it; the node is not asked to scrub it (and a node
+/// that is down does not stop the read). `grep` is matched on those lines.
+/// `redactions` is 0 and `scrub_incomplete` false: they describe the node's
+/// own scrub, which a Loki read does not run.
 ///
 /// # Errors
 ///
 /// [`HlError::LokiUnavailable`] when `loki` is `None`; Loki's errors
-/// ([`Loki::query`]); [`HlError::ScrubUnavailable`] when the node cannot scrub
-/// the lines, or, for a grant, scrubbed them with an incomplete set;
-/// [`HlError::InvalidInput`] when the window, placed at the time of the read,
-/// breaks a window rule.
-pub async fn read_host_logs(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    caller: CallerRole,
-    loki: Option<&Loki>,
-    plan: &HostLogs,
-) -> Result<LogsResult> {
-    read_host_logs_at(runner, inv, cfg, caller, loki, plan, SystemTime::now()).await
+/// ([`Loki::query`]); [`HlError::InvalidInput`] when the window, placed at the
+/// time of the read, breaks a window rule.
+pub async fn read_host_logs(loki: Option<&Loki>, plan: &HostLogs) -> Result<LogsResult> {
+    read_host_logs_at(loki, plan, SystemTime::now()).await
 }
 
 /// [`read_host_logs`] with the window placed at `now`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the caller's role is one of the call's own inputs, beside the rest"
-)]
 async fn read_host_logs_at(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    caller: CallerRole,
     loki: Option<&Loki>,
     plan: &HostLogs,
     now: SystemTime,
 ) -> Result<LogsResult> {
     let loki = loki.ok_or_else(|| loki_unavailable("host logs"))?;
     let query = plan.query.at(now)?;
-    let out = loki.query(&query).await?;
-    // The node-wide set is the admin's, so the server asks as itself (see
-    // above); `caller` only decides whether an incomplete scrub is served.
-    let scrubbed = scrub_lines(runner, inv, cfg, &plan.node, None, None, Role::Admin, out).await?;
-    if matches!(caller, CallerRole::Tenant(_)) && scrubbed.1.incomplete {
-        return Err(HlError::ScrubUnavailable {
-            node: plan.node.clone(),
-            message: "the Loki lines could not be scrubbed of the node's secret values, so none \
-                      are returned"
-                .into(),
-            source: Box::new(HlError::denied(
-                "the node-wide secret set is incomplete (a project's secrets could not be \
-                 read on the node), so a value may remain in the journal lines and none are \
-                 returned to a grant; the owner has to fix the unreadable secrets entry",
-            )),
-        });
-    }
-    let (out, scrub) = filter_scrubbed(&query, scrubbed);
+    let out = grep_lines(&query, loki.query(&query).await?);
     Ok(LogsResult {
         service: None,
         node: plan.node.clone(),
@@ -651,144 +599,18 @@ async fn read_host_logs_at(
         lines: out.lines,
         timestamps: out.timestamps,
         truncated: out.truncated,
-        redactions: scrub.redactions,
-        scrub_incomplete: scrub.incomplete,
+        redactions: 0,
+        scrub_incomplete: false,
     })
 }
 
-// ---------------------------------------------------------------------------
-// secret.scrub
-// ---------------------------------------------------------------------------
-
-/// What the node's scrub said of a batch of Loki lines.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScrubReport {
-    /// How many values were replaced.
-    pub redactions: u32,
-    /// Some batch was scrubbed with an incomplete set (`scrub_incomplete`).
-    pub incomplete: bool,
-}
-
-/// `scrubbed` with the query's `grep` applied to the scrubbed lines and cut
-/// to its `limit` ([`crate::loki::LokiLines::grep`]); unchanged without one.
-fn filter_scrubbed(
-    query: &LokiQuery,
-    (lines, report): (crate::loki::LokiLines, ScrubReport),
-) -> (crate::loki::LokiLines, ScrubReport) {
+/// `lines` with the query's `grep` applied and cut to its `limit`
+/// ([`crate::loki::LokiLines::grep`]); unchanged without one.
+fn grep_lines(query: &LokiQuery, lines: crate::loki::LokiLines) -> crate::loki::LokiLines {
     match query.grep() {
-        Some(g) => (lines.grep(g, query.limit(), query.direction()), report),
-        None => (lines, report),
+        Some(g) => lines.grep(g, query.limit(), query.direction()),
+        None => lines,
     }
-}
-
-/// `out`'s lines scrubbed by `node`'s helper (`secret.scrub`) with the set
-/// of `container` (when named), of `project`, or the node-wide one; and
-/// what the scrub said. Sent in batches within the op's bounds. No line is
-/// returned unless every batch was scrubbed.
-///
-/// # Errors
-///
-/// [`HlError::ScrubUnavailable`], the cause kept as its source: the node is
-/// not in the inventory, the helper call failed, or a line is past the op's
-/// byte bound alone.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the scrub's scope (node, project, container, role) is the call's own input"
-)]
-pub(crate) async fn scrub_lines(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    node: &str,
-    project: Option<hlctrl_priv::proto::types::ProjectName>,
-    container: Option<ContainerRef>,
-    role: hlctrl_priv::proto::role::Role,
-    out: crate::loki::LokiLines,
-) -> Result<(crate::loki::LokiLines, ScrubReport)> {
-    let crate::loki::LokiLines {
-        lines,
-        timestamps,
-        truncated,
-    } = out;
-    let (lines, report) =
-        scrub_text_lines(runner, inv, cfg, node, project, container, role, lines).await?;
-    Ok((
-        crate::loki::LokiLines {
-            lines,
-            timestamps,
-            truncated,
-        },
-        report,
-    ))
-}
-
-/// [`scrub_lines`] on bare lines.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the scrub's scope (node, project, container, role) is the call's own input"
-)]
-async fn scrub_text_lines(
-    runner: &dyn SshRunner,
-    inv: &Inventory,
-    cfg: &Config,
-    node: &str,
-    project: Option<hlctrl_priv::proto::types::ProjectName>,
-    container: Option<ContainerRef>,
-    role: hlctrl_priv::proto::role::Role,
-    lines: Vec<String>,
-) -> Result<(Vec<String>, ScrubReport)> {
-    use hlctrl_priv::proto::fs_ops::{
-        SECRET_SCRUB_BYTES_MAX, SECRET_SCRUB_LINES_MAX, SecretScrub, SecretScrubParams,
-    };
-    if lines.is_empty() {
-        return Ok((lines, ScrubReport::default()));
-    }
-    let unavailable = |source: HlError| HlError::ScrubUnavailable {
-        node: node.to_string(),
-        message: "the Loki lines could not be scrubbed of the node's secret values, so none \
-                  are returned"
-            .into(),
-        source: Box::new(source),
-    };
-    let entry = inv.get(node).ok_or_else(|| {
-        unavailable(HlError::NotFound {
-            data: Default::default(),
-            message: format!("node '{node}' not found in inventory"),
-        })
-    })?;
-    let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
-    let mut out = Vec::with_capacity(lines.len());
-    let mut report = ScrubReport::default();
-    let mut batch: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    let mut rest = lines.into_iter().peekable();
-    while rest.peek().is_some() || !batch.is_empty() {
-        let full = rest.peek().is_none_or(|l| {
-            batch.len() >= SECRET_SCRUB_LINES_MAX
-                || (!batch.is_empty() && bytes + l.len() > SECRET_SCRUB_BYTES_MAX)
-        });
-        if !full {
-            if let Some(l) = rest.next() {
-                bytes += l.len();
-                batch.push(l);
-            }
-            continue;
-        }
-        let r = client
-            .call::<SecretScrub>(&SecretScrubParams {
-                project: project.clone(),
-                container: container.clone(),
-                lines: std::mem::take(&mut batch),
-                role: role.clone(),
-            })
-            .await
-            .map_err(unavailable)?;
-        out.extend(r.lines);
-        report.redactions = report.redactions.saturating_add(r.redactions);
-        report.incomplete |= r.scrub_incomplete;
-        bytes = 0;
-    }
-    Ok((out, report))
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,17 +836,11 @@ nodes:
         });
     }
 
-    /// `nodea.host` up, answering `secret.scrub` only.
-    fn scrubbing_runner() -> Nodes {
-        let h = FakeHelper::new();
-        with_scrub(&h);
-        Nodes::new().up("nodea.host", h)
-    }
-
-    /// Loki lines are scrubbed by the container's node with its project's
-    /// set before they are returned, and the count is reported.
+    /// Alloy redacts at ingest, so a Loki container read returns the lines as
+    /// Loki holds them and asks the node to scrub nothing; `grep` is matched
+    /// on those lines.
     #[tokio::test]
-    async fn loki_container_lines_are_scrubbed_by_the_node() {
+    async fn loki_container_lines_are_returned_as_loki_holds_them() {
         let fake = FakeLoki::start().await;
         fake.push(
             &[("container", "traefik")],
@@ -1037,7 +853,7 @@ nodes:
         let h = traefik_helper();
         let runner = Nodes::new().up("nodea.host", h.clone());
         let mut req = svc("traefik");
-        req.grep = Some("o");
+        req.grep = Some("hunter22");
         let out = logs(
             &runner,
             &inv(INV_ONE_NODE),
@@ -1049,131 +865,41 @@ nodes:
         .await
         .unwrap();
         assert_eq!(out.source, LogsSource::Loki);
-        assert!(
-            out.lines.iter().all(|l| !l.contains(FAKE_SECRET)),
-            "{:?}",
-            out.lines
-        );
-        assert!(
-            out.lines.contains(&"login <redacted> ok".to_string()),
-            "{:?}",
-            out.lines
-        );
-        assert_eq!(out.redactions, 1);
-        let scrub = &h.calls_of(Method::SecretScrub)[0];
-        assert_eq!(scrub.params["project"], "traefik");
-        assert_eq!(scrub.params["container"], "traefik");
-    }
-
-    /// MED-S2: `grep` is matched on the scrubbed lines, never by Loki on the
-    /// raw ones, so a guess at a scrubbed value matches nothing, whatever
-    /// the guess; the substring the caller sees still matches. `tail` cuts
-    /// the matches, and the node's `scrub_incomplete` is passed on.
-    #[tokio::test]
-    async fn grep_cannot_probe_a_scrubbed_value() {
-        let fake = FakeLoki::start().await;
-        fake.push(
-            &[("container", "traefik")],
-            &[
-                (now_ns() - 6_000_000_000, "password=hunter22"),
-                (now_ns() - 5_000_000_000, "password=<other> 1"),
-                (now_ns() - 4_000_000_000, "password=<other> 2"),
-            ],
-        );
-        let loki = fake.loki();
-        let h = traefik_helper();
-        let runner = Nodes::new().up("nodea.host", h.clone());
-        let read = |grep: &'static str, tail: u32| {
-            let mut req = svc("traefik");
-            req.grep = Some(grep);
-            req.tail = tail;
-            let (runner, loki) = (&runner, &loki);
-            async move {
-                logs(
-                    runner,
-                    &inv(INV_ONE_NODE),
-                    &test_cfg(),
-                    crate::caller::CallerRole::Admin,
-                    Some(loki),
-                    &req,
-                )
-                .await
-                .unwrap()
-            }
-        };
-        for guess in ["password=h", "password=hu", "hunter22", "=hunter2"] {
-            let out = read(guess, 10).await;
-            assert!(out.lines.is_empty(), "{guess}: {:?}", out.lines);
-        }
-        let out = read("password=<redacted>", 10).await;
-        assert_eq!(out.lines, ["password=<redacted>"]);
-        let out = read("<other>", 1).await;
-        assert_eq!(out.lines, ["password=<other> 2"]);
-        assert!(out.truncated);
+        assert_eq!(out.lines, ["login hunter22 ok"]);
+        assert_eq!(out.redactions, 0);
         assert!(!out.scrub_incomplete);
-        for r in fake.requests() {
-            assert!(!r.params["query"].contains("|="), "{:?}", r.params);
-            assert!(!r.params["query"].contains("password"), "{:?}", r.params);
-        }
+        assert!(h.calls_of(Method::SecretScrub).is_empty());
     }
 
-    /// A failed scrub returns no line: `scrub_unavailable`, the cause kept.
+    /// A host read never calls the node, so a node that is down does not stop
+    /// it, for an operator or a grant.
     #[tokio::test]
-    async fn a_failed_scrub_returns_no_loki_lines() {
-        let fake = FakeLoki::start().await;
-        fake.push(
-            &[("unit", "docker.service")],
-            &[(now_ns() - 5_000_000_000, "hunter22 in the journal")],
-        );
-        let loki = fake.loki();
-        // A helper with no `secret.scrub` handler, and one refusing it.
-        let refusing = FakeHelper::new();
-        refusing.on::<hlctrl_priv::proto::fs_ops::SecretScrub, _>(|_| {
-            Err(hlctrl_priv::proto::error::HelperError::new(
-                hlctrl_priv::proto::error::ErrorKind::Denied,
-                "tenant",
-            )
-            .with("rule", "tenant_scope"))
-        });
-        for h in [FakeHelper::new(), refusing] {
-            let runner = Nodes::new().up("nodea.host", h);
-            let err = logs(
+    async fn a_host_read_does_not_need_the_node() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        for caller in [
+            CallerRole::Admin,
+            CallerRole::Tenant(TenantAllowance::none()),
+        ] {
+            let fake = FakeLoki::start().await;
+            fake.push(
+                &[("unit", "docker.service")],
+                &[(now_ns() - 5_000_000_000, "node went down")],
+            );
+            let loki = fake.loki();
+            let runner = Nodes::new().down("nodea.host", "connection refused", "refused");
+            let out = logs(
                 &runner,
                 &inv(INV_ONE_NODE),
                 &test_cfg(),
-                crate::caller::CallerRole::Admin,
+                caller,
                 Some(&loki),
                 &host("nodeA", Some("docker")),
             )
             .await
-            .unwrap_err();
-            assert!(
-                matches!(&err, HlError::ScrubUnavailable { node, .. } if node == "nodeA"),
-                "{err:?}"
-            );
-            let body = crate::error::envelope(&err);
-            assert_eq!(body["error"], "scrub_unavailable", "{body}");
-            assert!(!body.to_string().contains(FAKE_SECRET), "{body}");
+            .unwrap();
+            assert_eq!(out.lines, ["node went down"]);
+            assert_eq!(out.redactions, 0);
         }
-        // A node that is down: the same, with `unreachable` as the cause.
-        let runner = Nodes::new().down("nodea.host", "connection refused", "refused");
-        let err = logs(
-            &runner,
-            &inv(INV_ONE_NODE),
-            &test_cfg(),
-            crate::caller::CallerRole::Admin,
-            Some(&loki),
-            &host("nodeA", Some("docker")),
-        )
-        .await
-        .unwrap_err();
-        let HlError::ScrubUnavailable { source, .. } = &err else {
-            panic!("{err:?}");
-        };
-        assert!(
-            matches!(**source, HlError::Unreachable { .. }),
-            "{source:?}"
-        );
     }
 
     fn helper(
@@ -1995,7 +1721,7 @@ nodes:
         assert_eq!(out.service.as_deref(), Some("myapp"));
         assert_eq!(out.node, "nodeA");
         let r = &fake.requests()[0];
-        // The `grep` is never sent: it is matched on the scrubbed lines.
+        // The `grep` is never sent: it is matched on the fetched lines.
         assert_eq!(
             r.params["query"],
             r#"{job="docker",node="nodeA",container="myapp-app-1"}"#
@@ -2102,12 +1828,8 @@ nodes:
             fake.requests()[0].params["query"],
             r#"{job="journald",node="nodeA",unit="docker.service"}"#
         );
-        // The node is asked only to scrub the lines.
-        assert!(h.calls().iter().all(|c| c.method == Method::SecretScrub));
-        assert_eq!(
-            h.calls_of(Method::SecretScrub)[0].params["project"],
-            serde_json::Value::Null
-        );
+        // The node is asked nothing: Alloy redacted the lines at ingest.
+        assert!(h.calls().is_empty(), "{:?}", h.calls());
         let json = serde_json::to_value(&out).unwrap();
         assert!(json.get("service").is_none(), "{json}");
     }
@@ -2123,110 +1845,13 @@ nodes:
             panic!("a host plan");
         };
         assert_eq!((plan.node(), plan.unit()), ("nodeA", None));
-        let out = read_host_logs(
-            &scrubbing_runner(),
-            &inv(INV_ONE_NODE),
-            &test_cfg(),
-            crate::caller::CallerRole::Admin,
-            Some(&loki),
-            &plan,
-        )
-        .await
-        .unwrap();
+        let out = read_host_logs(Some(&loki), &plan).await.unwrap();
         assert_eq!(out.unit, None);
         assert_eq!(out.service, None);
         assert_eq!(
             fake.requests()[0].params["query"],
             r#"{job="journald",node="nodeA"}"#
         );
-    }
-
-    /// A tenant's host read is scrubbed by the node as the server itself
-    /// (the admin role, no project: the node-wide set), so the grant reads
-    /// the journal, redacted, where the helper would refuse its own role.
-    #[tokio::test]
-    async fn a_tenants_host_read_is_scrubbed_as_the_server() {
-        use crate::caller::{CallerRole, TenantAllowance};
-        let fake = FakeLoki::start().await;
-        fake.push(
-            &[("unit", "docker.service")],
-            &[(
-                now_ns() - 5_000_000_000,
-                &format!("token {FAKE_SECRET} seen"),
-            )],
-        );
-        let loki = fake.loki();
-        let h = FakeHelper::new();
-        with_scrub(&h);
-        let runner = Nodes::new().up("nodea.host", h.clone());
-        let out = logs(
-            &runner,
-            &inv(INV_ONE_NODE),
-            &test_cfg(),
-            CallerRole::Tenant(TenantAllowance::none()),
-            Some(&loki),
-            &host("nodeA", Some("docker")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.lines, ["token <redacted> seen"]);
-        assert_eq!(out.redactions, 1);
-        let calls = h.calls_of(Method::SecretScrub);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].params["project"], serde_json::Value::Null);
-        assert_eq!(
-            calls[0].params["role"],
-            serde_json::to_value(Role::Admin).unwrap()
-        );
-    }
-
-    /// The node-wide set is lenient: when the node says `scrub_incomplete` a
-    /// value may remain in the lines. A grant then gets no line
-    /// (`scrub_unavailable`); an operator gets them with the flag.
-    #[tokio::test]
-    async fn an_incomplete_journal_scrub_is_refused_to_a_tenant_only() {
-        use crate::caller::{CallerRole, TenantAllowance};
-        use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubResult};
-        for (caller, served) in [
-            (CallerRole::Tenant(TenantAllowance::none()), false),
-            (CallerRole::Admin, true),
-        ] {
-            let fake = FakeLoki::start().await;
-            fake.push(
-                &[("unit", "docker.service")],
-                &[(now_ns() - 5_000_000_000, "a journal line")],
-            );
-            let loki = fake.loki();
-            let h = FakeHelper::new();
-            h.on::<SecretScrub, _>(|p| {
-                Ok(SecretScrubResult {
-                    lines: p.lines,
-                    redactions: 0,
-                    scrub_incomplete: true,
-                })
-            });
-            let runner = Nodes::new().up("nodea.host", h);
-            let res = logs(
-                &runner,
-                &inv(INV_ONE_NODE),
-                &test_cfg(),
-                caller,
-                Some(&loki),
-                &host("nodeA", Some("docker")),
-            )
-            .await;
-            if served {
-                let out = res.unwrap();
-                assert_eq!(out.lines, ["a journal line"]);
-                assert!(out.scrub_incomplete);
-            } else {
-                let err = res.unwrap_err();
-                assert!(
-                    matches!(&err, HlError::ScrubUnavailable { node, .. } if node == "nodeA"),
-                    "{err:?}"
-                );
-            }
-        }
     }
 
     /// A host read never falls back: an unreachable Loki is the error.
@@ -2456,17 +2081,9 @@ nodes:
         else {
             panic!("a host plan");
         };
-        read_host_logs_at(
-            &runner,
-            &inv,
-            &cfg,
-            crate::caller::CallerRole::Admin,
-            Some(&loki),
-            &plan,
-            read_now,
-        )
-        .await
-        .unwrap();
+        read_host_logs_at(Some(&loki), &plan, read_now)
+            .await
+            .unwrap();
 
         for r in fake.requests() {
             let start: i128 = r.params["start"].parse().unwrap();

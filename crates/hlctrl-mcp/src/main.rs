@@ -927,7 +927,7 @@ struct LogsParams {
     #[serde(default)]
     until: Option<String>,
     /// Keep only lines containing this text (optional; Loki only): a plain, case-sensitive
-    /// substring, not a regex, matched on the scrubbed lines within the newest 4999 lines of the
+    /// substring, not a regex, matched on the returned lines within the newest 4999 lines of the
     /// window.
     #[serde(default)]
     grep: Option<String>,
@@ -3859,7 +3859,7 @@ impl HomelabServer {
                        `since` such as `7d`) or reads host logs, which come from Loki only; \
                        Loki keeps history across container recreation. `source=docker` or \
                        `source=loki` forces one. `grep` is a plain substring, not a regex, \
-                       matched on the scrubbed lines within the newest 4999 lines of the \
+                       matched on the returned lines within the newest 4999 lines of the \
                        window (`truncated` is also true when the window held more). \
                        Lines are oldest first, at most `tail` of them (the newest of the \
                        window); `source` says which was read, Loki results carry \
@@ -3897,8 +3897,7 @@ impl HomelabServer {
                     let inv = self.load_inventory().await?;
                     match LogsPlan::parse(&self.cfg, &inv, &req, loki.is_some())? {
                         LogsPlan::Host(plan) => {
-                            self.read_node_logs(&inv, &auth, &plan, loki.as_deref())
-                                .await
+                            self.read_node_logs(&auth, &plan, loki.as_deref()).await
                         }
                         LogsPlan::Container(_) => Err(HlError::denied(
                             "internal: a request without a service planned a container read",
@@ -28474,7 +28473,7 @@ nodes:
             }
             let queries = loki_queries(&fake);
             assert_eq!(queries.len(), 3);
-            // A `grep` is matched after the scrub, never sent to Loki.
+            // A `grep` is matched on the fetched lines, never sent to Loki.
             for q in &queries {
                 assert_eq!(
                     q,
@@ -28510,14 +28509,8 @@ nodes:
                     r#"{job="journald",node="box1"}"#,
                 ]
             );
-            // The node is asked only to scrub the journal lines (node-wide).
-            assert!(
-                h.methods()
-                    .iter()
-                    .all(|m| *m == hlctrl_priv::proto::method::Method::SecretScrub),
-                "{:?}",
-                h.methods()
-            );
+            // The node is asked nothing: Alloy redacted the lines at ingest.
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
             // A node the inventory lacks is the operator's `unknown_node`.
             let Json(out) = server
                 .homelab_logs(logs_args(json!({"node": "box2", "unit": "sshd"})))
@@ -28544,15 +28537,9 @@ nodes:
             .await;
             assert_eq!(out.0["source"], "loki", "{}", out.0);
             assert!(out.0.get("error").is_none(), "{}", out.0);
-            // The grant's own scrub stays its container's project's, as a
-            // tenant: never the node-wide set, never the admin role.
+            // No node scrub runs: Alloy redacted the lines at ingest.
             let scrubs = h.calls_of(hlctrl_priv::proto::method::Method::SecretScrub);
-            assert_eq!(scrubs.len(), 1, "{scrubs:?}");
-            assert!(scrubs[0].params["project"].is_string(), "{scrubs:?}");
-            assert!(
-                scrubs[0].params["role"].get("tenant").is_some(),
-                "{scrubs:?}"
-            );
+            assert!(scrubs.is_empty(), "{scrubs:?}");
             assert_eq!(
                 loki_queries(&fake),
                 [r#"{job="docker",node="box1",container="authelia-whoami"}"#]
@@ -28590,19 +28577,12 @@ nodes:
                 server.homelab_logs(logs_args(json!({"node": "box1", "unit": "sshd"}))),
             )
             .await;
-            // Covered: the journal belongs to no project, so the server has
-            // the node scrub its lines with the node-wide set as itself (the
-            // admin role), and the grant reads them.
+            // Covered: the grant reads the journal lines as Loki holds them.
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["source"], "loki", "{}", out.0);
             assert!(out.0.get("lines").is_some(), "{}", out.0);
             let scrubs = h.calls_of(hlctrl_priv::proto::method::Method::SecretScrub);
-            assert_eq!(scrubs.len(), 1, "{scrubs:?}");
-            assert_eq!(scrubs[0].params["project"], serde_json::Value::Null);
-            assert_eq!(
-                scrubs[0].params["role"],
-                serde_json::to_value(hlctrl_priv::proto::role::Role::Admin).unwrap()
-            );
+            assert!(scrubs.is_empty(), "{scrubs:?}");
             let mut refusals = Vec::new();
             for args in [
                 json!({"node": "box2", "unit": "sshd"}),
@@ -28625,11 +28605,8 @@ nodes:
             );
             assert_eq!(container.0["op"], "logs.read");
             assert_eq!(fake.requests().len(), 1);
-            // The one scrub of the journal lines, nothing else.
-            assert_eq!(
-                h.methods(),
-                [hlctrl_priv::proto::method::Method::SecretScrub]
-            );
+            // The node is asked nothing.
+            assert!(h.methods().is_empty(), "{:?}", h.methods());
         }
 
         /// Without Loki, a call that needs it is `loki_unavailable` before

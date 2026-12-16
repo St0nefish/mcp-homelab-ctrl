@@ -3030,29 +3030,17 @@ impl HomelabServer {
 
     /// Read the host journal (or one unit's) of the node `auth` authorizes
     /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]): the call's snapshot
-    /// `loki` of [`LiveLoki::current`]. The node's helper scrubs the lines with
-    /// its node-wide secret set; the server asks for that as itself, for an
-    /// operator and a grant alike, once `auth` has authorized the node
-    /// ([`read_host_logs`]). A grant gets no line from a scrub the node says
-    /// is incomplete.
+    /// `loki` of [`LiveLoki::current`]. Alloy redacts the lines before Loki holds
+    /// them, so they are returned as they are ([`read_host_logs`]).
     pub(crate) async fn read_node_logs(
         &self,
-        inv: &Inventory,
         auth: &Authorized<Node>,
         plan: &HostLogs,
         loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(HOST_LOGS_OP)?;
         let loki = loki.map(|l| l.host(auth, plan)).transpose()?;
-        read_host_logs(
-            self.runner.as_ref(),
-            inv,
-            &self.cfg,
-            auth.caller(),
-            loki,
-            plan,
-        )
-        .await
+        read_host_logs(loki, plan).await
     }
 
     // ---- inspect -----------------------------------------------------------
