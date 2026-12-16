@@ -1191,13 +1191,6 @@ and disagree resolve to the stricter (`propose` over `required` over
     `unreachable` from the keyword fallback rather than as an error
     (§`homelab_changelog_search`); the other kinds are returned.
 
-  - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
-    scrubbed of the node's secret values by its helper (`secret.scrub`), so
-    none are returned. `cause` is the underlying error's body (`unreachable`
-    for a node that is down, `limit_exceeded` for a set past 4 MiB or a line
-    past 1 MiB). A grant's host-journal read is also `scrub_unavailable` when
-    the node reports its node-wide set incomplete (`scrub_incomplete`).
-
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
     entry (rule `op`) saying to update the helper (`homelab_helper_update`,
@@ -1932,10 +1925,8 @@ Loki (container history across recreation, and the nodes' host journals).
     that long before now. Default: now.
   - `grep` (string, optional; Loki only) — keep lines containing this text: a
     plain, case-sensitive substring, never a pattern. 1 to 512 bytes, no
-    control character. It is matched on the server, on the lines **after**
-    the node scrubbed them, never sent to Loki: a filter Loki ran on the raw
-    lines would tell, by which lines come back, whether a raw line holds a
-    guessed value, one byte at a time. A `grep` read fetches up to 4999 lines
+    control character. It is matched on the server, on the fetched lines,
+    never sent to Loki. A `grep` read fetches up to 4999 lines
     of the window (`tail` never widens it): the newest ones, or the oldest
     with `direction=oldest`. It keeps those holding the text, then cuts them
     to `tail` from the same end. A match outside the fetched lines is not
@@ -2020,7 +2011,7 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Authorization.** Container logs are the op `logs.read` on the resolved
   container; host logs are `logs.host_read` on the node (§Routes and
   principals). A grant with `logs.read` therefore cannot read a host journal.
-- **Secret scrub.** No line carries a known secret value, for any caller: the
+- **Secret scrub.** No `docker` line carries a known secret value, for any caller: the
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
   with the container's set: its compose project's (every file under its
@@ -2034,20 +2025,13 @@ Loki (container history across recreation, and the nodes' host journals).
   no project, or in a project outside every projects root, gets the
   node-wide set (every project's, at most 16 MiB), which is an operator's
   only: a grant is refused (`denied`, rule `tenant_scope`). A `loki` read
-  never passes through a helper op, so the server sends the lines to the
-  node's `secret.scrub` before returning any: a container's with that
-  container's set (its project's only when the container is gone, then
-  `scrub_incomplete`), a host journal's with the node-wide set. The node
-  builds that set for the admin role only, so the server asks for the journal's
-  scrub as itself, for an operator and a grant alike, once `logs.host_read` is authorized
-  on the node. The node-wide set is built leniently, so an operator's host read can carry
-  `scrub_incomplete: true`; a grant's is `scrub_unavailable` then, since a value may
-  remain in the lines. A grant can still learn whether text its own processes wrote into
-  the journal equals a value some project on the node holds (the line is `<redacted>` or
-  it is not). A project's own set the helper cannot
+  is not scrubbed by the node: Alloy redacts secrets before it ships a line to
+  Loki, so Loki lines are returned as Loki holds them (`redactions` 0, no
+  `scrub_incomplete`), the node is asked nothing, and a node that is down does not
+  stop a Loki read. Loki history from before Alloy redacted at ingest was never
+  filtered. A project's own set the helper cannot
   establish (an entry directly in its `secrets` directory unreadable, more
-  than 16 MiB of values) fails the read: `docker.logs` errors before the read
-  starts, a Loki read is `scrub_unavailable`. The node-wide set and the
+  than 16 MiB of values) fails a `docker.logs` read before it starts. The node-wide set and the
   values delivered from another directory are built leniently instead: a
   project or an entry that cannot be read is skipped (a warning in the
   helper's log), and `scrub_incomplete: true` (omitted when false) says a
@@ -11109,7 +11093,7 @@ run`. A row:
   "op": "compose.restart" | null,
   "target": { "type": "project", "node": "box4", "project": "jellyfin" } | null,
   "decision": "allow" | "deny",
-  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, then refused: scrub_unavailable: unreachable" | "allow, captured for a proposal: not run" | null }
+  "reason": "forbidden_by_grant: out of scope" | "allow (3 filtered)" | "allow, then refused: bind_denied: not_allowed" | "allow, captured for a proposal: not run" | null }
 ```
 
 - `client_id` is the OAuth client the caller's access token was issued to
@@ -11173,16 +11157,13 @@ run`. A row:
   `{"type": "forge_request", "method", "host", "path"}`, and the sidecar's
   `decision` and (for a `deny`) `reason`.
 - `decision` records authorization, not the outcome: an allowed call that
-  then failed is an `allow`. Two failures are named in it: an allowed call whose
+  then failed is an `allow`. One failure is named in it: an allowed call whose
   tool then refused the content it would deploy (its answer is `bind_denied`,
   or `denied` rule `standards`; `hlctrl_core::consulted::refusal_reason`) keeps
   its `allow`, op and target, with the reason `allow, then refused: bind_denied:
   <rule>, …` or `allow, then refused: denied: standards:<rule>, …` (each rule
   once, in order; `allow (<n> filtered), then refused: …` for a list that also
-  dropped items); and an allowed Loki read whose lines the node could not
-  scrub (its answer is `scrub_unavailable`) keeps them with the reason `allow,
-  then refused: scrub_unavailable: <cause>`, `<cause>` being the underlying
-  rule, else its kind or error (`unreachable`, `limit_exceeded`, `denied`). This holds for every caller: a tenant is refused for want of
+  dropped items). This holds for every caller: a tenant is refused for want of
   an allowance as well as by the floor, and an operator (admin) only by the
   floor (`bind_denied`, for example rule `invalid_path`, `io`,
   `secrets_interpolation`, or `capability:host_network` for a `network_mode:

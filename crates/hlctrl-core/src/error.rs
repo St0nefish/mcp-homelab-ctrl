@@ -322,17 +322,6 @@ pub enum HlError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
-    /// Lines read from Loki could not be scrubbed of the node's secret values
-    /// (the helper's `secret.scrub` failed), so none are returned. `source`
-    /// is why, kept whole: an unreachable node, a set the helper could not
-    /// establish, a tenant refused the node-wide set.
-    #[error("scrub_unavailable: {node}: {message}: {source}")]
-    ScrubUnavailable {
-        node: String,
-        message: String,
-        #[source]
-        source: Box<HlError>,
-    },
     #[error("git: {0}")]
     Git(String),
     /// A tool commit the write guard refused before it was made
@@ -1017,16 +1006,6 @@ fn body(e: &HlError) -> Value {
             }
             body
         }
-        HlError::ScrubUnavailable {
-            node,
-            message,
-            source,
-        } => json!({
-            "error": "scrub_unavailable",
-            "message": format!("{node}: {message}: {source}"),
-            "node": node,
-            "cause": body(source),
-        }),
         HlError::ApprovalRequired {
             approval_id,
             summary,

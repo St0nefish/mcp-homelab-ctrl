@@ -164,14 +164,14 @@ pub struct LogsResult {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// How many secret values the node replaced by `<redacted>` in `lines`
-    /// (`docker.logs`' scrub, or `secret.scrub` for Loki lines). Omitted
-    /// when 0.
+    /// (`docker.logs`' scrub). Always 0 for a Loki read, which the node does
+    /// not scrub. Omitted when 0.
     #[serde(default, skip_serializing_if = "crate::types::is_zero")]
     pub redactions: u32,
     /// The node's scrub set was incomplete: a project or an entry it needed
-    /// could not be read and was skipped (logged on the node), or a Loki
-    /// line's container is gone. A value it held may be in `lines` in clear.
-    /// Omitted when false.
+    /// could not be read and was skipped (logged on the node). A value it held
+    /// may be in `lines` in clear. Never set for a Loki read. Omitted when
+    /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scrub_incomplete: bool,
 }
