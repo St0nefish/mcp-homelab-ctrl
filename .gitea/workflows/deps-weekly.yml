@@ -38,3 +38,4 @@ jobs:
         env:
           GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: opens or closes the tracking issue
         run: .gitea/scripts/deps-weekly.sh
+# merge-gate proof row 8: comment-only change
