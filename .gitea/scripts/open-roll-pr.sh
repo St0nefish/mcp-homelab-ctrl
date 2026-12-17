@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # release.yml `roll`: opens the PR that moves master's manifest one patch past the release
 # just shipped, so master always names the NEXT release. Opened as ci-bot (the
-# checkout's push credential and GITEA_TOKEN are its token): ci.yml arms a PR by its
-# author, so the roll PR runs ci-fast -> ci-slow (no code path: no build) -> merge with
-# nobody touching it. Gitea starts no workflow for an event whose doer is the Actions
+# checkout's push credential and GITEA_TOKEN are its token) and arms the forge's native
+# auto-merge on it, so the roll PR runs ci-fast -> ci-slow (no code path: no build), gets
+# the `merge-gate` status (ci-bot is the automation class: CI green is enough) and merges
+# with nobody touching it. Gitea starts no workflow for an event whose doer is the Actions
 # user, so this must be a user's token.
 #
 #   - master's manifest already past RELEASED (a hand minor/major bump landed first):
@@ -15,7 +16,8 @@
 #     [Unreleased] still reads exactly as at the released commit; otherwise CHANGELOG.md
 #     is left alone and the PR body says so (it still lands: the version is what matters).
 #
-# A roll PR that later conflicts with a hand bump on master is closed by ci-slow.
+# A roll PR that later conflicts with a hand bump on master stays open and red (ci-slow's
+# prepare says so); the next release's run closes it (superseded, below).
 #
 # Inputs (env): RELEASED (x.y.z), COMMIT (the released commit), RELEASE_NOTES_FROM,
 #   optional ROLL_AUTHOR_NAME/ROLL_AUTHOR_EMAIL, and the lib/gitea.sh inputs (ci-bot:
@@ -49,9 +51,28 @@ if [[ "$current" != "$RELEASED" ]]; then
 fi
 
 pulls=$(gitea_paged "pulls?state=open")
+
+# Open roll PRs for any other version (a hand bump on master made them conflict) are
+# superseded by this release's roll: close them. Best effort, never gates the roll. Only
+# branches of this repository count.
+while read -r old ref; do
+  [[ -n "$old" ]] || continue
+  gitea_api POST "issues/${old}/comments" "$(jq -nc --arg b "Closing: superseded by the roll to ${next} (after releasing v${RELEASED}); master's version was changed by hand." '{body: $b}')" >/dev/null ||
+    echo "::warning::could not comment on #${old}"
+  if gitea_api PATCH "pulls/${old}" '{"state":"closed"}' >/dev/null; then
+    gitea_api DELETE "branches/${ref}" >/dev/null || true
+    echo "closed superseded roll PR #${old} (${ref})"
+  else
+    echo "::warning::could not close superseded roll PR #${old} (${ref})"
+  fi
+done < <(jq -r --arg b "$branch" --arg repo "$GITHUB_REPOSITORY" '.[]
+  | select(.base.ref == "master" and (.head.ref | startswith("release/roll-v")) and .head.ref != $b and .head.repo.full_name == $repo)
+  | "\(.number) \(.head.ref)"' <<<"$pulls")
+
 pr=$(jq -r --arg b "$branch" '[.[] | select(.head.ref == $b and .base.ref == "master")][0].number // empty' <<<"$pulls")
 if [[ -n "$pr" ]]; then
-  echo "#${pr} already rolls to ${next}; reusing it."
+  echo "#${pr} already rolls to ${next}; reusing it (arming auto-merge again if it is not)."
+  gitea_arm_merge "$pr" || echo "::warning::could not arm auto-merge on #${pr} (already armed?)"
   exit 0
 fi
 
@@ -86,7 +107,11 @@ else
   git push --quiet origin "HEAD:refs/heads/${branch}"
 fi
 
-body="Rolls master's manifest from ${RELEASED} to ${next} after releasing v${RELEASED} (${COMMIT}). Opened by release.yml; armed by its author, so it merges once ci-fast and ci-slow pass. Close it if a hand minor/major bump supersedes it.${note}"
+body="Rolls master's manifest from ${RELEASED} to ${next} after releasing v${RELEASED} (${COMMIT}). Opened by release.yml with auto-merge armed: it merges once ci-fast, ci-slow and merge-gate pass. Close it if a hand minor/major bump supersedes it.${note}"
 created=$(gitea_api POST pulls "$(jq -nc --arg h "$branch" --arg t "$title" --arg b "$body" \
   '{head: $h, base: "master", title: $t, body: $b}')")
-echo "opened #$(jq -r .number <<<"$created"): $(jq -r .html_url <<<"$created")"
+opened=$(jq -r .number <<<"$created")
+echo "opened #${opened}: $(jq -r .html_url <<<"$created")"
+# Native auto-merge, armed by the author: the roll PR is automation, so green CI is enough.
+# A refusal leaves the PR open for the owner to merge (the release itself is already out).
+gitea_arm_merge "$opened" || echo "::warning::could not arm auto-merge on #${opened}; merge it by hand."

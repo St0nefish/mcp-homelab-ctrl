@@ -142,7 +142,7 @@ jobs:
 
       # For the tests and the suite's binaries only: the helper the release ships is built
       # from none of it (build-priv-binary.sh: fresh CARGO_HOME and target dir), because
-      # unarmed PR jobs can write these caches.
+      # PR jobs can write these caches.
       - name: Cache cargo
         uses: actions/cache@v4.3.0
         with:

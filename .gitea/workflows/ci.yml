@@ -10,13 +10,9 @@ name: CI
 #            target and
 #            `cargo publish --workspace --dry-run` (no token: the cargo index is public)
 #            when a code path changed (.gitea/scripts/code-paths.sh). Neither job is given
-#            a repository secret: both run code from an unarmed head
-#   prepare  arms the PR's head (pr-armed.sh: author in ARM_AUTHORS and every push to the
-#            PR by ARM_AUTHORS, or label ARM_LABEL added by someone in LABEL_ARMERS after
-#            the last push) and merges the head onto current master
-#            (merge-tree.sh). Test, vm and image need it, so no job that holds a
-#            repository secret, reaches the VM host or writes to the registry runs for an
-#            unarmed PR (lint and rust read only the public cargo index)
+#            a repository secret: both run PR-head code
+#   prepare  requires a same-repository PR (a fork's head never reaches the jobs below) and
+#            merges the head onto current master (merge-tree.sh). Test, vm and image need it
 #   test     the workspace tests on the merged tree          (when a code path changed)
 #   vm       the static node helper (build-priv-binary.sh), the VM suite with that helper
 #            installed in a fresh VM (vm-suite.sh), the helper kept for the release
@@ -30,33 +26,26 @@ name: CI
 #            then checks the staged digest and tags it with the image job's promote-tags
 #            (ci-tools retag-image): :tree-<tree> — the marker that the tree passed — and,
 #            for a build from source, :src-<key>
-#   merge    after ci-slow: merge commit as ci-bot, title "<PR title> (#N)", head
-#            branch deleted, pinned to the tested head (head_commit_id)
 #
-# Each of test, vm and image checks out the merged tree itself (enter-merged-tree.sh).
+# This workflow never merges. merge-gate.yml computes the `merge-gate` status (merge policy by
+# PR author class) and the forge's native auto-merge, armed by whoever opened the PR, merges
+# once the required checks hold: CI / ci-fast (pull_request), CI / ci-slow (pull_request) and
+# merge-gate. Each of test, vm and image checks out the merged tree itself
+# (enter-merged-tree.sh). master.yml retags the :tree- image for the merge commit (same tree)
+# or, when master moved in between, tests and builds the merge commit itself.
 #
-# Required checks (branch protection): exactly `CI / ci-fast (pull_request)` and
-# `CI / ci-slow (pull_request)`; block_on_outdated_branch off. master.yml retags the
-# :tree- image for the merge commit (same tree) or, when master moved in between, tests
-# and builds the merge commit itself.
-#
-# Gitea reads this file from the PR head, so the PR defines its own gate: a contributor's
-# PR runs only ci-fast until the owner applies the label, which approves the head the PR
-# has at that moment, diff and any workflow edit included. A push after the label (by
-# anyone) disarms the PR again until the label is removed and re-added. Before that,
-# nothing a contributor wrote runs with a repository secret, reaches the VM host or
-# writes to the registry.
+# Gitea reads this file from the PR head, so the PR defines its own jobs, and a same-repository
+# PR gets every repository secret: PR authors with write access are trusted, and changes under
+# .gitea/ need the owner (protected_file_patterns on master).
 
 on:
   pull_request:
     branches: [master]
-    # labeled: applying ARM_LABEL starts a run (verified on Gitea 1.26.2). Any other label,
-    # and removing one, also re-runs everything (removal fires although `unlabeled` is not
-    # listed); ci-fast and ci-slow must never be skipped on a head.
-    types: [opened, synchronize, reopened, labeled]
+    # No `labeled`: any label change (claude-review, say) would cancel and re-run the whole
+    # pipeline, and nothing arms by label any more.
+    types: [opened, synchronize, reopened]
 
-# Per PR. A newer event replaces the running pipeline; the merge job lives in this group
-# only (never a shared one: a third run joining a shared group cancels a queued job).
+# Per PR. A newer event replaces the running pipeline.
 concurrency:
   group: pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -70,17 +59,11 @@ env:
   # Deployment values are repository (or user/org) variables, never written here:
   #   REGISTRY        container registry host, e.g. git.example.org
   #   REGISTRY_OWNER  registry namespace and login; default: the repository owner
-  #   ARM_AUTHORS     space-separated logins whose PRs are armed when opened (the owner
-  #                   and the CI bot, which authors the roll PR)
-  #   LABEL_ARMERS    space-separated logins whose ARM_LABEL arms a PR at its head then
   #   VM_HOST_ADDR, VM_HOST_USER, VM_BRIDGE, VM_GUEST_SUFFIX, VM_IMAGE_DIR, VM_RUN_DIR
   #                   the VM suite's host (see the vm job)
   REGISTRY: ${{ vars.REGISTRY }}
   OWNER: ${{ vars.REGISTRY_OWNER || github.repository_owner }}
   CI_TEST_IMAGE_REPO: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/homelab-ctrl/ci-test
-  ARM_AUTHORS: ${{ vars.ARM_AUTHORS }}
-  ARM_LABEL: automerge
-  LABEL_ARMERS: ${{ vars.LABEL_ARMERS }}
 
 jobs:
   # ci-fast is the required check and a gate over two jobs that run side by side: `lint`
@@ -262,7 +245,7 @@ jobs:
       # ── module: crate ──
       # Packages and verifies every publishable crate against the others' local packages
       # (unpublished versions included), catching a file left out of a package, so the
-      # release can publish --no-verify. This job runs unarmed PR code (the verify builds
+      # release can publish --no-verify. This job runs PR code (the verify builds
       # every build script and proc macro), so it gets no credential: the registry's cargo
       # index is public (its config.json says auth-required false) and a dry run uploads
       # nothing. A non-empty CARGO_REGISTRIES_GITEA_TOKEN here would be a leak, so it is
@@ -299,8 +282,8 @@ jobs:
             echo "::error::lint or rust did not succeed"; exit 1
           fi
 
-  # Decides what ci-slow tests: arms the PR, merges the head onto the current master and
-  # reports the merged tree. Cheap, so it takes an ubuntu-latest slot, not a heavy one.
+  # Decides what ci-slow tests: merges the head onto the current master and reports the
+  # merged tree. Cheap, so it takes an ubuntu-latest slot, not a heavy one.
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -311,33 +294,31 @@ jobs:
       version: ${{ steps.merge.outputs.version }}
       initialised: ${{ steps.merge.outputs.initialised }}
     env:
-      # ci-bot (scopes write:repository, write:package): close a stale roll PR. Its token
-      # has no issue scope, so labels, the timeline and comments use the job's own token.
-      GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
-      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           fetch-depth: 0
 
-      # The only gate on the jobs below: they need this one, so no job that holds a
-      # repository secret, reaches the VM host or writes to the registry runs for an
-      # unarmed PR (ci-fast's lint and rust hold none).
-      - name: Require the PR to be armed
+      # The jobs below need this one, so no job that holds a repository secret, reaches the
+      # VM host or writes to the registry runs for a head from a fork (ci-fast's lint and
+      # rust hold none).
+      - name: Require a same-repository PR
         env:
-          GITEA_TOKEN: ${{ github.token }}
-        run: .gitea/scripts/pr-armed.sh
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "${HEAD_REPO}" != "${BASE_REPO}" ]; then
+            echo "::error::#${PR_NUMBER} is from '${HEAD_REPO}', not ${BASE_REPO}: ci-slow runs only for a branch of this repository."
+            exit 1
+          fi
 
       # The tree tested is the merge of the head onto master AS OF NOW; Gitea's merge
       # commit has the same tree unless master moves first (then master.yml's fallback).
       - name: Merge the head onto master
         id: merge
         shell: bash
-        env:
-          JOB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # The scripts as of the head, kept aside: the merge rewrites the checkout.
@@ -349,19 +330,7 @@ jobs:
           rc=0
           tree=$("${scripts}/merge-tree.sh" "${base}" "${HEAD_SHA}") || rc=$?
           if [ "${rc}" -eq 2 ]; then
-            # A roll PR conflicting with master is superseded (a hand bump touched the
-            # same version line): close it instead of leaving it for the owner.
-            if [[ "${HEAD_REF}" == release/roll-v* && "${PR_AUTHOR}" == ci-bot ]]; then
-              source "${scripts}/lib/gitea.sh"
-              GITEA_TOKEN="${JOB_TOKEN}" gitea_api POST "issues/${PR_NUMBER}/comments" \
-                "$(jq -nc --arg b "Closing: this roll conflicts with master (${base}), where the version was changed by hand. Nothing to do; the next release's roll PR follows master's version." '{body: $b}')" >/dev/null ||
-                echo "::warning::could not comment on #${PR_NUMBER}"
-              gitea_api PATCH "pulls/${PR_NUMBER}" '{"state":"closed"}' >/dev/null
-              gitea_api DELETE "branches/${HEAD_REF}" >/dev/null || true
-              echo "::error::roll PR #${PR_NUMBER} conflicts with master; closed it."
-            else
-              echo "::error::#${PR_NUMBER} conflicts with master ${base}; merge master into the branch and push."
-            fi
+            echo "::error::#${PR_NUMBER} conflicts with master ${base}; merge master into the branch and push (a superseded roll PR is closed by the next release's roll)."
             exit 1
           fi
           [ "${rc}" -eq 0 ] || exit "${rc}"
@@ -454,7 +423,7 @@ jobs:
           # The helper installed in the VM is the static musl build.
           targets: x86_64-unknown-linux-musl
 
-      # For the suite's test and app binaries only. Unarmed jobs can write these caches, so
+      # For the suite's test and app binaries only. PR jobs can write these caches, so
       # the helper the release ships is built from none of it: build-priv-binary.sh uses
       # a fresh CARGO_HOME and target dir and fetches every dependency against Cargo.lock.
       - name: Cache cargo
@@ -749,36 +718,3 @@ jobs:
         run: |
           echo "ci-slow passed: merge of ${{ github.event.pull_request.head.sha }} onto ${{ needs.prepare.outputs.base }}," \
             "tree ${{ needs.prepare.outputs.tree }}, code changed: ${{ needs.prepare.outputs.code }}"
-
-  merge:
-    # Its own job after ci-slow: a merge from ci-slow's last step gets 405, because the
-    # check is recorded only when the job ends. Implicit success(): ci-slow passed, which
-    # implies ci-fast passed and the PR is armed.
-    needs: [ci-slow]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Merge PR
-        env:
-          PR_NUM: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          TOKEN: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot bot
-        run: |
-          # head_commit_id: Gitea refuses the merge if the head moved after it was tested.
-          BODY=$(jq -nc --arg title "${PR_TITLE} (#${PR_NUM})" --arg head "${HEAD_SHA}" \
-            '{Do:"merge",MergeTitleField:$title,delete_branch_after_merge:true,head_commit_id:$head}')
-          URL="${{ github.server_url }}/api/v1/repos/${{ github.repository }}/pulls/${PR_NUM}/merge"
-          RESP="${RUNNER_TEMP}/merge_response"
-          # 405 while Gitea has not recorded the check or computed mergeability yet: retry.
-          # The token reaches curl as a config on stdin (-K -), never in argv.
-          for attempt in 1 2 3 4 5 6; do
-            CODE=$(printf 'header = "Authorization: token %s"\n' "${TOKEN}" |
-              curl -K - -s -o "${RESP}" -w '%{http_code}' -X POST \
-                -H "Content-Type: application/json" -d "$BODY" "$URL")
-            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then echo "Merged (attempt ${attempt})"; exit 0; fi
-            if [ "$CODE" = "405" ] && grep -q "already merged" "${RESP}"; then echo "Already merged"; exit 0; fi
-            echo "Attempt ${attempt}: HTTP ${CODE}"; cat "${RESP}"; echo
-            sleep $((attempt * 5))
-          done
-          echo "Merge failed after retries (last HTTP ${CODE})"; exit 1

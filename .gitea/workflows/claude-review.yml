@@ -1,0 +1,43 @@
+name: claude-review
+
+# The `claude-review` label starts a Claude review of the PR, posted as the reviewer account.
+# It spends the owner's Claude account, so the job `if:` lets only the owner label any PR, and
+# courier-bot label its own PRs; the action repeats the check and fails closed.
+# pull_request_target: the definition comes from master, so a PR cannot edit the workflow that
+# holds the tokens. Never check out the PR head here.
+on:
+  pull_request_target:
+    types: [labeled]
+
+# Keyed on the added label too, so labelling anything else does not cancel a review in flight.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}-${{ join(github.event.changes.added_labels.*.name, ',') }}
+  cancel-in-progress: true
+
+permissions: {} # the action uses the reviewer token, not the job token
+
+jobs:
+  review:
+    # Gitea sends the label as changes.added_labels (action label_updated), not event.label.
+    if: >-
+      contains(github.event.changes.added_labels.*.name, 'claude-review') &&
+      (github.event.sender.login == 'stonefish' ||
+       (github.event.sender.login == 'courier-bot' && github.event.pull_request.user.login == 'courier-bot'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The runner image has no claude CLI; the version is the one the action's PoC ran against.
+      - name: Install the claude CLI
+        run: |
+          npm install -g --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.351 >/dev/null
+          echo "$RUNNER_TEMP/claude/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/claude/bin/claude" --version
+
+      - uses: https://github.com/St0nefish/ci-tools/actions/claude-review@8d077c2319c92f74e6c75d575d44c70d0ebf7497 # ci-tools master 2026-12-17, no tag yet: re-pin to the first tag
+        with:
+          allowed-labelers: stonefish courier-bot
+          any-author-labelers: stonefish
+          allowed-authors: courier-bot
+          reviewer: claude-reviewer
+          reviewer-token: ${{ secrets.CLAUDE_REVIEWER_TOKEN }}
+          claude-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
