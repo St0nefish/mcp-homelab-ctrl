@@ -11,7 +11,7 @@
 # This is the binary a release signs and publishes (stash-tested-priv.sh keeps it,
 # release.yml signs that file), so it is built from nothing a CI cache supplied: the
 # cargo caches (~/.cargo/registry, ~/.cargo/git, target/) are written by jobs that run
-# unarmed PR code, and cargo trusts an extracted registry source and a fingerprinted
+# PR code, and cargo trusts an extracted registry source and a fingerprinted
 # rlib as they are. The build therefore uses a fresh CARGO_HOME and a fresh target
 # directory in a temp dir removed on exit: `cargo fetch --locked` downloads every
 # dependency and checks it against Cargo.lock's checksum, then the build runs

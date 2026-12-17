@@ -71,3 +71,20 @@ post_commit_status() {
     '{context: $c, state: $s, description: $d} + (if $u == "" then {} else {target_url: $u} end)')
   gitea_api POST "statuses/$1" "$body" >/dev/null
 }
+
+# gitea_arm_merge <pr number>
+#   Arms the forge's native auto-merge ("merge when checks succeed") on a PR: a merge commit
+#   titled "<PR title> (#<n>)", the head branch deleted. Arming is not a trust signal: the
+#   required checks, merge-gate included, decide when it fires. Returns 1 when the forge
+#   refuses (an already scheduled merge answers 4xx too), so a caller that must not fail on
+#   it writes `gitea_arm_merge N || echo "::warning::..."`.
+gitea_arm_merge() {
+  local pr=$1 title
+  title=$(gitea_api GET "pulls/${pr}" | jq -r .title) || return 1
+  [[ -n "$title" && "$title" != null ]] || {
+    echo "::error::PR #${pr} has no title" >&2
+    return 1
+  }
+  gitea_api POST "pulls/${pr}/merge" "$(jq -nc --arg t "${title} (#${pr})" \
+    '{Do: "merge", MergeTitleField: $t, delete_branch_after_merge: true, merge_when_checks_succeed: true}')" >/dev/null
+}

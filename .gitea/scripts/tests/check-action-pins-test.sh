@@ -2,7 +2,8 @@
 # Tests check-action-pins.sh on canned workflow files in a throwaway git repository: a
 # floating tag, a short SHA, a branch ref and a SHA without a comment are refused; an exact
 # release tag, a commented full SHA, a local action and a ci-tools action by URL at an exact tag
-# are accepted (any other URL, or a URL at a floating ref, is refused). Run from anywhere; exits 1
+# or at a commented full SHA are accepted (any other URL, or a URL at a floating ref or an
+# uncommented SHA, is refused). Run from anywhere; exits 1
 # if a case fails.
 set -euo pipefail
 shopt -s inherit_errexit
@@ -46,6 +47,9 @@ check url-floating fail "- uses: https://github.com/owner/ci-tools/actions/image
 check url-floating-minor fail "- uses: https://github.com/owner/ci-tools/actions/image-build@v0.5"
 check url-branch fail "- uses: https://github.com/owner/ci-tools/actions/image-build@master"
 check url-sha fail "- uses: https://github.com/owner/ci-tools/actions/image-build@${sha}"
+check url-sha-comment pass "- uses: https://github.com/owner/ci-tools/actions/merge-gate@${sha} # master, no tag yet"
+check url-short-sha-comment fail "- uses: https://github.com/owner/ci-tools/actions/merge-gate@0123456 # short"
+check url-sha-other-repo fail "- uses: https://github.com/owner/other/actions/thing@${sha} # nope"
 check url-other-repo fail "- uses: https://github.com/owner/other/actions/thing@v1.2.3"
 check url-other-host fail "- uses: https://evil.example/owner/ci-tools/actions/image-build@v0.5.0"
 check no-uses pass "- run: echo hi"

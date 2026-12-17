@@ -42,7 +42,8 @@ name: Release
 #               published hlctrl-priv/<X.Y.Z>): Watchtower poke + /healthz gate
 #               (deploy-watchtower.sh)
 #   roll      after everything shipped: opens the PR moving master's manifest to the next
-#             patch, as ci-bot (open-roll-pr.sh), which merges itself through ci.yml
+#             patch, as ci-bot (open-roll-pr.sh), which arms native auto-merge on it: it merges
+#             once ci.yml's checks and merge-gate pass
 #
 # Security on Gitea (no environments, no OIDC): `v*` tag protection whitelists the owner
 # and the CI bot; any writer can still publish a release on an EXISTING tag, so the sender

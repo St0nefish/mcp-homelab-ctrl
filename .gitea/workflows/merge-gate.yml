@@ -1,0 +1,38 @@
+name: merge gate
+
+# Posts the `merge-gate` commit status that branch protection requires next to the CI checks, so a
+# PR merges only when the merge policy holds on its head SHA (owner: CI green; courier-bot: CI green
+# and a reviewer or owner approval; anyone else: CI green and an owner approval; automation
+# (ci-bot): CI green). Native auto-merge ("merge when checks succeed") does the merge.
+# Base-branch triggers only: no pull_request_review, which on Gitea runs the PR's own copy of this
+# file with the secret. Approvals and dismissals are picked up by the schedule sweep.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: "*/5 * * * *" # sweep every open PR; actionlint refuses a shorter interval. Worst case ~5-6 min from an approval to the gate
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number || github.event.workflow_run.head_sha || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  gate: # not named merge-gate, or the job's own status would shadow the posted one
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: https://github.com/St0nefish/ci-tools/actions/merge-gate@8d077c2319c92f74e6c75d575d44c70d0ebf7497 # ci-tools master 2026-12-17, no tag yet: re-pin to the first tag
+        with:
+          owner-logins: stonefish
+          reviewer-logins: claude-reviewer
+          bot-logins: courier-bot
+          automation-logins: ci-bot
+          required-checks: CI / ci-fast (pull_request), CI / ci-slow (pull_request)
+          token: ${{ secrets.MERGE_GATE_TOKEN }} # the merge-gate user's PAT: the only credential that posts the status

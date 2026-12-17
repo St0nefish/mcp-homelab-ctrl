@@ -361,7 +361,7 @@ docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
 `integration/README.md`). CI runs them in the `vm` job that `ci-slow` gates, on every
-armed PR that touches a code path, on the PR merged onto master
+PR that touches a code path, on the PR merged onto master
 (`.gitea/scripts/vm-suite.sh`). Locally (needs
 `integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
 
@@ -717,10 +717,13 @@ of this section.
 
 **At a glance (`pr-manual-release`).**
 
-- PR open -> `ci-fast`; armed (authored by an `ARM_AUTHORS` login — the owner or
-  the CI bot — and pushed to only by `ARM_AUTHORS`, or carrying the `automerge` label
-  added by a `LABEL_ARMERS` login after the last push) -> `ci-slow` (gate over
-  parallel `test`/`vm`/`image`, incl. the VM suite) -> merge commit.
+- PR open -> `ci-fast` and `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the
+  VM suite) side by side, plus the `merge-gate` status (`merge-gate.yml`: the merge
+  policy by author class, below). The forge's native auto-merge ("merge when checks
+  succeed"), armed by whoever opened the PR, makes the merge commit once all three
+  hold: the owner arms their own PR (UI, or `tea api -X POST
+  repos/<owner>/homelab-ctrl/pulls/<n>/merge -f Do=merge -F merge_when_checks_succeed=true`),
+  the bot arms the roll and bump PRs itself. Arming is not a trust signal.
   Never push to master; no squash/rebase.
 - **Minimize the number of PRs: one PR per working session or task, however many
   fixes it holds.** CI is long-running and expensive (a full `ci-slow` with the VM
@@ -749,8 +752,8 @@ takes no direct pushes. All work goes on a branch and lands through a PR as a
 history with `git log --first-parent`); the branch is deleted on merge. A merge
 ships nothing durable: **releases are created only by the owner, by hand.**
 
-**`.gitea/workflows/ci.yml`** (`pull_request`: opened, synchronize, reopened,
-labeled; concurrency `pr-<n>`), with these jobs:
+**`.gitea/workflows/ci.yml`** (`pull_request`: opened, synchronize, reopened;
+concurrency `pr-<n>`), with these jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
@@ -778,33 +781,19 @@ labeled; concurrency `pr-<n>`), with these jobs:
   tests (`.gitea/scripts/cargo-test.sh`: a skipped test fails; see Commands), a compile
   of every test target and `cargo publish --workspace --dry-run`
   (with no token: the registry's cargo index is public, and a dry run uploads
-  nothing). `lint` and `rust` run code from an unarmed head, so neither is given a
+  nothing). `lint` and `rust` run PR-head code, so neither is given a
   repository secret.
 - **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
-  (the heavy stages do not wait for it). `prepare` requires the PR to be
-  **armed** (`pr-armed.sh`, rule in `lib/arming.sh` `arm_decide`): authored by a
-  login in `ARM_AUTHORS` (the owner and the CI bot: opening is the intent to merge;
-  the roll PR is the bot's) with every push to the PR (timeline `pull_push`, whose
-  user is the pusher) and every reopen (timeline `reopen`) made by
-  `ARM_AUTHORS`, or carrying the `automerge` label last added by a login in
-  `LABEL_ARMERS` (the owner's approval of the head the PR had when the label was
-  added, workflow edits included). A push or a reopen after the label, by
-  anyone, disarms the PR until the label is removed and added again; that rests on the
-  order of the timeline events. The head commit's date is checked against the label
-  too, but the pusher writes it, so it only catches a timeline read that raced a push.
-  Commits a PR is opened with are not on the timeline: on the author path, the author
-  vouches for them by opening it. A push made while the PR is closed is not recorded
-  (per Gitea's source) and whether reopening records the head it reopens at is
-  unverified, so a reopen counts as a push: it disarms an earlier label, and on the
-  author path a reopen by a login outside `ARM_AUTHORS` sends the PR to the label
-  path. Then it
+  (the heavy stages do not wait for it). `prepare` requires a same-repository PR (a
+  fork's head never reaches the jobs that hold a secret, reach the VM host or write to
+  the registry; a branch of this repository is trusted: write access is the boundary).
+  Then it
   merges the head onto current master (`merge-tree.sh`) and reports the tree. The
-  other three need `prepare` (so no job that holds a repository secret, reaches the
-  VM host or writes to the registry runs unarmed), each re-creates that tree
+  other three need `prepare`, each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
   `test` (workspace tests via `cargo-test.sh`), `vm` (the static `hlctrl-priv`
   (`build-priv-binary.sh`, from a fresh `CARGO_HOME` and target dir, never the
-  cargo cache that unarmed jobs can write), the **VM suite** with that helper installed in a
+  cargo cache that PR jobs can write), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
   `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
   smoke-tested as `:build-tree-<tree>` by the shared ci-tools `image-build` action
@@ -818,13 +807,33 @@ labeled; concurrency `pr-<n>`), with these jobs:
   `:build-tree-<tree>` (or an existing `:tree-<tree>`) names and tags it with the
   job's `promote-tags` (`:tree-<tree>`, plus `:src-<key>` for a build from
   source) through the ci-tools `retag-image` action. No code path → green without a build.
-- **`merge`** — merge commit as the CI bot (`GIT_PUSH_TOKEN`), pinned to the tested head.
+No job in `ci.yml` merges or holds `GIT_PUSH_TOKEN`: the forge merges (native
+auto-merge), as whoever armed it.
 
-Required checks: exactly `CI / ci-fast (pull_request)` and
-`CI / ci-slow (pull_request)`. PR branches need **not** be up to date with
-`master` (`block_on_outdated_branch: false`) — do not rebase a branch because
-master moved, and never add a bot that force-pushes PRs. Gitea reads `ci.yml`
-from the PR head, so a PR defines its own gate.
+**`.gitea/workflows/merge-gate.yml`** (`pull_request_target` opened/reopened/synchronize,
+`workflow_run` of `CI`, and a `*/5` `schedule` sweep; all run from `master`, never the PR;
+no `pull_request_review`, which on Gitea runs the PR's own copy with the secret) — the
+ci-tools `merge-gate` action posts the `merge-gate` commit status on the PR's head SHA,
+as the dedicated `merge-gate` user (`MERGE_GATE_TOKEN`). Policy by author class:
+the owner (`stonefish`): both CI checks green; `courier-bot`: CI green and an approval
+on the head by `claude-reviewer` or the owner; `ci-bot` (the roll, ci-tools bump PRs):
+CI green; anyone else: CI green and the owner's approval. A push makes an approval
+stale; a dismissal is picked up by the next sweep (up to ~5 minutes), so arm only after.
+
+**`.gitea/workflows/claude-review.yml`** (`pull_request_target` `labeled`, from `master`):
+the `claude-review` label, applied by the owner (any PR) or by `courier-bot` (its own
+PRs), runs the ci-tools `claude-review` action: a Claude review posted as
+`claude-reviewer` (`CLAUDE_REVIEWER_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`), at most 3 rounds.
+It spends the owner's Claude account; the `if:` and the action both check the labeller.
+
+Required checks: exactly `CI / ci-fast (pull_request)`, `CI / ci-slow (pull_request)`
+and `merge-gate` (no flat approval count: it cannot express the class rules);
+`protected_file_patterns` `.gitea/**` makes a PR that touches `.gitea/` unmergeable
+until the owner force-merges it (`tea api -X POST repos/<owner>/homelab-ctrl/pulls/<n>/merge
+-f Do=merge -F force_merge=true`): the ci-tools bump PRs included. PR branches need
+**not** be up to date with `master` (`block_on_outdated_branch: false`) — do not rebase a
+branch because master moved, and never add a bot that force-pushes PRs. Gitea reads
+`ci.yml` from the PR head, so a PR defines its own jobs.
 
 **`.gitea/workflows/deps-weekly.yml`** (`schedule`, Mondays 05:17 UTC, and
 `workflow_dispatch`; runs on the default branch): `deps-weekly.sh` runs the advisory check and
@@ -835,8 +844,11 @@ the run only warns and still fails on the finding.
 
 **`.gitea/workflows/ci-tools-bump.yml`** (`schedule`, Mondays 05:41 UTC, and
 `workflow_dispatch`): the ci-tools `bump-pins` action moves every St0nefish/ci-tools pin to
-the newest tag and, as the CI bot (`GIT_PUSH_TOKEN`), opens a PR from `ci-tools-<version>`.
-The bot's PRs are armed on open, so the bump merges once ci-fast and ci-slow pass.
+the newest tag and, as the CI bot (`GIT_PUSH_TOKEN`), opens a PR from `ci-tools-<version>`
+and arms native auto-merge on it. It edits `.gitea/workflows`, so the merge waits for the
+owner's force-merge. The two ci-tools actions pinned to a commit SHA (`merge-gate`,
+`claude-review`: no release tag yet) are not moved by it; re-pin them by hand to the
+first tag.
 
 **`.gitea/workflows/master.yml`** (every push to master; `master-plan.sh`):
 `tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
@@ -899,8 +911,9 @@ signs the `hlctrl-priv` the VM suite tested for that tree (Ed25519,
 new server's startup helper update finds the published `hlctrl-priv`) pokes Watchtower and
 gates on `/healthz`; then
 **`roll`** opens the **roll PR** as the CI bot (`release/roll-v<next>`,
-`release: roll version to <next>`, `cargo release version patch`), which merges
-itself. A roll PR that conflicts with a hand bump is closed by `ci-slow`.
+`release: roll version to <next>`, `cargo release version patch`) and arms native
+auto-merge on it, so it merges once the checks are green. A roll PR that conflicts with
+a hand bump stays red until the next release's roll closes it.
 
 **Bumps.** Patch: automatic (the roll PR). Minor/major: by hand, in the PR that
 warrants it — `cargo release version minor --execute --no-confirm` (moves the
@@ -911,20 +924,23 @@ repaired: `tea releases delete --repo <owner>/homelab-ctrl --confirm
 --delete-tag vX.Y.Z`, merge the fix (master still names X.Y.Z), release again.
 
 **Settings** (Gitea API): merge commits only, delete branch on merge; branch
-protection `master` with `enable_push=false`, the required checks,
-`block_on_outdated_branch=false`, 0 approvals; the CI bot as collaborator; label
-`automerge`; tag protection `v*` whitelisting the owner and the CI bot
+protection `master` with `enable_push=false`, the required checks (CI and `merge-gate`),
+`protected_file_patterns` `.gitea/**`, `block_on_outdated_branch=false`, 0 approvals,
+`block_admin_merge_override=false` (the owner's force-merge); the CI bot, `courier-bot`
+(write), `merge-gate` (write) and `claude-reviewer` (read) as collaborators; label
+`claude-review`; tag protection `v*` whitelisting the owner and the CI bot
 (a resume path only — no workflow creates a tag).
 
 | Name | Kind | Purpose |
 |------|------|---------|
 | `REGISTRY` | variable (required) | Container registry host (the Gitea host), e.g. `git.example.org`; images are `<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp` and `.../homelab-ctrl/ci-test` |
 | `REGISTRY_OWNER` | variable (optional) | Registry namespace and `docker login` user; unset, the repository owner |
-| `ARM_AUTHORS` | variable (required) | Space-separated logins whose PRs are armed when opened: the owner and the CI bot |
-| `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms a PR at the head it had when they added it: the owner |
 | `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
 | `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
-| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`; add `write:issue` for the weekly dependency issue): merges PRs, posts `verified`, fills release notes, opens the roll PR, files the "deps: outdated or advised dependencies" issue |
+| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`; add `write:issue` for the weekly dependency issue): posts `verified`, fills release notes, opens and arms the roll and ci-tools bump PRs, files the "deps: outdated or advised dependencies" issue. Not in `ci.yml` |
+| `MERGE_GATE_TOKEN` | secret (repo) | PAT of the dedicated `merge-gate` user (non-admin, write on the repo, scope `write:repository`): the only credential that posts the `merge-gate` status; used by `merge-gate.yml` only |
+| `CLAUDE_REVIEWER_TOKEN` | secret (repo) | PAT of `claude-reviewer` (read collaborator, scope `write:repository`): posts the review; `claude-review.yml` only |
+| `CLAUDE_CODE_OAUTH_TOKEN` | secret (repo) | `claude setup-token` token of the owner's Claude account; `claude-review.yml` only, handed to the model step alone |
 | `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
@@ -972,9 +988,10 @@ the host's libvirt over SSH.
 Notes that hold only for the upstream repository; a copy sets its own values in
 the variables above.
 
-- The owner (`ARM_AUTHORS`, `LABEL_ARMERS`, `RELEASE_SENDERS`) is `stonefish`;
+- The owner (`RELEASE_SENDERS`, and the merge-gate and claude-review logins) is `stonefish`;
   the CI bot is `ci-bot` (also the roll PR's default commit name in
-  `open-roll-pr.sh`, and the author `ci.yml` closes a conflicting roll PR for).
+  `open-roll-pr.sh`); `courier-bot` and `claude-reviewer` are named in `merge-gate.yml`
+  and `claude-review.yml`.
 - The repo supersedes the owner's older shell-based `homelab-admin` repo.
 - The `pr-manual-release` pattern is described in the owner's knowledge base
   (`dev/tools/repo-workflow-patterns.md`, mechanics in

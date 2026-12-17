@@ -1,8 +1,10 @@
 name: ci-tools bump
 
 # Gitea has no Dependabot: this moves the St0nefish/ci-tools action pins to the newest tag and
-# opens a PR from ci-tools-<version> as the CI bot, whose PRs are armed on open, so the bump
-# merges once ci-fast and ci-slow pass. A schedule runs from the default branch.
+# opens a PR from ci-tools-<version> as the CI bot and arms native auto-merge on it (the bot is
+# the automation class: green CI is enough for merge-gate). The bump edits .gitea/workflows, a
+# protected path, so the merge waits for the owner's force-merge. Pins held at a commit SHA
+# (no tag yet) are left alone: re-pin them by hand. A schedule runs from the default branch.
 
 on:
   schedule:
@@ -25,3 +27,20 @@ jobs:
           token: ${{ secrets.GIT_PUSH_TOKEN }} # ci-bot: pushes the branch and opens the PR
           author: ci-bot # the token has no user scope to look itself up
           author-email: ${{ vars.CI_COMMIT_EMAIL }}
+
+      # Gitea does not arm a PR by its author any more; the bot arms the bump PR it opened. The
+      # action's pr-url output is not in v0.7.1, so find the open bump PR(s) of this repository;
+      # one already armed (a re-run) only warns.
+      - name: Arm auto-merge on the bump PR
+        env:
+          GITEA_TOKEN: ${{ secrets.GIT_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .gitea/scripts/lib/gitea.sh
+          pulls=$(gitea_paged "pulls?state=open")
+          while read -r pr; do
+            [[ -n "$pr" ]] || continue
+            gitea_arm_merge "$pr" || echo "::warning::could not arm auto-merge on #${pr} (already armed?)"
+          done < <(jq -r --arg repo "$GITHUB_REPOSITORY" '.[]
+            | select(.base.ref == "master" and (.head.ref | test("^ci-tools-v[0-9]")) and .head.repo.full_name == $repo)
+            | .number' <<<"$pulls")
