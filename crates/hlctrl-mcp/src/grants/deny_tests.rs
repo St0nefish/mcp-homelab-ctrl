@@ -238,11 +238,17 @@ fn a_project_deny_refuses_its_containers_files_and_logs() {
         Decision::Denied
     );
     assert_eq!(
-        s.decide("logs.read", &container("charlie", "courier", "courier-gateway")),
+        s.decide(
+            "logs.read",
+            &container("charlie", "courier", "courier-gateway")
+        ),
         Decision::Denied
     );
     assert_eq!(
-        s.decide("file.read", &path("charlie", Some("courier"), "/x/courier/a")),
+        s.decide(
+            "file.read",
+            &path("charlie", Some("courier"), "/x/courier/a")
+        ),
         Decision::Denied
     );
     assert_eq!(
@@ -538,7 +544,9 @@ fn a_patch_adds_and_removes_deny_rules() {
     let added = base.patched(patch(json!({"add_deny": [courier]}))).unwrap();
     assert_eq!(added.deny.len(), 1);
     // Adding it again changes nothing.
-    let twice = added.patched(patch(json!({"add_deny": [courier]}))).unwrap();
+    let twice = added
+        .patched(patch(json!({"add_deny": [courier]})))
+        .unwrap();
     assert_eq!(twice, added);
 
     let removed = added

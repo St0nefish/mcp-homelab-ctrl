@@ -439,10 +439,7 @@ fn secret_ops_show_names_only() {
     let mut r = example("always-secret-set");
     fit(&mut r).unwrap();
     let s = build(&r);
-    assert!(
-        s.contains("  op_ref: op://vault/web-db/password\n"),
-        "{s}"
-    );
+    assert!(s.contains("  op_ref: op://vault/web-db/password\n"), "{s}");
 }
 
 /// The whole is capped for a request `fit` did not pass, and the same

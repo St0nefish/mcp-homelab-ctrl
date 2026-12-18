@@ -1567,8 +1567,7 @@ mod tests {
         .unwrap();
         wiki.search_with_entries(&all, &entries()).await.unwrap();
         let only_node =
-            ChangelogSearchFilter::new("q".into(), Some("alpha".into()), None, None, None)
-                .unwrap();
+            ChangelogSearchFilter::new("q".into(), Some("alpha".into()), None, None, None).unwrap();
         wiki.search_with_entries(&only_node, &entries())
             .await
             .unwrap();
@@ -2081,7 +2080,13 @@ mod tests {
             ),
             (
                 "2026-04-02-backup.md",
-                entry("2026-04-02", "Nightly backup moved", &["charlie"], &[], None),
+                entry(
+                    "2026-04-02",
+                    "Nightly backup moved",
+                    &["charlie"],
+                    &[],
+                    None,
+                ),
             ),
         ])
     }
@@ -2157,7 +2162,11 @@ mod tests {
         assert_eq!(kw(&cfg, &f(None, None, None)).count, 3);
         let r = kw(&cfg, &f(Some("charlie"), None, None));
         assert_eq!(r.count, 2);
-        assert!(r.hits.iter().all(|h| h.nodes == vec!["charlie".to_string()]));
+        assert!(
+            r.hits
+                .iter()
+                .all(|h| h.nodes == vec!["charlie".to_string()])
+        );
         let r = kw(&cfg, &f(None, Some("tls"), None));
         assert_eq!(r.count, 1);
         let r = kw(&cfg, &f(None, None, Some("2026-05-30")));

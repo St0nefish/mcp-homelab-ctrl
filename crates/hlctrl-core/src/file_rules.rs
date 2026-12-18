@@ -439,7 +439,12 @@ file_rules:
         let r = rules(KBACKUP);
         for role in [CallerRole::Admin, tenant()] {
             let a = r
-                .apply("charlie", "/d/.kbackup.toml", &AttrRequest::default(), &role)
+                .apply(
+                    "charlie",
+                    "/d/.kbackup.toml",
+                    &AttrRequest::default(),
+                    &role,
+                )
                 .unwrap();
             assert_eq!(
                 a.request,
@@ -505,7 +510,9 @@ file_rules:
     fn a_report_only_rule_changes_nothing_on_write() {
         let r = rules(KBACKUP);
         let want = explicit(None, None, Some("0666"));
-        let a = r.apply("charlie", "/srv/a/x.env", &want, &tenant()).unwrap();
+        let a = r
+            .apply("charlie", "/srv/a/x.env", &want, &tenant())
+            .unwrap();
         assert_eq!(a.request, want);
         assert!(a.notices.is_empty());
     }
@@ -514,7 +521,9 @@ file_rules:
     fn a_path_no_rule_covers_keeps_the_callers_request() {
         let r = rules(KBACKUP);
         let want = explicit(Some("data"), None, None);
-        let a = r.apply("charlie", "/d/other.toml", &want, &tenant()).unwrap();
+        let a = r
+            .apply("charlie", "/d/other.toml", &want, &tenant())
+            .unwrap();
         assert_eq!(a.request, want);
     }
 }

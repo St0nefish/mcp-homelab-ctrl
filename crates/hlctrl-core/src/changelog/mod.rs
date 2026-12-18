@@ -3524,7 +3524,9 @@ mod lifecycle_entry_tests {
         assert!(body.contains(&j.run_id));
         assert!(body.contains("| 1 | compose down foo | not_run |"));
         assert!(
-            body.contains("- named_volume (`charlie`): `foo_db`; why: `compose down keeps volumes`")
+            body.contains(
+                "- named_volume (`charlie`): `foo_db`; why: `compose down keeps volumes`"
+            )
         );
     }
 
