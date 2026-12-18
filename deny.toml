@@ -1,4 +1,4 @@
-# cargo-deny configuration. CI runs only the advisories check (.gitea/scripts/check-advisories.sh,
+# cargo-deny configuration. CI runs only the advisories check (.github/scripts/check-advisories.sh,
 # from ci-fast's lint job and the weekly deps-weekly.yml). The licenses, bans and sources
 # checks are not enabled.
 #

@@ -10,7 +10,7 @@
 # The VM-backed integration suites (`#[ignore]`d) need QEMU and are not run here.
 #
 # Build (run.sh does this):
-#   docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
+#   docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" \
 #     -f docker/dev/Dockerfile docker/dev
 ARG RUST_VERSION
 FROM rust:${RUST_VERSION}-bookworm

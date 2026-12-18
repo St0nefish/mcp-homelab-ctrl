@@ -1,0 +1,140 @@
+name: Checks
+
+# The one definition of what "this tree passes" means, called by:
+#   ci-fast.yml  fast tier on the PR (GitHub's test merge)
+#   slow.yml     slow tier on the merge of the PR head onto the pinned master
+#   master.yml   both tiers on a merge commit whose tree nothing tested (the fallback)
+#
+#   unit             fmt, clippy, workspace unit tests (cargo-test.sh)       fast
+#   advisories       RustSec advisory check (cargo-deny)                      fast
+#   integration      every test target compiles (the VM suites are run by
+#                    integration/vm-local-test.sh, see integration/README.md) slow
+#
+# Merge mode (base-sha + head-sha + expected-tree): each job rebuilds the merge with
+# .github/scripts/merge-tree.sh and refuses a different tree. Ref mode (`ref`, or nothing
+# for the caller's own ref): a plain checkout.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: false
+        default: ""
+      base-sha:
+        type: string
+        required: false
+        default: ""
+      head-sha:
+        type: string
+        required: false
+        default: ""
+      expected-tree:
+        type: string
+        required: false
+        default: ""
+      fast:
+        type: boolean
+        required: false
+        default: true
+      slow:
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  unit:
+    if: inputs.fast
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref }}
+          fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
+          # merge-tree.sh may fetch the PR head, then drops the credentials.
+          persist-credentials: ${{ inputs.expected-tree != '' }}
+
+      - name: Merge the PR onto the pinned master
+        if: inputs.expected-tree != ''
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          EXPECTED_TREE: ${{ inputs.expected-tree }}
+        run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
+
+      # rustup reads the pin from rust-toolchain.toml.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: unit tests
+        run: .github/scripts/cargo-test.sh
+
+  advisories:
+    if: inputs.fast
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref }}
+          fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
+          # merge-tree.sh may fetch the PR head, then drops the credentials.
+          persist-credentials: ${{ inputs.expected-tree != '' }}
+
+      - name: Merge the PR onto the pinned master
+        if: inputs.expected-tree != ''
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          EXPECTED_TREE: ${{ inputs.expected-tree }}
+        run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: cargo-deny advisories
+        run: .github/scripts/check-advisories.sh
+
+  integration:
+    if: inputs.slow
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref }}
+          fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
+          # merge-tree.sh may fetch the PR head, then drops the credentials.
+          persist-credentials: ${{ inputs.expected-tree != '' }}
+
+      - name: Merge the PR onto the pinned master
+        if: inputs.expected-tree != ''
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          EXPECTED_TREE: ${{ inputs.expected-tree }}
+        run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: integration tests
+        run: cargo test --locked --workspace --all-targets --no-run

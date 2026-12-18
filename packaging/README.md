@@ -285,15 +285,9 @@ process; the next session picks up the new one.
 
 ## Binary
 
-`.gitea/scripts/build-priv-binary.sh` builds `hlctrl-priv` for `x86_64-unknown-linux-musl`,
-checks that it is static, and checks that `hlctrl-priv --version` prints the workspace
-version. CI's `ci-slow` (or `master.yml`'s fallback) builds it on the merged tree, installs
-it in the VM suite's guest, and after the suite passes keeps that exact file as generic
-package `hlctrl-priv-tree/<tree>` (`.gitea/scripts/stash-tested-priv.sh`). An owner release
-fetches the file tested for the released tree (`fetch-tested-priv.sh`, never a rebuild) and
-signs it (`.gitea/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with the
-`HLCTRL_SIGNING_KEY` secret) and publishes it with its `.sha256` and `.sig` as
-`hlctrl-priv/<X.Y.Z>` (`.gitea/scripts/publish-priv-binary.sh`). The release workflow's
-`nixbump` job then opens a pull request on the GitHub flake repo named by the
-`NIX_CONFIG_REPO` variable that moves its `homelab-ctrl` flake input to the tag (secret
-`NIX_CONFIG_PAT`; skipped when either is unset).
+`.github/scripts/build-priv-binary.sh` builds `hlctrl-priv` for `x86_64-unknown-linux-musl`
+from a fresh `CARGO_HOME` and target directory, checks that it is static, and checks that
+`hlctrl-priv --version` prints the workspace version. The release workflow (`release.yml`,
+`binaries`) signs it (`.github/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with the
+`HLCTRL_SIGNING_KEY` secret) and uploads it to the GitHub release with its `.sha256` and
+`.sig`.

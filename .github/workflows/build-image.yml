@@ -1,0 +1,87 @@
+name: Build image
+
+# ── module: image ──
+# Builds, smoke-tests and tags ONE tree's image as `:tree-<tree hash>`. Callers:
+#   slow.yml    the merge of a PR head onto the pinned master (merge mode)
+#   master.yml  a merge commit whose tree has no image yet (ref mode; the fallback)
+# Named after the tree, not a commit: the merge commit does not exist until GitHub
+# merges the PR, and its tree is this one. master.yml then adds `:sha-<commit>`.
+#
+# The checkout, merge, build, smoke test and tagging are St0nefish/ci-tools actions, pinned
+# to a tag; this file keeps only what is specific to this repo: the crate metadata, the
+# build args and the smoke script. Pushed under `:build-tree-<tree>` first, `:tree-<tree>`
+# only after the smoke test; an existing `:tree-<tree>` is reused, never rebuilt. GIT_SHA
+# (reported by /healthz) and the org.opencontainers.image.revision label are the tree hash.
+# ── end module ──
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: false
+        default: ""
+      base-sha:
+        type: string
+        required: false
+        default: ""
+      head-sha:
+        type: string
+        required: false
+        default: ""
+      tree:
+        description: "The tree being built; the job fails if its checkout differs"
+        type: string
+        required: true
+    outputs:
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      # Keeps .github/scripts aside as the caller's (master's) copy before any merge: the
+      # PR's code is built and run, but never with the registry credentials in reach.
+      - uses: St0nefish/ci-tools/actions/prepare-tree@v0.9.0
+        with:
+          ref: ${{ inputs.ref }}
+          base-sha: ${{ inputs.base-sha }}
+          head-sha: ${{ inputs.head-sha }}
+          tree: ${{ inputs.tree }}
+
+      - name: Read crate metadata
+        id: meta
+        run: '"${RUNNER_TEMP}/ci-scripts/crate-meta.sh"'
+
+      - name: Short tree hash (reported by /healthz)
+        id: sha
+        env:
+          TREE: ${{ inputs.tree }}
+        run: echo "short=${TREE:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, smoke-test and tag
+        id: image
+        uses: St0nefish/ci-tools/actions/image-build@v0.9.0
+        with:
+          image: ${{ steps.meta.outputs.image }}
+          tree: ${{ inputs.tree }}
+          version: ${{ steps.meta.outputs.version }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          file: docker/mcp/Dockerfile
+          build-args: |
+            RUST_VERSION=${{ steps.meta.outputs.rust_version }}
+            REVISION=${{ inputs.tree }}
+            HLCTRL_MCP_GIT_SHA=${{ steps.sha.outputs.short }}
+          smoke-script: smoke-test-image.sh
+          smoke-args: ${{ steps.meta.outputs.version }} ${{ inputs.tree }}

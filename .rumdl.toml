@@ -1,4 +1,4 @@
-# rumdl configuration for homelab-ctrl.
+# rumdl configuration for mcp-homelab-ctrl.
 #
 # Kept deliberately in lockstep with homelab-state/.rumdl.toml: hlctrl writes
 # changelog entries into that repo and normalises them on the write path using

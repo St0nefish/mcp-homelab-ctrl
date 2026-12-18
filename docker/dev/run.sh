@@ -58,7 +58,7 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-rust_version="$("${ROOT}/.gitea/scripts/rust-version.sh" "${ROOT}/rust-toolchain.toml")"
+rust_version="$("${ROOT}/.github/scripts/rust-version.sh" "${ROOT}/rust-toolchain.toml")"
 # The tag carries the toolchain pin and the Dockerfile content, so a bump of
 # either builds a fresh image and an unchanged one is reused.
 dockerfile_hash="$(shasum -a 256 "${SCRIPT_DIR}/Dockerfile" | cut -c1-8)"
@@ -107,5 +107,5 @@ fi
 exec docker "${args[@]}" "${tag}" bash -euo pipefail -c '
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
-  .gitea/scripts/cargo-test.sh
+  .github/scripts/cargo-test.sh
 '

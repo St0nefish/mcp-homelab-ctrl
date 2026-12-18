@@ -884,7 +884,7 @@ from a generic-package registry you run; see [`../packaging/README.md`](../packa
 No public image exists. Build your own:
 
 ```bash
-docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
+docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" \
   -f docker/mcp/Dockerfile -t hlctrl-mcp:local .
 ```
 

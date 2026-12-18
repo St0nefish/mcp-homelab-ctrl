@@ -31,7 +31,7 @@
           src = ./.;
           filter = path: type:
             let rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
-            in !(builtins.elem rel [ "archive" "docs" "integration" "docker" "packaging" ".gitea" ]);
+            in !(builtins.elem rel [ "archive" "docs" "integration" "docker" "packaging" ".github" ]);
         };
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" "hlctrl-priv" ];

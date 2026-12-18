@@ -1,0 +1,64 @@
+name: Dependencies weekly
+
+# Every Monday (and on demand): RustSec advisories and outdated direct dependencies
+# (majors included; exceptions in .github/outdated-exceptions.txt). Fails on any finding
+# and keeps one open issue, "deps: outdated or advised dependencies", in step with the
+# result.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Advisories
+        id: advisories
+        continue-on-error: true
+        run: .github/scripts/check-advisories.sh 2>&1 | tee "${RUNNER_TEMP}/advisories.txt"
+
+      - name: Outdated
+        id: outdated
+        continue-on-error: true
+        run: .github/scripts/check-outdated.sh 2>&1 | tee "${RUNNER_TEMP}/outdated.txt"
+
+      - name: Keep the tracking issue in step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADVISORIES: ${{ steps.advisories.outcome }}
+          OUTDATED: ${{ steps.outdated.outcome }}
+        run: |
+          title="deps: outdated or advised dependencies"
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${title}\" in:title" \
+            --json number,title --jq "[.[] | select(.title == \"${title}\")][0].number // empty")
+          if [[ "$ADVISORIES" == success && "$OUTDATED" == success ]]; then
+            [[ -z "$number" ]] || gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "Both checks are clean."
+            exit 0
+          fi
+          # shellcheck disable=SC2016  # the backticks are a markdown fence, not a command
+          body=$(printf 'Run: %s/%s/actions/runs/%s\n\n```\n%s\n%s\n```\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" \
+            "$(tail -n 60 "${RUNNER_TEMP}/advisories.txt")" "$(tail -n 60 "${RUNNER_TEMP}/outdated.txt")")
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
+          echo "::error::advisories: ${ADVISORIES}, outdated: ${OUTDATED}"
+          exit 1

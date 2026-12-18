@@ -2282,8 +2282,8 @@ node it meant to reach.
    controller's `priv_client`/`node_policy`; every ctrl-surface node operation
    (files, secrets, datasets, docker, compose, locks) goes through it;
    `packaging/` (systemd units, sshd block, Ansible role, `flake.nix` module); a
-   VM integration suite (`integration/`). The VM suites run in `ci-slow` on every
-   PR that touches a code path (`.gitea/scripts/vm-suite.sh`). **Unverified:**
+   VM integration suite (`integration/`). The VM suites run locally
+   (`integration/vm-local-test.sh`); CI compile-checks them. **Unverified:**
    that the helper is rolled out on the live nodes, and the program paths and
    docker compose plugin location on them (the VM suite verifies an Ubuntu guest
    only).

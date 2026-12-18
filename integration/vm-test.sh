@@ -42,7 +42,7 @@ source "${SCRIPT_DIR}/lib/bridge-net.sh"
 
 # SSH options for every connection to VM_HOST. The host's key is always checked
 # (StrictHostKeyChecking=yes): against VM_HOST_KNOWN_HOSTS_FILE alone when set (CI: the
-# pinned keys, .gitea/scripts/vm-host-ssh.sh), else against the user's own known_hosts.
+# pinned keys, integration/vm-test.sh), else against the user's own known_hosts.
 # VM_HOST_SSH_KEY (optional) pins a specific identity; empty => default resolution.
 # The guest is different: it is a fresh VM with a new host key on every boot, reached
 # with a throwaway key, so its connections (wait_for_vm_ssh, the suites) do not check

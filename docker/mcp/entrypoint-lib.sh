@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # Functions for docker/mcp/entrypoint.sh, kept apart so
-# .gitea/scripts/tests/mcp-entrypoint-test.sh can test them without a container. POSIX sh;
+# .github/scripts/tests/mcp-entrypoint-test.sh can test them without a container. POSIX sh;
 # sourced, never run.
 
 # Prints a refusal on stderr.

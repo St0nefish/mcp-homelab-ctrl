@@ -135,8 +135,8 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* master *
 deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* up
 ```
 
-CI's VM suite (`.gitea/scripts/vm-suite.sh`) runs with a bridge when the
-`VM_BRIDGE` variable is set, and then exercises these rules.
+The VM suite (`integration/vm-local-test.sh`) runs with a bridge when `VM_BRIDGE` is
+set, and then exercises these rules.
 
 ### Disk space
 
@@ -297,7 +297,7 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to a file in a temp dir that the script removes on exit, points this variable at that file and unsets the content (`.gitea/scripts/vm-suite.sh`, `.gitea/scripts/vm-host-ssh.sh`) |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to a file in a temp dir that the script removes on exit, points this variable at that file and unsets the content (`integration/vm-local-test.sh`, `integration/vm-test.sh`) |
 | `VM_HOST_KNOWN_HOSTS_FILE` | _(empty)_ | known_hosts file with the hypervisor's host keys. The hypervisor's key is always checked (`StrictHostKeyChecking=yes`): against this file alone when set, else against your own `~/.ssh/known_hosts` (connect once by hand first). CI sets it to the pinned keys. The guest's key is never checked: it is a fresh VM with a new host key on every boot |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
@@ -317,79 +317,12 @@ or environment variables.
 
 ## CI model
 
-CI boots the VM on the KVM host and runs the suites against it; the runner
-never runs QEMU itself.
-
-| Workflow | What it does with the VM suite |
-|----------|--------------------------------|
-| `ci.yml` `ci-fast` (every PR push) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM. |
-| `ci.yml` `vm` (one of the jobs `ci-slow` gates on; a PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the suites (core, mcp, compose, cli) on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
-| `master.yml` | `test` (the fallback, for a merge commit whose tree `ci-slow` did not test) runs the same suite on that commit. `build-ci-test-image` / `build-vm-base-image` rebuild the `ci-test` image when `integration/ci-test-image/` changed and the VM base image when `integration/packer/` changed. |
-| `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
-
-```text
-heavy runner          --SSH-->  VM_HOST_ADDR (KVM host, user: VM_HOST_USER)
-                                   runs: vm-test.sh --boot
-                                         (QEMU: NIC1 user-mode + NIC2 tap on VM_BRIDGE)
-guest gets a DHCP lease on the LAN; the LAN's DNS registers
-  hlctrl-testvm-ci-<run_id><VM_GUEST_SUFFIX>
-runner runs: vm-test.sh --wait-ssh, --provision-helper, --compose-up, --compose-test
-  ci-test container --SSH:22--> hlctrl-testvm-ci-<run_id><VM_GUEST_SUFFIX>
-```
-
-### The VM suite step (`.gitea/scripts/vm-suite.sh`)
-
-Step environment (identical in `ci.yml` `vm` and `master.yml` `test`):
-
-| Variable | Value |
-|----------|-------|
-| `VM_HOST_ADDR` | `vars.VM_HOST_ADDR` (required: the step fails if unset) |
-| `VM_HOST_USER` | `vars.VM_HOST_USER` (unset: `vm.conf`'s `deployer`) |
-| `VM_IMAGE_DIR` / `VM_RUN_DIR` | `vars.VM_IMAGE_DIR` / `vars.VM_RUN_DIR` (no default in the workflow; `vm.conf` supplies one if unset) |
-| `VM_BRIDGE` | `vars.VM_BRIDGE` (unset: user-mode only, which needs a reachable `VM_GUEST_ADDR` some other way) |
-| `VM_EXTRA_SSH_KEY` | `vars.VM_EXTRA_SSH_KEY` |
-| `VM_DEBUG` | `vars.VM_DEBUG`, default `1` |
-| `VM_NAMESPACE` | `ci-<run_id>` |
-| `VM_GUEST_ADDR` | `hlctrl-testvm-ci-<run_id>` + `vars.VM_GUEST_SUFFIX` (`VM_HOSTNAME` + `-` + `VM_NAMESPACE`, then the LAN domain with its leading dot, e.g. `.lan.example.org`) |
-| `VM_GUEST_PORT` | `22` (no port-forward, `VM_QEMU_FWD_PORT` unset) |
-| `CI_TEST_IMAGE_REPO` | `<vars.REGISTRY>/<vars.REGISTRY_OWNER or the repo owner>/homelab-ctrl/ci-test` |
-
-Secrets and variables the job reads:
-
-| Name | Kind | Purpose |
-|------|------|---------|
-| `VM_HOST_SSH_KEY` | secret | Private key for `VM_HOST_USER@VM_HOST_ADDR`; the step fails if unset |
-| `VM_HOST_KNOWN_HOSTS` | variable | known_hosts lines for `VM_HOST_ADDR` (e.g. `ssh-keyscan <host>`, checked against the host's own keys); the host key every connection to the host is checked against. Required: unset, the VM suite and the base-image rebuild fail before touching the host |
-| `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
-| `REGISTRY`, `REGISTRY_OWNER`, `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
-
-Steps, in order:
-
-1. Before the step, the job built the static `hlctrl-priv`
-   (`x86_64-unknown-linux-musl`, `.gitea/scripts/build-priv-binary.sh`).
-   `vm-suite.sh` builds the app binaries and the stripped integration test
-   binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
-2. The `ci-test` image: built from the tree into the local daemon when
-   `integration/ci-test-image/` changed against the PR's base (or the commit's
-   parent), otherwise `<CI_TEST_IMAGE_REPO>:latest` is pulled.
-3. Set up SSH to the KVM host; clean up any leftover compose project and VM
-   for the namespace (`--compose-down`, `--stop`).
-4. Generate an ephemeral ed25519 key; `vm-test.sh --boot`, then
-   `vm-test.sh --wait-ssh` (3 min timeout each).
-5. `vm-test.sh --provision-helper` with the helper from step 1.
-6. `vm-test.sh --compose-up` (copies the workspace into the namespaced
-   `ci-workspace-<namespace>` volume), then `--compose-test` (70 min timeout):
-   core, mcp, compose, cli run in that order inside the `ci-test` container;
-   all of them run even if an earlier one fails, and the step fails if any did.
-7. Always: `--compose-down`, then `--stop`.
-
-### Requirements
-
-- A `VM_BRIDGE` requires the tap sudoers rules on the KVM host (see
-  Host prerequisites), and DHCP plus DNS registration of the guest hostname on
-  that VLAN.
-- The `ci-test:latest` image and a base image in `VM_IMAGE_DIR` must exist;
-  `master.yml` maintains both.
+The GitHub-hosted workflows never boot a VM: `ci-fast` runs fmt, clippy, the workspace
+unit tests and the advisory check, and `ci-slow` compile-checks every integration test
+target (`cargo test --workspace --all-targets --no-run`). The VM suites need a KVM host
+and run where you have one, with `integration/vm-local-test.sh` (see *Local development
+shortcut*); run them before a change that touches the helper, the file or secret ops, or
+the compose engine.
 
 ---
 

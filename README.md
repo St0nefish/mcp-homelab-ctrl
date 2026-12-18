@@ -1,4 +1,9 @@
-# homelab-ctrl
+# mcp-homelab-ctrl
+
+[![CI fast](https://github.com/St0nefish/mcp-homelab-ctrl/actions/workflows/ci-fast.yml/badge.svg)](https://github.com/St0nefish/mcp-homelab-ctrl/actions/workflows/ci-fast.yml)
+
+Repository: `mcp-homelab-ctrl`. The crates and binaries keep their `hlctrl-*` names; the
+image is `ghcr.io/st0nefish/mcp-homelab-ctrl`.
 
 A Rust control plane for the homelab: the owner's sysadmin tool, and a contained way to
 hand one project to a headless agent. Every node operation is a typed op served by a
@@ -110,20 +115,20 @@ build phasing.
 
 ## CI and releases
 
-`pr-manual-release`: a PR runs `ci-fast`, then `ci-slow` (the PR merged onto master:
-workspace tests, the VM suite, the `hlctrl-mcp` image as `:tree-<tree>`), then the CI bot
-merge-commits it. Every merge retags the tested image `:sha-<commit>`, `:x.y.z-dev.N` and
-`:dev` and ships nothing else. A release is the owner's act:
+GitHub Actions, the `pr-manual-release` pattern: a PR runs `ci-fast` (fmt, clippy, workspace
+tests, advisories, actionlint, shellcheck), then, once armed for auto-merge, `ci-slow` (the PR
+merged onto master: every test target compiles, the `hlctrl-mcp` image is built, smoke-tested
+and tagged `:tree-<tree>` on GHCR). Every merge retags the tested image `:sha-<commit>`,
+`:x.y.z-dev.N` and `:dev` and ships nothing else. The VM suites need a KVM host and run
+locally (`integration/vm-local-test.sh`). A release is the owner's act:
 
 ```bash
-tea releases create --repo <owner>/homelab-ctrl --tag vX.Y.Z --target <full sha> --title vX.Y.Z
+gh release create vX.Y.Z --target <full master sha> --title vX.Y.Z --generate-notes
 ```
 
 where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the tested image to
-`:vX.Y.Z`/`:latest`, publishes the crates and the tested `hlctrl-priv`, deploys, and opens the
-PR that rolls master to the next patch. The pipeline runs on Gitea Actions and reads its
-deployment values (registry, owner and bot logins, VM host, deploy endpoints) from
-repository variables and secrets. Details, including that list: `CLAUDE.md` → Workflow.
+`:vX.Y.Z`/`:latest`, signs and uploads the node helper `hlctrl-priv`, and opens the PR that
+rolls master to the next patch. Details: `CLAUDE.md` → Workflow.
 
 ## License
 

@@ -1,0 +1,14 @@
+# Only the shared CI actions are watched: a new St0nefish/ci-tools tag opens one bump PR,
+# which is how a change there reaches this repo. Not owner-authored, so arm it by hand.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "chore(ci)"
+    allow:
+      - dependency-name: "St0nefish/ci-tools*"

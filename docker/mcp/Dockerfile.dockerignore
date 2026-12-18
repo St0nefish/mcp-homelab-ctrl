@@ -10,7 +10,7 @@
 target/
 .git/
 .claude/
-.gitea/
+.github/
 .rumdl_cache/
 docker/
 # ...except the entrypoint the runtime stage copies in.

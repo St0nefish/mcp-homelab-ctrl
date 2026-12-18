@@ -2592,7 +2592,7 @@ params or result schema digests differ from the controller's), is in
 - **CI gating for destructive code.** `ci-slow` runs the VM suites
   (helper included, against real ZFS and btrfs in a fresh guest) on every PR
   that touches a code path, merged onto master, before it can merge
-  (`.gitea/scripts/vm-suite.sh`).
+  (`integration/vm-local-test.sh`).
 
 ---
 

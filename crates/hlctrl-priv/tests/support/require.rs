@@ -7,7 +7,7 @@
 //!
 //! - `HLCTRL_REQUIRE_FULL_TESTS` (any value but empty or `0`): a missing
 //!   precondition (the test ran as root, the temp directory is not on tmpfs,
-//!   `/dev/shm` is absent, ...) panics. `.gitea/scripts/cargo-test.sh` exports
+//!   `/dev/shm` is absent, ...) panics. `.github/scripts/cargo-test.sh` exports
 //!   it for CI. Unset, [`skip`] prints the reason and the test returns.
 //! - `HLCTRL_REQUIRE_ROOT_TESTS` (same rule): a test that needs root and runs
 //!   unprivileged panics. Only the root pass of `cargo-test.sh` sets it; a test

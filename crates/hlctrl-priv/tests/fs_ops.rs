@@ -1211,7 +1211,7 @@ fn remove_tree_past_the_entry_bound_removes_nothing() {
 /// A mount inside the tree (another filesystem, a dataset, a subvolume, a
 /// bind) is refused: the removal never crosses into it.
 #[test]
-#[ignore = "needs root and the right to mount (CAP_SYS_ADMIN); .gitea/scripts/cargo-test.sh skips it, run it with sudo"]
+#[ignore = "needs root and the right to mount (CAP_SYS_ADMIN); .github/scripts/cargo-test.sh skips it, run it with sudo"]
 fn remove_tree_refuses_a_nested_mount() {
     let Some(fx) = Fx::new_as_root() else { return };
     mkdir(&fx.path("data/t"), 0o755);
@@ -1973,7 +1973,7 @@ fn secret_set_creates_the_directory_and_file_with_tight_modes() {
 
 /// Root only: the helper runs as uid 0, where an in-place edit of a 0400
 /// secret is permitted by CAP_DAC_OVERRIDE. Run as root with `--ignored`
-/// (`.gitea/scripts/cargo-test.sh` does).
+/// (`.github/scripts/cargo-test.sh` does).
 #[test]
 #[ignore = "needs root: edits a 0400 file in place"]
 fn secret_set_edits_a_0400_secret_in_place_as_root() {

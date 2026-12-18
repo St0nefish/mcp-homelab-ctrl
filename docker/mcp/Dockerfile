@@ -128,7 +128,7 @@
 # validates against, and a build that does not pass it fails at FROM. The image
 # builds from an explicit COPY list that excludes rust-toolchain.toml, so the value
 # arrives as a build arg. CI passes it (the image jobs' image-build `build-args`); locally:
-#   docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" \
+#   docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" \
 #     -f docker/mcp/Dockerfile .
 ARG RUST_VERSION
 
@@ -137,12 +137,11 @@ ARG RUST_VERSION
 # sits in Cargo.toml, in the internal crates' pins and in Cargo.lock, and every release
 # (the roll PR) changes it, which would rebuild every dependency for no reason. This stage
 # rewrites the version to 0.0.0 in those three places, so the layer's input is the same
-# bytes until a dependency really changes. (.gitea/scripts/code-paths.sh blanks the same
+# bytes until a dependency really changes. (.github/scripts/code-paths.sh blanks the same
 # three places to decide whether a change is code; keep them in step.)
 FROM alpine:3.21 AS manifests
 WORKDIR /m
 COPY Cargo.toml Cargo.lock ./
-COPY .cargo/config.toml .cargo/config.toml
 COPY crates/hlctrl-priv/Cargo.toml    crates/hlctrl-priv/Cargo.toml
 COPY crates/hlctrl-core/Cargo.toml    crates/hlctrl-core/Cargo.toml
 COPY crates/hlctrl-validate/Cargo.toml crates/hlctrl-validate/Cargo.toml
@@ -206,8 +205,7 @@ WORKDIR /build
 # --- Dependency-cache layer ---
 # The version-neutral manifests (stage above) with every workspace member's source
 # stubbed out, so `cargo build` compiles all external crates without the real source.
-# The `gitea` registry in .cargo/config.toml is needed only to PARSE the manifests: path
-# deps build from the local path, so no registry network access or token is required.
+# Workspace members are path dependencies, so building them needs no registry access.
 # hlctrl-mcp depends on hlctrl-core (which uses hlctrl-validate) and hlctrl-compose; all other members are stubbed too
 # so the workspace resolver doesn't fail.
 COPY --from=manifests /m/ ./
@@ -266,10 +264,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM alpine:3.21
 
 # Alpine ships /var/run as a symlink -> /run. When this image is used as a
-# Gitea Actions job container, `act` copies its helper to /var/run/act and the
+# CI job container, the runner copies its helper to /var/run/act and the
 # Docker >=25 daemon rejects extraction through the symlink
 # (mkdirat var/run/act: path escapes from parent). Make it a real directory.
-# See infra-tracker#33.
 RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
 # Runtime package set — intentionally lean:

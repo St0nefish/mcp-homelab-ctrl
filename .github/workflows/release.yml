@@ -1,0 +1,354 @@
+name: Release
+
+# A release is the owner's act, never a side effect of a merge or a version change:
+#   gh release create vX.Y.Z --target <full master sha> --title vX.Y.Z --generate-notes
+# X.Y.Z is Cargo.toml's version at that commit (on master, always the NEXT release). Pass
+# the full sha: `master` as a target would carry along any PR merged in the meantime.
+#
+# Runs from the TAGGED commit's copy of this file and its scripts. It never builds: it
+# promotes what master.yml attached to the commit.
+#
+#   check     read-only, fails closed unless: the sender is in RELEASE_SENDERS; not a
+#             draft or prerelease; the tag is vX.Y.Z == Cargo.toml's version at the
+#             tagged commit, which is this run's commit and on master; the tag is the
+#             highest stable v* tag; (image) `:sha-<commit>` exists; the commit carries
+#             master.yml's `verified` status. A docs-only commit has both by inheriting
+#             its parent's; a version-only commit (the roll PR, a hand bump) has neither,
+#             so releasing it fails — there is nothing new to release.
+#   modules   between `# ── module: <name> ──` / `# ── end module ──`, each in
+#             `environment: release`, idempotent:
+#     image     smoke-test the pinned digest, re-check highest-tag, retag it :vX.Y.Z +
+#               :latest (same digest), read back
+#     binaries  hlctrl-priv built static, signed (HLCTRL_SIGNING_KEY secret) and uploaded to
+#               the release with its .sha256 and .sig
+#   notes     an empty release body gets GitHub's generated notes (or CHANGELOG.md's
+#             [Unreleased] section, if the repo keeps one)
+#   roll      as the App: open and arm the PR moving master's version to the next patch
+#             (cargo release version patch), unless master's version already moved
+#
+# Recovery: a transient failure -> `gh run rerun <id> --failed`. A broken commit: as the
+# owner `gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still holds
+# X.Y.Z, since `roll` runs only after everything shipped), release again.
+
+on:
+  release:
+    types: [published]
+
+# One run per tag, never cancelled.
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Logins whose published release may ship (space-separated). The owner only: no bot
+  # creates releases.
+  RELEASE_SENDERS: "St0nefish"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+      statuses: read
+      actions: read
+    outputs:
+      crate: ${{ steps.meta.outputs.crate }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      image: ${{ steps.meta.outputs.image }}
+      digest: ${{ steps.image.outputs.digest }}
+      revision: ${{ steps.image.outputs.revision }}
+    steps:
+      - name: Require a stable, non-draft release from an allowed sender
+        env:
+          SENDER: ${{ github.event.sender.login }}
+          DRAFT: ${{ github.event.release.draft }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          allowed=false
+          for s in ${RELEASE_SENDERS}; do
+            if [[ -n "$SENDER" && "$SENDER" == "$s" ]]; then allowed=true; fi
+          done
+          if [[ "$allowed" != true ]]; then
+            echo "::error::this release was published by '${SENDER}', not one of: ${RELEASE_SENDERS}."
+            exit 1
+          fi
+          if [[ "$DRAFT" != false || "$PRERELEASE" != false ]]; then
+            echo "::error::draft/prerelease releases are not shipped (draft=${DRAFT}, prerelease=${PRERELEASE})."
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag '${TAG}' is not vX.Y.Z."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/tags/${TAG}" ]]; then
+            echo "::error::GITHUB_REF is ${GITHUB_REF}, expected refs/tags/${TAG}"
+            exit 1
+          fi
+
+      # Credentials persisted (read-only token): the guards below fetch and `git ls-remote`.
+      - name: Checkout the tagged commit
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Read crate metadata at the tagged commit
+        id: meta
+        run: |
+          .github/scripts/crate-meta.sh
+          grep -qx 'initialised=true' "$GITHUB_OUTPUT" || { echo "::error::this copy is not the repository named in Cargo.toml's [workspace.package] repository."; exit 1; }
+
+      - name: Require tag == Cargo.toml version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          CARGO_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [[ "$TAG" != "$CARGO_TAG" ]]; then
+            echo "::error::release tag ${TAG} does not match Cargo.toml's version (${CARGO_TAG}) at ${GITHUB_SHA}."
+            exit 1
+          fi
+          echo "${TAG} == Cargo.toml's version at ${GITHUB_SHA}"
+
+      - name: Require the tag at this run's commit, on master
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          git fetch --quiet --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}" "+refs/heads/master:refs/remotes/origin/master"
+          tag_commit=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          if [[ "$tag_commit" != "$GITHUB_SHA" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::tag ${TAG} is at ${tag_commit}, the checkout at $(git rev-parse HEAD), the event names ${GITHUB_SHA}."
+            exit 1
+          fi
+          status=0
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || status=$?
+          case "$status" in
+            0) echo "${GITHUB_SHA} is on master" ;;
+            1) echo "::error::${GITHUB_SHA} is not on master. Release only a merged commit."; exit 1 ;;
+            *) echo "::error::git merge-base failed (exit ${status})."; exit 1 ;;
+          esac
+
+      - name: Require the highest stable release tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: .github/scripts/require-highest-tag.sh "$TAG"
+
+      # ── module: image ──
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Require the tested image (:sha-<commit>)
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          digest=$(.github/scripts/wait-image.sh "$IMAGE" "$GITHUB_SHA")
+          if [[ -z "$digest" ]]; then
+            echo "::error::no ${IMAGE}:sha-${GITHUB_SHA}: nothing tested to promote. A version-only commit (the roll PR, a hand bump) has none; release a commit with a build."
+            exit 1
+          fi
+          revision=$(docker buildx imagetools inspect "${IMAGE}@${digest}" --format '{{json .Image}}' |
+            jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::${IMAGE}@${digest} has no revision label"; exit 1; }
+          {
+            echo "digest=${digest}"
+            echo "revision=${revision}"
+          } | tee -a "$GITHUB_OUTPUT"
+      # ── end module ──
+
+      - name: Require the verified status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # shellcheck source=/dev/null
+          . .github/scripts/status-lib.sh
+          deadline=$((SECONDS + 1200))
+          while :; do
+            st=$(latest_status "$GITHUB_SHA" verified)
+            if [[ "$st" == success* ]]; then
+              echo "verified: ${st#success }"
+              exit 0
+            fi
+            running=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow master.yml --commit "$GITHUB_SHA" \
+              --json status --jq '[.[] | select(.status != "completed")] | length')
+            if [[ "$running" == 0 || $SECONDS -ge $deadline ]]; then
+              echo "::error::${GITHUB_SHA} has no 'verified' success (${st:-no status}): its tree was never proven tested."
+              exit 1
+            fi
+            sleep 20
+          done
+
+  # ── module: image ──
+  image:
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.check.outputs.image }}
+      TAG: ${{ needs.check.outputs.tag }}
+      DIGEST: ${{ needs.check.outputs.digest }}
+    steps:
+      # Credentials persisted (read-only token): the highest-tag guard runs `git ls-remote`.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          name: ci-mcp-homelab-ctrl-${{ github.job }}-buildx-${{ github.run_id }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test the image being promoted
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: .github/scripts/smoke-test-image.sh "${IMAGE}@${DIGEST}" "$VERSION" "$REVISION"
+
+      # Immediately before the retag, so a release published meanwhile is seen.
+      - name: Refuse to move :latest backwards
+        run: .github/scripts/require-highest-tag.sh "$TAG"
+
+      - name: Promote to :vX.Y.Z and :latest
+        run: |
+          current=$(.github/scripts/image-digest.sh "${IMAGE}:sha-${GITHUB_SHA}")
+          [[ "$current" == "$DIGEST" ]] || { echo "::error::${IMAGE}:sha-${GITHUB_SHA} is '${current}', not ${DIGEST}"; exit 1; }
+          docker buildx imagetools create --prefer-index=false \
+            --tag "${IMAGE}:${TAG}" --tag "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          for t in "$TAG" latest "sha-${GITHUB_SHA}"; do
+            got=$(.github/scripts/image-digest.sh "${IMAGE}:${t}")
+            [[ "$got" == "$DIGEST" ]] || { echo "::error::${IMAGE}:${t} is '${got}', expected ${DIGEST}"; exit 1; }
+            echo "${IMAGE}:${t} -> ${DIGEST}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+  # ── end module ──
+
+  # ── module: binaries ──
+  # The node helper hlctrl-priv, static musl, built from a fresh CARGO_HOME and target dir
+  # (build-priv-binary.sh), signed with the release Ed25519 key (sign-priv-binary.sh) and
+  # uploaded to the release with its checksum and signature. The tag's commit is the one
+  # master.yml verified.
+  binaries:
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned toolchain and musl target
+        run: rustup toolchain install --target x86_64-unknown-linux-musl
+
+      - name: Build hlctrl-priv
+        run: .github/scripts/build-priv-binary.sh
+
+      - name: Sign hlctrl-priv (Ed25519)
+        env:
+          SIGNING_KEY: ${{ secrets.HLCTRL_SIGNING_KEY }}
+        run: .github/scripts/sign-priv-binary.sh
+
+      # Uploads to the existing release; never creates one. --clobber: re-runs are idempotent.
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" \
+            dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl \
+            dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl.sha256 \
+            dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl.sig \
+            --clobber --repo "$GITHUB_REPOSITORY"
+  # ── end module ──
+
+  notes:
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fill empty release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: .github/scripts/release-notes.sh "$TAG"
+
+  roll:
+    needs:
+      - check
+      - notes
+      # ── module: image ──
+      - image
+      # ── end module ──
+      # ── module: binaries ──
+      - binaries
+      # ── end module ──
+    # Only after everything shipped: until then master keeps X.Y.Z, so a failed release
+    # is fixed and re-released under the same version.
+    if: ${{ !cancelled() && needs.check.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # The App, never GITHUB_TOKEN: a PR or arming made with GITHUB_TOKEN starts no
+      # workflow, so the roll PR would never get ci-fast or ci-slow.
+      - name: Generate App token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Master's copy of roll.sh; the App token stays in the checkout so the push is the App's.
+      - uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-release
+
+      - name: Open and arm the roll PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          RELEASED: ${{ needs.check.outputs.version }}
+        run: .github/scripts/roll.sh "$RELEASED"

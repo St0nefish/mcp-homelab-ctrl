@@ -272,12 +272,12 @@ An image-based safety check is never the answer to a security finding. Contain t
   `HLCTRL_UID`/`HLCTRL_GID` (default 10001), moved at start to `PUID`/`PGID`
   (linuxserver.io convention). The image has no `USER`: its entrypoint
   (`docker/mcp/entrypoint.sh`, functions in `entrypoint-lib.sh`, tested by
-  `.gitea/scripts/tests/mcp-entrypoint-test.sh`) starts as root, refuses id 0
+  `.github/scripts/tests/mcp-entrypoint-test.sh`) starts as root, refuses id 0
   or an invalid id or a PUID another image user holds (a PGID another group
   holds becomes the user's primary group), chowns only the image-owned dirs, and
   `su-exec`s the server; under `user:` it execs the server unchanged. The
   entrypoint files are in `image-src-key.sh`'s inputs and re-included by the
-  `.dockerignore`. The smoke test (`.gitea/scripts/smoke-test-image.sh`)
+  `.dockerignore`. The smoke test (`.github/scripts/smoke-test-image.sh`)
   asserts the default, `PUID`/`PGID`, `PUID=0` and `--user` starts.
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
@@ -305,7 +305,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                        # unit tests
 cargo test --workspace --all-targets --no-run # compile-check integration suites, no VM
-.gitea/scripts/cargo-test.sh                  # unit tests the way CI runs them (see below)
+.github/scripts/cargo-test.sh                  # unit tests the way CI runs them (see below)
 UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
 
@@ -322,7 +322,7 @@ the test returns. A new test that can skip uses `require::skip`, never a bare `e
 and `return`. A test that only means something as root uses `require::skip_needs_root` or
 `#[ignore = "needs root"]`; `HLCTRL_REQUIRE_ROOT_TESTS` makes the former a panic.
 
-`.gitea/scripts/cargo-test.sh` is what CI runs in place of a bare `cargo test --workspace`
+`.github/scripts/cargo-test.sh` is what CI runs in place of a bare `cargo test --workspace`
 (and the default of `docker/dev/run.sh`, whose container is root). It exports
 `HLCTRL_REQUIRE_FULL_TESTS=1`. As a normal user it is one `cargo test --locked --workspace`.
 As root it runs every crate but `hlctrl-priv` as before, builds `hlctrl-priv`'s tests as root
@@ -360,9 +360,8 @@ docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
 ```
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
-`integration/README.md`). CI runs them in the `vm` job that `ci-slow` gates, on every
-PR that touches a code path, on the PR merged onto master
-(`.gitea/scripts/vm-suite.sh`). Locally (needs
+`integration/README.md`). GitHub-hosted CI only compiles them; run them where you have a
+KVM host (needs
 `integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
 
 ```bash
@@ -376,14 +375,14 @@ PR that touches a code path, on the PR merged onto master
 - Rust edition 2024; the toolchain version is written in exactly one place,
   `channel` in `rust-toolchain.toml`. Bumping it means
   editing that line and nothing else: the workflows read it with
-  `.gitea/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
+  `.github/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
   (`toolchain:`), and the image jobs pass it to the Dockerfile as the
   `RUST_VERSION` build arg (image-build `build-args`; the arg has no default, so a
   build without it fails at `FROM`; the image's COPY list excludes the file).
-  `.gitea/scripts/check-rust-pins.sh` runs in CI and fails on any other file
+  `.github/scripts/check-rust-pin.sh` runs in CI and fails on any other file
   that hard-codes a Rust version, so never write one in a workflow,
   Dockerfile or doc. To build an image by hand:
-  `docker build --build-arg RUST_VERSION="$(.gitea/scripts/rust-version.sh)" -f docker/mcp/Dockerfile .`
+  `docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" -f docker/mcp/Dockerfile .`
 - `rustfmt.toml` only pins `edition = "2024"`; otherwise default rustfmt
   style.
 - Commit messages follow Conventional Commits style: `type(scope): summary`
@@ -392,9 +391,8 @@ PR that touches a code path, on the PR merged onto master
   `chore(docker): build release images on the same Rust CI validates`).
   Scope is usually a crate area (`mcp`, `priv`, `ssh`, `tui`, `ci`,
   `docker`) or omitted for cross-cutting changes.
-- Workspace crates publish to a private Gitea cargo registry
-  (`.cargo/config.toml`, registry `gitea`); every member crate sets
-  `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
+- Workspace crates are not published to any registry: every member crate sets
+  `publish = false`, so `cargo publish` can never run.
 
 ### Dependencies stay current
 
@@ -406,19 +404,19 @@ PR that touches a code path, on the PR merged onto master
   outdated crate, updates it. A major bump is done in its own commit, with the breaking
   changes handled, not deferred.
 - **How to check.** `cargo deny check advisories` (RustSec; `deny.toml`) and
-  `.gitea/scripts/check-outdated.sh` (every direct dependency against its newest stable
+  `.github/scripts/check-outdated.sh` (every direct dependency against its newest stable
   crates.io release, majors included; it reads `cargo metadata --locked`, because
   `cargo outdated` skips `workspace = true` dependencies). CI enforces both: `ci-fast`'s
   `lint` job runs the advisory check on every PR
-  (`.gitea/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
-  `.gitea/workflows/deps-weekly.yml` runs both every Monday and on dispatch. That run fails
+  (`.github/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
+  `.github/workflows/deps-weekly.yml` runs both every Monday and on dispatch. That run fails
   on any finding and keeps one open issue, "deps: outdated or advised dependencies", in step
   with the result. The advisory check is a PR gate; the outdated check is not (a release
   elsewhere must not fail an unrelated PR), so a PR that touches dependencies runs
   `check-outdated.sh` itself.
 - **Exceptions.** An exception (staying behind deliberately) is recorded in the PR, with
   the reason and an issue to clear it. A deliberately outdated direct dependency is listed in
-  `.gitea/outdated-exceptions.txt` (crate, reason, issue); an advisory ignore in `deny.toml`
+  `.github/outdated-exceptions.txt` (crate, reason, issue); an advisory ignore in `deny.toml`
   carries a `reason` that names its issue the same way.
 
 ## CLI And MCP Share The Capability, Not The Output
@@ -709,291 +707,39 @@ position.
 
 ## Workflow
 
-The pipeline reads every deployment value (registry host, owner and bot logins, VM
-host, deploy endpoints) from Gitea repository variables and secrets, listed under
-**Settings** below; the workflow files name none. Account names and other notes
-that apply only to the upstream deployment are in **This deployment** at the end
-of this section.
+GitHub repository `St0nefish/mcp-homelab-ctrl`; use the `gh` CLI for PRs, issues and CI.
+The pipeline is the owner's `pr-manual-release` pattern (the template repo
+`St0nefish/template-pr-manual-release-github`), adapted to this workspace.
 
-**At a glance (`pr-manual-release`).**
+- PR open -> `ci-fast` (`.github/workflows/ci-fast.yml`: `changes`, `lint` = shellcheck,
+  actionlint, script tests, Rust-version pin; `checks` = fmt, clippy, workspace tests via
+  `.github/scripts/cargo-test.sh`, RustSec advisories; fan-in `ci-fast` is a required check).
+- Armed for auto-merge -> `slow-trigger.yml` dispatches `slow.yml`, which waits for `ci-fast`,
+  merges the head onto master, compiles every integration test target, builds and
+  smoke-tests the `hlctrl-mcp` image as `ghcr.io/st0nefish/mcp-homelab-ctrl:tree-<tree>` and
+  posts the `ci-slow` commit status (the second required check). Merge commits only;
+  never push to master.
+- **Minimize the number of PRs: one PR per working session or task.** CI is long-running;
+  barely related changes go in as separate commits of the one PR.
+- A merge to master (`master.yml`) retags the tested image `:sha-<commit>`,
+  `:x.y.z-dev.N` and `:dev` and posts the `verified` status. It ships nothing else.
+- Release is MANUAL, owner-only:
+  `gh release create vX.Y.Z --target <full verified master sha> --title vX.Y.Z --generate-notes`.
+  The tag must equal `[workspace.package] version` in the root `Cargo.toml`, which on master
+  always holds the NEXT version. `release.yml` never builds the image: it promotes the tested
+  digest to `:vX.Y.Z` and `:latest`, builds, signs (`HLCTRL_SIGNING_KEY` secret, Ed25519) and
+  uploads `hlctrl-priv` to the release, then `roll` opens the PR that moves master to the
+  next patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI).
+- Minor/major bumps are made by hand in the PR that warrants them:
+  `cargo release version minor --execute --no-confirm`.
+- `deps-weekly.yml` runs the advisory and outdated-dependency checks every Monday and keeps
+  one issue, "deps: outdated or advised dependencies", in step.
+- The VM suites (`integration/`) need a KVM host and are not run by GitHub-hosted CI.
 
-- PR open -> `ci-fast` and `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the
-  VM suite) side by side, plus the `merge-gate` status (`merge-gate.yml`: the merge
-  policy by author class, below). The forge's native auto-merge ("merge when checks
-  succeed"), armed by whoever opened the PR, makes the merge commit once all three
-  hold: the owner arms their own PR (UI, or `tea api -X POST
-  repos/<owner>/homelab-ctrl/pulls/<n>/merge -f Do=merge -F merge_when_checks_succeed=true`),
-  the bot arms the roll and bump PRs itself. Arming is not a trust signal.
-  Never push to master; no squash/rebase.
-- **Minimize the number of PRs: one PR per working session or task, however many
-  fixes it holds.** CI is long-running and expensive (a full `ci-slow` with the VM
-  suite runs for many minutes), so never split work into several PRs. Barely related
-  changes go in as separate **commits** of the one PR, each with its own
-  Conventional Commits message. Do not open a second PR for a follow-up while the
-  first is open: add the commit to the first branch. This is the project owner's
-  rule, not a preference to weigh.
-- A master merge ships images only: `:dev`, `:sha-<commit>`, `:x.y.z-dev.N`, plus a
-  `verified` commit status. `:latest` = last release; `:dev` = every code merge.
-- Release is MANUAL, owner-only: `tea releases create --repo <owner>/homelab-ctrl
-  --tag vX.Y.Z --target <full verified master sha> --title vX.Y.Z`. Tag must equal
-  `[workspace.package] version` in the root `Cargo.toml`, which on master always holds
-  the NEXT version. The release workflow never builds: it promotes the tested image,
-  publishes the crates and the tested `hlctrl-priv`, deploys, then opens and arms a
-  roll PR to the next patch. Minor/major bumps are made by hand in the PR that warrants them.
+**Settings** (repository): merge commits only, delete branch on merge; branch protection on
+`master` requiring `ci-fast` and `ci-slow`; tag ruleset on `v*`; environment `release`;
+secrets `HLCTRL_SIGNING_KEY`, `APP_PRIVATE_KEY`; variable `APP_ID`.
 
-This is a **Gitea** repository — use the `tea` CLI for remote operations
-(issues, PRs, CI). `gh` talks only to GitHub and will not work against this
-host.
-
-**Workflow: `pr-manual-release`** (see **This deployment** for where the pattern
-is documented). `master` is protected and
-takes no direct pushes. All work goes on a branch and lands through a PR as a
-**merge commit** titled `<PR title> (#<number>)` (squash and rebase off; read
-history with `git log --first-parent`); the branch is deleted on merge. A merge
-ships nothing durable: **releases are created only by the owner, by hand.**
-
-**`.gitea/workflows/ci.yml`** (`pull_request`: opened, synchronize, reopened;
-concurrency `pr-<n>`), with these jobs:
-
-- **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
-  (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
-  no suppressions but the ci-tools URL form), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
-  release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
-  (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check, the action pin check
-  (`check-action-pins.sh`: every `uses:` in a workflow is `owner/repo@vX.Y.Z`, an exact release tag,
-  a shared ci-tools action by URL at an exact tag (`https://github.com/<owner>/ci-tools/actions/<name>@vX.Y.Z`,
-  the form Gitea needs; `.gitea/actionlint.yaml` ignores actionlint's complaint about that form),
-  or a local `./` path; a floating major tag or a branch fails, so a bump is a visible edit. An action
-  with no release tags (`dtolnay/rust-toolchain`) is pinned to a full commit SHA with a comment instead.
-  An exact tag can still be moved by its publisher; the owner accepted that for readability. This is
-  about CI actions, not the image policy),
-  the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
-  (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
-  tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the
-  pinned Rust like `rust` does, and no secret) and the flake's
-  eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, direct when
-  `nix` is on PATH, else a pinned `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
-  path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
-  `integration/`, `packaging/`, `.cargo/`, `.gitea/{workflows,scripts}/`,
-  `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
-  `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`, except under `crates/*/docs/`,
-  which the crates compile in): fmt, clippy, workspace
-  tests (`.gitea/scripts/cargo-test.sh`: a skipped test fails; see Commands), a compile
-  of every test target and `cargo publish --workspace --dry-run`
-  (with no token: the registry's cargo index is public, and a dry run uploads
-  nothing). `lint` and `rust` run PR-head code, so neither is given a
-  repository secret.
-- **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
-  (the heavy stages do not wait for it). `prepare` requires a same-repository PR (a
-  fork's head never reaches the jobs that hold a secret, reach the VM host or write to
-  the registry; a branch of this repository is trusted: write access is the boundary).
-  Then it
-  merges the head onto current master (`merge-tree.sh`) and reports the tree. The
-  other three need `prepare`, each re-creates that tree
-  (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
-  `test` (workspace tests via `cargo-test.sh`), `vm` (the static `hlctrl-priv`
-  (`build-priv-binary.sh`, from a fresh `CARGO_HOME` and target dir, never the
-  cargo cache that PR jobs can write), the **VM suite** with that helper installed in a
-  fresh guest (`vm-suite.sh`), the helper kept as generic package
-  `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
-  smoke-tested as `:build-tree-<tree>` by the shared ci-tools `image-build` action
-  with `tag-tree: "false"`; relabelled from an earlier image when its
-  `:src-<key>` exists, `src-key` computed by `image-src-key.sh`; the smoke script
-  and the key come from the merged tree's `.gitea/scripts`, kept aside in
-  `$RUNNER_TEMP/ci-scripts`).
-  `ci-slow` is the gate: `needs` all of them, `if: always()`, so it **fails,
-  never skips**, unless ci-fast, prepare and (code path changed) test, vm and
-  image succeeded; then it checks that the image job's digest is what
-  `:build-tree-<tree>` (or an existing `:tree-<tree>`) names and tags it with the
-  job's `promote-tags` (`:tree-<tree>`, plus `:src-<key>` for a build from
-  source) through the ci-tools `retag-image` action. No code path → green without a build.
-No job in `ci.yml` merges or holds `GIT_PUSH_TOKEN`: the forge merges (native
-auto-merge), as whoever armed it.
-
-**`.gitea/workflows/merge-gate.yml`** (`pull_request_target` opened/reopened/synchronize,
-`workflow_run` of `CI`, and a `*/5` `schedule` sweep; all run from `master`, never the PR;
-no `pull_request_review`, which on Gitea runs the PR's own copy with the secret) — the
-ci-tools `merge-gate` action posts the `merge-gate` commit status on the PR's head SHA,
-as the dedicated `merge-gate` user (`MERGE_GATE_TOKEN`). Policy by author class:
-the owner (`stonefish`): both CI checks green; `courier-bot`: CI green and an approval
-on the head by `claude-reviewer` or the owner; `ci-bot` (the roll, ci-tools bump PRs):
-CI green; anyone else: CI green and the owner's approval. A push makes an approval
-stale; a dismissal is picked up by the next sweep (up to ~5 minutes), so arm only after.
-
-**`.gitea/workflows/claude-review.yml`** (`pull_request_target` `labeled`, from `master`):
-the `claude-review` label, applied by the owner (any PR) or by `courier-bot` (its own
-PRs), runs the ci-tools `claude-review` action: a Claude review posted as
-`claude-reviewer` (`CLAUDE_REVIEWER_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`), at most 3 rounds.
-It spends the owner's Claude account; the `if:` and the action both check the labeller.
-
-Required checks: exactly `CI / ci-fast (pull_request)`, `CI / ci-slow (pull_request)`
-and `merge-gate` (no flat approval count: it cannot express the class rules);
-`protected_file_patterns` `.gitea/**` makes a PR that touches `.gitea/` unmergeable
-until the owner force-merges it (`tea api -X POST repos/<owner>/homelab-ctrl/pulls/<n>/merge
--f Do=merge -F force_merge=true`): the ci-tools bump PRs included. PR branches need
-**not** be up to date with `master` (`block_on_outdated_branch: false`) — do not rebase a
-branch because master moved, and never add a bot that force-pushes PRs. Gitea reads
-`ci.yml` from the PR head, so a PR defines its own jobs.
-
-**`.gitea/workflows/deps-weekly.yml`** (`schedule`, Mondays 05:17 UTC, and
-`workflow_dispatch`; runs on the default branch): `deps-weekly.sh` runs the advisory check and
-`check-outdated.sh`, fails on any finding, and with `GIT_PUSH_TOKEN` (as `GITEA_TOKEN`) opens
-or updates the one issue "deps: outdated or advised dependencies" with the list, closing it
-when both are clean. Filing needs the bot token to carry `write:issue`; if the API refuses,
-the run only warns and still fails on the finding.
-
-**`.gitea/workflows/ci-tools-bump.yml`** (`schedule`, Mondays 05:41 UTC, and
-`workflow_dispatch`): the ci-tools `bump-pins` action moves every St0nefish/ci-tools pin to
-the newest tag and, as the CI bot (`GIT_PUSH_TOKEN`), opens a PR from `ci-tools-<version>`
-and arms native auto-merge on it. It edits `.gitea/workflows`, so the merge waits for the
-owner's force-merge. The two ci-tools actions pinned to a commit SHA (`merge-gate`,
-`claude-review`: no release tag yet) are not moved by it; re-pin them by hand to the
-first tag.
-
-**`.gitea/workflows/master.yml`** (every push to master; `master-plan.sh`):
-`tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
-and `:<x.y.z>-dev.<n>`, move `:dev` if still master's tip, no rebuild; `build` —
-the FALLBACK for an untested tree (master moved after ci-slow): everything
-ci-fast and ci-slow run, VM suite included, then `image-build` (which tags
-`:tree-<tree>` itself, the tests having passed) and the same tags; `inherit` — a
-docs-only commit reuses its parent's digest; `none` — a version-only commit
-(roll PR, hand bump) gets nothing. Its `verified` commit status is what a
-release requires. It also rebuilds the `ci-test` image and the VM base image
-(`base-ubuntu-zfs-ctrl-<ver>`) when their sources changed.
-
-**Image tags** (`<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp`): **`:dev`** is the
-newest tested master commit (moves on every code merge); **`:latest`** is the
-current release (moves only when the owner releases); `:vX.Y.Z` is immutable
-(pin it to roll back); `:sha-<commit>` is what a release promotes;
-`:<x.y.z>-dev.<n>`, `:tree-<tree>`, `:build-tree-<tree>` (staging, before the
-smoke test) and `:src-<key>` are CI's. `/healthz` reports
-`version` and `sha` = the first 7 characters of the image's git **tree** (its
-`org.opencontainers.image.revision` label). `<key>` hashes everything that decides
-the `hlctrl-mcp` binary and its image (`image-src-key.sh`: the crates it is built
-from, `Cargo.toml`/`Cargo.lock`, the toolchain, the Dockerfile, the ISO week): a tree
-with the key of an already tested image gets that image relabelled with its own
-revision and sha (the ci-tools `image-build` action's `src-key` and
-`relabel-lines`, seconds) instead of a compile;
-`check-image-inputs.sh` (ci-fast) fails when the crate list misses one `hlctrl-mcp`
-depends on.
-
-**Releasing (owner only).** The version lives once, in the root `Cargo.toml`
-`[workspace.package] version`, and **on master it always names the NEXT
-release**. Every crate inherits it (`version.workspace = true`); the internal
-`hlctrl-*` pins in `[workspace.dependencies]` carry `version = "X.Y.Z"`
-(cargo needs them to publish) and must equal it — `ci-fast` and the release
-both enforce this. To release, the owner runs:
-
-```bash
-tea releases create --repo <owner>/homelab-ctrl \
-  --tag vX.Y.Z --target <full sha of a verified master commit> --title vX.Y.Z
-```
-
-`X.Y.Z` is the manifest version at that commit. The target must be `verified`
-(a code merge, or a docs merge that inherited its parent's image); a
-version-only commit fails closed. Always pass the full sha, never `master`.
-Nothing else ever creates a release.
-
-**`.gitea/workflows/release.yml`** (`release: published` only; runs from the
-tagged commit; never builds, runs no suite): `check` fails closed unless the
-sender is in `RELEASE_SENDERS` (the owner), not draft/prerelease, tag ==
-workspace version with every member inheriting it and every pin equal, commit
-on master, highest stable tag, `verified`, and `:sha-<commit>`'s revision label
-is the commit's code; `notes` fills an empty body with the first-parent PR
-subjects since the previous release; `image` smoke-tests the pinned digest and
-retags it `:vX.Y.Z` + `:latest`; `crate` publishes every publishable crate
-(`--no-verify`, dependency order) to the Gitea cargo registry; `binaries`
-signs the `hlctrl-priv` the VM suite tested for that tree (Ed25519,
-`HLCTRL_SIGNING_KEY`) and publishes it with its `.sha256` and `.sig` as generic package
-`hlctrl-priv/<X.Y.Z>`; `nixbump` then opens a bump PR on the GitHub flake repo
-`NIX_CONFIG_REPO` (optional: skipped when that variable is unset; never gates
-`roll`); `deploy` (which waits for `image` and `binaries`, so the
-new server's startup helper update finds the published `hlctrl-priv`) pokes Watchtower and
-gates on `/healthz`; then
-**`roll`** opens the **roll PR** as the CI bot (`release/roll-v<next>`,
-`release: roll version to <next>`, `cargo release version patch`) and arms native
-auto-merge on it, so it merges once the checks are green. A roll PR that conflicts with
-a hand bump stays red until the next release's roll closes it.
-
-**Bumps.** Patch: automatic (the roll PR). Minor/major: by hand, in the PR that
-warrants it — `cargo release version minor --execute --no-confirm` (moves the
-workspace version, every pin and `Cargo.lock`; never edit them by hand).
-
-Recovery: re-run failed jobs (all idempotent). A broken release is not
-repaired: `tea releases delete --repo <owner>/homelab-ctrl --confirm
---delete-tag vX.Y.Z`, merge the fix (master still names X.Y.Z), release again.
-
-**Settings** (Gitea API): merge commits only, delete branch on merge; branch
-protection `master` with `enable_push=false`, the required checks (CI and `merge-gate`),
-`protected_file_patterns` `.gitea/**`, `block_on_outdated_branch=false`, 0 approvals,
-`block_admin_merge_override=false` (the owner's force-merge); the CI bot, `courier-bot`
-(write), `merge-gate` (write) and `claude-reviewer` (read) as collaborators; label
-`claude-review`; tag protection `v*` whitelisting the owner and the CI bot
-(a resume path only — no workflow creates a tag).
-
-| Name | Kind | Purpose |
-|------|------|---------|
-| `REGISTRY` | variable (required) | Container registry host (the Gitea host), e.g. `git.example.org`; images are `<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp` and `.../homelab-ctrl/ci-test` |
-| `REGISTRY_OWNER` | variable (optional) | Registry namespace and `docker login` user; unset, the repository owner |
-| `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
-| `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
-| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`; add `write:issue` for the weekly dependency issue): posts `verified`, fills release notes, opens and arms the roll and ci-tools bump PRs, files the "deps: outdated or advised dependencies" issue. Not in `ci.yml` |
-| `MERGE_GATE_TOKEN` | secret (repo) | PAT of the dedicated `merge-gate` user (non-admin, write on the repo, scope `write:repository`): the only credential that posts the `merge-gate` status; used by `merge-gate.yml` only |
-| `CLAUDE_REVIEWER_TOKEN` | secret (repo) | PAT of `claude-reviewer` (read collaborator, scope `write:repository`): posts the review; `claude-review.yml` only |
-| `CLAUDE_CODE_OAUTH_TOKEN` | secret (repo) | `claude setup-token` token of the owner's Claude account; `claude-review.yml` only, handed to the model step alone |
-| `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
-| `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
-| `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
-| `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
-| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build; written to a job temp dir and removed when the job's use ends (`vm-host-ssh.sh`), never to `~/.ssh` |
-| `VM_HOST_KNOWN_HOSTS` | variable (required for the VM suite) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, the VM jobs fail (and the VM base-image rebuild in `master.yml`) |
-| `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
-| `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
-| `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
-| `VM_GUEST_SUFFIX` | variable | LAN domain, with its leading dot, under which the guest's DHCP hostname `hlctrl-testvm-ci-<run>` resolves (e.g. `.lan.example.org`); unset, the bare hostname |
-| `VM_IMAGE_DIR`, `VM_RUN_DIR` (+ optional `VM_EXTRA_SSH_KEY`, `VM_DEBUG`) | variables | VM host paths and overrides |
-| `WATCHTOWER_URL` | variable (user-level, shared) | Full URL of Watchtower's `/v1/update` endpoint |
-| `WATCHTOWER_TOKEN` | secret | Watchtower HTTP API token |
-| `DEPLOY_CONTAINER` | variable | Container to update (anchored regex `^name$`) |
-| `DEPLOY_HEALTHZ_URL` | variable | Deployed `/healthz`; the deploy gate: it must report the release's version and the promoted image's short tree |
-
-Without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN` the deploy job warns and skips
-the redeploy. Watchtower is poked asynchronously (`async=true`, HTTP 202); a 401/403 fails
-the job, any other answer only warns, and the `/healthz` poll (5s interval, one re-poke at
-120s, 300s deadline) decides. Without `DEPLOY_HEALTHZ_URL` the job warns that the rollout
-is unverified and passes. The target container needs the
-`com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
-label filtering.
-
-Credentials on the runner: a job that logs in to the registry does so into a job-local
-docker config (`docker-config.sh setup`, `DOCKER_CONFIG` under the job's temp dir) whose
-credentials its last step removes (`docker-config.sh cleanup`, `if: always()`); a token
-reaches curl as a config on stdin (`lib/curl-auth.sh` `curl_auth`), never in argv.
-
-Known gaps: Gitea has no environments or OIDC, so the registry token is readable
-by any of the owner's workflows (the boundary is who can push a branch); a PR's
-own `ci.yml` defines its gate; pruned `tree-` images / `hlctrl-priv-tree`
-helpers (newest 10 / 20 kept) make old commits fall back or unreleasable.
-
-Runner boundary: no job reaches the host's Docker daemon. Each runner has its own
-rootless dind (`DOCKER_HOST`, no socket mounted), so a job can still reach the other
-jobs, images and `ci-workspace-*` caches of its own runner's daemon (a job can poison
-a later job's cache there). The dind runs with seccomp, AppArmor and system paths
-unconfined, so a container escape lands as the dind's unprivileged mapped user on the
-host, not root. Jobs keep the host's network egress, and the VM suites still reach
-the host's libvirt over SSH.
-
-### This deployment
-
-Notes that hold only for the upstream repository; a copy sets its own values in
-the variables above.
-
-- The owner (`RELEASE_SENDERS`, and the merge-gate and claude-review logins) is `stonefish`;
-  the CI bot is `ci-bot` (also the roll PR's default commit name in
-  `open-roll-pr.sh`); `courier-bot` and `claude-reviewer` are named in `merge-gate.yml`
-  and `claude-review.yml`.
-- The repo supersedes the owner's older shell-based `homelab-admin` repo.
-- The `pr-manual-release` pattern is described in the owner's knowledge base
-  (`dev/tools/repo-workflow-patterns.md`, mechanics in
-  `dev/tools/merge-train-pattern.md`); its source of truth is the Gitea template
-  repo `stonefish/template-pr-manual-release`.
+Recovery: re-run failed jobs (all idempotent). A broken release is not repaired:
+`gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still names X.Y.Z), release
+again.
