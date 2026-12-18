@@ -3,4 +3,4 @@
 #
 #   <crate>  <why it stays behind>; <issue that clears it>
 #
-# An entry needs both the reason and the issue (CLAUDE.md, "Dependencies stay current").
+# An entry needs both the reason and the issue (AGENTS.md, "Dependencies stay current").

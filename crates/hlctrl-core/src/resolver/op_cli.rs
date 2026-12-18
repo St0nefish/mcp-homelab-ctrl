@@ -13,7 +13,7 @@
 //! 1. **argv, never a shell string.** [`tokio::process::Command`] execs
 //!    directly — there is no `sh -c`, so shell metacharacters in a reference
 //!    have nothing to escape from and the remote-command-construction rules of
-//!    `CLAUDE.md` do not apply. A change that routes this through a shell
+//!    `AGENTS.md` do not apply. A change that routes this through a shell
 //!    reintroduces that entire class of bug.
 //! 2. **`--no-newline`, and nothing is stripped.** `op read` appends a newline
 //!    unless told not to. With the flag, the child's stdout *is* the value,

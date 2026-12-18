@@ -147,7 +147,7 @@
 //! paths are the docker socket, mounted at least once, and nothing else (an
 //! `env_file` or `label_file` aside). Its tier is read from its environment
 //! and command ([`super::proxy::tier`]); undetermined is `write`. No image
-//! makes a proxy in scope: the helper never judges an image (CLAUDE.md,
+//! makes a proxy in scope: the helper never judges an image (AGENTS.md,
 //! "Image Tags: The Owner's Policy"), so the socket is contained as an item.
 //! Any other service mounting the socket is judged by the rest of rule 7
 //! like any path. For a tenant every refusal of rules 0–6 (symlinks,

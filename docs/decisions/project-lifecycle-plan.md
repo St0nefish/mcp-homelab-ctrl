@@ -1,6 +1,6 @@
 # Plan: project lifecycle tools (create, teardown, rename, route, drift)
 
-> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 > **Point-in-time record.** The plan the project lifecycle tools were built from
 > (November 2026, branch `feat/tcm-lifecycle`), kept as written apart from the notes
@@ -572,7 +572,7 @@ traefik_service: traefik
 - **`docs/DESIGN.md`:** the lifecycle module and the `ComposeStep` / `LifecycleJudge` traits.
 - **`docs/setup.md`:** the `server.yaml` `standards.nodes` additions.
 - **`docs/decisions/two-caller-roles-disposition.md`:** the new grantability rows.
-- **`CLAUDE.md` Structure:** mention `lifecycle` in core.
+- **`AGENTS.md` Structure:** mention `lifecycle` in core.
 - **The KB** (`docker-network-isolation.md`, `zfs-dataset-conventions.md`, `docker-service-rename-checklist.md`) should point at the new tools. Those are your docs, so I list them only as a follow-up.
 
 ---
@@ -612,7 +612,7 @@ traefik_service: traefik
 - **Teardown order differs from yours:** destroy before removing the sanoid section, as explained above.
 - **Self-recognising compose edits.** The textual editor refuses unusual layouts. The fallback is an "edit by hand" refusal at plan time, never a bad write.
 - **Plan cost.** Scanning every project's `compose.config` takes about 15 s for 35 projects (bounded parallelism of 4). It runs only in teardown and rename preflights.
-- **The MCP and CLI differ in one place:** the CLI has no grants store, so `server_reference` dependents are MCP-only. The PR says so, as `CLAUDE.md` requires.
+- **The MCP and CLI differ in one place:** the CLI has no grants store, so `server_reference` dependents are MCP-only. The PR says so, as `AGENTS.md` requires.
 - **The design rests on things still being built:**
   - the in-progress standards config's `deny_unknown_fields` (keys must be agreed);
   - gaps' `token_for(.., CallerKind)` signature change.

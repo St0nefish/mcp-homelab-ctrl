@@ -28,7 +28,7 @@ use super::ServiceName;
 /// Allowance keys that were removed, and why each is refused: a spec that
 /// names one is refused by name, not as an unknown key.
 ///
-/// - `image` held an entry's items to one image (CLAUDE.md, "Image Tags: The
+/// - `image` held an entry's items to one image (AGENTS.md, "Image Tags: The
 ///   Owner's Policy").
 /// - `socket_proxy` admitted the docker socket to a tenant by allowance. The
 ///   socket is root on the node, and the allowance path had no pin on the

@@ -1,6 +1,6 @@
 # Disposition table: two-role model (admin / tenant)
 
-> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), the master of the previous release
 (`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is the table the
@@ -117,7 +117,7 @@ Ratchet item identity: per service, the capability name or key path plus its can
 |---|---|---|---|---|---|
 | H3.1 | `exec_into_privileged` (exec) | ADMIN-APPROVE + TENANT-GRANT(`exec_privileged`) | elevated: approval on `homelab_docker_exec` for that target (gap 2) | refused unless the grant sets `exec_privileged: true` | removes node key `exec_into_privileged` (default `true` today: a behaviour change for tenant, Q7) |
 | H3.2 | `exec_into_privileged` (oneshot) | ADMIN-APPROVE + TENANT-GRANT(`exec_privileged`) | elevated on `homelab_compose_run` | as H3.1 | |
-| H3.3 | structural: no TTY, `-e`, `-v`, `-p`, `--privileged`, `--entrypoint`; oneshot `--pull never --no-deps` | KEEP | | | the op contract (CLAUDE.md Node Operations rule 1) |
+| H3.3 | structural: no TTY, `-e`, `-v`, `-p`, `--privileged`, `--entrypoint`; oneshot `--pull never --no-deps` | KEEP | | | the op contract (AGENTS.md Node Operations rule 1) |
 | H3.4 | no helper-side containment of the container (`docker::resolve_container`) | KEEP (admin) + TENANT-STRICT (new) | any container | proposed: the helper refuses a container outside the request's project for `tenant` (defense in depth; Q9) | not a refusal today |
 | H3.5 | output scrub of project secrets (`ops/docker.rs` `exec_secrets`) | KEEP | scrubbed | scrubbed | pending Q5 |
 | H3.6 | exec limits (`proto/frame.rs` `limits`) | KEEP | | | |
@@ -581,7 +581,7 @@ read op for the baseline (visibility) and let an admin run replace it.
 **Q3. Admin relaxations: compiled-in role defaults or per-role node-policy sections** (every
 ADMIN-* row). Recommendation: **compiled-in**: admin = everything except the FLOOR set, no
 node-policy knob. Reason: per-role sections re-create the caller-blind allowlist the model
-removes, and CLAUDE.md ("Who This Tool Serves") limits node policy to node facts and the shared
+removes, and AGENTS.md ("Who This Tool Serves") limits node policy to node facts and the shared
 floor. The only admin tuning is the approval set (`server.yaml` `operator_approval`).
 
 **Q4. How admin approval works for content and targets** (gap items 1, 2, 3, 5).
@@ -600,7 +600,7 @@ every transcript for both roles (KEEP), narrow `secret_name` to private-key cont
 certs and `.pub` files read; owner decides.
 
 **Q6. Admin writes outside roots, e.g. `/etc/nginx`** (H4.1, H4.2, S11.19, S11.22). The owner's
-example only says read; CLAUDE.md names "escaping the policy roots" as a floor. Recommendation:
+example only says read; AGENTS.md names "escaping the policy roots" as a floor. Recommendation:
 keep as FLOOR now; if wanted, add explicit write roots in node policy (a node fact), not a role
 switch.
 

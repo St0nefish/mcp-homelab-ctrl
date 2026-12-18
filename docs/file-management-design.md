@@ -855,7 +855,7 @@ runs the `op` CLI as a subprocess to read each reference.
   Stripping a line ending on top of that would delete a byte the secret owns —
   every PEM key and certificate ends with a newline — so the flag and a strip
   are never combined. A secret's trailing byte is data, not framing: the
-  whitespace rule (`CLAUDE.md`) covers local subprocess output exactly as it
+  whitespace rule (`AGENTS.md`) covers local subprocess output exactly as it
   covers SSH output.
 - **Timeout:** 15 seconds by default (`HOMELAB_MCP_OP_TIMEOUT_SECS`). A service
   account never prompts a human, so there is nothing to wait on.

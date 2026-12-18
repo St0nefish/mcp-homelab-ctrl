@@ -14,7 +14,7 @@ those pieces implement.
 ## 1. Threat model
 
 There are two callers, and the controls differ by caller (the model is stated in
-`CLAUDE.md`, *Who This Tool Serves*; the design record is
+`AGENTS.md`, *Who This Tool Serves*; the design record is
 `docs/decisions/two-caller-roles.md`):
 
 - **Admin** (first-class): the owner's interactive OAuth operator sessions and
@@ -153,7 +153,7 @@ Node policy holds no per-caller rule.
   file is writable through the file tools, so a tenant can change the command
   or image of a service its allowance admits items for and use them: nothing
   limits the image or the command beyond the allowance itself (no image is
-  pinned: CLAUDE.md, "Image Tags"). An admin-approved elevated item in the
+  pinned: AGENTS.md, "Image Tags"). An admin-approved elevated item in the
   baseline is held to the service's definition, image repository included,
   but not to the image's content (§8.7). Images, environment and commands
   are not otherwise judged.
@@ -245,7 +245,7 @@ own code on this discipline (`docs/decisions/node-privileged-helper.md` §6.4).
 
 `SshRunner::run_remote*` still takes a `&RemoteCmd` (`hlctrl_core::remote_cmd`),
 so a `format!`-built string does not compile; the ctrl surface has no production
-caller of it, and `CLAUDE.md` (*Node Operations*, *The raw SSH transport*) governs any
+caller of it, and `AGENTS.md` (*Node Operations*, *The raw SSH transport*) governs any
 code that adds one. `RemoteCmd` has no sudo support: `frag!` rejects a `sudo` token at
 compile time.
 
@@ -1832,7 +1832,7 @@ tenant they are named in the allowance rather than path by path:
   capabilities, devices, host namespaces, unconfined security options,
   `group_add`, device requests, `annotations`, `volumes_from` or lifecycle
   hooks, whose only host mount is the docker socket, whatever image it runs.
-  No image is recognized, vetted or pinned (CLAUDE.md, "Image Tags"): an
+  No image is recognized, vetted or pinned (AGENTS.md, "Image Tags"): an
   image-based check is not a control, so the socket is contained as an item
   instead. Its tier is read from its rendered environment and command (`POST`
   unset or false, no non-empty `SP_ALLOW_<write method>`, no `-allow<write
@@ -2060,7 +2060,7 @@ or a baseline for it, and the owner is asked through `triggers.other`.
 For a tenant, the allowance admits exactly what it lists: `NET_ADMIN` does not
 admit `SYS_ADMIN`, and a service entry covers that service only. No
 allowance field names an image: an entry admits its items whatever image the
-service runs, and no run pulls, pins or compares one (CLAUDE.md, "Image
+service runs, and no run pulls, pins or compares one (AGENTS.md, "Image
 Tags"). A tag is a name another service's `build` or a `docker tag` on the
 node can give to any image; that is not contained by an image check but by
 the items themselves, and by the baseline's definition pin (§8.7), which

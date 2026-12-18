@@ -14,7 +14,7 @@
 >
 > Items marked **(unverified)** were not checked against the code or a live deployment.
 >
-> Image pinning was removed before the release, per the owner's image policy (`CLAUDE.md`,
+> Image pinning was removed before the release, per the owner's image policy (`AGENTS.md`,
 > "Image Tags: The Owner's Policy"): no allowance `image`, no pull-and-pin of a socket proxy
 > or an elevated baseline service, no vetted proxy by image, no `compose.pull_budget_secs`,
 > no `standards.socket_proxy_images` or `standards:socket_mount`. The steps below are
@@ -22,7 +22,7 @@
 
 ## How the release behaves
 
-- The owner creates the release by hand (`CLAUDE.md`, Workflow): tag `vX.Y.Z` equal to the
+- The owner creates the release by hand (`AGENTS.md`, Workflow): tag `vX.Y.Z` equal to the
   workspace version of the verified master commit (`[workspace.package] version` in the root
   `Cargo.toml`).
 - The release workflow promotes the tested image to `:vX.Y.Z` and `:latest`, publishes the

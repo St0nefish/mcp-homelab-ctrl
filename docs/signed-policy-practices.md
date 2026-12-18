@@ -69,7 +69,7 @@ the node accepts a merge whose `nodes/<host>/` tree equals a signed commit's.
 
 - `git pull --rebase` re-signs your commits only when `commit.gpgsign` is set. Repeat the
   `grep -c` check after a rebase.
-- A squash merge made by Gitea creates an unsigned commit, and its `nodes/<host>/` change is
+- A squash merge made by the forge creates an unsigned commit, and its `nodes/<host>/` change is
   refused. Merge without squash, or sign what lands on the branch. (The setup docs mark this
   flow as unconfirmed against a deployed repo; try it once on the pilot node.)
 - A signature endorses the whole `nodes/<host>/` directory as it is in that commit, not only

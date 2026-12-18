@@ -14,7 +14,7 @@
 //! and `compose.job_start`, its detached form (`docker compose run -d`),
 //! which leaves its container behind and is capped per project.
 //! No op pulls an image of its own accord or pins one: a run uses the image
-//! its tag names on the node (CLAUDE.md, "Image Tags: The Owner's Policy").
+//! its tag names on the node (AGENTS.md, "Image Tags: The Owner's Policy").
 //!
 //! The runs that judge a render also keep the project's baseline
 //! ([`crate::baseline`], [`prepare`]), the ceiling an admin set: an admin's

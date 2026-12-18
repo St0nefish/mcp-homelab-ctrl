@@ -7,7 +7,7 @@
 //! no `cap_add`, no `devices`, no host namespace, no unconfined
 //! `security_opt`, no `group_add`, no device request, no `annotations`, no
 //! `volumes_from`, no lifecycle hook). The helper never judges the image
-//! (CLAUDE.md, "Image Tags: The Owner's Policy"): which image a proxy runs
+//! (AGENTS.md, "Image Tags: The Owner's Policy"): which image a proxy runs
 //! is the project's, and the socket it mounts is contained as an item
 //! instead (an elevated [`crate::baseline::item::Item::SocketProxy`] for a
 //! tenant, admitted only by a baseline that holds it under the service's
