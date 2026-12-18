@@ -159,7 +159,7 @@ pub enum SshLine {
 /// Transport layer: run a [`RemoteCmd`] on a node and return its output.
 ///
 /// Every method takes a `&RemoteCmd`, never a `&str`.  That is the structural
-/// half of the *Remote Command Construction* rules in `CLAUDE.md`: a command
+/// half of the *Remote Command Construction* rules in `AGENTS.md`: a command
 /// string can only reach the wire by way of the builder, so shell quoting is
 /// not something a call site can forget to do.  Passing a bare string does not
 /// compile:

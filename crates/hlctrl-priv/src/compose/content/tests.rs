@@ -469,7 +469,7 @@ fn a_service_entry_covers_only_its_service_and_all_covers_every_one() {
 
 /// An allowance entry admits its items whatever image the service runs:
 /// another tag, another repository, a digest reference, a build or no image
-/// at all (CLAUDE.md, "Image Tags: The Owner's Policy").
+/// at all (AGENTS.md, "Image Tags: The Owner's Policy").
 #[test]
 fn an_allowance_holds_for_any_image() {
     let a = services(vec![(

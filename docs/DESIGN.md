@@ -15,7 +15,7 @@ scope here.
 Agents in many projects need the same knowledge and capabilities to do basic ops
 ("fix the config and deploy the latest version to node-1"): node inventory,
 service discovery, deploy conventions, and the changelog. Kept inside one
-repo's `CLAUDE.md` + shell tooling, a foreign project's agent cannot consume it
+repo's `AGENTS.md` + shell tooling, a foreign project's agent cannot consume it
 without cloning the whole repo (context bloat + drift), and tooling that needs
 a password manager CLI on the caller is tied to workstations.
 
@@ -391,11 +391,11 @@ node's other deployed services.
   The name is the *service*, not the protocol; a wildcard certificate for the
   node's subdomain covers it.
 - **Packaging:** the `homelab-ctrl` repo holds the source + `docker/mcp/Dockerfile`;
-  CI builds and pushes the image to the Gitea registry on every source change to `master`
+  CI builds and pushes the image to GHCR (`ghcr.io/st0nefish/mcp-homelab-ctrl`) on every source change to `master`
   (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
   published; the deployment's compose pulls it. The node helper is a separate artifact:
   the release workflow publishes a static musl `hlctrl-priv` binary and its
-  checksum to the Gitea generic package registry for the Ansible role; the NixOS
+  checksum and signature as release assets for the Ansible role (`hlctrl_priv_url`); the NixOS
   module builds it from source (`flake.nix`). Node packaging lives in
   `packaging/`.
 - **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated
@@ -607,10 +607,9 @@ key remains possible with a per-node `IdentityFile` in the container's
 - **Pull auth is the node's.** `docker compose pull` runs on the node through
   the helper, with `DOCKER_CONFIG=/root/.docker`; the credentials are those of
   `/root/.docker/config.json` there, installed by the module's `registryAuthFile`
-  or the role's `hlctrl_priv_registry_auth_json`. The Gitea registry
-  credential should be a `read:package`-only token owned by the package owner
-  (package namespaces are per-owner), separate from CI's image-push token so
-  rotating one never touches the other. The token's name and where it is stored
+  or the role's `hlctrl_priv_registry_auth_json`. A GHCR
+  credential should be a `read:packages`-only token, separate from CI's
+  image-push token so rotating one never touches the other. The token's name and where it is stored
   are operator records and are not verified here.
 - **The update check's registry auth is the controller's.** `hlctrl compose
   check --registry` and `homelab_check` with `registry` ask each image's
@@ -1326,7 +1325,7 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   Configuration); a rule on another project adds nothing. Entries are never
   merged: the helper judges each alone, so one rule's `secret_mounts` never
   reaches another rule's items. No entry names an image: each applies to its
-  services whatever image they run (CLAUDE.md, "Image Tags"). A grant's
+  services whatever image they run (AGENTS.md, "Image Tags"). A grant's
   `compose` bind at or above a projects root is refused when the grant is
   written unless that rule sets `secret_mounts` (`secret_mounts_required`).
   The allowance also carries `trusted` when the owner lists every project of
@@ -1831,7 +1830,7 @@ controller decides:
     warning and is never refused. Node policy holds nothing for it.
     What the helper cannot vouch for between check and verb (symlinks, remote
     includes, `$` paths) is refused whatever the allowance holds. No run
-    pulls or pins an image: a service runs the image its tag names (CLAUDE.md,
+    pulls or pins an image: a service runs the image its tag names (AGENTS.md,
     "Image Tags"). A socket proxy (a service whose only host mount is the
     docker socket, whatever its image) is contained by its item: for a
     tenant the socket is admitted only by the baseline, under the service's

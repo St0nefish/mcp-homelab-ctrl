@@ -112,7 +112,7 @@ expand tests throughout.
 1. Author a `Workflow` (fix agents — one per **disjoint crate/file** to avoid
    intra-crate build races — + an adversarial **verify** agent), OR for a single
    correctness-critical file, an opus `Agent` + verify.
-2. Model tiering per CLAUDE.md: opus = correctness/concurrency/security; sonnet =
+2. Model tiering per AGENTS.md: opus = correctness/concurrency/security; sonnet =
    parsing/UI/CLI/mechanical. Always set `model` explicitly.
 3. **Verify the gate MYSELF** before committing (don't trust agent summaries —
    the adversarial pass has repeatedly caught misses):

@@ -18,3 +18,8 @@ exclude = [".git", ".claude", ".rumdl_cache", "target"]
 disable = [
     "MD013",  # Line length — too noisy for docs with URLs, tables and embedded config
 ]
+
+# CLAUDE.md files hold exactly `@AGENTS.md` (Claude Code's import of the instruction file).
+[per-file-ignores]
+"CLAUDE.md" = ["MD041"]
+"**/CLAUDE.md" = ["MD041"]

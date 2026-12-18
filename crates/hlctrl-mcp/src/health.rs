@@ -87,7 +87,7 @@ pub enum HealthStatus {
 /// Result of inspecting the clone (`Config::state_root`)
 /// on disk.
 ///
-/// A small enum rather than a string, per CLAUDE.md's "errors keep their
+/// A small enum rather than a string, per AGENTS.md's "errors keep their
 /// structure" rule — a caller (or a future check) matches on this instead of
 /// grepping a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

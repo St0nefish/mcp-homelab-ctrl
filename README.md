@@ -9,6 +9,36 @@ A Rust control plane for the homelab: the owner's sysadmin tool, and a contained
 hand one project to a headless agent. Every node operation is a typed op served by a
 privileged helper on the node; the controller decides who may ask for what.
 
+**Why.** Handing an agent ssh as root is unsafe; handing it a locked-down toolbox gets
+bypassed. This project gives the owner better sysadmin control than ssh (every change
+checked, logged and snapshotted, risky ones asked about once) and gives a headless agent
+full freedom inside one project and nothing outside it. Architecture in one page:
+[`docs/architecture.md`](docs/architecture.md).
+
+## Requirements
+
+- **Controller:** Docker to run the server image; Rust (the version pinned in
+  `rust-toolchain.toml`, installed automatically by rustup) to build the CLI or the image.
+- **Nodes:** x86_64 Linux, systemd, sshd, the distribution's Docker with the compose plugin,
+  kernel 5.11 or newer. ZFS and btrfs are optional (storage tools only).
+- **A git repo** for the state (inventory, `server.yaml`, node policies, changelog).
+- **Optional:** an OAuth provider, 1Password, Loki, Gitea (webhook live reload, infra issues).
+
+Build-time and runtime dependencies are in `Cargo.lock` (crates.io only); the image adds
+`openssh-client`, `git`, `curl` and the 1Password CLI.
+
+## Quick start
+
+```bash
+git clone https://github.com/St0nefish/mcp-homelab-ctrl && cd mcp-homelab-ctrl
+cargo build --release -p hlctrl-cli -p hlctrl-mcp   # target/release/{hlctrl,hlctrl-mcp}
+target/release/hlctrl --help
+docker pull ghcr.io/st0nefish/mcp-homelab-ctrl:latest   # the server image (login needed while private)
+```
+
+Standing up a controller and nodes end to end: [`docs/setup.md`](docs/setup.md). Artifacts
+and image pulling: [`docs/deployment.md`](docs/deployment.md).
+
 ## Who uses it
 
 Three kinds of caller, in this order of priority. Each behaviour in the docs says which
@@ -40,7 +70,7 @@ one it applies to.
 
 The node policy (`nodes/<host>/policy.yaml`) holds only the node's own facts (filesystem
 layout, roots, update settings); per-caller scope and approval live in the server
-(`server.yaml` and the grant definitions). The model is stated in `CLAUDE.md`, "Who This
+(`server.yaml` and the grant definitions). The model is stated in `AGENTS.md`, "Who This
 Tool Serves", and recorded in
 [`docs/decisions/two-caller-roles.md`](docs/decisions/two-caller-roles.md).
 
@@ -87,6 +117,9 @@ this server's grant routes; `docs/setup.md` Stage 5 covers it.
 ## Documentation
 
 - [`docs/setup.md`](docs/setup.md) — runbook: deploying a controller and its nodes.
+- [`docs/deployment.md`](docs/deployment.md) — artifacts: server image, node helper, CLI.
+- [`docs/configuration.md`](docs/configuration.md) — every setting and where it lives.
+- [`docs/architecture.md`](docs/architecture.md) — one-page orientation.
 - [`docs/DESIGN.md`](docs/DESIGN.md) — architecture, auth model, build phasing.
 - [`docs/TOOLS.md`](docs/TOOLS.md) — the MCP tool contract and server configuration.
 - [`docs/mcp-oauth-design.md`](docs/mcp-oauth-design.md) — OAuth resource-server authentication.
@@ -113,6 +146,32 @@ The full list is the module documentation of `hlctrl_core::config` and
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, auth model, and
 build phasing.
 
+## Development and tests
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+.github/scripts/cargo-test.sh            # unit tests as CI runs them
+cargo test --workspace --all-targets --no-run   # compile the integration suites, no VM
+rumdl check .                            # markdown lint (config: .rumdl.toml)
+```
+
+`hlctrl-priv` builds on Linux only; on macOS use `docker/dev/run.sh`. The VM integration
+suites need a KVM host (`integration/README.md`). Conventions for people and coding agents
+are in [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` just imports it).
+
+## Security
+
+Secrets are never stored in the repo: the server reads them from `_FILE` paths or 1Password
+references ([`docs/configuration.md`](docs/configuration.md)). The server speaks plain HTTP
+and must sit behind a TLS proxy, never on the internet. Report vulnerabilities privately as
+described in [`SECURITY.md`](SECURITY.md).
+
+## Contributing
+
+One PR per task, merge commits only, Conventional Commits, docs updated with the code
+([`AGENTS.md`](AGENTS.md), Workflow and Conventions). CI must be green (`ci-fast`, `ci-slow`).
+
 ## CI and releases
 
 GitHub Actions, the `pr-manual-release` pattern: a PR runs `ci-fast` (fmt, clippy, workspace
@@ -128,7 +187,7 @@ gh release create vX.Y.Z --target <full master sha> --title vX.Y.Z --generate-no
 
 where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the tested image to
 `:vX.Y.Z`/`:latest`, signs and uploads the node helper `hlctrl-priv`, and opens the PR that
-rolls master to the next patch. Details: `CLAUDE.md` → Workflow.
+rolls master to the next patch. Details: `AGENTS.md` → Workflow.
 
 ## License
 

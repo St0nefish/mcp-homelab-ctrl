@@ -42,7 +42,7 @@ pub fn skip(reason: impl Display) {
         panic!(
             "test cannot run: {reason}. {REQUIRE_FULL_TESTS} is set, so a skipped test fails; \
              fix the environment (these tests need an unprivileged uid and a tmpfs temp \
-             directory or /dev/shm, see CLAUDE.md)"
+             directory or /dev/shm, see AGENTS.md)"
         );
     }
     eprintln!("skipping: {reason}");

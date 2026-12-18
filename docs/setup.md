@@ -102,11 +102,9 @@ You need:
 - An SSH keypair for the controller (one key serves every node). **HUMAN** creates it:
   `ssh-keygen -t ed25519 -f hlctrl_key -N ''`; the private half stays on the controller.
 
-You do **not** need any of the owner's CI and release machinery: Gitea Actions (including the
-RustSec check in `ci-fast` and the weekly `deps-weekly.yml` dependency check; a fork that runs
-them only adds `write:issue` to the CI bot's `GIT_PUSH_TOKEN` if it wants the check to file its
-issue, and otherwise needs no setting), Watchtower,
-the KVM integration host, a signing key, the cargo registry, the `nixbump` job. Optional
+You do **not** need any of the owner's CI and release machinery: GitHub Actions (including the
+RustSec check in `ci-fast` and the weekly `deps-weekly.yml` dependency check, which needs no
+setting in a fork), Watchtower, the KVM integration host, or a signing key. Optional
 features that are off until configured: 1Password (`homelab_secret_set` and
 `homelab_secret_check` only), the infra-issue
 tools (need a Gitea API token), Loki log queries, changelog search (needs a
@@ -723,7 +721,7 @@ does not verify. The helper never writes the file. A node needs `ssh-keygen`
   `nodes/<host>/`. To turn verification off instead, remove the file: on NixOS drop
   `policySigners`; on an Ansible node an empty list does not remove an installed file, so
   delete `/etc/hlctrl/allowed_signers` as root.
-- **Merging pull requests.** A squash merge made by Gitea creates a commit that is not signed
+- **Merging pull requests.** A squash merge made by the forge creates a commit that is not signed
   by a pinned key, so its `nodes/<host>/` change is refused. Merge without squash (the pull
   request's own signed commits are what the node checks), or sign what lands on the branch.
   This flow is unconfirmed against the deployed repo.
@@ -835,10 +833,8 @@ are `no`.
 cargo build --release -p hlctrl-cli          # produces target/release/hlctrl
 ```
 
-The workspace's `.cargo/config.toml` names the project owner's private cargo registry. The
-workspace crates are path dependencies and the build downloads only from crates.io; it does
-not contact that registry. Do not run `cargo publish`: every member crate is restricted to that
-registry.
+The workspace crates are path dependencies and the build downloads only from crates.io.
+Do not run `cargo publish`: every member crate has `publish = false`.
 
 Point the CLI at your repo and key (add these to your shell profile):
 
@@ -881,7 +877,9 @@ from a generic-package registry you run; see [`../packaging/README.md`](../packa
 
 ### 3.1 Build the image (AGENT)
 
-No public image exists. Build your own:
+CI publishes the image to `ghcr.io/st0nefish/mcp-homelab-ctrl` (see
+[deployment.md](deployment.md) for pulling it, including while the repository is private).
+To build your own instead:
 
 ```bash
 docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" \

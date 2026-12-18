@@ -1618,7 +1618,7 @@ fn a_service_entry_applies_to_its_service_only() {
 
 /// An allowance entry admits its items whatever image the service runs: a
 /// registry tag, another tag of it, a digest reference, a local build, or
-/// no image at all. Nothing in the check reads the image (CLAUDE.md, "Image
+/// no image at all. Nothing in the check reads the image (AGENTS.md, "Image
 /// Tags: The Owner's Policy").
 #[test]
 fn an_allowance_admits_whatever_image_the_service_runs() {

@@ -6,7 +6,7 @@
 //!
 //! # Errors keep their structure
 //!
-//! `CLAUDE.md`'s *Errors Keep Their Structure* rule governs this module: a
+//! `AGENTS.md`'s *Errors Keep Their Structure* rule governs this module: a
 //! typed error is flattened to a string only at the edge that shows it to a
 //! human, and **context is added, not substituted**. Four shapes implement
 //! that here:

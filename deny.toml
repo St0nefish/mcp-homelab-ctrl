@@ -3,7 +3,7 @@
 # checks are not enabled.
 #
 # Every `ignore` entry carries a `reason` and names the issue that clears it
-# (see "Dependencies stay current" in CLAUDE.md).
+# (see "Dependencies stay current" in AGENTS.md).
 
 [graph]
 # The node helper builds for Linux only; the other targets pull platform crates we never ship.

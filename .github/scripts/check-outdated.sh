@@ -3,7 +3,7 @@
 # inherited ones included) that is locked at a version older than the newest stable release
 # on crates.io, majors included. Prints a markdown table and exits 1 when there is one.
 # A crate named in .github/outdated-exceptions.txt is listed separately and does not fail
-# the check (see "Dependencies stay current" in CLAUDE.md).
+# the check (see "Dependencies stay current" in AGENTS.md).
 #
 # This reads Cargo.lock's resolution (`cargo metadata --locked`) and the crates.io sparse
 # index; it installs nothing. cargo-outdated is not used: it skips dependencies declared

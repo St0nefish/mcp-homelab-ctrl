@@ -908,7 +908,7 @@ mod tests {
     }
 
     /// No allowance entry names an image: an entry applies to its services
-    /// whatever image they run (CLAUDE.md, "Image Tags: The Owner's
+    /// whatever image they run (AGENTS.md, "Image Tags: The Owner's
     /// Policy"), so a role that still sends `image` is refused.
     #[test]
     fn an_allowance_image_is_refused() {

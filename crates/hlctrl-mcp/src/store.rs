@@ -68,7 +68,7 @@ const MIGRATIONS: &[&str] = &[
     // 3: the audit rows of each principal in id order, for the per-principal
     // row cap (`audit::prune_rows`; the expression is `audit::OWNER`'s).
     "CREATE INDEX audit_owner ON audit(coalesce(grant_id, principal_kind || ':' || principal), id);",
-    // 4: no compose allowance names an image (CLAUDE.md, "Image Tags: The
+    // 4: no compose allowance names an image (AGENTS.md, "Image Tags: The
     // Owner's Policy"). Each stored rule's `compose.image` is dropped, so the
     // rule applies to its services whatever image they run; a `compose` left
     // with nothing but `services` allowed nothing of its own and is dropped

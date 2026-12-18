@@ -4138,7 +4138,7 @@ mod tests {
 
     // ── Error rendering: the CLI is an edge, and prints the whole chain ──────
     //
-    // `CLAUDE.md`'s *Errors Keep Their Structure* names this renderer and the
+    // `AGENTS.md`'s *Errors Keep Their Structure* names this renderer and the
     // MCP error envelope as the only two places a typed error may become text.
     // `main` returns `anyhow::Result`, so a propagated error is printed via
     // anyhow's `Debug` — the message plus its `Caused by:` chain. These tests

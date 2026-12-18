@@ -764,7 +764,7 @@ fn destroy_err_json(e: DestroyError) -> Value {
 
 /// Map an [`HlError`] to a structured JSON error body matching TOOLS.md.
 ///
-/// **This is one of the two edges** `CLAUDE.md`'s *Errors Keep Their
+/// **This is one of the two edges** `AGENTS.md`'s *Errors Keep Their
 /// Structure* allows a typed error to become text (the other is the CLI
 /// renderer). Everything below this boundary keeps its variant; here the
 /// variant becomes the `error` code an agent branches on, and the message
@@ -17299,7 +17299,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // err_json — the edge where a typed error becomes text
     //
-    // `CLAUDE.md`'s *Errors Keep Their Structure* names this envelope and the
+    // `AGENTS.md`'s *Errors Keep Their Structure* names this envelope and the
     // CLI renderer as the only two places allowed to flatten. These tests pin
     // both halves of that: the `error` code still comes from the *cause*
     // (a node that was never reached is `unreachable`, whatever context the

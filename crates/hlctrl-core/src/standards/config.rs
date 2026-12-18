@@ -222,7 +222,7 @@ struct RawSection {
     #[serde(default)]
     gw_priority_label: Option<String>,
     /// Removed: no rule names the images that may mount the docker socket
-    /// (CLAUDE.md, "Image Tags: The Owner's Policy"). Read only to refuse it
+    /// (AGENTS.md, "Image Tags: The Owner's Policy"). Read only to refuse it
     /// by name.
     #[serde(default)]
     socket_proxy_images: Option<serde_json::Value>,

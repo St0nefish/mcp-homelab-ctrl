@@ -1,4 +1,4 @@
-> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 > **Superseded** by [`two-caller-roles-upgrade.md`](two-caller-roles-upgrade.md): 0.4.0 was never released, and the node-policy allowlists below are retired.
 

@@ -1,5 +1,5 @@
 //! Image reference names. The helper never resolves, records or compares
-//! an image digest (CLAUDE.md, "Image Tags: The Owner's Policy"): a service
+//! an image digest (AGENTS.md, "Image Tags: The Owner's Policy"): a service
 //! runs the image its tag names now. What the judge needs of an image is its
 //! repository, as a name: the definition digest of a baseline service
 //! ([`crate::baseline::record::definition_digest`]) ignores the tag and any

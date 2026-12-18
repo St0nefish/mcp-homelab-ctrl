@@ -1,6 +1,6 @@
 # Two caller roles: admin and tenant
 
-> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 Status: **implemented; open points marked.** Written 2026-11-07 against the master of that day
 (`9863c21`), and brought in line with the code afterwards. The release it was written against
@@ -33,7 +33,7 @@ An audit of all the code (not only #339) confirmed three facts:
   capabilities, volumes or images.
 - **No approval can lift a node-policy refusal.**
 
-The model this record implements is stated in `CLAUDE.md`, "Who This Tool Serves".
+The model this record implements is stated in `AGENTS.md`, "Who This Tool Serves".
 
 ## Roles
 

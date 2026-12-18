@@ -1,6 +1,6 @@
 # Server and controller plan for the two caller roles
 
-> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 This is the point-in-time plan for the controller side of
 [`two-caller-roles.md`](two-caller-roles.md). Callers: the **admin** (OAuth operator
@@ -703,7 +703,7 @@ Also `pub fn new_items(report: &ConfigReport) -> Vec<RenderItem>` (`status == Ne
 - operation-safety §1, §6, §8.5 and §8.6 (default-deny becomes tenant rules plus the floor);
 - DESIGN.md §5.4 and §6.3;
 - file-management-design §5 (Write mechanics: the gate).
-- `CLAUDE.md` "Each helper request carries the caller's role. This is the target design, not yet built…" becomes a statement of fact.
+- `AGENTS.md` "Each helper request carries the caller's role. This is the target design, not yet built…" becomes a statement of fact.
 
 **Risks:**
 
@@ -936,7 +936,7 @@ The CLI's file writes pass `ContentGate::Admin` and do not call `baseline_add`. 
 - **filesystem-privileges.md:** §2.3 (the baseline dir), §4 (`secret.delete`, absolute-path writes behind approval).
 - **`crates/hlctrl-mcp/src/prompts.rs`:** the grant-authoring text (S1).
 - **`main.rs` `SERVER_INSTRUCTIONS`:** the approval sentence.
-- **`CLAUDE.md`:** "Who This Tool Serves" (role on the wire is now built).
+- **`AGENTS.md`:** "Who This Tool Serves" (role on the wire is now built).
 - **node-privileged-helper.md:** §2.2, §4 and §10 for the new ops (the helper commits).
 - **`docs/decisions/two-caller-roles.md`:** the F2, F12 and F13 corrections, and the "Open" links.
 - **New:** `docs/decisions/two-caller-roles-upgrade.md` (S14), replacing `security-review-upgrade-steps.md`.

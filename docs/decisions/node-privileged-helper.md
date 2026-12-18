@@ -172,7 +172,7 @@ The helper trusts:
   files are writable through the file ops, so a tenant can change the content of a service
   its allowance admits items for: change its command, or swap its image for one that abuses
   the admitted capability. Nothing limits either beyond what the allowance itself admits:
-  no image is pinned (CLAUDE.md, "Image Tags: The Owner's Policy").
+  no image is pinned (AGENTS.md, "Image Tags: The Owner's Policy").
 - **`deployer`, `hlctrl-deploy` and homelab-deployer are out of scope.** They have their own
   account, sudo grants, docker group, SSH shell, the mkdir deploy lock and their code paths.
   §15 lists where they touch this design.
@@ -2393,7 +2393,7 @@ service of the rendered config is one when both hold, whatever image it runs:
   `env_file` and `label_file` (no other mount, device, build path, secret or config file).
 
 No image is recognized, matched or pinned: the policy forbids an image-bound rule
-(CLAUDE.md, "Image Tags: The Owner's Policy"), so the socket is contained as its item.
+(AGENTS.md, "Image Tags: The Owner's Policy"), so the socket is contained as its item.
 Its tier comes from the rendered service, under the conventions socket proxies use, read
 the same whatever the image; one that cannot be determined is `write`:
 
@@ -2674,7 +2674,7 @@ load, with an error naming where its content goes.
 | `bind` (`allow`, `classes`, `profiles`, `global_profiles`, `grants`, `write_proxies`) | Nowhere for an admin; a tenant's allowance `binds`, `bind_classes`, `devices`, `socket_proxy` and `secret_mounts` (§10.3), or the server's `shared` set |
 | `compose.grants` | Nowhere for an admin; a tenant's allowance capability fields, `volumes` and `networks` (§10.10) |
 | `compose.networks` | Nowhere for an admin; a tenant's allowance `networks`, or the server's `shared` networks for every grant on the node |
-| `compose.pull_budget_secs` | Nowhere: the helper pulls no image of its own accord and pins none (CLAUDE.md, "Image Tags") |
+| `compose.pull_budget_secs` | Nowhere: the helper pulls no image of its own accord and pins none (AGENTS.md, "Image Tags") |
 
 `meta.policy_get` serves none of them (§11.2).
 
@@ -2765,7 +2765,7 @@ All are admitted for an admin.
 
 **No image rule.** No allowance field names an image, and nothing here reads one: an
 allowance admits its items whatever image the service runs, and no run pulls, pins or
-compares an image (CLAUDE.md, "Image Tags: The Owner's Policy").
+compares an image (AGENTS.md, "Image Tags: The Owner's Policy").
 
 **Residual risk.** The compose file is writable through the file ops, so a tenant can
 change the command, environment or mounts (the mounts are still bind-checked) of a service
@@ -2884,7 +2884,7 @@ own but widens every tenant at once.
   (`capability:privileged`, ...) until the definition is the recorded one again, unless
   the tenant's allowance names the item itself. The tenant never changes the recorded
   digest. The pin is the definition's alone: nothing pulls, inspects
-  or compares the image, so the item holds whatever content the tag names (CLAUDE.md,
+  or compares the image, so the item holds whatever content the tag names (AGENTS.md,
   "Image Tags"). The pin is a tenant protection only: an admin's
   report ignores it (`baseline::admin_baseline`), and an admin's run records the new
   digest.
@@ -3680,7 +3680,7 @@ a request names which, never a path.
   - the env-file parser (§8.1).
 
   `hlctrl-core` re-exports each one at its path (`hlctrl_core::line`,
-  `hlctrl_core::fs::path`, …), so `use` paths and the CLAUDE.md rule
+  `hlctrl_core::fs::path`, …), so `use` paths and the AGENTS.md rule
   (`hlctrl_core::line`) hold.
 - **`hlctrl-core`** depends on `hlctrl-priv` with `default-features = false`. `hlctrl-priv`
   never depends on `hlctrl-core`.

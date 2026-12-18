@@ -36,7 +36,7 @@
 //!   paths both lie in docker's image or container state;
 //! - an allowance entry (one grant rule's, for its services) admits its
 //!   items whatever image the service runs: no rule here reads the image
-//!   (CLAUDE.md, "Image Tags: The Owner's Policy").
+//!   (AGENTS.md, "Image Tags: The Owner's Policy").
 //!
 //! - a trusted project's tenant (the allowance's `trusted`, which only the
 //!   owner sets, in the controller's `server.yaml`) is also admitted a host

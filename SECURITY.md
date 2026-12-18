@@ -6,6 +6,6 @@ repository's Security tab (private vulnerability reporting), not in a public iss
 This project drives root-level operations on hosts you manage (the `hlctrl-priv` node
 helper) and holds SSH keys, API tokens and OAuth state. Please read `docs/DESIGN.md`
 (auth model) and `docs/operation-safety-architecture.md` (the safety floor) before judging
-a finding; the two caller roles (admin and tenant) are described in `CLAUDE.md`.
+a finding; the two caller roles (admin and tenant) are described in `AGENTS.md`.
 
 Supported version: the latest release.

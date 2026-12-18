@@ -1,6 +1,6 @@
 //! Parsers of `btrfs` command output (§11.7).
 //!
-//! The rules (CLAUDE.md, "Whitespace Belongs To The Data"):
+//! The rules (AGENTS.md, "Whitespace Belongs To The Data"):
 //!
 //! - The output is split into rows once, by [`rows`], which removes exactly
 //!   one line ending per row ([`crate::line`]). A parse function receives a

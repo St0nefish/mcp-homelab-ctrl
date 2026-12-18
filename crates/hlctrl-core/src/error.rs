@@ -851,7 +851,7 @@ pub fn with_context(context: &str, e: HlError) -> HlError {
 /// Map an [`HlError`] to the structured JSON error body of TOOLS.md:
 /// `{"error": "<code>", "message": ..., <the variant's own fields>}`.
 ///
-/// **This is the edge** `CLAUDE.md`'s *Errors Keep Their Structure* allows a
+/// **This is the edge** `AGENTS.md`'s *Errors Keep Their Structure* allows a
 /// typed error to become text: the MCP envelope and the compose engine's
 /// `RunEvent` stream both render through it. Everything below it keeps its
 /// variant; here the variant becomes the `error` code an agent branches on,
