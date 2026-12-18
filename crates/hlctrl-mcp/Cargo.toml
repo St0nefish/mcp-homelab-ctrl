@@ -2,9 +2,9 @@
 name        = "hlctrl-mcp"
 version.workspace = true
 edition.workspace = true
-description = "MCP server for homelab-ctrl: exposes homelab operations as Model Context Protocol tools"
+description = "MCP server for mcp-homelab-ctrl: exposes homelab operations as Model Context Protocol tools"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [[bin]]
 name = "hlctrl-mcp"

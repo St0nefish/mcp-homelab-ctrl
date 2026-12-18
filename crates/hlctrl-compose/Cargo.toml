@@ -2,9 +2,9 @@
 name        = "hlctrl-compose"
 version.workspace = true
 edition.workspace = true
-description = "Dependency-aware parallel docker-compose scheduler for homelab-ctrl"
+description = "Dependency-aware parallel docker-compose scheduler for mcp-homelab-ctrl"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [dependencies]
 hlctrl-core = { workspace = true }

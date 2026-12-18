@@ -16,19 +16,19 @@ members = [
 version = "1.0.10"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-# CI publishes nothing unless this names the repository it runs in (.gitea/scripts/crate-meta.sh).
+# CI publishes nothing unless this names the repository it runs in (.github/scripts/crate-meta.sh).
 repository = "https://github.com/St0nefish/mcp-homelab-ctrl"
 
 [workspace.dependencies]
-# Internal crates. `version` + `registry` are required for `cargo publish`; keep the
+# Internal crates. `version` is required for `cargo publish`; keep the
 # version equal to [workspace.package] version.
 # hlctrl-priv's default features build the node helper; dependents take the
 # protocol library only.
-hlctrl-priv         = { path = "crates/hlctrl-priv",    version = "1.0.10", registry = "gitea", default-features = false }
-hlctrl-core         = { path = "crates/hlctrl-core",    version = "1.0.10", registry = "gitea" }
-hlctrl-validate     = { path = "crates/hlctrl-validate", version = "1.0.10", registry = "gitea" }
-hlctrl-compose      = { path = "crates/hlctrl-compose", version = "1.0.10", registry = "gitea" }
-hlctrl-tui          = { path = "crates/hlctrl-tui",     version = "1.0.10", registry = "gitea" }
+hlctrl-priv         = { path = "crates/hlctrl-priv",    version = "1.0.10", default-features = false }
+hlctrl-core         = { path = "crates/hlctrl-core",    version = "1.0.10" }
+hlctrl-validate     = { path = "crates/hlctrl-validate", version = "1.0.10" }
+hlctrl-compose      = { path = "crates/hlctrl-compose", version = "1.0.10" }
+hlctrl-tui          = { path = "crates/hlctrl-tui",     version = "1.0.10" }
 hlctrl-test-harness = { path = "crates/hlctrl-test-harness" }
 
 tokio        = { version = "1",    features = ["full"] }

@@ -2,9 +2,9 @@
 name        = "hlctrl-core"
 version.workspace = true
 edition.workspace = true
-description = "Shared homelab-ctrl library: SSH transport, the hlctrl-priv helper client, inventory, service discovery, changelog, config"
+description = "Shared mcp-homelab-ctrl library: SSH transport, the hlctrl-priv helper client, inventory, service discovery, changelog, config"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [features]
 # `priv_client::testing`: an in-process node helper for other crates' tests.

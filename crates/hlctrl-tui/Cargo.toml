@@ -2,9 +2,9 @@
 name        = "hlctrl-tui"
 version.workspace = true
 edition.workspace = true
-description = "Terminal UI for homelab-ctrl: real-time deploy and service status dashboard"
+description = "Terminal UI for mcp-homelab-ctrl: real-time deploy and service status dashboard"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [dependencies]
 hlctrl-compose = { workspace = true }

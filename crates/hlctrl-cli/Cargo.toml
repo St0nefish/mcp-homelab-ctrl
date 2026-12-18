@@ -2,9 +2,9 @@
 name        = "hlctrl-cli"
 version.workspace = true
 edition.workspace = true
-description = "homelab-ctrl CLI: unified command-line interface for homelab service management"
+description = "mcp-homelab-ctrl CLI: unified command-line interface for homelab service management"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [[bin]]
 name = "hlctrl"

@@ -2,9 +2,9 @@
 name        = "hlctrl-validate"
 version.workspace = true
 edition.workspace = true
-description = "File-format syntax checks for homelab-ctrl's file tools (the only crate that parses TOML)"
+description = "File-format syntax checks for mcp-homelab-ctrl's file tools (the only crate that parses TOML)"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [dependencies]
 serde_json    = { workspace = true }

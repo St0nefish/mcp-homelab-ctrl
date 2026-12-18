@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 description = "hlctrl-priv: the root-run node helper, and the protocol library its controller-side client shares"
 license.workspace = true
-publish     = ["gitea"]
+publish     = false
 
 [features]
 # `server` builds the helper itself (the bin). Dependents take the protocol
