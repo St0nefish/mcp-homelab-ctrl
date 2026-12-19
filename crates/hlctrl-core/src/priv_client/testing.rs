@@ -47,7 +47,7 @@ use hlctrl_priv::server::{
 };
 use serde_json::Value;
 
-use super::{ConnectFn, PrivClient, PrivTransport};
+use super::{ChannelEnd, HelperConn, PrivClient, PrivTransport};
 use crate::error::SshError;
 use crate::remote_cmd::RemoteCmd;
 use crate::ssh::{SshLine, SshOutput, SshRunner};
@@ -887,26 +887,12 @@ impl FakeHelper {
                     let host = host.to_string();
                     let lost = this.clone();
                     let node = host.clone();
-                    let transport = Arc::new(ConnectFn::new(move || {
-                        if this
-                            .inner
-                            .connect_fails
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            return Err(std::io::Error::from(
-                                std::io::ErrorKind::ConnectionRefused,
-                            ));
-                        }
-                        let (client, srv) = StdUnixStream::pair()?;
-                        let server = this.server(&host);
-                        std::thread::spawn(move || {
-                            if let Ok(write) = srv.try_clone() {
-                                server.serve(srv, write);
-                            }
-                        });
-                        client.set_nonblocking(true)?;
-                        tokio::net::UnixStream::from_std(client)
-                    }));
+                    let transport = Arc::new(Served {
+                        fake: this,
+                        host,
+                        hello: Arc::new(super::HelloCell::new()),
+                        policy: Arc::new(super::PolicyCell::new()),
+                    });
                     Arc::new(Lossy {
                         inner: transport,
                         fake: lost,
@@ -978,6 +964,82 @@ impl FakeHelper {
             Some(v) => server.with_helper_version(v),
             None => server,
         }
+    }
+}
+
+/// The transport of a [`FakeHelper`]: each connection is a thread running the
+/// real server loop over a socket pair.
+///
+/// On a node every connection is its own helper process (`Accept=yes`), so its
+/// lock session ends with the process, before anything the client does next
+/// can reach a lock. Here every connection shares one in-process `Locker`, and
+/// a session guard is dropped by the server thread only once it has read the
+/// client's hang-up, which the client does not wait for: the next step of a
+/// test then saw the previous step's keys still held, an `order` or `mode`
+/// violation (or a lost fd) that depends on thread scheduling. A connection's
+/// [`ChannelEnd`] therefore waits for its server thread to finish when the
+/// client drops the connection, so a closed session has released its keys by
+/// the time the client moves on.
+struct Served {
+    fake: FakeHelper,
+    host: String,
+    hello: Arc<super::HelloCell>,
+    policy: Arc<super::PolicyCell>,
+}
+
+/// Longest [`Served`] waits for a server thread after its client dropped the
+/// connection; a bound only so a half-dropped connection cannot hang a test.
+const SERVER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A connection's server thread, joined (bounded) when the client drops it.
+struct ServerThread(std::sync::mpsc::Receiver<()>);
+
+#[async_trait::async_trait]
+impl ChannelEnd for ServerThread {
+    async fn exit_code(&mut self) -> Option<i32> {
+        None
+    }
+}
+
+impl Drop for ServerThread {
+    fn drop(&mut self) {
+        // `Ok` when the thread said it finished, `Disconnected` when it ended
+        // having dropped the sender; only a timeout means it is still serving.
+        let _ = self.0.recv_timeout(SERVER_EXIT_WAIT);
+    }
+}
+
+#[async_trait::async_trait]
+impl PrivTransport for Served {
+    async fn connect(&self) -> Result<HelperConn, crate::error::HlError> {
+        if self
+            .fake
+            .inner
+            .connect_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+        }
+        let (client, srv) = StdUnixStream::pair()?;
+        let server = self.fake.server(&self.host);
+        let (done, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(write) = srv.try_clone() {
+                server.serve(srv, write);
+            }
+            let _ = done.send(());
+        });
+        client.set_nonblocking(true)?;
+        let stream = tokio::net::UnixStream::from_std(client)?;
+        Ok(HelperConn::from(stream).with_end(Box::new(ServerThread(exited))))
+    }
+
+    async fn hello_cache(&self) -> Result<Arc<super::HelloCell>, crate::error::HlError> {
+        Ok(self.hello.clone())
+    }
+
+    async fn policy_cache(&self) -> Result<Arc<super::PolicyCell>, crate::error::HlError> {
+        Ok(self.policy.clone())
     }
 }
 
@@ -1965,6 +2027,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, crate::HlError::Denied { .. }), "{err:?}");
+    }
+
+    /// A session that has been closed has released its keys by the time the
+    /// client moves on, as when each connection is its own helper process: the
+    /// next session, on a key that sorts *before* the old one, is not an
+    /// `order` violation against a key the old connection is still tearing
+    /// down. The connection's server thread is joined when the client drops it.
+    #[tokio::test]
+    async fn a_closed_session_has_released_its_keys_before_the_next_opens() {
+        use hlctrl_priv::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
+        let Some(fx) = crate::files::testing::fixture(|_| {}) else {
+            return;
+        };
+        let c = fx.helper().client("box4");
+        let key = |name: &str| LockKey {
+            kind: LockKind::Project,
+            name: name.into(),
+            mode: LockMode::Ex,
+        };
+        let holder = || Holder {
+            tool: HolderTool::Cli,
+            op: "test".into(),
+            reason: None,
+        };
+        for i in 0..300 {
+            // "media" sorts after "films": a stale "media" key would refuse "films".
+            let a = c.session(vec![key("media")], 0, holder()).await.unwrap();
+            drop(a);
+            let b = c
+                .session(vec![key("films")], 0, holder())
+                .await
+                .unwrap_or_else(|e| panic!("round {i}: {e:?}"));
+            drop(b);
+        }
     }
 
     #[tokio::test]
