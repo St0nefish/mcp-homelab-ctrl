@@ -12,7 +12,11 @@ name: CI fast
 #            a code path changed — a docs-only or version-only PR still gets `ci-fast`
 #   ci-fast  the required check; never skipped, every needed job named explicitly
 #
-# Runs the PR's own copy of this file, on the self-hosted runners.
+# Runs the PR's own copy of this file. The fast tier runs on the self-hosted runners only for
+# a PR the owner opened from this repository; any other PR (a fork's, a bot's) runs on
+# GitHub-hosted runners, so unreviewed code never reaches the LAN. A fork can edit this guard
+# in its own copy, so the repository's "Require approval for fork pull request workflows"
+# setting is the real control and this is defence in depth.
 
 on:
   pull_request:
@@ -28,7 +32,7 @@ permissions:
 
 jobs:
   changes:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -49,7 +53,7 @@ jobs:
           echo "code=${code}" | tee -a "$GITHUB_OUTPUT"
 
   lint:
-    runs-on: self-hosted
+    runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -98,7 +102,7 @@ jobs:
   flake:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
-    runs-on: self-hosted
+    runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -118,13 +122,14 @@ jobs:
       packages: read
     uses: ./.github/workflows/checks.yml
     with:
+      runner: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
       fast: true
       slow: false
 
   ci-fast:
     needs: [changes, lint, flake, checks]
     if: always()
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every job to have passed

@@ -421,9 +421,9 @@ jobs:
     permissions:
       contents: read
     env:
-      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
-      VM_HOST_USER: ${{ vars.VM_HOST_USER }}
-      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+      VM_HOST_ADDR: ${{ secrets.VM_HOST_ADDR }}
+      VM_HOST_USER: ${{ secrets.VM_HOST_USER }}
+      VM_IMAGE_DIR: ${{ secrets.VM_IMAGE_DIR }}
       # Repo-unique prefix: other projects may build their base images into the same dir.
       VM_BASE_IMAGE_NAME: base-ubuntu-zfs-ctrl
     steps:
@@ -451,7 +451,7 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         env:
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
-          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
+          VM_HOST_KNOWN_HOSTS: ${{ secrets.VM_HOST_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           dir=$(mktemp -d "${RUNNER_TEMP}/vm-host-ssh.XXXXXX")
