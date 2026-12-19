@@ -620,6 +620,7 @@ context, source }`, §12.2). It never re-stringifies it.
   Adding an op or an optional param does not bump it. A breaking change to framing or to an
   existing op's shape does. A helper advertises only its own protocol (`min` = `max` =
   `PROTOCOL`), so a client and a helper built on either side of a bump warn about each other.
+
 - **The bump is checked.** `crates/hlctrl-priv/proto-schema.json` is a committed snapshot of
   the wire shape, stamped with `PROTOCOL`: the framing (the `jsonrpc` version, the line and
   stream limits, the `stream.*` notification params), the error object, and every op of
@@ -641,7 +642,9 @@ context, source }`, §12.2). It never re-stringifies it.
   `UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot`.
   The schema is the serde shape only: a newtype's validation (the `try_from` it decodes
   through) is not in it, so tightening one is not detected.
+
 - `helper_version` is the workspace version the helper was built from.
+
 - **`op_digests`** maps every op in `ops` to two digests: SHA-256 (lowercase hex) of the
   canonical JSON (object keys sorted, no whitespace) of that op's `params` schema and, separately,
   of its `result` schema, as `proto-schema.json` holds them. Each build embeds the snapshot it was
@@ -650,16 +653,20 @@ context, source }`, §12.2). It never re-stringifies it.
   optional on the wire (`#[serde(default)]`): a hello without it reads as an empty map.
   Nothing about compatibility is maintained by hand beyond `PROTOCOL`; it is derived from the
   schemas.
+
 - Compatibility is whether the helper decodes what the client sends and sends what the
   client decodes, not whether both are the same build. `skew` (`hlctrl_priv::proto::version`)
   compares the hello with the client's own catalogue and digests and reports, per
   `VersionSkew` variant:
   - `Protocol` — the client's protocol is outside `[min, max]`. Warned about.
+
   - `MissingOps` — `ops` lacks ops of the client's catalogue (`Method::ALL`), named. Warned
     about; a call to one fails with the helper's typed `unsupported_operation` (`-32601`). An
     op the helper lists that the client does not know is not an incompatibility.
+
   - `NoDigests` — the hello carries no `op_digests`. Warned about; no op's schemas can be
     compared, and calls proceed unchecked.
+
   - `SchemaMismatch` — ops both sides serve whose digests differ, each an `OpSchemaMismatch
     { op, params, result, refused }`. Only those ops are affected; an op whose digests match is
     called as usual. An op is **refused** when:
@@ -677,12 +684,14 @@ context, source }`, §12.2). It never re-stringifies it.
     as differing in both. `meta.hello` is never refused. `Method::is_mutating` is an
     exhaustive match over the catalogue, so a new op cannot be added without classifying it;
     `lock.session` is read-only there, since its locks end with its connection.
+
 - **A refused op is refused by the client, before anything is sent.** `PrivClient::call`,
   `call_streaming` and `session` check the op against the pooled session's cached hello
   first, and every call inside a `PrivSession` against the hello that session is bound to
   (below). A refused op fails with
   `HlError::HelperSchemaMismatch { node, op, helper_version, client_version, params, result }`
   (MCP code `helper_schema_mismatch`). The session stays usable after a refusal.
+
 - **The cached hello is replaced, not only filled** (`HelloCell`), so a helper binary
   replaced under a live pooled session is picked up without a reconnect:
   - every `PrivClient::policy` fetches `meta.hello` and stores it;
@@ -698,6 +707,7 @@ context, source }`, §12.2). It never re-stringifies it.
 
   An incompatibility is logged as a warning when a hello that differs from the cached one is
   stored, not on every re-fetch.
+
 - **A session is bound to the hello current when it opens.** Its connection is served by the
   helper process started for that connection (§3.5), so a binary replaced mid-session does not
   serve it, and a hello fetched later may describe a binary the session never reaches.
@@ -709,9 +719,11 @@ context, source }`, §12.2). It never re-stringifies it.
   not always get under `max_channels_per_host`). An op refused inside a session stays refused
   for that session's life; a session opened after the helper is fixed is checked against the
   fixed helper's hello.
+
 - **A `helper_version` different from the client's is informational.** It is logged at
   debug, never as a warning; `hlctrl privileges --check` shows both versions and does not
   warn about it.
+
 - **Version skew is reconciled by the server.** At startup, after the policy reconcile,
   `hlctrl-mcp` (`Propagator::update_helpers`, `crates/hlctrl-mcp/src/propagate.rs`) compares
   each helper node's `helper_version` with its own build version
@@ -730,6 +742,7 @@ context, source }`, §12.2). It never re-stringifies it.
   started; a node whose config does not yet pin the target release fails fast with
   `command_failed`, reason `not_upgraded` (§11.2). A helper with no `helper.update` in
   `ops` is updated with `packaging/ansible/update-binary.sh` (§13.2).
+
 - The client caches `hello` per node for the life of the pooled session and fetches it
   before the first call that needs the check (`PrivClient::policy` fills the cache from the
   `meta.hello` it makes anyway). Every incompatibility is logged as a warning when the hello
@@ -755,8 +768,10 @@ shape see an op schema mismatch.
   path against the path policy judges it as its role: an admin's read or
   mutation needs no `fs.allow_paths` entry, a tenant's does (the closed fallthrough), and
   `fs.block_paths` and the floor bind both.
+
 - **A missing role fails closed.** The member is required, so a request without it is
   `schema` with `field = "role"`, and nothing runs.
+
 - **Wire shape.** Externally tagged (`proto::role::Role`), like `ComposeVerb::Kill`:
 
   ```json
@@ -790,6 +805,7 @@ shape see an op schema mismatch.
     validated newtype: no wildcard (`*`, `?`, `[`), no NUL or control character, bounded
     length; every list (`entries` and each entry's `services` included) holds at most 256 entries. Nothing is
     sanitized.
+
 - **Who sets it.** The controller asserts the role and the helper trusts it: whoever holds
   the controller's SSH key is already root-equivalent on the node. The `hlctrl` CLI is always
   `admin`. `hlctrl-mcp` maps an operator principal to `admin` (an OAuth operator session, and
@@ -804,6 +820,7 @@ shape see an op schema mismatch.
   concerns no project (a dataset, a node) carries a tenant with no allowance.
   `hlctrl_core::caller::CallerRole` carries that choice from each edge to
   every request; there is no default.
+
 - **What the helper does with it.** Each handler converts the role once
   (`ops::caller::Caller`). What differs per role, all compiled in (node policy has no
   per-role section):
@@ -1190,6 +1207,7 @@ Gaps the method ban cannot see are closed separately:
 | `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
+
 - **Choosing a candidate.** Programs are resolved once per process (`exec::Programs::probe`).
   The first candidate that passes is used:
   - it is opened `O_PATH`, following symlinks (the NixOS candidates are symlink chains into
@@ -1215,11 +1233,13 @@ Gaps the method ban cannot see are closed separately:
     `unavailable` with `data.feature` (`zfs` for `zfs` and `zpool`, `btrfs`, `docker`) and
     `data.program`. `meta.hello` reports `zfs` when both `zfs` and `zpool` resolved,
     `btrfs` and `docker` likewise; `nfsd_unlock` is not a program.
+
 - **Child environment.** Cleared, then exactly: `PATH` (on `debian`,
   `/usr/sbin:/usr/bin:/sbin:/bin`; on `nixos`, `/run/current-system/sw/bin`),
   `LANG=C.UTF-8`, `HOME=/root`, and for `docker` `DOCKER_CONFIG=/root/.docker`. An op may add
   a variable from a closed list (`exec::EnvExtra`: `DOCKER_CLI_HINTS=false`). `zfs share`
   runs `exportfs` itself, through `PATH`.
+
 - **The compose plugin.** `docker compose` is the docker CLI's plugin. With the environment
   cleared and `DOCKER_CONFIG` fixed to `/root/.docker`, the CLI's plugin search is:
   - `$DOCKER_CONFIG/cli-plugins`;
@@ -1245,6 +1265,7 @@ Gaps the method ban cannot see are closed separately:
 
   Any failure makes `docker` unavailable with `ResolveError::Plugins` and the path and
   reason. `DOCKER_HOST` and `DOCKER_CONTEXT` are never set.
+
 - **Argv.** Built by `exec::Cmd` from two sources only: static `&'static str` fragments, and
   typed values (`DatasetName`, `ProjectName`, `ServiceName`, `LockName`, unsigned integers,
   and each later op's own newtypes) that become exactly one element each through a sealed
@@ -1253,21 +1274,26 @@ Gaps the method ban cannot see are closed separately:
   refused (`schema`) unless it follows a `--` the builder emitted. Every caller-derived
   operand follows `--`, where the program honours it. An op may mark an element sensitive:
   it is `<redacted>` in every argv summary and error, and masked in stderr excerpts.
+
 - **Fds.** A path is passed as `/proc/self/fd/N` (or `/proc/self/fd/N/<name>` for a new
   entry directly inside a resolved directory, `<name>` one path component). Between fork and
   exec the child marks every fd above 2 close-on-exec (`close_range(3, ~0,
   CLOSE_RANGE_CLOEXEC)`; a failure fails the spawn), then clears `FD_CLOEXEC` on exactly the
   fds its argv names plus the program's own `O_PATH` fd. Lock fds, the socket and every
   other resolved fd therefore never reach a child.
+
 - **Static fragments stay static.** `Cmd::lit` takes `&'static str`, so only code writes a
   fragment. `Box::leak`, `String::leak` and `Vec::leak` are on the clippy ban list, and a
   source test (`fsops::fixed::tests::no_runtime_string_is_made_static`) refuses any
   `OnceLock`, `LazyLock` or `OnceCell` of a `String`.
+
 - **Captured output.** A capture's stdout is reachable only as bytes for the op to parse
   (`Captured::stdout_bytes`). Its stderr is kept only as the masked, bounded excerpt
   (`Captured::stderr`, the last 8 KiB); the raw stderr is dropped.
+
 - **Stdin** is `/dev/null`, except for an interactive child (`docker.exec` with `stdin`),
   whose stdin is a pipe fed from stream 0.
+
 - **cwd** is `/`. Compose is the exception: it runs with the resolved project directory as
   its cwd (`fchdir` between fork and exec), with `--project-directory .` and `-f <name>`
   relative to it. Compose resolves both with Go's `os.Getwd`, which asks the kernel (`PWD`
@@ -1275,15 +1301,18 @@ Gaps the method ban cannot see are closed separately:
   bind sources are real host paths. A `/proc/self/fd/N` project directory or file would
   instead be recorded verbatim in the labels (breaking discovery, §10.1) and reach dockerd,
   where it names dockerd's own fd.
+
 - **Process group and termination.** Every child leads a new process group. On a timeout,
   an output cap, or the peer going away, the helper sends `SIGTERM` to the group, waits up
   to 10 s for the child, then sends `SIGKILL` to the group and reaps the child. After a
   child exits, its pipes are drained for at most 2 s; a group member still holding one is
   then killed. No run returns before its child is reaped.
+
 - **Run modes.** Capture (bounded stdout and stderr, under a timeout, 120 s by default);
   stream out (stdout on stream 1, stderr on stream 2, raw chunks as they arrive, optional
   timeout; with `RunOptions::stderr_lines`, stderr is instead sent line by line through a
   filter, lines cut at 8 KiB, as `compose.run` does for §11.10's redaction); interactive (stream out, plus stream 0 piped live to stdin, §4.3).
+
 - **Spawning is confined.** `Command::new`, `CommandExt::pre_exec` and
   `CommandExt::process_group` are on the crate's clippy ban list, allowed only in
   `exec/spawn.rs`; a unit test (`fsops::fixed::tests::processes_are_spawned_only_in_exec`)
@@ -1555,12 +1584,14 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
     one is left untouched.
   - Defaults for a new file: mode 0400, or 0600 for `*.env`; ids from `secrets/` (§7.3).
   - Edits are in place (§7.6).
+
 - **`secret.env_keys`** returns the key names an `*.env` secret assigns, in file order. Values
   never leave the helper. The file must parse whole under the env grammar: outside a
   multi-line quoted value, every line is blank, a `#` comment, or `[export ]KEY=value`.
   Any other line (a PEM boundary, an htpasswd entry, `KEY: value`) is `invalid_input`
   naming the line number, and no key list is returned — a partial list from a non-env file
   would be the file's lines renamed.
+
 - **`secret.env_set`** splices one key on the node. The key is an `EnvKey`, and the value is
   streamed in (at most 64 KiB) under the project lock.
   - The file is read, `locate_env_key` finds the slot, and `splice_env_value` produces the new
@@ -1575,6 +1606,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   - A create that loses the race on the file name is `conflict`, reason `exists`: unlike
     `secret.set`, this op never computes or discloses a hash.
   - Result: `{created, replaced, before, after}`.
+
 - **`secret.generate`** writes a value the helper draws: `bytes` (`SecretBytes`, 16..=64,
   default 32) random bytes from `getrandom`, as lowercase hex or unpadded base64url
   (`SecretAlphabet`), to the whole secret `name` or, with `key`, to that one key of the env
@@ -1584,6 +1616,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   the key, is `conflict`, reason `exists`, unless `replace`, in which case it is written in
   place (§7.6) or spliced as by `secret.env_set`. No hash is computed for the caller.
   Result: `{created, replaced, before, after}`.
+
 - **`secret.copy`** copies a value between two secrets of the node: `from` and `to` are
   each `{project, name, key?}` (the same pairing rule), of the same shape (both whole
   files, or both env keys; otherwise `schema`), and not the same secret. Both projects
@@ -1594,6 +1627,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refuses any other form (`invalid_input`, naming the key and line). A missing source
   file or key is `not_found`. The destination is written as by `secret.generate`. Result:
   `{created, replaced, before, after}`: stats only, never a value or a digest.
+
 - **`secret.list`** lists `<project dir>/secrets` directly (not its subdirectories): per
   entry its stat, a kind (`env` for a regular file whose name ends `.env`, `private_key`
   for any other regular file holding a PEM private-key block or named as a key file
@@ -1602,6 +1636,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   less one trailing line ending; for an env file each assignment's key and value length,
   `env::env_value_lens`). A tenant is confined to its projects. No content or digest
   leaves.
+
 - **`secret.delete`** removes the whole secret `name`, or with `key` that key's line of the
   env file `name`, under the project lock. The target is opened without following a link
   and must be a regular file with one link; under the lock its name must still be that
@@ -1609,6 +1644,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refusing a file the env grammar does not parse, a repeated key or a multi-line value
   (`invalid_input`), and a key the file does not set (`not_found`). The `pre-` snapshot is
   the controller's, in the same lock session. Result: `{before, after}`.
+
 - **`secret.scrub`** takes lines the controller read elsewhere (Loki history, which no
   helper op returns) and gives them back with every value of the node's secret set
   replaced by `<redacted>` (§8.2), so the values never leave the node. The set is chosen by
@@ -1916,6 +1952,7 @@ shape is a `locked` error's `holders`, for the key that was busy. It is exposed 
 
   The `op://` value is resolved **before** the session opens, and the CAS covers the gap. This
   keeps the lock from being held across a 1Password round trip.
+
 - **`homelab_file_attrs`** calls `file.attrs`, which takes EX `project` itself.
 
 ## 10. Docker and compose
@@ -1951,6 +1988,7 @@ verbatim.
     `data.reason: no_compose_file`, and the controller's bulk listing
     (`discover_on_node`) leaves it out. When two directories claim one project name and only
     one holds compose files, `compose.locate` resolves to that one;
+
   - **`.hlctrl.yaml` search:** a directory below a top-level directory is a project when it
     holds one of `COMPOSE_FILENAMES` (its `ProjectName` as above), and only inside what a
     `.hlctrl.yaml` search reaches. The file (`compose::hlctrl`) is read in every top-level
@@ -1988,6 +2026,7 @@ verbatim.
     tools, so it never holds a setting that widens what the helper may do (roots, allowed
     paths and floors stay in the policy, and a tenant's allowance in its grant), and what it exposes is judged by the same
     floors and bind checks;
+
   - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
     and `…project.working_dir` names a directory beneath a projects root, at any depth.
 
@@ -2018,9 +2057,11 @@ verbatim.
   any check names no project. The helper then uses **its own** directory fd and file list, never the label's
   strings. When `docker` is absent the enumeration is the probes alone; when `docker ps`
   fails, a name the probes do not find reports that failure rather than `not_found`.
+
 - **The project lock key** of a compose op is the name of the project's top-level directory
   (§9.2), the same key a path mutation under that directory takes. Projects nested below one
   top-level directory share it.
+
 - **Compose files.** When a container's `config_files` label lists files, all of them are
   used, in label order. Each must lie inside the project directory, end in `.yml` or
   `.yaml`, be a regular file reached without a symlink, and not be `.env`-named, as the controller's
@@ -2030,11 +2071,13 @@ verbatim.
   `compose.override.yml` (else `.yaml`) for a `compose.*` file, `docker-compose.override.yml`
   (else `.yaml`) for a `docker-compose.*` one. The override is a `-f` file like any other:
   pre-checked, and covered by the project-file floor.
+
 - **Containers.** A `ContainerRef` (`[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 128 bytes) is
   resolved against `docker ps -a --no-trunc` output: an exact container name first, then, for
   12 to 64 lowercase hex characters, a unique id prefix. A prefix matching several containers,
   or a name and a prefix naming different ones, is `conflict` (reason `ambiguous`). Docker
   receives only the full 64-hex ID found there.
+
 - **Services.** A `ServiceName` given to `compose.run` is resolved against the project's
   services with every profile enabled: `docker compose … config --profiles`, then
   `docker compose … --profile <p>… config --format json` with each profile it listed. An
@@ -2274,16 +2317,19 @@ a later Strict one.
 0. **Container refs.** A `volumes_from` entry `container:<name>` is `container_ref`: it
    gives the service every mount of a container outside the project, which nothing here
    can judge. No allowance field admits it.
+
 1. **Floor paths.** A path matching `docker_system` or `run_secrets` (§8;
    `proto::docker_ops::is_bind_floor` names the two) is `floor:<rule id>`. A path with a
    `.zfs` or `.snapshots` component has no bind rule of its own: a snapshot is read-only,
    so the source is judged like any other (the snapshot floor of the path guard, §8, still
    refuses the file ops' writes there).
+
 2. **The project directory** (§8). A `volume_bind`, `volume_driver_opts`,
    `volume_existing` or `device` equal to the project directory or an ancestor of it is
    `floor:project_dir`; a **writable** one equal to a `-f` file or the project's `.env` is
    `floor:project_file`. A read-only mount of one cannot change the next render, and is
    the project's own.
+
 3. **Secrets and other projects** (§8). Under each `projects: true` root, for every kind:
    - a path inside a `secrets` directory (any case) at any depth below `<root>/<dir>`, for
      any `<dir>`, is in scope for
@@ -2317,9 +2363,11 @@ a later Strict one.
    File names are not judged: a bound directory holding `acme.json` or `*.key` is decided by
    the rules below, as is a path beneath another project's directory and outside its
    `secrets/`.
+
 4. **Build context of the project directory.** A `build_context` or `additional_context`
    equal to the project directory is `floor:secret_dir` when the project has a `secrets`
    entry. `.dockerignore` is not consulted. No allowance field admits it.
+
 5. **Compose-read files.** An `include` or `extends` path not strictly inside the project
    directory is `outside_project` (no allowance field admits it): the helper reads those
    files to find what they name, and reads only beneath the project directory. An
@@ -2327,6 +2375,7 @@ a later Strict one.
    `env_file`, `include_env_file`, `label_file`, `include`, `extends`, `compose_file` or
    `dotenv` reached through any symlink is `symlink`; an existing `compose_file` or
    `dotenv` that is not a regular file is `not_regular_file`.
+
 6. **Scope.** In scope:
    `project_local`, strictly beneath the project directory (a kind other than the mount
    kinds may also be the directory itself).
@@ -2336,6 +2385,7 @@ a later Strict one.
    is the item `socket_proxy` with its tier, elevated at either tier:
    `socket_proxy_not_allowed` for `read`, `socket_proxy_write_not_allowed` for `write`.
    Any other path is `not_allowed`.
+
 7. **Tenant allowance.** For a tenant the decider admits an out-of-scope path by the
    allowance:
    - `binds`: an entry `{source, mode}` covers the source and everything beneath it, as
@@ -2356,6 +2406,7 @@ a later Strict one.
    `outside_project`. A writable `floor:project_file` and
    `writable_contains_compose_file` are lifted by nothing: the wide trail carries the
    compose-file half of rule 8 too.
+
 8. **Across paths.** A path rules 0 to 7 admit is still refused (to a tenant) when it is a
    writable mount (`volume_bind`, `volume_driver_opts`, `volume_existing` without `:ro`)
    whose lexical or real path is or contains a file compose reads (a `-f` file, `.env`,
@@ -3526,20 +3577,24 @@ a node.
      `file.attrs`, and only those that differ from the file's current ones; an edit never
      changes ownership through `file.write`.
    - On a redacted file, a `stale_read` reports `actual: "changed"`, never a hash.
+
 2. **Secret set** follows the same pattern (§9.6). `secret.set`'s `stale_read.actual` is used
    only by the controller's one CAS retry and reaches the caller as `"withheld"`.
+
 3. **Remove or rename** uses the edit sequence with `file.remove` or `file.rename` in place of
    the write. A rename onto a name a write validates — one of the project's compose files, a
    compose file name, or an env file name (`.env`, `.env.*`, `*.env`) — is refused by the
    controller before the session (`denied`, `rule: validated_name`): its content would skip
    `compose.config` and the format check. A rename of one of the project's compose files away
    proceeds and is reported (`warnings: [{warning: compose_file_removed, file}]`).
+
 4. **Compose op:** one `compose.run` per target. The op takes `P` itself, and the scheduler's
    concurrency limits are unchanged. Because the lock is taken inside the op, the
    scheduler emits a target's `Started` before it can learn the project is locked; a
    `locked` answer then completes the target as lock-busy. Any other failure before compose
    produced an exit status is the target's lock-failure outcome (MCP
    `lock_acquire_failed`).
+
 5. **Dataset destroy** (`ZfsManager::destroy_dataset`, `crates/hlctrl-core/src/fs/destroy.rs`):
    1. `lock.session` on exactly the keys `zfs.destroy_keys{dataset: root}` returns (P EX for
       the projects on the subtree; D(root) and each descendant EX; ancestors SH).
@@ -3674,6 +3729,7 @@ a request names which, never a path.
     params and result struct per op, `HelperError` and its kinds, stream framing), and the
     dependency-light primitives both sides need.
   - Feature `server` (on for the bin): the server loop, policy, resolver, ops.
+
 - **Shared primitives** live in the lib so that each has exactly one definition:
   - `line`, `DatasetName` and the other `fs::path` newtypes;
   - the guard pattern grammar;
@@ -3682,8 +3738,10 @@ a request names which, never a path.
   `hlctrl-core` re-exports each one at its path (`hlctrl_core::line`,
   `hlctrl_core::fs::path`, …), so `use` paths and the AGENTS.md rule
   (`hlctrl_core::line`) hold.
+
 - **`hlctrl-core`** depends on `hlctrl-priv` with `default-features = false`. `hlctrl-priv`
   never depends on `hlctrl-core`.
+
 - **Images.** The Dockerfiles' explicit `COPY` lists include `crates/hlctrl-priv`.
 
 ### 12.2 The client: `hlctrl_core::priv_client`
@@ -3942,6 +4000,7 @@ the release's `.sha256` file and not the signature.
     executable;
   - `hlctrl-priv --version` prints the workspace version;
   - `hlctrl-priv check-policy <fixture>` validates the repo's example policy.
+
 - **`release.yml`** (`release: published`; it never builds). Its `binaries` job fetches the
   `hlctrl-priv` the VM suite tested for the released tree (`fetch-tested-priv.sh`), signs it
   (`.gitea/scripts/sign-priv-binary.sh`) and uploads these files with
@@ -3959,12 +4018,14 @@ the release's `.sha256` file and not the signature.
   operator can see which key signed; that is the value a node's `update.public_key` (§5.2)
   must hold. The key is written to a 0600 file in a temporary directory, never printed and
   never in argv.
+
 - **`nixbump`** runs after `binaries` and opens a pull request on the GitHub repository
   named by the `NIX_CONFIG_REPO` variable, moving its `homelab-ctrl` flake input to the
   released tag (`.gitea/scripts/open-nix-config-bump.sh`, secret `NIX_CONFIG_PAT`). It is
   optional: without the variable it is skipped and without the secret it warns and succeeds, `roll` does not wait for it, and a failure
   blocks nothing. It is how a NixOS node picks the release up through its normal
   `nixos-upgrade` flow.
+
 - **Generic package layout:** `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/<X.Y.Z>/<file>`.
   A version that is already published is an acceptable skip, as for the crates: the
   published binary is downloaded and the `.sha256` is taken from it, never from the rebuild

@@ -1,8 +1,10 @@
 # Disposition table: two-role model (admin / tenant)
 
+> Point-in-time record. Not a specification: see [DESIGN.md](../DESIGN.md) and [TOOLS.md](../TOOLS.md) for the current contract.
+>
 > Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
-Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), the master of the previous release
+Source rows: the audit working files (H-rows for the helper, S-rows for the server; not kept in the repository), the master of the previous release
 (`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is the table the
 two-caller model was built from; it classifies each rule of that code (the "Today"
 wording in the rows describes the previous release, not the result). The owner's answers to the open

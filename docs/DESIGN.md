@@ -315,8 +315,7 @@ On every managed node:
   update that changed the node without ending clean (the new binary not answering as the
   version, or the upgrade unit failing after the switch) is reported `unverified` with a
   rollback hint and logged in the changelog, as a completed one is. The release workflow signs the helper it
-  publishes (`HLCTRL_SIGNING_KEY`) and, when configured, opens a bump PR on a NixOS
-  configuration repo (`NIX_CONFIG_REPO`). Because the pinned
+  publishes (`HLCTRL_SIGNING_KEY`). Because the pinned
   key is in the node policy, which `policy.sync` can change, it is as pinned as write
   access to the configuration in the state repo; on a node that pins signing keys
   (`/etc/hlctrl/allowed_signers`, §11) it is as pinned as those keys. At startup, after the policy reconcile, the server updates each
@@ -421,8 +420,8 @@ What the container holds (the standing credentials of §6.5):
   configuration in it is the write guard every commit passes (§11), not the
   credential;
 - **server-side secrets:** the base-auth token, a **1Password service-account
-  token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
-  `homelab` vault — §6.5) used to resolve `op://` references for
+  token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on one vault
+  — §6.5) used to resolve `op://` references for
   `homelab_secret_set` and, when configured, to fetch the SSH key, the git
   token and the webhook secret once at startup (§3.2, §6.5), the **webhook HMAC secret**
   (`HL_STATE_WEBHOOK_SECRET`) that authenticates
@@ -640,18 +639,15 @@ most 5 s for its lock; an operation that takes its own keys waits at most 30 s.
 Anything that is not a helper caller — a root shell on the node, or a tool that
 edits files directly — takes no part in this exclusion.
 
-Building/deploying this container is itself changelog-worthy (new service +
-expands agent operational reach over the homelab).
-
 ---
 
 ## 4. Knowledge distribution — layers
 
 | Layer | What | Mechanism |
 | --- | --- | --- |
-| Durable knowledge | architecture, conventions, deploy patterns | **kb-search** MCP (global) |
-| Live operational reads | inventory, discovery, status | `homelab-ctrl` MCP read tools |
-| Changelog writes | record homelab changes | `homelab-ctrl` MCP changelog tool (git-backed) |
+| Durable knowledge | architecture, conventions, deploy patterns | the operator's own documentation or knowledge base; this repo holds none of it |
+| Live operational reads | inventory, discovery, status | the MCP read tools |
+| Changelog writes | record homelab changes | the MCP changelog tool (git-backed, §7) |
 
 ---
 
@@ -732,9 +728,9 @@ Gated only by base server auth (§6.1). No approval prompt.
   needs it is `loki_unavailable`. The controller queries Loki directly over
   HTTP, read-only; no helper op is involved. Known secret values are scrubbed
   from `docker.logs` by the helper as it streams. Loki lines are not scrubbed
-  by the controller or the node: Alloy redacts secrets before it ships a line
-  to Loki, so they are returned as Loki holds them, and a node that is down
-  does not stop the read.
+  by the controller or the node: whatever the deployment's log shipper redacts
+  before it ships a line is all that is removed, so they are returned as Loki
+  holds them, and a node that is down does not stop the read.
 - `homelab_inspect` — a fixed subset of one container's `docker inspect`
   (state, health, env, mounts, networks, restart policy). Env values a
   dotenv file under the project's `secrets/` assigns are withheld by the
@@ -786,6 +782,11 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_infra_issue_search` — keyword search of the configured
   infrastructure-issue repository on Gitea (listed only when it is
   configured).
+- `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_drift`,
+  `homelab_service_list` — a project's baseline ceiling (§6.3), the compose
+  standards findings, the drift of a node's projects against the standards
+  and the inventory, and a project's services with their storage. Their
+  arguments are in [`TOOLS.md`](TOOLS.md).
 
 ### 5.3 MCP write surface
 
@@ -933,6 +934,17 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   forced, so the job's volumes stay. Irreversible for what the container holds —
   its logs and exit status — so it is an `always` tool, like the other removals.
   Grantable on a project or root rule only.
+- `homelab_project_create`, `homelab_project_route`, `homelab_project_rename`,
+  `homelab_project_teardown`, `homelab_service_create`,
+  `homelab_service_update`, `homelab_service_remove` — the project and
+  service lifecycles of `hlctrl_core::lifecycle` (plan, then journaled steps;
+  §2.1). `homelab_project_teardown`, `homelab_project_rename` and
+  `homelab_service_remove` are `always` tools; the others ask an admin only
+  when a trigger fires (§6.2). `_route`, `_rename` and `_teardown` reach
+  beyond one project (the reverse proxy, replicas, other projects'
+  references) and are operator-only; `homelab_project_create` and the
+  `homelab_service_*` tools are grantable on a project or root rule, never a
+  node rule. Arguments, preflights and refusals: [`TOOLS.md`](TOOLS.md).
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -1045,8 +1057,7 @@ What the read surface (§5.2) exposes, to check before granting a read op:
   `proposal.resolve` change only the calling grant's own pending proposals
   (and `resolve` is a separate op so a grant that may only report a clearing
   need not be able to propose). The reads show a grant its own grant's
-  proposals only. A grant carrying `propose` cannot be read by a build that
-  predates it, so a rollback needs those specs replaced first.
+  proposals only.
 
 Reading is also an injection surface, not only a secrecy one: log lines, file
 content, diffs and names, command output, changelog text (including a search
@@ -1091,7 +1102,7 @@ only when OAuth is configured, the RFC 9728
 derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetches
 these to discover how to authenticate, so they cannot themselves require a
 credential). Everything else is gated: connect, all reads (§5.2), and every
-write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
+write (§5.3). The credential is an OAuth access token issued by the identity provider (for example Authelia) and
 sent as `Authorization: Bearer` (or, as the fallback, the static token); the
 write surface additionally asks an admin's approval (§6.2) for its `always`
 tools and when a trigger fires. Never
@@ -1152,8 +1163,8 @@ HTML dashboard that is not on the main listener's router at all. With
 state directory, the server binds a second listener whose router mounts the
 dashboard's routes and nothing else (no MCP, health, webhook or OAuth route),
 and the main listener mounts none of its routes. It is meant to sit behind a
-reverse proxy that authenticates the owner (Authelia forward-auth through
-Traefik) on an address only the proxy reaches. The identity it acts on is the
+reverse proxy that authenticates the owner (for example Authelia
+forward-auth through Traefik) on an address only the proxy reaches. The identity it acts on is the
 `Remote-User` header the proxy sets, and **that header is trusted only together
 with `X-Hlctrl-Proxy-Secret`**, a shared secret (`HL_PROPOSALS_PROXY_SECRET`, at
 least 32 bytes) the proxy injects after authenticating: every request, whatever
@@ -1169,7 +1180,8 @@ operator's or grant's, approves or denies a proposal. It applies to the admin
 (owner) alone; a grant never reaches it. Detail: TOOLS.md, *The proposals
 dashboard*; the runbook is `setup.md`.
 
-**The sandbox-sidecar contract.** An agent-sandbox sidecar holds one grant
+**The sandbox-sidecar contract.** A sandbox sidecar (a per-agent proxy
+process next to a headless agent) holds one grant
 token and reaches this server at `/mcp/grant` (its controller URL) and at
 endpoints beneath it. `GET /mcp/grant/sandbox-agent/liveness`
 (`liveness.rs`) tells it whether the grant is live; it is mounted beside the
@@ -1445,8 +1457,9 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_volume_remove`,
   `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
   `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
-  `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`
-  and `homelab_project_rename`, and the administration tools
+  `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`,
+  `homelab_project_rename`, `homelab_service_remove` and `homelab_job_remove`,
+  and the administration tools
   `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend` and
   `homelab_grant_update` (`approval::DEFAULT_MODES` is the authoritative table);
 - `dynamic` asks when a trigger (`approval.triggers`) fires:
@@ -1459,8 +1472,10 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   the entries leave out), `write_unlisted_dataset` (a `homelab_dataset_create`
   of a dataset no `fs.allow_datasets` entry covers), `root_itself` (a policy root's own owner, group or mode),
   `secret_delete`, `dataset_props` (a `homelab_dataset_create` that gives a
-  property a tenant could not set), and the compose-content triggers
-  (`new_network`, `new_bind`, `elevated`, `other`).
+  property a tenant could not set), `rp_change` (a project lifecycle call that
+  adds or removes a reverse-proxy network, which recreates the proxy), and the
+  compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`;
+  the lifecycle tools ask about the new compose items as `new_items`).
   Those read the helper's `compose.config` dry run before a compose-file
   write and before `up`/`rebuild`/`homelab_compose_run`/`homelab_job_start` (`start`/`restart`
   deploy nothing new and ask nothing):
@@ -1479,7 +1494,7 @@ the client declared (below):
 `approval.gate.static_token`), then `approval.gate.default`
 unless `auto`, then `auto`: form elicitation if the client declared it, else `approve_tool` if its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. The self-declared name only chooses among gates;
-the OAuth `client_id` is the only client identity Authelia vouches for. Where
+the OAuth `client_id` is the only client identity the identity provider vouches for. Where
 `auto` chose elicitation for a client in `honours_flag`, each ask chooses
 between elicitation and `approve_tool` (`approval::gate::Selected::for_summary`):
 elicitation only when the whole summary fits the client's dialog
@@ -1558,9 +1573,9 @@ described here.
   audited `no_gate_available` and warned in the result (`approval_warning`);
   `refuse` answers `approval_unavailable`, naming the setting to change.
 - **`none`:** no gate, for trusted automation approved upstream
-  (agent-sandbox's `dbm`: an operator that mints, updates, revokes, shows
-  and validates devbox grants, the human having approved the devbox at its
-  creation). Nothing is asked for any reason; each call that would have asked
+  (for example a sandbox manager: an operator that mints, updates, revokes,
+  shows and validates grants for headless agents, the human having approved
+  each agent environment when it was created). Nothing is asked for any reason; each call that would have asked
   writes an audit row `approved_upstream` naming the client (`client_id <id>`
   or `static_token`), and its new compose items join the baseline as
   approved. Only `clients.<client_id>` or `static_token` can name it
@@ -1613,7 +1628,7 @@ an audit row (op `approval`).
 **Grants.** For a grant the mode is the base of an advertised flag: flagged
 when `always`. A grant's spec may carry an `approval` map, tool name to
 `required` or `not_required`, which the list served to that grant applies
-(`advertise_approval`): a devbox grant can run `homelab_compose_remove`
+(`advertise_approval`): a headless-agent grant can run `homelab_compose_remove`
 without a prompt, or be prompted for `homelab_logs`. Keys must be tools the
 grant can call; the override is per tool, not per operation. A key naming a
 former tool (TOOLS.md §Tool index) is read as the tool that replaced it, and
@@ -1708,8 +1723,7 @@ Nothing an agent holds, a grant token included, can approve it.
   judged by the same compose check, allowance and standards as any call of that
   grant, which is the containment the tenant has regardless of proposals. The
   dashboard shows the owner the steps and their resolved targets, not the file,
-  so an owner who needs to see the file reads it before approving. Carrying the
-  file's content in the digest is a follow-up (see
+  so an owner who needs to see the file reads it before approving (see
   `docs/decisions/triage-proposals.md`).
 - **The owner approves what the owner saw.** Each proposal has a revision (a
   hash of its rationale, evidence, priority and every step's tool, arguments,
@@ -1879,8 +1893,8 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
 - Internal-only, tailnet/LAN, **never internet-exposed**; whole server is
   authed.
 - The **MCP container** holds the `hlctrl` SSH key, plus the base-auth token, a
-  **1Password service-account token** with `read_items` on the existing
-  `homelab` vault (used to resolve `op://` references for
+  **1Password service-account token** with `read_items` on one vault
+  (used to resolve `op://` references for
   `homelab_secret_set`), a git push credential (`homelab-state` only), and the
   webhook HMAC secret. The credential can write the whole repo, and the repo
   holds the server and node policy and the inventory: the server's code never
@@ -1902,9 +1916,9 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   then refuses only the floor and the content that cannot be judged at all
   (§2.2, §6.3), the trade the two-caller model makes because ssh as root is the
   comparison. **Accepted** as a homelab risk given the internal-only posture.
-  - The `homelab` vault is the operator's general-purpose 1Password vault, so
-    the token can read **every credential in it** — not only the secrets this
-    server pushes to nodes. This widens the container's blast radius relative
+  - The token reads **every credential in its vault**, not only the secrets
+    this server pushes to nodes, so the vault should hold only what the server
+    needs. This widens the container's blast radius relative
     to holding no 1Password credential at all. Mitigations that apply without
     narrowing the grant: the token is `read_items` only, so it cannot write,
     delete or share items; revocation is immediate and independent of the
@@ -1965,7 +1979,7 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   baseline changes) and the grant, sandbox, audit and approval categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
-  `pool3/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
+  `pool/test/agent-a`), the file ops by a `path` rule, the compose ops by a
   `project` rule (or a `root` rule, for every project of one policy root), the compose lifecycle ops, `logs.read` and
   `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to
@@ -2156,8 +2170,8 @@ node it meant to reach.
 
 - **An unreachable state repo queues the entry; it never drops it.** The change
   an entry records has already happened, so a landing that fails with a git
-  failure (the remote down or answering 5xx, as while the Traefik in front of
-  Gitea is recreated by the very call being recorded, or a push that lost the
+  failure (the remote down or answering 5xx, as while the reverse proxy in front of
+  the git host is recreated by the very call being recorded, or a push that lost the
   race on every attempt) writes the validated, rendered entry to the clone's
   **outbox** (`changelog::outbox`: JSON files in `<git-dir>/hlctrl-outbox/`) and
   answers `queued`. The outbox holds files, not commits: a tool commit never
@@ -2270,31 +2284,31 @@ node it meant to reach.
 
 ## 8. Components and verification
 
-1. `hlctrl-core` and the read tools, with `changelog_list`/`_show`
-   (base-auth only).
-2. `hlctrl-compose` (parallel compose engine), `hlctrl-tui` (ratatui TUI) and the
-   `hlctrl compose` CLI surface, plus the MCP write path (`homelab_compose`,
-   `homelab_compose_remove`, `homelab_changelog_add`), gated by `require_reason`
-   and client-enforced approval (§6.2).
-3. The node helper: `hlctrl-priv` with the typed op set, the relay transport,
-   node policy, flock locks, the secrets floor and the per-role compose check; the
-   controller's `priv_client`/`node_policy`; every ctrl-surface node operation
-   (files, secrets, datasets, docker, compose, locks) goes through it;
-   `packaging/` (systemd units, sshd block, Ansible role, `flake.nix` module); a
-   VM integration suite (`integration/`). The VM suites run locally
-   (`integration/vm-local-test.sh`); CI compile-checks them. **Unverified:**
-   that the helper is rolled out on the live nodes, and the program paths and
-   docker compose plugin location on them (the VM suite verifies an Ubuntu guest
-   only).
+- **Controller.** `hlctrl-core` (shared logic and the read tools), `hlctrl-compose`
+  (parallel compose engine), `hlctrl-tui`, the `hlctrl` CLI and the `hlctrl-mcp`
+  server. The MCP write path is gated by `require_reason` and the approval of
+  §6.2.
+- **Node.** `hlctrl-priv` with the typed op set, the relay transport, node
+  policy, flock locks, the secrets floor and the per-role compose check. Every
+  node operation of the control surface (files, secrets, datasets, docker,
+  compose, locks) goes through it. `packaging/` holds the systemd units, the
+  sshd block, the Ansible role and the `flake.nix` NixOS module.
+- **Verification.** Unit and in-process tests run in CI (`ci-fast`). `ci-slow`
+  compile-checks every integration test target and builds and smoke-tests the
+  server image. The VM integration suites (`integration/`) need a KVM host and
+  run with `integration/vm-local-test.sh`. The VM suite covers an Ubuntu guest
+  only, so the compiled-in program paths and the docker compose plugin location
+  on other distributions are unverified.
 
-The MCP server deploys as a **container on the control-plane node** (§3) — image
-built by CI to the Gitea registry, pulled by that node's `compose.yaml`.
+The MCP server deploys as a **container on the control-plane node** (§3): the
+image is built and pushed to GHCR by CI and pulled by that node's compose
+service.
 
 ---
 
 ## 9. Key decisions
 
-Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc.)
+Scoped to `homelab-ctrl`.
 
 | Decision | Choice and reason |
 | --- | --- |
@@ -2321,10 +2335,10 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 
 ---
 
-## 10. Open questions
+## 10. Tool inventory
 
-- The tool inventory is [`TOOLS.md`](TOOLS.md); candidate tools that do not
-  exist are listed in its "Deferred / candidate tools" section.
+The tool inventory is [`TOOLS.md`](TOOLS.md); candidate tools that do not
+exist are listed in its "Deferred / candidate tools" section.
 
 ---
 
@@ -2369,8 +2383,9 @@ to a baseline the server or the CLI made, `record` reads the project's whole
 record through `compose.baseline` (admin role), renders it as stable JSON (sorted
 keys, no timestamps, a trailing newline) and, only when it differs from what the
 remote tip holds at `baseline/<node>/<project>.json`, commits it through
-`land_tool_commit` under `ToolArea::Baseline`: `baseline(<node>/<project>):
-<summary>`, the items that joined and left, the call's reason and the tool. The
+`land_tool_commit` under `ToolArea::Baseline`, with a subject of the form
+`baseline(<node>/<project>): <summary>` and a body of the items that joined and
+left, the call's reason and the tool. The
 changes that call it are the explicit tools (`homelab_compose_baseline_set`,
 `_add`, `_remove`), an approved write that recorded items and an operator's
 `up` or `rebuild` (admin), on the server, and the same commands on the CLI. It is

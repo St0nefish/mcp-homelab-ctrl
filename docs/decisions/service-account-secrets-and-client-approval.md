@@ -60,13 +60,16 @@ by a backend that runs the `op` CLI:
   that builds a shell string reintroduces the entire class, so this stays argv.
   `to_uri` always yields a leading `op://`, so a reference cannot be read as a
   flag; the `--` makes that independent of `to_uri`'s behaviour.
+
 - **The token is scoped to the child.** `OP_SERVICE_ACCOUNT_TOKEN` is set with
   `Command::env` on the child alone. hlctrl-mcp's own process environment never
   holds it, so it does not appear in `/proc/self/environ`, a crash dump, or any
   environment dump a future debug surface might produce.
+
 - **`OP_CONNECT_HOST` / `OP_CONNECT_TOKEN` must be cleared** on the child. When
   those are set, the CLI prefers Connect over the service-account token, which
   would silently change which credential authenticates the read.
+
 - **`--no-newline`, and nothing is stripped.** `op read` appends a newline by
   default; `-n` / `--no-newline` ("Do not print a new line after the secret")
   suppresses it, verified present in a current `op` at the time of writing (re-check on upgrades). With that flag the child's
@@ -86,6 +89,7 @@ by a backend that runs the `op` CLI:
   This is the project's first local subprocess, and the whitespace rule covers
   local subprocess output as much as SSH output. `.trim()` is wrong here under
   any variant: a secret whose last byte is a space or tab is legitimate.
+
 - **Timeout drops from 120s to ~15s.** `SECRET_FETCH_TIMEOUT` was 120 seconds
   because a human had to approve a 1Password prompt on a workstation. A service
   account never prompts, so a two-minute wait now only delays the report of a
@@ -374,7 +378,7 @@ updates per §9, not as a follow-up.
   reads client IDs and hostnames from 1Password on the *workstation*, and the
   operator's own `secret` client is unaffected. What goes away is hlctrl-mcp's
   dependence on it, and with it the `secret expose` tunnel command
-  (secrets-agent#12), the per-item cache configuration, the OTP retrieval
+  (an internal issue), the per-item cache configuration, the OTP retrieval
   enhancement, and the protocol version handshake — all four of the listed
   "secrets-agent enhancements" existed only to serve this server.
 - **The `infrastructure` row is deleted** (the `resolver` account, its `sshd`

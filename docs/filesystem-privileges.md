@@ -26,8 +26,6 @@ The artifacts that provide these requirements are in `packaging/` (see its `READ
 - **The helper serves a closed set of typed operations.** None runs a caller-chosen program or
   takes a caller-chosen flag. What it may touch on this node is set by the node policy (§2.4),
   which only root can edit.
-- **Elevation is the helper's alone.** `hlctrl` has no sudo grant and no group that confers
-  privilege; it has nothing beyond the relay.
 - **The helper judges by the caller's role.** A request that judges or touches content carries
   the role the controller asserts: `admin` (operator sessions and the `hlctrl` CLI) or `tenant`
   (a grant token, with its projects and allowance). The helper trusts it: whoever holds the
@@ -56,11 +54,11 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
   `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
 - network egress to the registry host named by `update.registry_url` (`https`), which the
   unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
-- optionally `/root/.config/hlctrl/registry-token` (optional: without it the download is anonymous, which suffices for a registry whose generic packages are public), a root-owned regular file with no group or
-  other permission bit holding one registry token, read only when it exists; without it the
-  download is anonymous. A file that exists and is not root-owned or is group- or
-  other-accessible is refused (`denied`, rule `registry_token`) and the update does not
-  proceed;
+- optionally `/root/.config/hlctrl/registry-token`, a root-owned regular file with no group or
+  other permission bit holding one registry token, read only when it exists. Without it the
+  download is anonymous, which suffices for a registry whose generic packages are public. A
+  file that exists and is not root-owned or is group- or other-accessible is refused
+  (`denied`, rule `registry_token`) and the update does not proceed;
 - the public key in the policy's `update.public_key`: a release is run only after its
   signature verifies under it (`update.channel`: default and only value `release`).
 
@@ -77,8 +75,9 @@ module and the Ansible role install exactly these.
 - **Service.** Runs `hlctrl-priv serve` as root with the connection as stdin and stdout and
   the journal as stderr. Hardening is `NoNewPrivileges=yes`, a seccomp filter
   (`@system-service @mount`, minus `@clock @cpu-emulation @debug @module @obsolete @raw-io
-  @reboot @swap`, errno `EPERM`) and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
-  (`policy.sync` runs `git fetch` over the network).
+  @reboot @swap`, errno `EPERM`), `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
+  (`policy.sync` runs `git fetch` over the network) and `LimitNOFILE=8192` (a lock session
+  holds one descriptor per key).
 - **No mount namespace.** The unit carries none of `ProtectSystem`, `ProtectHome`,
   `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectKernel*`, `ProtectControlGroups`,
   `ProtectProc`, `ProcSubset`, `ReadOnlyPaths`, `ReadWritePaths`, `InaccessiblePaths`,
@@ -151,8 +150,9 @@ from the containers.
 
 ### 2.4 The policy file
 
-`/etc/hlctrl/policy.yaml` (YAML, no anchors, aliases or `<<` merge keys; read by the helper for every role): written by the NixOS module (`services.hlctrl-priv.policy`) or the
-Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
+`/etc/hlctrl/policy.yaml` (YAML, no anchors, aliases or `<<` merge keys; read by the helper
+for every role): written by the NixOS module (`services.hlctrl-priv.policy`) or the Ansible
+role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
 packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, `roots`,
@@ -558,7 +558,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
 - `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
   ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
   like every other docker call; they need no privilege beyond it. `docker.networks` is the
-  admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
+  admin's alone, and `docker.container_labels` reads a closed set of well-known labels, never a
   container's other labels or env.
 - `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
   dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
@@ -683,9 +683,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   rule is judged on the path the resolver reached, so a root that happens to cover one of
   them does not lift it.
 
-A host administrator still uses sudo and root for their own work. The `deployer` account
-and its grants, where a node has them, are not part of the ctrl surface and this
-document does not specify them.
+A host administrator still uses sudo and root for their own work. Any other account on the
+node, and what it may do, is outside the ctrl surface and this document does not specify it.
 
 ## 5. `hlctrl privileges`
 

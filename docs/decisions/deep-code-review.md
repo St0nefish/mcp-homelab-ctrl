@@ -1,3 +1,5 @@
+# homelab-ctrl Deep Code Review
+
 > **Historical artifact.** Records the initial multi-agent deep code review
 > (~124 findings across every crate) conducted on 2026-06-09. It is a
 > point-in-time snapshot, not a current assessment — the findings below drove
@@ -5,8 +7,6 @@
 > `docs/decisions/deep-code-review-v2.md` re-verified the outcome the same
 > day. Do not use this document to judge the current state of the code; see
 > that verification pass, and the codebase itself, instead.
-
-# homelab-ctrl Deep Code Review
 
 **Review date:** 2026-06-09  
 **Branch:** master  

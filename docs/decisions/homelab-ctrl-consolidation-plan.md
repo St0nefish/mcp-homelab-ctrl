@@ -33,12 +33,12 @@ Done as part of this rework. Everything that carries the current name:
 - environment variables `HL_*`, `HLCTL_*`, `HOMELAB_MCP_*`
 - the MCP server name `hlctl` in client configuration, and the `homelab_` tool
   prefix
-- the Traefik host `ctl.example.org` and the LAN-only (`hlctl-lan`)
+- the reverse-proxy host name and the LAN-only
   middleware
 - the identity-provider application and provider `homelab-ctl`, and the service account
   `svc-hlctl-mcp`
-- the 1Password item `hlctl-mcp`
-- the dataset `pool2/docker/data/homelab-ctl-mcp`
+- the 1Password item for the server
+- the data dataset of the server project
 - KB documents; historical `homelab-admin` changelog entries stay as written
 
 ---

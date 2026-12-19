@@ -1,5 +1,7 @@
 # Homelab unification plan
 
+> Point-in-time record. Not a specification: see [DESIGN.md](../DESIGN.md) and [TOOLS.md](../TOOLS.md) for the current contract.
+
 **Status:** P0–P4 complete (verified against the current tree — see Phases below).
 P5 (config/inventory convergence) has not been started; it remains a live commitment,
 not a completed step of this plan.

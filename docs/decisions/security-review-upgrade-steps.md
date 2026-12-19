@@ -1,9 +1,9 @@
-> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
-
-> **Superseded** by [`two-caller-roles-upgrade.md`](two-caller-roles-upgrade.md): 0.4.0 was never released, and the node-policy allowlists below are retired.
-
 # Security review: upgrade steps for an existing deployment
 
+> Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
+>
+> **Superseded** by [`two-caller-roles-upgrade.md`](two-caller-roles-upgrade.md): 0.4.0 was never released, and the node-policy allowlists below are retired.
+>
 > **Point-in-time record.** The manual steps an existing deployment needs when it
 > moves to the code of the November 2026 security-review branch. Apply them from
 > a session that can reach the controller host, the nodes and the forge settings;
@@ -24,8 +24,8 @@ after that node's helper runs 0.4.0.
 
 - [ ] Set the repository variable `VM_HOST_KNOWN_HOSTS` to the VM host's
       known_hosts line(s). The VM jobs fail without it.
-- [ ] CI runner isolation is tracked separately: infra issue
-      `infra-tracker#284` (the runners hand the host's Docker socket to
+- [ ] CI runner isolation is tracked separately
+      in a private infra issue (the runners hand the host's Docker socket to
       every job; no remedy chosen yet).
 - [ ] Local VM runs need the VM host in `~/.ssh/known_hosts`, or
       `VM_HOST_KNOWN_HOSTS_FILE` in `integration/vm.conf.local`.

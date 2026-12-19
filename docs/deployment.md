@@ -18,7 +18,8 @@ OAuth, grants) is [`setup.md`](setup.md); this page covers the artifacts.
 - Node: x86_64 Linux with systemd, sshd, the distribution's Docker with the compose plugin,
   kernel 5.11 or newer. ZFS or btrfs are optional (the dataset and snapshot tools need them).
 - One git repository for the state (any remote; live reload needs a Gitea webhook).
-- Optional: an OAuth provider (the server is a resource server), 1Password, Loki, Gitea.
+- Optional: an OAuth provider (the server is a resource server), 1Password, Loki, Gitea
+  (infra-issue tools, webhook live reload).
 
 ## The server image
 
@@ -29,8 +30,8 @@ Images are published by CI to GHCR. Tags: `:latest` (the last release), `:vX.Y.Z
 docker pull ghcr.io/st0nefish/mcp-homelab-ctrl:latest
 ```
 
-While the repository or its package is private, authenticate first with a GitHub personal
-access token that has `read:packages`:
+If the package is not public (for example in a fork), authenticate first with a GitHub
+personal access token that has `read:packages`:
 
 ```bash
 echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
@@ -60,9 +61,14 @@ Install it on each node with one of (details in [`packaging/README.md`](../packa
   the sshd block in `packaging/sshd/50-hlctrl.conf`.
 
 `hlctrl privileges --status` shows each helper's version against this build;
-`hlctrl privileges --update` updates a node that opted in with an `update:` policy section.
+`hlctrl privileges --update` updates a node that opted in with an `update:` policy section;
+that section names a package base laid out as `<registry_url>/hlctrl-priv/<version>/...`
+(a Gitea generic package registry or any static mirror of the release assets), which the
+GitHub release URLs do not match, so a node that takes its binary from the GitHub release
+is updated by re-running the Ansible role with the new release asset URL
+([`packaging/README.md`](../packaging/README.md)).
 
 ## Releases
 
-A release is manual and owner-only; see the README's *CI and releases* section and
+A release is manual and owner-only; see [`CONTRIBUTING.md`](../CONTRIBUTING.md), *CI and releases*, and
 [`AGENTS.md`](../AGENTS.md), Workflow.

@@ -26,4 +26,4 @@ orientation.
 - **CLI and MCP share the capability**: both are thin edges over `hlctrl-core` and
   `hlctrl-compose`.
 
-Crate map: see the README's *Crates* section.
+Crate map: see [`CONTRIBUTING.md`](../CONTRIBUTING.md), *Crates*.

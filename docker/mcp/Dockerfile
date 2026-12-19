@@ -6,7 +6,7 @@
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
 #   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree
 #                               (inventory/nodes.yaml, server.yaml, nodes/<host>/policy.yaml,
-#                               the changelog under changes/ and baseline/; default:
+#                               the changelog under changes/, baseline/ and proposals/; default:
 #                               $XDG_DATA_HOME/hlctrl/homelab-state, else
 #                               $HOME/.local/share/hlctrl/homelab-state).  NOT a URL. When the
 #                               path is missing or an empty directory and HL_STATE_URL is set,
@@ -18,7 +18,7 @@
 #   HL_STATE_TOKEN              Gitea access token for the state repo with write access, sent
 #                               as an HTTP header by every git command the server runs on the
 #                               clone (never in argv or .git/config). The server commits only
-#                               under changes/ and baseline/ (a write guard refuses any other
+#                               under changes/, baseline/ and proposals/ (a write guard refuses any other
 #                               path); the configuration is never written
 #   HL_CHANGELOG_BRANCH         Branch of the state repo cloned, applied and committed to
 #                               (default: master)
@@ -69,7 +69,7 @@
 #                               name, comma- or space-separated (default: none besides the
 #                               infra-issue repository); an invalid entry fails startup
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret of the state repo's Gitea push webhook (unset →
-#                               the route returns 503). A push that changed only changes/ or
+#                               the route returns 503). A push that changed only changes/, proposals/ or
 #                               baseline/ is pulled; any other push is applied (server.yaml
 #                               reload, node policy.sync, inventory check)
 #   HL_STATE_WEBHOOK_REPO       owner/name of the state repo as the webhook payload names it
@@ -92,9 +92,8 @@
 #                               build-arg below), reported as `sha` by the unauthenticated
 #                               GET /healthz route (the "unknown" default reports as null)
 #
-# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_CONFIG_WEBHOOK_SECRET,
-# HL_STATE_WEBHOOK_SECRET, HL_CONFIG_TOKEN, HL_STATE_TOKEN,
-# HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
+# File-based configuration: each of HOMELAB_MCP_TOKEN, HL_STATE_WEBHOOK_SECRET,
+# HL_STATE_TOKEN, HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN, HOMELAB_MCP_GITEA_TOKEN and every HOMELAB_MCP_OAUTH_* variable
 # also accepts a `_FILE` variant naming a file to read the value from. Docker
 # Compose `secrets:` mount files under /run/secrets/
 # rather than setting env vars, so the _FILE form is what a compose deployment
@@ -115,12 +114,12 @@
 # ignored. OAuth settings are read at startup (restart to
 # change). The JWKS loads in the background: the container starts when the
 # authorization server is down, and OAuth requests get 401 until the keys load.
-# AUDIENCE is the value the identity provider puts in a token's `aud`. For the
-# deployed Authelia client that is the resource URL (same as RESOURCE), via the
-# client's `audience` + `requested_audience_mode: implicit`; providers that stamp
-# the client_id into `aud` (e.g. Authentik, Keycloak) need AUDIENCE=client_id and a
-# dedicated client per server. With Authelia set HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true
-# and give the client access_token_signed_response_alg: RS256.
+# AUDIENCE is the value the identity provider puts in a token's `aud`. With Authelia that is
+# the resource URL (same as RESOURCE), via the client's `audience` +
+# `requested_audience_mode: implicit`; providers that stamp the client_id into `aud`
+# (e.g. Authentik, Keycloak) need AUDIENCE=client_id and a dedicated client per server.
+# With Authelia set HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT=true and give the client
+# access_token_signed_response_alg: RS256.
 # Full semantics: docs/TOOLS.md's Configuration section.
 
 # RUST_VERSION has no default on purpose: rust-toolchain.toml is the only place the

@@ -21,6 +21,7 @@ until the file is fixed.
 ## Sign every commit going forward
 
 1. Use one dedicated signing clone of `<state-repo>` for pushes that touch `nodes/`.
+
 2. Set three things in it:
 
    ```bash
@@ -31,8 +32,10 @@ until the file is fixed.
 
 3. Give every new clone, machine, agent and devbox the same three settings before it commits
    under `nodes/`.
+
 4. Before pushing, check the commit: `git cat-file -p HEAD | grep -c 'BEGIN SSH SIGNATURE'`
    prints `1`; `0` means unsigned.
+
 5. After pushing, check the controller's audit log with `homelab_audit_list` (tool
    `config/apply`, op `policy_sync`). A synced node shows `decision` `allow` with
    `target.outcome` `ok` and the new `target.digest`; a refusal shows `decision` `deny`
@@ -80,9 +83,9 @@ the node accepts a merge whose `nodes/<host>/` tree equals a signed commit's.
 
 ## Rollout order
 
-1. Update every node's helper to v1.0.2 or later before pinning. Signed policy first shipped
-   in v1.0.2; an older helper does not know the feature, so it never verifies and nothing
-   tells you.
+1. Update every node's helper to a release that supports signed policy before pinning
+   (`hlctrl privileges --status` shows each helper's version). A helper that predates the
+   feature does not know it, so it never verifies and nothing tells you.
 2. Pin on one pilot node (`hlctrl_priv_policy_signers`, or `policySigners` on NixOS).
 3. On the node, check `/etc/hlctrl/allowed_signers` is a regular file, `root:root`, mode
    0644, and `/etc/hlctrl` and `/etc` are root-owned and not group- or other-writable.
@@ -120,15 +123,13 @@ the node accepts a merge whose `nodes/<host>/` tree equals a signed commit's.
 - Keep the signer list in one shared place (Ansible `group_vars`, a shared NixOS module) so
   it cannot drift per node.
 
-## Gotchas from a real rollout
+## Ansible deployment notes
 
-- The Ansible deploy reads registry credentials with `op read` on the controller (the user
-  and the token are separate lookups; observed twice per run), so avoid repeated dry runs
-  and SSH multiplexing around it.
 - `ansible-playbook --check` fails the sshd assertion, because the validation tasks that
   feed it are skipped in check mode. This is an artifact of check mode, not a real failure.
-- Set `hlctrl_priv_registry_base` and `hlctrl_priv_public_key` in `group_vars` so no `-e`
-  flags are needed.
-- Keep `hlctrl_priv_version` in `group_vars` current. The role installs the pinned version
-  whenever the installed binary's checksum differs, so a pin left behind an updated helper
-  downgrades it on the next run and drops verification.
+- Set `hlctrl_priv_registry_base` (or `hlctrl_priv_url`) and `hlctrl_priv_public_key` in
+  `group_vars` so no `-e` flags are needed.
+- Keep `hlctrl_priv_version` and `hlctrl_priv_sha256` in `group_vars` current. The role
+  installs the pinned binary whenever the installed binary's checksum differs from
+  `hlctrl_priv_sha256`, so a pin left behind an updated helper downgrades it on the next
+  run, and a helper that predates signed policy drops verification.

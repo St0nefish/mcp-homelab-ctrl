@@ -84,8 +84,10 @@ that user can see.
 
 1. **Reader account.** Create a Gitea user (e.g. `hlctrl-config-reader`), add
    it to `homelab-ctrl-config` as a **read** collaborator, and to nothing else.
+
 2. **Server config token.** As the reader, create a token with scope
    `read:repository` only. It becomes `HL_CONFIG_TOKEN_FILE` on the server.
+
 3. **Node tokens.** As the reader, one `read:repository` token per node (so one
    can be revoked alone). `policy.sync` fetches over HTTPS through git's
    credential store, so these are tokens, not SSH deploy keys. On each node,
@@ -100,6 +102,7 @@ that user can see.
    ```
 
    Leave `/root/.config/git/credentials-hlctrl-state` in place until step 9.
+
 4. **State token.** The server's `HL_STATE_TOKEN` must not be authorized on
    `homelab-ctrl-config` at all. If it belongs to the owner (who
    can write every repo) or to any user with access to the config repo, replace

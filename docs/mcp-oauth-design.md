@@ -1,13 +1,13 @@
 # MCP Authentication — OAuth Resource Server — Design
 
-**Status:** The server validates OAuth access tokens and serves RFC 9728
-metadata using the `oauth-resource-server` crate. OAuth is the primary
+**Status:** Contract. The server validates OAuth access tokens and serves RFC
+9728 metadata using the `oauth-resource-server` crate. OAuth is the primary
 mechanism and is on when the `HOMELAB_MCP_OAUTH_*` variables are set; the
-static bearer token of `DESIGN.md` §6.1 is accepted alongside it as a
-transitional mechanism. The deployment's authorization server is Authelia, with
-the pre-registered public client `mcp-hl-ctrl` (§3). Configuration reference:
-`TOOLS.md`, Configuration section. Everything below is decided except §4
-(checks to run on the deployed versions) and §5 (open decisions).
+static bearer token of `DESIGN.md` §6.1 is accepted alongside it unless
+`HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false`. The examples use Authelia as the
+authorization server and a pre-registered public client named `mcp-hl-ctrl`
+(§3); any provider that issues JWT access tokens fits. Configuration reference:
+`TOOLS.md`, Configuration section.
 **Related:** [`file-management-design.md`](file-management-design.md).
 
 ---
@@ -28,7 +28,8 @@ the request's token (`approval.gate.clients`; the provider issues it, so it is
 the only client identity the server can trust), by `approval.gate.static_token`
 for a static-token request, then by `approval.gate.default`, then from what the
 client declared in the request's `_meta` (the server holds no MCP session, and an elicitation
-is answered by retrying the call). A **trusted-automation** client (agent-sandbox's `dbm`) is
+is answered by retrying the call). A **trusted-automation** client (an
+unattended operator such as a sandbox manager that mints grants) is
 named gate `none` under `clients`: it is asked nothing, and every call that
 would have asked is an audit row `approved_upstream`. A grant token (the
 **tenant** role, `/mcp/grant`) never meets a gate; OAuth plays no part on that
@@ -48,10 +49,10 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   interval and the clock-skew leeway are the crate's; unverified here.)
 - **Audience.** `AUDIENCE` is whatever the provider actually puts in `aud`,
   which differs by provider:
-  - *Resource-URL audience (deployed).* Authelia never puts the `client_id` in
-    `aud`; it holds only the client's configured `audience` values and ignores
-    the RFC 8707 `resource` parameter. The `mcp-hl-ctrl` client sets
-    `audience: [https://hl-ctrl.example.org/mcp]` with
+  - *Resource-URL audience (the Authelia example).* Authelia never puts the
+    `client_id` in `aud`; it holds only the client's configured `audience`
+    values and ignores the RFC 8707 `resource` parameter. The `mcp-hl-ctrl`
+    client sets `audience: [https://hl-ctrl.example.org/mcp]` with
     `requested_audience_mode: implicit`, and the server sets `AUDIENCE` to that
     same URL (equal to `RESOURCE`).
   - *Client-ID audience.* Providers that stamp the `client_id` into `aud` and
@@ -111,7 +112,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
     it is needed for providers whose issuer carries a per-application path.
   - `offline_access` is requested explicitly; the provider issues refresh
     tokens only when the client asks for it and is allowed the scope.
-  - The deployed client `mcp-hl-ctrl` (`public: true`,
+  - The example client `mcp-hl-ctrl` (`public: true`,
     `token_endpoint_auth_method: none`, `require_pkce: true`, grant types
     `authorization_code` and `refresh_token`) registers
     `http://127.0.0.1/callback` (Authelia matches any port on `127.0.0.1`) and
@@ -119,16 +120,16 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
     `/callback`; the host depends on the Claude Code version.
   - Claude Code sends an RFC 8707 `resource` parameter. Authelia ignores it, so
     the audience comes from the client's configured `audience`.
-  - **Nothing deployment-specific is hardcoded in the `homelab` plugin** — the
-    agent-toolkit repository is public. The client ID, MCP URL, metadata URL,
-    and callback port live in a 1Password item. The plugin's setup skill reads
-    them through `secrets-agent` and registers the server at user scope with
+  - Nothing deployment-specific belongs in a shared plugin or repository: the
+    client ID, MCP URL, metadata URL and callback port are per-deployment
+    values, and a client registers the server at user scope with
     `claude mcp add --transport http --client-id … --callback-port …`.
 
-- **Trusted automation (agent-sandbox's `dbm`)** is an unattended operator: it
-  authenticates as its own OAuth client with the client-credentials grant (a
-  provider-side setting, unverified for Authelia here), mints, updates, revokes,
-  shows and validates devbox grants, and has no human to ask. Its
+- **Trusted automation** (an unattended operator, for example a sandbox
+  manager that mints grants for headless agents) authenticates as its own OAuth
+  client with the client-credentials grant (a provider-side setting, unverified
+  for Authelia here), mints, updates, revokes, shows and validates grants,
+  and has no human to ask. Its
   `client_id` is a key of `approval.gate.clients` with the value `none`, a key
   of `principals.clients` (restricted, with `admin_tools: true`) once that
   section is configured, and, when
@@ -143,41 +144,40 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 - **claude.ai / Desktop / mobile** use a custom connector with the
   `https://claude.ai/api/mcp/auth_callback` redirect. The `mcp-hl-ctrl` client
-  registers no such callback: the server is LAN-only and Anthropic's cloud
-  cannot reach it.
+  registers no such callback: the server is meant to be internal-only
+  (`DESIGN.md` §3), which a hosted client cannot reach.
 
-## 4. Client registration and remaining checks
+## 4. Client registration
 
 **Dynamic client registration.** Authelia has no dynamic client registration,
 so clients are pre-registered in its configuration. Setting `clientId` in the
 Claude Code `oauth` block skips registration entirely. Providers that do
 support registration create a new client per registration, and Claude Code has
 been reported to re-register on every authentication, orphaning the previous
-client; a pre-registered client avoids this.
+client (unverified here); a pre-registered client avoids this.
 
-**To verify on the deployed versions before relying on it:**
+**Client behaviours not verified here** (re-check against the installed Claude
+Code and provider before relying on them):
 
-- The redirect host Claude Code actually sends (`localhost` or `127.0.0.1`) —
-  both are registered, so this only confirms the setup.
-- That `callbackPort` is honoured on re-authentication, not only first sign-in:
-  test sign-in → token expiry → re-auth.
-- That `authServerMetadataUrl` is honoured on token refresh after a restart
-  (confirm on the installed Claude Code).
-- Whether a **plugin-bundled** MCP server can declare the `oauth` block. The
-  Claude Code docs are contradictory on it. If it cannot, the `homelab` plugin's setup
-  skill registers the server at user scope with
-  `claude mcp add --transport http --client-id … --callback-port …` instead of
-  bundling it.
+- The redirect host Claude Code actually sends (`localhost` or `127.0.0.1`);
+  both are registered in the example, so this only confirms the setup.
+- That `callbackPort` is honoured on re-authentication, not only first sign-in.
+- That `authServerMetadataUrl` is honoured on token refresh after a restart.
+- Whether a plugin-bundled MCP server can declare the `oauth` block; the
+  Claude Code documentation is contradictory on it. Registering the server at
+  user scope with `claude mcp add` works regardless.
 
-## 5. Open decisions
+## 5. Static bearer token and forward-auth
 
-- **Static bearer token:** transitional; it is removed once every client
-  authenticates by OAuth (`HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false` turns
-  it off). Until then it is an admin session whose approval gate is
+- **Static bearer token:** an alternative to OAuth for clients that cannot do
+  it; `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false` turns it off once every
+  client authenticates by OAuth. It is an admin session whose approval gate is
   `approval.gate.static_token`, else the default; it cannot use a `link` gate
   (no OAuth subject to check an approval against).
-- **Traefik forward-auth:** whether any forward-auth layer remains in front
-  of the server once it validates tokens itself.
+- **Reverse-proxy forward-auth:** the server validates tokens itself, so a
+  forward-auth layer in front of `/mcp` is not required; whether to keep one is
+  the deployment's choice. (The proposals dashboard, by contrast, relies on a
+  forward-auth proxy: `DESIGN.md` §6.1.)
 
 ## 6. Per-tool restriction
 

@@ -1,5 +1,7 @@
 # Two caller roles: admin and tenant
 
+> Point-in-time record. Not a specification: see [DESIGN.md](../DESIGN.md) and [TOOLS.md](../TOOLS.md) for the current contract.
+>
 > Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 Status: **implemented; open points marked.** Written 2026-11-07 against the master of that day
@@ -678,8 +680,7 @@ Settled with the owner:
 - **Q11:** values are scrubbed instead of refused.
 - **Elicitation:** both gates are built, and the owner chooses in practice.
 
-Checked against the live stack (read-only audit, 2026-11-09; the per-node facts are the
-upgrade record's Appendix A):
+Checked against the live stack (read-only audit, 2026-11-09):
 
 - **Compose keys:** every top-level and service-level key the owner's projects use is one
   `compose::keys` knows, so the `unjudged_key` rule refuses no key in use today. Closed.

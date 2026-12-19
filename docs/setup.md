@@ -17,15 +17,15 @@ The controller serves three kinds of caller. Each step below says which one it s
   deciding from what the change adds, and what was approved is remembered in the project's
   baseline on the node. The CLI asks nothing of the server's gates; it has its own typed
   confirmations for destructive commands. Set up in Stage 4.
-- **Tenant**: a grant token (`hlg_...`) handed to a headless agent, usually on an
-  agent-sandbox devbox. Full freedom inside the grant's projects; outside them, only what its
+- **Tenant**: a grant token (`hlg_...`) handed to a headless agent, usually one running in a
+  sandboxed devbox. Full freedom inside the grant's projects; outside them, only what its
   grant's allowances and `server.yaml` `shared` admit. What the admin set up in a project stays
   usable, an item the tenant removes cannot be brought back, and nothing new is added beyond
   the grant. A tenant is never asked anything: what would ask an admin is refused. Set up in
   Stage 5.
 - **Trusted automation**: an OAuth client (client credentials) whose approval happens
-  upstream, such as agent-sandbox's `dbm`, which mints grants once a human approved the devbox.
-  `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
+  upstream, such as a devbox manager that mints grants once a human approved the devbox (the
+  sibling `agent-sandbox` project's `dbm` is one). `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
   would have asked is audited `approved_upstream`. Set up in Stage 5.
 
 ## Owner docs
@@ -36,8 +36,10 @@ links to it instead of copying it:
 | Topic | Owner doc |
 |---|---|
 | Architecture, auth model, deployment shape, the state repo | [`DESIGN.md`](DESIGN.md) |
-| Every server setting, route, auth tier and tool | [`TOOLS.md`](TOOLS.md) |
+| Every server setting, route, auth tier and tool | [`TOOLS.md`](TOOLS.md), [`configuration.md`](configuration.md) |
+| The artifacts (server image, node helper, CLI) | [`deployment.md`](deployment.md) |
 | OAuth resource-server behaviour | [`mcp-oauth-design.md`](mcp-oauth-design.md) |
+| Signing node policy, day to day | [`signed-policy-practices.md`](signed-policy-practices.md) |
 | What the node helper may do, and the safety layering | [`operation-safety-architecture.md`](operation-safety-architecture.md), [`filesystem-privileges.md`](filesystem-privileges.md) |
 | Node packaging (NixOS module, Ansible role, units) | [`../packaging/README.md`](../packaging/README.md) |
 | Compose layout, bind, secrets and file-editing rules agents follow | `crates/hlctrl-core/docs/service-usage.md` (served by `homelab_usage` / `hlctrl usage`) |
@@ -102,13 +104,14 @@ You need:
 - An SSH keypair for the controller (one key serves every node). **HUMAN** creates it:
   `ssh-keygen -t ed25519 -f hlctrl_key -N ''`; the private half stays on the controller.
 
-You do **not** need any of the owner's CI and release machinery: GitHub Actions (including the
+You do **not** need the project's CI and release machinery: GitHub Actions (including the
 RustSec check in `ci-fast` and the weekly `deps-weekly.yml` dependency check, which needs no
-setting in a fork), Watchtower, the KVM integration host, or a signing key. Optional
+setting in a fork), the KVM integration host, or a signing key. Optional
 features that are off until configured: 1Password (`homelab_secret_set` and
 `homelab_secret_check` only), the infra-issue
-tools (need a Gitea API token), Loki log queries, changelog search (needs a
-private mcp-md-wiki instance indexing the state repo), and helper self-update.
+tools (need a Gitea API token), Loki log queries, changelog search (needs an
+[mcp-md-wiki](https://github.com/St0nefish/mcp-md-wiki) instance indexing the state repo), and
+helper self-update.
 
 Gate: on each node, `uname -m` prints `x86_64`, `uname -r` is 5.11 or newer,
 `/usr/bin/docker compose version` works (Debian/Ubuntu), and `systemctl --version` works.
@@ -240,7 +243,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `version` | must be `1` |
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind. A node may have several `projects: true` roots (they may not overlap); a project create names one with `root`, or takes the one holding the inventory `docker_root` when exactly one does |
-| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's dataset change there asks (`block_datasets` binds both) |
+| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's `homelab_dataset_create` there asks (`write_unlisted_dataset`; `block_datasets` binds both) |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
 | `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
@@ -262,7 +265,7 @@ Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` and `changelog` per op or project), `loki` (`url`), `shared`,
-`trusted_projects`, `approval`, `standards`, `file_rules` and `proposals` (Stage 5.4); every key at every level is optional. A bare section key (`approval:`,
+`trusted_projects`, `approval`, `principals` (Stage 4.2), `standards`, `file_rules` and `proposals` (Stage 5.4); every key at every level is optional. A bare section key (`approval:`,
 `shared:`, `shared.all:`, `approval.gate.default:`), or one set to `~`, is that section's default, and a bare list
 or map key inside one (`approval.gate.clients:`, `approval.gate.honours_flag:`, `standards.exceptions:`) is
 empty. A grant-shaped entry's own allowance lists (`shared.all.networks`, `shared.nodes.<node>.binds`, ...) must
@@ -298,8 +301,8 @@ and no grant can set it:
 
 ```yaml
 trusted_projects:
-  - node: node6                     # inventory node name
-    project: media-curator-test     # compose project name
+  - node: node1                     # inventory node name
+    project: hello-test             # compose project name
     reason: LAN-only test setup; every secret in it is the test's own   # required
     until: 2026-12-31T23:59:59Z     # optional RFC 3339 timestamp; omit for no end
 ```
@@ -346,8 +349,9 @@ approval:
     elicitation_max_lines: 3   # lines the client's elicitation dialog shows
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
-             write_unlisted_path: ask, exec_privileged: ask, self_target: ask,
-             root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
+             write_unlisted_path: ask, write_unlisted_dataset: ask, exec_privileged: ask,
+             self_target: ask, root_itself: ask, secret_delete: ask, dataset_props: ask,
+             rp_change: ask, other: ask}
 ```
 
 `static_token` unset means the static token's calls are asked like an OAuth client that
@@ -376,6 +380,9 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
 - `write_unlisted_path`: `ask` before an admin's file-tool write of a path no
   `fs.allow_paths` entry covers: a host file outside every policy root (such as
   `/etc/nginx/nginx.conf`), or a file in a root the entries leave out (a data root).
+- `write_unlisted_dataset`: `ask` before an admin's `homelab_dataset_create` of a dataset no
+  `fs.allow_datasets` entry covers.
+- `rp_change`: `ask` before an admin adds a reverse-proxy route (`homelab_project_route`).
 - `root_itself`: `ask` before an admin's `homelab_file_attrs` on a policy root itself.
 - `secret_delete`: `ask` before every admin `homelab_secret_delete`.
 - `dataset_props`: `ask` (the default) before an admin's `homelab_dataset_create` that gives
@@ -478,51 +485,40 @@ standards:
   traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
   gw_priority_label: com.example.gw-priority    # the network label that says its gw_priority
   nodes:
-    charlie:
+    node1:
       pinned_range: 198.51.128.0/17           # where ipam subnets and ipv4_address pins go
       egress:                                # egress network -> the project that owns it
         net-internet: traefik
-        net-vpn: media-tools
+        net-vpn: vpn-client
       # Optional, read by the homelab_project_* tools (the checks read only the traefik keys):
       # traefik_project: traefik             # this node's traefik project (default: the global one)
       # traefik_service: traefik             # its traefik service (default: traefik)
       # datasets:
       #   props: {compression: lz4, atime: "off", xattr: sa, dnodesize: auto}
       #   sanoid_template: docker            # use_template of a new project's sanoid section
-      # replica: {node: charlie, prefix: bulk/backup/syncoid}
-    alpha:
+      # replica: {node: node2, prefix: bulk/backup/syncoid}
+    node2:
       pinned_range: 198.19.128.0/17
       egress: {net-internet: traefik}
-    delta:
-      pinned_range: 203.0.128.0/17
-      egress: {net-internet: traefik}
   exceptions:                                # {node?, project, service?, rules, reason}
-    - node: charlie
+    - node: node1
       project: devbox
       rules: [standards:no_new_privileges]
       reason: an interactive box; it sets no-new-privileges:false
     - project: traefik
       service: traefik
       rules: [standards:port_bind]
-      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed
-    - node: delta
-      project: teamspeak
+      reason: 80/443 on every interface; node2 is the public edge, node1 is not narrowed
+    - node: node2
+      project: game-server
       rules: [standards:port_bind]
-      reason: 9987/udp and 30033 are public by design
-    - project: devbox-manager
-      rules: [standards:paths_relative, standards:network_name, standards:network_unnamed,
-              standards:network_internal, standards:port_bind]
-      reason: the boxes' compose is generated (relative paths, a non-net-* network, agent ports on every interface)
-    - node: charlie
-      project: tdarr-test
+      reason: its game ports are public by design
+    - node: node1
+      project: scratch
       rules: [standards:net_traefik, standards:network_name, standards:network_internal]
       reason: a test stack outside the standards' networks
-    - node: charlie
-      project: media-curator-test
-      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a test stack outside the standards' networks
-    - node: charlie
-      project: mcp-devbox
+    - node: node1
+      project: docker-tooling
       rules: [standards:socket_proxy]
       reason: docker socket mount
 ```
@@ -535,8 +531,8 @@ addressing unchecked there (comments on pins are still checked), and a network n
 `egress` map is an ordinary network that must be `internal: true`.
 
 `gw_priority_label` names the docker label a network carries to say the `gw_priority`
-every attachment to it must set (rule `standards:gw_priority`). The key is yours; this
-deployment uses `com.example.gw-priority`. Set it where the network is declared, in its
+every attachment to it must set (rule `standards:gw_priority`). The key is yours; the
+example uses `com.example.gw-priority`. Set it where the network is declared, in its
 owner project, and recreate the network for a live one to carry it:
 
 ```yaml
@@ -544,7 +540,7 @@ networks:
   net-internet:
     name: net-internet
     labels:
-      com.example.egress: "true"        # this deployment's marker; the checks do not read it
+      com.example.egress: "true"        # an example marker; the checks do not read it
       com.example.gw-priority: "-1"
 ```
 
@@ -556,12 +552,12 @@ is read and every non-internal bridge network expects the derived `-1`.
 every live network with its expected value and source.
 
 `file_rules` (both roles, judged per role) names files that must have a given owner, group or
-mode wherever they sit, for a program that checks them. kbackup, for instance, refuses a
-`.kbackup.toml` that root does not own:
+mode wherever they sit, for a program that checks them. A backup tool, for instance, may
+refuse a `.backup.toml` that root does not own:
 
 ```yaml
 file_rules:
-  - match: "/**/.kbackup.toml"
+  - match: "/**/.backup.toml"
     owner: root
     group: root
     mode: "0644"
@@ -656,12 +652,10 @@ Credential rules (three roles, one repo):
 - The human admin pushes the configuration (`inventory/`, `server.yaml`, `nodes/`) with their
   own credential.
 
-Rejected variables: setting any of `HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`,
-`HL_CONFIG_BRANCH`, `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET`, `HL_CONFIG_WEBHOOK_REPO` (or
+Rejected variables: a set `HL_CONFIG_*` variable (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, ..., with
 their `_FILE` / `_OP_REF` forms) or `HL_STATE_WEBHOOK_BRANCH` stops the server and the CLI at
-startup, the message naming the replacement: `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_SYNC`,
-`HL_CHANGELOG_BRANCH`, `HL_STATE_TOKEN`, `HL_STATE_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_REPO` and
-`HL_CHANGELOG_BRANCH`. Keep them out of the environment.
+startup, the message naming the `HL_STATE_*` / `HL_CHANGELOG_BRANCH` variable that replaces it
+(`hlctrl_core::config::RETIRED_VARS`). Keep them out of the environment.
 
 **Signing node policy (optional, HUMAN).** Without it, anyone who can push to `homelab-state`
 (a stolen token, a compromised Gitea) can change what every node's root helper permits, because
@@ -724,7 +718,7 @@ does not verify. The helper never writes the file. A node needs `ssh-keygen`
 - **Merging pull requests.** A squash merge made by the forge creates a commit that is not signed
   by a pinned key, so its `nodes/<host>/` change is refused. Merge without squash (the pull
   request's own signed commits are what the node checks), or sign what lands on the branch.
-  This flow is unconfirmed against the deployed repo.
+  This flow is unconfirmed against a live forge.
 
 Gate: `git clone` of the repo works from the controller; `inventory/nodes.yaml` parses as
 YAML and `nodes/node1/policy.yaml` exists.
@@ -733,7 +727,7 @@ YAML and `nodes/node1/policy.yaml` exists.
 
 ## Stage 2: one node
 
-Do this per node. Steps 1 to 7 need root on the node (**HUMAN**, or an agent with the
+Do this per node. Stage 2.1 needs root on the node (**HUMAN**, or an agent with the
 operator's own ssh and sudo). On NixOS use the module instead, and on Ubuntu you may use the
 Ansible role; both install exactly these pieces. See [`../packaging/README.md`](../packaging/README.md).
 
@@ -745,10 +739,11 @@ cargo build --release --locked -p hlctrl-priv --target x86_64-unknown-linux-musl
 ./target/x86_64-unknown-linux-musl/release/hlctrl-priv --version
 ```
 
-There is no public release to download: the published binaries are signed by the project
-owner's key and live on the owner's registry. The result is a static binary at
-`target/x86_64-unknown-linux-musl/release/hlctrl-priv`. Copy it, with the files
-under `packaging/systemd/` and `packaging/sshd/`, to the node.
+The result is a static binary at `target/x86_64-unknown-linux-musl/release/hlctrl-priv`. Copy
+it, with the files under `packaging/systemd/` and `packaging/sshd/`, to the node. A release of
+this project attaches the same binary to its GitHub release as
+`hlctrl-priv-x86_64-unknown-linux-musl` with a `.sha256` and an Ed25519 `.sig`
+([`deployment.md`](deployment.md), The node helper); a build from source is unsigned.
 
 Gate: `--version` prints the workspace version.
 
@@ -831,6 +826,7 @@ are `no`.
 
 ```bash
 cargo build --release -p hlctrl-cli          # produces target/release/hlctrl
+install -m 0755 target/release/hlctrl ~/.local/bin/hlctrl   # or anywhere on PATH
 ```
 
 The workspace crates are path dependencies and the build downloads only from crates.io.
@@ -878,8 +874,7 @@ from a generic-package registry you run; see [`../packaging/README.md`](../packa
 ### 3.1 Build the image (AGENT)
 
 CI publishes the image to `ghcr.io/st0nefish/mcp-homelab-ctrl` (see
-[deployment.md](deployment.md) for pulling it, including while the repository is private).
-To build your own instead:
+[`deployment.md`](deployment.md) for its tags and pulling it). To build your own instead:
 
 ```bash
 docker build --build-arg RUST_VERSION="$(.github/scripts/rust-version.sh)" \
@@ -947,7 +942,9 @@ Gate: `docker image inspect hlctrl-mcp:local` exits 0. The image is exercised in
 ### 3.2 Secrets and files (HUMAN)
 
 Put each on the host, outside git, **owned by the server's uid and gid (`PUID` / `PGID`,
-Stage 3.1), mode 0400**, and mount them as Docker secrets or files. With `PUID` / `PGID` set to
+Stage 3.1), mode 0400**, and mount them as Docker secrets or files (the Stage 3.3 compose reads
+`mcp_token`, `state_token` and `hlctrl_key`, the private key of Stage 0, from
+`${PROJECT_BASE_PATH}/secrets/`). With `PUID` / `PGID` set to
 the host account that already owns the files, only the mode needs setting:
 
 ```bash
@@ -1358,10 +1355,12 @@ Gate: step 2 shows `node1` reachable, and step 3's project is running and then r
 
 ## Stage 5 (optional): tenants and trusted automation
 
-The `agent-sandbox` project runs agents in containers that hold no credentials. It reaches
-this server through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the
-`/mcp/grant` route; the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness`
-endpoint and posts to `/mcp/grant/sandbox-agent/log`. Everything else in this runbook stands alone without it.
+A sandboxed agent runs in a container that holds no credentials. It reaches this server
+through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the `/mcp/grant` route;
+the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness` endpoint and posts to
+`/mcp/grant/sandbox-agent/log` ([`TOOLS.md`](TOOLS.md), Routes and principals). The sibling
+`agent-sandbox` project is such a runner; any client that holds a grant token works. Everything
+else in this runbook stands alone without it.
 
 ### 5.1 Enable grants
 
@@ -1439,22 +1438,22 @@ A read-only grant for a whole node that keeps one subtree out of reach:
  ]}
 ```
 
-Give the token to the sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox
-repository, covers the rest, including registering the `controller` MCP route in the box.
+Hand the token to the sandbox runner's setup, which registers the `/mcp/grant` route as an MCP
+server in the sandbox.
 
-### 5.3 A `none` client for trusted automation (agent-sandbox's `dbm`)
+### 5.3 A `none` client for trusted automation (a devbox manager such as `dbm`)
 
-`dbm` mints, updates, shows and revokes grants as an operator once a human approved the
-devbox; that approval is upstream, so the server must not ask again. It declares no
-elicitation and is not in `honours_flag`, so under the defaults `auto` gives it `link`, no gate
-can ask, and every `always` grant tool answers `approval_unavailable`.
+A devbox manager (agent-sandbox's `dbm`) mints, updates, shows and revokes grants as an
+operator once a human approved the devbox; that approval is upstream, so the server must not
+ask again. It declares no elicitation and is not in `honours_flag`, so under the defaults
+`auto` gives it `link`, no gate can ask, and every `always` grant tool answers
+`approval_unavailable`.
 
 1. **HUMAN**, at the identity provider: a confidential client for `dbm` with the
    `client_credentials` grant, the required scope (`mcp:read` by default) and the same
    audience as the admin client (Stage 4.2), its access tokens signed (`RS256`). Authelia
    puts the client's id in the token's `client_id` claim (unverified here; the server reads
-   `client_id`, else `azp`). The client secret goes to `dbm`'s own setup
-   (agent-sandbox `docs/setup.md`, *The admin surface*).
+   `client_id`, else `azp`). The client secret goes to the manager's own setup.
 
 2. **AGENT**, in the state repo's `server.yaml`, map that client id to `none`:
 

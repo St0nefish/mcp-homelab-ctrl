@@ -276,8 +276,7 @@ An image-based safety check is never the answer to a security finding. Contain t
   or an invalid id or a PUID another image user holds (a PGID another group
   holds becomes the user's primary group), chowns only the image-owned dirs, and
   `su-exec`s the server; under `user:` it execs the server unchanged. The
-  entrypoint files are in `image-src-key.sh`'s inputs and re-included by the
-  `.dockerignore`. The smoke test (`.github/scripts/smoke-test-image.sh`)
+  entrypoint files are re-included by `docker/mcp/Dockerfile.dockerignore`. The smoke test (`.github/scripts/smoke-test-image.sh`)
   asserts the default, `PUID`/`PGID`, `PUID=0` and `--user` starts.
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
@@ -305,6 +304,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                        # unit tests
 cargo test --workspace --all-targets --no-run # compile-check integration suites, no VM
+rumdl check .                               # markdown lint (config: .rumdl.toml; not run by CI)
 .github/scripts/cargo-test.sh                  # unit tests the way CI runs them (see below)
 UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
@@ -407,8 +407,8 @@ KVM host (needs
   `.github/scripts/check-outdated.sh` (every direct dependency against its newest stable
   crates.io release, majors included; it reads `cargo metadata --locked`, because
   `cargo outdated` skips `workspace = true` dependencies). CI enforces both: `ci-fast`'s
-  `lint` job runs the advisory check on every PR
-  (`.github/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
+  `checks` job (the `advisories` job of `checks.yml`) runs the advisory check on every PR that
+  changes code (`.github/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
   `.github/workflows/deps-weekly.yml` runs both every Monday and on dispatch. That run fails
   on any finding and keeps one open issue, "deps: outdated or advised dependencies", in step
   with the result. The advisory check is a PR gate; the outdated check is not (a release

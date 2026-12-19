@@ -957,8 +957,8 @@ The CLI's file writes pass `ContentGate::Admin` and do not call `baseline_add`. 
 
 ### Critical Files for Implementation
 
-- /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-mcp/src/main.rs (`call_tool`, `tools_for`, `advertise_approval`, `tool_visibility`, the compose, file and exec handlers, `SelfIdentity`, the router assembly in `main`)
-- /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-mcp/src/grants.rs (`AllowRule`, `RawRule`, `Target`, `GrantSpec::checked` / `patched` / `advertises_approval`, `schema`, `describe`, `diff_specs`)
-- /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-mcp/src/policy.rs (`RawPolicyConfig`, `PolicyConfig`, `BUILTIN_OPS`, `SharedPolicy::reload_if_changed`)
-- /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-mcp/src/authz.rs (`refuse_self_target`, `refuse_self_file`, `docker_exec_on`, `compose_target`, `oneshot_target`, `Authorized`)
-- /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-core/src/files/validate.rs and /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-core/src/files/change.rs (`compose_candidate`, `check_config_report`, `validate_compose_in`, `write_validated`), plus /home/user/workspace/homelab-ctrl/.claude/worktrees/two-caller-model/crates/hlctrl-mcp/src/admin.rs (`verify_grant_targets`, `admin_caller`)
+- crates/hlctrl-mcp/src/main.rs (`call_tool`, `tools_for`, `advertise_approval`, `tool_visibility`, the compose, file and exec handlers, `SelfIdentity`, the router assembly in `main`)
+- crates/hlctrl-mcp/src/grants.rs (`AllowRule`, `RawRule`, `Target`, `GrantSpec::checked` / `patched` / `advertises_approval`, `schema`, `describe`, `diff_specs`)
+- crates/hlctrl-mcp/src/policy.rs (`RawPolicyConfig`, `PolicyConfig`, `BUILTIN_OPS`, `SharedPolicy::reload_if_changed`)
+- crates/hlctrl-mcp/src/authz.rs (`refuse_self_target`, `refuse_self_file`, `docker_exec_on`, `compose_target`, `oneshot_target`, `Authorized`)
+- crates/hlctrl-core/src/files/validate.rs and crates/hlctrl-core/src/files/change.rs (`compose_candidate`, `check_config_report`, `validate_compose_in`, `write_validated`), plus crates/hlctrl-mcp/src/admin.rs (`verify_grant_targets`, `admin_caller`)

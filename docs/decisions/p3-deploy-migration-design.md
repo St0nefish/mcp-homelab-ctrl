@@ -243,7 +243,7 @@ Add a `locks_dir: Option<String>` field to `RunConfig` (default: `<docker_root>/
 
 - Pro: Flexibility for restricted environments.
 - Con: Adds a config surface that could diverge between tools (tool A uses default, tool B overrides → they don't see each other's locks). Path contract must be documented.
-- **Recommendation: Add as a `HLCTRL_DEPLOY_LOCKS_DIR` env override with the canonical default, documented in `docs/deploy-lock.md`. Do not add to `RunConfig` in P3** — keep the contract simple.
+- **Recommendation: Add as a `HLCTRL_DEPLOY_LOCKS_DIR` env override with the canonical default, documented in the deploy-lock doc (since folded into the `hlctrl-core::lock` module docs). Do not add to `RunConfig` in P3** — keep the contract simple.
 
 ### 3.5 `.deploy-lock` vs `.deploy.lock` naming
 
@@ -586,7 +586,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/hlctrl-deploy /usr/local/bin/hlctrl-deploy
 
 FROM alpine:3.21
-# Fix /var/run symlink (Gitea Actions act compatibility — infra-tracker#33)
+# Fix /var/run symlink (Gitea Actions act compatibility)
 RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 RUN apk add --no-cache openssh-client rsync git git-crypt curl ca-certificates docker-cli docker-cli-compose
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh

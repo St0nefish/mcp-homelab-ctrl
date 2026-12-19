@@ -22,7 +22,7 @@ The per-node policy, the controller key and the Ansible inventory (with its sett
 `group_vars/hlctrl_nodes.yml`) live at the root of the `homelab-state` repo: `nodes/<node>/policy.yaml`,
 `hlctrl_key.pub` and `ansible/inventory/` (`hlctrl state path` prints the CLI's clone of it).
 Only the human admin writes these files: the server and the CLI commit to the repo only under
-`changes/` and `baseline/` (a guard in their code), and the nodes hold read-only tokens.
+`changes/`, `baseline/` and `proposals/` (a guard in their code), and the nodes hold read-only tokens.
 A node deployed with `hlctrl_priv_policy_repo_url` reads its policy straight from a
 root-owned clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, Policy-repo mode). A node
 can additionally pin SSH signing keys (Ansible `hlctrl_priv_policy_signers`, NixOS
@@ -39,7 +39,7 @@ Add the flake as an input and import the module:
 
 ```nix
 {
-  inputs.hlctrl.url = "git+https://git.example.org/acme/homelab-ctrl";
+  inputs.hlctrl.url = "github:St0nefish/mcp-homelab-ctrl";
   # ...
   modules = [
     hlctrl.nixosModules.hlctrl-priv
@@ -48,7 +48,7 @@ Add the flake as an input and import the module:
         enable = true;
         uid = 990;
         authorizedKeys = [ "ssh-ed25519 AAAA... controller" ];
-        allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ]; # LAN + Tailnet
+        allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ];  # your LAN and VPN ranges
         policyPath = "/var/lib/hlctrl-config/nodes/mynode/policy.yaml";
         registryAuthFile = "/run/secrets/hlctrl-docker-config.json"; # sops/agenix runtime path
       };
@@ -107,7 +107,7 @@ A configuration repo with several NixOS hosts can pin the flake as an input, in 
 `flake.nix`:
 
 ```nix
-    homelab-ctrl.url = "git+https://git.example.org/acme/homelab-ctrl?ref=refs/tags/vX.Y.Z";
+    homelab-ctrl.url = "github:St0nefish/mcp-homelab-ctrl/vX.Y.Z";
 ```
 
 and keep one module, e.g. `modules/hlctrl-priv.nix`, that each host imports (`inputs` in
@@ -139,32 +139,33 @@ in
 
 A policy change reaches the node when its clone is updated, with no rebuild. A new controller key
 is a commit to the configuration repo and a rebuild; `nix flake update homelab-ctrl` picks up a
-new module or helper. The release workflow can open that bump as a pull request
-(`nixbump`, see Binary below).
+new module or helper. Bump the pinned tag by hand when you move to a new release.
 
 ## Source ranges
 
 Both platforms require the addresses the controller connects from (`allowedSourceRanges`,
 `hlctrl_priv_allowed_sources`), with no default; the module asserts and the role fails when
 the list is empty. They become the `from=` option of every `hlctrl` key, so the key is
-refused from any other address. Set them to the LAN plus the Tailnet (`100.64.0.0/10`).
+refused from any other address. Set them to the networks the controller connects from (for example the LAN plus a VPN range such as `100.64.0.0/10`).
 
 ## Ubuntu
 
-Use the role in `ansible/hlctrl-priv/`. It downloads the pinned static binary from the Gitea
-generic package registry the release publishes to (`hlctrl_priv_registry_base`)
+Use the role in `ansible/hlctrl-priv/`. It downloads the pinned static binary from
+`hlctrl_priv_url`. The release workflow uploads the binary, its `.sha256` and its Ed25519
+`.sig` as assets of the GitHub release, so for a GitHub deployment set `hlctrl_priv_url` to
+the asset; a mirror laid out like a Gitea generic package registry can be given as
+`hlctrl_priv_registry_base` instead, from which the URL is derived:
 
 ```text
+hlctrl_priv_url: https://github.com/St0nefish/mcp-homelab-ctrl/releases/download/vX.Y.Z/hlctrl-priv-x86_64-unknown-linux-musl
 <hlctrl_priv_registry_base>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
-e.g. https://git.example.org/api/packages/acme/generic/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
 ```
 
-(with the sibling `.sha256` file holding its checksum and `.sig` its Ed25519 signature),
-verifies the checksum given in `hlctrl_priv_sha256` and, on the node, the signature against
+The sibling `.sha256` file holds the checksum and `.sig` the signature. The role verifies the checksum given in `hlctrl_priv_sha256` and, on the node, the signature against
 the release key (`hlctrl_priv_public_key`, or the templated policy's `update.public_key`;
 `hlctrl-priv/files/verify-signature.sh`) before the binary is moved into place — a missing
 key or a signature that does not verify fails the run and leaves the installed binary as it
-was — and installs the user, keys, units, sshd drop-in (checked with
+was. It also installs the user, keys, units, sshd drop-in (checked with
 `sshd -t`, and keyword by keyword with `sshd -T`), sysctl, policy and root's registry auth.
 
 ### Deploying with `deploy.yml`
@@ -179,11 +180,11 @@ was — and installs the user, keys, units, sshd drop-in (checked with
 - `hlctrl_priv_public_key`: the release key, the same value as the policy's
   `update.public_key` (base64 of the raw 32-byte Ed25519 public key). Required unless the
   templated policy carries `update.public_key`: the download's `.sig` must verify under it.
-- `hlctrl_priv_registry_base`: the generic package base, e.g.
-  `https://git.example.org/api/packages/acme/generic`.
+- `hlctrl_priv_registry_base` (or `hlctrl_priv_url`, for a GitHub release asset): the generic
+  package base, e.g. `https://git.example.org/api/packages/acme/generic`.
 - `hlctrl_priv_uid`: e.g. 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy.
   The playbook refuses to run on a node where another account holds that number.
-- `hlctrl_priv_allowed_sources`: the controller's addresses, e.g. the LAN and `100.64.0.0/10`.
+- `hlctrl_priv_allowed_sources`: the controller's addresses, e.g. the LAN and a VPN range.
 - The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-state`.
 - Registry credentials, all optional (without them the download is anonymous and root's
   docker config is left alone): `hlctrl_deploy_registry_host` (e.g. `git.example.org`),
@@ -211,7 +212,10 @@ A helper that has the `helper.update` op updates itself; no Ansible run is neede
 helper to move to a release (default: the controller's own version), and `hlctrl-mcp` does
 the same at startup for every helper older than itself. The node opts in with an `update`
 section in its policy (`policy.example.yaml`, commented): `registry_url`, the generic
-package base (e.g. `https://git.example.org/api/packages/acme/generic`), and `public_key`,
+package base (e.g. `https://git.example.org/api/packages/acme/generic`; the helper builds
+`<registry_url>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl`, a layout GitHub
+release URLs do not have, so a GitHub-only deployment mirrors the release assets into that
+layout or updates through the role instead), and `public_key`,
 the base64 of the raw 32-byte Ed25519 public key that releases are signed with (the release
 workflow prints it when it signs; the secret is `HLCTRL_SIGNING_KEY`). Without the section
 the op is `unavailable`. `helper.update_status` works without it.

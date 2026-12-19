@@ -552,8 +552,10 @@ Lock-ordering hazard analysis:
 
 - The compose tool acquires `data_guard.read()` briefly to load inventory and run
   `discovery::which`, then **releases** it before calling `scheduler.run`.
+
 - The `OtpGate` mutexes (`consumed`, `sessions`) are `std::sync::Mutex` (sync, not
   async) and are held for microseconds only — hash table operations, no I/O.
+
 - The `OtpGate` mutexes are **never held across an `.await` point**. The pattern:
 
   ```rust
@@ -565,6 +567,7 @@ Lock-ordering hazard analysis:
 
 - `record_write` is called after `scheduler.run().await` — the OtpGate lock is
   acquired sync (no async required; it's a HashMap insert).
+
 - No cycle is possible: `data_guard` (async RwLock) is never held when entering
   OtpGate; OtpGate mutexes are never held when entering `data_guard`.
 

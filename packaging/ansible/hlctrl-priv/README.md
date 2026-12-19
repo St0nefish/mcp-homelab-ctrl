@@ -15,12 +15,12 @@ used from this repository's layout (a checkout or a submodule, e.g. `roles_path`
 | `hlctrl_priv_version` | required | `X.Y.Z` of the release to install |
 | `hlctrl_priv_sha256` | required | sha256 of the binary (the release's `.sha256` file) |
 | `hlctrl_priv_public_key` | required unless the templated policy has `update.public_key` | the Ed25519 key releases are signed with: standard base64 of the raw 32-byte public key, the format of the policy's `update.public_key` (equal to it when both are set). The binary is downloaded beside the installed one, and its `.sig` (the URL plus `.sig`) must verify under this key on the node (`files/verify-signature.sh`, OpenSSL 3) before it is moved into place; an installed binary with the pinned checksum is not downloaded again, but its signature is still checked. A failure leaves the installed binary as it was |
-| `hlctrl_priv_registry_base` | required unless `hlctrl_priv_url` is set | the generic package base the binary is published to (Gitea: `https://<host>/api/packages/<owner>/generic`); with a GitHub release set `hlctrl_priv_url` to the release asset instead |
+| `hlctrl_priv_registry_base` | required unless `hlctrl_priv_url` is set | the generic package base a mirror of the binary is published to (Gitea: `https://<host>/api/packages/<owner>/generic`); for the GitHub release (the usual source) set `hlctrl_priv_url` to the release asset instead |
 | `hlctrl_priv_url` | `<hlctrl_priv_registry_base>/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location |
 | `hlctrl_priv_registry_token` | unset | token for the download, sent as `Authorization: token <value>` |
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
-| `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the LAN plus the Tailnet (`100.64.0.0/10`) |
+| `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the networks the controller connects from, e.g. the LAN plus a VPN range such as `100.64.0.0/10` |
 | `hlctrl_priv_policy` | required unless `hlctrl_priv_policy_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.yaml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
 | `hlctrl_priv_policy_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Policy-repo mode), validates `nodes/<inventory_hostname>/policy.yaml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
 | `hlctrl_priv_policy_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the homelab-state repo; the operator places it on the node (root, 0600 or 0400; a symlink to such a file, as agenix installs, is accepted) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
@@ -75,7 +75,7 @@ branch, a `peer_uid` change, or a git lock file left in the clone's `.git` is re
 needs a step by hand on the node (`docs/filesystem-privileges.md`, clone mode). Only the
 human admin writes the policy files (`nodes/<host>/policy.yaml`, with `inventory/` and
 `server.yaml`). The server's token can push to the repo, but the server and the CLI commit only
-under `changes/` and `baseline/`, a guard in their code. The nodes' credentials are
+under `changes/`, `baseline/` and `proposals/`, a guard in their code. The nodes' credentials are
 read-only tokens (or deploy keys) for the homelab-state repo, so a node holds no write access to
 it. The helper reads the
 policy once per connection, so the new file takes effect on the next one. The server

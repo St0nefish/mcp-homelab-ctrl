@@ -1,3 +1,5 @@
+# Deep Code Review v2 — Post-Campaign Verification
+
 > **Historical artifact.** Records a re-verification pass, dated 2026-06-09,
 > of the 7-wave remediation campaign that followed
 > `docs/decisions/deep-code-review.md` (same day). It reports 36 of 42
@@ -8,8 +10,6 @@
 > review cycle — Waves A–E, landed 2026-06-10 — fixed most of what this
 > document lists as open). Do not use it to judge the current state of the
 > code.
-
-# Deep Code Review v2 — Post-Campaign Verification
 
 **Date:** 2026-06-09
 **Scope:** homelab-ctrl — verification of 7-wave remediation campaign (24 confirmed defects + cross-cutting themes + med/low tail)
