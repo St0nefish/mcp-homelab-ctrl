@@ -81,7 +81,7 @@ pub enum PolicyError {
         #[source]
         source: NameError,
     },
-    /// The `update` section: `field` is `registry_url` or `public_key`.
+    /// The `update` section: `field` is `releases_url` or `public_key`.
     #[error("update.{field} {rule}")]
     Update {
         field: &'static str,
@@ -163,7 +163,7 @@ pub use crate::proto::zfs_ops::{DEFAULT_TTL_PROPERTY, TtlProperty};
 /// The validated `update` section (§11.2, `helper.update`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
-    registry_url: String,
+    releases_url: String,
     public_key: [u8; 32],
     channel: schema::UpdateChannel,
 }
@@ -175,12 +175,12 @@ impl Update {
     ///
     /// [`PolicyError::Update`] naming the field and the rule it broke.
     pub fn from_section(s: &schema::UpdateSection) -> Result<Self, PolicyError> {
-        check_registry_url(&s.registry_url).map_err(|rule| PolicyError::Update {
-            field: "registry_url",
+        check_releases_url(&s.releases_url).map_err(|rule| PolicyError::Update {
+            field: "releases_url",
             rule,
         })?;
         Ok(Self {
-            registry_url: s.registry_url.clone(),
+            releases_url: s.releases_url.clone(),
             public_key: decode_public_key(&s.public_key).map_err(|rule| PolicyError::Update {
                 field: "public_key",
                 rule,
@@ -189,9 +189,11 @@ impl Update {
         })
     }
 
-    /// The generic package base: `https://`, no trailing `/`.
-    pub fn registry_url(&self) -> &str {
-        &self.registry_url
+    /// The releases download base (on GitHub,
+    /// `https://github.com/<owner>/<repo>/releases/download`): `https://`, no
+    /// trailing `/`.
+    pub fn releases_url(&self) -> &str {
+        &self.releases_url
     }
 
     /// The raw Ed25519 public key.
@@ -208,7 +210,7 @@ impl Update {
 /// userinfo `@`, query `?`, fragment `#`, escape `%` or space), at most 512
 /// bytes, with a host, an optional numeric port, and a path of non-empty
 /// components none of which is `.` or `..`, and no trailing `/`.
-fn check_registry_url(url: &str) -> Result<(), &'static str> {
+fn check_releases_url(url: &str) -> Result<(), &'static str> {
     if url.len() > 512 {
         return Err("must be at most 512 bytes");
     }
@@ -1028,20 +1030,20 @@ pub(crate) mod tests {
     fn the_update_section_is_optional_and_validated() {
         assert!(policy(base()).unwrap().update().is_none());
         let p = with_update(serde_json::json!({
-            "registry_url": "https://git.example.org/api/packages/example-org/generic",
+            "releases_url": "https://github.com/example-org/hlctrl/releases/download",
             "public_key": KEY,
         }))
         .unwrap();
         let u = p.update().unwrap();
         assert_eq!(
-            u.registry_url(),
-            "https://git.example.org/api/packages/example-org/generic"
+            u.releases_url(),
+            "https://github.com/example-org/hlctrl/releases/download"
         );
         assert_eq!(u.public_key(), &[0; 32]);
         assert_eq!(u.channel(), schema::UpdateChannel::Release);
         // A port, and an explicit channel.
         with_update(serde_json::json!({
-            "registry_url": "https://git.example.test:8443/api/packages/o/generic",
+            "releases_url": "https://git.example.test:8443/o/hlctrl/releases/download",
             "public_key": KEY,
             "channel": "release",
         }))
@@ -1049,14 +1051,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_registry_url_must_be_a_plain_https_url() {
+    fn the_releases_url_must_be_a_plain_https_url() {
         for bad in [
-            "http://git.example.test/api/packages/o/generic",
+            "http://github.com/o/r/releases/download",
             "ftp://git.example.test/x",
             "git.example.test/x",
             "https://",
             "https:///x",
-            "https://git.example.test/api/packages/o/generic/",
+            "https://github.com/o/r/releases/download/",
             "https://git.example.test/",
             "https://user:pw@git.example.test/x",
             "https://user@git.example.test/x",
@@ -1075,13 +1077,13 @@ pub(crate) mod tests {
             "HTTPS://git.example.test/x",
             "https://git.example.test/x\n",
         ] {
-            let e = with_update(serde_json::json!({"registry_url": bad, "public_key": KEY}))
+            let e = with_update(serde_json::json!({"releases_url": bad, "public_key": KEY}))
                 .unwrap_err();
             assert!(
                 matches!(
                     e,
                     PolicyError::Update {
-                        field: "registry_url",
+                        field: "releases_url",
                         ..
                     }
                 ),
@@ -1090,9 +1092,9 @@ pub(crate) mod tests {
         }
         let long = format!("https://git.example.test/{}", "a".repeat(600));
         assert!(matches!(
-            with_update(serde_json::json!({"registry_url": long, "public_key": KEY})),
+            with_update(serde_json::json!({"releases_url": long, "public_key": KEY})),
             Err(PolicyError::Update {
-                field: "registry_url",
+                field: "releases_url",
                 ..
             })
         ));
@@ -1115,7 +1117,7 @@ pub(crate) mod tests {
             "MCowBQYDK2VwAyEA1CtOuIo/D/Sq3B73w7v+MuXJsE8D+gx0pqlz5D4fMjY=".into(),
         ] {
             let e = with_update(serde_json::json!({
-                "registry_url": "https://git.example.test/x",
+                "releases_url": "https://git.example.test/x",
                 "public_key": bad,
             }))
             .unwrap_err();
@@ -1135,9 +1137,9 @@ pub(crate) mod tests {
     #[test]
     fn the_update_section_refuses_unknown_keys_and_channels() {
         for bad in [
-            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "url": "x"}),
-            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "channel": "dev"}),
-            serde_json::json!({"registry_url": "https://g/x"}),
+            serde_json::json!({"releases_url": "https://g/x", "public_key": KEY, "url": "x"}),
+            serde_json::json!({"releases_url": "https://g/x", "public_key": KEY, "channel": "dev"}),
+            serde_json::json!({"releases_url": "https://g/x"}),
             serde_json::json!({"public_key": KEY}),
         ] {
             let mut v = base();
@@ -1152,7 +1154,7 @@ pub(crate) mod tests {
     #[test]
     fn policy_get_never_carries_the_update_section() {
         let p = with_update(serde_json::json!({
-            "registry_url": "https://git.example.test/x",
+            "releases_url": "https://git.example.test/x",
             "public_key": KEY,
         }))
         .unwrap();

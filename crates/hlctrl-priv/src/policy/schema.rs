@@ -117,9 +117,10 @@ pub struct SnapshotsSection {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSection {
-    /// The generic package base, `https://<host>/api/packages/<owner>/generic`:
+    /// The releases download base, the URL a release tag and asset name are
+    /// appended to: on GitHub `https://github.com/<owner>/<repo>/releases/download`.
     /// `https` only, no userinfo, query, fragment or trailing `/`.
-    pub registry_url: String,
+    pub releases_url: String,
     /// Standard base64 of the raw 32-byte Ed25519 public key every release
     /// must be signed with.
     pub public_key: String,
@@ -132,7 +133,7 @@ pub struct UpdateSection {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
-    /// The released `hlctrl-priv/<version>` packages.
+    /// The published `v<version>` releases.
     #[default]
     Release,
 }
@@ -248,6 +249,11 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
         "the helper pulls no image of its own accord and pins none (no image is \
          held to a digest); run `pull` before `up` to fetch the newest image",
     ),
+    (
+        "update.registry_url",
+        "`update.releases_url` names where releases are downloaded from: the GitHub \
+         releases download base, `https://github.com/<owner>/<repo>/releases/download`",
+    ),
 ];
 
 /// Where the content of retired key `key` (dotted) is configured now, when
@@ -272,6 +278,7 @@ mod tests {
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"grants": {}}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"networks": []}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"pull_budget_secs": 60}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "update": {"registry_url": "https://g/x", "public_key": "x"}}),
         ] {
             assert!(
                 serde_json::from_value::<PolicyFile>(v.clone()).is_err(),

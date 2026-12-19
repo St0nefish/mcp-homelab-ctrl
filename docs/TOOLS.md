@@ -7858,8 +7858,10 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   feature `update`, `arch`; no upgrade unit, feature `nixos_upgrade_unit`),
   `validation_failed` (`reason`: `downgrade`, `signature`, `public_key`, `version`, `policy`,
   `registry_token`), `locked` (`helper_update`), `conflict` (`binary_replaced`), `denied`
-  (rules `update_dir`, `update_staged`, `registry_token`), `command_failed` (`download`,
-  `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
+  (rules `update_dir`, `update_staged`, `registry_token`, `update_redirect`: a redirect the
+  helper does not follow, anything but GitHub's one redirect from `github.com` to its asset
+  storage host), `command_failed` (`download`: an answer other than HTTP 200 once that one
+  redirect is followed; `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
   node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R]
   [--changelog | --no-changelog] [--node X | --all-nodes]`, on the same `node_ops::helper_update`. It asks for no confirmation

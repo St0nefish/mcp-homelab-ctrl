@@ -19,7 +19,10 @@ use crate::policy::schema::UpdateSection;
 const OLD: &str = "1.0.0";
 const NEW: &str = "2.0.0";
 const POLICY: &str = "/etc/hlctrl/policy.yaml";
-const REGISTRY: &str = "https://git.example.test/api/packages/example-org/generic";
+const RELEASES: &str = "https://github.com/example-org/hlctrl/releases/download";
+/// Where the fake curl redirects a GitHub download to, when `srv/location` holds it.
+const ASSET_HOST: &str =
+    "https://release-assets.githubusercontent.com/github-production-release-asset/1";
 const INSTALLED_BYTES: &[u8] = b"#!/bin/sh\necho 'hlctrl-priv 1.0.0'\n";
 
 fn own_uid() -> u32 {
@@ -35,8 +38,12 @@ fn signing_key(seed: u8) -> SigningKey {
 }
 
 fn section_for(key: &[u8; 32]) -> Update {
+    section_at(RELEASES, key)
+}
+
+fn section_at(releases_url: &str, key: &[u8; 32]) -> Update {
     Update::from_section(&UpdateSection {
-        registry_url: REGISTRY.into(),
+        releases_url: releases_url.into(),
         public_key: base64::engine::general_purpose::STANDARD.encode(key),
         channel: UpdateChannel::Release,
     })
@@ -70,7 +77,7 @@ impl Fx {
                 .to_string(),
             dir,
         };
-        for d in ["bin", "srv", "tools"] {
+        for d in ["bin", "srv", "tools", "calls"] {
             std::fs::create_dir(fx.path(d)).unwrap();
             fx.chmod(d, 0o755);
         }
@@ -111,17 +118,27 @@ impl Fx {
         self.serve(binary, &key.sign(binary).to_bytes());
     }
 
-    /// A fake curl: logs its argv (one element per line, then `--END--`) to
-    /// `curl.log` and the config file it is given to `curl.config`, writes
-    /// the served file to `--output`, prints `status` and exits `exit`.
+    /// Redirect downloads to `<location>/<asset>?<signed query>`, as GitHub
+    /// does, until the request is for that location.
+    fn redirect_to(&self, location: &str) {
+        std::fs::write(self.path("srv/location"), location).unwrap();
+    }
+
+    /// A fake curl: logs its argv (one element per line) to a file of its
+    /// own in `calls/` (its writes are under the download's file-size limit,
+    /// so one shared log would outgrow it), and the config file it is given to `curl.config`. With a
+    /// `srv/location` the URL does not start with, it answers `302` and that
+    /// location (curl's `%{http_code} %{redirect_url}`) with an empty body;
+    /// otherwise it writes the served file to `--output`, prints `status`
+    /// and an empty redirect target, and exits `exit`.
     fn curl(&self, status: &str, exit: i32) -> String {
         let path = self.path("tools/curl");
         write_script(
             std::path::Path::new(&path),
             &format!(
                 r#"#!/bin/sh
-printf '%s\n' "$@" >> '{log}'
-echo '--END--' >> '{log}'
+n=$(ls '{calls}' | wc -l)
+printf '%s\n' "$@" > '{calls}'/"$(printf '%04d' "$n")"
 out=; cfg=; url=; prev=
 for a in "$@"; do
   case "$prev" in
@@ -132,15 +149,26 @@ for a in "$@"; do
   url="$a"
 done
 [ -n "$cfg" ] && cat "$cfg" >> '{config}'
+if [ -f '{srv}/location' ]; then
+  loc=$(cat '{srv}/location')
+  case "$url" in
+    "$loc"/*) ;;
+    *)
+      : > "$out" || exit 23
+      printf '302 %s/%s?sp=r&sig=a%%2Bb%%3D' "$loc" "${{url##*/}}"
+      exit 0
+      ;;
+  esac
+fi
 case "$url" in
-  *.sig) src='{srv}/release.sig' ;;
+  *.sig | *.sig\?*) src='{srv}/release.sig' ;;
   *) src='{srv}/release' ;;
 esac
 cat "$src" > "$out" || exit 23
-printf '%s' '{status}'
+printf '%s ' '{status}'
 exit {exit}
 "#,
-                log = self.path("curl.log"),
+                calls = self.path("calls"),
                 config = self.path("curl.config"),
                 srv = self.path("srv"),
             ),
@@ -174,15 +202,26 @@ exit {exit}
         )
     }
 
-    /// The curl invocations logged, each as its argv.
+    /// The curl invocations logged, in order, each as its argv.
     fn curl_calls(&self) -> Vec<Vec<String>> {
-        let Ok(text) = std::fs::read_to_string(self.path("curl.log")) else {
-            return Vec::new();
-        };
-        text.split("--END--\n")
-            .filter(|c| !c.is_empty())
-            .map(|c| c.lines().map(str::to_string).collect())
+        let mut files: Vec<_> = std::fs::read_dir(self.path("calls"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|f| {
+                let text = std::fs::read_to_string(f).unwrap();
+                text.lines().map(str::to_string).collect()
+            })
             .collect()
+    }
+
+    /// Forget the curl invocations logged so far.
+    fn clear_calls(&self) {
+        std::fs::remove_dir_all(self.path("calls")).unwrap();
+        std::fs::create_dir(self.path("calls")).unwrap();
     }
 
     /// Nothing staged is left, and the installed binary is untouched.
@@ -259,7 +298,7 @@ fn installs_a_verified_release_and_keeps_the_previous_binary() {
     // Two downloads, the binary then its signature, with the fixed flags.
     let calls = fx.curl_calls();
     assert_eq!(calls.len(), 2);
-    let url = format!("{REGISTRY}/hlctrl-priv/{NEW}/hlctrl-priv-x86_64-unknown-linux-musl");
+    let url = format!("{RELEASES}/v{NEW}/hlctrl-priv-x86_64-unknown-linux-musl");
     for (call, want) in calls.iter().zip([url.clone(), format!("{url}.sig")]) {
         assert_eq!(call[0], "--disable", "{call:?}");
         assert_eq!(call.last().unwrap(), &want);
@@ -267,6 +306,7 @@ fn installs_a_verified_release_and_keeps_the_previous_binary() {
         let has = |pair: [&str; 2]| call.windows(2).any(|w| w == pair);
         assert!(has(["--proto", "=https"]), "{call:?}");
         assert!(has(["--max-redirs", "0"]), "{call:?}");
+        assert!(call.iter().any(|a| a == "--globoff"), "{call:?}");
         assert!(call.iter().any(|a| a == "--fail"), "{call:?}");
         assert!(!call.iter().any(|a| a == "--location"), "{call:?}");
         // No token file: no config, anonymous.
@@ -324,9 +364,7 @@ fn a_bad_signature_is_refused_before_anything_runs() {
     ];
     for (what, binary, sig) in cases {
         fx.serve(&binary, &sig);
-        // The fake curl appends its argv to this log, and its own writes are
-        // under the download's file-size limit: keep the log short.
-        std::fs::write(fx.path("curl.log"), "").unwrap();
+        fx.clear_calls();
         let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
         assert!(matches!(e, UpdateError::Signature { .. }), "{what}: {e}");
         let h = HelperError::from(e);
@@ -400,9 +438,9 @@ fn a_download_that_is_not_http_200_is_refused() {
     let Some(fx) = fixture() else { return };
     let key = signing_key(7);
     fx.serve_signed(&release(NEW, &fx.path("ran")), &key);
-    let e = update(&fx.debian(&key, "302", 0), &v(NEW)).unwrap_err();
+    let e = update(&fx.debian(&key, "204", 0), &v(NEW)).unwrap_err();
     assert!(
-        matches!(&e, UpdateError::Download { status, .. } if status == "302"),
+        matches!(&e, UpdateError::Download { status, .. } if status == "204"),
         "{e}"
     );
     let h = HelperError::from(e);
@@ -418,6 +456,122 @@ fn a_download_that_is_not_http_200_is_refused() {
         "{e}"
     );
     assert_eq!(HelperError::from(e).kind, ErrorKind::CommandFailed);
+    fx.assert_untouched();
+}
+
+/// GitHub answers a release asset download with a redirect to its storage
+/// host: the helper follows it once, itself, with the same fixed flags, and
+/// sends the download token only to `releases_url`.
+#[test]
+fn a_github_redirect_to_the_asset_host_is_followed_once_without_the_token() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    let new = release(NEW, &fx.path("ran"));
+    fx.serve_signed(&new, &key);
+    fx.redirect_to(ASSET_HOST);
+    let token = "s3cr3t-T0ken";
+    std::fs::write(fx.path("token"), format!("{token}\n")).unwrap();
+    fx.chmod("token", 0o600);
+
+    update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap();
+    assert_eq!(fx.read("bin/hlctrl-priv"), new);
+
+    let calls = fx.curl_calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    let asset = "hlctrl-priv-x86_64-unknown-linux-musl";
+    let url = format!("{RELEASES}/v{NEW}/{asset}");
+    let want = [
+        url.clone(),
+        format!("{ASSET_HOST}/{asset}?sp=r&sig=a%2Bb%3D"),
+        format!("{url}.sig"),
+        format!("{ASSET_HOST}/{asset}.sig?sp=r&sig=a%2Bb%3D"),
+    ];
+    for (i, (call, want)) in calls.iter().zip(want).enumerate() {
+        assert_eq!(call.last().unwrap(), &want);
+        assert_eq!(call[call.len() - 2], "--", "{call:?}");
+        let has = |pair: [&str; 2]| call.windows(2).any(|w| w == pair);
+        assert!(has(["--proto", "=https"]), "{call:?}");
+        assert!(has(["--max-redirs", "0"]), "{call:?}");
+        assert!(call.iter().any(|a| a == "--globoff"), "{call:?}");
+        assert!(!call.iter().any(|a| a == "--location"), "{call:?}");
+        // The token goes to releases_url only, never to the asset host.
+        let configured = call.iter().any(|a| a == "--config");
+        assert_eq!(configured, i % 2 == 0, "{call:?}");
+    }
+    assert_eq!(
+        String::from_utf8(fx.read("curl.config")).unwrap(),
+        format!("header = \"Authorization: Bearer {token}\"\n").repeat(2)
+    );
+}
+
+#[test]
+fn a_redirect_anywhere_but_the_github_asset_hosts_is_refused() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    let marker = fx.path("ran");
+    fx.serve_signed(&release(NEW, &marker), &key);
+    for location in [
+        "https://evil.example.test/x",
+        "http://release-assets.githubusercontent.com/x",
+        "https://release-assets.githubusercontent.com.evil.test/x",
+        "https://release-assets.githubusercontent.com@evil.test/x",
+        "https://release-assets.githubusercontent.com:8443/x",
+        "https://github.com/elsewhere",
+        "https://release-assets.githubusercontent.com/x#frag",
+        "https://release-assets.githubusercontent.com/x[1-2]",
+    ] {
+        fx.clear_calls();
+        fx.redirect_to(location);
+        let e = update(&fx.debian(&key, "200", 0), &v(NEW)).unwrap_err();
+        assert!(matches!(e, UpdateError::Redirect { .. }), "{location}: {e}");
+        let h = HelperError::from(e);
+        assert_eq!(h.kind, ErrorKind::Denied, "{location}");
+        assert_eq!(h.data_str("rule"), Some("update_redirect"), "{location}");
+        // The redirect was not followed.
+        assert_eq!(fx.curl_calls().len(), 1, "{location}");
+        assert!(
+            !std::path::Path::new(&marker).exists(),
+            "{location}: it ran"
+        );
+        fx.assert_untouched();
+    }
+}
+
+/// A redirect is followed once: the asset host must answer 200 itself.
+#[test]
+fn a_second_redirect_is_not_followed() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    fx.serve_signed(&release(NEW, &fx.path("ran")), &key);
+    fx.redirect_to(ASSET_HOST);
+    let e = update(&fx.debian(&key, "302", 0), &v(NEW)).unwrap_err();
+    assert!(
+        matches!(&e, UpdateError::Download { status, .. } if status == "302"),
+        "{e}"
+    );
+    assert_eq!(fx.curl_calls().len(), 2);
+    fx.assert_untouched();
+}
+
+/// A `releases_url` on another host (a mirror) must answer 200: its
+/// redirects are not followed.
+#[test]
+fn a_redirect_from_a_host_other_than_github_is_not_followed() {
+    let Some(fx) = fixture() else { return };
+    let key = signing_key(7);
+    fx.serve_signed(&release(NEW, &fx.path("ran")), &key);
+    fx.redirect_to(ASSET_HOST);
+    let mut cfg = fx.debian(&key, "200", 0);
+    cfg.update = Some(section_at(
+        "https://mirror.example.test/o/r/releases/download",
+        &key.verifying_key().to_bytes(),
+    ));
+    let e = update(&cfg, &v(NEW)).unwrap_err();
+    assert!(
+        matches!(&e, UpdateError::Download { status, .. } if status == "302"),
+        "{e}"
+    );
+    assert_eq!(fx.curl_calls().len(), 1);
     fx.assert_untouched();
 }
 
@@ -651,11 +805,61 @@ fn verify_takes_exactly_a_raw_64_byte_signature() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_release_url_is_built_from_the_registry_and_version_only() {
+fn the_release_url_is_the_tagged_release_asset() {
     assert_eq!(
-        release_url(REGISTRY, UpdateChannel::Release, &v("0.3.22")),
-        format!("{REGISTRY}/hlctrl-priv/0.3.22/hlctrl-priv-x86_64-unknown-linux-musl")
+        release_url(RELEASES, UpdateChannel::Release, &v("0.3.22")),
+        format!("{RELEASES}/v0.3.22/hlctrl-priv-x86_64-unknown-linux-musl")
     );
+}
+
+#[test]
+fn only_github_releases_redirect() {
+    assert_eq!(redirect_hosts(RELEASES), GITHUB_ASSET_HOSTS);
+    for other in [
+        "https://github.com:443/o/r/releases/download",
+        "https://github.com.evil.test/o/r/releases/download",
+        "https://mirror.example.test/o/r/releases/download",
+        "https://api.github.com/o/r",
+    ] {
+        assert!(redirect_hosts(other).is_empty(), "{other}");
+    }
+}
+
+#[test]
+fn redirect_targets() {
+    let hosts = GITHUB_ASSET_HOSTS;
+    for good in [
+        "https://release-assets.githubusercontent.com/github-production-release-asset/212613049/ab27?sp=r&sv=2018-11-09&se=2026-12-19T17%3A15%3A13Z&rscd=attachment%3B+filename%3Dx&jwt=eyJ0.eyJp.yg_A-4",
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/2?X-Amz-Algorithm=AWS4-HMAC-SHA256",
+    ] {
+        assert_eq!(check_redirect(good, hosts), Ok(()), "{good}");
+    }
+    for bad in [
+        "",
+        "/relative",
+        "http://release-assets.githubusercontent.com/x",
+        "https://release-assets.githubusercontent.com",
+        "https://release-assets.githubusercontent.com?x",
+        "https://release-assets.githubusercontent.com.evil.test/x",
+        "https://release-assets.githubusercontent.com@evil.test/x",
+        "https://evil.test@release-assets.githubusercontent.com/x",
+        "https://release-assets.githubusercontent.com:443/x",
+        "https://RELEASE-ASSETS.githubusercontent.com/x",
+        "https://release-assets.githubusercontent.com/x#y",
+        "https://release-assets.githubusercontent.com/x{a,b}",
+        "https://release-assets.githubusercontent.com/x y",
+        "https://release-assets.githubusercontent.com/x\"",
+        "https://release-assets.githubusercontent.com/x\n",
+        "https://release-assets.githubusercontent.com/x\\y",
+    ] {
+        assert!(check_redirect(bad, hosts).is_err(), "{bad:?}");
+    }
+    let long = format!(
+        "https://release-assets.githubusercontent.com/{}",
+        "a".repeat(REDIRECT_URL_MAX)
+    );
+    assert!(check_redirect(&long, hosts).is_err());
+    assert!(check_redirect("https://release-assets.githubusercontent.com/x", &[]).is_err());
 }
 
 #[test]

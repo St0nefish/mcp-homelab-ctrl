@@ -924,7 +924,7 @@ fs:
       inline_secrets: allow      # allow | deny
 
 update:                          # optional; absent, helper.update is unavailable (§11.2)
-  registry_url: https://git.example.org/api/packages/example-org/generic   # https only
+  releases_url: https://github.com/example-org/mcp-homelab-ctrl/releases/download   # https only
   public_key: "<44 characters of standard base64>"   # raw 32-byte Ed25519 public key
   channel: release               # release (the default and the only value)
 
@@ -961,9 +961,9 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `DatasetPattern` | The same grammar in the dataset namespace |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
-| `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
+| `update.releases_url` | The releases download base (on GitHub `https://github.com/<owner>/<repo>/releases/download`): `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_releases_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `releases_url`). `update.registry_url` is a retired key: a policy that sets it fails to load (`LoadError::RetiredKey`, naming `releases_url`) |
 | `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
-| `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
+| `update.channel` | `release`, the default and the only value: the published `v<version>` releases (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 | `snapshots` | Optional (`SnapshotsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get` |
 | `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no TTL property with it as the snapshot's own; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of the snapshot reaper's duration, whose meaning is the reaper's contract |
 | `snapshots.ttl_property` | A `TtlProperty` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module): a `UserProp` (`ns:name`); anything else fails the load (`PolicyError::TtlProperty`). Absent, `dredge:ttl` (`DEFAULT_TTL_PROPERTY`). The ZFS user property `zfs.snapshot` reads on the dataset and stamps on the snapshot, and whose namespace (the text up to and including its first `:`) `zfs.create`, `zfs.set` and `zfs.inherit` reserve to the admin (§11.6). `meta.policy_get` reports it (`ttl_property`), so the controller can tell a reserved property from an ordinary one |
@@ -3110,7 +3110,7 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the registry, package, file name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
+| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the releases URL, asset name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
 | `helper.update_status` | none | `{platform, state, installed_version, detail}`: `state` is `idle`, `running` or `failed`; `installed_version` is the serving helper's; `detail` is `null` on Debian and, on NixOS, the unit's `ActiveState`, `SubState` and `Result` | - | - | `PrivClient::update_status`, through `helper_status` (`crates/hlctrl-core/src/node_ops.rs`) for `homelab_helper_status` and the poll of a started update | Debian: none, the state is always `idle`. NixOS: `systemctl show nixos-upgrade.service` for `ActiveState`, `SubState` and `Result` | Read-only. Works without an `update` section |
 
 **`helper.update` on Debian** (`install`, `crates/hlctrl-priv/src/ops/update.rs`), in order:
@@ -3123,23 +3123,36 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
 2. The directory `flock` above is taken.
 3. `<binary>.new` and `<binary>.new.sig` are created in that directory with `O_EXCL` (modes
    0700 and 0600; a leftover of an interrupted update is removed first, under the lock) and
-   `curl` fills them from `{registry_url}/hlctrl-priv/{version}/hlctrl-priv-x86_64-unknown-linux-musl`
-   and the same URL plus `.sig`. The request is `https` only (`--proto =https`); a redirect
-   is not followed (`--max-redirs 0`); curl runs with `--fail`, so an HTTP error status, a
-   redirect or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
+   `curl` fills them from the release asset
+   `{releases_url}/v{version}/hlctrl-priv-x86_64-unknown-linux-musl` and the same URL plus
+   `.sig` (`release_url`). Every curl run is `https` only (`--proto =https`), follows no
+   redirect itself (`--max-redirs 0`, no `--location`), expands no URL pattern
+   (`--globoff`), and writes the status and any redirect target to stdout
+   (`--write-out '%{http_code} %{redirect_url}'`). curl runs with `--fail`, so an HTTP error
+   status or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
    `--max-filesize`) makes curl exit non-zero, which is the failed-child exec error (§4.5)
    carrying curl's status and stderr. curl's own cap applies only when it knows the size
    up front, so the child also runs with `RLIMIT_FSIZE` set to the same cap (`Cmd::file_size_limit`,
    set between fork and exec, core dumps off): a write past it ends curl with `SIGXFSZ`, the same
-   failed-child error, whatever the curl version or the response framing; a successful curl whose status is not 200 is
-   `command_failed`, reason `download`, with `target` and `http_status`. A staged file that
+   failed-child error, whatever the curl version or the response framing. A status of 200 is
+   the file. A redirect status (301, 302, 303, 307, 308) is followed once, by the helper, only
+   when `releases_url`'s host is exactly `github.com` (`redirect_hosts`): GitHub answers every
+   release asset download with a redirect to its storage host. The target must be at most
+   4096 bytes, `https://` followed by exactly `release-assets.githubusercontent.com` or
+   `objects.githubusercontent.com` (`GITHUB_ASSET_HOSTS`) and then `/`, so no userinfo, port or
+   other host, and only `[A-Za-z0-9-._~/?&=%+,;:]` after it (`check_redirect`); otherwise the
+   update is `denied`, rule `update_redirect`, with `target` the release URL. The accepted
+   target is fetched by a second curl run with the same flags and without the token, and must
+   answer 200 itself. Any other status, from either run, is `command_failed`, reason
+   `download`, with `target` and `http_status`. A staged file that
    is over the cap when read back is `limit_exceeded`. The connection times out after 30 s
    and the transfer after 600 s;
    `--disable` stops curl reading a `.curlrc`. When `/root/.config/hlctrl/registry-token`
    exists it must be a root-owned file with no group or other permission bit holding one
    token (`denied`, rule `registry_token`, or `validation_failed`, reason `registry_token`,
-   otherwise); curl receives it as `Authorization: Bearer <token>` in a config file on a pipe, never in argv. Without the file
-   the download is anonymous.
+   otherwise); curl receives it as `Authorization: Bearer <token>` in a config file on a pipe,
+   never in argv, and only on the request to `releases_url`, never on the redirected one.
+   Without the file the download is anonymous, which is all a public GitHub release needs.
 4. The signature file must be exactly 64 bytes, the raw Ed25519 (RFC 8032, PureEdDSA)
    signature over the exact downloaded bytes, under `update.public_key` (`validation_failed`,
    reason `signature`, with `target` the URL). Nothing downloaded runs before this passes.
@@ -3170,7 +3183,10 @@ pins signing keys in `/etc/hlctrl/allowed_signers` (§11.2, **Signed node policy
 change reaches the node only when a pinned key signed it, so the `update.public_key` is then
 as pinned as that file and the admin's signing key. The signature
 check proves the binary came from the holder of the signing key; it does not authenticate the
-registry. The release workflow signs with the private half (§13.3).
+release server or the redirect target. The release workflow signs with the private half and
+publishes the public half beside the binary as `hlctrl-priv-release-key.pub` (§13.3); a node
+pins it out of band, since a key fetched from the same place as the binary cannot vouch for
+it.
 
 **Programs and children.** `curl` (Debian: `/usr/bin/curl`, `/bin/curl`; NixOS:
 `/run/current-system/sw/bin/curl`), `systemctl` (Debian: `/usr/bin/systemctl`,
@@ -3930,8 +3946,9 @@ The module also creates:
 |---|---|---|
 | `hlctrl_priv_version` | (required) | `X.Y.Z` |
 | `hlctrl_priv_sha256` | (required) | Checksum of the binary |
-| `hlctrl_priv_url` | `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | |
-| `hlctrl_priv_registry_token` | unset | Optional token for the role's own download (sent as `Authorization: token <value>`); the helper's `helper.update` reads its own token from `/root/.config/hlctrl/registry-token`, which the role does not place |
+| `hlctrl_priv_releases_url` | `https://github.com/St0nefish/mcp-homelab-ctrl/releases/download` | The GitHub releases download base |
+| `hlctrl_priv_url` | `{{ hlctrl_priv_releases_url }}/v{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | `https` only; the signature is this URL plus `.sig`. The download sends no credentials |
+| `hlctrl_priv_registry_token` | unset | Root's container registry token (with `hlctrl_deploy_registry_host` and `_user`, written into root's docker config); never sent with the binary download. The helper's `helper.update` reads its own download token from `/root/.config/hlctrl/registry-token`, which the role does not place |
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
@@ -3990,9 +4007,9 @@ config clone, so an `update:` block (§5.2) in it reaches the node unchanged; th
 variable for it and does not place `/root/.config/hlctrl/registry-token`.
 `packaging/ansible/update-binary.{sh,yml}` is the way to update a helper that lacks
 `helper.update` and the break-glass path when `helper.update` cannot run (a node whose
-policy has no `update:` block, a registry the node cannot reach); it replaces the binary the
-same way (`.new`, `--version` and `check-policy`, `.prev`, rename) but checks the SHA-256 of
-the release's `.sha256` file and not the signature.
+policy has no `update:` block, a release server the node cannot reach); it replaces the binary
+the same way (`.new`, signature under the pinned key, `--version` and `check-policy`, `.prev`,
+rename) and also checks the SHA-256 of the release's `.sha256` file.
 
 ### 13.3 CI
 
@@ -4004,23 +4021,27 @@ the release's `.sha256` file and not the signature.
   - `hlctrl-priv --version` prints the workspace version;
   - `hlctrl-priv check-policy <fixture>` validates the repo's example policy.
 
-- **`release.yml`** (`release: published`; it never builds). Its `binaries` job fetches the
-  `hlctrl-priv` the VM suite tested for the released tree (`fetch-tested-priv.sh`), signs it
-  (`.gitea/scripts/sign-priv-binary.sh`) and uploads these files with
-  `PACKAGE_REGISTRY_TOKEN` (`publish-priv-binary.sh`):
+- **`release.yml`** (`release: published`). Its `binaries` job builds `hlctrl-priv` from a
+  fresh cargo home and target directory (`.github/scripts/build-priv-binary.sh`), signs it
+  (`.github/scripts/sign-priv-binary.sh`) and uploads these assets to the GitHub release
+  (`gh release upload --clobber`), so each is served at
+  `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`:
   - `hlctrl-priv-x86_64-unknown-linux-musl`;
   - `hlctrl-priv-x86_64-unknown-linux-musl.sha256`;
   - `hlctrl-priv-x86_64-unknown-linux-musl.sig`, the raw 64-byte Ed25519 (PureEdDSA,
     RFC 8032) signature over the exact bytes of the binary, made with
-    `openssl pkeyutl -sign -rawin` (OpenSSL 3).
+    `openssl pkeyutl -sign -rawin` (OpenSSL 3);
+  - `hlctrl-priv-release-key.pub`, the signing key's public half: one line, the standard
+    base64 of the raw 32-byte key, the exact form of a node's `update.public_key` (§5.2) and
+    the role's `hlctrl_priv_public_key`. A node pins it out of band: served beside the binary,
+    it protects later updates, not the install it came with.
 
   The private key is the PKCS#8 PEM Ed25519 secret `HLCTRL_SIGNING_KEY`. Signing fails
   closed: an empty key, OpenSSL older than 3, a signature that does not verify under the
-  key's own public half, or a `.sig` that is not 64 bytes aborts the job, so a release never
-  publishes an unsigned helper. The base64 raw public key is printed as a notice so the
-  operator can see which key signed; that is the value a node's `update.public_key` (§5.2)
-  must hold. The key is written to a 0600 file in a temporary directory, never printed and
-  never in argv.
+  key's own public half, a `.sig` that is not 64 bytes, or a public key that does not encode
+  to 44 characters of base64 aborts the job, so a release never publishes an unsigned helper.
+  The public key is also printed as a notice in the run. The private key is written to a 0600
+  file in a temporary directory, never printed and never in argv.
 
 - **`nixbump`** runs after `binaries` and opens a pull request on the GitHub repository
   named by the `NIX_CONFIG_REPO` variable, moving its `homelab-ctrl` flake input to the
@@ -4029,10 +4050,9 @@ the release's `.sha256` file and not the signature.
   blocks nothing. It is how a NixOS node picks the release up through its normal
   `nixos-upgrade` flow.
 
-- **Generic package layout:** `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/<X.Y.Z>/<file>`.
-  A version that is already published is an acceptable skip, as for the crates: the
-  published binary is downloaded and the `.sha256` is taken from it, never from the rebuild
-  (`.gitea/scripts/publish-priv-binary.sh`).
+- **Release asset layout:** `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`.
+  GitHub answers a download there with a redirect to its asset storage host, which
+  `helper.update` follows once (§11.2) and the Ansible role's `get_url` follows itself.
 
 ## 14. Testing
 
@@ -4333,14 +4353,17 @@ every op against a fake `docker`, so these cover what only the real CLI can show
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in
    `/etc/ssh/sshd_config.d/*.conf` scopes correctly on the Ubuntu nodes' OpenSSH. The
    `sshd -T -C` assertion in §13.2 is the gate.
-8. **Generic package download auth.** The owner's generic packages are
-   served anonymously: the binary and its `.sha256` download with HTTP 200 and no token.
-   `helper.update` therefore needs no token file; it sends `Authorization: Bearer <token>`
-   only when `/root/.config/hlctrl/registry-token` exists (§11.2), for a registry that
-   requires auth. Not verified: that the Gitea generic-package endpoint accepts the `Bearer`
-   prefix with a token (the Ansible role sends `Authorization: token <value>`).
+8. **GitHub release download.** A public GitHub release asset downloads anonymously:
+   `github.com/<owner>/<repo>/releases/download/<tag>/<file>` answers 302 with a signed URL on
+   `release-assets.githubusercontent.com`, which answers 200 (checked by hand with `curl
+   --max-redirs 0 --write-out '%{http_code} %{redirect_url}'`; GitHub has also used
+   `objects.githubusercontent.com`, so both are accepted). To be re-checked if GitHub moves
+   its asset storage: a new host is refused (`update_redirect`) until it is added to
+   `GITHUB_ASSET_HOSTS`. `helper.update` needs no token file for it. **Unverified:** a full
+   `helper.update` against a live release (the op is tested against a fake `curl`), and the
+   `Bearer` token header against a release server that requires one.
 9. **`helper.update` has no VM test.** **Unverified:** the Debian install path end to end on
-   a node (download from the registry, signature, swap, the next connection running the new
+   a node (download from the release, signature, swap, the next connection running the new
    binary) and the NixOS start of `nixos-upgrade.service`; the unit tests of
    `crates/hlctrl-priv/src/ops/update/tests.rs` and the controller's tests against canned
    helpers cover the op and its callers.

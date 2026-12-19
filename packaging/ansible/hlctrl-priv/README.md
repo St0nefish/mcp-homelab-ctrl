@@ -14,10 +14,9 @@ used from this repository's layout (a checkout or a submodule, e.g. `roles_path`
 |---|---|---|
 | `hlctrl_priv_version` | required | `X.Y.Z` of the release to install |
 | `hlctrl_priv_sha256` | required | sha256 of the binary (the release's `.sha256` file) |
-| `hlctrl_priv_public_key` | required unless the templated policy has `update.public_key` | the Ed25519 key releases are signed with: standard base64 of the raw 32-byte public key, the format of the policy's `update.public_key` (equal to it when both are set). The binary is downloaded beside the installed one, and its `.sig` (the URL plus `.sig`) must verify under this key on the node (`files/verify-signature.sh`, OpenSSL 3) before it is moved into place; an installed binary with the pinned checksum is not downloaded again, but its signature is still checked. A failure leaves the installed binary as it was |
-| `hlctrl_priv_registry_base` | required unless `hlctrl_priv_url` is set | the generic package base a mirror of the binary is published to (Gitea: `https://<host>/api/packages/<owner>/generic`); for the GitHub release (the usual source) set `hlctrl_priv_url` to the release asset instead |
-| `hlctrl_priv_url` | `<hlctrl_priv_registry_base>/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location |
-| `hlctrl_priv_registry_token` | unset | token for the download, sent as `Authorization: token <value>` |
+| `hlctrl_priv_public_key` | required unless the templated policy has `update.public_key` | the Ed25519 key releases are signed with: standard base64 of the raw 32-byte public key, the format of the policy's `update.public_key` (equal to it when both are set) and of each release's `hlctrl-priv-release-key.pub` asset. Pin it out of band (`packaging/README.md`, "The release key"), not from the release being installed. The binary is downloaded beside the installed one, and its `.sig` (the URL plus `.sig`) must verify under this key on the node (`files/verify-signature.sh`, OpenSSL 3) before it is moved into place; an installed binary with the pinned checksum is not downloaded again, but its signature is still checked. A failure leaves the installed binary as it was |
+| `hlctrl_priv_releases_url` | `https://github.com/St0nefish/mcp-homelab-ctrl/releases/download` | the GitHub releases download base; the binary is the asset of release `v<hlctrl_priv_version>` under it. Change it only for a fork or a mirror with the same layout |
+| `hlctrl_priv_url` | `<hlctrl_priv_releases_url>/v{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | download location (`https` only); the signature is this URL plus `.sig`. The download sends no credentials |
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
 | `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the networks the controller connects from, e.g. the LAN plus a VPN range such as `100.64.0.0/10` |
@@ -40,19 +39,20 @@ The variables `hlctrl_priv_config_repo_url`, `hlctrl_priv_config_git_credentials
 are refused; the node policy lives in the homelab-state repo, so use
 `hlctrl_priv_policy_repo_url` and `hlctrl_priv_policy_git_credentials` (and
 `hlctrl_priv_config_dir` when not at its default)
-(`docs/decisions/two-caller-roles-upgrade.md`).
+(`docs/decisions/two-caller-roles-upgrade.md`). `hlctrl_priv_registry_base` is refused as
+well: set `hlctrl_priv_releases_url` (or leave its default) or `hlctrl_priv_url`.
 
 ## Self-update policy block
 
-The policy may carry an `update` section for the helper's `helper.update` op (`registry_url`,
-`public_key` of the Ed25519 key releases are signed with, `channel`; see
-`packaging/policy.example.yaml`). The role has no variable for it: the template is
+The policy may carry an `update` section for the helper's `helper.update` op (`releases_url`,
+the GitHub releases download base; `public_key` of the Ed25519 key releases are signed with;
+`channel`; see `packaging/policy.example.yaml`). The role has no variable for it: the template is
 `{{ hlctrl_priv_policy }}` verbatim, and in policy-repo mode the policy is the node's file in
 the homelab-state repo, so the block is written into that text and nothing else is needed. The role
 also does not place the optional `/root/.config/hlctrl/registry-token` that `helper.update`
-reads when the registry needs a token; `hlctrl_priv_registry_token` is only for the role's own
-download. A helper without `helper.update` is updated with
-`packaging/ansible/update-binary.sh`.
+sends to a release server that needs a token (a public GitHub release needs none);
+`hlctrl_priv_registry_token` is only for root's container registry auth. A helper without
+`helper.update` is updated with `packaging/ansible/update-binary.sh`.
 
 ## Policy-repo mode
 

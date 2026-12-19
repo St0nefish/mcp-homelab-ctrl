@@ -306,9 +306,9 @@ impl std::fmt::Display for HelperVersion {
 }
 
 /// `helper.update` (§11.2): install the signed release `version` of the
-/// helper from the policy's `update.registry_url` (Debian), or start the
+/// helper from the policy's `update.releases_url` (Debian), or start the
 /// node's `nixos-upgrade.service` (NixOS). The request names only the
-/// version: the URL, package, file and key come from the node.
+/// version: the URL, asset, file and key come from the node.
 pub struct HelperUpdate;
 
 impl Op for HelperUpdate {
