@@ -90,6 +90,12 @@ pub enum PolicyError {
     /// `snapshots.pre_ttl` is not a [`SnapshotTtl`].
     #[error("snapshots.pre_ttl {value:?} {rule}")]
     PreTtl { value: String, rule: &'static str },
+    /// `snapshots.ttl_property` is not a ZFS user property name.
+    #[error("snapshots.ttl_property: {source}")]
+    TtlProperty {
+        #[source]
+        source: NameError,
+    },
     /// `sanoid.config` is not an absolute, normalized path to a file named
     /// `sanoid.conf`.
     #[error("sanoid.config {value:?} {rule}")]
@@ -142,13 +148,17 @@ impl Sanoid {
     }
 }
 
-/// The `dredge:ttl` stamped on a pre-op snapshot (one whose dataset sets or
+/// The retention TTL stamped on a pre-op snapshot (one whose dataset sets or
 /// inherits none) when the policy has no `snapshots.pre_ttl`.
 pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
 
 /// The type of `snapshots.pre_ttl`; defined with the `zfs.snapshot` wire
 /// types, whose `ttl` param is the same value.
 pub use crate::proto::zfs_ops::SnapshotTtl;
+
+/// The type of `snapshots.ttl_property` and its default; defined with the
+/// ZFS wire types, whose property checks take it.
+pub use crate::proto::zfs_ops::{DEFAULT_TTL_PROPERTY, TtlProperty};
 
 /// The validated `update` section (§11.2, `helper.update`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +365,7 @@ pub struct Policy {
     sanoid: Option<Sanoid>,
     btrfs_subvolumes: Option<RuleSet>,
     pre_snapshot_ttl: SnapshotTtl,
+    ttl_property: TtlProperty,
 }
 
 impl Policy {
@@ -432,6 +443,16 @@ impl Policy {
             value: raw_ttl.to_string(),
             rule,
         })?;
+        let ttl_property = match file
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.ttl_property.as_deref())
+        {
+            Some(raw) => {
+                TtlProperty::parse(raw).map_err(|source| PolicyError::TtlProperty { source })?
+            }
+            None => TtlProperty::default(),
+        };
 
         Ok(Self {
             file,
@@ -443,14 +464,22 @@ impl Policy {
             sanoid,
             btrfs_subvolumes,
             pre_snapshot_ttl,
+            ttl_property,
         })
     }
 
-    /// The `dredge:ttl` `zfs.snapshot` stamps on each pre-op snapshot whose
+    /// The retention TTL `zfs.snapshot` stamps on each pre-op snapshot whose
     /// dataset sets or inherits none: `snapshots.pre_ttl`, or
     /// [`DEFAULT_PRE_SNAPSHOT_TTL`].
     pub fn pre_snapshot_ttl(&self) -> &SnapshotTtl {
         &self.pre_snapshot_ttl
+    }
+
+    /// The ZFS user property the node's snapshot reaper reads a `pre-`
+    /// snapshot's retention TTL from, whose namespace is reserved to the
+    /// admin: `snapshots.ttl_property`, or [`DEFAULT_TTL_PROPERTY`].
+    pub fn ttl_property(&self) -> &TtlProperty {
+        &self.ttl_property
     }
 
     /// The `update` section, when the policy has one: `helper.update` is
@@ -1132,6 +1161,7 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         let file = get.to_file();
         assert!(file.update.is_none());
@@ -1182,6 +1212,7 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         assert!(get.to_file().sanoid.is_none());
     }
@@ -1234,7 +1265,58 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         assert!(get.to_file().snapshots.is_none());
+    }
+
+    #[test]
+    fn the_ttl_property_defaults_and_is_overridable() {
+        assert_eq!(
+            policy(base()).unwrap().ttl_property().as_str(),
+            DEFAULT_TTL_PROPERTY
+        );
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"pre_ttl": "7d"});
+        assert_eq!(
+            policy(v).unwrap().ttl_property().as_str(),
+            DEFAULT_TTL_PROPERTY
+        );
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"ttl_property": "org.example:retain"});
+        let p = policy(v).unwrap();
+        assert_eq!(p.ttl_property().as_str(), "org.example:retain");
+        assert_eq!(p.ttl_property().namespace(), "org.example:");
+        // The property, and only it of the section, reaches the controller.
+        let get = crate::proto::ops::PolicyGetResult {
+            digest: "sha256:00".into(),
+            peer_uid: p.peer_uid(),
+            roots: p.file().roots.clone(),
+            fs: p.file().fs.clone(),
+            ttl_property: Some(p.ttl_property().clone()),
+        };
+        let back = Policy::from_file(get.to_file()).unwrap();
+        assert_eq!(back.ttl_property().as_str(), "org.example:retain");
+    }
+
+    #[test]
+    fn a_bad_ttl_property_fails_the_load() {
+        for bad in [
+            "",
+            "ttl",
+            "Dredge:ttl",
+            "dredge:",
+            "-x:ttl",
+            "a b:c",
+            "x:ttl\n",
+        ] {
+            let mut v = base();
+            v["snapshots"] = serde_json::json!({"ttl_property": bad});
+            let e = policy(v).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::TtlProperty { .. }),
+                "{bad:?}: {e}"
+            );
+        }
     }
 }

@@ -220,6 +220,7 @@ mod tests {
                 })
                 .collect(),
             fs,
+            ttl_property: None,
         }
     }
 

@@ -153,7 +153,7 @@ Ratchet item identity: per service, the capability name or key path plus its can
 | H5.2 | `block_datasets` | KEEP | | | |
 | H5.3 | `docker_system` (datasets) | FLOOR | | | with H4.6 |
 | H5.4 | `pool_root` create/destroy (`ops/zfs.rs` `create`, `destroy`, `destroy_keys`) | FLOOR | | | |
-| H5.5 | `reserved_property` `dredge:*` (`ops/zfs.rs` `refuse_reserved`) | ADMIN-ALLOW + TENANT-STRICT | may set a retention TTL | refused | |
+| H5.5 | `reserved_property`: the TTL property's namespace, `dredge:*` by default (`ops/zfs.rs` `refuse_unsettable`) | ADMIN-ALLOW + TENANT-STRICT | may set a retention TTL | refused | |
 | H5.6 | non-settable native props (`proto/zfs_ops.rs` `SetNative`) | ADMIN-APPROVE + KEEP (`encryption`) + FLOOR (mountpoint outside roots) + TENANT-STRICT | `mountpoint` (inside roots), `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache`, `volsize` behind `homelab_dataset_set` (already flagged) | `authz.rs` `GRANT_SETTABLE_PROPS` unchanged | `encryption` cannot change after create in ZFS |
 | H5.7 | `sharenfs` grammar (`check_sharenfs`) | ADMIN-APPROVE (`on`, wildcard, `/0`) + DELETE (IPv6) + TENANT-STRICT | behind `homelab_dataset_set` / `homelab_dataset_share` (share is unflagged today: gap 4) | not grantable | |
 | H5.8 | `pre-*` only rollback / snapshot destroy | ADMIN-APPROVE + TENANT-STRICT | any snapshot, behind `homelab_dataset_rollback` / `homelab_snapshot_destroy` (already flagged) | `pre-*` only | |

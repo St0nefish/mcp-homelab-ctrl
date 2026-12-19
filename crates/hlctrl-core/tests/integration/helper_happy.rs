@@ -629,9 +629,10 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     let (content, _) = read_file(&client, "files", &data).await.expect("read");
     assert_eq!(content, b"before\n", "rollback restored the content");
 
-    // A caller's `ttl` is stamped on the snapshot even over a `dredge:ttl`
-    // the dataset sets itself (set here as the operator would, with `zfs`).
-    guest_root_ok(&format!("zfs set dredge:ttl=1d '{ds}'"));
+    // A caller's `ttl` is stamped on the snapshot, in the TTL property the
+    // suite's policy names (`itest:ttl`), even over one the dataset sets
+    // itself (set here as the operator would, with `zfs`).
+    guest_root_ok(&format!("zfs set itest:ttl=1d '{ds}'"));
     let ttl_snap = call::<ZfsSnapshot>(
         &client,
         json!({"dataset": ds, "slug": "itest-ttl", "ttl": "3w"}),
@@ -641,7 +642,7 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
     .snapshot;
     assert_eq!(
         guest_root_ok(&format!(
-            "zfs get -H -o value,source dredge:ttl '{ttl_snap}'"
+            "zfs get -H -o value,source itest:ttl '{ttl_snap}'"
         ))
         .trim(),
         "3w\tlocal",

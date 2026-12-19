@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_utc_formats_the_dredge_timestamp() {
+    fn compact_utc_formats_the_snapshot_timestamp() {
         assert_eq!(compact_utc(0), "19700101T000000");
         // 2026-10-06T12:34:56Z
         assert_eq!(compact_utc(1_791_290_096), "20261006T123456");

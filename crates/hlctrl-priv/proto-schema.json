@@ -22941,6 +22941,12 @@
               "type": "object"
             },
             "type": "object"
+          },
+          "ttl_property": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

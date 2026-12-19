@@ -1188,6 +1188,7 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
             })
             .collect(),
         fs,
+        ttl_property: None,
     }
 }
 

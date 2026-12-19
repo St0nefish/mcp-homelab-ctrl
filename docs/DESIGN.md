@@ -231,7 +231,8 @@ On every managed node:
   projects and allowance (compose, exec, logs, `secret.*`), to the floor's
   tenant-only rules on paths and files (reads of snapshot directories,
   `docker/system`, the helper's own files; no absolute path), and to the
-  strict ZFS rules (no `dredge:` or owner-only property, `pre-*` snapshots
+  strict ZFS rules (no property in the node's reserved retention namespace
+  and no owner-only property, `pre-*` snapshots
   only for a rollback or snapshot destroy); an admin meets the floor alone.
   The ops whose rules do not differ by role (`proc.*`, `nfsd.*`, the destroy
   session's steps) decode the role and judge both alike.
@@ -240,8 +241,12 @@ On every managed node:
   and caches it beside the `meta.hello` result for the pooled session; a changed
   `policy_digest` refetches it. `hlctrl_core::node_policy::NodePolicy` builds the
   controller's `PathGuard` from it and maps an absolute path to its
-  `{root, rel}`. Controller-side checks are early errors only; the helper is
-  authoritative. A policy that fails validation is `node_policy`.
+  `{root, rel}`. The result carries the policy's roots and `fs`, and of its
+  `snapshots` section only `ttl_property`, from which the server tells which
+  properties of an admin's dataset create are in the reserved retention
+  namespace (trigger `dataset_props`). Controller-side checks are early errors
+  only; the helper is authoritative. A policy that fails validation is
+  `node_policy`.
 - **Redaction stays on the controller.** The helper returns raw file content;
   the controller masks it with the policy's `fs.redact` rules before anything
   reaches an agent. No tool returns the policy or its block lists.

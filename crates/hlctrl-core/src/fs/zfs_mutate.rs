@@ -20,10 +20,10 @@ use std::collections::BTreeMap;
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetNative, SetProp,
-    SnapshotName, SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
-    ZfsDestroySnapshot, ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams,
-    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
-    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    SnapshotName, SnapshotParams, SnapshotTtl, TtlProperty, ZfsCreate, ZfsCreateParams,
+    ZfsCreateResult, ZfsDestroySnapshot, ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold,
+    ZfsReleaseParams, ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams,
+    ZfsShare, ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
     ZfsSnapshotsParams,
 };
 
@@ -90,7 +90,7 @@ pub fn parse_hold_tag(tag: &str) -> Result<HoldTag> {
     HoldTag::parse(tag).map_err(|e| invalid(e.to_string()))
 }
 
-/// A snapshot's `dredge:ttl` from a caller: the helper's own rule
+/// A snapshot's retention TTL from a caller: the helper's own rule
 /// ([`SnapshotTtl::parse`]: 1 to 6 digits with no leading `0`, then one unit
 /// of `s`, `m`, `h`, `d`, `w` or `y`; `never` and a bare number refused).
 ///
@@ -146,7 +146,7 @@ pub fn with_changelog(e: HlError, changelog: serde_json::Value) -> HlError {
 pub enum SnapshotCreateRequest {
     /// `zfs.snapshot` of `dataset`, with `hold` placed on the new snapshot
     /// when given, and stamped with `ttl` when given (absent: the dataset's
-    /// own `dredge:ttl`, else the node policy's `snapshots.pre_ttl`). Op key
+    /// own TTL property, else the node policy's `snapshots.pre_ttl`). Op key
     /// `snapshot.create`.
     Create {
         dataset: Dataset,
@@ -224,13 +224,17 @@ impl SnapshotCreateRequest {
 /// the helper's own rule for that property and caller
 /// ([`SetProp::check_value_for`]).
 ///
+/// The node's retention TTL property is the helper's to judge: a tenant's
+/// property in its reserved namespace is refused there (`denied`,
+/// `reserved_property`), and an admin's value of the TTL property that is no
+/// TTL is the helper's `invalid_input`.
+///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] for a property the helper cannot set
 /// (`encryption`, ...), one the caller may not ([`parse_prop`]), or a value
 /// it refuses (for `sharenfs`, anything outside the caller's option
-/// grammar). A tenant's `dredge:` property is left to the helper, whose
-/// `denied` (`reserved_property`) names it.
+/// grammar).
 pub fn parse_set(prop: &str, value: &str, caller: CallerKind) -> Result<(SetProp, String)> {
     let prop = parse_prop(prop, caller)?;
     prop.check_value_for(value, caller)
@@ -248,9 +252,9 @@ pub fn parse_set(prop: &str, value: &str, caller: CallerKind) -> Result<(SetProp
 pub fn parse_prop(prop: &str, caller: CallerKind) -> Result<SetProp> {
     let prop = SetProp::parse(prop).map_err(|e| invalid(e.to_string()))?;
     match &prop {
-        SetProp::Native(_) if !prop.settable_by(caller) => Err(invalid(format!(
-            "{prop} is not a settable property for this caller"
-        ))),
+        SetProp::Native(n) if caller == CallerKind::Tenant && n.admin_only() => Err(invalid(
+            format!("{prop} is not a settable property for this caller"),
+        )),
         _ => Ok(prop),
     }
 }
@@ -318,17 +322,18 @@ impl CreateRequest {
     }
 
     /// The properties of this create that a tenant could not set as they
-    /// are named: one the helper keeps from a tenant (an admin-only native
-    /// property, the reserved `dredge:` namespace) or a value only an admin's
-    /// grammar admits (a wider `sharenfs`). A create of none of them is an
-    /// ordinary one; each is what the admin's approval of a create is for
-    /// (trigger `dataset_props`).
-    pub fn relaxed_props(&self) -> Vec<String> {
+    /// are named, on a node whose retention TTL property is `ttl`
+    /// ([`ZfsManager::ttl_property`]): one the helper keeps from a tenant (an
+    /// admin-only native property, one in the TTL property's reserved
+    /// namespace) or a value only an admin's grammar admits (a wider
+    /// `sharenfs`). A create of none of them is an ordinary one; each is what
+    /// the admin's approval of a create is for (trigger `dataset_props`).
+    pub fn relaxed_props(&self, ttl: &TtlProperty) -> Vec<String> {
         self.params
             .props
             .iter()
             .filter(|(prop, value)| {
-                !prop.settable_by(CallerKind::Tenant)
+                !prop.settable_by(CallerKind::Tenant, ttl)
                     || prop.check_value_for(value, CallerKind::Tenant).is_err()
             })
             .map(|(prop, value)| format!("{}={value}", prop.as_str()))
@@ -367,8 +372,8 @@ impl ZfsManager {
     /// helper places that hold on the new snapshot in the same call; a hold
     /// that fails after the snapshot was taken keeps the hold's own error,
     /// with `data.snapshot` naming the snapshot (which exists, unheld) and
-    /// `data.unheld: true`. With `ttl`, the helper stamps it as the
-    /// snapshot's `dredge:ttl` whatever the dataset sets or inherits.
+    /// `data.unheld: true`. With `ttl`, the helper stamps it in the
+    /// snapshot's TTL property whatever the dataset sets or inherits.
     pub async fn create_snapshot(
         &self,
         dataset: &Dataset,
@@ -742,19 +747,26 @@ mod tests {
             ("sharenfs", "on"),
             ("sharenfs", "rw=*.lan"),
         ];
+        let def = TtlProperty::default();
         for (prop, value) in relaxed {
             let req = parse(&[(prop, value)], CallerRole::Admin).unwrap();
-            assert_eq!(req.relaxed_props(), [format!("{prop}={value}")]);
-            // A tenant's `dredge:` property is left to the helper, whose `denied`
-            // names it; the rest is refused here.
+            assert_eq!(req.relaxed_props(&def), [format!("{prop}={value}")]);
+            // A tenant's reserved property is left to the helper, whose
+            // `denied` names it; the rest is refused here.
             if prop != "dredge:ttl" {
                 assert!(parse(&[(prop, value)], tenant()).is_err(), "{prop}={value}");
             }
         }
-        assert!(
-            parse(&[("dredge:ttl", "soon")], CallerRole::Admin).is_err(),
-            "a retention is a TTL"
-        );
+        // The reserved namespace is the node's: another TTL property moves it.
+        let other = TtlProperty::parse("org.example:retain").unwrap();
+        let req = parse(&[("dredge:ttl", "30d")], CallerRole::Admin).unwrap();
+        assert!(req.relaxed_props(&other).is_empty());
+        let req = parse(&[("org.example:retain", "30d")], CallerRole::Admin).unwrap();
+        assert_eq!(req.relaxed_props(&other), ["org.example:retain=30d"]);
+        assert!(req.relaxed_props(&def).is_empty());
+        // Whether a value is a TTL is the helper's to judge, for the TTL
+        // property this node names.
+        assert!(parse(&[("dredge:ttl", "soon")], CallerRole::Admin).is_ok());
         // Ordinary properties, including a strict `sharenfs`, relax nothing.
         let ordinary = &[
             ("compression", "lz4"),
@@ -763,7 +775,12 @@ mod tests {
             ("sharenfs", "rw=@10.0.0.0/8"),
         ];
         for caller in [CallerRole::Admin, tenant()] {
-            assert!(parse(ordinary, caller).unwrap().relaxed_props().is_empty());
+            assert!(
+                parse(ordinary, caller)
+                    .unwrap()
+                    .relaxed_props(&def)
+                    .is_empty()
+            );
         }
         // The mountpoint is its own argument, for every caller.
         for caller in [CallerRole::Admin, tenant()] {
