@@ -7,11 +7,12 @@ name: CI fast
 #   changes  did the PR touch a code path? (.github/scripts/code-paths.sh)
 #   lint     always: actionlint (pinned, checksum-verified), shellcheck of the CI
 #            scripts, the Rust-version single-source check
+#   flake    the flake's module-policy-modes check (docker), only when a code path changed
 #   checks   checks.yml fast tier (fmt, clippy, unit tests, advisories), only when
 #            a code path changed — a docs-only or version-only PR still gets `ci-fast`
 #   ci-fast  the required check; never skipped, every needed job named explicitly
 #
-# Runs the PR's own copy of this file, on GitHub-hosted runners.
+# Runs the PR's own copy of this file, on the self-hosted runners.
 
 on:
   pull_request:
@@ -27,7 +28,7 @@ permissions:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -48,12 +49,16 @@ jobs:
           echo "code=${code}" | tee -a "$GITHUB_OUTPUT"
 
   lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: self-hosted
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Install shellcheck
+        run: command -v shellcheck >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends shellcheck; }
 
       - name: shellcheck
         run: |
@@ -84,18 +89,42 @@ jobs:
       - name: Rust version only in rust-toolchain.toml
         run: .github/scripts/check-rust-pin.sh
 
+      # The workspace version rules: one version, every member inherits it, internal pins match.
+      - name: Workspace version rules
+        run: .github/scripts/check-workspace-version.sh HEAD
+
+  # The flake's eval-only module check (docker/dev/nix-check.sh runs it in a pinned nixos/nix
+  # container on the runner's docker daemon).
+  flake:
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: self-hosted
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Flake module checks
+        run: docker/dev/nix-check.sh module-policy-modes
+
   checks:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
+    # checks.yml's slow-tier `vm` job asks for packages: read; a called workflow cannot
+    # hold more than its caller grants, even for jobs this tier skips.
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/checks.yml
     with:
       fast: true
       slow: false
 
   ci-fast:
-    needs: [changes, lint, checks]
+    needs: [changes, lint, flake, checks]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 5
     steps:
       - name: Require every job to have passed
@@ -103,13 +132,16 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           LINT: ${{ needs.lint.result }}
           CHECKS: ${{ needs.checks.result }}
+          FLAKE: ${{ needs.flake.result }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
           [[ "$CHANGES" == success ]] || { echo "::error::changes: ${CHANGES}"; exit 1; }
           [[ "$LINT" == success ]] || { echo "::error::lint: ${LINT}"; exit 1; }
           if [[ "$CODE" == true ]]; then
             [[ "$CHECKS" == success ]] || { echo "::error::checks: ${CHECKS}"; exit 1; }
+            [[ "$FLAKE" == success ]] || { echo "::error::flake: ${FLAKE}"; exit 1; }
           else
             [[ "$CHECKS" == skipped ]] || { echo "::error::checks: ${CHECKS} with no code change"; exit 1; }
+            [[ "$FLAKE" == skipped ]] || { echo "::error::flake: ${FLAKE} with no code change"; exit 1; }
           fi
           echo "ci-fast passed (code paths changed: ${CODE})"

@@ -50,7 +50,7 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     permissions:
       contents: read
@@ -193,7 +193,7 @@ jobs:
   # ── module: image ──
   image:
     needs: [check]
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     environment: release
     permissions:
@@ -245,15 +245,15 @@ jobs:
   # ── end module ──
 
   # ── module: binaries ──
-  # The node helper hlctrl-priv, static musl, built from a fresh CARGO_HOME and target dir
-  # (build-priv-binary.sh), signed with the release Ed25519 key (sign-priv-binary.sh) and
+  # The node helper hlctrl-priv the VM suite tested for the promoted image's tree, byte for
+  # byte (never rebuilt), signed with the release Ed25519 key (sign-priv-binary.sh) and
   # uploaded to the release with its checksum and signature, and the key's public half
   # (hlctrl-priv-release-key.pub: the standard base64 of the raw 32-byte key, the node
   # policy's update.public_key encoding) so anyone can verify. The tag's commit is the one
   # master.yml verified.
   binaries:
-    needs: [check]
-    runs-on: ubuntu-latest
+    needs: [check, image]
+    runs-on: self-hosted
     timeout-minutes: 45
     environment: release
     permissions:
@@ -266,11 +266,23 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Install pinned toolchain and musl target
-        run: rustup toolchain install --target x86_64-unknown-linux-musl
-
-      - name: Build hlctrl-priv
-        run: .github/scripts/build-priv-binary.sh
+      # The bytes the slow tier's VM suite installed and tested for the promoted image's
+      # tree (the image's revision label), never rebuilt here. Fails closed: no artifact
+      # (older than its retention, or the tree never reached the VM suite) means the
+      # tree has no tested helper; re-run the slow tier for it, then re-run this job.
+      - name: Fetch the tested hlctrl-priv
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no usable revision: '${REVISION}'"; exit 1; }
+          name="hlctrl-priv-${REVISION}"
+          run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${name}&per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty')
+          [[ -n "$run_id" ]] || { echo "::error::no unexpired artifact ${name}: the tree ${REVISION} has no tested helper."; exit 1; }
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$name" --dir dist/hlctrl-priv
+          ls -l dist/hlctrl-priv
+          (cd dist/hlctrl-priv && sha256sum -c hlctrl-priv-x86_64-unknown-linux-musl.sha256)
 
       - name: Sign hlctrl-priv (Ed25519)
         env:
@@ -290,9 +302,69 @@ jobs:
             --clobber --repo "$GITHUB_REPOSITORY"
   # ── end module ──
 
+  # ── module: nixbump ──
+  # Opens a PR on the flake repo vars.NIX_CONFIG_REPO (owner/name) moving its homelab-ctrl
+  # input to this tag. Not a deliverable: `roll` does not wait for it, and a failure here
+  # blocks nothing. Runs only after the helper binary is published, and only when
+  # NIX_CONFIG_REPO is set. Needs docker (the script runs `nix flake update` in a pinned
+  # nixos/nix container).
+  nixbump:
+    needs: [check, binaries]
+    if: ${{ !cancelled() && vars.NIX_CONFIG_REPO != '' && needs.check.result == 'success' && needs.binaries.result == 'success' }}
+    runs-on: self-hosted
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Without NIX_CONFIG_PAT the script warns and succeeds.
+      - name: Open the nix-config bump PR
+        env:
+          NIX_CONFIG_PAT: ${{ secrets.NIX_CONFIG_PAT }}
+          NIX_CONFIG_REPO: ${{ vars.NIX_CONFIG_REPO }}
+          BUMP_AUTHOR_EMAIL: ${{ vars.CI_COMMIT_EMAIL }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: .github/scripts/open-nix-config-bump.sh
+  # ── end module ──
+
+  # ── module: deploy ──
+  # After image and binaries: the new server's startup helper update fetches the published
+  # hlctrl-priv. Watchtower poke plus a /healthz gate. Reaches the LAN (Watchtower, the
+  # deployed server), so it runs on the self-hosted runner.
+  deploy:
+    needs: [check, image, binaries]
+    runs-on: self-hosted
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # /healthz reports the build's short tree (the HLCTRL_MCP_GIT_SHA build arg), which
+      # is the promoted image's revision label.
+      - name: Redeploy and verify
+        shell: bash
+        env:
+          WATCHTOWER_URL: ${{ vars.WATCHTOWER_URL }}
+          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
+          DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
+          DEPLOY_HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
+          MCP_IMAGE: ${{ needs.check.outputs.image }}
+          REVISION: ${{ needs.check.outputs.revision }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: SHORT_SHA="${REVISION:0:7}" .github/scripts/deploy-watchtower.sh
+  # ── end module ──
+
   notes:
     needs: [check]
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 10
     permissions:
       contents: write
@@ -319,10 +391,13 @@ jobs:
       # ── module: binaries ──
       - binaries
       # ── end module ──
+      # ── module: deploy ──
+      - deploy
+      # ── end module ──
     # Only after everything shipped: until then master keeps X.Y.Z, so a failed release
     # is fixed and re-released under the same version.
     if: ${{ !cancelled() && needs.check.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     steps:
       # The App, never GITHUB_TOKEN: a PR or arming made with GITHUB_TOKEN starts no
@@ -343,8 +418,7 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
 
-      - name: Install the pinned toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/rust
 
       - uses: taiki-e/install-action@v2
         with:
