@@ -10,10 +10,16 @@ name: Auto-merge
 # master.yml (the merge's push) would run. GitHub withholds the App secrets from fork
 # PRs, so only same-repo branches can auto-merge.
 #
+# pull_request_target, not pull_request: the workflow definition (the `if` below and
+# `runs-on: self-hosted`) is master's copy, so a fork's PR cannot edit it to run its own
+# steps on the self-hosted runner. Nothing here checks out or runs the PR's code; the job
+# only calls the API. For any other PR the `if` is false and no runner is allocated. The
+# `if` also requires the PR's branch to live in this repository.
+#
 # Not a required check, so gating it by author is safe.
 
 on:
-  pull_request:
+  pull_request_target:
     branches: [master]
     types: [opened, reopened, ready_for_review]
 
@@ -22,7 +28,10 @@ permissions:
 
 jobs:
   auto-merge:
-    if: github.event.pull_request.user.login == 'St0nefish' && !github.event.pull_request.draft
+    if: >-
+      github.event.pull_request.user.login == 'St0nefish'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
     runs-on: self-hosted
     timeout-minutes: 10
     steps:
