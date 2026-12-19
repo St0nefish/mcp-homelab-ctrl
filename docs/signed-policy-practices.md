@@ -127,8 +127,13 @@ the node accepts a merge whose `nodes/<host>/` tree equals a signed commit's.
 
 - `ansible-playbook --check` fails the sshd assertion, because the validation tasks that
   feed it are skipped in check mode. This is an artifact of check mode, not a real failure.
-- Set `hlctrl_priv_registry_base` (or `hlctrl_priv_url`) and `hlctrl_priv_public_key` in
-  `group_vars` so no `-e` flags are needed.
+- Set `hlctrl_priv_public_key` in `group_vars` so no `-e` flags are needed. It is the release
+  key: the content of the `hlctrl-priv-release-key.pub` asset every release publishes, the
+  same value as each node policy's `update.public_key`. Pin it out of band, once: a key
+  served beside the binary protects only later updates, not the first install, so compare it
+  with a copy from another channel before you trust it (`packaging/README.md`, *The release
+  key*). The binary comes from the GitHub release by default (`hlctrl_priv_releases_url`);
+  set that or `hlctrl_priv_url` only for a fork or a mirror.
 - Keep `hlctrl_priv_version` and `hlctrl_priv_sha256` in `group_vars` current. The role
   installs the pinned binary whenever the installed binary's checksum differs from
   `hlctrl_priv_sha256`, so a pin left behind an updated helper downgrades it on the next

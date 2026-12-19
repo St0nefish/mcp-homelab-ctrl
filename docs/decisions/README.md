@@ -36,6 +36,9 @@ Two files here are not history. They are living specs that are kept in this dire
 
 ## Design records
 
+- [`helper-update-github-releases.md`](helper-update-github-releases.md): the upgrade steps for
+  a node whose `helper.update` downloaded from a generic package registry to the GitHub
+  releases layout (`update.releases_url`).
 - [`signed-node-policy.md`](signed-node-policy.md): verifying commits in `policy.sync` so
   the forge is no longer the only trust root for node policy.
 - [`triage-proposals.md`](triage-proposals.md): durable approve-to-execute proposals for

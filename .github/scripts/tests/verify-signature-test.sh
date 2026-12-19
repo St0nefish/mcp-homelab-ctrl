@@ -43,4 +43,23 @@ check refuse "a key that is not base64 of 32 bytes" "${work}/bin" "${work}/bin.s
 check refuse "an empty key" "${work}/bin" "${work}/bin.sig" ""
 check refuse "a missing signature file" "${work}/bin" "${work}/none.sig" "$pub"
 
+# sign-priv-binary.sh itself: its .sig verifies under the key it publishes as
+# hlctrl-priv-release-key.pub, which is one line in the policy's update.public_key form.
+rel="${work}/release"
+mkdir "$rel"
+cp "${work}/bin" "${rel}/hlctrl-priv-x86_64-unknown-linux-musl"
+if ! SIGNING_KEY=$(cat "${work}/key.pem") OUT_DIR="$rel" "${root}/.github/scripts/sign-priv-binary.sh" >/dev/null 2>&1; then
+  echo "FAIL: sign-priv-binary.sh failed"
+  failed=1
+fi
+published=$(cat "${rel}/hlctrl-priv-release-key.pub" 2>/dev/null || true)
+if [[ "$(wc -l <"${rel}/hlctrl-priv-release-key.pub" 2>/dev/null)" == 1 && "$published" == "$pub" ]]; then
+  echo "ok: the published release key is the signing key's raw base64, one line"
+else
+  echo "FAIL: hlctrl-priv-release-key.pub is '${published}', expected '${pub}'"
+  failed=1
+fi
+check pass "a release signed by sign-priv-binary.sh, under its published key" \
+  "${rel}/hlctrl-priv-x86_64-unknown-linux-musl" "${rel}/hlctrl-priv-x86_64-unknown-linux-musl.sig" "$published"
+
 exit "$failed"

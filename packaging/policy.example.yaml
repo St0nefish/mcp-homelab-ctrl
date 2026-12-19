@@ -27,17 +27,22 @@ fs:
 
 # helper.update: where this node's helper fetches its own signed releases from.
 # Absent, helper.update is refused as unavailable. On Debian the helper downloads
-#   <registry_url>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
+#   <releases_url>/v<version>/hlctrl-priv-x86_64-unknown-linux-musl
 # and the same URL plus .sig (the raw 64-byte Ed25519 signature), verifies the
 # signature with public_key, runs the release's --version and check-policy, then
 # installs it beside a .prev copy of the current binary. On NixOS it starts
-# nixos-upgrade.service instead. A registry token, if the packages are private, is
-# read from /root/.config/hlctrl/registry-token (root-owned, mode 0600).
+# nixos-upgrade.service instead. GitHub answers a release download with a redirect
+# to its asset storage host; the helper follows that one redirect, and only from
+# github.com to release-assets.githubusercontent.com or objects.githubusercontent.com.
+# Any other releases_url must serve the file itself. A download token, for a server
+# that needs one, is read from /root/.config/hlctrl/registry-token (root-owned, mode
+# 0600) and sent to releases_url only; a public GitHub release needs none.
 #update:
 #  # https only; no user:password@, query, fragment or trailing slash.
-#  registry_url: https://git.example.org/api/packages/acme/generic
-#  # Standard base64 of the raw 32-byte Ed25519 public key (the last 32 bytes of
-#  # `openssl pkey -pubin -in release.pub.pem -outform DER`).
+#  releases_url: https://github.com/St0nefish/mcp-homelab-ctrl/releases/download
+#  # Standard base64 of the raw 32-byte Ed25519 public key: the content of the
+#  # hlctrl-priv-release-key.pub release asset, pinned from a source you trust
+#  # (packaging/README.md, "The release key").
 #  public_key: REPLACE-WITH-44-CHARACTERS-OF-BASE64=
 #  # The only channel: released versions.
 #  channel: release

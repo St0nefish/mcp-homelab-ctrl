@@ -52,13 +52,15 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
 - the binary's directory root-owned and not group- or other-writable (otherwise `denied`,
   rule `update_dir`): the helper creates `<binary>.new`, `<binary>.new.sig` and
   `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
-- network egress to the registry host named by `update.registry_url` (`https`), which the
+- network egress (`https`) to the host named by `update.releases_url` and, when that host is
+  `github.com`, to the asset storage host GitHub redirects a release download to
+  (`release-assets.githubusercontent.com` or `objects.githubusercontent.com`), which the
   unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
 - optionally `/root/.config/hlctrl/registry-token`, a root-owned regular file with no group or
-  other permission bit holding one registry token, read only when it exists. Without it the
-  download is anonymous, which suffices for a registry whose generic packages are public. A
-  file that exists and is not root-owned or is group- or other-accessible is refused
-  (`denied`, rule `registry_token`) and the update does not proceed;
+  other permission bit holding one download token, read only when it exists and sent only to
+  `update.releases_url`. Without it the download is anonymous, which is all a public GitHub
+  release needs. A file that exists and is not root-owned or is group- or other-accessible is
+  refused (`denied`, rule `registry_token`) and the update does not proceed;
 - the public key in the policy's `update.public_key`: a release is run only after its
   signature verifies under it (`update.channel`: default and only value `release`).
 

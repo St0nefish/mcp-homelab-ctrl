@@ -304,8 +304,10 @@ On every managed node:
   (§11.2 of `docs/decisions/node-privileged-helper.md`), reached by
   `hlctrl privileges --update` and `homelab_helper_update`; `homelab_helper_status` and
   `hlctrl privileges --status` read the version and update state. The node opts in with an `update` section in its policy: the
-  registry URL and the Ed25519 public key that releases must be signed with. On a Debian
-  node the helper downloads `hlctrl-priv/<version>` and its `.sig` from that registry,
+  GitHub releases download base (`releases_url`) and the Ed25519 public key that releases
+  must be signed with. On a Debian node the helper downloads the asset
+  `hlctrl-priv-x86_64-unknown-linux-musl` of release `v<version>` and its `.sig`,
+  following GitHub's one redirect from `github.com` to its asset storage host and no other,
   verifies the signature before executing anything, runs the release's `--version` and
   `check-policy`, keeps `<binary>.prev` and renames the new binary over its own; the next
   connection runs it. On a NixOS node it starts `nixos-upgrade.service` and the controller
@@ -394,7 +396,8 @@ node's other deployed services.
   (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
   published; the deployment's compose pulls it. The node helper is a separate artifact:
   the release workflow publishes a static musl `hlctrl-priv` binary and its
-  checksum and signature as release assets for the Ansible role (`hlctrl_priv_url`); the NixOS
+  checksum, signature and signing public key (`hlctrl-priv-release-key.pub`) as release
+  assets for the Ansible role and `helper.update`; the NixOS
   module builds it from source (`flake.nix`). Node packaging lives in
   `packaging/`.
 - **Health:** the image ships a Docker `HEALTHCHECK` against the unauthenticated

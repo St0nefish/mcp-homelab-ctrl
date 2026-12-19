@@ -244,7 +244,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind. A node may have several `projects: true` roots (they may not overlap); a project create names one with `root`, or takes the one holding the inventory `docker_root` when exactly one does |
 | `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's `homelab_dataset_create` there asks (`write_unlisted_dataset`; `block_datasets` binds both) |
-| `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
+| `update` | `releases_url` (the GitHub releases download base, `https://github.com/<owner>/<repo>/releases/download`), `public_key` (the pinned release key, the content of the release asset `hlctrl-priv-release-key.pub`), `channel` (default `release`); absent, `helper.update` is unavailable. A policy that still sets the retired `registry_url` fails to load, naming `releases_url` |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
 | `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
 | `btrfs.subvolumes` | where the btrfs subvolume ops may create and delete; absent, those ops are refused. On a `filesystem: btrfs` node it must cover the projects root for `homelab_project_create` and `homelab_project_teardown` to create and delete a project's subvolume |
@@ -742,8 +742,9 @@ cargo build --release --locked -p hlctrl-priv --target x86_64-unknown-linux-musl
 The result is a static binary at `target/x86_64-unknown-linux-musl/release/hlctrl-priv`. Copy
 it, with the files under `packaging/systemd/` and `packaging/sshd/`, to the node. A release of
 this project attaches the same binary to its GitHub release as
-`hlctrl-priv-x86_64-unknown-linux-musl` with a `.sha256` and an Ed25519 `.sig`
-([`deployment.md`](deployment.md), The node helper); a build from source is unsigned.
+`hlctrl-priv-x86_64-unknown-linux-musl` with a `.sha256`, an Ed25519 `.sig` and the signing
+key's public half, `hlctrl-priv-release-key.pub` ([`deployment.md`](deployment.md), The node
+helper); a build from source is unsigned.
 
 Gate: `--version` prints the workspace version.
 
@@ -753,7 +754,8 @@ These are the steps `packaging/ansible/hlctrl-priv` performs, in the order
 `integration/helper/guest-setup.sh` performs them. **Untested** as a hand-run sequence on a
 fresh host; the same steps run in the project's VM suite. The role installs a published
 release rather than a local build, and only once its `.sig` verifies under the release key
-(`hlctrl_priv_public_key`, the policy's `update.public_key`):
+(`hlctrl_priv_public_key`, the policy's `update.public_key`; pin it out of band, see
+[`../packaging/README.md`](../packaging/README.md), *The release key*):
 `packaging/ansible/hlctrl-priv/files/verify-signature.sh <binary> <binary>.sig <key>` is
 the same check by hand.
 
@@ -865,9 +867,12 @@ that error: the helper then answers `meta.hello` from a recovery mode with an em
 digest, and `journalctl -u 'hlctrl-priv@*'` on the node shows the reason. `unauthorized` means
 the `hlctrl` account's uid differs from `peer_uid`.
 
-Leave the `update:` section out of the policy for a first setup. Helper self-update
-(`hlctrl privileges --update`) verifies releases signed with a key you control and fetched
-from a generic-package registry you run; see [`../packaging/README.md`](../packaging/README.md).
+The `update:` section is optional. With it, helper self-update (`hlctrl privileges --update`,
+admin) downloads the release asset from `releases_url` (the GitHub releases download base),
+following GitHub's one redirect to its asset storage host and no other, and installs it only
+once its signature verifies under the pinned `public_key`. Pin the key from
+`hlctrl-priv-release-key.pub` out of band, as for the role; see
+[`../packaging/README.md`](../packaging/README.md).
 
 ## Stage 3: the server
 

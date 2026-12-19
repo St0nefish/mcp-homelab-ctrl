@@ -6,7 +6,7 @@
 #   verify-signature.sh <binary> <signature> <public key>
 #
 # <signature> is the release's .sig: the raw 64-byte Ed25519 (PureEdDSA) signature over
-# the exact bytes of <binary>, as .gitea/scripts/sign-priv-binary.sh makes it.
+# the exact bytes of <binary>, as .github/scripts/sign-priv-binary.sh makes it.
 # <public key> is the standard base64 of the raw 32-byte public key, the format of the
 # policy's update.public_key.
 #

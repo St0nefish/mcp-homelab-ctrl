@@ -20,7 +20,8 @@ name: Release
 #     image     smoke-test the pinned digest, re-check highest-tag, retag it :vX.Y.Z +
 #               :latest (same digest), read back
 #     binaries  hlctrl-priv built static, signed (HLCTRL_SIGNING_KEY secret) and uploaded to
-#               the release with its .sha256 and .sig
+#               the release with its .sha256 and .sig, and the release public key
+#               (hlctrl-priv-release-key.pub)
 #   notes     an empty release body gets GitHub's generated notes (or CHANGELOG.md's
 #             [Unreleased] section, if the repo keeps one)
 #   roll      as the App: open and arm the PR moving master's version to the next patch
@@ -246,7 +247,9 @@ jobs:
   # ── module: binaries ──
   # The node helper hlctrl-priv, static musl, built from a fresh CARGO_HOME and target dir
   # (build-priv-binary.sh), signed with the release Ed25519 key (sign-priv-binary.sh) and
-  # uploaded to the release with its checksum and signature. The tag's commit is the one
+  # uploaded to the release with its checksum and signature, and the key's public half
+  # (hlctrl-priv-release-key.pub: the standard base64 of the raw 32-byte key, the node
+  # policy's update.public_key encoding) so anyone can verify. The tag's commit is the one
   # master.yml verified.
   binaries:
     needs: [check]
@@ -283,6 +286,7 @@ jobs:
             dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl \
             dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl.sha256 \
             dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl.sig \
+            dist/hlctrl-priv/hlctrl-priv-release-key.pub \
             --clobber --repo "$GITHUB_REPOSITORY"
   # ── end module ──
 

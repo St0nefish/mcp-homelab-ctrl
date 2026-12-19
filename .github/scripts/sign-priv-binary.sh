@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# release.yml `binaries`: signs the staged hlctrl-priv binary (fetch-tested-priv.sh)
-# with the release key, before publish-priv-binary.sh publishes it.
+# release.yml `binaries`: signs the staged hlctrl-priv binary (build-priv-binary.sh)
+# with the release key, and writes the key's public half for the release to publish.
 #
 # Contract with the verifier in hlctrl-priv: the `.sig` file is the RAW 64-byte Ed25519
 # (PureEdDSA, RFC 8032) signature over the exact bytes of the binary, as
@@ -10,10 +10,11 @@
 # Fails closed: no key, OpenSSL older than 3, a signature that does not verify under
 # the key's own public half, or a .sig that is not 64 bytes all abort, so a release
 # never publishes an unsigned or mis-signed helper. The key is written to a 0600 file in
-# a temp dir that a trap removes; it is never printed or passed in argv. The base64 raw
-# public key is printed as a notice so the operator can see which key signed. The public
-# half is also left in OUT_DIR as <binary>.pub.pem (not published) for publish-priv-binary.sh
-# to check an already-published signature against.
+# a temp dir that a trap removes; it is never printed or passed in argv. The public half
+# is written to OUT_DIR/hlctrl-priv-release-key.pub, published beside the binary: one
+# line, the standard base64 of the raw 32-byte Ed25519 public key, exactly the encoding
+# of the node policy's update.public_key and the Ansible role's hlctrl_priv_public_key.
+# It is also printed as a notice so the run shows which key signed.
 #
 # Inputs (env):
 #   SIGNING_KEY  PKCS#8 PEM ed25519 private key (secrets.HLCTRL_SIGNING_KEY)
@@ -70,5 +71,12 @@ if [[ "$size" != 64 ]]; then
 fi
 openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$bin" -sigfile "${bin}.sig" >/dev/null
 
-cp "$pub" "${bin}.pub.pem"
-echo "::notice::signed ${name} with ed25519 public key (base64, raw 32 bytes): $(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)"
+# The raw key is the last 32 bytes of the DER SubjectPublicKeyInfo.
+raw_pub=$(openssl pkey -pubin -in "$pub" -outform DER | tail -c 32 | base64 -w0)
+if ! [[ "$raw_pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+  echo "::error::the public key did not encode to 44 characters of base64: '${raw_pub}'"
+  exit 1
+fi
+printf '%s\n' "$raw_pub" >"${out_dir}/hlctrl-priv-release-key.pub"
+chmod 0644 "${out_dir}/hlctrl-priv-release-key.pub"
+echo "::notice::signed ${name} with ed25519 public key (base64, raw 32 bytes): ${raw_pub}"

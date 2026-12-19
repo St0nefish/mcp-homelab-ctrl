@@ -4,6 +4,7 @@
 - name: Refuse the retired repo variables
   ansible.builtin.assert:
     that:
+      - hlctrl_priv_registry_base is not defined
       - hlctrl_priv_config_repo_url is not defined
       - hlctrl_priv_config_git_credentials is not defined
       - hlctrl_priv_state_repo_url is not defined
@@ -17,7 +18,9 @@
       hlctrl_priv_config_repo_url, hlctrl_priv_policy_git_credentials in place of
       hlctrl_priv_config_git_credentials (it must stay at its default), and, if not at its
       default, hlctrl_priv_config_dir; drop the hlctrl_priv_state_* variables. See
-      docs/decisions/two-caller-roles-upgrade.md.
+      docs/decisions/two-caller-roles-upgrade.md. hlctrl_priv_registry_base (a generic package
+      registry) is retired too: releases are downloaded from hlctrl_priv_releases_url, the
+      GitHub releases download base (the default), or from an explicit hlctrl_priv_url.
 
 - name: Require the role variables
   ansible.builtin.assert:
@@ -32,15 +35,14 @@
       - hlctrl_priv_allowed_sources is not string
       - hlctrl_priv_allowed_sources | length > 0
       - hlctrl_priv_allowed_sources | reject('match', '^[0-9A-Fa-f.:/]+\Z') | list | length == 0
-      - hlctrl_priv_url is match('^https?://')
+      - hlctrl_priv_url is match('^https://')
     fail_msg: >-
       hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid and
       hlctrl_priv_allowed_sources are required, and hlctrl_priv_policy unless
       hlctrl_priv_policy_repo_url is set; the policy text must set peer_uid to
       hlctrl_priv_uid, and hlctrl_priv_allowed_sources must be a non-empty list of
-      addresses or CIDR ranges. The download needs hlctrl_priv_registry_base (the
-      generic package base, e.g. https://git.example.org/api/packages/acme/generic)
-      or an explicit hlctrl_priv_url.
+      addresses or CIDR ranges. The download URL (hlctrl_priv_url, by default the asset of
+      release v<hlctrl_priv_version> under hlctrl_priv_releases_url) must be https.
 
 - name: Create the hlctrl group
   ansible.builtin.group:
@@ -133,31 +135,25 @@
               hlctrl_priv_installed.stat.checksum == hlctrl_priv_sha256) }}
     hlctrl_priv_new_path: "{{ hlctrl_priv_binary_path }}.new"
     hlctrl_priv_sig_path: "{{ hlctrl_priv_binary_path }}.sig.new"
-    hlctrl_priv_headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
   block:
     - name: Download the pinned hlctrl-priv binary
       ansible.builtin.get_url:
         url: "{{ hlctrl_priv_url }}"
         dest: "{{ hlctrl_priv_new_path }}"
         checksum: "sha256:{{ hlctrl_priv_sha256 }}"
-        headers: "{{ hlctrl_priv_headers }}"
         owner: root
         group: root
         mode: "0755"
-      # The Authorization header carries the registry token.
-      no_log: true
       when: hlctrl_priv_replace | bool
 
     - name: Download the release's signature
       ansible.builtin.get_url:
         url: "{{ hlctrl_priv_url }}.sig"
         dest: "{{ hlctrl_priv_sig_path }}"
-        headers: "{{ hlctrl_priv_headers }}"
         owner: root
         group: root
         mode: "0644"
         force: true
-      no_log: true
 
     # Nothing was downloaded in check mode, so there is nothing to verify.
     - name: Verify the signature against the release key

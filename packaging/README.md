@@ -151,22 +151,50 @@ refused from any other address. Set them to the networks the controller connects
 ## Ubuntu
 
 Use the role in `ansible/hlctrl-priv/`. It downloads the pinned static binary from
-`hlctrl_priv_url`. The release workflow uploads the binary, its `.sha256` and its Ed25519
-`.sig` as assets of the GitHub release, so for a GitHub deployment set `hlctrl_priv_url` to
-the asset; a mirror laid out like a Gitea generic package registry can be given as
-`hlctrl_priv_registry_base` instead, from which the URL is derived:
+`hlctrl_priv_url`, by default the asset of the GitHub release `v<hlctrl_priv_version>` under
+`hlctrl_priv_releases_url` (default `https://github.com/St0nefish/mcp-homelab-ctrl/releases/download`):
 
 ```text
-hlctrl_priv_url: https://github.com/St0nefish/mcp-homelab-ctrl/releases/download/vX.Y.Z/hlctrl-priv-x86_64-unknown-linux-musl
-<hlctrl_priv_registry_base>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl
+<hlctrl_priv_releases_url>/v<version>/hlctrl-priv-x86_64-unknown-linux-musl
+<hlctrl_priv_releases_url>/v<version>/hlctrl-priv-x86_64-unknown-linux-musl.sha256
+<hlctrl_priv_releases_url>/v<version>/hlctrl-priv-x86_64-unknown-linux-musl.sig
+<hlctrl_priv_releases_url>/v<version>/hlctrl-priv-release-key.pub
 ```
 
-The sibling `.sha256` file holds the checksum and `.sig` the signature. The role verifies the checksum given in `hlctrl_priv_sha256` and, on the node, the signature against
-the release key (`hlctrl_priv_public_key`, or the templated policy's `update.public_key`;
+The release workflow uploads these four assets to every release: the binary, its checksum
+(`sha256sum` format), its raw 64-byte Ed25519 signature, and the public half of the key that
+signed it. The download sends no credentials. The role verifies the checksum given in
+`hlctrl_priv_sha256` and, on the node, the signature against the release key
+(`hlctrl_priv_public_key`, or the templated policy's `update.public_key`;
 `hlctrl-priv/files/verify-signature.sh`) before the binary is moved into place — a missing
 key or a signature that does not verify fails the run and leaves the installed binary as it
 was. It also installs the user, keys, units, sshd drop-in (checked with
 `sshd -t`, and keyword by keyword with `sshd -T`), sysctl, policy and root's registry auth.
+
+### The release key
+
+Every release is signed with one Ed25519 key, and `hlctrl-priv-release-key.pub` holds its
+public half in the form `hlctrl_priv_public_key` and the policy's `update.public_key` take:
+one line, the standard base64 of the raw 32-byte key. Pin that value in your inventory and
+your node policies; it is the trust root of every later install and update.
+
+A key served next to the binary cannot vouch for that binary: whoever could replace the one
+could replace the other. So obtain the pin out of band, once, and check it before you trust
+it: read it from the first release you install, then compare it with a copy you did not get
+from the same download (for example the `signed ... with ed25519 public key` notice in that
+release's public workflow run). From then on the pin protects every update, and a release
+signed with any other key is refused.
+
+```bash
+curl -fsSL https://github.com/St0nefish/mcp-homelab-ctrl/releases/download/vX.Y.Z/hlctrl-priv-release-key.pub
+```
+
+To check a downloaded binary by hand with the pinned key:
+
+```bash
+packaging/ansible/hlctrl-priv/files/verify-signature.sh \
+  hlctrl-priv-x86_64-unknown-linux-musl hlctrl-priv-x86_64-unknown-linux-musl.sig "<pinned key>"
+```
 
 ### Deploying with `deploy.yml`
 
@@ -176,25 +204,26 @@ was. It also installs the user, keys, units, sshd drop-in (checked with
 
 - `hlctrl_priv_version`: the pinned release `deploy.yml` installs (override with
   `-e hlctrl_priv_version=X.Y.Z`). `update-binary.sh` overrides it. The checksum
-  (`hlctrl_priv_sha256`) can be read from the release's published `.sha256` file at run time.
-- `hlctrl_priv_public_key`: the release key, the same value as the policy's
-  `update.public_key` (base64 of the raw 32-byte Ed25519 public key). Required unless the
-  templated policy carries `update.public_key`: the download's `.sig` must verify under it.
-- `hlctrl_priv_registry_base` (or `hlctrl_priv_url`, for a GitHub release asset): the generic
-  package base, e.g. `https://git.example.org/api/packages/acme/generic`.
+  (`hlctrl_priv_sha256`) can be read from the release's published `.sha256` file at run time,
+  e.g. `"{{ lookup('ansible.builtin.url', hlctrl_priv_url ~ '.sha256').split()[0] }}"`.
+- `hlctrl_priv_public_key`: the pinned release key (see **The release key**), the same value
+  as the policy's `update.public_key`. Required unless the templated policy carries
+  `update.public_key`: the download's `.sig` must verify under it.
+- `hlctrl_priv_releases_url`: only for a fork or a mirror; the default is this project's
+  GitHub releases. `hlctrl_priv_url` overrides the whole binary URL (the signature is then
+  `hlctrl_priv_url` plus `.sig`).
 - `hlctrl_priv_uid`: e.g. 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy.
   The playbook refuses to run on a node where another account holds that number.
 - `hlctrl_priv_allowed_sources`: the controller's addresses, e.g. the LAN and a VPN range.
 - The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-state`.
-- Registry credentials, all optional (without them the download is anonymous and root's
-  docker config is left alone): `hlctrl_deploy_registry_host` (e.g. `git.example.org`),
-  and the user and a `read:package` token either as plain or vaulted values
-  (`hlctrl_deploy_registry_user`, `hlctrl_priv_registry_token`) or as 1Password references
-  read with `op read` on the controller once per run (`hlctrl_deploy_op_registry_user`,
-  `hlctrl_deploy_op_registry_token`, e.g. `op://vault/item/field`; the `op` CLI must then be
-  signed in). The token downloads the binary and the checksum, and with the host and user
-  it becomes root's `/root/.docker/config.json` (an `auths` entry for the host). The file is
-  replaced, not merged.
+- Container registry credentials for root's docker config, all optional (without them root's
+  docker config is left alone): `hlctrl_deploy_registry_host` (e.g. `ghcr.io`), and the user
+  and a token either as plain or vaulted values (`hlctrl_deploy_registry_user`,
+  `hlctrl_priv_registry_token`) or as 1Password references read with `op read` on the
+  controller once per run (`hlctrl_deploy_op_registry_user`, `hlctrl_deploy_op_registry_token`,
+  e.g. `op://vault/item/field`; the `op` CLI must then be signed in). With the host and user
+  they become root's `/root/.docker/config.json` (an `auths` entry for the host). The file is
+  replaced, not merged. The helper binary's download never uses them.
 
 From the repository root, preview first, then apply:
 
@@ -207,27 +236,36 @@ ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/d
 
 ### Updating the helper: `helper.update`
 
-A helper that has the `helper.update` op updates itself; no Ansible run is needed.
-`hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` asks each node's
-helper to move to a release (default: the controller's own version), and `hlctrl-mcp` does
-the same at startup for every helper older than itself. The node opts in with an `update`
-section in its policy (`policy.example.yaml`, commented): `registry_url`, the generic
-package base (e.g. `https://git.example.org/api/packages/acme/generic`; the helper builds
-`<registry_url>/hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl`, a layout GitHub
-release URLs do not have, so a GitHub-only deployment mirrors the release assets into that
-layout or updates through the role instead), and `public_key`,
-the base64 of the raw 32-byte Ed25519 public key that releases are signed with (the release
-workflow prints it when it signs; the secret is `HLCTRL_SIGNING_KEY`). Without the section
-the op is `unavailable`. `helper.update_status` works without it.
+A helper that has the `helper.update` op updates itself; no Ansible run is needed. This is
+an admin operation: `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]`
+asks each node's helper to move to a release (default: the controller's own version), and
+`hlctrl-mcp` does the same at startup for every helper older than itself. The node opts in
+with an `update` section in its policy (`policy.example.yaml`, commented):
 
-On Ubuntu the helper downloads `hlctrl-priv/<version>/hlctrl-priv-x86_64-unknown-linux-musl`
-and its `.sig` with `curl`, verifies the signature against the pinned key before running
-anything, runs the release's `--version` and `check-policy` on the node's policy, keeps
-`<binary>.prev`, and renames the new binary over its own. The next connection runs it; nothing is
-restarted. The download is anonymous (public generic packages need no token) unless the root-only file
-`/root/.config/hlctrl/registry-token` (mode 0600) exists, as it may for a registry that requires auth; it then supplies a bearer
-token. Neither the update block nor the token file is placed by the Ansible role: the policy
-text is the role's input, so the block can be part of it (or of the node's policy in the
+```yaml
+update:
+  releases_url: https://github.com/St0nefish/mcp-homelab-ctrl/releases/download
+  public_key: <the pinned release key>
+```
+
+`releases_url` is the releases download base (`https` only, no userinfo, query, fragment or
+trailing `/`), and `public_key` the pinned release key (see **The release key**). Without the
+section the op is `unavailable`. `helper.update_status` works without it.
+
+On Ubuntu the helper downloads `<releases_url>/v<version>/hlctrl-priv-x86_64-unknown-linux-musl`
+and its `.sig` with `curl`. GitHub answers each with a redirect to its asset storage; the
+helper follows that one redirect itself, only from `github.com` and only to
+`release-assets.githubusercontent.com` or `objects.githubusercontent.com` over `https`, and
+the target must then answer with the file. Any other redirect is refused (`denied`, rule
+`update_redirect`); a `releases_url` on another host must serve the file directly. The
+helper verifies the signature against the pinned key before running anything, runs the
+release's `--version` and `check-policy` on the node's policy, keeps `<binary>.prev`, and
+renames the new binary over its own. The next connection runs it; nothing is restarted. The
+download is anonymous unless the root-only file `/root/.config/hlctrl/registry-token` (mode
+0600) exists, for a release server that requires a token; it is then sent as a bearer token
+to `releases_url` only, never to the redirect target. A public GitHub release needs no token.
+Neither the update block nor the token file is placed by the Ansible role: the policy text is
+the role's input, so the block can be part of it (or of the node's policy in the
 homelab-state repo), and the token file is placed by the operator. On NixOS the op starts the
 node's `nixos-upgrade.service`; the controller waits until the helper reports the version.
 Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
@@ -237,8 +275,8 @@ Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
 `ansible/update-binary.sh` bootstraps a helper that has no `helper.update` and is the
 break-glass path when `helper.update` cannot run. It replaces the binary on the inventory's
 Ubuntu nodes and touches nothing else (no policy, sshd, unit or key changes). It runs
-`ansible/update-binary.yml`, which takes the registry token as `deploy.yml` does (a plain
-value, a 1Password reference, or none). From the repository root:
+`ansible/update-binary.yml`, which downloads from the same release URL as `deploy.yml`. From
+the repository root:
 
 ```bash
 packaging/ansible/update-binary.sh --check --diff   # preview
@@ -247,10 +285,10 @@ packaging/ansible/update-binary.sh --version X.Y.Z --limit host-1
 packaging/ansible/update-binary.sh --no-become-pass   # nodes with passwordless sudo
 ```
 
-The version is the highest `X.Y.Z` published as generic package `hlctrl-priv`, or
-`--version`. Finding the latest needs `HLCTRL_REGISTRY_URL` (e.g. `https://git.example.org`)
-and `HLCTRL_REGISTRY_OWNER`, plus `HLCTRL_REGISTRY_TOKEN` or the 1Password reference
-`HLCTRL_REGISTRY_TOKEN_OP` when the packages are private. It is passed as `-e hlctrl_priv_version=`, so it overrides the pin in
+The version is `--version`, or else the latest GitHub release of `HLCTRL_GITHUB_REPO`
+(`owner/repo`, default `St0nefish/mcp-homelab-ctrl`): the `vX.Y.Z` tag that
+`https://github.com/<repo>/releases/latest` redirects to, read anonymously. It is passed as
+`-e hlctrl_priv_version=`, so it overrides the pin in
 `group_vars/hlctrl_nodes.yml`, which only `deploy.yml` uses. On each node the play downloads
 the release next to the installed binary (checksum from the published `.sha256` file) and
 its `.sig`, verifies the Ed25519 signature against the release key — the installed policy's

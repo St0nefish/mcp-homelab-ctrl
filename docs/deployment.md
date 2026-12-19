@@ -54,19 +54,29 @@ Install it on each node with one of (details in [`packaging/README.md`](../packa
 
 - **NixOS:** the flake's `nixosModules.hlctrl-priv` (builds from source).
 - **Ubuntu/Debian:** the Ansible role in `packaging/ansible/hlctrl-priv`, which downloads the
-  signed binary from `hlctrl_priv_url` (point it at the release asset
-  `hlctrl-priv-x86_64-unknown-linux-musl`; the `.sha256` and `.sig` are published beside it)
-  and verifies its checksum and Ed25519 signature before installing.
+  signed binary from the GitHub release (the asset `hlctrl-priv-x86_64-unknown-linux-musl` of
+  release `vX.Y.Z`; its `.sha256` and `.sig` are published beside it) and verifies its
+  checksum and Ed25519 signature before installing.
 - By hand: `.github/scripts/build-priv-binary.sh`, then the units in `packaging/systemd/` and
   the sshd block in `packaging/sshd/50-hlctrl.conf`.
 
 `hlctrl privileges --status` shows each helper's version against this build;
-`hlctrl privileges --update` updates a node that opted in with an `update:` policy section;
-that section names a package base laid out as `<registry_url>/hlctrl-priv/<version>/...`
-(a Gitea generic package registry or any static mirror of the release assets), which the
-GitHub release URLs do not match, so a node that takes its binary from the GitHub release
-is updated by re-running the Ansible role with the new release asset URL
-([`packaging/README.md`](../packaging/README.md)).
+`hlctrl privileges --update` (admin) updates a node that opted in with an `update:` policy
+section naming the GitHub releases download base (`releases_url`) and the pinned release key
+(`public_key`); the helper downloads the release asset and its `.sig`, following GitHub's one
+redirect to its asset storage host and no other, and verifies the signature before it runs
+anything ([`packaging/README.md`](../packaging/README.md)).
+
+### The release signing key
+
+Each release also publishes `hlctrl-priv-release-key.pub`: the public half of the Ed25519 key
+that signed the binary, one line of standard base64 of the raw 32-byte key, the exact form of
+the policy's `update.public_key` and the role's `hlctrl_priv_public_key`. Pin it once, out of
+band: a key served beside the binary cannot vouch for that same binary, so check the value
+you pin against a copy from another channel (for example the signing notice in that
+release's public workflow run) before you trust the first install. The pin then
+protects every later update: a release signed with any other key is refused. Details in
+[`packaging/README.md`](../packaging/README.md), *The release key*.
 
 ## Releases
 
