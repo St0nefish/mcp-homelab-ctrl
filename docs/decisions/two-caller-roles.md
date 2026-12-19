@@ -9,7 +9,7 @@ Status: **implemented; open points marked.** Written 2026-11-07 against the mast
 was never cut; this work ships in the next release instead. Three callers appear in it:
 the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
 **tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
-client or the static token whose approval gate is `none`, such as [agent-sandbox](https://github.com/St0nefish/agent-sandbox)'s `dbm` devbox manager).
+client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm` devbox manager).
 The code is the truth where this record and it differ. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
 helper rules and "S" rows are server rules.

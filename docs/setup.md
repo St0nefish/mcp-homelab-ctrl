@@ -25,7 +25,7 @@ The controller serves three kinds of caller. Each step below says which one it s
   Stage 5.
 - **Trusted automation**: an OAuth client (client credentials) whose approval happens
   upstream, such as a devbox manager that mints grants once a human approved the devbox (the
-  `dbm` of [agent-sandbox](https://github.com/St0nefish/agent-sandbox), a sibling project that
+  `dbm` of agent-sandbox, a sibling project that
   runs agents in sandboxed containers, is one). `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
   would have asked is audited `approved_upstream`. Set up in Stage 5.
 
@@ -1367,7 +1367,7 @@ A sandboxed agent runs in a container that holds no credentials. It reaches this
 through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the `/mcp/grant` route;
 the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness` endpoint and posts to
 `/mcp/grant/sandbox-agent/log` ([`TOOLS.md`](TOOLS.md), Routes and principals). The sibling
-[agent-sandbox](https://github.com/St0nefish/agent-sandbox) project (sandboxed agent containers
+agent-sandbox project (sandboxed agent containers
 and the `dbm` devbox manager that mints their grant tokens) is such a runner; any client that
 holds a grant token works. Everything
 else in this runbook stands alone without it.

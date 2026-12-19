@@ -29,7 +29,7 @@ the only client identity the server can trust), by `approval.gate.static_token`
 for a static-token request, then by `approval.gate.default`, then from what the
 client declared in the request's `_meta` (the server holds no MCP session, and an elicitation
 is answered by retrying the call). A **trusted-automation** client (an
-unattended operator such as [agent-sandbox](https://github.com/St0nefish/agent-sandbox)'s `dbm`, a devbox manager that mints grants) is
+unattended operator such as agent-sandbox's `dbm`, a devbox manager that mints grants) is
 named gate `none` under `clients`: it is asked nothing, and every call that
 would have asked is an audit row `approved_upstream`. A grant token (the
 **tenant** role, `/mcp/grant`) never meets a gate; OAuth plays no part on that

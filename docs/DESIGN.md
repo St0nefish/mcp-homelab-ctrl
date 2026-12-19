@@ -4,7 +4,7 @@
 the homelab control plane.
 **Data:** one `homelab-state` repo holds the inventory, the server and node
 policy, and the changelog (§11).
-**Related (separate) project:** [agent-sandbox](https://github.com/St0nefish/agent-sandbox)
+**Related (separate) project:** agent-sandbox
 (sandboxed agent containers, or devboxes, and `dbm`, the devbox manager that mints
 their grant tokens) is *where* Claude Code runs and a *consumer* of this control
 plane. Out of scope here.

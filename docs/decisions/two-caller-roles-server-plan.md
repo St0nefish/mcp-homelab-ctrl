@@ -6,7 +6,7 @@ This is the point-in-time plan for the controller side of
 [`two-caller-roles.md`](two-caller-roles.md). Callers: the **admin** (OAuth operator
 sessions and the `hlctrl` CLI), the **tenant** (grant tokens, `hlg_`) and **trusted
 automation** (an operator client or the static token whose approval gate is `none`, such as
-[agent-sandbox](https://github.com/St0nefish/agent-sandbox)'s `dbm` devbox manager). The sections below are the plan as written; the next section lists
+agent-sandbox's `dbm` devbox manager). The sections below are the plan as written; the next section lists
 where the built system differs, and the code is the truth.
 
 ## As built: where the system differs from this plan

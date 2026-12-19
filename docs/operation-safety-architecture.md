@@ -25,7 +25,7 @@ There are two callers, and the controls differ by caller (the model is stated in
   it asks the owner once (§6) and is then remembered in the project baseline
   (§8.7).
 - **Tenant**: a grant token (`hlg_`, described below), for a headless agent
-  (for example one in a sandboxed dev environment such as [agent-sandbox](https://github.com/St0nefish/agent-sandbox)'s devboxes) working one project
+  (for example one in a sandboxed dev environment such as agent-sandbox's devboxes) working one project
   unsupervised. Inside its projects it may do
   anything. Outside them it is contained by its grant's allowance plus the
   server's `shared` set and the project's baseline (the ceiling the admin set: what

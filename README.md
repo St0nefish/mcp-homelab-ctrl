@@ -63,7 +63,7 @@ Each doc says which caller a behaviour applies to.
   they are not asked again.
 - **Tenant**: a grant token (`hlg_`, route `/mcp/grant`) handed to a headless agent, usually
   on a devbox (a sandboxed agent container, such as those run by
-  [agent-sandbox](https://github.com/St0nefish/agent-sandbox)). Confined to the grant's projects, its allowances and the server's `shared`
+  agent-sandbox). Confined to the grant's projects, its allowances and the server's `shared`
   set. What the admin set up in the project stays usable; the tenant can add nothing new
   beyond the grant.
 - **Trusted automation**: an authenticated OAuth client approved upstream, for example a
