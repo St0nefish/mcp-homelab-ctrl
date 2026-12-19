@@ -210,9 +210,12 @@ validate_config() {
     echo "ERROR: Cannot SSH to ${VM_HOST_USER}@${VM_HOST_ADDR} after ${max_attempts} attempts (~$((max_attempts * interval))s)"
     echo "  Last error: ${err:-<no stderr>}"
     net_diagnostics "${VM_HOST_ADDR}" 22
-    echo "  === verbose SSH (-vvv, last 30 lines) ==="
-    ssh -vvv ${VM_HOST_SSH_OPTS} -o ConnectTimeout=10 \
-      "${VM_HOST_USER}@${VM_HOST_ADDR}" "echo ok" 2>&1 | sed 's/^/    /' | tail -30 || true
+    # The trace names the resolved address and the keys offered: only on request.
+    if [[ "${VM_DEBUG}" -ge 2 ]]; then
+      echo "  === verbose SSH (-vvv, last 30 lines) ==="
+      ssh -vvv ${VM_HOST_SSH_OPTS} -o ConnectTimeout=10 \
+        "${VM_HOST_USER}@${VM_HOST_ADDR}" "echo ok" 2>&1 | sed 's/^/    /' | tail -30 || true
+    fi
     echo ""
     echo "Possible causes: user missing / key not authorized / sshd down / firewall / transient network blip"
     exit 1
@@ -496,7 +499,11 @@ USERDATA_EOF
 net_diagnostics() {
   local host="$1" port="${2:-22}"
   echo "  --- net diagnostics ${host}:${port} @ $(date -u '+%H:%M:%SZ') ---"
-  echo "    DNS: $(getent hosts "${host}" 2>/dev/null | awk '{print $1}' | paste -sd, - 2>/dev/null || echo RESOLVE-FAILED)"
+  # Addresses, interfaces and routes are printed only with VM_DEBUG: CI logs of a public
+  # repository must not carry the LAN's layout.
+  if [[ "${VM_DEBUG}" -ge 1 ]]; then
+    echo "    DNS: $(getent hosts "${host}" 2>/dev/null | awk '{print $1}' | paste -sd, - 2>/dev/null || echo RESOLVE-FAILED)"
+  fi
   if timeout 5 bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
     echo "    TCP/${port}: OPEN"
     exec 3>&- 2>/dev/null || true
@@ -506,8 +513,10 @@ net_diagnostics() {
   if command -v ping >/dev/null 2>&1; then
     ping -c1 -W2 "${host}" >/dev/null 2>&1 && echo "    ICMP: reply" || echo "    ICMP: no-reply"
   fi
-  echo "    ifaces: $(ip -br -4 addr 2>/dev/null | awk '{print $1"="$3}' | paste -sd' ' - 2>/dev/null || echo n/a)"
-  echo "    default route: $(ip route show default 2>/dev/null | head -1 || echo n/a)"
+  if [[ "${VM_DEBUG}" -ge 1 ]]; then
+    echo "    ifaces: $(ip -br -4 addr 2>/dev/null | awk '{print $1"="$3}' | paste -sd' ' - 2>/dev/null || echo n/a)"
+    echo "    default route: $(ip route show default 2>/dev/null | head -1 || echo n/a)"
+  fi
 }
 
 wait_for_ssh() {

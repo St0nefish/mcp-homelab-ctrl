@@ -23,6 +23,11 @@ name: Checks
 on:
   workflow_call:
     inputs:
+      runner:
+        description: "Runner for the fast tier (unit, advisories); the slow tier is always self-hosted"
+        type: string
+        required: false
+        default: self-hosted
       ref:
         type: string
         required: false
@@ -47,9 +52,36 @@ on:
         type: boolean
         required: false
         default: false
+    # The VM host's identity is kept in secrets, not variables: a variable is printed in the
+    # step's env block of a public repository's log, a secret is masked. Names are the
+    # suite's own (integration/vm.conf); none is needed outside the slow tier.
     secrets:
       VM_HOST_SSH_KEY:
-        description: Private key of the VM host login (vars.VM_HOST_USER on vars.VM_HOST_ADDR)
+        description: Private key of the VM host login (VM_HOST_USER on VM_HOST_ADDR)
+        required: false
+      VM_HOST_ADDR:
+        description: The KVM host the suite boots its VM on
+        required: false
+      VM_HOST_USER:
+        description: Login on the KVM host
+        required: false
+      VM_HOST_KNOWN_HOSTS:
+        description: known_hosts lines of the KVM host
+        required: false
+      VM_IMAGE_DIR:
+        description: Directory of the VM base images on the KVM host
+        required: false
+      VM_RUN_DIR:
+        description: Directory the VMs' transient files live in on the KVM host
+        required: false
+      VM_BRIDGE:
+        description: LAN bridge the guest joins on the KVM host
+        required: false
+      VM_GUEST_SUFFIX:
+        description: LAN domain suffix (with its leading dot) the guest's hostname is registered under
+        required: false
+      VM_EXTRA_SSH_KEY:
+        description: Optional extra public key authorised in the guest
         required: false
 
 permissions:
@@ -62,7 +94,7 @@ env:
 jobs:
   unit:
     if: inputs.fast
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -100,7 +132,7 @@ jobs:
 
   advisories:
     if: inputs.fast
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -241,19 +273,20 @@ jobs:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
           CI_TEST_BASE: ${{ inputs.base-sha }}
           VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
-          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
-          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
-          VM_HOST_USER: ${{ vars.VM_HOST_USER }}
-          VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
-          VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
+          VM_HOST_KNOWN_HOSTS: ${{ secrets.VM_HOST_KNOWN_HOSTS }}
+          VM_HOST_ADDR: ${{ secrets.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ secrets.VM_HOST_USER }}
+          VM_IMAGE_DIR: ${{ secrets.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ secrets.VM_RUN_DIR }}
           # The guest joins the LAN on the VM_BRIDGE bridge and is reached by its
           # DHCP-registered hostname hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>
           # (VM_GUEST_SUFFIX is the LAN domain with its leading dot).
-          VM_BRIDGE: ${{ vars.VM_BRIDGE }}
-          VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
-          VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+          VM_BRIDGE: ${{ secrets.VM_BRIDGE }}
+          VM_EXTRA_SSH_KEY: ${{ secrets.VM_EXTRA_SSH_KEY }}
+          VM_DEBUG: "0"
           VM_NAMESPACE: ${{ steps.names.outputs.ns }}
-          VM_GUEST_ADDR: hlctrl-testvm-${{ steps.names.outputs.ns }}${{ vars.VM_GUEST_SUFFIX }}
+          # vm-suite.sh builds the guest address from the namespace and this suffix.
+          VM_GUEST_SUFFIX: ${{ secrets.VM_GUEST_SUFFIX }}
           VM_GUEST_PORT: "22"
         run: .github/scripts/vm-suite.sh
 

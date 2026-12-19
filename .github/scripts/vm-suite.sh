@@ -33,19 +33,24 @@ shopt -s inherit_errexit
 : "${HLCTRL_PRIV_BIN:?}" "${VM_HOST_SSH_KEY_CONTENT:?the VM_HOST_SSH_KEY secret is not set}"
 : "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host the suite boots its VM on}"
 : "${VM_HOST_KNOWN_HOSTS:?set the VM_HOST_KNOWN_HOSTS repository variable to the known_hosts lines of the KVM host (ssh-keyscan <host>, checked against the host)}"
-: "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
+: "${VM_NAMESPACE:?}"
 # The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at 15
 # characters, so it may be at most 8. A longer one (ci-<run id>) is shortened to ci- plus its
-# last five digits, and the guest's address, which carries it, follows.
+# last five digits.
 if ((${#VM_NAMESPACE} > 8)); then
   short="ci-${VM_NAMESPACE: -5}"
+  # A caller-supplied guest address carries the namespace: follow it.
   prefix="hlctrl-testvm-${VM_NAMESPACE}"
-  if [[ "$VM_GUEST_ADDR" == "$prefix"* ]]; then
+  if [[ "${VM_GUEST_ADDR:-}" == "$prefix"* ]]; then
     VM_GUEST_ADDR="hlctrl-testvm-${short}${VM_GUEST_ADDR#"$prefix"}"
   fi
   VM_NAMESPACE=$short
-  export VM_NAMESPACE VM_GUEST_ADDR
+  export VM_NAMESPACE
 fi
+# The guest registers as hlctrl-testvm-<namespace><suffix> on the LAN; the suffix is a secret and
+# is read here, never passed on a step's env line as a whole address.
+VM_GUEST_ADDR=${VM_GUEST_ADDR:-hlctrl-testvm-${VM_NAMESPACE}${VM_GUEST_SUFFIX:?VM_GUEST_SUFFIX (or VM_GUEST_ADDR) is not set}}
+export VM_GUEST_ADDR
 : "${CI_TEST_IMAGE_REPO:?CI_TEST_IMAGE_REPO (the ci-test image repository, ghcr.io/<owner>/<repo>/ci-test) is not set}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}
 export GITHUB_WORKSPACE=$workspace
