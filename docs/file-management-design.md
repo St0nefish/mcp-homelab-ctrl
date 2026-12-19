@@ -195,14 +195,12 @@ that covers a live path covers its snapshot copies as well
 to `<dir>/<rest>`; `hlctrl_priv::floor::snapshot_live_paths`). `/run/secrets/**`
 and the secret rules above bind every caller in every direction.
 
-### 3.3 Drift lint
+### 3.3 Secrets in configuration
 
-`hlctrl_core::files::secrets::lint_content` is the lint for secrets that sit
-in `.env` and other readable config. It flags keys containing `PASSWORD`,
-`PASSWD`, `SECRET`, `TOKEN`, `APIKEY`, `API_KEY`, `CREDENTIAL`, `PRIVATE_KEY`,
-`_PW` or `PASSPHRASE`, or values with high entropy, and reports key names and
-file paths only, never values. No MCP tool or `hlctrl` command exposes it
-(`homelab_drift` has no check for it).
+No tool scans `.env` or other readable config for credentials: keeping secrets
+out of them rests on the storage pattern (§3.1) and the owner's discipline.
+The one place a key's name or a value's shape is judged is the masking
+heuristic for redacted files (§3.5).
 
 ### 3.4 Readable configuration
 

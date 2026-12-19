@@ -30,12 +30,7 @@ Images are published by CI to GHCR. Tags: `:latest` (the last release), `:vX.Y.Z
 docker pull ghcr.io/st0nefish/mcp-homelab-ctrl:latest
 ```
 
-If the package is not public (for example in a fork), authenticate first with a GitHub
-personal access token that has `read:packages`:
-
-```bash
-echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
-```
+The package is public; pulling needs no login.
 
 To build locally instead (`RUST_VERSION` has no default; the script prints the pinned one):
 

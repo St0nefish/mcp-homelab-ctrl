@@ -173,7 +173,7 @@ The helper trusts:
   its allowance admits items for: change its command, or swap its image for one that abuses
   the admitted capability. Nothing limits either beyond what the allowance itself admits:
   no image is pinned (AGENTS.md, "Image Tags: The Owner's Policy").
-- **`deployer`, `hlctrl-deploy` and homelab-deployer are out of scope.** They have their own
+- **`deployer`, `hlctrl-deploy` and the legacy deployer are out of scope.** They have their own
   account, sudo grants, docker group, SSH shell, the mkdir deploy lock and their code paths.
   §15 lists where they touch this design.
 - Node cut-over (applying the module or role to live nodes), retiring `deployer`, and SSH

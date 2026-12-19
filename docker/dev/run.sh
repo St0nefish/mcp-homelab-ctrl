@@ -18,8 +18,7 @@
 #
 # State: the image `hlctrl-dev`, plus the volumes `hlctrl-dev-cargo` (registry
 # cache) and `hlctrl-dev-target` (build output, kept off the host so Linux and
-# macOS artifacts never mix). CARGO_REGISTRIES_GITEA_TOKEN, if set, is passed
-# through for the private registry.
+# macOS artifacts never mix).
 
 set -euo pipefail
 
@@ -90,10 +89,6 @@ args=(
 git_common="$(git -C "${ROOT}" rev-parse --path-format=absolute --git-common-dir)"
 if [[ "${git_common}" != "${ROOT}"/* ]]; then
   args+=(-v "${git_common}:${git_common}")
-fi
-
-if [[ -n "${CARGO_REGISTRIES_GITEA_TOKEN:-}" ]]; then
-  args+=(-e CARGO_REGISTRIES_GITEA_TOKEN)
 fi
 
 if [[ "${shell}" -eq 1 ]]; then

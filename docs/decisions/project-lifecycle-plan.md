@@ -119,7 +119,7 @@
   - `DatasetId::token_for(.., CallerKind)`: an admin's mutation needs no `allow_datasets` entry, and blocks still apply. Its own test uses `bulk/backup/syncoid/app`, which is exactly the replica case.
   - `ZfsManager::lists_dataset`, `Reason::WriteUnlistedDataset`, `approve_write_unlisted_dataset`.
   - `unlock_filesystem` now judges the caller (`dataset_check_for`).
-- **KB facts the tools follow:**
+- **Owner conventions the tools follow:**
   - **Datasets:** `<pool>/docker/data/<project>`, with `compression=lz4`, `atime=off`, `xattr=sa` and `dnodesize=auto`; recordsize depends on the workload.
   - **Replicas:** `bulk/backup/syncoid/<source>`, with a replica node pulling for every pool.
   - **Rename:** check that source and replica share a snapshot (same GUID) before and after.
@@ -620,7 +620,7 @@ traefik_service: traefik
 
 - **`AGENTS.md` Structure:** mention `lifecycle` in core.
 
-- **The KB** (`docker-network-isolation.md`, `zfs-dataset-conventions.md`, `docker-service-rename-checklist.md`) should point at the new tools. Those are your docs, so I list them only as a follow-up.
+- **The owner's own knowledge base** (network isolation, ZFS dataset conventions, service rename checklist) should point at the new tools; that is outside this repository.
 
 ---
 

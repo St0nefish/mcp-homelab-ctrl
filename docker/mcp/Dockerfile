@@ -374,6 +374,11 @@ WORKDIR /workspace
 # on /healthz and compared by the release's deploy gate.
 ARG REVISION=unknown
 LABEL org.opencontainers.image.revision=$REVISION
+# Static OCI metadata. `source` links the GHCR package to the repository, so the package
+# inherits the repository's visibility and access settings.
+LABEL org.opencontainers.image.source="https://github.com/St0nefish/mcp-homelab-ctrl" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.description="hlctrl-mcp: MCP server that gives agents scoped control of a homelab's Docker Compose projects over SSH."
 ARG HLCTRL_MCP_GIT_SHA=unknown
 ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 

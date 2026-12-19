@@ -405,7 +405,9 @@ and disagree resolve to the stricter (`propose` over `required` over
     fall back to) stays elicitation.
 
   - **`none`:** no gate, for trusted automation whose approval happens
-    upstream, such as agent-sandbox's `dbm`, which mints devbox grants
+    upstream, such as the devbox manager `dbm` of
+    [agent-sandbox](https://github.com/St0nefish/agent-sandbox) (sandboxed
+    agent containers), which mints devbox grants
     (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
     `_validate`) once a human approved the devbox's creation and declares no
     elicitation. Only an authenticated identity selects it:
@@ -426,7 +428,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     approval:
       gate:
         clients:
-          agent-sandbox-dbm: none    # dbm's OAuth client_id
+          dbm-manager: none    # dbm's OAuth client_id
     ```
 
   - **`elicitation`:** one form elicitation, the server's summary as its
@@ -5670,7 +5672,8 @@ Prompt arguments are strings.
   (`homelab_grant_schema` describes the spec); call `homelab_grant_create`
   with the approved spec; pass the
   returned token to the devbox manager on standard input (`devbox create
-  <box-spec.yaml> --grant-token -`, as the agent-sandbox docs describe it),
+  <box-spec.yaml> --grant-token -`, as the
+  [agent-sandbox](https://github.com/St0nefish/agent-sandbox) docs describe it),
   never echoing it, writing it to a file, putting it in an argument or
   repeating it; confirm with `homelab_grant_show` and `homelab_audit_list`;
   report the grant's id, label and expiry, not its token.

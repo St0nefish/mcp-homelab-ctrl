@@ -1,5 +1,5 @@
 //! The secret storage pattern: where a service's Docker secrets live, what is
-//! never readable, listing, write-by-reference, and the drift lint.
+//! never readable, listing, and write-by-reference.
 //!
 //! Secrets are separated from configuration by *location*: a secret is a
 //! file under a service's secret directory, declared in compose under
@@ -8,8 +8,7 @@
 //! by name (`acme.json`, `.htpasswd`, PKCS#12), and private keys by content,
 //! which the helper alone judges, since only it sees the bytes.
 //!
-//! `.env` is ordinary configuration and is readable. The drift lint exists to
-//! keep it that way.
+//! `.env` is ordinary configuration and is readable.
 //!
 //! A secret whose name ends `.env` is an *env file*: `KEY=value` lines a
 //! compose `env_file:` loads, for services that cannot read
@@ -119,20 +118,6 @@ pub fn secrets_dir(service_dir: &str) -> String {
     format!("{service_dir}/{SECRETS_DIR}")
 }
 
-// ---------------------------------------------------------------------------
-// Drift lint
-// ---------------------------------------------------------------------------
-//
-// The separation above holds only while secrets stay out of `.env` and the
-// other readable config files. The lint is what keeps it from rotting: it
-// reports *keys whose values look like secrets*, so they can be moved into the
-// secret directory.
-//
-// It reports key names and never values — a lint that printed the secret it
-// found would defeat its own purpose. It is deliberately conservative about
-// entropy and deliberately broad about names: a false positive costs a glance,
-// a false negative leaves a credential readable.
-
 /// Substrings that mark a key as naming a credential. Matched
 /// case-insensitively against the key.
 const SECRET_KEY_MARKERS: &[&str] = &[
@@ -148,65 +133,6 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "PASSPHRASE",
 ];
 
-/// One key whose value looks like a secret. The value is never carried.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finding {
-    pub key: String,
-    pub rule: crate::files::model::LintRule,
-}
-
-/// Lint one file's content for secret-shaped values.
-///
-/// `path` decides how the content is read: `.env`-shaped files are scanned as
-/// `KEY=VALUE` lines, YAML and JSON are walked as trees so nested keys are
-/// covered. Anything else is scanned line-wise for `key: value` and `key=value`
-/// pairs, which is a best effort rather than a parse.
-pub fn lint_content(path: &str, content: &str) -> Vec<Finding> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let mut findings = Vec::new();
-
-    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
-        for (key, value) in parse_env(content) {
-            push_finding(&mut findings, &key, &value);
-        }
-        return findings;
-    }
-
-    // YAML is a superset of JSON, so one parser covers both. A file that does
-    // not parse is not an error here — the lint falls back to a line scan
-    // rather than refusing to report anything.
-    if let Ok(value) = hlctrl_priv::yaml::value(content) {
-        walk_yaml(&value, &mut findings);
-        if !findings.is_empty() {
-            return findings;
-        }
-    }
-
-    for (key, value) in parse_loose_pairs(content) {
-        push_finding(&mut findings, &key, &value);
-    }
-    findings
-}
-
-fn push_finding(out: &mut Vec<Finding>, key: &str, value: &str) {
-    use crate::files::model::LintRule;
-
-    if key.is_empty() {
-        return;
-    }
-    if key_names_a_secret(key) {
-        out.push(Finding {
-            key: key.to_string(),
-            rule: LintRule::KeyName,
-        });
-    } else if value_looks_random(value) {
-        out.push(Finding {
-            key: key.to_string(),
-            rule: LintRule::HighEntropy,
-        });
-    }
-}
-
 /// Whether a key's *name* says it holds a credential.
 pub fn key_names_a_secret(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
@@ -216,85 +142,6 @@ pub fn key_names_a_secret(key: &str) -> bool {
 /// Whether a value's shape says it is a credential: one definition, shared
 /// with the helper's secret scrub.
 pub use hlctrl_priv::secret_shape::value_looks_random;
-
-/// `KEY=VALUE` lines, tolerating `export `, comments, blank lines, and
-/// surrounding quotes on the value.
-fn parse_env(content: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let line = line.trim_start();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        out.push((key.trim().to_string(), unquote(value.trim()).to_string()));
-    }
-    out
-}
-
-/// A best-effort scan for `key: value` / `key = value` pairs in a file this
-/// module cannot parse. Used only as a fallback.
-fn parse_loose_pairs(content: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let split = line
-            .split_once(": ")
-            .or_else(|| line.split_once('='))
-            .or_else(|| line.split_once(':'));
-        if let Some((key, value)) = split {
-            let key = key.trim().trim_start_matches('-').trim();
-            out.push((key.to_string(), unquote(value.trim()).to_string()));
-        }
-    }
-    out
-}
-
-fn unquote(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    }
-}
-
-fn walk_yaml(value: &hlctrl_priv::yaml::Value, out: &mut Vec<Finding>) {
-    match value {
-        hlctrl_priv::yaml::Value::Mapping(map) => {
-            for (k, v) in map {
-                if let (Some(key), Some(scalar)) = (k.as_str(), scalar_text(v)) {
-                    push_finding(out, key, &scalar);
-                }
-                walk_yaml(v, out);
-            }
-        }
-        hlctrl_priv::yaml::Value::Sequence(items) => {
-            for item in items {
-                walk_yaml(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn scalar_text(value: &hlctrl_priv::yaml::Value) -> Option<String> {
-    match value {
-        hlctrl_priv::yaml::Value::String(s) => Some(s.clone()),
-        hlctrl_priv::yaml::Value::Number(n) => Some(n.to_string()),
-        hlctrl_priv::yaml::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Listing and write-by-reference
@@ -2037,205 +1884,6 @@ mod tests {
             secrets_dir("/pool1/docker/data/authentik"),
             "/pool1/docker/data/authentik/secrets"
         );
-    }
-
-    // ---- drift lint --------------------------------------------------------
-
-    use crate::files::model::LintRule;
-
-    fn keys(findings: &[Finding]) -> Vec<&str> {
-        findings.iter().map(|f| f.key.as_str()).collect()
-    }
-
-    #[test]
-    fn env_keys_named_like_credentials_are_flagged() {
-        let env = "\
-# comment
-POSTGRES_PASSWORD=hunter2
-export API_TOKEN=abc
-APP_SECRET='x'
-SMTP_PASSWD=y
-PGPW=z
-TZ=America/New_York
-";
-        let found = lint_content("/srv/app/.env", env);
-        let k = keys(&found);
-        assert!(k.contains(&"POSTGRES_PASSWORD"), "{k:?}");
-        assert!(k.contains(&"API_TOKEN"), "{k:?}");
-        assert!(k.contains(&"APP_SECRET"), "{k:?}");
-        assert!(k.contains(&"SMTP_PASSWD"), "{k:?}");
-        assert!(
-            !k.contains(&"TZ"),
-            "ordinary config must not be flagged: {k:?}"
-        );
-    }
-
-    #[test]
-    fn findings_never_carry_the_value() {
-        let found = lint_content("/srv/app/.env", "POSTGRES_PASSWORD=hunter2\n");
-        assert_eq!(found.len(), 1);
-        let rendered = format!("{found:?}");
-        assert!(
-            !rendered.contains("hunter2"),
-            "a finding must not carry the secret: {rendered}"
-        );
-    }
-
-    #[test]
-    fn high_entropy_value_is_flagged_even_with_an_innocent_key() {
-        let env = "SESSION_SALT=kJ8fQ2xW9pZr4TvB6nYm3LcD7sHg5aEu\n";
-        let found = lint_content("/srv/app/.env", env);
-        assert_eq!(keys(&found), vec!["SESSION_SALT"]);
-        assert_eq!(found[0].rule, LintRule::HighEntropy);
-    }
-
-    #[test]
-    fn structural_values_are_not_mistaken_for_secrets() {
-        let env = "\
-DATABASE_URL=postgres://user@db.internal:5432/appdb
-DATA_DIR=/pool1/docker/data/app/config
-VERSION=1.24.7
-DEBUG=false
-GREETING=hello there everyone welcome
-";
-        let found = lint_content("/srv/app/.env", env);
-        // DATABASE_URL is long and varied, but it is a URL; none of these are
-        // credentials, and a lint that cried wolf here would be ignored.
-        assert!(found.is_empty(), "false positives: {:?}", keys(&found));
-    }
-
-    #[test]
-    fn short_opaque_values_are_not_flagged() {
-        let found = lint_content("/srv/app/.env", "NODE_ID=a1b2c3d4\n");
-        assert!(found.is_empty(), "{:?}", keys(&found));
-    }
-
-    #[test]
-    fn nested_yaml_keys_are_walked() {
-        let yaml = "\
-http:
-  routers:
-    api:
-      middlewares: [auth]
-providers:
-  docker:
-    apiToken: s3cr3t
-widgets:
-  - weather:
-      apiKey: 9f2b7c1d4e8a
-";
-        let found = lint_content("/srv/app/config.yaml", yaml);
-        let k = keys(&found);
-        assert!(k.contains(&"apiToken"), "{k:?}");
-        assert!(k.contains(&"apiKey"), "{k:?}");
-        assert!(!k.contains(&"middlewares"), "{k:?}");
-    }
-
-    #[test]
-    fn unparseable_content_falls_back_to_a_line_scan() {
-        // Deliberately invalid YAML: the lint must still report rather than
-        // silently finding nothing.
-        let broken = "this: is: not: valid: yaml\nadmin_password: hunter2\n";
-        let found = lint_content("/srv/app/weird.conf", broken);
-        assert!(
-            keys(&found).contains(&"admin_password"),
-            "{:?}",
-            keys(&found)
-        );
-    }
-
-    // ---- YAML characterization of the lint's walk ---------------------------
-
-    #[test]
-    fn yaml_number_and_bool_values_under_secret_names_are_flagged() {
-        let yaml = "db_password: 12345\napi_token: true\nclient_secret: 1.5\nsecret_x: false\nport: 5432\nratio: 1.5\nenabled: true\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        assert_eq!(
-            keys(&found),
-            ["db_password", "api_token", "client_secret", "secret_x"]
-        );
-        assert!(found.iter().all(|f| f.rule == LintRule::KeyName));
-    }
-
-    #[test]
-    fn yaml_scalars_that_are_not_strings_never_look_random() {
-        // Digits and booleans are excluded from the entropy rule, so a number
-        // or bool under an innocuous name is clean, however long.
-        let yaml = "big: 12345678901234567890\nflag: true\nfloat: 3.14159265358979323846\nhex: 0xDEADBEEF\nnull_value:\ntilde: ~\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        assert!(found.is_empty(), "{:?}", keys(&found));
-    }
-
-    #[test]
-    fn yaml_high_entropy_string_under_an_innocuous_name_is_flagged() {
-        let yaml = "name: Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\nquoted: \"Zx9pQ2rT7vLm4Ks8Wn3Yb6He\"\nsingle: 'Zx9pQ2rT7vLm4Ks8Wn3Yb6Hf'\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        assert_eq!(keys(&found), ["name", "quoted", "single"]);
-        assert!(found.iter().all(|f| f.rule == LintRule::HighEntropy));
-    }
-
-    #[test]
-    fn yaml_block_scalar_values_are_read_whole() {
-        let yaml = "key: |\n  Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\nother_token: >-\n  some words\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        // characterized: the literal block's trailing newline is whitespace in
-        // the value, which the shape check trims: the entropy rule still fires.
-        assert_eq!(keys(&found), ["key", "other_token"]);
-    }
-
-    #[test]
-    fn yaml_secret_keys_in_lists_of_maps_and_json_are_found() {
-        let yaml = "services:\n  - name: a\n    password: x\n  - - token: y\n";
-        assert_eq!(
-            keys(&lint_content("/srv/app/c.yaml", yaml)),
-            ["password", "token"]
-        );
-        let json = "{\"a\": {\"password\": \"x\", \"list\": [{\"api_key\": 1}]}}";
-        assert_eq!(
-            keys(&lint_content("/srv/app/c.json", json)),
-            ["password", "api_key"]
-        );
-    }
-
-    #[test]
-    fn yaml_non_string_keys_and_non_scalar_values_are_skipped_by_the_walk() {
-        // characterized: an integer or boolean key is not a name, so the tree walk
-        // finds nothing; a mapping under a secret name is not flagged by the walk
-        // either. With no finding the line-wise fallback runs and reports `1`
-        // (entropy) and `credentials` (name).
-        let yaml = "1: Zx9pQ2rT7vLm4Ks8Wn3Yb6Hd\ntrue: x\ncredentials:\n  user: bob\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        assert_eq!(keys(&found), ["1", "credentials"]);
-        // With a finding elsewhere, the walk's result stands alone.
-        let found = lint_content("/srv/app/c.yaml", &format!("{yaml}password: x\n"));
-        assert_eq!(keys(&found), ["password"]);
-    }
-
-    #[test]
-    fn yaml_aliases_and_merge_keys_do_not_break_the_walk() {
-        let yaml = "base: &b\n  password: x\nother:\n  <<: *b\n  name: y\n";
-        let found = lint_content("/srv/app/c.yaml", yaml);
-        assert!(keys(&found).contains(&"password"), "{:?}", keys(&found));
-    }
-
-    #[test]
-    fn yaml_tagged_values_and_empty_documents_are_clean() {
-        assert!(lint_content("/srv/app/c.yaml", "").is_empty());
-        assert!(lint_content("/srv/app/c.yaml", "---\n").is_empty());
-        assert!(lint_content("/srv/app/c.yaml", "# nothing\n").is_empty());
-        // characterized: a tagged scalar is not a plain scalar to the tree walk, so
-        // the walk finds nothing and the line-wise fallback reports the key.
-        let found = lint_content("/srv/app/c.yaml", "password: !custom x\n");
-        assert_eq!(keys(&found), ["password"]);
-        assert!(found.iter().all(|f| f.rule == LintRule::KeyName));
-    }
-
-    #[test]
-    fn yaml_duplicate_keys_fall_back_to_the_line_scan() {
-        // characterized: a duplicate key is a parse error, so the lint reads the
-        // file line by line instead and still reports both.
-        let found = lint_content("/srv/app/c.yaml", "password: a\npassword: b\n");
-        assert_eq!(keys(&found), ["password", "password"]);
     }
 
     #[test]

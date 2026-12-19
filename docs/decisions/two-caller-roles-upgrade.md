@@ -256,7 +256,7 @@ longer, so update them soon after the canary checks pass:
       `homelab_dataset_inherit` is refused, the message naming the current one), and
       `approval.gate.default` is never `none`.
 
-- [ ] **agent-sandbox `dbm` (D19): put its gate in the draft, or devbox grant minting is
+- [ ] **[agent-sandbox](https://github.com/St0nefish/agent-sandbox) `dbm` (D19): put its gate in the draft, or devbox grant minting is
       refused after the upgrade.** dbm calls `homelab_grant_create`, `_update`, `_revoke`,
       `_show`, `_schema` and `_validate` as an operator, declares no elicitation, and is
       approved upstream at devbox creation. The grant tools that change a grant are

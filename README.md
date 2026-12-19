@@ -62,11 +62,12 @@ Each doc says which caller a behaviour applies to.
   the helper's own integrity). Approved changes are recorded in the project's baseline so
   they are not asked again.
 - **Tenant**: a grant token (`hlg_`, route `/mcp/grant`) handed to a headless agent, usually
-  on a devbox. Confined to the grant's projects, its allowances and the server's `shared`
+  on a devbox (a sandboxed agent container, such as those run by
+  [agent-sandbox](https://github.com/St0nefish/agent-sandbox)). Confined to the grant's projects, its allowances and the server's `shared`
   set. What the admin set up in the project stays usable; the tenant can add nothing new
   beyond the grant.
 - **Trusted automation**: an authenticated OAuth client approved upstream, for example a
-  provisioner that mints devbox grants. Never asked; every call that would have asked is
+  devbox manager that mints grant tokens (agent-sandbox's `dbm` is one). Never asked; every call that would have asked is
   audited `approved_upstream`.
 
 The full model: [`docs/decisions/two-caller-roles.md`](docs/decisions/two-caller-roles.md).

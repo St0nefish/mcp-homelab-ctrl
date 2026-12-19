@@ -5,7 +5,7 @@
 //! principals:
 //!   clients:
 //!     mcp-hl-ctrl: owner          # the owner's client: every tool
-//!     dbm-manager:                # a restricted client
+//!     app-manager:                # a restricted client
 //!       admin_tools: true         # may use the administration tools (grants, audit); default false
 //!       allow:                    # a grant's `allow` rules, same shape and same matching
 //!         - ops: [compose.up, compose.down]
@@ -262,7 +262,7 @@ mod tests {
     const DBM: &str = "
 clients:
   mcp-hl-ctrl: owner
-  dbm-manager:
+  app-manager:
     admin_tools: true
     allow:
       - ops: [compose.up]
@@ -275,7 +275,7 @@ clients:
         assert!(s.is_configured());
         assert_eq!(s.entry("mcp-hl-ctrl"), Some(&ClientEntry::Owner));
         assert!(matches!(
-            s.entry("dbm-manager"),
+            s.entry("app-manager"),
             Some(ClientEntry::Restricted {
                 admin_tools: true,
                 ..
@@ -299,7 +299,7 @@ clients:
         assert_eq!(s.verdict(Some("stranger")), Verdict::Unlisted);
         assert_eq!(s.verdict(None), Verdict::Unlisted);
         assert!(matches!(
-            s.verdict(Some("dbm-manager")),
+            s.verdict(Some("app-manager")),
             Verdict::Restricted {
                 admin_tools: true,
                 ..

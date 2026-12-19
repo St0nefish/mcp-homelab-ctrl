@@ -1142,13 +1142,13 @@ mod tests {
         let out = redacted(
             &[edit(
                 "log:\n  level: info",
-                "log:\n  level: info\n  subject: oauth2:client:dbm-manager\n  \
+                "log:\n  level: info\n  subject: oauth2:client:app-manager\n  \
                  path: '^/books/some-long-library-slug/.*(?i)'",
             )],
             InlineSecrets::Deny,
         )
         .unwrap();
-        assert!(out.contains("oauth2:client:dbm-manager"));
+        assert!(out.contains("oauth2:client:app-manager"));
         assert!(out.contains("^/books/some-long-library-slug/.*(?i)"));
     }
 

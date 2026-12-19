@@ -4,9 +4,10 @@
 the homelab control plane.
 **Data:** one `homelab-state` repo holds the inventory, the server and node
 policy, and the changelog (§11).
-**Related (separate) project:** an agent dev host (for example an agent sandbox)
-that is *where* Claude Code runs and a *consumer* of this control plane. Out of
-scope here.
+**Related (separate) project:** [agent-sandbox](https://github.com/St0nefish/agent-sandbox)
+(sandboxed agent containers, or devboxes, and `dbm`, the devbox manager that mints
+their grant tokens) is *where* Claude Code runs and a *consumer* of this control
+plane. Out of scope here.
 
 ---
 
@@ -1573,7 +1574,7 @@ described here.
   audited `no_gate_available` and warned in the result (`approval_warning`);
   `refuse` answers `approval_unavailable`, naming the setting to change.
 - **`none`:** no gate, for trusted automation approved upstream
-  (for example a sandbox manager: an operator that mints, updates, revokes,
+  (for example agent-sandbox's `dbm`, a devbox manager: an operator that mints, updates, revokes,
   shows and validates grants for headless agents, the human having approved
   each agent environment when it was created). Nothing is asked for any reason; each call that would have asked
   writes an audit row `approved_upstream` naming the client (`client_id <id>`

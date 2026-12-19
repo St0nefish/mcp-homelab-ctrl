@@ -9,7 +9,7 @@ Status: **implemented; open points marked.** Written 2026-11-07 against the mast
 was never cut; this work ships in the next release instead. Three callers appear in it:
 the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
 **tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
-client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm`).
+client or the static token whose approval gate is `none`, such as [agent-sandbox](https://github.com/St0nefish/agent-sandbox)'s `dbm` devbox manager).
 The code is the truth where this record and it differ. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
 helper rules and "S" rows are server rules.
@@ -622,8 +622,8 @@ Grant field `exec_privileged`:
 
 ## Compose standards
 
-The owner's compose standards (KB `docker-best-practices.md`, *Homelab compose
-standards*; `docker-network-isolation.md`) are enforced by the server, keyed on
+The owner's compose standards (kept in the owner's knowledge base, *Homelab compose
+standards*, with its network-isolation conventions) are enforced by the server, keyed on
 the caller's role, never on node policy:
 
 - **Tenant:** an error finding refuses the compose-file write, the secret wiring

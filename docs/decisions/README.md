@@ -50,12 +50,8 @@ Two files here are not history. They are living specs that are kept in this dire
 - [`project-lifecycle-plan.md`](project-lifecycle-plan.md): the plan for the project
   lifecycle tools (create, teardown, rename, route, drift).
 
-## Migration and consolidation plans
+## Migration plans
 
-- [`unification-plan.md`](unification-plan.md): collapsing three Rust projects into one
-  workspace.
-- [`homelab-ctrl-consolidation-plan.md`](homelab-ctrl-consolidation-plan.md): moving the
-  surrounding admin tooling into this repository, a secrets broker and a plugin.
 - [`p3-deploy-migration-design.md`](p3-deploy-migration-design.md): the design for absorbing
   the legacy deployer into the workspace.
 - [`p4-mcp-write-path-design.md`](p4-mcp-write-path-design.md): the design for the MCP

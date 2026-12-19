@@ -9,7 +9,7 @@ access to close.
 Two subsystems are removed and replaced:
 
 - **Secret resolution** stops going through a reverse SSH tunnel to
-  `secrets-agent` on the operator's workstation. hlctrl-mcp resolves `op://`
+  a secrets broker on the operator's workstation. hlctrl-mcp resolves `op://`
   references itself, with a 1Password **service account** token.
 - **Approval** stops being a server-enforced single-use TOTP. The human is kept
   in the loop by the MCP client, through the per-tool
@@ -310,7 +310,7 @@ server's own container is not covered by that rule (see
 | Path | Lines | Disposition |
 |---|---|---|
 | `crates/hlctrl-mcp/src/otp.rs` | 2134 | Deleted (≈745 impl + 33 unit tests) |
-| `crates/hlctrl-core/src/resolver/proto.rs` | 454 | Deleted — vendored `secrets-agent` wire types, no longer spoken |
+| `crates/hlctrl-core/src/resolver/proto.rs` | 454 | Deleted — vendored secrets-broker wire types, no longer spoken |
 | `crates/hlctrl-core/src/resolver/registry.rs` | 297 | Deleted — token issuance, single-active-resolver eviction |
 | `crates/hlctrl-core/src/resolver/client.rs` | 239 | Replaced by the `op` backend |
 | `crates/hlctrl-core/src/resolver/mod.rs` | 280 | Kept; `Attribute::Otp` and the `?attribute=otp` parse path deleted with the OTP |
@@ -369,26 +369,19 @@ updates per §9, not as a follow-up.
 
 ---
 
-## 7. Effect on the consolidation plan
+## 7. Effect on the surrounding tooling
 
-`homelab-ctrl-consolidation-plan.md` changes as follows:
-
-- **`secrets-agent` stops being a dependency of homelab-ctrl.** It is not
-  necessarily retired as a project — the `homelab` plugin's setup skill still
-  reads client IDs and hostnames from 1Password on the *workstation*, and the
-  operator's own `secret` client is unaffected. What goes away is hlctrl-mcp's
-  dependence on it, and with it the `secret expose` tunnel command
-  (an internal issue), the per-item cache configuration, the OTP retrieval
-  enhancement, and the protocol version handshake — all four of the listed
-  "secrets-agent enhancements" existed only to serve this server.
-- **The `infrastructure` row is deleted** (the `resolver` account, its `sshd`
-  `Match` block, the resolvers socket directory).
-- **The plugin's resolver connect skill is deleted.** MCP registration and OAuth
-  setup are unaffected.
-- **Sequencing:** step 1 disappears entirely. Step 5 loses "resolver,
-  server-fetched OTP, gating configuration" and gains "service-account backend,
-  tool split, approval flags". Step 6's "connect skill follows steps 1 and 5"
-  becomes unconditional.
+- **The workstation secrets broker stops being a dependency of hlctrl-mcp.** The
+  broker is not necessarily retired as a project: the operator's own client of it
+  is unaffected, and a client plugin's setup skill may still read client IDs and
+  hostnames from 1Password on the *workstation*. What goes away is hlctrl-mcp's
+  dependence on it, and with it the `secret expose` tunnel command, the
+  per-item cache configuration, the OTP retrieval enhancement and the protocol
+  version handshake: all four existed only to serve this server.
+- **The resolver's node-side pieces are deleted** (the `resolver` account, its
+  `sshd` `Match` block, the resolvers socket directory).
+- **The client plugin's resolver connect skill is deleted.** MCP registration and
+  OAuth setup are unaffected.
 
 ---
 
@@ -419,5 +412,4 @@ These are rewritten as the implementation lands, not before:
 | `../TOOLS.md` | Per-operation policy table, Window timers (deleted), the `otp` argument on six tools, the new `homelab_compose_down` entry |
 | `../file-management-design.md` | Status header, §4 tool args, §5 step 2, §6 (replaced), §7 (replaced), §8 |
 | `../operation-safety-architecture.md` | §6 (approval mechanism and the invariant's target), §7, §12 rows "Approval" and "Secrets separation" |
-| `./homelab-ctrl-consolidation-plan.md` | §1 table, "secrets-agent enhancements", §4 sequencing |
 | `../../docker/mcp/Dockerfile` | Runtime env-var header block, runtime package set |

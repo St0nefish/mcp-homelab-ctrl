@@ -25,7 +25,8 @@ The controller serves three kinds of caller. Each step below says which one it s
   Stage 5.
 - **Trusted automation**: an OAuth client (client credentials) whose approval happens
   upstream, such as a devbox manager that mints grants once a human approved the devbox (the
-  sibling `agent-sandbox` project's `dbm` is one). `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
+  `dbm` of [agent-sandbox](https://github.com/St0nefish/agent-sandbox), a sibling project that
+  runs agents in sandboxed containers, is one). `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
   would have asked is audited `approved_upstream`. Set up in Stage 5.
 
 ## Owner docs
@@ -1359,7 +1360,9 @@ A sandboxed agent runs in a container that holds no credentials. It reaches this
 through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the `/mcp/grant` route;
 the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness` endpoint and posts to
 `/mcp/grant/sandbox-agent/log` ([`TOOLS.md`](TOOLS.md), Routes and principals). The sibling
-`agent-sandbox` project is such a runner; any client that holds a grant token works. Everything
+[agent-sandbox](https://github.com/St0nefish/agent-sandbox) project (sandboxed agent containers
+and the `dbm` devbox manager that mints their grant tokens) is such a runner; any client that
+holds a grant token works. Everything
 else in this runbook stands alone without it.
 
 ### 5.1 Enable grants
@@ -1461,7 +1464,7 @@ ask again. It declares no elicitation and is not in `honours_flag`, so under the
    approval:
      gate:
        clients:
-         dbm-manager: none        # dbm's OAuth client_id
+         <dbm-client-id>: none    # dbm's OAuth client_id
    ```
 
 3. When `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` is set, add the client id to it. When
