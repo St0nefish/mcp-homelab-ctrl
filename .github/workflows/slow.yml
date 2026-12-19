@@ -12,7 +12,8 @@ run-name: CI slow (PR #${{ inputs.pr }})
 #                `ci-fast` on that head (red -> `ci-slow` failure, nothing built); pin
 #                master and merge the head onto it (.github/scripts/merge-tree.sh — the
 #                tree GitHub's merge commit will have); post `ci-slow` pending
-#   integration  checks.yml slow tier on that merge           } only when a code path
+#   integration  checks.yml slow tier on that merge (workspace  } only when a code path
+#                tests, the VM suites on the LAN KVM host)    }
 #   image        (image module) build-image.yml: `:tree-<tree>` } changed
 #   report       the head did not move -> `ci-slow` success "... tree <tree>" (master.yml
 #                reads the tree from it) or failure plus a PR comment
@@ -43,7 +44,7 @@ env:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 45
     permissions:
       contents: read
@@ -152,6 +153,10 @@ jobs:
   integration:
     needs: [prepare]
     if: needs.prepare.outputs.found == 'true' && needs.prepare.outputs.code == 'true'
+    permissions:
+      contents: read
+      packages: read
+    secrets: inherit
     uses: ./.github/workflows/checks.yml
     with:
       base-sha: ${{ needs.prepare.outputs.base }}
@@ -182,7 +187,7 @@ jobs:
       - image
       # ── end module ──
     if: always() && needs.prepare.outputs.found == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 10
     permissions:
       contents: read

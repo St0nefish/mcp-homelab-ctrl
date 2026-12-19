@@ -7,8 +7,14 @@ name: Checks
 #
 #   unit             fmt, clippy, workspace unit tests (cargo-test.sh)       fast
 #   advisories       RustSec advisory check (cargo-deny)                      fast
-#   integration      every test target compiles (the VM suites are run by
-#                    integration/vm-local-test.sh, see integration/README.md) slow
+#   integration      workspace tests on the merged tree, every test target compiles  slow
+#   vm               the static node helper, then the VM suites (core with the helper
+#                    suite, mcp, compose, cli) against a fresh test VM on the LAN KVM
+#                    host, driven over SSH from the runner's own docker daemon      slow
+#
+# Every job runs on the self-hosted runners (plain Ubuntu: .github/actions/rust installs
+# the toolchain). `vm` needs docker (DOCKER_HOST, the runner's dind), SSH to the KVM host
+# and a route from that docker daemon to the guest on the LAN bridge.
 #
 # Merge mode (base-sha + head-sha + expected-tree): each job rebuilds the merge with
 # .github/scripts/merge-tree.sh and refuses a different tree. Ref mode (`ref`, or nothing
@@ -41,6 +47,10 @@ on:
         type: boolean
         required: false
         default: false
+    secrets:
+      VM_HOST_SSH_KEY:
+        description: Private key of the VM host login (vars.VM_HOST_USER on vars.VM_HOST_ADDR)
+        required: false
 
 permissions:
   contents: read
@@ -52,7 +62,7 @@ env:
 jobs:
   unit:
     if: inputs.fast
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -70,11 +80,14 @@ jobs:
           EXPECTED_TREE: ${{ inputs.expected-tree }}
         run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
 
-      # rustup reads the pin from rust-toolchain.toml.
-      - name: Install pinned toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: unit
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -87,7 +100,7 @@ jobs:
 
   advisories:
     if: inputs.fast
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -105,16 +118,15 @@ jobs:
           EXPECTED_TREE: ${{ inputs.expected-tree }}
         run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
 
-      - name: Install pinned toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/rust
 
       - name: cargo-deny advisories
         run: .github/scripts/check-advisories.sh
 
   integration:
     if: inputs.slow
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: self-hosted
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -131,10 +143,127 @@ jobs:
           EXPECTED_TREE: ${{ inputs.expected-tree }}
         run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
 
-      - name: Install pinned toolchain
-        run: rustup toolchain install
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy, rustfmt
+          # hlctrl-priv's tests run as an unprivileged uid when this job is root (cargo-test.sh)
+          apt: util-linux
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: slow-test
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
-      - name: integration tests
+      - name: Workspace tests (merged tree)
+        run: .github/scripts/cargo-test.sh
+
+      - name: Compile every test target
         run: cargo test --locked --workspace --all-targets --no-run
+
+  # The static node helper, then the VM suite with that helper installed in a fresh guest
+  # (.github/scripts/vm-suite.sh). The tested helper is kept as an artifact named by the
+  # tree; release.yml `binaries` publishes exactly those bytes.
+  vm:
+    if: inputs.slow
+    runs-on: self-hosted
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REGISTRY: ghcr.io
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref }}
+          fetch-depth: 0
+          # merge-tree.sh may fetch the PR head, then drops the credentials.
+          persist-credentials: ${{ inputs.expected-tree != '' }}
+
+      - name: Merge the PR onto the pinned master
+        if: inputs.expected-tree != ''
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+          EXPECTED_TREE: ${{ inputs.expected-tree }}
+        run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
+
+      - uses: ./.github/actions/rust
+        with:
+          # The helper installed in the VM is the static musl build.
+          targets: x86_64-unknown-linux-musl
+          apt: musl-tools openssh-client
+
+      # For the suite's test and app binaries only. build-priv-binary.sh uses a fresh
+      # CARGO_HOME and target dir, so the helper is built from none of this cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: slow-vm
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Build the node helper (static, checked, smoke-tested)
+        run: .github/scripts/build-priv-binary.sh
+
+      - name: Name the tree and the ci-test image
+        id: names
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "CI_TEST_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}/ci-test" >> "$GITHUB_ENV"
+
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        run: .github/scripts/docker-config.sh setup
+
+      - name: Pick buildx driver
+        id: buildx-driver
+        # dind (DOCKER_HOST set) refuses --privileged, so docker-container cannot boot there
+        run: |
+          if [ -n "${DOCKER_HOST:-}" ]; then echo "driver=docker" >> "$GITHUB_OUTPUT"; else echo "driver=docker-container" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Set up builder
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: ${{ steps.buildx-driver.outputs.driver }}
+          name: ${{ steps.buildx-driver.outputs.driver == 'docker-container' && format('ci-mcp-homelab-ctrl-{0}-buildx-{1}', github.job, github.run_id) || '' }}
+
+      - name: Login to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: echo "${TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+
+      - name: VM integration suite (merged tree)
+        timeout-minutes: 100
+        env:
+          HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
+          CI_TEST_BASE: ${{ inputs.base-sha }}
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
+          VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ vars.VM_HOST_USER }}
+          VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ vars.VM_RUN_DIR }}
+          # The guest joins the LAN on the VM_BRIDGE bridge and is reached by its
+          # DHCP-registered hostname hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>
+          # (VM_GUEST_SUFFIX is the LAN domain with its leading dot).
+          VM_BRIDGE: ${{ vars.VM_BRIDGE }}
+          VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
+          VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
+          VM_NAMESPACE: ci-${{ github.run_id }}
+          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}${{ vars.VM_GUEST_SUFFIX }}
+          VM_GUEST_PORT: "22"
+        run: .github/scripts/vm-suite.sh
+
+      # The bytes the suite just tested, for release.yml `binaries`. Named by the tree, which
+      # is the image's revision label, so a release finds them from the image it promotes.
+      - name: Keep the tested node helper for the release
+        uses: actions/upload-artifact@v4
+        with:
+          name: hlctrl-priv-${{ steps.names.outputs.tree }}
+          path: dist/hlctrl-priv/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then REGISTRY=ghcr.io .github/scripts/docker-config.sh cleanup; fi
