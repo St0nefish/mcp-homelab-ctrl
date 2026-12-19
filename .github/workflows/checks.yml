@@ -209,6 +209,9 @@ jobs:
         run: |
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           echo "CI_TEST_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}/ci-test" >> "$GITHUB_ENV"
+          # The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at
+          # 15 characters: ci- plus the last five digits of the run id is the longest that fits.
+          echo "ns=ci-${GITHUB_RUN_ID: -5}" >> "$GITHUB_OUTPUT"
 
       # The registry login goes to a job-local docker config, emptied by the last step.
       - name: Use a job-local docker config
@@ -249,8 +252,8 @@ jobs:
           VM_BRIDGE: ${{ vars.VM_BRIDGE }}
           VM_EXTRA_SSH_KEY: ${{ vars.VM_EXTRA_SSH_KEY }}
           VM_DEBUG: ${{ vars.VM_DEBUG || '1' }}
-          VM_NAMESPACE: ci-${{ github.run_id }}
-          VM_GUEST_ADDR: hlctrl-testvm-ci-${{ github.run_id }}${{ vars.VM_GUEST_SUFFIX }}
+          VM_NAMESPACE: ${{ steps.names.outputs.ns }}
+          VM_GUEST_ADDR: hlctrl-testvm-${{ steps.names.outputs.ns }}${{ vars.VM_GUEST_SUFFIX }}
           VM_GUEST_PORT: "22"
         run: .github/scripts/vm-suite.sh
 

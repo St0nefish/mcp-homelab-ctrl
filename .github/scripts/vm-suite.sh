@@ -99,6 +99,16 @@ for crate in core mcp compose cli; do
 done
 echo "::endgroup::"
 
+# Builds the ci-test image into the local daemon. The registry layer cache may not exist
+# yet (nothing has pushed one), and a missing cache ref fails the build: retry without it.
+build_ci_test_image() {
+  docker buildx build --load --tag "$1" \
+    --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
+    --file integration/ci-test-image/Dockerfile . ||
+    docker buildx build --load --tag "$1" \
+      --file integration/ci-test-image/Dockerfile .
+}
+
 echo "::group::The ci-test image"
 ci_test_changed=false
 if [[ -n "${CI_TEST_BASE:-}" ]] &&
@@ -108,18 +118,14 @@ fi
 if [[ "$ci_test_changed" == true ]]; then
   CI_TEST_IMAGE="${ci_test_repo}:tree-$(git rev-parse 'HEAD^{tree}')"
   echo "integration/ci-test-image/ changed since ${CI_TEST_BASE}: building ${CI_TEST_IMAGE} locally"
-  docker buildx build --load --tag "$CI_TEST_IMAGE" \
-    --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
-    --file integration/ci-test-image/Dockerfile .
+  build_ci_test_image "$CI_TEST_IMAGE"
 else
   CI_TEST_IMAGE="${ci_test_repo}:latest"
   if ! docker pull --quiet "$CI_TEST_IMAGE"; then
     # No :latest yet (master.yml `build-ci-test-image` has not pushed one): build it here.
     CI_TEST_IMAGE="${ci_test_repo}:tree-$(git rev-parse 'HEAD^{tree}')"
     echo "no ${ci_test_repo}:latest to pull: building ${CI_TEST_IMAGE} locally"
-    docker buildx build --load --tag "$CI_TEST_IMAGE" \
-      --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
-      --file integration/ci-test-image/Dockerfile .
+    build_ci_test_image "$CI_TEST_IMAGE"
   fi
 fi
 export CI_TEST_IMAGE
