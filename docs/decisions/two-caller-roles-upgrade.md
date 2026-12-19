@@ -81,7 +81,7 @@
   or not; so a bind inside a data root is an ordinary item, and a bind of an undeclared
   data location is elevated (asks the admin, is never seeded for a tenant, and is pinned to
   the service's definition). The `bind.allow` paths a node had are exactly such locations
-  (3.4, Appendix A).
+  (3.4).
 
 ## 1. Before the release
 
@@ -248,12 +248,14 @@ longer, so update them soon after the canary checks pass:
 - [ ] Draft the `shared` and `approval` sections (3.2) on a branch of the config repo. The
       previous-release server rejects both keys. After 1.10 the file lives in `homelab-state`: carry
       the draft onto a branch there.
+
 - [ ] Write the draft in the release's shapes only: the release accepts no older form and
       refuses the whole file on one. `approval.gate.unavailable` is the map
       `{dynamic: allow|refuse, always: allow|refuse}` (a scalar `allow`/`refuse` is
       refused), every `approval.tools` key is a current tool name (a former name such as
       `homelab_dataset_inherit` is refused, the message naming the current one), and
       `approval.gate.default` is never `none`.
+
 - [ ] **agent-sandbox `dbm` (D19): put its gate in the draft, or devbox grant minting is
       refused after the upgrade.** dbm calls `homelab_grant_create`, `_update`, `_revoke`,
       `_show`, `_schema` and `_validate` as an operator, declares no elicitation, and is
@@ -263,20 +265,21 @@ longer, so update them soon after the canary checks pass:
       grant. dbm's client id is `dbm-manager` (verified 2026-11-09 from its token, 1.9);
       add it with `none`:
 
-      ```yaml
-      approval:
-        gate:
-          clients:
-            dbm-manager: none
-      ```
+  ```yaml
+  approval:
+    gate:
+      clients:
+        dbm-manager: none
+  ```
 
-      If dbm authenticates with the static bearer instead, the entry is
-      `approval.gate.static_token: none`; the static token reaches no administration tool,
-      though, so the grant tools need the OAuth client. Commit it with the rest of the
-      draft right after the redeploy (3.2); until that commit, devbox creation fails.
-      The gate is `none`, never `approve_tool`: dbm is headless, and headless Claude Code
-      denies the flagged `homelab_approve` call, which needs an interactive human. The
-      key equals the client id the server reads from dbm's token (checked, 1.9).
+  If dbm authenticates with the static bearer instead, the entry is
+  `approval.gate.static_token: none`; the static token reaches no administration tool,
+  though, so the grant tools need the OAuth client. Commit it with the rest of the
+  draft right after the redeploy (3.2); until that commit, devbox creation fails.
+  The gate is `none`, never `approve_tool`: dbm is headless, and headless Claude Code
+  denies the flagged `homelab_approve` call, which needs an interactive human. The
+  key equals the client id the server reads from dbm's token (checked, 1.9).
+
 - [ ] Decide whether any op should still require a `reason` from an operator. The built-in
       `require_reason` defaults (`compose.up`/`down`, `secret.generate`/`copy`, sanoid,
       exec) are gone: an admin is required a reason only where `server.yaml` opts in. A
@@ -297,6 +300,7 @@ longer, so update them soon after the canary checks pass:
       `approval.gate.unavailable` decides its approval-needing calls (`dynamic: allow`
       runs them unasked with an audit row `no_gate_available`; `always: refuse` refuses an
       `always` tool).
+
 - [ ] The `hlctrl:grants` scope is no longer needed: every OAuth operator sees the grant
       tools, and the static token still cannot reach them. Dropping it from the client
       config is optional cleanup. For dbm, which requests `mcp:read hlctrl:grants` today,
@@ -304,9 +308,12 @@ longer, so update them soon after the canary checks pass:
       (`DEFAULT_OAUTH_REQUIRED_SCOPE` in `hlctrl-mcp` `main.rs`, unless
       `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE(S)` names others) and reads it from Authelia's `scp`
       array (`oauth-resource-server` `DEFAULT_SCOPE_CLAIMS` is `scope` and `scp`).
+
 - [ ] No approval-page OIDC client is needed: the `link` gate is not built in this release.
+
 - [x] The `client_id` of agent-sandbox `dbm`'s client-credentials client is `dbm-manager`
       (1.8).
+
 - [x] **Pre-release check, verified 2026-11-09.** The access token Authelia issues to dbm's
       client for the client-credentials grant is a JWT (`RS256`, `typ` `at+jwt`) with
       `client_id: dbm-manager`, `aud` the MCP URL, no `azp`, and its scopes in an `scp`
@@ -327,41 +334,41 @@ longer, so update them soon after the canary checks pass:
       client id and secret and the scopes and audience dbm requests. Hand the secret to
       curl on stdin, not in argv, and keep the token out of logs:
 
-        ```sh
-        TOKEN=$(curl -sS --config - https://<authelia>/api/oidc/token \
-            -d grant_type=client_credentials -d 'scope=<dbm scopes>' \
-            -d 'audience=<MCP resource URL>' <<EOF | jq -r .access_token
-        user = "<dbm client_id>:$(cat <dbm secret file>)"
-        EOF
-        )
-        ```
+    ```sh
+    TOKEN=$(curl -sS --config - https://<authelia>/api/oidc/token \
+        -d grant_type=client_credentials -d 'scope=<dbm scopes>' \
+        -d 'audience=<MCP resource URL>' <<EOF | jq -r .access_token
+    user = "<dbm client_id>:$(cat <dbm secret file>)"
+    EOF
+    )
+    ```
 
-        (`user =` is HTTP basic client authentication; use the client's configured token
-        endpoint auth method if it is `client_secret_post`.) Then decode the payload
-        locally. A JWT's payload is base64url without padding, so translate the alphabet
-        and pad it back to a multiple of four before `base64 -d`:
+  (`user =` is HTTP basic client authentication; use the client's configured token
+  endpoint auth method if it is `client_secret_post`.) Then decode the payload
+  locally. A JWT's payload is base64url without padding, so translate the alphabet
+  and pad it back to a multiple of four before `base64 -d`:
 
-        ```sh
-        p=$(cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+')
-        case $(( ${#p} % 4 )) in 2) p="$p==" ;; 3) p="$p=" ;; esac
-        base64 -d <<<"$p" | jq '{client_id, azp, sub, aud, scope, iss, exp}'
-        ```
+    ```sh
+    p=$(cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+')
+    case $(( ${#p} % 4 )) in 2) p="$p==" ;; 3) p="$p=" ;; esac
+    base64 -d <<<"$p" | jq '{client_id, azp, sub, aud, scope, iss, exp}'
+    ```
 
-        (`cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+' | base64 -d 2>/dev/null | jq .` works too
-        when `jq` still parses the output; a missing pad shows up as a truncated tail.) Do
-        not paste the token into a web decoder: it is a bearer credential. `unset TOKEN`
-        afterwards. Compare `client_id` (else `azp`) with the gate key, character for
-        character; if they differ, write the value the token carries as the key.
-      - **An opaque token.** The server accepts JWT access tokens only
-        (`oauth-resource-server` has no RFC 7662 introspection), so if Authelia issued an
-        opaque token to this client (`cut -d. -f2` yields nothing decodable), the server
-        rejects dbm outright (a 401, not a gate mismatch). The fix is on the Authelia
-        side: configure the client to issue JWT access tokens
-        (`access_token_signed_response_alg`). Authelia's introspection endpoint
-        (`/api/oidc/introspection`) shows an opaque token's `client_id` as a diagnostic
-        only; it does not make the token acceptable. Interactive operator tokens are
-        already accepted as JWTs, and dbm's client-credentials token is one (checked
-        2026-11-09).
+  (`cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+' | base64 -d 2>/dev/null | jq .` works too
+  when `jq` still parses the output; a missing pad shows up as a truncated tail.) Do
+  not paste the token into a web decoder: it is a bearer credential. `unset TOKEN`
+  afterwards. Compare `client_id` (else `azp`) with the gate key, character for
+  character; if they differ, write the value the token carries as the key.
+  - **An opaque token.** The server accepts JWT access tokens only
+    (`oauth-resource-server` has no RFC 7662 introspection), so if Authelia issued an
+    opaque token to this client (`cut -d. -f2` yields nothing decodable), the server
+    rejects dbm outright (a 401, not a gate mismatch). The fix is on the Authelia
+    side: configure the client to issue JWT access tokens
+    (`access_token_signed_response_alg`). Authelia's introspection endpoint
+    (`/api/oidc/introspection`) shows an opaque token's `client_id` as a diagnostic
+    only; it does not make the token acceptable. Interactive operator tokens are
+    already accepted as JWTs, and dbm's client-credentials token is one (checked
+    2026-11-09).
 
 ### 1.10 One state repo: copy the configuration, freeze it, retire `HL_CONFIG_*`
 
@@ -380,6 +387,7 @@ configuration nowhere: the copy below is the one the new server starts from.
 - [ ] **Check the state repo's pre-receive hook.** It validates changelog Markdown; it must
       accept a push that adds files outside `changes/`. If it rejects other paths, change
       the hook first. **(unverified:** the hook's rules are not in this repository**)**
+
 - [ ] **Copy the configuration in one commit.** In a working copy of `homelab-state`
       (current with its remote), copy every tracked file of `homelab-ctrl-config` at the
       same relative path: `inventory/`, `server.yaml`, `nodes/`, and whatever else that
@@ -387,23 +395,25 @@ configuration nowhere: the copy below is the one the new server starts from.
       `packaging/README.md`). First check that none of those paths exists in
       `homelab-state`, and that the config repo has no `changes/` or `baseline/`.
 
-      ```bash
-      git -C <config-wc> pull --ff-only && git -C <state-wc> pull --ff-only
-      git -C <config-wc> ls-files > /tmp/config-files
-      git -C <state-wc> ls-files | grep -Fxf /tmp/config-files  # must print nothing
-      git -C <config-wc> archive HEAD | tar -x -C <state-wc>
-      git -C <state-wc> add -A
-      git -C <state-wc> commit -m "config: move homelab-ctrl-config into homelab-state (<config sha>)"
-      git -C <state-wc> push
-      ```
+  ```bash
+  git -C <config-wc> pull --ff-only && git -C <state-wc> pull --ff-only
+  git -C <config-wc> ls-files > /tmp/config-files
+  git -C <state-wc> ls-files | grep -Fxf /tmp/config-files  # must print nothing
+  git -C <config-wc> archive HEAD | tar -x -C <state-wc>
+  git -C <state-wc> add -A
+  git -C <state-wc> commit -m "config: move homelab-ctrl-config into homelab-state (<config sha>)"
+  git -C <state-wc> push
+  ```
 
-      The previous-release server pulls this into its state clone and ignores it (it reads
-      configuration from its config clone only). Record the config repo's head sha in the
-      message: it is what 3.9 compares against.
+  The previous-release server pulls this into its state clone and ignores it (it reads
+  configuration from its config clone only). Record the config repo's head sha in the
+  message: it is what 3.9 compares against.
+
 - [ ] **`HL_STATE_TOKEN` can push to `homelab-state`.** It already pushes the changelog;
       confirm it is still scoped `write:repository` with write access to the repo, since
       the new server's only clone is this one. A server that cannot push reports changelog
       entries `logged: false`; nothing else needs write.
+
 - [ ] **Controller compose: remove every `HL_CONFIG_*` variable** (`HL_CONFIG_REPO`,
       `HL_CONFIG_URL`, `HL_CONFIG_BRANCH`, `HL_CONFIG_SYNC`, `HL_CONFIG_TOKEN` and its
       `_FILE`/`_OP_REF`, `HL_CONFIG_WEBHOOK_SECRET` and its `_FILE`/`_OP_REF`,
@@ -412,20 +422,23 @@ configuration nowhere: the copy below is the one the new server starts from.
       it. Keep `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_TOKEN`,
       `HL_STATE_WEBHOOK_SECRET` (and `HL_STATE_WEBHOOK_REPO` if set).
 
-      Without `HL_CONFIG_REPO` the previous-release server looks for its config clone at its default
-      path, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else
-      `$HOME/.local/share/hlctrl/homelab-ctrl-config` (`HOME` is `/root` in the old image).
-      To keep it serving the inventory until the redeploy, mount the existing config clone
-      there (for example the volume that held `HL_CONFIG_REPO`, at
-      `/root/.local/share/hlctrl/homelab-ctrl-config`); the new server never reads that path.
-      Without the mount the old server starts without a config clone: no inventory, the
-      last-good policy, until the redeploy. Either way it can no longer pull the config
-      repo (no token, no webhook secret), which is what freezes it.
-      **(unverified:** the old image's `HOME`/`XDG_DATA_HOME` and its startup without the
-      variables were not run**)**
+  ```text
+  Without `HL_CONFIG_REPO` the previous-release server looks for its config clone at its default
+  path, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else
+  `$HOME/.local/share/hlctrl/homelab-ctrl-config` (`HOME` is `/root` in the old image).
+  To keep it serving the inventory until the redeploy, mount the existing config clone
+  there (for example the volume that held `HL_CONFIG_REPO`, at
+  `/root/.local/share/hlctrl/homelab-ctrl-config`); the new server never reads that path.
+  Without the mount the old server starts without a config clone: no inventory, the
+  last-good policy, until the redeploy. Either way it can no longer pull the config
+  repo (no token, no webhook secret), which is what freezes it.
+  **(unverified:** the old image's `HOME`/`XDG_DATA_HOME` and its startup without the
+  variables were not run**)**
 
-      `docker compose up -d`, then check the old server: `/healthz` `checks.config_repo`
-      is `ok` (with the mount) and one read tool answers.
+  `docker compose up -d`, then check the old server: `/healthz` `checks.config_repo`
+  is `ok` (with the mount) and one read tool answers.
+  ```
+
 - [ ] **Gitea webhooks: one hook, on `homelab-state`.** Delete the push webhook of
       `homelab-ctrl-config` (the old server now refuses its deliveries anyway). Keep the
       `homelab-state` hook: push events, target `https://<server>/webhook/gitea`, secret
@@ -433,12 +446,13 @@ configuration nowhere: the copy below is the one the new server starts from.
       default `master`). The new server handles every path on it: a push that changed only
       `changes/` or `baseline/` is pulled, any other push is applied (`server.yaml` reload,
       `nodes/<host>/**` policy.sync, inventory reload).
+
 - [ ] Keep `homelab-ctrl-config` itself until 3.9 (a rollback to the previous release needs it, section 4).
 
 ## 2. The release
 
 - [ ] The owner runs
-      `tea releases create --repo stonefish/homelab-ctrl --tag vX.Y.Z --target <full verified sha> --title vX.Y.Z`.
+      `tea releases create --repo <owner>/mcp-homelab-ctrl --tag vX.Y.Z --target <full verified sha> --title vX.Y.Z`.
 - [ ] Watch the release workflow to the end (check, notes, image, crate, binaries, nixbump,
       deploy, roll). `deploy` must see `/healthz` report the new version and tree.
 - [ ] The new server's startup report (`/healthz`, the logs' `startup helper update done`)
@@ -480,17 +494,18 @@ network is refused it; operator sessions are unaffected.
 - [ ] `shared`: what every grant may use outside its projects with no spec naming it, per
       node or for all nodes. The proxy and internet networks every service joins go here:
 
-      ```yaml
-      shared:
-        nodes:
-          <node>: {networks: [net-traefik, net-internet]}
-      ```
+  ```yaml
+  shared:
+    nodes:
+      <node>: {networks: [net-traefik, net-internet]}
+  ```
 
-      It takes a grant rule's allowance fields; an elevated item (`privileged`,
-      `host_network`, host namespaces, `security_opt`,
-      `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` or a
-      `socket_proxy` key does not parse (no allowance admits the docker socket). A node
-      name not in the inventory is logged at `warn`.
+  It takes a grant rule's allowance fields; an elevated item (`privileged`,
+  `host_network`, host namespaces, `security_opt`,
+  `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` or a
+  `socket_proxy` key does not parse (no allowance admits the docker socket). A node
+  name not in the inventory is logged at `warn`.
+
 - [ ] `approval`: how an operator session's calls are approved. An absent section gives the
       defaults; write it out only to change one:
 
@@ -527,15 +542,20 @@ network is refused it; operator sessions are unaffected.
     unknown `triggers` key, such as `write_outside_roots` (the trigger is
     `write_unlisted_path`: an admin's file-tool write of a path no `fs.allow_paths` entry
     covers, outside every root or in a data root).
+
 - [ ] dbm's `none` entry (1.8). Check: a devbox creation mints its grant, and
       `homelab_audit_list` shows an `approved_upstream (client_id dbm-manager)` row for it.
+
 - [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: none}` for
       trusted automation such as dbm (`approve_tool` would not work for it: headless Claude
       Code denies the flagged call). A headless client that is not trusted gets no entry
       and is decided by `unavailable`.
+
 - [x] The pre-release token check of 1.9: the key written for dbm, `dbm-manager`, equals
       the `client_id` claim of its client-credentials token (verified 2026-11-09).
+
 - [ ] The `require_reason` entries decided in 1.8.
+
 - [ ] Check: `/healthz` stays `ok`, and the server log shows the reload with no parse error.
 
 ### 3.3 Canary node
@@ -560,9 +580,11 @@ network is refused it; operator sessions are unaffected.
 
 - [ ] Without a canary, every opted-in node was updated at startup: confirm with
       `hlctrl privileges --status --all-nodes` and repeat 3.3 on each.
+
 - [ ] With a canary only: update each remaining node by the path chosen in 1.6, confirm
       with `hlctrl privileges --status --all-nodes`, repeat 3.3 on each, and restore the
       `update:` sections removed in 1.6 (from now on `policy.sync` succeeds).
+
 - [ ] Move the retired keys' content where it now belongs. The data locations went into
       node policy as data roots in 1.5; the rest is per caller. For the admin each
       remaining item is one approval at its first `up` (then recorded in the baseline);
@@ -780,7 +802,7 @@ Both:
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
 - CI runner isolation (the runners hand the host's Docker socket to every job) is tracked
-  in infra issue `infra-tracker#284`, not here.
+  in a private infra issue, not here.
 - Project lifecycle tools: `homelab_project_create`, `_route`, `_teardown`, `_rename` and
   `homelab_drift` (`hlctrl project-create`, `project-route`, `project-teardown`,
   `project-rename`, `drift`). They need the release's helper (ops `zfs.rename`,
@@ -801,16 +823,19 @@ write them.
 - [ ] **The new server reads the merged repo.** `/healthz` has `checks.state_repo: ok` and
       no `config_repo`; the startup report's `policy_sync` steps are `skipped` (in sync) or
       `ok`, none `no_policy_file`; `homelab_status` lists the inventory's nodes.
+
 - [ ] **The configuration matches.** With the config working copy at the sha recorded in
       1.10, `diff -r <config-wc> <state-wc> -x .git -x changes -x baseline` reports only
       files that `homelab-state` alone has (`Only in <state-wc>`), or edits made in
       `homelab-state` since.
+
 - [ ] **Workstations.** Remove every `HL_CONFIG_*` variable (and `HL_STATE_WEBHOOK_BRANCH`)
       from each shell profile, direnv or service unit that runs `hlctrl`; the new CLI
       refuses to start while one is set, naming its replacement. Then delete the CLI's old
       clone, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (default
       `~/.local/share/hlctrl/homelab-ctrl-config`), and run `hlctrl state sync`.
       `hlctrl config path|sync` no longer exists; scripts use `hlctrl state path|sync`.
+
 - [ ] **Nodes in policy-repo mode** (they pull their own policy; formerly "config-repo
       mode"). The option is renamed, with no alias:
   - Ansible: `hlctrl_priv_config_repo_url` is `hlctrl_priv_policy_repo_url`, and
@@ -841,6 +866,7 @@ write them.
         `hlctrl-priv check-policy <policyPath>` prints `policy ok`.
 
 - [ ] **Drop the old config clone's mount** from the controller compose, if 1.10 added one.
+
 - [ ] **Archive `homelab-ctrl-config`** in Gitea (Settings, archive) once every node and
       workstation reads `homelab-state` and the release is confirmed healthy. Revoke the
       read-only token that was `HL_CONFIG_TOKEN`, and any node token scoped to that repo
@@ -870,321 +896,9 @@ write them.
   config repo back. Until 3.9 archives it, `homelab-ctrl-config` is unchanged since 1.10;
   carry any configuration committed to `homelab-state` since then back to it by hand.
 
-## Appendix A. For this deployment
+## Appendix A. Deployment-specific steps
 
-From a read-only audit of the owner's stack on 2026-11-09 (node policies, every compose
-project's rendered config, the dbm token's claims; no secret value read). node6 is dead and
-out of scope.
-
-### Nodes
-
-| Node | OS | Helper | `update:` | Retired keys present |
-|---|---|---|---|---|
-| charlie | Ubuntu | previous release | yes | `bind:` (`allow`, `classes`, `profiles`, `grants`); `compose.grants` (about 30 service entries) |
-| alpha | Ubuntu | previous release | yes | `bind:` (`classes` host-logs; profiles docker-socket and homeassistant-serial; `grants`) |
-| delta | NixOS | previous release | yes | `bind:` (`classes` host-logs; `write_proxies: watchtower/watchtower-socket-proxy`) |
-
-No node sets `exec_into_privileged` or `compose.networks`. Every compose key in use is one
-`compose::keys` knows, so no project is refused `unjudged_key` for a key it uses today.
-
-Roots today: charlie `docker=/fast/docker/data` and `mctest=/scratch/tdarr/test`; alpha
-`docker=/store/docker/data`; delta `docker=/delta/docker/data`. Each node's `fs.allow_paths`
-is the same paths.
-
-### A.1 Node policy rewrite (1.5)
-
-**charlie.** Delete the whole `bind:` section and the whole `compose.grants` section. Add the
-six `bind.allow` paths as data roots. They are the data locations behind about 25 projects'
-binds (plex, jellyfin, every *arr, immich, nextcloud, gitea packages, tdarr, llm models,
-triage, pdf, bambu-studio); left undeclared, every one of those binds is elevated.
-
-```yaml
-roots:
-  docker:    {path: /fast/docker/data, projects: true}   # as today
-  media:     {path: /bulk/media, projects: false}
-  documents: {path: /bulk/documents, projects: false}
-  data:      {path: /bulk/data, projects: false}
-  ingest:    {path: /scratch/ingest, projects: false}
-  ai-models: {path: /scratch/ai/models, projects: false}
-  tdarr:     {path: /scratch/tdarr, projects: false}        # replaces mctest; see below
-```
-
-**`/scratch/tdarr` cannot sit beside the existing `mctest=/scratch/tdarr/test` root.** Roots may
-not nest: `Policy::from_file` refuses any two roots where one is at or beneath the other
-(`PolicyError::RootsOverlap`; the test `overlapping_roots`). Two ways out, depending on what
-`mctest` is (not captured by the audit: check its `projects` flag on charlie):
-
-- **Merge (proposed, when `mctest` is not a projects root):** drop the `mctest` root and
-  declare `tdarr=/scratch/tdarr` as above. Keep `/scratch/tdarr/test` (and its glob) in
-  `fs.allow_paths`: an entry must lie beneath some root (`AllowPathOutsideRoots`), and it
-  now lies beneath `tdarr`, so file-tool access there is unchanged. Only a caller that
-  addresses files by the root name `mctest` changes (to `tdarr` with `rel` `test/...`).
-- **Split (when `mctest` must stay, e.g. it holds compose projects):** keep `mctest` and
-  declare one data root per child of `/scratch/tdarr` other than `test` (list them on charlie).
-  A bind of `/scratch/tdarr` itself then lies outside every root and stays elevated.
-
-`fs.allow_paths`: leave as today. A data root needs no entry for binds; it only scopes the
-file tools. Without one, an admin reads inside a data root, and its file-tool writes there
-ask for approval (`write_unlisted_path`), as they would were the location left undeclared;
-a tenant reads and writes nothing there (the closed fallthrough, `ops::path_decision`). Add
-an entry only for a subtree the file tools should write unasked (and a tenant at all).
-
-**alpha.** Delete the whole `bind:` section. No data roots: its `bind:` held classes,
-profiles and grants for specific services, not shared data locations.
-
-**delta.** Delete the whole `bind:` section. No data roots.
-
-On every node: add nothing else until its new helper runs, and never
-`compose.pull_budget_secs` (removed).
-
-### A.2 `server.yaml` (3.2)
-
-```yaml
-shared:
-  nodes:
-    charlie:  {networks: [net-internet]}
-    alpha: {networks: [net-internet]}
-    delta:  {networks: [net-internet]}
-approval:
-  gate:
-    clients:
-      dbm-manager: none
-# standards: see setup.md for the standards config and its exceptions (placeholder)
-```
-
-`net-internet` is on every node. `net-traefik` is not shared: under the owner's network
-standard (KB `sysadmin/infrastructure/docker-network-isolation.md`) nothing new joins it, and
-alpha and delta have none. A routed tenant project gets its own `net-rp-<slug>`
-(traefik-owned, internal, joined as external) through its grant's `networks` allowance.
-charlie's `net-llm` and its other cross-project networks are not shared either: each is granted
-to the one grant that needs it (`networks`), and for the admin each is recorded at the first
-`up` that uses it.
-
-The `standards:` section of `server.yaml` (a compose standards checker) is documented in
-`setup.md`, with its exceptions; this record drafts only its `gw_priority` part (A.7).
-
-`dbm-manager` is verified (1.9, 2026-11-09): dbm's client-credentials token is a JWT whose
-`client_id` is `dbm-manager`, which the server reads before `azp` (it has none).
-
-### A.3 Authelia: dbm's scopes
-
-dbm no longer needs `hlctrl:grants`: its scopes become `mcp:read` (today it requests
-`mcp:read hlctrl:grants`). Its token carries scopes in an `scp` array, which the server reads
-by default. Changing it is optional cleanup and can be done any time after the release.
-
-### A.4 Elevated items that will each ask once
-
-These are elevated whatever the roots (`baseline::item::elevated`). For the admin, each is
-listed in the one approval of the first operator-session `up` of its project (or recorded
-unasked by `hlctrl compose up`), then held in the baseline. A tenant never gets them from
-the seed.
-
-- **Binds outside every data location:**
-  - charlie github-runners: `/var/lib/gha-*`;
-  - charlie llm-router: `/llm-router/config`, `/llm-router/models`,
-    `/llm-router/dashboard-data` (at the filesystem root);
-  - charlie and alpha monitoring (alloy): `/var/log/journal:ro`.
-- **The docker socket:**
-  - charlie: common/socket-proxy, traefik/socket-proxy, 3 gitea runners, 9 github-runners,
-    mcp-devbox, watchtower;
-  - alpha: watchtower, traefik/socket-proxy;
-  - delta: traefik/socket-proxy and watchtower/watchtower-socket-proxy.
-
-  Every socket proxy, whatever its image and tier, is elevated: each asks once at its
-  admin `up`. Its tier is read from its environment, which the audit did not record;
-  watchtower-socket-proxy on delta was the node's `write_proxies` entry, so it is write
-  tier. Check the proxies' tier with `homelab_compose_baseline` (or the `compose.config`
-  report) after the update.
-- **Devices:** charlie `/dev/dri` and `/dev/kfd` on llm, llama-cpp, llm-router and radiance;
-  charlie `/dev/kvm` on github-runners nix-config-1; alpha `/dev/ttyUSB0` on homeassistant.
-- **Capabilities:** `SYS_ADMIN` on charlie changedetection/sockpuppet.
-- Nowhere: `privileged`, host namespaces.
-
-Not elevated, but not seeded either (project network definitions are never seeded): alpha
-homeassistant's macvlan `net-iot` (parent `eth0.5`) and alpha unifi's macvlan `net-default`
-and `net-management` (parents `eth0`, `eth0.3`). Their static `ipv4_address` and fixed
-`mac_address` are known keys. The admin is asked once for each definition at the first
-`up`.
-
-### A.5 Admin `up` before a grant
-
-Run one admin `up` (3.6) of a project **only before a tenant grant relies on it**, and only
-for a project in A.4: one with an elevated item, or (unifi, homeassistant) a project-defined
-macvlan network. A project no grant runs needs nothing: the admin's own first `up` asks
-once and records it. A project whose out-of-scope items are only binds inside the data roots
-and the shared networks needs no admin `up` even for a grant: the tenant's first run seeds
-them from the running containers.
-
-### A.6 Config drift found 2026-11-09
-
-Fix these in the config repo with the A.1 rewrite (owner's edit; the tools never write it).
-
-- **charlie `fs.block_paths`.** It lists `/fast/docker/data/gitea/runner1` and
-  `/fast/docker/data/gitea/runner2`. The runner data moved to
-  `/fast/docker/data/gitea/runners/1`, `/2` and `/3`: replace the two entries with those
-  three.
-- **charlie `bind.profiles.triage-bazarr`.** It points at the old `arr` path (the project is
-  now `media-tools`). No fix: it goes away with the whole retired `bind:` section (A.1).
-- **`fs.allow_datasets`.** It does not cover `bulk/backup/syncoid`, where the syncoid
-  replicas are. The admin no longer needs it there: an admin's dataset change outside
-  `allow_datasets` asks instead of being refused (destroying a retired service's replica
-  included), held to `block_datasets` and the floor. Add an entry only if a grant must
-  reach a replica.
-- **The `hlctrl` key's alpha `from=`.** It is now `198.19.129.10/32` (plus LAN and
-  tailnet; homelab-ctrl-config #11, nix-config #132). mcp-hl-ctrl is pinned at that address
-  on alpha's `net-internet`, which alpha's traefik project owns. A `down` of traefik, or an
-  `up` that recreates `net-internet`, would cut the server off: with the self variables set
-  (`HLCTRL_MCP_SELF_PROJECT`, `HLCTRL_MCP_SELF_NODE`, `HLCTRL_MCP_SELF_SERVICE`) the server
-  refuses both (`self_network`); do that work over ssh. To move the address, add the new one
-  to the `from=` pins first, move the container, then drop the old one.
-- **`shared` networks.** Per the owner's standard, `shared` is `net-internet` only on all
-  three nodes (A.2); routed tenant projects get `net-rp-<slug>` through a grant `networks`
-  allowance.
-
-### A.7 `gw_priority` (standards rule `standards:gw_priority`)
-
-Every attachment to a non-internal bridge network now carries the `gw_priority` the network
-expects, checked on compose writes and `up`/`rebuild` (a tenant is refused, the admin
-warned) and as `drift` in `homelab_compose_standards`. The expected value comes from a label
-on the network, or `-1` derived for an unlabelled non-internal bridge. `server.yaml` gains
-one key (validated as a docker label key; no other form):
-
-```yaml
-standards:
-  gw_priority_label: com.example.gw-priority
-  nodes:
-    charlie:
-      egress:
-        net-internet: traefik     # unchanged: network -> owner project
-        net-vpn: media-tools
-```
-
-- **charlie `net-internet`** gets the label when it is re-owned by the traefik project, which
-  recreates the network anyway: `labels: {com.example.gw-priority: "-1"}` in its
-  declaration.
-- **alpha and delta `net-internet`** need a recreate to add the label (a `down`/`up` of
-  their traefik projects, done over ssh on alpha: the server's own address is pinned
-  there, A.6). Until then the derived `-1` covers them, reported `source: derived`.
-- **charlie services.** 19 services on `net-internet` lack `gw_priority` and need
-  `gw_priority: -1` on that attachment. `-1` is the value from the handoff example; the
-  owner confirms it before the labels are set. `homelab_compose_standards` with `node: charlie`
-  (`hlctrl compose standards --node charlie`) lists them, each with the exact line to add.
-
-The owner reports every `net-internet` now carries `com.example.egress: "true"` and
-`com.example.gw-priority: "-1"`; the checks read only the second (the first is this
-deployment's own marker).
-
-### A.8 The second compose standards
-
-New rules (`homelab_usage` section `standards` teaches each): `port_bind` and
-`port_bind_address` (published ports name an interface), `no_new_privileges` (explicit in
-`security_opt`), `cap_add_reason` and `cap_add_dangerous`, `privileged` (a warning: the
-compose check already refuses a tenant), `healthcheck` (present, or disabled with a
-comment), and `image_pin` (any tag but `latest` carries a comment; the owner's policy
-allows only a major tag, on a key service such as a database), which replaces
-`image_version_pin`. `include:` paths count as `paths_relative` like every other path.
-
-**No image list.** `standards.socket_proxy_images` and the rule `standards:socket_mount`
-are removed: every service that mounts the docker socket is held to the proxy hardening
-(`standards:socket_proxy`), whatever its image. A `server.yaml` that still sets
-`socket_proxy_images`, or an exception naming `standards:socket_mount`, fails to load.
-
-- [ ] Drop `socket_proxy_images` from `server.yaml` `standards`, and name
-      `standards:socket_proxy` where an exception named `standards:socket_mount` (the
-      entries below already do).
-
-**Inventory.** `nodes.yaml` gains an optional `lan_ip` per node (validated as an address, no
-default): what `port_bind_address` compares a published port's address with. Add it per
-node: charlie `198.18.2.20` and alpha `198.18.2.10` (from the owner's standards handoff of
-2026-11-09); delta's is for the owner to fill in. Without it, only ports on every interface
-are found.
-
-**Exceptions** (`server.yaml` `standards.exceptions`), from the owner's list of
-2026-11-09. Project names are the owner's; `<...>` is for the owner to fill in:
-
-```yaml
-standards:
-  exceptions:
-    - node: charlie
-      project: devbox
-      rules: [standards:no_new_privileges]
-      reason: an interactive box; it sets no-new-privileges:false
-    - project: traefik
-      service: traefik
-      rules: [standards:port_bind]
-      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed yet
-    - node: delta
-      project: teamspeak
-      rules: [standards:port_bind]
-      reason: 9987/udp and 30033 are public by design
-    - project: devbox-manager
-      rules: [standards:paths_relative, standards:network_name, standards:network_unnamed,
-              standards:network_internal, standards:port_bind]
-      reason: generated box compose (relative paths, a non-net-* network, agent ports on every interface; agent-sandbox 157)
-    - node: charlie
-      project: tdarr-test
-      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a /scratch/tdarr/test stack, not converted
-    - node: charlie
-      project: media-curator-test
-      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a /scratch/tdarr/test stack, not converted
-    - node: charlie
-      project: <each other /scratch/tdarr/test project>
-      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a /scratch/tdarr/test stack, not converted
-    - node: charlie
-      project: <the Gitea CI runners' project>
-      rules: [standards:socket_proxy]
-      reason: CI runner socket mount (homelab-admin 284)
-    - node: charlie
-      project: <the GitHub CI runners' project>
-      rules: [standards:socket_proxy]
-      reason: CI runner socket mount (homelab-admin 286)
-    - node: charlie
-      project: mcp-devbox
-      rules: [standards:socket_proxy]
-      reason: docker socket mount (homelab-admin 284 and 286)
-```
-
-The traefik and teamspeak entries say *why* in the exception; the lines themselves are
-already commented, which is enough for `port_bind` without an exception. Keep the
-exception only where a line is not commented. The node of `devbox-manager` and of
-`mcp-devbox`, and the runners' project names, are not in the owner's list.
-
-**The server's own deploy (alpha `mcp-hl-ctrl`).** At its next deploy add
-`security_opt: [no-new-privileges:true]` and, when the compose file has none, the service's
-own `healthcheck` (the image's HEALTHCHECK does not count; `setup.md` Stage 3.3 shows it,
-`curl -fsS http://127.0.0.1:8080/healthz`). `setup.md`'s server example now passes every
-standard.
-
-### A.9 Stale charlie node policy: kopia (owner's step)
-
-Backups now run on the host as `kbackup`, with `/etc/kbackup/config.toml` root-only. In
-homelab-ctrl-config `nodes/charlie/policy.yaml` (the tools never write that repo):
-
-- remove the `fs` deny entry `/fast/docker/data/kopia/config`; optionally point a deny
-  entry at `/etc/kbackup/config.toml` instead (the owner's choice);
-- the bind profiles `kopia-sources` and `kopia-repo` (`/bulk/backup/kopia`, `/tmp/kopia`)
-  and the image grant `kopia/kopia` go with the A.1 rewrite, which deletes the whole
-  `bind:` and `compose.grants` sections on charlie: nothing extra to do for them.
-
-### A.10 Healthchecks: the owner's rule
-
-Every service has a `healthcheck` with a `test`: the app's health endpoint or subcommand,
-else a listen check (`/proc/net/tcp`), else process liveness. Opting out
-(`disable: true` with a comment on its line) is for throwaway test endpoints only: today
-the `traefik/whoami` containers, and nothing else. A commented opt-out is the warning
-`standards:healthcheck_disabled`; an uncommented one, and a service with no `healthcheck`,
-refuse a tenant (`standards:healthcheck`). Running containers that are `unhealthy`, or that
-run with no health and are not an opt-out, show as `drift` in `homelab_compose_standards`.
-
-An image with nothing to probe with (a scratch image) mounts a static probe instead of
-opting out: a `type: image` volume of `busybox:musl` at `/probe` (`image.subpath: bin`),
-with `["CMD", "/probe/busybox", "wget", ...]` as the test (`homelab_usage` section
-`standards` has the snippet). delta `continuwuity` uses it, probing
-`/_matrix/client/versions`. An image mount needs Docker Engine 28 or newer, and Docker
-still marks it experimental: a node below Engine 28 cannot use the pattern, and its
-services need another check (or stay a finding until the engine is updated). The helper
-admits image mounts for both callers; they are no baseline item.
-
+The original record carried an appendix with the node-policy rewrite, `server.yaml` entries,
+standards exceptions and configuration drift of one specific deployment. It is omitted from
+this public copy: it names that deployment's nodes, networks, addresses and services. Sections
+1 to 4 are the general procedure.

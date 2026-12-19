@@ -1,7 +1,7 @@
 //! Service discovery: `which` and `status`, through each node's helper.
 //!
 //! Every node is asked with the helper op `docker.ps` (§11.9 of
-//! `docs/decisions/node-privileged-helper.md`): the helper runs `docker ps`
+//! `docs/node-privileged-helper.md`): the helper runs `docker ps`
 //! with a fixed template that renders every field through `{{json …}}`, so no
 //! container name or label value can forge a column, and returns typed rows.
 //! The fuzzy fallback (a substring of an image or a container name) stays on

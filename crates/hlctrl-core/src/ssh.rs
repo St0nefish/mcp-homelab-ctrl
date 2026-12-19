@@ -242,7 +242,7 @@ pub trait SshRunner: Send + Sync {
     /// The client for `host`'s node helper (`hlctrl-priv`), reached as
     /// `user`. This is the ctrl surface's one route to a node: every node
     /// operation is a typed helper op (§12.2 of
-    /// `docs/decisions/node-privileged-helper.md`).
+    /// `docs/node-privileged-helper.md`).
     ///
     /// The default is a client whose every call fails with
     /// `helper_unavailable`. [`OpenSshRunner`] returns the client over

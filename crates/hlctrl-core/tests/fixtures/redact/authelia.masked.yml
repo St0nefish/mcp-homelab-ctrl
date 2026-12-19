@@ -108,6 +108,6 @@ access_control:
       resources:
         - '^/books/some-long-library-slug/.*(?i)'
       subject:
-        - 'oauth2:client:dbm-manager'
+        - 'oauth2:client:app-manager'
       policy: one_factor
 last_key: <redacted>

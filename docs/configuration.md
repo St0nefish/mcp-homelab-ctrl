@@ -52,6 +52,7 @@ the CLI and the server and names its replacement.
 | `HOMELAB_MCP_GITEA_URL`, `_GITEA_TOKEN`, `_INFRA_ISSUE_REPO` | optional infra-issue tools (all three or none). |
 | `HOMELAB_MCP_AUDIT_*`, `HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE`, `HOMELAB_MCP_OP_TIMEOUT_SECS` | limits; positive integers. |
 | `PUID`, `PGID` | uid/gid the container runs as (default 10001). `0` is refused. |
+| `HOMELAB_MCP_SECRET_DIR`, `SSH_*` tuning, `HOMELAB_MCP_DESCRIPTIONS_FILE`, `HOMELAB_MCP_WIKI_*`, `HL_PROPOSALS_*` | tmpfs directory for a fetched SSH key; SSH timeouts and channel limits; tool-description overrides; changelog search; proposals. Semantics in the `Dockerfile` header and [`TOOLS.md`](TOOLS.md) (Configuration), [`setup.md`](setup.md). |
 
 Every secret-bearing variable also accepts a `_FILE` form naming a file to read it from, which
 is what a compose `secrets:` deployment uses. Setting both forms of one variable stops the
@@ -60,8 +61,8 @@ server. The complete list, defaults and failure behaviour: the `Dockerfile` head
 
 ## Secrets handling
 
-- Secrets never go in the repository. A service's own secrets live in each service's `secrets/` directory on the node, written
-  through the secret tools, and tool output is scrubbed of known values.
+- Secrets never go in the repository. A service's own secrets live in its `secrets/` directory on
+  the node, written through the secret tools, and tool output is scrubbed of known values.
 - The server reads credentials from files (`_FILE`) or 1Password references (`_OP_REF`), not
   from command lines.
 - Reporting a vulnerability: [`SECURITY.md`](../SECURITY.md).

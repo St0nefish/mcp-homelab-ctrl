@@ -179,7 +179,8 @@ impl fmt::Display for SnapshotName {
 
 string_serde!(SnapshotName);
 
-/// The literal prefix of every pre-op snapshot (`fs-dredge` anchors on it).
+/// The literal prefix of every pre-op snapshot (the snapshot reaper anchors
+/// on it).
 pub const PRE_PREFIX: &str = "pre-";
 
 /// A `zfs hold` tag: 1..=255 bytes, no control character (so a `zfs holds -H`
@@ -223,20 +224,19 @@ string_serde!(HoldTag);
 /// The most digits a [`SnapshotTtl`]'s number may have.
 const SNAPSHOT_TTL_MAX_DIGITS: usize = 6;
 
-/// A `dredge:ttl` value `zfs.snapshot` stamps on a pre-op ZFS snapshot
-/// (`zfs snapshot -o dredge:ttl=<ttl>`): the caller's `ttl` param when given,
-/// otherwise the node policy's `snapshots.pre_ttl` for a dataset that sets or
-/// inherits no `dredge:ttl` (one that has one gives the snapshot its own), so
-/// every `pre-` snapshot has an expiry. The stamp takes effect only if
-/// `fs-dredge` reads the per-snapshot property: its contract, not verified
-/// here.
+/// A retention TTL value `zfs.snapshot` stamps on a pre-op ZFS snapshot, in
+/// the node's [`TtlProperty`] (`zfs snapshot -o <property>=<ttl>`): the
+/// caller's `ttl` param when given, otherwise the node policy's
+/// `snapshots.pre_ttl` for a dataset that sets or inherits no TTL property
+/// (one that has one gives the snapshot its own), so every `pre-` snapshot
+/// has an expiry. The stamp takes effect only if the node's snapshot reaper
+/// reads the per-snapshot property: its contract, not verified here.
 ///
-/// The grammar is `fs-dredge`'s duration (`parse_duration` in its `dredge`
-/// script): a number with a unit `s`, `m`, `h`, `d`, `w` or `y`. This type
-/// accepts a strict subset of it: 1 to 6 digits with no leading zero, and a
-/// unit always. `never` and a bare number, both of which `fs-dredge` accepts,
-/// are refused: a pre-op snapshot must expire, and its unit must be readable
-/// on the snapshot. The grammar is `fs-dredge`'s contract, not this crate's.
+/// The grammar is the reaper's duration: a number with a unit `s`, `m`, `h`,
+/// `d`, `w` or `y`. This type accepts a strict subset of it: 1 to 6 digits
+/// with no leading zero, and a unit always. `never` and a bare number are
+/// refused: a pre-op snapshot must expire, and its unit must be readable on
+/// the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
@@ -515,20 +515,93 @@ impl fmt::Display for PropName {
 
 string_serde!(PropName);
 
-/// The user-property namespace `fs-dredge` reads its retention from
-/// (`dredge:ttl`). For a tenant, `zfs.create`, `zfs.set` and `zfs.inherit`
-/// refuse every property in it (`denied`, rule `reserved_property`): a short
-/// TTL makes `fs-dredge` reap every `pre-` recovery point of the dataset and
-/// its children, a snapshot destroy without `zfs.destroy_snapshot`'s
-/// approval. An admin may set and inherit them; a `dredge:ttl` value must be
-/// a [`SnapshotTtl`].
-pub const RESERVED_PROP_NS: &str = "dredge:";
+/// The retention TTL property a node's policy names by default
+/// (`snapshots.ttl_property`).
+pub const DEFAULT_TTL_PROPERTY: &str = "dredge:ttl";
 
-/// The retention property in [`RESERVED_PROP_NS`] (`fs-dredge`'s TTL).
-pub const DREDGE_TTL: &str = "dredge:ttl";
+/// The ZFS user property a node's snapshot reaper reads a `pre-` snapshot's
+/// retention TTL from (`snapshots.ttl_property` in the node policy, default
+/// [`DEFAULT_TTL_PROPERTY`]), and through it the reserved namespace: every
+/// user property that shares its namespace (the text up to and including its
+/// first `:`).
+///
+/// For a tenant, `zfs.create`, `zfs.set` and `zfs.inherit` refuse every
+/// property in the reserved namespace (`denied`, rule `reserved_property`): a
+/// short TTL makes the reaper destroy every `pre-` recovery point of the
+/// dataset and its children, a snapshot destroy without
+/// `zfs.destroy_snapshot`'s approval. An admin may set and inherit them; a
+/// value of the TTL property itself must be a [`SnapshotTtl`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct TtlProperty(UserProp);
 
-/// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
-/// [`RESERVED_PROP_NS`] parses, and the ops refuse it.
+impl TtlProperty {
+    /// A user property name ([`UserProp::parse`]).
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`].
+    pub fn parse(s: &str) -> Result<Self, NameError> {
+        UserProp::parse(s).map(Self)
+    }
+
+    /// The property itself.
+    pub fn prop(&self) -> &UserProp {
+        &self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The reserved namespace: the property's text up to and including its
+    /// first `:` (`dredge:` for `dredge:ttl`).
+    pub fn namespace(&self) -> &str {
+        let s = self.0.as_str();
+        let end = s.find(':').map_or(s.len(), |i| i + 1);
+        &s[..end]
+    }
+
+    /// Whether `prop` is a user property in the reserved
+    /// [`namespace`](Self::namespace), which only an admin may set or
+    /// inherit.
+    pub fn reserves(&self, prop: &SetProp) -> bool {
+        matches!(prop, SetProp::User(u) if u.as_str().starts_with(self.namespace()))
+    }
+
+    /// The rule a value of `prop` keeps beyond the caller's own grammar
+    /// ([`SetProp::check_value_for`]): the TTL property's value must be a
+    /// [`SnapshotTtl`]; any other property's is unconstrained here.
+    ///
+    /// # Errors
+    ///
+    /// The rule the value broke.
+    pub fn check_value(&self, prop: &SetProp, value: &str) -> Result<(), &'static str> {
+        match prop {
+            SetProp::User(u) if *u == self.0 => SnapshotTtl::parse(value).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Default for TtlProperty {
+    fn default() -> Self {
+        Self::parse(DEFAULT_TTL_PROPERTY).expect("the default TTL property is a user property")
+    }
+}
+
+impl fmt::Display for TtlProperty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+string_serde!(TtlProperty);
+
+/// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in a
+/// node's reserved namespace ([`TtlProperty::reserves`]) parses, and the ops
+/// refuse it to a tenant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(try_from = "String", into = "String")]
@@ -557,12 +630,6 @@ impl SetProp {
         }
     }
 
-    /// Whether the property is in [`RESERVED_PROP_NS`], which only an admin
-    /// may set or inherit.
-    pub fn is_reserved(&self) -> bool {
-        matches!(self, SetProp::User(u) if u.as_str().starts_with(RESERVED_PROP_NS))
-    }
-
     /// The same property as `zfs.get` names it.
     pub fn read_name(&self) -> PropName {
         match self {
@@ -574,20 +641,22 @@ impl SetProp {
     }
 
     /// Whether a caller of kind `caller` may name this property in
-    /// `zfs.create`, `zfs.set` or `zfs.inherit`: an admin any, a tenant none
-    /// that is [`SetNative::admin_only`] or [`is_reserved`](Self::is_reserved).
-    pub fn settable_by(&self, caller: CallerKind) -> bool {
+    /// `zfs.create`, `zfs.set` or `zfs.inherit` on a node whose TTL property
+    /// is `ttl`: an admin any, a tenant none that is
+    /// [`SetNative::admin_only`] or [reserved](TtlProperty::reserves).
+    pub fn settable_by(&self, caller: CallerKind, ttl: &TtlProperty) -> bool {
         match (caller, self) {
             (CallerKind::Admin, _) => true,
             (CallerKind::Tenant, SetProp::Native(n)) => !n.admin_only(),
-            (CallerKind::Tenant, SetProp::User(_)) => !self.is_reserved(),
+            (CallerKind::Tenant, SetProp::User(_)) => !ttl.reserves(self),
         }
     }
 
     /// [`check_value`](Self::check_value) for a caller of kind `caller`: an
-    /// admin's `sharenfs` takes [`check_sharenfs_admin`], and a `dredge:ttl`
-    /// a [`SnapshotTtl`]. Whether the caller may name the property at all is
-    /// [`settable_by`](Self::settable_by).
+    /// admin's `sharenfs` takes [`check_sharenfs_admin`]. Whether the caller
+    /// may name the property at all is [`settable_by`](Self::settable_by);
+    /// the node's TTL property adds its own rule
+    /// ([`TtlProperty::check_value`]).
     ///
     /// # Errors
     ///
@@ -596,9 +665,6 @@ impl SetProp {
         match (caller, self) {
             (CallerKind::Admin, SetProp::Native(SetNative::Sharenfs)) => {
                 check_sharenfs_admin(value)
-            }
-            (CallerKind::Admin, SetProp::User(u)) if u.as_str() == DREDGE_TTL => {
-                SnapshotTtl::parse(value).map(|_| ())
             }
             _ => self.check_value(value),
         }
@@ -1447,9 +1513,10 @@ pub struct ZfsSnapshotParams {
     /// A hold to place on the new snapshot (`zfs hold`) once it exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<HoldTag>,
-    /// The `dredge:ttl` to stamp on the new snapshot, even when the dataset
-    /// sets or inherits its own. Absent: the dataset's when it has one,
-    /// otherwise the policy's `snapshots.pre_ttl`.
+    /// The retention TTL to stamp on the new snapshot in the node's TTL
+    /// property (policy `snapshots.ttl_property`), even when the dataset sets
+    /// or inherits its own. Absent: the dataset's when it has one, otherwise
+    /// the policy's `snapshots.pre_ttl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<SnapshotTtl>,
     /// Who the request is made for.
@@ -2418,6 +2485,7 @@ mod tests {
 
     #[test]
     fn prop_names_are_allow_listed() {
+        let def = TtlProperty::default();
         assert_eq!(
             PropName::parse("used").unwrap(),
             PropName::Native(ReadProp::Used)
@@ -2444,16 +2512,22 @@ mod tests {
             "volsize",
         ] {
             let prop = SetProp::parse(name).unwrap();
-            assert!(prop.settable_by(CallerKind::Admin), "{name}");
-            assert!(!prop.settable_by(CallerKind::Tenant), "{name}");
+            assert!(prop.settable_by(CallerKind::Admin, &def), "{name}");
+            assert!(!prop.settable_by(CallerKind::Tenant, &def), "{name}");
         }
         let ttl = SetProp::parse("dredge:ttl").unwrap();
-        assert!(ttl.settable_by(CallerKind::Admin));
-        assert!(!ttl.settable_by(CallerKind::Tenant));
+        assert!(ttl.settable_by(CallerKind::Admin, &def));
+        assert!(!ttl.settable_by(CallerKind::Tenant, &def));
+        // Another node's TTL property moves the reserved namespace with it.
+        let other = TtlProperty::parse("org.example:retain").unwrap();
+        assert!(ttl.settable_by(CallerKind::Tenant, &other));
+        let retain = SetProp::parse("org.example:retain").unwrap();
+        assert!(!retain.settable_by(CallerKind::Tenant, &other));
+        assert!(retain.settable_by(CallerKind::Tenant, &def));
         assert!(
             SetProp::parse("atime")
                 .unwrap()
-                .settable_by(CallerKind::Tenant)
+                .settable_by(CallerKind::Tenant, &def)
         );
         assert_eq!(
             SetProp::parse("sharenfs").unwrap(),
@@ -2462,18 +2536,44 @@ mod tests {
         for p in SetNative::ALL {
             // Every settable native prop is readable (set reports before/after).
             let _ = SetProp::Native(*p).read_name();
-            assert!(!SetProp::Native(*p).is_reserved());
+            assert!(!def.reserves(&SetProp::Native(*p)));
         }
     }
 
     #[test]
-    fn the_dredge_namespace_is_reserved() {
+    fn the_ttl_propertys_namespace_is_reserved() {
+        let def = TtlProperty::default();
+        assert_eq!(def.as_str(), DEFAULT_TTL_PROPERTY);
+        assert_eq!(def.namespace(), "dredge:");
         for p in ["dredge:ttl", "dredge:anything"] {
-            assert!(SetProp::parse(p).unwrap().is_reserved(), "{p}");
+            assert!(def.reserves(&SetProp::parse(p).unwrap()), "{p}");
         }
         for p in ["com.sun:auto-snapshot", "dredgex:ttl", "x.dredge:ttl"] {
-            assert!(!SetProp::parse(p).unwrap().is_reserved(), "{p}");
+            assert!(!def.reserves(&SetProp::parse(p).unwrap()), "{p}");
         }
+        let other = TtlProperty::parse("org.example:retain").unwrap();
+        assert_eq!(other.namespace(), "org.example:");
+        assert!(other.reserves(&SetProp::parse("org.example:other").unwrap()));
+        assert!(!other.reserves(&SetProp::parse("dredge:ttl").unwrap()));
+        for bad in ["", "ttl", "Dredge:ttl", "dredge:", ":ttl", "-x:ttl"] {
+            assert!(TtlProperty::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Only the TTL property's own value is held to the TTL grammar.
+    #[test]
+    fn the_ttl_propertys_value_is_a_snapshot_ttl() {
+        let def = TtlProperty::default();
+        let ttl = SetProp::parse("dredge:ttl").unwrap();
+        assert!(def.check_value(&ttl, "14d").is_ok());
+        assert!(def.check_value(&ttl, "1 week").is_err());
+        let sibling = SetProp::parse("dredge:note").unwrap();
+        assert!(def.check_value(&sibling, "1 week").is_ok());
+        let other = TtlProperty::parse("org.example:retain").unwrap();
+        assert!(other.check_value(&ttl, "1 week").is_ok());
+        let retain = SetProp::parse("org.example:retain").unwrap();
+        assert!(other.check_value(&retain, "soon").is_err());
+        assert!(other.check_value(&retain, "3w").is_ok());
     }
 
     #[test]
@@ -2543,9 +2643,6 @@ mod tests {
             assert!(!admin(v), "admin {v:?}");
             assert!(!tenant(v), "tenant {v:?}");
         }
-        let ttl = SetProp::parse("dredge:ttl").unwrap();
-        assert!(ttl.check_value_for("14d", CallerKind::Admin).is_ok());
-        assert!(ttl.check_value_for("1 week", CallerKind::Admin).is_err());
     }
 
     #[test]

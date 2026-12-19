@@ -932,6 +932,122 @@ fn snapshot_with_a_ttl_stamps_it_over_the_datasets_and_the_policys() {
     );
 }
 
+/// A node policy naming its own TTL property (`snapshots.ttl_property`).
+const OTHER_TTL_POLICY: &str = "snapshots:\n  ttl_property: org.example:retain\n";
+
+/// A node whose policy names another TTL property reads and stamps that one,
+/// never the default.
+#[test]
+fn snapshot_reads_and_stamps_the_nodes_own_ttl_property() {
+    let name = format!("tank/data@pre-x-{TS}");
+    let get = "get -Hp -o property,value,source -- org.example:retain tank/data";
+    let Some(fx) = Fx::with_policy(
+        vec![
+            ok(get, "org.example:retain\t-\t-\n"),
+            ok(&format!("snapshot -o org.example:retain=14d -- {name}"), ""),
+        ],
+        OTHER_TTL_POLICY,
+    ) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "x"}));
+    assert_eq!(result(&r)["snapshot"], name, "{r}");
+    assert_eq!(
+        fx.argvs(),
+        [
+            get.split(' ').collect::<Vec<_>>(),
+            vec![
+                "snapshot",
+                "-o",
+                "org.example:retain=14d",
+                "--",
+                name.as_str()
+            ]
+        ]
+    );
+    // A dataset that sets the node's property gives the snapshot its own.
+    let name = format!("tank/data@pre-y-{TS}");
+    let Some(fx) = Fx::with_policy(
+        vec![
+            ok(get, "org.example:retain\t3d\tlocal\n"),
+            ok(&format!("snapshot -- {name}"), ""),
+        ],
+        OTHER_TTL_POLICY,
+    ) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshot", json!({"dataset": "tank/data", "slug": "y"}));
+    assert_eq!(result(&r)["snapshot"], name, "{r}");
+    assert!(
+        !fx.argvs().iter().flatten().any(|a| a.contains("dredge")),
+        "{:?}",
+        fx.argvs()
+    );
+}
+
+/// The reserved namespace is the node's TTL property's: a tenant is refused
+/// `org.example:` and may set `dredge:` there, and an admin's value of the
+/// node's TTL property must be a TTL while the default's is not held to it.
+#[test]
+fn the_reserved_namespace_follows_the_nodes_ttl_property() {
+    let get = |prop: &str, value: &str| {
+        ok(
+            &format!("get -Hp -o property,value,source -- {prop} tank/data"),
+            &format!("{prop}\t{value}\tlocal\n"),
+        )
+    };
+    let Some(fx) = Fx::with_policy(
+        vec![
+            get("dredge:ttl", "-"),
+            get("org.example:retain", "-"),
+            ok("set -- dredge:ttl=soon tank/data", ""),
+            ok("set -- org.example:retain=30d tank/data", ""),
+        ],
+        OTHER_TTL_POLICY,
+    ) else {
+        return;
+    };
+    for (method, params) in [
+        (
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": "org.example:retain", "value": "1s"}),
+        ),
+        (
+            "zfs.inherit",
+            json!({"dataset": "tank/data", "prop": "org.example:other"}),
+        ),
+    ] {
+        let r = fx.call(method, as_tenant(params));
+        assert_eq!(kind(&r), "denied", "{method}: {r}");
+        assert_eq!(data(&r, "rule"), "reserved_property");
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`org.example:`"),
+            "{r}"
+        );
+    }
+    assert!(fx.argvs().is_empty(), "{:?}", fx.argvs());
+    // `dredge:` is an ordinary namespace on this node.
+    let r = fx.call(
+        "zfs.set",
+        as_tenant(json!({"dataset": "tank/data", "prop": "dredge:ttl", "value": "soon"})),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    // The admin's value of the node's TTL property is a TTL.
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "org.example:retain", "value": "soon"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "org.example:retain", "value": "30d"}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+}
+
 #[test]
 fn snapshot_refuses_a_bad_ttl_before_anything_runs() {
     let Some(fx) = Fx::new(vec![ttl_unset()]) else {
@@ -1405,7 +1521,7 @@ fn create_refusals() {
 }
 
 /// An admin's create takes the properties a tenant may not (H5.5-H5.7):
-/// the `dredge:` namespace, the admin-only natives, a wider `sharenfs`. The
+/// the reserved retention namespace (`dredge:` by default), the admin-only natives, a wider `sharenfs`. The
 /// same request as a tenant is refused before `zfs` runs.
 #[test]
 fn an_admin_creates_with_the_relaxed_properties() {
@@ -1697,7 +1813,7 @@ fn set_and_inherit_report_before_and_after() {
         json!({"dataset": "tank/data", "prop": "encryption", "value": "on"}),
     );
     assert_eq!(kind(&r), "schema", "{r}");
-    // The `dredge:` namespace is reserved to the owner: a tenant neither sets
+    // The default TTL property's namespace, `dredge:`, is reserved to the owner: a tenant neither sets
     // nor inherits it, and `zfs` is never run for it.
     for (method, params) in [
         (
@@ -3680,7 +3796,7 @@ fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
 }
 
 /// An admin sets the properties a tenant may not, behind the approval its
-/// tools ask: the `dredge:` namespace, the admin-only natives, a wider
+/// tools ask: the reserved retention namespace (`dredge:` by default), the admin-only natives, a wider
 /// `sharenfs`. A mountpoint still lands beneath a policy root, empty.
 #[test]
 fn an_admin_sets_reserved_and_admin_only_properties() {

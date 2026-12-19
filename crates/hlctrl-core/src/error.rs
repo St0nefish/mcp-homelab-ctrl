@@ -374,7 +374,7 @@ pub enum HlError {
     Fs(String),
     /// The node's helper (`hlctrl-priv`) does not serve `op`: it answered
     /// `-32601`. The one helper answer a client fails on by itself (§4.6 of
-    /// `docs/decisions/node-privileged-helper.md`).
+    /// `docs/node-privileged-helper.md`).
     #[error("unsupported_operation: {node}: {op}")]
     UnsupportedOperation { node: String, op: String },
     /// The node's declared filesystem cannot serve `capability`

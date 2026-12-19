@@ -7,7 +7,7 @@ Every privileged action the ctrl surface takes on a node is an operation served 
 `hlctrl-priv`, a root helper installed on that node. The controller holds no sudo grant, no
 `docker` group membership and no shell on the node. This document lists what the node must
 provide for that to work. The operations themselves are in
-[`node-privileged-helper.md`](decisions/node-privileged-helper.md) (build spec),
+[`node-privileged-helper.md`](node-privileged-helper.md) (build spec),
 [`TOOLS.md`](TOOLS.md) (the MCP tools) and
 [`operation-safety-architecture.md`](operation-safety-architecture.md) (the safety contract).
 The artifacts that provide these requirements are in `packaging/` (see its `README.md`), and
@@ -26,8 +26,6 @@ The artifacts that provide these requirements are in `packaging/` (see its `READ
 - **The helper serves a closed set of typed operations.** None runs a caller-chosen program or
   takes a caller-chosen flag. What it may touch on this node is set by the node policy (§2.4),
   which only root can edit.
-- **Elevation is the helper's alone.** `hlctrl` has no sudo grant and no group that confers
-  privilege; it has nothing beyond the relay.
 - **The helper judges by the caller's role.** A request that judges or touches content carries
   the role the controller asserts: `admin` (operator sessions and the `hlctrl` CLI) or `tenant`
   (a grant token, with its projects and allowance). The helper trusts it: whoever holds the
@@ -54,13 +52,15 @@ On Ubuntu the helper can replace its own binary (`helper.update`, when the polic
 - the binary's directory root-owned and not group- or other-writable (otherwise `denied`,
   rule `update_dir`): the helper creates `<binary>.new`, `<binary>.new.sig` and
   `<binary>.prev` there and renames `<binary>.new` over the binary, as root;
-- network egress to the registry host named by `update.registry_url` (`https`), which the
+- network egress (`https`) to the host named by `update.releases_url` and, when that host is
+  `github.com`, to the asset storage host GitHub redirects a release download to
+  (`release-assets.githubusercontent.com` or `objects.githubusercontent.com`), which the
   unit's `RestrictAddressFamilies` already allows (`AF_INET`, `AF_INET6`);
-- optionally `/root/.config/hlctrl/registry-token` (optional: without it the download is anonymous, which suffices for a registry whose generic packages are public), a root-owned regular file with no group or
-  other permission bit holding one registry token, read only when it exists; without it the
-  download is anonymous. A file that exists and is not root-owned or is group- or
-  other-accessible is refused (`denied`, rule `registry_token`) and the update does not
-  proceed;
+- optionally `/root/.config/hlctrl/registry-token`, a root-owned regular file with no group or
+  other permission bit holding one download token, read only when it exists and sent only to
+  `update.releases_url`. Without it the download is anonymous, which is all a public GitHub
+  release needs. A file that exists and is not root-owned or is group- or other-accessible is
+  refused (`denied`, rule `registry_token`) and the update does not proceed;
 - the public key in the policy's `update.public_key`: a release is run only after its
   signature verifies under it (`update.channel`: default and only value `release`).
 
@@ -77,8 +77,9 @@ module and the Ansible role install exactly these.
 - **Service.** Runs `hlctrl-priv serve` as root with the connection as stdin and stdout and
   the journal as stderr. Hardening is `NoNewPrivileges=yes`, a seccomp filter
   (`@system-service @mount`, minus `@clock @cpu-emulation @debug @module @obsolete @raw-io
-  @reboot @swap`, errno `EPERM`) and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
-  (`policy.sync` runs `git fetch` over the network).
+  @reboot @swap`, errno `EPERM`), `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`
+  (`policy.sync` runs `git fetch` over the network) and `LimitNOFILE=8192` (a lock session
+  holds one descriptor per key).
 - **No mount namespace.** The unit carries none of `ProtectSystem`, `ProtectHome`,
   `PrivateTmp`, `PrivateDevices`, `PrivateMounts`, `ProtectKernel*`, `ProtectControlGroups`,
   `ProtectProc`, `ProcSubset`, `ReadOnlyPaths`, `ReadWritePaths`, `InaccessiblePaths`,
@@ -134,7 +135,7 @@ reboots:
 
 `baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
 items an admin established, the ceiling a tenant may work up to (the baseline ceiling,
-`docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
+`docs/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
 `compose.build` replace the entries of the services they deploy, and `compose.baseline_set`,
 `_add` and `_remove` (admin only) replace a service's entry, add and drop items, and
 `compose.baseline_forget` (admin only) deletes the whole record of a project that no longer
@@ -151,8 +152,9 @@ from the containers.
 
 ### 2.4 The policy file
 
-`/etc/hlctrl/policy.yaml` (YAML, no anchors, aliases or `<<` merge keys; read by the helper for every role): written by the NixOS module (`services.hlctrl-priv.policy`) or the
-Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
+`/etc/hlctrl/policy.yaml` (YAML, no anchors, aliases or `<<` merge keys; read by the helper
+for every role): written by the NixOS module (`services.hlctrl-priv.policy`) or the Ansible
+role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
 packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, `roots`,
@@ -529,7 +531,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   project a filesystem probe of each `projects = true` root finds, for the node-wide set),
   feeds the scrub of every other op's output: `docker.logs`, `docker.container_detail`,
   the compose ops, `file.read` and `secret.scrub` (`ops::scrub::Secrets`,
-  `docs/decisions/node-privileged-helper.md` §8.2). No privilege beyond the reads the
+  `docs/node-privileged-helper.md` §8.2). No privilege beyond the reads the
   secret ops already make.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge
@@ -558,7 +560,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
 - `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
   ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
   like every other docker call; they need no privilege beyond it. `docker.networks` is the
-  admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
+  admin's alone, and `docker.container_labels` reads a closed set of well-known labels, never a
   container's other labels or env.
 - `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
   dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
@@ -683,9 +685,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   rule is judged on the path the resolver reached, so a root that happens to cover one of
   them does not lift it.
 
-A host administrator still uses sudo and root for their own work. The `deployer` account
-and its grants, where a node has them, are not part of the ctrl surface and this
-document does not specify them.
+A host administrator still uses sudo and root for their own work. Any other account on the
+node, and what it may do, is outside the ctrl surface and this document does not specify it.
 
 ## 5. `hlctrl privileges`
 
@@ -695,7 +696,7 @@ neither every enabled node is addressed. `--status` reads each helper's version 
 live), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
 `update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` (no confirmation; `--yes` is accepted and ignored) runs `helper.update` on each node
-whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
+whose helper is behind the version (`docs/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
 an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
 (NixOS), waits up to 20 minutes for a started update, writes the changelog entry of each
 node changed when `--reason` is given, prints one line per node (or `-o json`) and exits 1
@@ -729,7 +730,7 @@ the helper's `meta.hello` reports op schema digests, `schema_mismatch` lists the
 params and/or result schema digests differ from this client's, and `refused_ops` names those
 the client refuses to call on that node (every call to one fails with
 `helper_schema_mismatch` before anything is sent; §4.6 of
-`docs/decisions/node-privileged-helper.md`); for one that did not,
+`docs/node-privileged-helper.md`); for one that did not,
 `{node, host, status: <error code>, message}`; for a node marked `helper: false` `{node,
 host, status: "skipped", reason: "helper: false"}`.
 

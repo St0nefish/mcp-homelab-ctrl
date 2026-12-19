@@ -2092,7 +2092,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
                 if !zfs.lists_dataset(ds) {
                     unlisted.push(ds.to_string());
                 }
-                caller_props.extend(create.relaxed_props());
+                caller_props.extend(create.relaxed_props(&zfs.ttl_property().await?));
             }
         }
         if !d.seeds.is_empty() {

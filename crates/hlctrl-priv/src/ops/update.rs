@@ -24,14 +24,23 @@
 //!    is `locked`, reason `helper_update`;
 //! 4. `<binary>.new` and `<binary>.new.sig` are created in the directory
 //!    (`O_EXCL`, mode 0700 and 0600; one left by an interrupted update is
-//!    removed first, under the lock), and `curl` fills them from
-//!    `{registry_url}/hlctrl-priv/{version}/hlctrl-priv-x86_64-unknown-linux-musl`
-//!    and the same URL plus `.sig` ([`release_url`]): `https` only, no
-//!    redirect followed (anything but HTTP 200 is refused), a size cap, a
-//!    timeout, `--disable` so no `.curlrc` is read. The registry token, when
-//!    the root-only file [`REGISTRY_TOKEN_PATH`] exists, reaches curl as a
-//!    config file on a pipe, never in argv; without the file the download is
-//!    anonymous;
+//!    removed first, under the lock), and `curl` fills them from the release
+//!    asset `{releases_url}/v{version}/hlctrl-priv-x86_64-unknown-linux-musl`
+//!    and the same URL plus `.sig` ([`release_url`]; on GitHub, `releases_url`
+//!    is `https://github.com/<owner>/<repo>/releases/download`). Each curl run
+//!    is `https` only, follows no redirect itself, has a size cap and a
+//!    timeout, `--globoff` so no URL character is a pattern, and `--disable`
+//!    so no `.curlrc` is read. The answer must be HTTP 200, with one
+//!    exception, [`redirect_hosts`]: when `releases_url` is on `github.com`,
+//!    a redirect answer (GitHub sends every release asset to its storage
+//!    host) is followed once, by the helper and not by curl, and only to an
+//!    `https://` URL on one of [`GITHUB_ASSET_HOSTS`] ([`check_redirect`];
+//!    `denied`, rule `update_redirect`, otherwise). That second request must
+//!    answer 200 itself. The download token, when the root-only file
+//!    [`REGISTRY_TOKEN_PATH`] exists, reaches curl as a config file on a
+//!    pipe, never in argv, and only on the request to `releases_url`, never
+//!    on the redirected one; without the file the download is anonymous,
+//!    which is all a public GitHub release needs;
 //! 5. the signature file must be exactly 64 bytes, the raw Ed25519
 //!    (RFC 8032, PureEdDSA) signature over the exact downloaded bytes, under
 //!    the policy's `update.public_key` (`validation_failed`, reason
@@ -89,14 +98,28 @@ use crate::proto::types::Kind;
 use crate::proto::version::BUILD_VERSION;
 use crate::server::Dispatcher;
 
-/// The registry token `helper.update` downloads with, when it exists: a
-/// root-owned file with no group or other permission bit, one token (one
-/// trailing line ending allowed). Compiled in: no policy, environment or
-/// request names another.
+/// The download token `helper.update` sends to `releases_url`, when it
+/// exists: a root-owned file with no group or other permission bit, one
+/// token (one trailing line ending allowed). Compiled in: no policy,
+/// environment or request names another. A public GitHub release needs none.
 pub const REGISTRY_TOKEN_PATH: &str = "/root/.config/hlctrl/registry-token";
 
-/// The generic package the releases are published as.
+/// The release asset's name prefix, and what a release's `--version` names.
 pub const PACKAGE: &str = "hlctrl-priv";
+
+/// The one `releases_url` host whose redirects are followed.
+pub const GITHUB_HOST: &str = "github.com";
+
+/// The hosts GitHub redirects a release asset download to; a redirect from
+/// [`GITHUB_HOST`] is followed to these and nowhere else.
+pub const GITHUB_ASSET_HOSTS: &[&str] = &[
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
+/// The longest redirect target followed (GitHub's are signed URLs of about
+/// a kilobyte).
+pub const REDIRECT_URL_MAX: usize = 4096;
 
 /// The one release target: the file name is `hlctrl-priv-<target>`.
 pub const RELEASE_TARGET: &str = "x86_64-unknown-linux-musl";
@@ -304,9 +327,16 @@ pub enum UpdateError {
     },
     #[error("the registry token {path} {rule}")]
     TokenInvalid { path: String, rule: &'static str },
-    /// The registry answered with something other than the file.
+    /// The release server answered with something other than the file.
     #[error("downloading {url} answered HTTP {status}, not 200")]
     Download { url: String, status: String },
+    /// The release server redirected somewhere this op does not follow.
+    #[error("downloading {url} redirected to {location:?}, which is not followed: {reason}")]
+    Redirect {
+        url: String,
+        location: String,
+        reason: &'static str,
+    },
     #[error("{what} {path} is {size} bytes, more than {max}")]
     TooLarge {
         what: &'static str,
@@ -410,6 +440,7 @@ impl From<UpdateError> for HelperError {
                     .with("target", url)
                     .with("http_status", status)
             }
+            UpdateError::Redirect { url, .. } => super::denied("update_redirect", &url, message),
             UpdateError::TooLarge {
                 what, size, max, ..
             } => HelperError::limit_exceeded(what, max, size),
@@ -576,18 +607,77 @@ fn start_nixos_upgrade(programs: &Programs) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// The release binary's URL for `version` on `channel`: built from the
-/// validated `registry_url` and the version, nothing else.
-pub fn release_url(registry_url: &str, channel: UpdateChannel, version: &HelperVersion) -> String {
+/// The release binary's URL for `version` on `channel`: the asset of the
+/// release tagged `v<version>`, built from the validated `releases_url` and
+/// the version, nothing else.
+pub fn release_url(releases_url: &str, channel: UpdateChannel, version: &HelperVersion) -> String {
     match channel {
         UpdateChannel::Release => {
-            format!("{registry_url}/{PACKAGE}/{version}/{PACKAGE}-{RELEASE_TARGET}")
+            format!("{releases_url}/v{version}/{PACKAGE}-{RELEASE_TARGET}")
         }
     }
 }
 
+/// The hosts a redirect from `releases_url` may lead to: [`GITHUB_ASSET_HOSTS`]
+/// when its host is exactly [`GITHUB_HOST`] (no port), otherwise none.
+pub fn redirect_hosts(releases_url: &str) -> &'static [&'static str] {
+    let authority = releases_url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next());
+    if authority == Some(GITHUB_HOST) {
+        GITHUB_ASSET_HOSTS
+    } else {
+        &[]
+    }
+}
+
+/// Whether `location`, a redirect's target, may be followed: at most
+/// [`REDIRECT_URL_MAX`] bytes, `https://` followed by exactly one of `hosts`
+/// and then `/` (so no userinfo, port or other host), and then
+/// `[A-Za-z0-9-._~/?&=%+,;:]` only: no fragment (`#`), curl pattern
+/// (`[]{}`), quote, space or control byte.
+pub fn check_redirect(location: &str, hosts: &[&str]) -> Result<(), &'static str> {
+    if hosts.is_empty() {
+        return Err("redirects are followed only from github.com");
+    }
+    if location.len() > REDIRECT_URL_MAX {
+        return Err("it is too long");
+    }
+    let rest = location
+        .strip_prefix("https://")
+        .ok_or("it is not an https:// URL")?;
+    if !hosts.iter().any(|host| {
+        rest.strip_prefix(host)
+            .is_some_and(|path| path.starts_with('/'))
+    }) {
+        return Err("its host is not a GitHub release asset host");
+    }
+    if !rest.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b'?'
+                    | b'&'
+                    | b'='
+                    | b'%'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b':'
+            )
+    }) {
+        return Err("it has a character outside [A-Za-z0-9-._~/?&=%+,;:]");
+    }
+    Ok(())
+}
+
 /// A download URL: `https://`, built by [`release_url`] from validated
-/// parts. One argv element, after `--`.
+/// parts, or a redirect target [`check_redirect`] accepted. One argv
+/// element, after `--`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DownloadUrl(String);
 
@@ -819,8 +909,9 @@ fn install(
     check_running(dir.as_fd(), bin)?;
     let token = read_token(cfg)?;
 
-    let url = release_url(section.registry_url(), section.channel(), version);
+    let url = release_url(section.releases_url(), section.channel(), version);
     let sig_url = format!("{url}.sig");
+    let hosts = redirect_hosts(section.releases_url());
     let staging = Staging::create(dir.as_fd(), bin)?;
     download(
         curl,
@@ -829,6 +920,7 @@ fn install(
         &url,
         BINARY_MAX,
         token.as_ref(),
+        hosts,
     )?;
     download(
         curl,
@@ -837,6 +929,7 @@ fn install(
         &sig_url,
         SIGNATURE_MAX,
         token.as_ref(),
+        hosts,
     )?;
 
     // Nothing downloaded runs before this passes.
@@ -980,8 +1073,14 @@ fn verify(key: &ed25519_dalek::VerifyingKey, bytes: &[u8], sig: &[u8]) -> Result
         .map_err(|_| "does not verify under update.public_key")
 }
 
-/// `curl` `url` into `name` in `dir`: https only, no redirect followed,
-/// `max` bytes at most, and the HTTP status must be 200.
+/// Download `url` into `name` in `dir`, `max` bytes at most. The answer
+/// must be HTTP 200, or, when `hosts` is not empty, a redirect to a URL
+/// [`check_redirect`] accepts against `hosts`, fetched once more (without
+/// the token, following nothing) and answering 200 itself.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct, already-validated part of one download"
+)]
 fn download(
     curl: &ResolvedProgram,
     dir: BorrowedFd<'_>,
@@ -989,7 +1088,45 @@ fn download(
     url: &str,
     max: u64,
     token: Option<&RegistryToken>,
+    hosts: &[&str],
 ) -> Result<(), UpdateError> {
+    let (status, location) = fetch(curl, dir, name, url, max, token)?;
+    if status == "200" {
+        return Ok(());
+    }
+    let redirect = matches!(status.as_str(), "301" | "302" | "303" | "307" | "308");
+    if !redirect || hosts.is_empty() {
+        return Err(UpdateError::Download {
+            url: url.to_string(),
+            status: status.chars().take(16).collect(),
+        });
+    }
+    check_redirect(&location, hosts).map_err(|reason| UpdateError::Redirect {
+        url: url.to_string(),
+        location: location.chars().take(256).collect(),
+        reason,
+    })?;
+    let (status, _) = fetch(curl, dir, name, &location, max, None)?;
+    if status != "200" {
+        return Err(UpdateError::Download {
+            url: url.to_string(),
+            status: status.chars().take(16).collect(),
+        });
+    }
+    Ok(())
+}
+
+/// One `curl` run: `url` into `name` in `dir`, https only, no redirect
+/// followed, no URL pattern expanded, `max` bytes at most. Returns the HTTP
+/// status and the redirect target (empty unless the answer redirects).
+fn fetch(
+    curl: &ResolvedProgram,
+    dir: BorrowedFd<'_>,
+    name: &StagedName,
+    url: &str,
+    max: u64,
+    token: Option<&RegistryToken>,
+) -> Result<(String, String), UpdateError> {
     let config = token
         .map(RegistryToken::config_pipe)
         .transpose()
@@ -1008,10 +1145,11 @@ fn download(
             "--fail",
             "--proto",
             "=https",
+            "--globoff",
             "--max-redirs",
             "0",
             "--write-out",
-            "%{http_code}",
+            "%{http_code} %{redirect_url}",
         ])
         .opt("--connect-timeout", &CONNECT_TIMEOUT_SECS)
         .and_then(|c| c.opt("--max-time", &TRANSFER_TIMEOUT_SECS))
@@ -1032,19 +1170,15 @@ fn download(
         .arg(&url_arg)
         .map_err(ExecError::from)?
         .capture(&CaptureLimits {
-            stdout_max: 64,
+            stdout_max: 2 * REDIRECT_URL_MAX,
             timeout: Duration::from_secs(TRANSFER_TIMEOUT_SECS + CONNECT_TIMEOUT_SECS),
             ..CaptureLimits::default()
         })?
         .success()?;
-    let status = String::from_utf8_lossy(out.stdout_bytes());
-    if status != "200" {
-        return Err(UpdateError::Download {
-            url: url.to_string(),
-            status: status.chars().take(16).collect(),
-        });
-    }
-    Ok(())
+    // `<status> <redirect target>`: the target, a URL, has no space.
+    let written = String::from_utf8_lossy(out.stdout_bytes());
+    let (status, location) = written.split_once(' ').unwrap_or((&written, ""));
+    Ok((status.to_string(), location.to_string()))
 }
 
 /// The staged release's `--version` must print `hlctrl-priv <version>`.

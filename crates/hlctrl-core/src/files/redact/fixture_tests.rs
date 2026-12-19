@@ -607,7 +607,7 @@ fn hostnames_and_anchored_regexes_are_not_random_looking() {
         ("x: token.aGVsbG8gd29ybGQgdGhpcyBpcyBhIHNlY3JldA\n", true),
         // The subject exemption lifts the entropy test only.
         ("password: oauth2:client:x\n", true),
-        ("x: oauth2:client:dbm-manager\n", false),
+        ("x: oauth2:client:app-manager\n", false),
         ("x: user:alice@example.test\n", false),
         ("x: group:homelab-admins\n", false),
         // A token with a prefix colon, an unlisted prefix and a second

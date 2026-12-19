@@ -3,7 +3,7 @@
 //! This module implements [`crate::fs::traits::ZfsExtras`] for
 //! [`ZfsManager`] — the surface `FsBase::as_zfs()` narrows to. Every method is
 //! a **read**, and each is one node-helper op (§11.6 of
-//! `docs/decisions/node-privileged-helper.md`): `zfs.pools`, `zfs.list`,
+//! `docs/node-privileged-helper.md`): `zfs.pools`, `zfs.list`,
 //! `zfs.snapshots`, `zfs.get`, `zfs.holds` and `zfs.resolve_path`. The helper
 //! runs `zfs`/`zpool` with `-p` and parses the output; numbers arrive as
 //! integers, never as humanised sizes.

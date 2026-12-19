@@ -1,5 +1,5 @@
 //! Helper VM suite, adversarial cases (§14.4 of
-//! `docs/decisions/node-privileged-helper.md`).
+//! `docs/node-privileged-helper.md`).
 //!
 //! Each case is refused with its typed error, and the guest is then checked
 //! (as root, outside the helper) to show nothing was touched. Cases the typed

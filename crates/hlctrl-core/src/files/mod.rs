@@ -8,7 +8,7 @@
 //! This module is *service-scoped file access*, distinct from [`crate::fs`],
 //! which is the storage-backend layer (datasets, subvolumes, snapshots).
 //! Every node operation here is a call to the node's helper (`hlctrl-priv`,
-//! `docs/decisions/node-privileged-helper.md`), which re-checks every path
+//! `docs/node-privileged-helper.md`), which re-checks every path
 //! against its own policy; [`crate::fs::guard::PathGuard`] evaluates each path
 //! on the controller first, for an early error and for redaction.
 //!
@@ -36,8 +36,7 @@
 //!   directory, in the write's lock session after its pre-write snapshot.
 //! - `secret_check` — the dry run of a write by reference: resolve an `op://`
 //!   reference and report its length and shape, writing nothing.
-//! - `secrets` — the secret storage pattern, listing, write-by-reference, and
-//!   the drift lint.
+//! - `secrets` — the secret storage pattern, listing, and write-by-reference.
 //! - `snapshot` — pre-write snapshots: the ZFS dataset or btrfs subvolume
 //!   that owns a file's path, snapshotted `pre-` inside the write's session.
 //! - `wire` — deliver a secret to a compose service by a textual edit of the

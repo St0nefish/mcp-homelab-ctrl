@@ -1,5 +1,7 @@
 # Two caller roles: admin and tenant
 
+> Point-in-time record. Not a specification: see [DESIGN.md](../DESIGN.md) and [TOOLS.md](../TOOLS.md) for the current contract.
+>
 > Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 Status: **implemented; open points marked.** Written 2026-11-07 against the master of that day
@@ -7,7 +9,7 @@ Status: **implemented; open points marked.** Written 2026-11-07 against the mast
 was never cut; this work ships in the next release instead. Three callers appear in it:
 the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
 **tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
-client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm`).
+client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm` devbox manager).
 The code is the truth where this record and it differ. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
 helper rules and "S" rows are server rules.
@@ -620,8 +622,8 @@ Grant field `exec_privileged`:
 
 ## Compose standards
 
-The owner's compose standards (KB `docker-best-practices.md`, *Homelab compose
-standards*; `docker-network-isolation.md`) are enforced by the server, keyed on
+The owner's compose standards (kept in the owner's knowledge base, *Homelab compose
+standards*, with its network-isolation conventions) are enforced by the server, keyed on
 the caller's role, never on node policy:
 
 - **Tenant:** an error finding refuses the compose-file write, the secret wiring
@@ -678,8 +680,7 @@ Settled with the owner:
 - **Q11:** values are scrubbed instead of refused.
 - **Elicitation:** both gates are built, and the owner chooses in practice.
 
-Checked against the live stack (read-only audit, 2026-11-09; the per-node facts are the
-upgrade record's Appendix A):
+Checked against the live stack (read-only audit, 2026-11-09):
 
 - **Compose keys:** every top-level and service-level key the owner's projects use is one
   `compose::keys` knows, so the `unjudged_key` rule refuses no key in use today. Closed.

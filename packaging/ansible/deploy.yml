@@ -3,9 +3,10 @@
 #   ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
 #   ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 #
-# Registry credentials (all optional; without them the download is anonymous and root's
-# docker config is left alone), from the inventory:
-#   hlctrl_deploy_registry_host       registry host for root's docker config, e.g. git.example.org
+# Container registry credentials for root's docker config (all optional; without them
+# root's docker config is left alone; the helper binary's download never uses them), from
+# the inventory:
+#   hlctrl_deploy_registry_host       registry host for root's docker config, e.g. ghcr.io
 #   hlctrl_deploy_registry_user       registry login   } plain (or ansible-vault) values, or:
 #   hlctrl_priv_registry_token        registry token   }
 #   hlctrl_deploy_op_registry_user    1Password references (op://vault/item/field) read with

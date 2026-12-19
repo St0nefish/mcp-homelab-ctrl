@@ -216,7 +216,7 @@ fn is_anchored_regex(value: &str) -> bool {
 const SUBJECT_PREFIXES: &[&str] = &["user:", "group:", "oauth2:client:"];
 
 /// A known subject prefix followed by exactly one identifier segment that
-/// does not itself look random (`oauth2:client:dbm-manager` is an
+/// does not itself look random (`oauth2:client:app-manager` is an
 /// identifier; `user:<24 random characters>` is a credential).
 fn is_subject_identifier(value: &str) -> bool {
     SUBJECT_PREFIXES.iter().any(|p| {
@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn subject_identifiers_are_a_closed_prefix_list() {
         for yes in [
-            "oauth2:client:dbm-manager",
+            "oauth2:client:app-manager",
             "user:alice@example.test",
             "group:admins",
         ] {

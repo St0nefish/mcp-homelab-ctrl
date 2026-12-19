@@ -1,8 +1,8 @@
 //! Resolves `op://` references with the 1Password CLI, authenticated by a
 //! service-account token.
 //!
-//! This replaces the reverse-SSH tunnel to the operator's `secrets-agent`
-//! daemon: the server now holds a scoped 1Password credential of its own and
+//! This replaces a reverse-SSH tunnel to a secrets broker on the operator's
+//! workstation: the server now holds a scoped 1Password credential of its own and
 //! resolves references without a workstation in the loop. See
 //! `docs/decisions/service-account-secrets-and-client-approval.md` §2.
 //!

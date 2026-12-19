@@ -93,17 +93,23 @@ pub struct SanoidSection {
 }
 
 /// `snapshots`: the pre-op snapshot stamp.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotsSection {
-    /// The `dredge:ttl` each pre-op ZFS snapshot is created with when the
+    /// The retention TTL each pre-op ZFS snapshot is created with when the
     /// request names no `ttl` and its dataset sets or inherits none
     /// ([`super::SnapshotTtl`]: `<n><unit>`,
     /// unit one of `s m h d w y`).
     /// Absent, [`super::DEFAULT_PRE_SNAPSHOT_TTL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_ttl: Option<String>,
+    /// The ZFS user property the node's snapshot reaper reads a `pre-`
+    /// snapshot's retention TTL from (`ns:name`, [`super::TtlProperty`]); its
+    /// namespace is reserved to the admin. Absent,
+    /// [`super::DEFAULT_TTL_PROPERTY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_property: Option<String>,
 }
 
 /// `update`: the release source of `helper.update`.
@@ -111,9 +117,10 @@ pub struct SnapshotsSection {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSection {
-    /// The generic package base, `https://<host>/api/packages/<owner>/generic`:
+    /// The releases download base, the URL a release tag and asset name are
+    /// appended to: on GitHub `https://github.com/<owner>/<repo>/releases/download`.
     /// `https` only, no userinfo, query, fragment or trailing `/`.
-    pub registry_url: String,
+    pub releases_url: String,
     /// Standard base64 of the raw 32-byte Ed25519 public key every release
     /// must be signed with.
     pub public_key: String,
@@ -126,7 +133,7 @@ pub struct UpdateSection {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
-    /// The released `hlctrl-priv/<version>` packages.
+    /// The published `v<version>` releases.
     #[default]
     Release,
 }
@@ -242,6 +249,11 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
         "the helper pulls no image of its own accord and pins none (no image is \
          held to a digest); run `pull` before `up` to fetch the newest image",
     ),
+    (
+        "update.registry_url",
+        "`update.releases_url` names where releases are downloaded from: the GitHub \
+         releases download base, `https://github.com/<owner>/<repo>/releases/download`",
+    ),
 ];
 
 /// Where the content of retired key `key` (dotted) is configured now, when
@@ -266,6 +278,7 @@ mod tests {
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"grants": {}}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"networks": []}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"pull_budget_secs": 60}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "update": {"registry_url": "https://g/x", "public_key": "x"}}),
         ] {
             assert!(
                 serde_json::from_value::<PolicyFile>(v.clone()).is_err(),

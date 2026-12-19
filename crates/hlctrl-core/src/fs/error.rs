@@ -72,7 +72,7 @@ pub enum FsError {
     /// was being attempted ("snapshot tank/app"), `source` is the client's
     /// [`HlError`](crate::error::HlError) kept whole — a helper error with its
     /// kind and data, or a transport failure (§4.5 of
-    /// `docs/decisions/node-privileged-helper.md`). `label` is `ZFS` or
+    /// `docs/node-privileged-helper.md`). `label` is `ZFS` or
     /// `Btrfs`.
     ///
     /// `From<FsError> for HlError` classifies on the cause and adds the

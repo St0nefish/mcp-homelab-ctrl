@@ -5,14 +5,14 @@
 This is the spec for `hlctrl-priv`: a root-run helper on each managed node, plus the
 controller-side client through which the ctrl surface reaches nodes. It carries the
 helper's own contract: protocol, node policy, path safety, the floor, ops and packaging. The
-controller's side is in [DESIGN.md](../DESIGN.md) (architecture, auth),
-[TOOLS.md](../TOOLS.md) (MCP tools), [operation-safety-architecture.md](../operation-safety-architecture.md)
-(safety contract) and [filesystem-privileges.md](../filesystem-privileges.md) (node privileges).
+controller's side is in [DESIGN.md](DESIGN.md) (architecture, auth),
+[TOOLS.md](TOOLS.md) (MCP tools), [operation-safety-architecture.md](operation-safety-architecture.md)
+(safety contract) and [filesystem-privileges.md](filesystem-privileges.md) (node privileges).
 
 The helper serves two callers, `admin` and `tenant`, and tells them apart by the role each
 request asserts (§4.7). Every rule below says which caller it binds; a rule that names neither
 binds both (the floor, §8). The reasoning for the split is in
-[two-caller-roles.md](two-caller-roles.md).
+[two-caller-roles.md](decisions/two-caller-roles.md).
 
 Code is cited by file path (relative to the repository root) and symbol name, never by line
 number.
@@ -129,7 +129,8 @@ compiled in. No caller, of either role, can:
   (what cannot be judged at all, the `Keep` class); a tenant mounts a host path, attaches a
   network, adds a capability or runs an elevated service only when its allowance or its
   project's baseline admits it.
-- *ZFS* (§11.6). An admin may set the properties a tenant may not, name a `dredge:` property,
+- *ZFS* (§11.6). An admin may set the properties a tenant may not, name a property in the
+  node's reserved retention namespace (that of `snapshots.ttl_property`),
   use the wider `sharenfs` grammar, and roll back to or destroy a snapshot that is not
   `pre-*`; a tenant may not.
 - *Containers and secrets.* A tenant is refused a container or project outside its `projects`
@@ -173,7 +174,7 @@ The helper trusts:
   its allowance admits items for: change its command, or swap its image for one that abuses
   the admitted capability. Nothing limits either beyond what the allowance itself admits:
   no image is pinned (AGENTS.md, "Image Tags: The Owner's Policy").
-- **`deployer`, `hlctrl-deploy` and homelab-deployer are out of scope.** They have their own
+- **`deployer`, `hlctrl-deploy` and the legacy deployer are out of scope.** They have their own
   account, sudo grants, docker group, SSH shell, the mkdir deploy lock and their code paths.
   §15 lists where they touch this design.
 - Node cut-over (applying the module or role to live nodes), retiring `deployer`, and SSH
@@ -620,6 +621,7 @@ context, source }`, §12.2). It never re-stringifies it.
   Adding an op or an optional param does not bump it. A breaking change to framing or to an
   existing op's shape does. A helper advertises only its own protocol (`min` = `max` =
   `PROTOCOL`), so a client and a helper built on either side of a bump warn about each other.
+
 - **The bump is checked.** `crates/hlctrl-priv/proto-schema.json` is a committed snapshot of
   the wire shape, stamped with `PROTOCOL`: the framing (the `jsonrpc` version, the line and
   stream limits, the `stream.*` notification params), the error object, and every op of
@@ -641,7 +643,9 @@ context, source }`, §12.2). It never re-stringifies it.
   `UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot`.
   The schema is the serde shape only: a newtype's validation (the `try_from` it decodes
   through) is not in it, so tightening one is not detected.
+
 - `helper_version` is the workspace version the helper was built from.
+
 - **`op_digests`** maps every op in `ops` to two digests: SHA-256 (lowercase hex) of the
   canonical JSON (object keys sorted, no whitespace) of that op's `params` schema and, separately,
   of its `result` schema, as `proto-schema.json` holds them. Each build embeds the snapshot it was
@@ -650,16 +654,20 @@ context, source }`, §12.2). It never re-stringifies it.
   optional on the wire (`#[serde(default)]`): a hello without it reads as an empty map.
   Nothing about compatibility is maintained by hand beyond `PROTOCOL`; it is derived from the
   schemas.
+
 - Compatibility is whether the helper decodes what the client sends and sends what the
   client decodes, not whether both are the same build. `skew` (`hlctrl_priv::proto::version`)
   compares the hello with the client's own catalogue and digests and reports, per
   `VersionSkew` variant:
   - `Protocol` — the client's protocol is outside `[min, max]`. Warned about.
+
   - `MissingOps` — `ops` lacks ops of the client's catalogue (`Method::ALL`), named. Warned
     about; a call to one fails with the helper's typed `unsupported_operation` (`-32601`). An
     op the helper lists that the client does not know is not an incompatibility.
+
   - `NoDigests` — the hello carries no `op_digests`. Warned about; no op's schemas can be
     compared, and calls proceed unchecked.
+
   - `SchemaMismatch` — ops both sides serve whose digests differ, each an `OpSchemaMismatch
     { op, params, result, refused }`. Only those ops are affected; an op whose digests match is
     called as usual. An op is **refused** when:
@@ -677,12 +685,14 @@ context, source }`, §12.2). It never re-stringifies it.
     as differing in both. `meta.hello` is never refused. `Method::is_mutating` is an
     exhaustive match over the catalogue, so a new op cannot be added without classifying it;
     `lock.session` is read-only there, since its locks end with its connection.
+
 - **A refused op is refused by the client, before anything is sent.** `PrivClient::call`,
   `call_streaming` and `session` check the op against the pooled session's cached hello
   first, and every call inside a `PrivSession` against the hello that session is bound to
   (below). A refused op fails with
   `HlError::HelperSchemaMismatch { node, op, helper_version, client_version, params, result }`
   (MCP code `helper_schema_mismatch`). The session stays usable after a refusal.
+
 - **The cached hello is replaced, not only filled** (`HelloCell`), so a helper binary
   replaced under a live pooled session is picked up without a reconnect:
   - every `PrivClient::policy` fetches `meta.hello` and stores it;
@@ -698,6 +708,7 @@ context, source }`, §12.2). It never re-stringifies it.
 
   An incompatibility is logged as a warning when a hello that differs from the cached one is
   stored, not on every re-fetch.
+
 - **A session is bound to the hello current when it opens.** Its connection is served by the
   helper process started for that connection (§3.5), so a binary replaced mid-session does not
   serve it, and a hello fetched later may describe a binary the session never reaches.
@@ -709,9 +720,11 @@ context, source }`, §12.2). It never re-stringifies it.
   not always get under `max_channels_per_host`). An op refused inside a session stays refused
   for that session's life; a session opened after the helper is fixed is checked against the
   fixed helper's hello.
+
 - **A `helper_version` different from the client's is informational.** It is logged at
   debug, never as a warning; `hlctrl privileges --check` shows both versions and does not
   warn about it.
+
 - **Version skew is reconciled by the server.** At startup, after the policy reconcile,
   `hlctrl-mcp` (`Propagator::update_helpers`, `crates/hlctrl-mcp/src/propagate.rs`) compares
   each helper node's `helper_version` with its own build version
@@ -730,6 +743,7 @@ context, source }`, §12.2). It never re-stringifies it.
   started; a node whose config does not yet pin the target release fails fast with
   `command_failed`, reason `not_upgraded` (§11.2). A helper with no `helper.update` in
   `ops` is updated with `packaging/ansible/update-binary.sh` (§13.2).
+
 - The client caches `hello` per node for the life of the pooled session and fetches it
   before the first call that needs the check (`PrivClient::policy` fills the cache from the
   `meta.hello` it makes anyway). Every incompatibility is logged as a warning when the hello
@@ -755,8 +769,10 @@ shape see an op schema mismatch.
   path against the path policy judges it as its role: an admin's read or
   mutation needs no `fs.allow_paths` entry, a tenant's does (the closed fallthrough), and
   `fs.block_paths` and the floor bind both.
+
 - **A missing role fails closed.** The member is required, so a request without it is
   `schema` with `field = "role"`, and nothing runs.
+
 - **Wire shape.** Externally tagged (`proto::role::Role`), like `ComposeVerb::Kill`:
 
   ```json
@@ -790,6 +806,7 @@ shape see an op schema mismatch.
     validated newtype: no wildcard (`*`, `?`, `[`), no NUL or control character, bounded
     length; every list (`entries` and each entry's `services` included) holds at most 256 entries. Nothing is
     sanitized.
+
 - **Who sets it.** The controller asserts the role and the helper trusts it: whoever holds
   the controller's SSH key is already root-equivalent on the node. The `hlctrl` CLI is always
   `admin`. `hlctrl-mcp` maps an operator principal to `admin` (an OAuth operator session, and
@@ -804,6 +821,7 @@ shape see an op schema mismatch.
   concerns no project (a dataset, a node) carries a tenant with no allowance.
   `hlctrl_core::caller::CallerRole` carries that choice from each edge to
   every request; there is no default.
+
 - **What the helper does with it.** Each handler converts the role once
   (`ops::caller::Caller`). What differs per role, all compiled in (node policy has no
   per-role section):
@@ -906,12 +924,13 @@ fs:
       inline_secrets: allow      # allow | deny
 
 update:                          # optional; absent, helper.update is unavailable (§11.2)
-  registry_url: https://git.example.org/api/packages/example-org/generic   # https only
+  releases_url: https://github.com/example-org/mcp-homelab-ctrl/releases/download   # https only
   public_key: "<44 characters of standard base64>"   # raw 32-byte Ed25519 public key
   channel: release               # release (the default and the only value)
 
 snapshots:                       # optional
-  pre_ttl: 14d                   # SnapshotTtl; default 14d: the dredge:ttl of every pre-op ZFS snapshot whose request names no ttl and whose dataset sets or inherits none
+  pre_ttl: 14d                   # SnapshotTtl; default 14d: the retention TTL of every pre-op ZFS snapshot whose request names no ttl and whose dataset sets or inherits none
+  ttl_property: dredge:ttl       # TtlProperty (a UserProp); default dredge:ttl: the property the node's snapshot reaper reads the TTL from; its namespace is reserved to the admin
 
 sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
   config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
@@ -942,11 +961,12 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `DatasetPattern` | The same grammar in the dataset namespace |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
-| `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
+| `update.releases_url` | The releases download base (on GitHub `https://github.com/<owner>/<repo>/releases/download`): `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_releases_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `releases_url`). `update.registry_url` is a retired key: a policy that sets it fails to load (`LoadError::RetiredKey`, naming `releases_url`) |
 | `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
-| `update.channel` | `release`, the default and the only value: the released `hlctrl-priv/<version>` packages (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
+| `update.channel` | `release`, the default and the only value: the published `v<version>` releases (`UpdateChannel`, `crates/hlctrl-priv/src/policy/schema.rs`) |
 | `snapshots` | Optional (`SnapshotsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get` |
-| `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no `dredge:ttl` with it as the snapshot's own `dredge:ttl`; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of `fs-dredge`'s duration, whose meaning is `fs-dredge`'s contract |
+| `snapshots.pre_ttl` | A `SnapshotTtl` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module; the same type as `zfs.snapshot`'s `ttl` param): 1 to 6 ASCII digits with no leading `0`, then exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g. `14d`); `never`, a bare number and anything else fail the load (`PolicyError::PreTtl`). Absent, `14d` (`DEFAULT_PRE_SNAPSHOT_TTL`). `zfs.snapshot` without a `ttl` param creates every pre-op snapshot whose dataset sets or inherits no TTL property with it as the snapshot's own; one whose dataset has the property inherits that instead (§11.6). A request's `ttl` overrides both. The grammar is a strict subset of the snapshot reaper's duration, whose meaning is the reaper's contract |
+| `snapshots.ttl_property` | A `TtlProperty` (`crates/hlctrl-priv/src/proto/zfs_ops.rs`, re-exported by the policy module): a `UserProp` (`ns:name`); anything else fails the load (`PolicyError::TtlProperty`). Absent, `dredge:ttl` (`DEFAULT_TTL_PROPERTY`). The ZFS user property `zfs.snapshot` reads on the dataset and stamps on the snapshot, and whose namespace (the text up to and including its first `:`) `zfs.create`, `zfs.set` and `zfs.inherit` reserve to the admin (§11.6). `meta.policy_get` reports it (`ttl_property`), so the controller can tell a reserved property from an ordinary one |
 | `btrfs` | Optional (`BtrfsSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. Absent, `btrfs.subvolume_create`, `btrfs.subvolume_delete` and `btrfs.snapshot_delete` are `denied` (rule `btrfs_subvolumes`); `btrfs.snapshot` does not consult it |
 | `btrfs.subvolumes` entry | A `PathPattern` allow entry that lies beneath a policy root (`PolicyError::BtrfsOutsideRoots` otherwise, `PolicyError::BtrfsPattern` for a bad pattern). An entry covers its path and everything below it. Evaluated in addition to `allow_paths`/`block_paths`, never instead |
 | `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
@@ -1190,6 +1210,7 @@ Gaps the method ban cannot see are closed separately:
 | `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
+
 - **Choosing a candidate.** Programs are resolved once per process (`exec::Programs::probe`).
   The first candidate that passes is used:
   - it is opened `O_PATH`, following symlinks (the NixOS candidates are symlink chains into
@@ -1215,11 +1236,13 @@ Gaps the method ban cannot see are closed separately:
     `unavailable` with `data.feature` (`zfs` for `zfs` and `zpool`, `btrfs`, `docker`) and
     `data.program`. `meta.hello` reports `zfs` when both `zfs` and `zpool` resolved,
     `btrfs` and `docker` likewise; `nfsd_unlock` is not a program.
+
 - **Child environment.** Cleared, then exactly: `PATH` (on `debian`,
   `/usr/sbin:/usr/bin:/sbin:/bin`; on `nixos`, `/run/current-system/sw/bin`),
   `LANG=C.UTF-8`, `HOME=/root`, and for `docker` `DOCKER_CONFIG=/root/.docker`. An op may add
   a variable from a closed list (`exec::EnvExtra`: `DOCKER_CLI_HINTS=false`). `zfs share`
   runs `exportfs` itself, through `PATH`.
+
 - **The compose plugin.** `docker compose` is the docker CLI's plugin. With the environment
   cleared and `DOCKER_CONFIG` fixed to `/root/.docker`, the CLI's plugin search is:
   - `$DOCKER_CONFIG/cli-plugins`;
@@ -1245,6 +1268,7 @@ Gaps the method ban cannot see are closed separately:
 
   Any failure makes `docker` unavailable with `ResolveError::Plugins` and the path and
   reason. `DOCKER_HOST` and `DOCKER_CONTEXT` are never set.
+
 - **Argv.** Built by `exec::Cmd` from two sources only: static `&'static str` fragments, and
   typed values (`DatasetName`, `ProjectName`, `ServiceName`, `LockName`, unsigned integers,
   and each later op's own newtypes) that become exactly one element each through a sealed
@@ -1253,21 +1277,26 @@ Gaps the method ban cannot see are closed separately:
   refused (`schema`) unless it follows a `--` the builder emitted. Every caller-derived
   operand follows `--`, where the program honours it. An op may mark an element sensitive:
   it is `<redacted>` in every argv summary and error, and masked in stderr excerpts.
+
 - **Fds.** A path is passed as `/proc/self/fd/N` (or `/proc/self/fd/N/<name>` for a new
   entry directly inside a resolved directory, `<name>` one path component). Between fork and
   exec the child marks every fd above 2 close-on-exec (`close_range(3, ~0,
   CLOSE_RANGE_CLOEXEC)`; a failure fails the spawn), then clears `FD_CLOEXEC` on exactly the
   fds its argv names plus the program's own `O_PATH` fd. Lock fds, the socket and every
   other resolved fd therefore never reach a child.
+
 - **Static fragments stay static.** `Cmd::lit` takes `&'static str`, so only code writes a
   fragment. `Box::leak`, `String::leak` and `Vec::leak` are on the clippy ban list, and a
   source test (`fsops::fixed::tests::no_runtime_string_is_made_static`) refuses any
   `OnceLock`, `LazyLock` or `OnceCell` of a `String`.
+
 - **Captured output.** A capture's stdout is reachable only as bytes for the op to parse
   (`Captured::stdout_bytes`). Its stderr is kept only as the masked, bounded excerpt
   (`Captured::stderr`, the last 8 KiB); the raw stderr is dropped.
+
 - **Stdin** is `/dev/null`, except for an interactive child (`docker.exec` with `stdin`),
   whose stdin is a pipe fed from stream 0.
+
 - **cwd** is `/`. Compose is the exception: it runs with the resolved project directory as
   its cwd (`fchdir` between fork and exec), with `--project-directory .` and `-f <name>`
   relative to it. Compose resolves both with Go's `os.Getwd`, which asks the kernel (`PWD`
@@ -1275,15 +1304,18 @@ Gaps the method ban cannot see are closed separately:
   bind sources are real host paths. A `/proc/self/fd/N` project directory or file would
   instead be recorded verbatim in the labels (breaking discovery, §10.1) and reach dockerd,
   where it names dockerd's own fd.
+
 - **Process group and termination.** Every child leads a new process group. On a timeout,
   an output cap, or the peer going away, the helper sends `SIGTERM` to the group, waits up
   to 10 s for the child, then sends `SIGKILL` to the group and reaps the child. After a
   child exits, its pipes are drained for at most 2 s; a group member still holding one is
   then killed. No run returns before its child is reaped.
+
 - **Run modes.** Capture (bounded stdout and stderr, under a timeout, 120 s by default);
   stream out (stdout on stream 1, stderr on stream 2, raw chunks as they arrive, optional
   timeout; with `RunOptions::stderr_lines`, stderr is instead sent line by line through a
   filter, lines cut at 8 KiB, as `compose.run` does for §11.10's redaction); interactive (stream out, plus stream 0 piped live to stdin, §4.3).
+
 - **Spawning is confined.** `Command::new`, `CommandExt::pre_exec` and
   `CommandExt::process_group` are on the crate's clippy ban list, allowed only in
   `exec/spawn.rs`; a unit test (`fsops::fixed::tests::processes_are_spawned_only_in_exec`)
@@ -1555,12 +1587,14 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
     one is left untouched.
   - Defaults for a new file: mode 0400, or 0600 for `*.env`; ids from `secrets/` (§7.3).
   - Edits are in place (§7.6).
+
 - **`secret.env_keys`** returns the key names an `*.env` secret assigns, in file order. Values
   never leave the helper. The file must parse whole under the env grammar: outside a
   multi-line quoted value, every line is blank, a `#` comment, or `[export ]KEY=value`.
   Any other line (a PEM boundary, an htpasswd entry, `KEY: value`) is `invalid_input`
   naming the line number, and no key list is returned — a partial list from a non-env file
   would be the file's lines renamed.
+
 - **`secret.env_set`** splices one key on the node. The key is an `EnvKey`, and the value is
   streamed in (at most 64 KiB) under the project lock.
   - The file is read, `locate_env_key` finds the slot, and `splice_env_value` produces the new
@@ -1575,6 +1609,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   - A create that loses the race on the file name is `conflict`, reason `exists`: unlike
     `secret.set`, this op never computes or discloses a hash.
   - Result: `{created, replaced, before, after}`.
+
 - **`secret.generate`** writes a value the helper draws: `bytes` (`SecretBytes`, 16..=64,
   default 32) random bytes from `getrandom`, as lowercase hex or unpadded base64url
   (`SecretAlphabet`), to the whole secret `name` or, with `key`, to that one key of the env
@@ -1584,6 +1619,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   the key, is `conflict`, reason `exists`, unless `replace`, in which case it is written in
   place (§7.6) or spliced as by `secret.env_set`. No hash is computed for the caller.
   Result: `{created, replaced, before, after}`.
+
 - **`secret.copy`** copies a value between two secrets of the node: `from` and `to` are
   each `{project, name, key?}` (the same pairing rule), of the same shape (both whole
   files, or both env keys; otherwise `schema`), and not the same secret. Both projects
@@ -1594,6 +1630,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refuses any other form (`invalid_input`, naming the key and line). A missing source
   file or key is `not_found`. The destination is written as by `secret.generate`. Result:
   `{created, replaced, before, after}`: stats only, never a value or a digest.
+
 - **`secret.list`** lists `<project dir>/secrets` directly (not its subdirectories): per
   entry its stat, a kind (`env` for a regular file whose name ends `.env`, `private_key`
   for any other regular file holding a PEM private-key block or named as a key file
@@ -1602,6 +1639,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   less one trailing line ending; for an env file each assignment's key and value length,
   `env::env_value_lens`). A tenant is confined to its projects. No content or digest
   leaves.
+
 - **`secret.delete`** removes the whole secret `name`, or with `key` that key's line of the
   env file `name`, under the project lock. The target is opened without following a link
   and must be a regular file with one link; under the lock its name must still be that
@@ -1609,6 +1647,7 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refusing a file the env grammar does not parse, a repeated key or a multi-line value
   (`invalid_input`), and a key the file does not set (`not_found`). The `pre-` snapshot is
   the controller's, in the same lock session. Result: `{before, after}`.
+
 - **`secret.scrub`** takes lines the controller read elsewhere (Loki history, which no
   helper op returns) and gives them back with every value of the node's secret set
   replaced by `<redacted>` (§8.2), so the values never leave the node. The set is chosen by
@@ -1916,6 +1955,7 @@ shape is a `locked` error's `holders`, for the key that was busy. It is exposed 
 
   The `op://` value is resolved **before** the session opens, and the CAS covers the gap. This
   keeps the lock from being held across a 1Password round trip.
+
 - **`homelab_file_attrs`** calls `file.attrs`, which takes EX `project` itself.
 
 ## 10. Docker and compose
@@ -1951,6 +1991,7 @@ verbatim.
     `data.reason: no_compose_file`, and the controller's bulk listing
     (`discover_on_node`) leaves it out. When two directories claim one project name and only
     one holds compose files, `compose.locate` resolves to that one;
+
   - **`.hlctrl.yaml` search:** a directory below a top-level directory is a project when it
     holds one of `COMPOSE_FILENAMES` (its `ProjectName` as above), and only inside what a
     `.hlctrl.yaml` search reaches. The file (`compose::hlctrl`) is read in every top-level
@@ -1988,6 +2029,7 @@ verbatim.
     tools, so it never holds a setting that widens what the helper may do (roots, allowed
     paths and floors stay in the policy, and a tenant's allowance in its grant), and what it exposes is judged by the same
     floors and bind checks;
+
   - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
     and `…project.working_dir` names a directory beneath a projects root, at any depth.
 
@@ -2018,9 +2060,11 @@ verbatim.
   any check names no project. The helper then uses **its own** directory fd and file list, never the label's
   strings. When `docker` is absent the enumeration is the probes alone; when `docker ps`
   fails, a name the probes do not find reports that failure rather than `not_found`.
+
 - **The project lock key** of a compose op is the name of the project's top-level directory
   (§9.2), the same key a path mutation under that directory takes. Projects nested below one
   top-level directory share it.
+
 - **Compose files.** When a container's `config_files` label lists files, all of them are
   used, in label order. Each must lie inside the project directory, end in `.yml` or
   `.yaml`, be a regular file reached without a symlink, and not be `.env`-named, as the controller's
@@ -2030,11 +2074,13 @@ verbatim.
   `compose.override.yml` (else `.yaml`) for a `compose.*` file, `docker-compose.override.yml`
   (else `.yaml`) for a `docker-compose.*` one. The override is a `-f` file like any other:
   pre-checked, and covered by the project-file floor.
+
 - **Containers.** A `ContainerRef` (`[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 128 bytes) is
   resolved against `docker ps -a --no-trunc` output: an exact container name first, then, for
   12 to 64 lowercase hex characters, a unique id prefix. A prefix matching several containers,
   or a name and a prefix naming different ones, is `conflict` (reason `ambiguous`). Docker
   receives only the full 64-hex ID found there.
+
 - **Services.** A `ServiceName` given to `compose.run` is resolved against the project's
   services with every profile enabled: `docker compose … config --profiles`, then
   `docker compose … --profile <p>… config --format json` with each profile it listed. An
@@ -2274,16 +2320,19 @@ a later Strict one.
 0. **Container refs.** A `volumes_from` entry `container:<name>` is `container_ref`: it
    gives the service every mount of a container outside the project, which nothing here
    can judge. No allowance field admits it.
+
 1. **Floor paths.** A path matching `docker_system` or `run_secrets` (§8;
    `proto::docker_ops::is_bind_floor` names the two) is `floor:<rule id>`. A path with a
    `.zfs` or `.snapshots` component has no bind rule of its own: a snapshot is read-only,
    so the source is judged like any other (the snapshot floor of the path guard, §8, still
    refuses the file ops' writes there).
+
 2. **The project directory** (§8). A `volume_bind`, `volume_driver_opts`,
    `volume_existing` or `device` equal to the project directory or an ancestor of it is
    `floor:project_dir`; a **writable** one equal to a `-f` file or the project's `.env` is
    `floor:project_file`. A read-only mount of one cannot change the next render, and is
    the project's own.
+
 3. **Secrets and other projects** (§8). Under each `projects: true` root, for every kind:
    - a path inside a `secrets` directory (any case) at any depth below `<root>/<dir>`, for
      any `<dir>`, is in scope for
@@ -2317,9 +2366,11 @@ a later Strict one.
    File names are not judged: a bound directory holding `acme.json` or `*.key` is decided by
    the rules below, as is a path beneath another project's directory and outside its
    `secrets/`.
+
 4. **Build context of the project directory.** A `build_context` or `additional_context`
    equal to the project directory is `floor:secret_dir` when the project has a `secrets`
    entry. `.dockerignore` is not consulted. No allowance field admits it.
+
 5. **Compose-read files.** An `include` or `extends` path not strictly inside the project
    directory is `outside_project` (no allowance field admits it): the helper reads those
    files to find what they name, and reads only beneath the project directory. An
@@ -2327,6 +2378,7 @@ a later Strict one.
    `env_file`, `include_env_file`, `label_file`, `include`, `extends`, `compose_file` or
    `dotenv` reached through any symlink is `symlink`; an existing `compose_file` or
    `dotenv` that is not a regular file is `not_regular_file`.
+
 6. **Scope.** In scope:
    `project_local`, strictly beneath the project directory (a kind other than the mount
    kinds may also be the directory itself).
@@ -2336,6 +2388,7 @@ a later Strict one.
    is the item `socket_proxy` with its tier, elevated at either tier:
    `socket_proxy_not_allowed` for `read`, `socket_proxy_write_not_allowed` for `write`.
    Any other path is `not_allowed`.
+
 7. **Tenant allowance.** For a tenant the decider admits an out-of-scope path by the
    allowance:
    - `binds`: an entry `{source, mode}` covers the source and everything beneath it, as
@@ -2356,6 +2409,7 @@ a later Strict one.
    `outside_project`. A writable `floor:project_file` and
    `writable_contains_compose_file` are lifted by nothing: the wide trail carries the
    compose-file half of rule 8 too.
+
 8. **Across paths.** A path rules 0 to 7 admit is still refused (to a tenant) when it is a
    writable mount (`volume_bind`, `volume_driver_opts`, `volume_existing` without `:ro`)
    whose lexical or real path is or contains a file compose reads (a `-f` file, `.env`,
@@ -3049,14 +3103,14 @@ editing node policy or using ssh to the node: sign a commit that touches
 `nodes/<host>/` with a key listed in the node's `allowed_signers`, or redeploy
 `allowed_signers` through the Ansible role (`hlctrl_priv_policy_signers`) or the NixOS
 module (`policySigners`). The reasoning and the alternatives are in
-[`signed-node-policy.md`](signed-node-policy.md).
+[`signed-node-policy.md`](decisions/signed-node-policy.md).
 
 `helper.update` and `helper.update_status` serve the helper's own binary. Both are registered
 in the policy-dependent runtime, so a broken policy makes them unavailable like any other op.
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the registry, package, file name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
+| `helper.update` | `{version}`: a `HelperVersion`, strict numeric `X.Y.Z` (three decimal components of 1 to 9 digits, no leading zero, no pre-release or build suffix; anything else is `schema`). Nothing else comes from the request: the releases URL, asset name, key and binary path are the node's | `{platform, action, from, to}`: `platform` is `debian` or `nixos`; `action` is `installed` (Debian: verified and swapped), `started` (NixOS: the upgrade unit was started) or `unchanged`; `from` is the serving helper's version, `to` the requested one. `before`/`after` (§7.8) do not apply | Debian: a non-blocking exclusive `flock` on the binary's directory (`locked`, reason `helper_update`, when another update holds it). No `LockKey` | - | `PrivClient::update` (`crates/hlctrl-core/src/priv_client.rs`), through `update_node` (`crates/hlctrl-core/src/helper_update.rs`) for `hlctrl privileges --update`, `homelab_helper_update`, and the server's startup reconcile (§4.6) | see below | Mutating. Refused, with the installed binary untouched: no `update` section (`unavailable`, feature `update`, reason `not_configured`); a request older than the serving helper (`validation_failed`, reason `downgrade`, with `installed` and `requested`); on Debian a host that is not `x86_64` (`unavailable`, feature `update`, `arch`). A request equal to the serving helper's version is `unchanged` and does nothing (checked before the platform) |
 | `helper.update_status` | none | `{platform, state, installed_version, detail}`: `state` is `idle`, `running` or `failed`; `installed_version` is the serving helper's; `detail` is `null` on Debian and, on NixOS, the unit's `ActiveState`, `SubState` and `Result` | - | - | `PrivClient::update_status`, through `helper_status` (`crates/hlctrl-core/src/node_ops.rs`) for `homelab_helper_status` and the poll of a started update | Debian: none, the state is always `idle`. NixOS: `systemctl show nixos-upgrade.service` for `ActiveState`, `SubState` and `Result` | Read-only. Works without an `update` section |
 
 **`helper.update` on Debian** (`install`, `crates/hlctrl-priv/src/ops/update.rs`), in order:
@@ -3069,23 +3123,36 @@ in the policy-dependent runtime, so a broken policy makes them unavailable like 
 2. The directory `flock` above is taken.
 3. `<binary>.new` and `<binary>.new.sig` are created in that directory with `O_EXCL` (modes
    0700 and 0600; a leftover of an interrupted update is removed first, under the lock) and
-   `curl` fills them from `{registry_url}/hlctrl-priv/{version}/hlctrl-priv-x86_64-unknown-linux-musl`
-   and the same URL plus `.sig`. The request is `https` only (`--proto =https`); a redirect
-   is not followed (`--max-redirs 0`); curl runs with `--fail`, so an HTTP error status, a
-   redirect or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
+   `curl` fills them from the release asset
+   `{releases_url}/v{version}/hlctrl-priv-x86_64-unknown-linux-musl` and the same URL plus
+   `.sig` (`release_url`). Every curl run is `https` only (`--proto =https`), follows no
+   redirect itself (`--max-redirs 0`, no `--location`), expands no URL pattern
+   (`--globoff`), and writes the status and any redirect target to stdout
+   (`--write-out '%{http_code} %{redirect_url}'`). curl runs with `--fail`, so an HTTP error
+   status or a transfer over the cap (64 MiB for the binary, 1 KiB for the signature,
    `--max-filesize`) makes curl exit non-zero, which is the failed-child exec error (§4.5)
    carrying curl's status and stderr. curl's own cap applies only when it knows the size
    up front, so the child also runs with `RLIMIT_FSIZE` set to the same cap (`Cmd::file_size_limit`,
    set between fork and exec, core dumps off): a write past it ends curl with `SIGXFSZ`, the same
-   failed-child error, whatever the curl version or the response framing; a successful curl whose status is not 200 is
-   `command_failed`, reason `download`, with `target` and `http_status`. A staged file that
+   failed-child error, whatever the curl version or the response framing. A status of 200 is
+   the file. A redirect status (301, 302, 303, 307, 308) is followed once, by the helper, only
+   when `releases_url`'s host is exactly `github.com` (`redirect_hosts`): GitHub answers every
+   release asset download with a redirect to its storage host. The target must be at most
+   4096 bytes, `https://` followed by exactly `release-assets.githubusercontent.com` or
+   `objects.githubusercontent.com` (`GITHUB_ASSET_HOSTS`) and then `/`, so no userinfo, port or
+   other host, and only `[A-Za-z0-9-._~/?&=%+,;:]` after it (`check_redirect`); otherwise the
+   update is `denied`, rule `update_redirect`, with `target` the release URL. The accepted
+   target is fetched by a second curl run with the same flags and without the token, and must
+   answer 200 itself. Any other status, from either run, is `command_failed`, reason
+   `download`, with `target` and `http_status`. A staged file that
    is over the cap when read back is `limit_exceeded`. The connection times out after 30 s
    and the transfer after 600 s;
    `--disable` stops curl reading a `.curlrc`. When `/root/.config/hlctrl/registry-token`
    exists it must be a root-owned file with no group or other permission bit holding one
    token (`denied`, rule `registry_token`, or `validation_failed`, reason `registry_token`,
-   otherwise); curl receives it as `Authorization: Bearer <token>` in a config file on a pipe, never in argv. Without the file
-   the download is anonymous.
+   otherwise); curl receives it as `Authorization: Bearer <token>` in a config file on a pipe,
+   never in argv, and only on the request to `releases_url`, never on the redirected one.
+   Without the file the download is anonymous, which is all a public GitHub release needs.
 4. The signature file must be exactly 64 bytes, the raw Ed25519 (RFC 8032, PureEdDSA)
    signature over the exact downloaded bytes, under `update.public_key` (`validation_failed`,
    reason `signature`, with `target` the URL). Nothing downloaded runs before this passes.
@@ -3116,7 +3183,10 @@ pins signing keys in `/etc/hlctrl/allowed_signers` (§11.2, **Signed node policy
 change reaches the node only when a pinned key signed it, so the `update.public_key` is then
 as pinned as that file and the admin's signing key. The signature
 check proves the binary came from the holder of the signing key; it does not authenticate the
-registry. The release workflow signs with the private half (§13.3).
+release server or the redirect target. The release workflow signs with the private half and
+publishes the public half beside the binary as `hlctrl-priv-release-key.pub` (§13.3); a node
+pins it out of band, since a key fetched from the same place as the binary cannot vouch for
+it.
 
 **Programs and children.** `curl` (Debian: `/usr/bin/curl`, `/bin/curl`; NixOS:
 `/run/current-system/sw/bin/curl`), `systemctl` (Debian: `/usr/bin/systemctl`,
@@ -3206,11 +3276,11 @@ there.
 | `zfs.diff` | `dataset`; `from`, `to: SnapshotName` (both of `dataset`, distinct); `limit?` (1..=10000, default 1000) | `{entries: [{change: modified\|added\|removed\|renamed, kind: file\|dir\|symlink\|block\|char\|fifo\|socket\|door\|port\|unknown, path, new_path?, link_delta?}], truncated, hidden}` | - | - | `ZfsManager::dataset_diff` (`crates/hlctrl-core/src/fs/dataset_diff.rs`), via `homelab_dataset_diff` (`crates/hlctrl-mcp/src/main.rs`) and `dataset-diff` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$ZFS list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- <ds>`, then `$ZFS diff -H -F -- <from> <to>` | Read. Both snapshots must be listed for `dataset` (`not_found`) with `from` older by `createtxg` (`invalid_input`). `to` is always a snapshot: no argv diffs the live filesystem (libzfs may take a temporary snapshot for that; unverified, and a read op creates none). Each row's paths (octal escapes `\NNNN` decoded) must be UTF-8, valid, at or beneath a root and readable by the path policy outside every floor (`check_abs`, `Read`, and not write-only); otherwise the row is dropped and counted in `hidden`. stdout is read a line at a time (`Cmd::capture_lines`); past `limit` kept entries, 8 MiB of paths or 100 000 hidden rows (`DIFF_HIDDEN_MAX`) the child is killed and reaped and `truncated` is set; `hidden` then counts only the rows read before the stop. A row of any other shape fails the call (`unexpected_output`). Never recursive |
 | `zfs.get` | `dataset`; `props: [PropName]` (1..=16, no repeats), where `PropName` is a read-allow-listed native prop (`zfs_ops::ReadProp`) or a `UserProp` (`ns:name`, `[a-z0-9_.:-]`, at most 256 bytes) | `{prop: {value, source}}` | - | - | `get_properties` (`crates/hlctrl-core/src/fs/zfs_extras.rs`), via each listed dataset's `sharenfs` (`sharenfs_of`, `crates/hlctrl-core/src/fs/report.rs`, for `homelab_dataset_list` and `hlctrl storage`) | `$ZFS get -Hp -o property,value,source -- <csv> <ds>` | Read. Exactly the requested props must come back, once each |
 | `zfs.resolve_path` | `path: PathRef` | `{dataset?, snapshot?, mountpoint?}`, all absent off ZFS | - | - | `resolve_volume_for_path` (`crates/hlctrl-core/src/fs/zfs_extras.rs`), via `capture` (`crates/hlctrl-core/src/files/snapshot.rs`) | native: `fstat(fd).st_dev` matched against the zfs sources in `/proc/self/mountinfo` | Exact match by device. The path policy applies as for `path.stat`, judged as the role, so a tenant's path through `.zfs/snapshot` is `denied` by the floor (`snapshot_dir`) and an admin's path where no `fs.allow_paths` entry reaches resolves; a path that is on a snapshot's mount another way (a source `<ds>@<s>`, e.g. a bind of a snapshot directory) answers `{dataset: <ds>, snapshot: "<ds>@<s>", mountpoint}` with that mount's mount point. A device the table names as two datasets is `internal` |
-| `zfs.snapshot` | `dataset`; `slug: PreOpSlug`; `hold?: HoldTag`; `ttl?: SnapshotTtl` | `{snapshot}`, named `<ds>@pre-<slug>-<UTC YYYYmmddTHHMMSS>` | SH `D`+anc | - | `capture` and `capture_pre_write` (`crates/hlctrl-core/src/files/snapshot.rs`), with the slug validated by `PreOpSlug` (`crates/hlctrl-core/src/fs/preop.rs`); `ZfsManager::create_snapshot` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_snapshot_create` (`crates/hlctrl-mcp/src/main.rs`) and `snapshot-create` (`crates/hlctrl-cli/src/node_cmds.rs`) | without `ttl`, `$ZFS get -Hp -o property,value,source -- dredge:ttl <ds>`; `$ZFS snapshot [-o dredge:ttl=<ttl>] -- <ds>@<name>`; with `hold`, then `$ZFS hold -- <tag> <ds>@<name>` | The helper composes the name. With `ttl` (`SnapshotTtl`, the grammar of `snapshots.pre_ttl`, §5.2; any other value, `never` included, is `schema` before anything runs) it is always stamped (`-o dredge:ttl=<ttl>`), whatever the dataset sets or inherits, and the dataset's property is not read. Without `ttl`: when the dataset sets or inherits `dredge:ttl` (its source is anything but `-`), no `-o` is passed and the snapshot inherits the dataset's: the operator's override. Otherwise `<ttl>` is the policy's `snapshots.pre_ttl` (default `14d`, §5.2), stamped on the snapshot; a `zfs get` that fails or answers in an unknown shape stamps too and never fails the op. That stamp expires the snapshot only if `fs-dredge` reads the per-snapshot property: `fs-dredge`'s contract, not verified here. The file tools' pre-write snapshots send no `ttl`; `homelab_snapshot_create` / `hlctrl snapshot-create` send the caller's when given. The reserved-namespace refusal of `zfs.set`/`zfs.inherit`/`zfs.create` is unaffected: `zfs.snapshot` writes `dredge:ttl` only on the snapshot it creates, never on a dataset. A held snapshot is not reaped by `fs-dredge`, whatever its TTL. Never `-r`. The dataset must be allowed (`Snapshot`). An existing name is `conflict` (`exists`). A hold that fails after the snapshot was taken answers the hold's own error, its message saying the snapshot was created but is not held, with `data.snapshot` and `data.unheld: true`; the snapshot is left in place |
+| `zfs.snapshot` | `dataset`; `slug: PreOpSlug`; `hold?: HoldTag`; `ttl?: SnapshotTtl` | `{snapshot}`, named `<ds>@pre-<slug>-<UTC YYYYmmddTHHMMSS>` | SH `D`+anc | - | `capture` and `capture_pre_write` (`crates/hlctrl-core/src/files/snapshot.rs`), with the slug validated by `PreOpSlug` (`crates/hlctrl-core/src/fs/preop.rs`); `ZfsManager::create_snapshot` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_snapshot_create` (`crates/hlctrl-mcp/src/main.rs`) and `snapshot-create` (`crates/hlctrl-cli/src/node_cmds.rs`) | without `ttl`, `$ZFS get -Hp -o property,value,source -- <ttl_property> <ds>`; `$ZFS snapshot [-o <ttl_property>=<ttl>] -- <ds>@<name>`; with `hold`, then `$ZFS hold -- <tag> <ds>@<name>` | The helper composes the name. With `ttl` (`SnapshotTtl`, the grammar of `snapshots.pre_ttl`, §5.2; any other value, `never` included, is `schema` before anything runs) it is always stamped (`-o <ttl_property>=<ttl>`, the policy's `snapshots.ttl_property`), whatever the dataset sets or inherits, and the dataset's property is not read. Without `ttl`: when the dataset sets or inherits the TTL property (its source is anything but `-`), no `-o` is passed and the snapshot inherits the dataset's: the operator's override. Otherwise `<ttl>` is the policy's `snapshots.pre_ttl` (default `14d`, §5.2), stamped on the snapshot; a `zfs get` that fails or answers in an unknown shape stamps too and never fails the op. That stamp expires the snapshot only if the node's snapshot reaper reads the per-snapshot property: the reaper's contract, not verified here. The file tools' pre-write snapshots send no `ttl`; `homelab_snapshot_create` / `hlctrl snapshot-create` send the caller's when given. The reserved-namespace refusal of `zfs.set`/`zfs.inherit`/`zfs.create` is unaffected: `zfs.snapshot` writes the TTL property only on the snapshot it creates, never on a dataset. A held snapshot is not reaped, whatever its TTL. Never `-r`. The dataset must be allowed (`Snapshot`). An existing name is `conflict` (`exists`). A hold that fails after the snapshot was taken answers the hold's own error, its message saying the snapshot was created but is not held, with `data.snapshot` and `data.unheld: true`; the snapshot is left in place |
 | `zfs.hold` | `snapshot: SnapshotName` (any snapshot); `tag: HoldTag` | `{}` | SH `D(snapshot's dataset)`+anc | - | `ZfsManager::hold_snapshot` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_snapshot_create` with `snapshot` (`crates/hlctrl-mcp/src/main.rs`) and `snapshot-create --snapshot` (`crates/hlctrl-cli/src/node_cmds.rs`) | `$ZFS holds -H -- <snap>`, then `$ZFS hold -- <tag> <snap>` | The dataset must be allowed (`Snapshot`). A missing snapshot is `not_found`; a tag the snapshot already carries is `conflict` (`already_held`, `data.snapshot`, `data.tag`), from the `zfs holds` read or from `zfs hold`'s own "tag already exists on this dataset". Never `-r` |
-| `zfs.create` | `dataset` (its parent must exist and be a filesystem; depth ≥ 2; allowed; not on the floor); `mountpoint?`: absolute, normalized, no `,` `=` or control character, strictly beneath a root and allowed by `fs.allow_paths` (default: inherited); `owner?`, `group?`, `mode?`; `props: {name: value}` (at most 16), where the names are `compression`, `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `reservation`, `refreservation`, `xattr`, `acltype`, `sharenfs` or a `UserProp`; an admin may also name `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache`, `volsize` and a `dredge:` user property (a tenant is refused those: `schema` for a native one, `denied` rule `reserved_property` for a `dredge:` one); `mountpoint` is never a prop (it is the `mountpoint` param); each value is validated per prop and per caller (`SetProp::check_value_for`) | `{dataset, mountpoint?, after: Stat\|null, warnings?: ["not_shared"]}` | EX P (the mountpoint's project, if any), EX `D`+anc; re-checked (§9.3) | - | `ZfsManager::create_dataset` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_create` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS get -Hp -o property,value,source -- type,mountpoint <parent>`; `$ZFS list -Hp -t filesystem,volume -d 0 -o name -- <ds>`; `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`; `$ZFS mount -- <ds>` only after `… but not mounted`, then `fchown` and `fchmod` on the mountpoint root (opened per §6.1) using the §7.3 directory defaults, with the mountpoint's parent directory as parent | Never `-p`. See below for the mountpoint checks and the exit-1 outcomes. On any failure after this call created the dataset, the helper runs `$ZFS destroy -- <ds>` (never `-r`) and reports the error (`data.undo = "failed"` when that fails too) |
-| `zfs.set` | `dataset`; `prop`: one of the `zfs.create` prop names; `value` (validated per prop) | `{prop, before: {value, source}, after: {value, source}}` | EX `D`+anc | - | `ZfsManager::set_property` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_set` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS set -- <k>=<v> <ds>`, between two `zfs get`s of the prop | `SetProp` names the settable properties (`encryption` is not representable). `mountpoint`, `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize` (`SetNative::admin_only`) are an admin's alone; a tenant naming one gets `schema`. A `mountpoint` value is `none`, `legacy` or a normalized absolute path, and a path is planned like `zfs.create`'s mountpoint (strictly beneath a policy root, an empty directory, EX on the project it lies in); a property that changes what is mounted where (`changes_mount`: `mountpoint`, `canmount`, `readonly`, `sharenfs`) is refused (`helper_integrity`) on a tree mounted at the helper's own files. A `sharenfs` value for a **tenant** is `off` or comma-separated options from a closed grammar (`check_sharenfs`, `crates/hlctrl-priv/src/proto/zfs_ops.rs`: at least one `ro=`/`rw=` with `:`-separated host names or IPv4 addresses or `/1`..`/32` networks, optionally `@`-prefixed, plus listed flags, `sec=`, `anonuid=`, `anongid=`), at most 1024 bytes; `on`, bare `ro`/`rw`, options with no client list and a `/0` network (each an export to every host), a wildcard, space or other character are refused. An **admin's** `sharenfs` takes the wider `check_sharenfs_admin`: also `on`, bare `ro`/`rw`, a `/0` network, host-name wildcards (`*`, `?`) and IPv6 addresses, from the same closed option set and no space or quote. The `dredge:` namespace is reserved for a tenant: `fs-dredge` reaps `pre-` snapshots per `dredge:ttl`, so a short TTL would destroy every recovery point without `zfs.destroy_snapshot`'s approval; a tenant's `dredge:*` prop is `denied` (rule `reserved_property`, `data.prop`) before any key is taken. An admin may set and inherit them, and a `dredge:ttl` value must be a `SnapshotTtl`. A user-prop value is at most 8191 bytes, with no control character and no leading `-` |
-| `zfs.inherit` | `dataset`; `prop` (as `zfs.set`) | `{prop, before, after}` (as `zfs.set`) | EX `D`+anc | - | `ZfsManager::inherit_property` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_set` with `inherit: true` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS inherit -- <k> <ds>` | Never `-r`. A `dredge:*` prop is `denied` (`reserved_property`), as for `zfs.set` |
+| `zfs.create` | `dataset` (its parent must exist and be a filesystem; depth ≥ 2; allowed; not on the floor); `mountpoint?`: absolute, normalized, no `,` `=` or control character, strictly beneath a root and allowed by `fs.allow_paths` (default: inherited); `owner?`, `group?`, `mode?`; `props: {name: value}` (at most 16), where the names are `compression`, `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `reservation`, `refreservation`, `xattr`, `acltype`, `sharenfs` or a `UserProp`; an admin may also name `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache`, `volsize` and a user property in the reserved retention namespace (a tenant is refused those: `schema` for a native one, `denied` rule `reserved_property` for a reserved one); `mountpoint` is never a prop (it is the `mountpoint` param); each value is validated per prop and per caller (`SetProp::check_value_for`) | `{dataset, mountpoint?, after: Stat\|null, warnings?: ["not_shared"]}` | EX P (the mountpoint's project, if any), EX `D`+anc; re-checked (§9.3) | - | `ZfsManager::create_dataset` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_create` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS get -Hp -o property,value,source -- type,mountpoint <parent>`; `$ZFS list -Hp -t filesystem,volume -d 0 -o name -- <ds>`; `$ZFS create [-o <k>=<v>]… [-o mountpoint=<mp>] -- <ds>`; `$ZFS mount -- <ds>` only after `… but not mounted`, then `fchown` and `fchmod` on the mountpoint root (opened per §6.1) using the §7.3 directory defaults, with the mountpoint's parent directory as parent | Never `-p`. See below for the mountpoint checks and the exit-1 outcomes. On any failure after this call created the dataset, the helper runs `$ZFS destroy -- <ds>` (never `-r`) and reports the error (`data.undo = "failed"` when that fails too) |
+| `zfs.set` | `dataset`; `prop`: one of the `zfs.create` prop names; `value` (validated per prop) | `{prop, before: {value, source}, after: {value, source}}` | EX `D`+anc | - | `ZfsManager::set_property` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_set` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS set -- <k>=<v> <ds>`, between two `zfs get`s of the prop | `SetProp` names the settable properties (`encryption` is not representable). `mountpoint`, `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize` (`SetNative::admin_only`) are an admin's alone; a tenant naming one gets `schema`. A `mountpoint` value is `none`, `legacy` or a normalized absolute path, and a path is planned like `zfs.create`'s mountpoint (strictly beneath a policy root, an empty directory, EX on the project it lies in); a property that changes what is mounted where (`changes_mount`: `mountpoint`, `canmount`, `readonly`, `sharenfs`) is refused (`helper_integrity`) on a tree mounted at the helper's own files. A `sharenfs` value for a **tenant** is `off` or comma-separated options from a closed grammar (`check_sharenfs`, `crates/hlctrl-priv/src/proto/zfs_ops.rs`: at least one `ro=`/`rw=` with `:`-separated host names or IPv4 addresses or `/1`..`/32` networks, optionally `@`-prefixed, plus listed flags, `sec=`, `anonuid=`, `anongid=`), at most 1024 bytes; `on`, bare `ro`/`rw`, options with no client list and a `/0` network (each an export to every host), a wildcard, space or other character are refused. An **admin's** `sharenfs` takes the wider `check_sharenfs_admin`: also `on`, bare `ro`/`rw`, a `/0` network, host-name wildcards (`*`, `?`) and IPv6 addresses, from the same closed option set and no space or quote. The namespace of the policy's `snapshots.ttl_property` (`dredge:` by default) is reserved for a tenant: the node's snapshot reaper destroys `pre-` snapshots per that property, so a short TTL would destroy every recovery point without `zfs.destroy_snapshot`'s approval; a tenant's prop in it is `denied` (rule `reserved_property`, `data.prop`) before any key is taken. An admin may set and inherit them, and a value of the TTL property itself must be a `SnapshotTtl`. A user-prop value is at most 8191 bytes, with no control character and no leading `-` |
+| `zfs.inherit` | `dataset`; `prop` (as `zfs.set`) | `{prop, before, after}` (as `zfs.set`) | EX `D`+anc | - | `ZfsManager::inherit_property` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_set` with `inherit: true` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS inherit -- <k> <ds>` | Never `-r`. A prop in the reserved retention namespace is `denied` (`reserved_property`), as for `zfs.set` |
 | `zfs.share` | `dataset` | `{sharenfs}` | EX `D`+anc | - | `ZfsManager::share_dataset` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_share` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS share -- <ds>` | Uses the existing `sharenfs` (set it with `zfs.set`). `sharenfs=off` → `conflict` (`sharenfs_off`) |
 | `zfs.rollback` | `snapshot: SnapshotName` (`pre-*` only for a tenant; an admin may name any); `destroy_later: [SnapshotName]` (default empty; snapshots of the same dataset, no repeats) | `{rolled_back_to, destroyed: [SnapshotName]}` | EX P(projects on `D`), EX `D`+anc (§9.3) | - | `ZfsManager::rollback_to` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_dataset_rollback` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS list -Hp -t snapshot … -d 1 -- <ds>`; with later snapshots, `$ZFS list -Hp -t bookmark -o name,createtxg -d 1 -- <ds>`; `$ZFS rollback [-r] -- <snap>` | `destroy_later` must equal **exactly** the set of snapshots of `D` with a greater `createtxg` than the target (`conflict`, `later_snapshots`, with `data.later`), and for a tenant all of them must be `pre-*` (`later_not_pre`; an admin's may be any); none may have holds (`held`) or clones (`cloned`). `-r` is emitted only when that set is non-empty, and then only when no bookmark of `D` is newer than the target (`later_bookmarks`): `rollback -r` destroys newer bookmarks too, and a `SnapshotName` cannot list one. Never `-R` or `-f` |
 | `zfs.destroy_snapshot` | `snapshot: SnapshotName` (`pre-*` only for a tenant; an admin may name any) | `{}` | EX `D`+anc | - | `ZfsManager::destroy_snapshot` (`crates/hlctrl-core/src/fs/zfs_mutate.rs`), via `homelab_snapshot_destroy` (`crates/hlctrl-mcp/src/main.rs`) | `$ZFS list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -- <snap>`, then `$ZFS destroy -- <ds>@<snap>` | Pre-checks `userrefs == 0` (`conflict`, `held`) and no clones (`cloned`). Never `-r`, `-R` or `-d`. The `%` range and `,` list syntax cannot be expressed (`SnapshotName`) |
@@ -3526,20 +3596,24 @@ a node.
      `file.attrs`, and only those that differ from the file's current ones; an edit never
      changes ownership through `file.write`.
    - On a redacted file, a `stale_read` reports `actual: "changed"`, never a hash.
+
 2. **Secret set** follows the same pattern (§9.6). `secret.set`'s `stale_read.actual` is used
    only by the controller's one CAS retry and reaches the caller as `"withheld"`.
+
 3. **Remove or rename** uses the edit sequence with `file.remove` or `file.rename` in place of
    the write. A rename onto a name a write validates — one of the project's compose files, a
    compose file name, or an env file name (`.env`, `.env.*`, `*.env`) — is refused by the
    controller before the session (`denied`, `rule: validated_name`): its content would skip
    `compose.config` and the format check. A rename of one of the project's compose files away
    proceeds and is reported (`warnings: [{warning: compose_file_removed, file}]`).
+
 4. **Compose op:** one `compose.run` per target. The op takes `P` itself, and the scheduler's
    concurrency limits are unchanged. Because the lock is taken inside the op, the
    scheduler emits a target's `Started` before it can learn the project is locked; a
    `locked` answer then completes the target as lock-busy. Any other failure before compose
    produced an exit status is the target's lock-failure outcome (MCP
    `lock_acquire_failed`).
+
 5. **Dataset destroy** (`ZfsManager::destroy_dataset`, `crates/hlctrl-core/src/fs/destroy.rs`):
    1. `lock.session` on exactly the keys `zfs.destroy_keys{dataset: root}` returns (P EX for
       the projects on the subtree; D(root) and each descendant EX; ancestors SH).
@@ -3669,11 +3743,12 @@ a request names which, never a path.
 
 ### 12.1 Crate layout
 
-- **`crates/hlctrl-priv`** is a workspace member with `publish = ["gitea"]`, a lib and a bin.
+- **`crates/hlctrl-priv`** is a workspace member with `publish = false`, a lib and a bin.
   - Default features off: the lib holds `proto` (the JSON-RPC types, the op enum with a typed
     params and result struct per op, `HelperError` and its kinds, stream framing), and the
     dependency-light primitives both sides need.
   - Feature `server` (on for the bin): the server loop, policy, resolver, ops.
+
 - **Shared primitives** live in the lib so that each has exactly one definition:
   - `line`, `DatasetName` and the other `fs::path` newtypes;
   - the guard pattern grammar;
@@ -3682,8 +3757,10 @@ a request names which, never a path.
   `hlctrl-core` re-exports each one at its path (`hlctrl_core::line`,
   `hlctrl_core::fs::path`, …), so `use` paths and the AGENTS.md rule
   (`hlctrl_core::line`) hold.
+
 - **`hlctrl-core`** depends on `hlctrl-priv` with `default-features = false`. `hlctrl-priv`
   never depends on `hlctrl-core`.
+
 - **Images.** The Dockerfiles' explicit `COPY` lists include `crates/hlctrl-priv`.
 
 ### 12.2 The client: `hlctrl_core::priv_client`
@@ -3748,7 +3825,7 @@ a request names which, never a path.
 
 ### 12.3 Tool and CLI surfaces
 
-MCP tool names and shapes are specified in [TOOLS.md](../TOOLS.md). The ops they expose:
+MCP tool names and shapes are specified in [TOOLS.md](TOOLS.md). The ops they expose:
 
 - `secret.env_keys` and `secret.env_set` (the key path of `homelab_secret_set`);
 - `file.remove`, `dir.remove`, `dir.remove_tree`, `file.rename`;
@@ -3759,7 +3836,7 @@ MCP tool names and shapes are specified in [TOOLS.md](../TOOLS.md). The ops they
 
 The CLI has the matching subcommands, plus `hlctrl lock-status`.
 The approval tiers for the mutating tools are set per
-[operation-safety-architecture.md](../operation-safety-architecture.md) §6.
+[operation-safety-architecture.md](operation-safety-architecture.md) §6.
 
 ### 12.4 `hlctrl privileges --check`
 
@@ -3823,9 +3900,9 @@ affect it.
 **Rust version.** No packaging file names a Rust version. The toolchain comes only from
 `channel` in `rust-toolchain.toml`:
 
-- CI reads it with `.gitea/scripts/rust-version.sh`;
+- CI reads it with `.github/scripts/rust-version.sh`;
 - Nix reads `rust-toolchain.toml` directly;
-- `.gitea/scripts/check-rust-pins.sh` covers every file.
+- `.github/scripts/check-rust-pin.sh` covers every file.
 
 ### 13.1 `flake.nix` (repository root)
 
@@ -3869,8 +3946,9 @@ The module also creates:
 |---|---|---|
 | `hlctrl_priv_version` | (required) | `X.Y.Z` |
 | `hlctrl_priv_sha256` | (required) | Checksum of the binary |
-| `hlctrl_priv_url` | `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | |
-| `hlctrl_priv_registry_token` | unset | Optional token for the role's own download (sent as `Authorization: token <value>`); the helper's `helper.update` reads its own token from `/root/.config/hlctrl/registry-token`, which the role does not place |
+| `hlctrl_priv_releases_url` | `https://github.com/St0nefish/mcp-homelab-ctrl/releases/download` | The GitHub releases download base |
+| `hlctrl_priv_url` | `{{ hlctrl_priv_releases_url }}/v{{ hlctrl_priv_version }}/hlctrl-priv-x86_64-unknown-linux-musl` | `https` only; the signature is this URL plus `.sig`. The download sends no credentials |
+| `hlctrl_priv_registry_token` | unset | Root's container registry token (with `hlctrl_deploy_registry_host` and `_user`, written into root's docker config); never sent with the binary download. The helper's `helper.update` reads its own download token from `/root/.config/hlctrl/registry-token`, which the role does not place |
 | `hlctrl_priv_uid` | (required) | |
 | `hlctrl_priv_authorized_keys` | `[]` | Each installed as `restrict,from="<hlctrl_priv_allowed_sources>" <key>` |
 | `hlctrl_priv_allowed_sources` | (required) | Non-empty list of addresses and CIDR ranges the controller connects from (§3.1); the role fails without it |
@@ -3929,46 +4007,51 @@ config clone, so an `update:` block (§5.2) in it reaches the node unchanged; th
 variable for it and does not place `/root/.config/hlctrl/registry-token`.
 `packaging/ansible/update-binary.{sh,yml}` is the way to update a helper that lacks
 `helper.update` and the break-glass path when `helper.update` cannot run (a node whose
-policy has no `update:` block, a registry the node cannot reach); it replaces the binary the
-same way (`.new`, `--version` and `check-policy`, `.prev`, rename) but checks the SHA-256 of
-the release's `.sha256` file and not the signature.
+policy has no `update:` block, a release server the node cannot reach); it replaces the binary
+the same way (`.new`, signature under the pinned key, `--version` and `check-policy`, `.prev`,
+rename) and also checks the SHA-256 of the release's `.sha256` file.
 
 ### 13.3 CI
 
-- **`dev.yaml`** builds `cargo build --release -p hlctrl-priv --target
-  x86_64-unknown-linux-musl`, using the toolchain from `rust-version.sh` plus the musl
-  target. It is path-filtered like the other jobs. Its smoke test:
-  - `file` reports the binary as statically linked, and `ldd` reports it as not a dynamic
-    executable;
-  - `hlctrl-priv --version` prints the workspace version;
-  - `hlctrl-priv check-policy <fixture>` validates the repo's example policy.
-- **`release.yml`** (`release: published`; it never builds). Its `binaries` job fetches the
-  `hlctrl-priv` the VM suite tested for the released tree (`fetch-tested-priv.sh`), signs it
-  (`.gitea/scripts/sign-priv-binary.sh`) and uploads these files with
-  `PACKAGE_REGISTRY_TOKEN` (`publish-priv-binary.sh`):
+- **The slow tier** (`checks.yml`, job `vm`, run for an armed PR on its merge onto master).
+  It builds `hlctrl-priv` from a fresh cargo home and target directory
+  (`.github/scripts/build-priv-binary.sh`), installs that binary in a fresh VM guest and runs
+  the VM suites against it (§14.4), and keeps the binary as a workflow artifact named by the
+  tree it was built from.
+
+- **`release.yml`** (`release: published`). Its `binaries` job builds nothing: it downloads
+  the artifact the VM suites tested for the tree of the image being promoted (it fails when
+  none is left), signs those bytes (`.github/scripts/sign-priv-binary.sh`) and uploads these
+  assets to the GitHub release (`gh release upload --clobber`), so each is served at
+  `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`:
   - `hlctrl-priv-x86_64-unknown-linux-musl`;
   - `hlctrl-priv-x86_64-unknown-linux-musl.sha256`;
   - `hlctrl-priv-x86_64-unknown-linux-musl.sig`, the raw 64-byte Ed25519 (PureEdDSA,
     RFC 8032) signature over the exact bytes of the binary, made with
-    `openssl pkeyutl -sign -rawin` (OpenSSL 3).
+    `openssl pkeyutl -sign -rawin` (OpenSSL 3);
+  - `hlctrl-priv-release-key.pub`, the signing key's public half: one line, the standard
+    base64 of the raw 32-byte key, the exact form of a node's `update.public_key` (§5.2) and
+    the role's `hlctrl_priv_public_key`. A node pins it out of band: served beside the binary,
+    it protects later updates, not the install it came with.
 
   The private key is the PKCS#8 PEM Ed25519 secret `HLCTRL_SIGNING_KEY`. Signing fails
   closed: an empty key, OpenSSL older than 3, a signature that does not verify under the
-  key's own public half, or a `.sig` that is not 64 bytes aborts the job, so a release never
-  publishes an unsigned helper. The base64 raw public key is printed as a notice so the
-  operator can see which key signed; that is the value a node's `update.public_key` (§5.2)
-  must hold. The key is written to a 0600 file in a temporary directory, never printed and
-  never in argv.
-- **`nixbump`** runs after `binaries` and opens a pull request on the GitHub repository
-  named by the `NIX_CONFIG_REPO` variable, moving its `homelab-ctrl` flake input to the
-  released tag (`.gitea/scripts/open-nix-config-bump.sh`, secret `NIX_CONFIG_PAT`). It is
-  optional: without the variable it is skipped and without the secret it warns and succeeds, `roll` does not wait for it, and a failure
-  blocks nothing. It is how a NixOS node picks the release up through its normal
-  `nixos-upgrade` flow.
-- **Generic package layout:** `https://git.example.org/api/packages/example-org/generic/hlctrl-priv/<X.Y.Z>/<file>`.
-  A version that is already published is an acceptable skip, as for the crates: the
-  published binary is downloaded and the `.sha256` is taken from it, never from the rebuild
-  (`.gitea/scripts/publish-priv-binary.sh`).
+  key's own public half, a `.sig` that is not 64 bytes, or a public key that does not encode
+  to 44 characters of base64 aborts the job, so a release never publishes an unsigned helper.
+  The public key is also printed as a notice in the run. The private key is written to a 0600
+  file in a temporary directory, never printed and never in argv.
+
+  `.github/scripts/build-priv-binary.sh` checks that the binary is static and smoke-tests
+  `hlctrl-priv --version` before the suites run, so only a binary that passed them is signed.
+  A NixOS node picks a release up by moving its flake input to the released tag. The
+  optional `nixbump` job opens that bump as a PR on the flake repo named by the repository
+  variable `NIX_CONFIG_REPO` (with `NIX_CONFIG_PAT`); it runs after the binaries are
+  published and nothing waits for it. The `deploy` job then redeploys the controller
+  through Watchtower; the new server updates each opted-in node's helper at startup (§11.2).
+
+- **Release asset layout:** `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`.
+  GitHub answers a download there with a redirect to its asset storage host, which
+  `helper.update` follows once (§11.2) and the Ansible role's `get_url` follows itself.
 
 ## 14. Testing
 
@@ -4037,10 +4120,11 @@ the release's `.sha256` file and not the signature.
 - the `zfs list -H` row parser;
 - the `/proc/locks` parser.
 
-### 14.4 VM integration (`integration/`, run by `./integration/vm-local-test.sh`)
+### 14.4 VM integration (`integration/`; CI's slow tier, or `./integration/vm-local-test.sh`)
 
 The helper, units, policy and `hlctrl` user are installed in the Ubuntu guest. Every case
-below runs through the real relay channel, as `hlctrl`.
+below runs through the real relay channel, as `hlctrl`. CI runs them for every armed PR on
+the maintainer's KVM host (`.github/scripts/vm-suite.sh`; `integration/README.md`, *CI model*).
 
 **Adversarial cases:**
 
@@ -4085,17 +4169,17 @@ can show:
 1. **Reads.** `zfs.pools` lists `tank` with numeric `size`/`alloc`/`free`; `zfs.list` in all
    four views on a tree holding a dataset named with a space and one with a trailing space (both
    round-trip unchanged); `tank/hl/blocked` is hidden and counted; `zfs.get` of `used` and
-   `dredge:ttl`; `zfs.resolve_path` of a file in a project returns `tank/hl/apps` and its
+   the suite policy's TTL property (`itest:ttl`); `zfs.resolve_path` of a file in a project returns `tank/hl/apps` and its
    mountpoint, and of a file on a non-ZFS root returns `{}`.
 2. **Create.** `zfs.create tank/hl/apps/new` with an inherited mountpoint: the mount exists,
    the root directory has the parent's ids and `mode & 0o2777`; with `owner`, `group` (numeric
    and named) and `mode` they are applied; with `props {compression: lz4, com.example:note: x}`
-   both are set; with `dredge:ttl` it is `denied` (`reserved_property`) for a tenant. Over a non-empty
+   both are set; with `itest:ttl` it is `denied` (`reserved_property`) for a tenant. Over a non-empty
    directory (`tank/hl/apps/<project>` itself) it is `conflict` (`mountpoint_not_empty`). Refused without creating anything: a mountpoint outside every root, one under a
    blocked path, one whose existing prefix contains a symlink planted by an unprivileged user
    (pointing at `/etc`), `mode 04755`, `tank` (pool root), `tank/other/x`. A run where the mount
    check fails leaves no dataset behind.
-3. **Set/inherit/share.** `zfs.set com.example:note=x` then `zfs.inherit`; `dredge:ttl` is
+3. **Set/inherit/share.** `zfs.set com.example:note=x` then `zfs.inherit`; `itest:ttl` is
    `denied` for both when a tenant asks; `before`/`after` match
    `zfs get`. `zfs.share` on a dataset with `sharenfs=off` is `conflict`; with `sharenfs=on`
    it exports (`exportfs -v` shows it). `zfs share`, `zfs unshare` and the destroy of a shared
@@ -4103,7 +4187,7 @@ can show:
    (`helper_zfs_nfs_share_unshare_destroy_under_the_unit`, §15.4).
 4. **Snapshot and rollback.** `zfs.snapshot` inside a `lock.session{P EX}` → `file.write` →
    `zfs.rollback` to it with `destroy_later` empty: content restored. `zfs.snapshot` with
-   `ttl` of a dataset that sets its own `dredge:ttl`: the snapshot's is the request's, source
+   `ttl` of a dataset that sets its own `itest:ttl` (the suite policy's TTL property): the snapshot's is the request's, source
    `local`. Two snapshots, rollback to
    the older without `destroy_later`: `conflict` (`later_snapshots`) and nothing destroyed; with
    it: the newer is gone. A later manual snapshot (`later_not_pre`, a tenant only), a held one (`held`), a
@@ -4269,14 +4353,17 @@ every op against a fake `docker`, so these cover what only the real CLI can show
 7. **sshd Match block in a drop-in.** **Unverified:** that a `Match` block in
    `/etc/ssh/sshd_config.d/*.conf` scopes correctly on the Ubuntu nodes' OpenSSH. The
    `sshd -T -C` assertion in §13.2 is the gate.
-8. **Generic package download auth.** The owner's generic packages are
-   served anonymously: the binary and its `.sha256` download with HTTP 200 and no token.
-   `helper.update` therefore needs no token file; it sends `Authorization: Bearer <token>`
-   only when `/root/.config/hlctrl/registry-token` exists (§11.2), for a registry that
-   requires auth. Not verified: that the Gitea generic-package endpoint accepts the `Bearer`
-   prefix with a token (the Ansible role sends `Authorization: token <value>`).
+8. **GitHub release download.** A public GitHub release asset downloads anonymously:
+   `github.com/<owner>/<repo>/releases/download/<tag>/<file>` answers 302 with a signed URL on
+   `release-assets.githubusercontent.com`, which answers 200 (checked by hand with `curl
+   --max-redirs 0 --write-out '%{http_code} %{redirect_url}'`; GitHub has also used
+   `objects.githubusercontent.com`, so both are accepted). To be re-checked if GitHub moves
+   its asset storage: a new host is refused (`update_redirect`) until it is added to
+   `GITHUB_ASSET_HOSTS`. `helper.update` needs no token file for it. **Unverified:** a full
+   `helper.update` against a live release (the op is tested against a fake `curl`), and the
+   `Bearer` token header against a release server that requires one.
 9. **`helper.update` has no VM test.** **Unverified:** the Debian install path end to end on
-   a node (download from the registry, signature, swap, the next connection running the new
+   a node (download from the release, signature, swap, the next connection running the new
    binary) and the NixOS start of `nixos-upgrade.service`; the unit tests of
    `crates/hlctrl-priv/src/ops/update/tests.rs` and the controller's tests against canned
    helpers cover the op and its callers.

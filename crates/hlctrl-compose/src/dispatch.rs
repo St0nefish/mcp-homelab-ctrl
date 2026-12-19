@@ -2,7 +2,7 @@
 //! output as `RunEvent`.
 //!
 //! The helper op `compose.run` (§11.10 of
-//! `docs/decisions/node-privileged-helper.md`) locates the project, takes its
+//! `docs/node-privileged-helper.md`) locates the project, takes its
 //! project lock, and runs `docker compose --progress json` with the verb's
 //! fixed words. Its stdout and stderr come back as streams 1 and 2, then
 //! `{exit_code}`. A `rebuild` with build options is preceded by the op

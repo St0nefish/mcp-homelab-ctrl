@@ -10,7 +10,7 @@
 //! coming (see *Limits*), and that one says so.
 //!
 //! Every read and every step is a node-helper op (§11.6, §11.8 and §11.11 of
-//! `docs/decisions/node-privileged-helper.md`); nothing here builds a command
+//! `docs/node-privileged-helper.md`); nothing here builds a command
 //! or parses a tool's output.
 //!
 //! # Preflight ([`ZfsManager::dataset_destroy_preflight`])

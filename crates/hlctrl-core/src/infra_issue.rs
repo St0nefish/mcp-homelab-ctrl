@@ -3,7 +3,7 @@
 //! `infra-issue-search`), over a small Gitea REST API client.
 //!
 //! Issues live in one configured repository
-//! ([`REPO_VAR`], e.g. `example-org/homelab-admin`) on one configured Gitea
+//! ([`REPO_VAR`], e.g. `example-org/infra-issues`) on one configured Gitea
 //! instance ([`URL_VAR`], authenticated by [`TOKEN_VAR`] or its `_FILE`
 //! form). Without all three the tools are not listed to anyone (MCP) or
 //! answer `infra_issues_unavailable` (CLI). [`InfraIssues::from_env`] reads
@@ -1727,7 +1727,7 @@ mod tests {
 
     #[test]
     fn values_are_validated() {
-        assert!(RepoSlug::parse("example-org/homelab-admin").is_ok());
+        assert!(RepoSlug::parse("example-org/infra-issues").is_ok());
         for bad in [
             "noslash", "a/b/c", "/b", "a/", ".a/b", "a/-b", "a b/c", "a/b?x",
         ] {

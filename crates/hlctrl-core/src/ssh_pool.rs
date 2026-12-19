@@ -101,7 +101,7 @@ pub struct SessionPool {
     /// Base directory for ControlMaster sockets (unique per-process).
     control_dir: std::path::PathBuf,
     /// The helper caches (`hlctrl-priv`, §4.6 and §5.5 of
-    /// `docs/decisions/node-privileged-helper.md`) of each pooled session.
+    /// `docs/node-privileged-helper.md`) of each pooled session.
     /// A reconnect replaces the session, and the next
     /// [`helper_caches`](Self::helper_caches) starts them empty.
     helper_caches: Mutex<HashMap<NodeKey, HelperCacheEntry>>,

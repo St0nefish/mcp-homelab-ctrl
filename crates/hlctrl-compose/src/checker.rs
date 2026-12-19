@@ -1,7 +1,7 @@
 //! Image-staleness detection for remote compose nodes.
 //!
 //! Asks the node's helper (§11.9–§11.10 of
-//! `docs/decisions/node-privileged-helper.md`) whether any running container
+//! `docs/node-privileged-helper.md`) whether any running container
 //! is using an outdated image.
 //!
 //! # Per-project sequence

@@ -9,8 +9,7 @@ truth table in §1 Q3. The HMAC-verified webhook puller this document assumes is
 shipped, in `crates/hlctrl-mcp/src/webhook.rs`. Kept for the design rationale (OTP window
 semantics, lock-ordering analysis, consumed-set mechanics) still worth citing, not as a
 contract for future work. The one piece explicitly out of scope here — triggering deploys
-in-process via the `hlctrl-deploy` lib — was never picked up; see `docs/decisions/unification-plan.md`
-P4 for that open item.
+in-process via the `hlctrl-deploy` lib — was never picked up.
 **Original scope:** OTP write-gate (`OtpGate` module) + `homelab_compose` write tool
 **Out of scope (separate follow-ons):** in-process deploy-lib trigger; `docker/mcp` image
 **Spec sources:** `docs/DESIGN.md` §5.3, §6.2, §6.3, §9; `docs/TOOLS.md` §Write tool, §Configuration
@@ -552,8 +551,10 @@ Lock-ordering hazard analysis:
 
 - The compose tool acquires `data_guard.read()` briefly to load inventory and run
   `discovery::which`, then **releases** it before calling `scheduler.run`.
+
 - The `OtpGate` mutexes (`consumed`, `sessions`) are `std::sync::Mutex` (sync, not
   async) and are held for microseconds only — hash table operations, no I/O.
+
 - The `OtpGate` mutexes are **never held across an `.await` point**. The pattern:
 
   ```rust
@@ -565,6 +566,7 @@ Lock-ordering hazard analysis:
 
 - `record_write` is called after `scheduler.run().await` — the OtpGate lock is
   acquired sync (no async required; it's a HashMap insert).
+
 - No cycle is possible: `data_guard` (async RwLock) is never held when entering
   OtpGate; OtpGate mutexes are never held when entering `data_guard`.
 

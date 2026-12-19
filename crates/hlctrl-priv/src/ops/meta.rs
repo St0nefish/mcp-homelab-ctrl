@@ -15,6 +15,7 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
             peer_uid: file.peer_uid,
             roots: file.roots.clone(),
             fs: file.fs.clone(),
+            ttl_property: Some(rt.policy.ttl_property().clone()),
         })
     });
 }

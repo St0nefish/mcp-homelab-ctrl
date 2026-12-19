@@ -1,7 +1,7 @@
 # Plan: project lifecycle tools (create, teardown, rename, route, drift)
 
 > Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
-
+>
 > **Point-in-time record.** The plan the project lifecycle tools were built from
 > (November 2026, branch `feat/tcm-lifecycle`), kept as written apart from the notes
 > below. The living specs (`docs/TOOLS.md` *Project lifecycle tools*,
@@ -48,6 +48,7 @@
 >   joins, in one traefik edit and one `up`.
 
 ## Summary
+
 1. **Five new MCP tools, each with a CLI twin.**
    - `homelab_project_create`
    - `homelab_project_teardown` (`preflight: true` gives a read-only report)
@@ -118,9 +119,9 @@
   - `DatasetId::token_for(.., CallerKind)`: an admin's mutation needs no `allow_datasets` entry, and blocks still apply. Its own test uses `bulk/backup/syncoid/app`, which is exactly the replica case.
   - `ZfsManager::lists_dataset`, `Reason::WriteUnlistedDataset`, `approve_write_unlisted_dataset`.
   - `unlock_filesystem` now judges the caller (`dataset_check_for`).
-- **KB facts the tools follow:**
+- **Owner conventions the tools follow:**
   - **Datasets:** `<pool>/docker/data/<project>`, with `compression=lz4`, `atime=off`, `xattr=sa` and `dnodesize=auto`; recordsize depends on the workload.
-  - **Replicas:** `bulk/backup/syncoid/<source>`, with charlie pulling for every pool.
+  - **Replicas:** `bulk/backup/syncoid/<source>`, with a replica node pulling for every pool.
   - **Rename:** check that source and replica share a snapshot (same GUID) before and after.
   - **Shares:** record `sharenfs` and restore it exactly.
   - **Restart cost:** adding a net-rp network restarts traefik for about 2 s.
@@ -137,7 +138,7 @@ The tools share these conventions:
 - **The common result** (`lifecycle::Journal::to_value`):
 
 ```json
-{ "lifecycle": "teardown", "node": "charlie", "project": "foo",
+{ "lifecycle": "teardown", "node": "node-a", "project": "foo",
   "outcome": "planned|complete|partial|refused",
   "run_id": "lc-20261109-153012-ab12",
   "steps": [ { "id": "compose_down", "action": "compose down foo",
@@ -177,14 +178,19 @@ The tools share these conventions:
    - The parent is the dataset under the node's projects root (`zfs.resolve_path`). The mountpoint is inherited.
    - Properties are the configured defaults (§4.4) minus any whose inherited value already matches (one `zfs.get` on the parent), plus `props`.
    - Skipped if the dataset exists and is empty with the right mountpoint. Refused at plan time if it exists with content.
+
 2. **`sanoid`**: `sanoid.set` of `[<dataset>]` with `use_template: <configured template>`.
    - Skipped when the policy has no `sanoid` section, when `sanoid.get` is `unavailable` (NixOS: added to `left_for_you` as a nix-config edit), or when `effective` shows an ancestor's `recursive` already covers it.
    - Uses `sha256` from a `sanoid.get` made at plan time. A `stale_read` fails the step.
+
 3. **`env`**: `file.write .env` containing `PROJECT_BASE_PATH=<project dir>`.
    - It uses the project's owner, group and mode, and goes through the write path, which validates `.env` and takes the `pre-` snapshot.
    - If `.env` exists with the right value: skipped. With a different value: failed at plan time.
+
 4. **`secrets_dir`**: `secret.dir_ensure` (0700, the project directory's owner and group).
+
 5. **`route`** (when `route` is given): the `homelab_project_route add` steps (§1.4).
+
 6. **`scaffold`** (when given): `file.write compose.yaml` with:
    - `name: <project>`;
    - `networks: net-<project>: {name: net-<project>, internal: true}`, plus `net-rp-<slug>: {external: true}` when routed, plus `net-internet: {external: true}` when any service has `egress`;
@@ -193,6 +199,7 @@ The tools share these conventions:
    - no relative paths.
 
    It is written through the compose write path, so the content gate applies. Plan time asserts that `standards::check` on the candidate finds nothing at error severity, and the unit test holds the template to that.
+
 7. **`changelog`**.
 
 **`left_for_you`:** router rule and host labels (no domain is known); an `up` once the services are filled in; `recordsize` when the workload is a database or media; the NixOS sanoid edit; DNS and Authelia rules.
@@ -219,6 +226,7 @@ The tools share these conventions:
 | `replica` | Whether the replica exists, and on which node. |
 
 **Refusals at plan time** (nothing done):
+
 - an unresolved destroy blocker;
 - the project is the server's own (`self_target`; use the CLI);
 - the project is the traefik project.
@@ -226,6 +234,7 @@ The tools share these conventions:
 Consumers do not refuse the run: the network removal later fails cleanly on endpoints and is reported.
 
 **Steps:**
+
 1. `compose_down`: `ComposeStep::run(Down)`. It removes containers and its own networks; volumes are kept.
 2. `own_networks`: `docker.networks` filtered to label `com.docker.compose.project=<project>`. Each one still present is removed with `docker.network_remove`. One with endpoints fails and is listed in `left_for_you` with the attached containers.
 3. `route_remove`: for each `net-rp-*` the project used that no other project joins, run the `homelab_project_route remove` steps.
@@ -235,6 +244,7 @@ Consumers do not refuse the run: the network removal later fails cleanly on endp
 7. `changelog`.
 
 **`left_for_you`:**
+
 - every dependent not changed above;
 - named volumes;
 - `systemctl disable` for referencing units;
@@ -249,12 +259,14 @@ Consumers do not refuse the run: the network removal later fails cleanly on endp
 **Scope.** Dataset-backed projects whose directory is the dataset's mountpoint. A plain-directory project is `unsupported` (rename by hand).
 
 **What v1 does not edit.** It does not rewrite the compose `name:` or the project's own network names. It reports them precisely:
+
 - If `name:` is set, the compose project name doesn't change, and nothing is needed.
 - If the name comes from the directory, it reports the container-label change, the `net-<old>` and `net-rp-<old>` renames, and the external consumers' lines.
 
 A `compose_name` option (with an rp slug swap through `route`) is phase 2. See risks.
 
 **Plan and preflight:**
+
 - The new dataset, directory and replica must not exist.
 - The source and replica must share a snapshot: the newest replica snapshot whose `guid` also exists on the source. If there is none, the rename is refused (`conflict`, reason `no_common_snapshot`), because syncoid would do a full send anyway.
 - Records `sharenfs` (value and source) for the hierarchy.
@@ -263,6 +275,7 @@ A `compose_name` option (with an rp slug swap through `route`) is phase 2. See r
 - Runs the dependents scan for the old path, as for teardown. Each `host_reference` / `bind_into_project` / `env_child` gets an `id` and `fixable`. A NixOS-managed unit (its symlink resolves into `/nix/store`) is not fixable.
 
 **Steps:**
+
 1. `stop`: `ComposeStep::run(Stop)` then `Rm`. Its networks are kept.
 2. `nfs_release`: `zfs.unshare` the hierarchy, then `nfsd.clients`, then `nfsd.unlock_filesystem` (in the rename session), then read the clients again. If state is still held, the step fails with `left_for_you`: "on bravo: `findmnt -rn -t nfs4 -o TARGET | grep <path> | sort -r` and unmount deepest first; then re-run". Compensation: re-share and `up` the recorded services, so the step reads `compensated`.
 3. `rename_source`: `zfs.rename` inside a `lock.session` over `zfs.rename_keys`.
@@ -287,6 +300,7 @@ Renaming ctrl's own project is refused (`self_target`).
 **Arguments:** `node`, `slug`, `action: add|remove`, `project?`, `edit_project?: bool` (phase 2: switch the project's compose from `net-traefik` to `net-rp-<slug>`, add the labels, and `up` the services that were running).
 
 **Plan:**
+
 - Find the traefik project: `standards.nodes.<n>.traefik_project`, or else the global `traefik_project`, resolved with `discovery`. Find its service (`traefik_service`, default `traefik`).
 - **Is the slug taken?** For `add`, each of these makes it taken:
   1. traefik's raw compose declares `net-rp-<slug>`;
@@ -295,12 +309,14 @@ Renaming ctrl's own project is refused (`self_target`).
 - Plan the edit with `rp::plan_add` or `rp::plan_remove`. The standards checker runs on before and after; if the after-file has a finding the before-file did not, the run stops.
 
 **Steps for `add`:**
+
 1. Edit traefik's compose: declaration plus attachment. This goes through the compose write path, so traefik's lock, the `pre-` snapshot and compare-and-swap all apply.
 2. Self-network guard (gaps).
 3. `ComposeStep::run(Up, services = [traefik])`, which creates the network.
 4. Confirm with `docker.networks` that it exists, internal, labelled project traefik.
 
 **Steps for `remove`:**
+
 1. Edit the file.
 2. Self-network guard.
 3. `up -d traefik`.
@@ -311,6 +327,7 @@ Renaming ctrl's own project is refused (`self_target`).
 **Arguments:** `node?` (default every enabled node), `checks?` (a closed enum, default all): `policy_paths | orphan_networks | rp_networks | container_config | standards`.
 
 **What each check reports:**
+
 - `policy_paths`: each `meta.policy_get` entry (`fs.allow_paths`, `fs.deny`, `roots[].path`, `allow_datasets`, `block_datasets`) that `path.stat` or `zfs.list` doesn't find, as `{entry, path, exists: false}`.
 - `orphan_networks`: networks labelled with a compose project that `compose.discover` doesn't list and no container carries.
 - `rp_networks`: each `net-rp-*` whose only members are the traefik project's containers.
@@ -327,7 +344,9 @@ Renaming ctrl's own project is refused (`self_target`).
 New module **`crates/hlctrl-core/src/lifecycle/`**:
 
 - `mod.rs`: `Journal`, `Step`, `StepStatus`, `LeftItem`, `Dependent`, `Outcome`, `LifecycleError` (holds the journal and a `#[source] HlError` cause), and `to_value`.
+
 - `ctx.rs`: `LifecycleCtx { runner, inv, cfg, caller: CallerRole, standards: Option<&StandardsConfig>, holder, compose: &dyn ComposeStep, judge: &dyn LifecycleJudge }`.
+
 - `compose_step.rs`, the compose trait:
 
   ```rust
@@ -338,6 +357,7 @@ New module **`crates/hlctrl-core/src/lifecycle/`**:
   ```
 
   The `hlctrl-compose` impl, `crates/hlctrl-compose/src/lifecycle.rs`, wraps `dispatch::run_compose_streaming` with the scheduler's per-node semaphore. Core tests use a fake that records calls.
+
 - `judge.rs`, the approval trait:
 
   ```rust
@@ -347,13 +367,19 @@ New module **`crates/hlctrl-core/src/lifecycle/`**:
   ```
 
   `Approved` holds the `ContentGate::Approved(set)` for each compose write in the plan. The CLI impl returns `ContentGate::Admin` everywhere.
+
 - `scan.rs`: the shared dependents scan used by teardown and rename (compose sources across projects, `docker.networks`, `host.ref_scan`, policy, pins).
+
 - `create.rs`, `teardown.rs`, `rename.rs`, `route.rs`: each has `plan_*(ctx, Req) -> Result<Plan>` and `execute(ctx, Plan) -> Result<Journal, LifecycleError>`.
+
 - `rp.rs`: the traefik compose edit (§4).
+
 - `drift.rs`: `drift(ctx, DriftReq) -> DriftReport`.
+
 - `scaffold.rs`: the compose template.
 
 **Each step calls an existing core function wherever there is one:**
+
 - `ZfsManager::create_dataset` / `destroy_dataset` / `dataset_destroy_preflight` / `sanoid_get/set/remove`;
 - `files::change::write_validated` and the file write/edit functions (used by `secret_wire_matched`);
 - `files::wire`'s render-diff approach for the compose writes.
@@ -361,6 +387,7 @@ New module **`crates/hlctrl-core/src/lifecycle/`**:
 The **step-level `Authorized` checks** stay at the MCP edge: the handler authorizes the lifecycle op once, on the project (or the root, for create), and core is handed already-resolved targets. That is the same contract as `dataset_create_target`.
 
 **MCP edge** (`main.rs` handlers, plus a new `crates/hlctrl-mcp/src/lifecycle.rs` for the `LifecycleJudge` impl):
+
 1. Run `plan_*` inside `self.gathered(&principal, …)`. Inside it the judge calls the existing gate points:
    - `approve_dataset_props` (caller-added properties only);
    - `approve_write_unlisted_dataset`;
@@ -373,6 +400,7 @@ The **step-level `Authorized` checks** stay at the MCP edge: the handler authori
 5. Record the approved items in the baseline (`compose.baseline_add`, as today).
 
 **CLI edge** (new `crates/hlctrl-cli/src/lifecycle_cmds.rs`, wired into `main.rs` / `node_cmds.rs`):
+
 - parse with the same core parsers;
 - `plan_*`;
 - render the plan;
@@ -402,6 +430,7 @@ All of them go in `crates/hlctrl-priv`: `proto/method.rs`, the `proto/*_ops.rs` 
 | **`secret.dir_ensure {project}`** | mutating, non-destructive, idempotent | Exposes `ensure_secrets_dir`. Tenant: own project (`require_project`). |
 
 **`host.ref_scan` details:**
+
 - **Needles:** a typed list. `Needle::Path(AbsPath)` (normalized, no `..`, at least 2 components) or `Needle::Ipv4(Ipv4Addr | Cidr)`, at most 16. Matching is literal substring, never a regex. A path needle matches only at a boundary: the next byte is `/`, `"`, `'`, whitespace, `:` or end of line.
 - **Scopes:** a closed enum, with directories compiled in:
   - `systemd_units`: `/etc/systemd/system/**`, `/usr/local/lib/systemd/system/**`, depth 3;
@@ -422,6 +451,7 @@ All of them go in `crates/hlctrl-priv`: `proto/method.rs`, the `proto/*_ops.rs` 
 - **Tenant:** refused.
 
 **Ops not needed:**
+
 - dataset create, destroy and sanoid already exist;
 - the `.env` write is `file.write` / `file.edit`;
 - the compose verbs are `compose.run`;
@@ -435,13 +465,16 @@ No systemctl op: units are left for you ("daemon-reload / restart X"). A typed `
 ## 4. Traefik edits
 
 ### 4.1 Shared textual editor
+
 Refactor `crates/hlctrl-core/src/files/wire.rs`. `Doc`, `KeyLine`, `key_line`, `Form`, `Change`, `render`, `check_layout`, and the "parse the result and compare to the expected value" check move to **`crates/hlctrl-core/src/files/yaml_edit.rs`**, with no behaviour change; wire's tests must still pass. Add:
+
 - `Doc::remove_block(start)`: delete a key's lines, from the key line to `block_end`. A comment directly above it is kept, with a warning.
 - `Doc::append_to_block`, generalized from wire's insert-at-end-of-block.
 
 ### 4.2 `lifecycle/rp.rs`
 
 **`plan_add(before, traefik_service, slug)`:**
+
 - **Refused** ("edit by hand", as wire refuses): anchors or aliases, flow style at the edit point, several documents, tabs.
 - **Declaration.** Under top-level `networks:`, insert `net-rp-<slug>:` followed by `name: net-rp-<slug>` and `internal: true`. The style copies an existing `net-rp-*` declaration (its key order, plus `driver: bridge` if the siblings have it); with none to copy, the default `name` then `internal`.
 - **Attachment.** Add `net-rp-<slug>` to the traefik service's `networks`: a `- net-rp-<slug>` item in list form, or a `net-rp-<slug>:` key with null value in mapping form.
@@ -450,21 +483,24 @@ Refactor `crates/hlctrl-core/src/files/wire.rs`. `Doc`, `KeyLine`, `key_line`, `
 **`plan_remove`:** the inverse. Parsed after = parsed before minus exactly the declaration and the attachment. A slug that isn't present gives `None` (`skipped`).
 
 **Guards around the write:**
+
 - **Standards:** `standards::check` before and after the edit (traefik project target). Any finding added with error severity stops the run, admin included. This is the tool's own consistency check, not a refusal of the admin's hand edit.
 - **Self-network guard (gaps):** called before every `up -d traefik` and `docker.network_remove`. It refuses if the network to remove is one ctrl's own container is on, or if traefik is ctrl's own service.
 - **Recreating traefik on ctrl's own node** is not refused. The summary warns that the response may be lost, and the run writes its changelog after the `up` so `run_id` is findable.
 
 ### 4.3 Identifying traefik per node
+
 The current draft's `traefik_project` is global. I propose an optional per-node override, `standards.nodes.<n>.traefik_project`, plus `traefik_service` (default `traefik`). It is resolved with `discovery`, and `compose.discover` must find it on the node; otherwise a routed create, route or teardown is `not_found` at plan time, naming the key.
 
 ### 4.4 Config additions (coordinate with the standards work)
+
 Add to `standards.nodes.<node>`:
 
 ```yaml
 datasets:
   props: {compression: lz4, atime: "off", xattr: sa, dnodesize: auto}
   sanoid_template: docker
-replica: {node: charlie, prefix: bulk/backup/syncoid}
+replica: {node: node-b, prefix: bulk/backup/syncoid}
 traefik_project: traefik
 traefik_service: traefik
 ```
@@ -516,6 +552,7 @@ traefik_service: traefik
 ## 7. Tests
 
 **Unit tests:**
+
 - **`hlctrl-priv`:**
   - `ops/zfs` rename: validation (other pool, existing target, pool root, `docker/system`, blocked, wildcard, mountpoint outside roots, a tenant's `admin_only`, missing session, a non-host namespace holder);
   - `rename_keys` contains `destroy_keys`;
@@ -544,6 +581,7 @@ traefik_service: traefik
 - **`hlctrl-cli`:** each command against the same function's canned helper; teardown's typed confirmation; `-o json` carries the journal fields.
 
 **VM suite:** new `crates/hlctrl-core/tests/integration/helper_lifecycle.rs`, run with `./integration/vm-local-test.sh helper_lifecycle`. It needs a `<pool>/backup/syncoid` prefix in the guest's pool and a tiny "traefik" stub project (busybox; the edit is generic). Add the fixture to `integration/helper/policy.yaml` and `provision-helper.sh`. Cases:
+
 1. A full create → route add → teardown cycle: real datasets, networks created and removed, sanoid sections.
 2. `zfs.rename` of an NFS-exported dataset with a loopback NFSv4 mount in the guest holding state, released by unlock, then the rename.
 3. Rename source and replica together; the GUID check passes.
@@ -561,25 +599,35 @@ traefik_service: traefik
   - the `HANDLER_GATED` / `always` list;
   - the new error code `lifecycle_incomplete`;
   - Configuration: the `standards.nodes` keys and the trigger `rp_change`.
+
 - **`crates/hlctrl-core/docs/service-usage.md`:** a new `lifecycle` section, per role:
   - admin: one prompt, `left_for_you`, re-run to finish;
   - tenant: create without routing, and drift only.
 
   Also: `layout` points creation at `homelab_project_create`, and `refusals` gets the new rule ids (`slug_taken`, `no_common_snapshot`, `in_use`) with their entries in `hints.rs`.
+
 - **`docs/operation-safety-architecture.md`:** the operation catalogue (rename is reversible, network remove can be recreated, ref scan is read-only), lifecycle approval, and the *Implementation status* rows.
-- **`docs/decisions/node-privileged-helper.md`:** the §11 entries for the new ops (validation, locks, argv).
+
+- **`docs/node-privileged-helper.md`:** the §11 entries for the new ops (validation, locks, argv).
+
 - **`docs/filesystem-privileges.md`:** `zfs rename`, `docker network rm`, and reads of `/etc/systemd`, cron and `authorized_keys.d`.
+
 - **`docs/DESIGN.md`:** the lifecycle module and the `ComposeStep` / `LifecycleJudge` traits.
+
 - **`docs/setup.md`:** the `server.yaml` `standards.nodes` additions.
+
 - **`docs/decisions/two-caller-roles-disposition.md`:** the new grantability rows.
+
 - **`AGENTS.md` Structure:** mention `lifecycle` in core.
-- **The KB** (`docker-network-isolation.md`, `zfs-dataset-conventions.md`, `docker-service-rename-checklist.md`) should point at the new tools. Those are your docs, so I list them only as a follow-up.
+
+- **The owner's own knowledge base** (network isolation, ZFS dataset conventions, service rename checklist) should point at the new tools; that is outside this repository.
 
 ---
 
 ## 9. Commit sequence (one PR) and risks
 
 **Must land first:**
+
 - **Standards:** `StandardsConfig` and `check()`, plus the `nodes.<n>` keys from §4.4, agreed with that agent.
 - **Gaps:**
   - an admin's dataset ops outside `allow_datasets` ask (replica destroy and rename);
@@ -603,16 +651,24 @@ traefik_service: traefik
 13. `docs: operation safety, design, setup, disposition`
 
 **Risks:**
+
 - **Syncoid race during rename.** Without a timer hold op, a syncoid run between the source and replica renames does a full send.
   - Mitigation: the two renames run back to back; the common-GUID check runs before and after; a mismatch is reported.
   - Follow-up: a typed `replication.hold` op naming the node policy's syncoid unit.
+
 - **Traefik restart on the server's own node** cuts the client's response.
   - Mitigation: the changelog entry and `run_id`. Documented.
+
 - **Directory-derived compose names.** A rename changes container labels and network names, and v1 only reports this. With your standards, `name:` is set, so this is uncommon. `compose_name` is phase 2.
+
 - **Teardown order differs from yours:** destroy before removing the sanoid section, as explained above.
+
 - **Self-recognising compose edits.** The textual editor refuses unusual layouts. The fallback is an "edit by hand" refusal at plan time, never a bad write.
+
 - **Plan cost.** Scanning every project's `compose.config` takes about 15 s for 35 projects (bounded parallelism of 4). It runs only in teardown and rename preflights.
+
 - **The MCP and CLI differ in one place:** the CLI has no grants store, so `server_reference` dependents are MCP-only. The PR says so, as `AGENTS.md` requires.
+
 - **The design rests on things still being built:**
   - the in-progress standards config's `deny_unknown_fields` (keys must be agreed);
   - gaps' `token_for(.., CallerKind)` signature change.
@@ -620,6 +676,7 @@ traefik_service: traefik
   Rebase commit 6 onward after those merge.
 
 ### Critical Files for Implementation
+
 - crates/hlctrl-core/src/files/wire.rs (the textual YAML editor to extract)
 - crates/hlctrl-core/src/fs/destroy.rs (destroy, preflight and the NFS release the rename reuses)
 - crates/hlctrl-mcp/src/approval/mod.rs (`Reason`, `CallCtx` gather, `HANDLER_GATED`, `DEFAULT_MODES`)

@@ -76,7 +76,7 @@ impl BtrfsManager {
 /// [`FsBase::as_btrfs`] narrows to.
 ///
 /// Every method is one node-helper op (§11.7 of
-/// `docs/decisions/node-privileged-helper.md`): `btrfs.filesystems`,
+/// `docs/node-privileged-helper.md`): `btrfs.filesystems`,
 /// `btrfs.usage`, `btrfs.subvolumes` and `btrfs.subvolume_show`. The helper
 /// runs `btrfs` as root and parses its output; nothing here builds a command
 /// or reads btrfs text. Paths reach the helper as a `PathRef` (a policy root

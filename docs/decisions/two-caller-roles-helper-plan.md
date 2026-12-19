@@ -240,6 +240,7 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
 **`ops/mod.rs` `check` / `check_abs`, `floor.rs`, `guard.rs`:**
 
 - `check` takes `&Caller`.
+
 - New `floor.rs` `fn refuses(rule, op: Operation, caller: CallerKind) -> bool`, a single
   const match table:
 
@@ -254,10 +255,13 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
   `secret_name` keeps `.htpasswd`, `acme.json` and the key-file extensions that a sniff
   cannot judge; `secret_content` is judged on the bytes (a PEM or RFC 4716 private-key
   block, or a PuTTY key).
+
 - For admin reads, `guard.rs` `RuleSet` gains `evaluate_read_admin`. It skips the `allow_paths`
   closed fallthrough (H4.1) but still applies `block_paths` (H4.3) and the `run_secrets` hard
   block.
+
 - `root_itself` (H4.4) is refused for tenants only.
+
 - H4.10–H4.13 (symlink, setuid, setid, hardlink) stay floor.
 
 **Risks:**
