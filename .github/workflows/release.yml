@@ -317,10 +317,28 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      # Without NIX_CONFIG_PAT the script warns and succeeds.
+      # The CI GitHub App, scoped to the flake repo: contents + pull requests write. Fails the
+      # job (blocking nothing) when the App is not installed on it or lacks either permission.
+      - name: Name the flake repo
+        id: flake
+        env:
+          NIX_CONFIG_REPO: ${{ vars.NIX_CONFIG_REPO }}
+        run: echo "name=${NIX_CONFIG_REPO#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate App token for the flake repo
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.flake.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open the nix-config bump PR
         env:
-          NIX_CONFIG_PAT: ${{ secrets.NIX_CONFIG_PAT }}
+          NIX_CONFIG_TOKEN: ${{ steps.app-token.outputs.token }}
           NIX_CONFIG_REPO: ${{ vars.NIX_CONFIG_REPO }}
           BUMP_AUTHOR_EMAIL: ${{ vars.CI_COMMIT_EMAIL }}
           VERSION: ${{ needs.check.outputs.version }}

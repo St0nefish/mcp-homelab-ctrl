@@ -16,14 +16,14 @@
 # bump) rather than failing.
 #
 # Not a release deliverable: release.yml's `roll` does not wait for this job, and an
-# empty NIX_CONFIG_REPO or NIX_CONFIG_PAT only warns and exits 0.
+# empty NIX_CONFIG_REPO or NIX_CONFIG_TOKEN only warns and exits 0.
 #
 # Before the bump is safe to merge, the flake repo's modules/hlctrl-priv.nix must set a
 # `.yaml` policy path (the helper requires .yaml/.yml); the PR body says so.
 #
 # Inputs (env):
 #   VERSION          X.Y.Z released (no leading v)
-#   NIX_CONFIG_PAT   GitHub token that can push branches and open PRs on the repo (never
+#   NIX_CONFIG_TOKEN   GitHub App installation token (contents + pull-requests write on NIX_CONFIG_REPO) that can push branches and open PRs on the repo (never
 #                    put in argv: git gets it through GIT_CONFIG_*, curl through a 0600
 #                    header file)
 #   NIX_CONFIG_REPO  owner/name of the flake repo on GitHub (no default)
@@ -44,8 +44,8 @@ if [[ -z "${NIX_CONFIG_REPO:-}" ]]; then
   echo "::warning::NIX_CONFIG_REPO is not set; not opening a flake bump PR for v${VERSION}."
   exit 0
 fi
-if [[ -z "${NIX_CONFIG_PAT:-}" ]]; then
-  echo "::warning::NIX_CONFIG_PAT is not set; not opening the ${NIX_CONFIG_REPO} bump PR for v${VERSION}."
+if [[ -z "${NIX_CONFIG_TOKEN:-}" ]]; then
+  echo "::warning::NIX_CONFIG_TOKEN is not set; not opening the ${NIX_CONFIG_REPO} bump PR for v${VERSION}."
   exit 0
 fi
 
@@ -71,7 +71,7 @@ trap cleanup EXIT
 umask 077
 
 # curl reads the token from a header file, never from argv.
-printf 'Authorization: Bearer %s\n' "$NIX_CONFIG_PAT" >"${tmp}/auth"
+printf 'Authorization: Bearer %s\n' "$NIX_CONFIG_TOKEN" >"${tmp}/auth"
 gh_api() { # gh_api <method> <path> [json body]; prints the body, fails on non-2xx
   local method=$1 path=$2 body=${3:-} code
   local -a args=(-sS -o "${tmp}/resp" -w '%{http_code}' --max-time 60 -X "$method"
@@ -90,7 +90,7 @@ gh_api() { # gh_api <method> <path> [json body]; prints the body, fails on non-2
 }
 
 # git reaches GitHub with the token as an Authorization header from the environment.
-auth_b64=$(printf 'x-access-token:%s' "$NIX_CONFIG_PAT" | base64 -w0)
+auth_b64=$(printf 'x-access-token:%s' "$NIX_CONFIG_TOKEN" | base64 -w0)
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
 export GIT_CONFIG_VALUE_0="Authorization: Basic ${auth_b64}"
 
