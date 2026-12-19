@@ -34,6 +34,18 @@ shopt -s inherit_errexit
 : "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host the suite boots its VM on}"
 : "${VM_HOST_KNOWN_HOSTS:?set the VM_HOST_KNOWN_HOSTS repository variable to the known_hosts lines of the KVM host (ssh-keyscan <host>, checked against the host)}"
 : "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
+# The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at 15
+# characters, so it may be at most 8. A longer one (ci-<run id>) is shortened to ci- plus its
+# last five digits, and the guest's address, which carries it, follows.
+if ((${#VM_NAMESPACE} > 8)); then
+  short="ci-${VM_NAMESPACE: -5}"
+  prefix="hlctrl-testvm-${VM_NAMESPACE}"
+  if [[ "$VM_GUEST_ADDR" == "$prefix"* ]]; then
+    VM_GUEST_ADDR="hlctrl-testvm-${short}${VM_GUEST_ADDR#"$prefix"}"
+  fi
+  VM_NAMESPACE=$short
+  export VM_NAMESPACE VM_GUEST_ADDR
+fi
 : "${CI_TEST_IMAGE_REPO:?CI_TEST_IMAGE_REPO (the ci-test image repository, ghcr.io/<owner>/<repo>/ci-test) is not set}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}
 export GITHUB_WORKSPACE=$workspace
@@ -99,6 +111,16 @@ for crate in core mcp compose cli; do
 done
 echo "::endgroup::"
 
+# Builds the ci-test image into the local daemon. The registry layer cache may not exist
+# yet (nothing has pushed one), and a missing cache ref fails the build: retry without it.
+build_ci_test_image() {
+  docker buildx build --load --tag "$1" \
+    --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
+    --file integration/ci-test-image/Dockerfile . ||
+    docker buildx build --load --tag "$1" \
+      --file integration/ci-test-image/Dockerfile .
+}
+
 echo "::group::The ci-test image"
 ci_test_changed=false
 if [[ -n "${CI_TEST_BASE:-}" ]] &&
@@ -108,18 +130,14 @@ fi
 if [[ "$ci_test_changed" == true ]]; then
   CI_TEST_IMAGE="${ci_test_repo}:tree-$(git rev-parse 'HEAD^{tree}')"
   echo "integration/ci-test-image/ changed since ${CI_TEST_BASE}: building ${CI_TEST_IMAGE} locally"
-  docker buildx build --load --tag "$CI_TEST_IMAGE" \
-    --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
-    --file integration/ci-test-image/Dockerfile .
+  build_ci_test_image "$CI_TEST_IMAGE"
 else
   CI_TEST_IMAGE="${ci_test_repo}:latest"
   if ! docker pull --quiet "$CI_TEST_IMAGE"; then
     # No :latest yet (master.yml `build-ci-test-image` has not pushed one): build it here.
     CI_TEST_IMAGE="${ci_test_repo}:tree-$(git rev-parse 'HEAD^{tree}')"
     echo "no ${ci_test_repo}:latest to pull: building ${CI_TEST_IMAGE} locally"
-    docker buildx build --load --tag "$CI_TEST_IMAGE" \
-      --cache-from "type=registry,ref=${ci_test_repo}:buildcache" \
-      --file integration/ci-test-image/Dockerfile .
+    build_ci_test_image "$CI_TEST_IMAGE"
   fi
 fi
 export CI_TEST_IMAGE
