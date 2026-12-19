@@ -251,7 +251,10 @@ fn wait_times_out_with_typed_locked_and_holders() {
         .unwrap();
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(300), "{took:?}");
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Wall clock on a loaded runner can stretch a 300 ms wait by seconds (a CI run
+    // measured 5.8 s), so this only proves the wait is the one asked for, not the
+    // 30 s ceiling (`MAX_WAIT_MS`).
+    assert!(took < Duration::from_secs(20), "{took:?}");
     assert_eq!(e.kind, ErrorKind::Locked);
     assert_eq!(e.code, -32003);
     let hs = holders_of(&e);
