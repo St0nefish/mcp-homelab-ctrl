@@ -8,8 +8,8 @@
 //! - ZFS: `zfs.resolve_path` names the dataset mounted where the file lives
 //!   (by device, so a nested dataset is found), then `zfs.snapshot` takes
 //!   `<dataset>@pre-<slug>-<timestamp>`, which inherits the dataset's
-//!   `dredge:ttl` or, when it has none, the helper stamps with one from the
-//!   node policy (see [`crate::fs::preop`]).
+//!   retention TTL property or, when it has none, the helper stamps with one
+//!   from the node policy (see [`crate::fs::preop`]).
 //! - btrfs: `btrfs.subvolume_show` on the project directory, then
 //!   `btrfs.snapshot` of it. A project directory that is not a subvolume
 //!   cannot be snapshotted, and the write is refused.
@@ -317,7 +317,7 @@ mod tests {
     }
 
     /// Resolve, then snapshot, both inside the session, the snapshot named
-    /// for the service. Nothing reads or sets the dataset's `dredge:ttl`: the
+    /// for the service. Nothing reads or sets the dataset's TTL property: the
     /// helper stamps the snapshot itself.
     #[tokio::test]
     async fn zfs_resolves_the_path_and_snapshots_the_owning_dataset() {

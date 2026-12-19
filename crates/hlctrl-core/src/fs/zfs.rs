@@ -103,6 +103,26 @@ impl ZfsManager {
         self.guard.lists(crate::fs::guard::Target::Dataset(dataset))
     }
 
+    /// The node's retention TTL property (policy `snapshots.ttl_property`),
+    /// as its helper reports it with the policy (`meta.policy_get`, cached
+    /// per session): what tells a reserved property from an ordinary one
+    /// ([`crate::fs::zfs_mutate::CreateRequest::relaxed_props`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`PrivClient::policy`].
+    pub async fn ttl_property(
+        &self,
+    ) -> crate::error::Result<hlctrl_priv::proto::zfs_ops::TtlProperty> {
+        Ok(self
+            .client()
+            .policy()
+            .await?
+            .policy()
+            .ttl_property()
+            .clone())
+    }
+
     /// The client for this manager's node helper: the route every read in
     /// `fs::zfs_extras` and every step of `fs::destroy` takes.
     pub(crate) fn client(&self) -> PrivClient {

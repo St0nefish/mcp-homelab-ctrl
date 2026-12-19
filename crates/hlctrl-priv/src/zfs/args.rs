@@ -20,6 +20,7 @@ use crate::path::DatasetName;
 use crate::policy::SnapshotTtl;
 use crate::proto::zfs_ops::{
     Dataset, HoldTag, ListDepth, ListView, MountpointPath, PropName, SetProp, SnapshotName,
+    TtlProperty,
 };
 
 macro_rules! display_arg {
@@ -56,7 +57,8 @@ impl PropAssign {
     }
 
     /// [`new`](Self::new), with `value` checked by the rule of a caller of
-    /// kind `caller` ([`SetProp::check_value_for`]).
+    /// kind `caller` ([`SetProp::check_value_for`]) and, for the node's TTL
+    /// property `ttl`, by its rule ([`TtlProperty::check_value`]).
     ///
     /// # Errors
     ///
@@ -65,8 +67,10 @@ impl PropAssign {
         prop: SetProp,
         value: &str,
         caller: crate::proto::role::CallerKind,
+        ttl: &TtlProperty,
     ) -> Result<Self, &'static str> {
         prop.check_value_for(value, caller)?;
+        ttl.check_value(&prop, value)?;
         Ok(Self {
             prop,
             value: value.to_string(),
@@ -311,27 +315,27 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
         .args(datasets)
 }
 
-/// The user property a pre-op snapshot's retention is stamped in
-/// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
-pub const DREDGE_TTL_PROP: &str = crate::proto::zfs_ops::DREDGE_TTL;
-
-/// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a validated
-/// [`SnapshotTtl`] (the policy's or a `zfs.snapshot` caller's).
+/// `<property>=<ttl>` for `zfs snapshot -o`, built only from the node's
+/// validated [`TtlProperty`] and a validated [`SnapshotTtl`] (the policy's
+/// or a `zfs.snapshot` caller's).
 #[derive(Debug, Clone, Copy)]
-pub struct TtlStamp<'t>(pub &'t SnapshotTtl);
+pub struct TtlStamp<'t> {
+    pub prop: &'t TtlProperty,
+    pub ttl: &'t SnapshotTtl,
+}
 
 impl sealed::Sealed for TtlStamp<'_> {}
 impl ArgValue for TtlStamp<'_> {
     fn to_arg(&self) -> Cow<'_, OsStr> {
-        let mut s = OsString::from(DREDGE_TTL_PROP);
+        let mut s = OsString::from(self.prop.as_str());
         s.push("=");
-        s.push(self.0.as_str());
+        s.push(self.ttl.as_str());
         Cow::Owned(s)
     }
 }
 
-/// `$ZFS snapshot [-o dredge:ttl=<ttl>] -- <ds>@<name>`. Never `-r`.
-/// Without `ttl` the snapshot inherits its dataset's `dredge:ttl`.
+/// `$ZFS snapshot [-o <property>=<ttl>] -- <ds>@<name>`. Never `-r`.
+/// Without a stamp the snapshot inherits its dataset's TTL property.
 ///
 /// # Errors
 ///
@@ -339,11 +343,11 @@ impl ArgValue for TtlStamp<'_> {
 pub fn snapshot<'a>(
     zfs: Cmd<'a>,
     snap: &SnapshotName,
-    ttl: Option<&SnapshotTtl>,
+    stamp: Option<TtlStamp<'_>>,
 ) -> Result<Cmd<'a>, ArgvError> {
     let mut c = zfs.lit("snapshot");
-    if let Some(ttl) = ttl {
-        c = c.opt("-o", &TtlStamp(ttl))?;
+    if let Some(stamp) = stamp {
+        c = c.opt("-o", &stamp)?;
     }
     c.end_of_options().arg(snap)
 }
@@ -680,9 +684,11 @@ mod tests {
         let z = || Cmd::new(p.get(Program::Zfs).unwrap());
         let a = ds("tank/a");
         let s = snap("tank/a@pre-x-20260101T000000");
+        let def = TtlProperty::default();
+        let stamp = |ttl| TtlStamp { prop: &def, ttl };
         let ttl14 = crate::policy::SnapshotTtl::parse("14d").unwrap();
         assert_eq!(
-            argv(&snapshot(z(), &s, Some(&ttl14)).unwrap()),
+            argv(&snapshot(z(), &s, Some(stamp(&ttl14))).unwrap()),
             [
                 "snapshot",
                 "-o",
@@ -692,11 +698,33 @@ mod tests {
             ]
         );
         let ttl90m = crate::policy::SnapshotTtl::parse("90m").unwrap();
-        let v = argv(&snapshot(z(), &s, Some(&ttl90m)).unwrap());
-        let stamp = v.iter().position(|a| a == "dredge:ttl=90m").unwrap();
+        let v = argv(&snapshot(z(), &s, Some(stamp(&ttl90m))).unwrap());
+        let at = v.iter().position(|a| a == "dredge:ttl=90m").unwrap();
         let eoo = v.iter().position(|a| a == "--").unwrap();
-        assert!(stamp < eoo, "{v:?}");
-        assert_eq!(v[stamp - 1], "-o");
+        assert!(at < eoo, "{v:?}");
+        assert_eq!(v[at - 1], "-o");
+        // A node's own TTL property is the one stamped.
+        let other = TtlProperty::parse("org.example:retain").unwrap();
+        assert_eq!(
+            argv(
+                &snapshot(
+                    z(),
+                    &s,
+                    Some(TtlStamp {
+                        prop: &other,
+                        ttl: &ttl14
+                    })
+                )
+                .unwrap()
+            ),
+            [
+                "snapshot",
+                "-o",
+                "org.example:retain=14d",
+                "--",
+                "tank/a@pre-x-20260101T000000"
+            ]
+        );
         assert_eq!(
             argv(&snapshot(z(), &s, None).unwrap()),
             ["snapshot", "--", "tank/a@pre-x-20260101T000000"]

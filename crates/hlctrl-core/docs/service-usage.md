@@ -656,20 +656,24 @@ name, judged here.
   can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
   `snapshot` is null when none was). A snapshot that is attempted and fails stops the
   write. The lock is per top-level project directory.
-- A ZFS `pre-` snapshot has a `dredge:ttl`: its dataset's when the dataset sets or
-  inherits one, otherwise its own (the node's policy, default `14d`). It is reaped once
-  that has passed, unless held; roll back within that window. A write's snapshot takes no
+- A ZFS `pre-` snapshot has a retention TTL, in the user property the node's policy
+  names (`snapshots.ttl_property`, `dredge:ttl` by default): its dataset's when the
+  dataset sets or inherits one, otherwise its own (the node's policy, default `14d`). The
+  node's snapshot reaper destroys it once that has passed, unless held; roll back within
+  that window. A write's snapshot takes no
   TTL from the caller; `homelab_snapshot_create` with `ttl` (e.g. `30d`) stamps its own.
 - Dataset properties, rollbacks and snapshot destroys, by role:
-  - **admin:** `homelab_dataset_set` (which asks approval) also sets the `dredge:`
-    properties (a `dredge:ttl` is a retention such as `30d`), `mountpoint` (beneath a
+  - **admin:** `homelab_dataset_set` (which asks approval) also sets the properties in
+    the node's reserved retention namespace (that of its TTL property, `dredge:` by
+    default; the TTL property's value is a retention such as `30d`), `mountpoint` (beneath a
     policy root, onto an absent or empty directory, or `none`/`legacy`), `readonly`,
     `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize`, and a
     `sharenfs` that exports widely (`on`, a `/0` network, a host wildcard, IPv6).
     `homelab_dataset_rollback` and `homelab_snapshot_destroy` take any snapshot, not only
     a `pre-` one. `homelab_dataset_create` takes the same properties, with `mountpoint` as its own
     argument; it asks approval only when the create gives a property a tenant could not
-    set (the `dredge:` properties, `readonly`, `canmount`, a wide `sharenfs`, ...), and a
+    set (the reserved retention properties, `readonly`, `canmount`, a wide `sharenfs`,
+    ...), and a
     create of ordinary properties runs unasked. `encryption` is never settable.
     No `allow_datasets` entry is needed for any of these, or for a dataset destroy (a
     syncoid replica of a retired service, say): the tool asks instead, as an `always`
@@ -678,7 +682,8 @@ name, judged here.
   - **tenant:** the properties a grant may set, on a create as on a set (`compression`,
     `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `xattr`, `acltype`); `pre-`
     snapshots only for a rollback or a snapshot destroy; any other property, on a create
-    or a set, is refused (a `dredge:` one with `reserved_property`). Every dataset
+    or a set, is refused (one in the reserved retention namespace with
+    `reserved_property`). Every dataset
     change, snapshot and hold needs an `allow_datasets` entry (`denied`, rule
     `allow_datasets`); that scope is final.
   - **both:** `block_datasets` refuses a dataset and everything under it, and dockerd's

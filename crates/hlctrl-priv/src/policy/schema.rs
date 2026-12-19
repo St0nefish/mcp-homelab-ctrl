@@ -93,17 +93,23 @@ pub struct SanoidSection {
 }
 
 /// `snapshots`: the pre-op snapshot stamp.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotsSection {
-    /// The `dredge:ttl` each pre-op ZFS snapshot is created with when the
+    /// The retention TTL each pre-op ZFS snapshot is created with when the
     /// request names no `ttl` and its dataset sets or inherits none
     /// ([`super::SnapshotTtl`]: `<n><unit>`,
     /// unit one of `s m h d w y`).
     /// Absent, [`super::DEFAULT_PRE_SNAPSHOT_TTL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_ttl: Option<String>,
+    /// The ZFS user property the node's snapshot reaper reads a `pre-`
+    /// snapshot's retention TTL from (`ns:name`, [`super::TtlProperty`]); its
+    /// namespace is reserved to the admin. Absent,
+    /// [`super::DEFAULT_TTL_PROPERTY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_property: Option<String>,
 }
 
 /// `update`: the release source of `helper.update`.

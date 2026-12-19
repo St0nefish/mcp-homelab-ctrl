@@ -248,7 +248,8 @@ and disagree resolve to the stricter (`propose` over `required` over
     `(key K)` for one key; target `{node, project, name, key?}`): the value is
     gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
     an admin's `homelab_dataset_create` that gives a property a tenant could not
-    set (a reserved `dredge:` property, an admin-only native property such as
+    set (a property in the node's reserved retention namespace, an admin-only
+    native property such as
     `readonly`, `canmount` or `copies`, a `sharenfs` only the owner's grammar
     admits) asks (reason kind `dataset_props`, naming the dataset and each such
     property as `name=value`; target `{node, dataset, mountpoint?, props}`); a
@@ -7009,8 +7010,9 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   entry; `false` writes none, operators only).
 - **Properties by role.** Every value is checked by that property's rule.
   - *Admin* (an operator session, the CLI): the set above, and what
-    `homelab_dataset_set` lets the owner set: a `dredge:*` property (a
-    `dredge:ttl` is a retention such as `30d`), `readonly`, `canmount`,
+    `homelab_dataset_set` lets the owner set: a property in the node's reserved
+    retention namespace (the TTL property's value is a retention such as
+    `30d`), `readonly`, `canmount`,
     `snapdir`, `copies`, `sync`, `primarycache`, `volsize`, and the owner's
     `sharenfs` grammar. `mountpoint` is the `mountpoint` argument, never a
     property (`invalid_input`), so it is planned beneath a policy root; and
@@ -7025,9 +7027,10 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
     no mountpoint directory: `owner`, `group` and `mode` are then `conflict`
     (`data.reason: not_mounted`).
   - *Grant (tenant):* an admin-only native property is `invalid_input` and a
-    `dredge:` property is `forbidden_by_grant` (`fs-dredge` reaps `pre-`
-    snapshots by `dredge:ttl`; the helper itself answers a tenant's `dredge:`
-    property `denied`, `rule: reserved_property`); `sharenfs` is an
+    user property is `forbidden_by_grant` (the server lets a grant set no user
+    property; a node's snapshot reaper destroys `pre-` snapshots by the TTL
+    property, and the helper itself answers a tenant's property in the
+    reserved retention namespace `denied`, `rule: reserved_property`); `sharenfs` is an
     operator's alone (`forbidden_by_grant`, below; the helper keeps a
     tenant's strict grammar of `homelab_dataset_set` behind it). A grant is
     never asked.
@@ -7076,8 +7079,10 @@ node.
   takes (`sharenfs` included), `value` checked by its rule and required
   unless `inherit` is true.
 - The owner (an operator session, the CLI) may also name, behind this
-  tool's approval: a `dredge:*` property (a `dredge:ttl` value is a retention,
-  1 to 6 digits and one unit of `s`, `m`, `h`, `d`, `w` or `y`, e.g. `30d`);
+  tool's approval: a property in the node's reserved retention namespace (a
+  value of the TTL property itself is a retention, 1 to 6 digits and one unit
+  of `s`, `m`, `h`, `d`, `w` or `y`, e.g. `30d`, which the node's helper
+  checks: another value is `schema`, `field: value`);
   `mountpoint` (`none`, `legacy`, or a normalized absolute path that must lie
   strictly beneath a policy root, be allowed by `fs.allow_paths`, and be absent
   or an empty directory: otherwise `denied` or `helper` with `kind: conflict`,
@@ -7108,8 +7113,15 @@ node.
   alone among them), and IPv6 clients (bracket-free, an optional `/0`..`/128`
   prefix). The option set is the same closed one; a space, a quote or an
   unknown option is `invalid_input` for every caller.
-- For a grant, a `dredge:*` property is `denied` (`rule: reserved_property`),
-  and the owner-only properties above are `invalid_input`.
+- For a grant, a property in the reserved retention namespace is `denied`
+  (`rule: reserved_property`), and the owner-only properties above are
+  `invalid_input`.
+- **The reserved retention namespace** is a node fact: the namespace (the text
+  up to and including the first `:`) of the ZFS user property the node policy
+  names as `snapshots.ttl_property` (`dredge:ttl` by default, so `dredge:`),
+  which the node's snapshot reaper reads a `pre-` snapshot's retention TTL
+  from. The helper judges it; the server learns the property from the node's
+  policy (`meta.policy_get`) to decide what an admin's create asks.
 - A dataset that is mounted (by its `mountpoint`, or by a live `legacy`
   mount) where the helper's own files are — `/`, `/etc`, `/var/lib`,
   `/var/lib/hlctrl-priv`, the policy directory, the binary's directory, … — or
@@ -7496,18 +7508,20 @@ Take a snapshot of one dataset (`zfs snapshot`, never `-r`). The node-helper
 op `zfs.snapshot` names it `pre-<slug>-<UTC YYYYmmddTHHMMSS>`: only the `pre-`
 form can be made, so every snapshot this tool takes is a target for
 `homelab_dataset_rollback`, removable with `homelab_snapshot_destroy`, and
-given a `dredge:ttl` user property, after which `fs-dredge` reaps it: the
+given a retention TTL in the node's TTL property (node policy
+`snapshots.ttl_property`, `dredge:ttl` by default), after which the node's
+snapshot reaper destroys it: the
 caller's `ttl` when given, stamped on the snapshot whatever the dataset has;
 otherwise the dataset's own when the dataset sets or inherits one (the
 snapshot inherits it), else one stamped on the snapshot (the node policy's
 `snapshots.pre_ttl`, default `14d`; also when the helper cannot read the
-dataset's). A stamp takes effect only if `fs-dredge` reads the per-snapshot
+dataset's). A stamp takes effect only if the reaper reads the per-snapshot
 property (its contract; not verified here). A hold is the only per-snapshot
 exemption that is certain: a held snapshot is not reaped. Not destructive.
 
 It also places user holds (`zfs hold`, never `-r`). A held snapshot cannot be
 destroyed — not by `homelab_snapshot_destroy`, a rollback past it, a dataset
-destroy, nor `fs-dredge` — until every hold on it is released
+destroy, nor the snapshot reaper — until every hold on it is released
 (`homelab_snapshot_destroy` with `release_hold`). A hold has no expiry.
 
 - **Args:** `dataset?`, `slug?`, `hold?`, `ttl?`, `snapshot?`, `node?`,
@@ -7532,8 +7546,8 @@ destroy, nor `fs-dredge` — until every hold on it is released
     `data.unheld: true`; the snapshot stays, so it is recorded in the
     changelog (op `snapshot.create`, subject the bare snapshot name) and the
     error carries that result as `data.changelog`. With `ttl`, the
-    node-helper stamps it as the new snapshot's `dredge:ttl`
-    (`zfs snapshot -o dredge:ttl=<ttl>`), even when the dataset sets or
+    node-helper stamps it in the new snapshot's TTL property
+    (`zfs snapshot -o <ttl_property>=<ttl>`), even when the dataset sets or
     inherits its own; absent, the snapshot gets the dataset's, else the node
     policy's `snapshots.pre_ttl`. `ttl` is 1 to 6 digits with no leading `0`
     followed by exactly one unit of `s`, `m`, `h`, `d`, `w` or `y` (e.g.
@@ -7560,7 +7574,7 @@ destroy, nor `fs-dredge` — until every hold on it is released
 - **Returns:** take: `{ "node", "snapshot": "pool/ds@pre-<slug>-<timestamp>",
   "hold"?, "ttl"?, "changelog" }` (`hold`, the tag, only when one was placed;
   `ttl`, the caller's, only when one was given: without it the response does
-  not say which `dredge:ttl` the snapshot got); hold:
+  not say which TTL the snapshot got); hold:
   `{ "node", "snapshot", "hold", "changelog" }`. The changelog subject is the
   snapshot, or `<snapshot> hold=<tag>` when a hold was placed.
 
@@ -7593,7 +7607,7 @@ Destroy one snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or `-d`): a
 
 With `release_hold` it destroys nothing: it releases one user hold from the
 snapshot (`zfs release`, never `-r`), so a snapshot with no other hold can then
-be destroyed, and reaped by `fs-dredge`.
+be destroyed, and destroyed by the snapshot reaper once its TTL has passed.
 
 - **Args:** `snapshot`, `release_hold?`, `node?`, `reason?`,
   `changelog?` (§Conventions: omitted, the op's default; `true` records the

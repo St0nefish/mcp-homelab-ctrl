@@ -8,12 +8,12 @@
 //! # The prefix
 //!
 //! A pre-operation snapshot carries the prefix [`PRE_OP_SNAPSHOT_PREFIX`]
-//! (`pre-`). It is ephemeral: `fs-dredge` reaps it once its `dredge:ttl` has
-//! passed.
+//! (`pre-`). It is ephemeral: the node's snapshot reaper destroys it once
+//! the retention TTL in its TTL property has passed.
 //!
-//! # The naming contract with `fs-dredge`
+//! # The naming contract with the snapshot reaper
 //!
-//! `fs-dredge` anchors its allow-list on the literal prefix `pre-`. It
+//! The reaper anchors its allow-list on the literal prefix `pre-`. It
 //! destroys nothing it does not recognise, so a snapshot named outside the
 //! convention is never reaped and becomes permanent debris. The helper emits
 //! exactly:
@@ -26,18 +26,19 @@
 //!
 //! # Every pre-op snapshot has a TTL
 //!
-//! A `homelab_snapshot_create` / `hlctrl snapshot-create` call that names a
-//! `ttl` gets it stamped on the snapshot (`zfs snapshot -o dredge:ttl=<ttl>`),
-//! whatever the dataset has. Without one, and for every snapshot the file
-//! tools take, a ZFS pre-op snapshot whose dataset sets or inherits
-//! `dredge:ttl` inherits it: the operator's override. Any other the helper
-//! creates with a `dredge:ttl` user property of its own, the value from the
-//! node policy's `snapshots.pre_ttl` or the helper's built-in default. No
-//! dataset needs the property set for its `pre-` snapshots to expire. The
-//! helper reads the dataset's property; the controller neither reads nor sets
-//! it. The stamp takes effect only if
-//! `fs-dredge` reads the per-snapshot property (its contract, not verified
-//! here). The TTL grammar is `fs-dredge`'s.
+//! The TTL lives in a ZFS user property the node policy names
+//! (`snapshots.ttl_property`, `dredge:ttl` by default). A
+//! `homelab_snapshot_create` / `hlctrl snapshot-create` call that names a
+//! `ttl` gets it stamped on the snapshot (`zfs snapshot -o
+//! <property>=<ttl>`), whatever the dataset has. Without one, and for every
+//! snapshot the file tools take, a ZFS pre-op snapshot whose dataset sets or
+//! inherits the property inherits it: the operator's override. Any other the
+//! helper creates with the property of its own, the value from the node
+//! policy's `snapshots.pre_ttl` or the helper's built-in default. No dataset
+//! needs the property set for its `pre-` snapshots to expire. The helper
+//! reads the dataset's property; the controller neither reads nor sets it.
+//! The stamp takes effect only if the reaper reads the per-snapshot property
+//! (its contract, not verified here). The TTL grammar is the reaper's.
 //!
 //! A snapshot with a user hold is never reaped, whatever its TTL, until the
 //! hold is released. btrfs has no user properties, so a btrfs pre-op
@@ -47,17 +48,10 @@ use std::fmt;
 
 use crate::fs::error::FsError;
 
-/// The snapshot prefix `fs-dredge`'s allow-list is anchored on.
+/// The snapshot prefix the snapshot reaper's allow-list is anchored on.
 ///
 /// Deliberately **not** the deploy prefix; see the module docs.
 pub const PRE_OP_SNAPSHOT_PREFIX: &str = "pre";
-
-/// The ZFS user property `fs-dredge` reads a snapshot's retention TTL from.
-///
-/// The helper stamps it on every pre-op snapshot; the controller never reads
-/// or writes it. btrfs has no user properties at all
-/// (`docs/operation-safety-architecture.md` §9.2).
-pub const DREDGE_TTL_PROPERTY: &str = "dredge:ttl";
 
 /// Longest slug accepted, in bytes.
 ///
@@ -190,7 +184,8 @@ mod tests {
     // the policy (the dockerd-owned floor, default-deny) inside
     // `zfs.snapshot`. These pin what the controller does with each answer:
     // a refusal fails the capture with its kind kept, nothing is retried or
-    // widened, and `dredge:ttl` is the helper's stamp, never touched here.
+    // widened, and the retention TTL is the helper's stamp, never touched
+    // here.
 
     mod capture {
         use hlctrl_priv::proto::ops::{Holder, HolderTool};
@@ -200,7 +195,6 @@ mod tests {
         };
         use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 
-        use super::super::DREDGE_TTL_PROPERTY;
         use crate::error::{HlError, Result};
         use crate::files::snapshot::capture_pre_write;
         use crate::files::target::FileSelector;
@@ -342,11 +336,11 @@ mod tests {
         }
 
         /// Retention is the helper's stamp: the capture neither reads nor
-        /// sets `dredge:ttl` (or any property), and the snapshot request has
-        /// no field to carry one. The whole ZFS capture is resolve, then
+        /// sets the TTL property (or any property), and the snapshot request
+        /// has no field to carry one. The whole ZFS capture is resolve, then
         /// snapshot.
         #[tokio::test]
-        async fn the_controller_never_reads_or_sets_dredge_ttl() {
+        async fn the_controller_never_reads_or_sets_the_ttl_property() {
             let h = testing::canned_helper();
             on_dataset(&h, "pool/app");
             snapshot_ok(&h);
@@ -356,7 +350,10 @@ mod tests {
                 assert!(!methods.contains(&m), "{methods:?}");
             }
             let params = h.calls_of(Method::ZfsSnapshot)[0].params.to_string();
-            assert!(!params.contains(DREDGE_TTL_PROPERTY), "{params}");
+            assert!(
+                !params.contains(hlctrl_priv::proto::zfs_ops::DEFAULT_TTL_PROPERTY),
+                "{params}"
+            );
             assert!(!params.contains("ttl"), "{params}");
         }
 

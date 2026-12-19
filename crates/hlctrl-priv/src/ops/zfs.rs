@@ -50,7 +50,7 @@ use crate::proto::zfs_ops::{
     CREATE_PROPS_MAX, CreateWarning, DIFF_HIDDEN_MAX, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX,
     DIFF_PATH_BYTES_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow,
     HoldTag, ListDepth, PoolsResult, PropChangeResult, PropName, PropValue, ReadProp, SetNative,
-    SetProp, SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, UserProp, ZfsCreate,
+    SetProp, SnapshotName, SnapshotParams, SnapshotPrefix, SnapshotRow, TtlProperty, ZfsCreate,
     ZfsCreateParams, ZfsCreateResult, ZfsDestroy, ZfsDestroyKeys, ZfsDestroyKeysResult,
     ZfsDestroyParams, ZfsDestroyResult, ZfsDestroySnapshot, ZfsDiff, ZfsDiffParams, ZfsDiffResult,
     ZfsGet, ZfsGetParams, ZfsHold, ZfsHolds, ZfsHoldsParams, ZfsInherit, ZfsInheritParams, ZfsList,
@@ -811,15 +811,12 @@ pub(crate) fn preop_name(
         .map_err(|e| schema("slug", e.to_string()))
 }
 
-/// Whether `d` sets or inherits `dredge:ttl` (any source but `-`). A failed
-/// read answers `false`, so the snapshot is stamped: a policy TTL is safer
-/// than a snapshot whose expiry nobody chose, and the read never fails the
-/// snapshot.
-fn dataset_has_ttl(zfs: &Zfs<'_>, d: &DatasetName) -> bool {
-    let Ok(prop) = UserProp::parse(args::DREDGE_TTL_PROP) else {
-        return false;
-    };
-    get_one(zfs, d, PropName::User(prop)).is_ok_and(|v| v.source != "-")
+/// Whether `d` sets or inherits the node's TTL property `ttl` (any source
+/// but `-`). A failed read answers `false`, so the snapshot is stamped: a
+/// policy TTL is safer than a snapshot whose expiry nobody chose, and the
+/// read never fails the snapshot.
+fn dataset_has_ttl(zfs: &Zfs<'_>, d: &DatasetName, ttl: &TtlProperty) -> bool {
+    get_one(zfs, d, PropName::User(ttl.prop().clone())).is_ok_and(|v| v.source != "-")
 }
 
 fn snapshot(
@@ -833,13 +830,15 @@ fn snapshot(
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Sh))?;
     let zfs = env.zfs();
     // A caller's `ttl` is always stamped, whatever the dataset has. Without
-    // one, a `dredge:ttl` the dataset sets or inherits is the operator's
+    // one, a TTL property the dataset sets or inherits is the operator's
     // override and the snapshot inherits it; otherwise the snapshot carries
     // its own expiry, from the policy.
+    let prop = env.rt.policy.ttl_property();
     let stamp = match &p.ttl {
         Some(ttl) => Some(ttl),
-        None => (!dataset_has_ttl(&zfs, d)).then(|| env.rt.policy.pre_snapshot_ttl()),
-    };
+        None => (!dataset_has_ttl(&zfs, d, prop)).then(|| env.rt.policy.pre_snapshot_ttl()),
+    }
+    .map(|ttl| args::TtlStamp { prop, ttl });
     let cmd = argv(args::snapshot(zfs.zfs()?, &name, stamp))?;
     let out = zfs.capture(&cmd)?;
     if failed_with_exactly(&out, &does_not_exist(&d.to_string())) {
@@ -1119,8 +1118,9 @@ fn create(
              root",
         ));
     }
+    let ttl = rt.policy.ttl_property();
     for k in p.props.keys() {
-        refuse_unsettable(k, d, caller)?;
+        refuse_unsettable(k, d, caller, ttl)?;
     }
     if p.props.len() > CREATE_PROPS_MAX {
         return Err(schema(
@@ -1141,13 +1141,13 @@ fn create(
         .iter()
         .filter(|(k, _)| !(read_only_after && **k == readonly))
         .map(|(k, v)| {
-            PropAssign::new_for(k.clone(), v, caller.kind())
+            PropAssign::new_for(k.clone(), v, caller.kind(), ttl)
                 .map_err(|rule| schema("props", format!("{k}: {rule}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let read_only_assign = if read_only_after {
         Some(
-            PropAssign::new_for(readonly, "on", caller.kind())
+            PropAssign::new_for(readonly, "on", caller.kind(), ttl)
                 .map_err(|rule| schema("props", format!("readonly: {rule}")))?,
         )
     } else {
@@ -1392,24 +1392,29 @@ fn finish_mount(
 // ---------------------------------------------------------------------------
 
 /// Refuse a property `caller` may not name ([`SetProp::settable_by`]): for
-/// a tenant, `denied` (`reserved_property`) for one in
-/// [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS), since a
-/// short `dredge:ttl` makes `fs-dredge` reap every `pre-` recovery point
-/// (§11.6), and `schema` for an admin-only native property, as for any
-/// property the helper cannot set. An admin may name every one (H5.5,
-/// H5.6); the tools that reach these ops ask the owner's approval.
-fn refuse_unsettable(prop: &SetProp, d: &DatasetName, caller: &Caller) -> Result<(), HelperError> {
-    if prop.settable_by(caller.kind()) {
+/// a tenant, `denied` (`reserved_property`) for one in the namespace of the
+/// node's TTL property `ttl` ([`TtlProperty::reserves`]), since a short TTL
+/// makes the snapshot reaper destroy every `pre-` recovery point (§11.6),
+/// and `schema` for an admin-only native property, as for any property the
+/// helper cannot set. An admin may name every one (H5.5, H5.6); the tools
+/// that reach these ops ask the owner's approval.
+fn refuse_unsettable(
+    prop: &SetProp,
+    d: &DatasetName,
+    caller: &Caller,
+    ttl: &TtlProperty,
+) -> Result<(), HelperError> {
+    if prop.settable_by(caller.kind(), ttl) {
         return Ok(());
     }
-    if prop.is_reserved() {
+    if ttl.reserves(prop) {
         return Err(denied(
             "reserved_property",
             &d.to_string(),
             format!(
                 "{prop} is in the reserved `{}` namespace, which only an admin's zfs.set or \
                  zfs.inherit changes",
-                crate::proto::zfs_ops::RESERVED_PROP_NS
+                ttl.namespace()
             ),
         )
         .with("prop", prop.as_str()));
@@ -1471,8 +1476,9 @@ fn set(
 ) -> Result<PropChangeResult, HelperError> {
     let d = p.dataset.name();
     dataset_check_for(&env.rt, d, Operation::Mutate, caller)?;
-    refuse_unsettable(&p.prop, d, caller)?;
-    let assign = PropAssign::new_for(p.prop.clone(), &p.value, caller.kind())
+    let ttl = env.rt.policy.ttl_property();
+    refuse_unsettable(&p.prop, d, caller, ttl)?;
+    let assign = PropAssign::new_for(p.prop.clone(), &p.value, caller.kind(), ttl)
         .map_err(|rule| schema("value", format!("{}: {rule}", p.prop)))?;
     let zfs = env.zfs();
     // An inheritable property reaches every child that inherits it.
@@ -1507,7 +1513,7 @@ fn inherit(
 ) -> Result<PropChangeResult, HelperError> {
     let d = p.dataset.name();
     dataset_check_for(&env.rt, d, Operation::Mutate, caller)?;
-    refuse_unsettable(&p.prop, d, caller)?;
+    refuse_unsettable(&p.prop, d, caller, env.rt.policy.ttl_property())?;
     let zfs = env.zfs();
     if changes_mount(&p.prop) {
         refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;

@@ -62,14 +62,22 @@ fs:
 #sanoid:
 #  config: /etc/sanoid/sanoid.conf
 
-# snapshots: the pre-op ZFS snapshots zfs.snapshot takes. One whose request names a
-# ttl (homelab_snapshot_create / hlctrl snapshot-create --ttl) is stamped with it.
-# Otherwise one whose dataset sets or inherits dredge:ttl inherits it; any other is
-# created with its own dredge:ttl user property (zfs snapshot -o dredge:ttl=<pre_ttl>),
-# so each has an expiry whether or not its dataset sets one. The stamp takes effect only
-# if fs-dredge reads the per-snapshot property (its contract, not verified here). Absent,
-# pre_ttl is 14d. The value is
+# snapshots: the pre-op ZFS snapshots zfs.snapshot takes, and the retention TTL a
+# snapshot reaper on this node reads to destroy them once expired (it must only
+# destroy snapshots whose name starts with pre-, and read the TTL from ttl_property).
+# ttl_property is the ZFS user property (ns:name, lowercase) the TTL is stamped in;
+# absent, dredge:ttl. Its namespace (the text up to and including the first ':') is
+# reserved: a grant token is refused every property in it (denied, reserved_property),
+# while the owner may set and inherit them, and a value of ttl_property itself must be
+# a TTL.
+# A snapshot whose request names a ttl (homelab_snapshot_create / hlctrl
+# snapshot-create --ttl) is stamped with it. Otherwise one whose dataset sets or
+# inherits ttl_property inherits it; any other is created with its own
+# (zfs snapshot -o <ttl_property>=<pre_ttl>), so each has an expiry whether or not its
+# dataset sets one. The stamp takes effect only if the reaper reads the per-snapshot
+# property (its contract, not verified here). Absent, pre_ttl is 14d. The value is
 # 1 to 6 digits and one unit of s, m, h, d, w or y; never and a bare number are
 # refused. A held snapshot is never reaped, whatever its TTL.
 #snapshots:
 #  pre_ttl: 14d
+#  ttl_property: dredge:ttl

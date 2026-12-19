@@ -378,7 +378,7 @@ pub struct Triggers {
     /// `homelab_secret_delete`: every admin delete asks.
     pub secret_delete: Ask,
     /// `homelab_dataset_create`: an admin's create that uses a property a tenant
-    /// could not set (the reserved `dredge:` namespace, an admin-only native
+    /// could not set (the node's reserved retention namespace, an admin-only native
     /// property, a wider `sharenfs`). A create of ordinary properties never asks.
     pub dataset_props: Ask,
     /// `homelab_project_route` (and a routed create): adding or removing a

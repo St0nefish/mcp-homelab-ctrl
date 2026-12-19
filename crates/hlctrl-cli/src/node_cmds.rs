@@ -1267,9 +1267,10 @@ pub enum StorageCmd {
             default_missing_value = zfs_mutate::DEFAULT_HOLD_TAG
         )]
         hold: Option<String>,
-        /// The new snapshot's `dredge:ttl`, e.g. `14d`: 1 to 6 digits (no
-        /// leading 0) and one unit of s, m, h, d, w or y; `never` and a bare
-        /// number are refused. Stamped even when the dataset sets or inherits
+        /// The new snapshot's retention TTL, e.g. `14d`, stamped in the
+        /// node's TTL property (policy `snapshots.ttl_property`, `dredge:ttl`
+        /// by default): 1 to 6 digits (no leading 0) and one unit of s, m, h,
+        /// d, w or y; `never` and a bare number are refused. Stamped even when the dataset sets or inherits
         /// its own [default: the dataset's, else the node policy's
         /// `snapshots.pre_ttl`]. Not valid with `--snapshot`.
         #[arg(long)]
@@ -1326,7 +1327,7 @@ pub enum DatasetCmd {
         /// 16): compression, recordsize, atime, relatime, quota, refquota,
         /// reservation, refreservation, xattr, acltype, sharenfs, readonly,
         /// canmount, snapdir, copies, sync, primarycache, volsize, or `ns:name`
-        /// (the reserved `dredge:` namespace included), each value as
+        /// (the node's reserved retention namespace included), each value as
         /// `dataset-set` checks it. `mountpoint` is the option above.
         #[arg(long = "prop")]
         props: Vec<String>,
@@ -1349,11 +1350,12 @@ pub enum DatasetCmd {
         /// refquota, reservation, refreservation, xattr, acltype, sharenfs,
         /// mountpoint (beneath a policy root, or none/legacy), readonly,
         /// canmount, snapdir, copies, sync, primarycache, volsize, or
-        /// `ns:name` (the reserved `dredge:` namespace included).
+        /// `ns:name` (the node's reserved retention namespace included: that
+        /// of its TTL property, `dredge:ttl` by default).
         prop: String,
         /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`,
-        /// `on` or NFS options such as `rw=@10.0.0.0/8,no_root_squash`; a
-        /// `dredge:ttl` a retention such as `30d`).
+        /// `on` or NFS options such as `rw=@10.0.0.0/8,no_root_squash`; the
+        /// TTL property a retention such as `30d`).
         value: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -5440,7 +5442,8 @@ mod tests {
     }
 
     /// The CLI is the owner: a create takes the properties a tenant may not
-    /// (the `dredge:` namespace, the admin-only natives), asks nothing and
+    /// (the node's reserved retention namespace, the admin-only natives),
+    /// asks nothing and
     /// asks the helper as the admin it is; a mountpoint is no property.
     #[tokio::test]
     async fn dataset_create_takes_the_owners_relaxed_properties() {
@@ -5475,7 +5478,7 @@ mod tests {
         assert_eq!(calls[0].params["role"], serde_json::json!("admin"));
         assert_eq!(calls[0].params["props"]["dredge:ttl"], "30d");
         assert_eq!(calls[0].params["props"]["readonly"], "on");
-        for bad in ["dredge:ttl=soon", "mountpoint=/x", "encryption=on"] {
+        for bad in ["mountpoint=/x", "encryption=on"] {
             let e = run_cmd(
                 &h,
                 &["dataset-create", "pool/new", "--prop", bad],
@@ -5512,7 +5515,6 @@ mod tests {
             // The CLI is the owner: its wider set still has a grammar.
             &["dataset-set", "pool/x", "sharenfs", "rw=a b"],
             &["dataset-set", "pool/x", "mountpoint", "/a/../b"],
-            &["dataset-set", "pool/x", "dredge:ttl", "soon"],
             &["dataset-set", "pool/x", "encryption", "on"],
             &["dataset-inherit", "pool/x", "encryption"],
             &["dataset-share", "pool//x"],

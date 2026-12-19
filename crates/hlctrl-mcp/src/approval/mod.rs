@@ -2122,8 +2122,9 @@ impl crate::HomelabServer {
     /// The approval of an admin's `dataset.create` of `dataset` on `node`
     /// with `props`, the properties among its own that a tenant could not
     /// set ([`hlctrl_core::fs::zfs_mutate::CreateRequest::relaxed_props`],
-    /// each `name=value`; trigger `dataset_props`): the reserved `dredge:`
-    /// namespace can switch retention off for what the dataset holds, and
+    /// each `name=value`; trigger `dataset_props`): the node's reserved
+    /// retention namespace can switch retention off for what the dataset
+    /// holds, and
     /// the admin-only natives change what it stores and shares. A create of
     /// no such property is not asked about. `dataset_props: never` lets it
     /// run unasked. A grant is never asked: the properties are refused to a

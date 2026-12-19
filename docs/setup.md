@@ -246,7 +246,8 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind. A node may have several `projects: true` roots (they may not overlap); a project create names one with `root`, or takes the one holding the inventory `docker_root` when exactly one does |
 | `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's `homelab_dataset_create` there asks (`write_unlisted_dataset`; `block_datasets` binds both) |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
-| `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
+| `snapshots.pre_ttl` | the retention TTL of pre-op ZFS snapshots; absent, the built-in default |
+| `snapshots.ttl_property` | the ZFS user property (`ns:name`) the node's snapshot reaper reads that TTL from, whose namespace is reserved to the admin; absent, `dredge:ttl` |
 | `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
 | `btrfs.subvolumes` | where the btrfs subvolume ops may create and delete; absent, those ops are refused. On a `filesystem: btrfs` node it must cover the projects root for `homelab_project_create` and `homelab_project_teardown` to create and delete a project's subvolume |
 
@@ -387,7 +388,8 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
 - `root_itself`: `ask` before an admin's `homelab_file_attrs` on a policy root itself.
 - `secret_delete`: `ask` before every admin `homelab_secret_delete`.
 - `dataset_props`: `ask` (the default) before an admin's `homelab_dataset_create` that gives
-  a property a tenant could not set (a `dredge:` property, an admin-only native property
+  a property a tenant could not set (one in the node's reserved retention namespace, the
+  namespace of `snapshots.ttl_property`; an admin-only native property
   such as `readonly`, a wider `sharenfs`); `never` lets it run unasked. A create of
   ordinary properties never asks.
 
@@ -1687,8 +1689,13 @@ is set. A callback receiver verifies `X-Hlctrl-Signature` (HMAC-SHA256 over
   `HOME` already; another uid has no passwd entry, so `HOME` is `/`. The server does not hand `op`
   that `HOME` (an unset, empty or `/` `HOME` is replaced by the system temp directory), so the
   fetch itself still runs; such a uid is nonetheless unusable, since ssh refuses it (above).
-- **`policy.example.yaml`** is shaped by one deployment: its paths, project names and the
-  `dredge:ttl` snapshot property (read by a separate tool, `fs-dredge`) are examples.
+- **`policy.example.yaml`** is shaped by one deployment: its paths and project names are
+  examples.
+- **Snapshot retention needs a reaper on the node.** The helper stamps a retention TTL on
+  every `pre-` ZFS snapshot (in `snapshots.ttl_property`, `dredge:ttl` by default), but
+  nothing in this project destroys an expired one: a node needs its own reaper that
+  destroys only `pre-*` snapshots whose TTL has passed, reading the property the policy
+  names. Without one, `pre-` snapshots accumulate until removed by hand.
 - **`ssh_user`** in `nodes.yaml` is required but does not select the login; `HL_SSH_USER`
   does, for every node.
 - **`SSH_PORT`** is one value for all nodes.

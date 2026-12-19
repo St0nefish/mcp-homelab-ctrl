@@ -173,7 +173,7 @@ impl fmt::Display for BtrfsSnapshotPath {
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] when `hold`, `ttl` or `snapshot` is given:
-/// btrfs has no user holds and no user properties (a `dredge:ttl`).
+/// btrfs has no user holds and no user properties (a retention TTL).
 pub fn refuse_zfs_snapshot_extras(
     hold: Option<&str>,
     ttl: Option<&str>,

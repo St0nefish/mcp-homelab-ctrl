@@ -62,3 +62,7 @@ btrfs:
 sanoid:
   config: /etc/sanoid/sanoid.conf
 
+# A TTL property other than the default, so the suite proves the helper reads and
+# stamps the one the policy names (helper_happy.rs).
+snapshots:
+  ttl_property: itest:ttl
