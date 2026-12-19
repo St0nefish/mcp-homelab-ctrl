@@ -403,7 +403,7 @@ mod tests {
             "curl: (7) Failed to connect to localhost port 6767 after 0 ms",
             "2026-11-25T16:29:11.123456789Z connection to db.example.test refused",
             "pid 1234 uptime 3 days, 5 sessions",
-            "oauth2:client:dbm-manager",
+            "oauth2:client:app-manager",
             "Basic auth failed\r\nnext line\ttabbed",
             "ünïcödé — ok ✓",
         ] {

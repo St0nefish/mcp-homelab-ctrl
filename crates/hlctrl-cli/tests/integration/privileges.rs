@@ -1,5 +1,5 @@
 //! VM integration test: `hlctrl privileges --check` against the guest's
-//! helper (§12.4 of `docs/decisions/node-privileged-helper.md`).
+//! helper (§12.4 of `docs/node-privileged-helper.md`).
 //!
 //! The binary runs with a one-node inventory naming the VM and connects as
 //! `hlctrl` (the `HL_SSH_USER` default), so it takes the same route the

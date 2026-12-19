@@ -478,17 +478,17 @@ async fn plan_zfs(
         &props,
         ctx.caller.clone(),
     )?;
+    let zfs = ctx.zfs(&req.node, Lifecycle::Create.op()).await?;
     // The caller's own beyond what a tenant may set (configured ones are
     // the owner's, never asked about).
     let caller_props: Vec<String> = create
-        .relaxed_props()
+        .relaxed_props(&zfs.ttl_property().await?)
         .into_iter()
         .filter(|p| {
             let name = p.split('=').next().unwrap_or_default();
             req.props.contains_key(name)
         })
         .collect();
-    let zfs = ctx.zfs(&req.node, Lifecycle::Create.op()).await?;
     let unlisted = (!zfs.lists_dataset(&dataset)).then(|| dataset.to_string());
     Ok((dataset, create, exists, caller_props, unlisted))
 }

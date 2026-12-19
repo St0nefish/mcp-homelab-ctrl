@@ -79,10 +79,11 @@ grant's allowance or the baseline. An admin is not affected.
   runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
   `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
   destroy, sanoid changes, image prune, volume remove, helper update, compose baseline changes, project
-  rename and teardown, job removal, grant create, update, extend and
+  rename and teardown, service remove, job removal, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
   something new outside the project (**compose-operations**), an exec, copy-in or one-shot
-  into a privileged container, a call on the server's own project, a change of a policy root's
+  into a privileged container, a call on the server's own project, a reverse-proxy network
+  added to or removed from a node's reverse proxy (which recreates it), a change of a policy root's
   own attributes, a change of a path no `allow_paths` entry covers (a host file outside
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
   create with a property a tenant could not set or of a dataset no `allow_datasets` entry
@@ -95,7 +96,7 @@ grant's allowance or the baseline. An admin is not affected.
   every space unchanged), and the user approves that call. If `homelab_approve` answers
   `approval_mismatch` with a `data.summary`, your copy differed: call `homelab_approve`
   again with `data.approval_id` and `data.summary` of that answer, exactly as given, never
-  a summary you edited. After the third mismatch the held call is discarded
+  a summary you edited. Repeated mismatches discard the held call
   (`approval_stale`): redo the original call. A call asks at most once, its question listing every
   reason it needs. A decline is final: do not retry the call to ask again unless the user
   says so. A result with `approval_warning` ran without asking the user, because no
@@ -141,8 +142,8 @@ grant's allowance or the baseline. An admin is not affected.
   compose labels. Prefer one project per top-level directory.
 - The project name is the top-level `name:` in the compose file if it is a plain string,
   else the directory name normalised like compose does (lowercase, characters outside
-  `[a-z0-9_-]` dropped). `Nextcloud` becomes `nextcloud`; `home.assistant` becomes
-  `homeassistant`. Two directories that resolve to the same name are `ambiguous`.
+  `[a-z0-9_-]` dropped, leading `_` and `-` trimmed). `Nextcloud` becomes `nextcloud`;
+  `home.assistant` becomes `homeassistant`. Two directories that resolve to the same name are `ambiguous`.
 - Never create symlinks or hard links in a project: any symlink component in a path is
   refused, and a hard-linked file cannot be modified.
 - Do not leave `.bak`, `.orig` or timestamped copies in the project. The directory is the
@@ -248,6 +249,11 @@ is also checked for what it sets that widens the container itself.
   table gives, or the project's baseline holds it (reported `baseline`, see
   **compose-operations**); the allowance applies from each grant rule that covers
   the project, for every service or the services the rule names. An admitted one reports `allowance:<field>`.
+
+The network and volume rules (`network_driver`, `other_project_network`, `unowned_network`,
+`volume_driver`, `other_project_volume`, `unowned_volume`) follow the same admin and tenant
+split and are listed in the table under **bind-mounts**, with the allowance fields that
+admit them (`networks`, `network_drivers`, `volumes`, `volume_drivers`).
 
 | You wrote | Rule | Tenant allowance field |
 |---|---|---|
@@ -455,8 +461,8 @@ name, judged here.
   `scrubbed_file`): an edit would write `<redacted>` over the secret. Move the value into
   `secrets/` with `homelab_secret_set` and deliver it with `homelab_secret_wire`.
 - Loki lines (container history and host journals, `homelab_logs`) are not scrubbed by the
-  node: Alloy redacts secrets before it ships a line to Loki, so they come back as Loki
-  holds them, for an operator (admin) and a grant (tenant) alike, and a node that is down
+  node: the deployment's log collector (Alloy) is expected to redact secrets before it
+  ships a line to Loki, so they come back as Loki holds them, for an operator (admin) and a grant (tenant) alike, and a node that is down
   does not stop the read. History from before that redaction was never filtered. The node-wide
   set serves a container in no project, or in a project outside every projects root, and a
   `homelab_file_read` outside every project; a grant is refused there (`denied`, rule
@@ -624,7 +630,7 @@ name, judged here.
     missing parents (`forbidden_by_grant`, nothing created). A project grant covers them.
     The floor and the secret area still refuse.
 - A file can be under the owner's `file_rules` (`server.yaml`): a path pattern that fixes
-  its owner, group or mode (a `.kbackup.toml` that must be root's, say). A write or edit of a
+  its owner, group or mode (a backup tool's config file that must be root's, say). A write or edit of a
   covered file gives a new file the rule's values in place of its directory's and sets an
   existing file's to them after the write, so you need not pass them. A rule's values need
   no `file.attrs` allowance.
@@ -650,20 +656,24 @@ name, judged here.
   can be taken, a `pre-` snapshot of the dataset that owns the path (the response's
   `snapshot` is null when none was). A snapshot that is attempted and fails stops the
   write. The lock is per top-level project directory.
-- A ZFS `pre-` snapshot has a `dredge:ttl`: its dataset's when the dataset sets or
-  inherits one, otherwise its own (the node's policy, default `14d`). It is reaped once
-  that has passed, unless held; roll back within that window. A write's snapshot takes no
+- A ZFS `pre-` snapshot has a retention TTL, in the user property the node's policy
+  names (`snapshots.ttl_property`, `dredge:ttl` by default): its dataset's when the
+  dataset sets or inherits one, otherwise its own (the node's policy, default `14d`). The
+  node's snapshot reaper destroys it once that has passed, unless held; roll back within
+  that window. A write's snapshot takes no
   TTL from the caller; `homelab_snapshot_create` with `ttl` (e.g. `30d`) stamps its own.
 - Dataset properties, rollbacks and snapshot destroys, by role:
-  - **admin:** `homelab_dataset_set` (which asks approval) also sets the `dredge:`
-    properties (a `dredge:ttl` is a retention such as `30d`), `mountpoint` (beneath a
+  - **admin:** `homelab_dataset_set` (which asks approval) also sets the properties in
+    the node's reserved retention namespace (that of its TTL property, `dredge:` by
+    default; the TTL property's value is a retention such as `30d`), `mountpoint` (beneath a
     policy root, onto an absent or empty directory, or `none`/`legacy`), `readonly`,
     `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize`, and a
     `sharenfs` that exports widely (`on`, a `/0` network, a host wildcard, IPv6).
     `homelab_dataset_rollback` and `homelab_snapshot_destroy` take any snapshot, not only
     a `pre-` one. `homelab_dataset_create` takes the same properties, with `mountpoint` as its own
     argument; it asks approval only when the create gives a property a tenant could not
-    set (the `dredge:` properties, `readonly`, `canmount`, a wide `sharenfs`, ...), and a
+    set (the reserved retention properties, `readonly`, `canmount`, a wide `sharenfs`,
+    ...), and a
     create of ordinary properties runs unasked. `encryption` is never settable.
     No `allow_datasets` entry is needed for any of these, or for a dataset destroy (a
     syncoid replica of a retired service, say): the tool asks instead, as an `always`
@@ -672,7 +682,8 @@ name, judged here.
   - **tenant:** the properties a grant may set, on a create as on a set (`compression`,
     `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `xattr`, `acltype`); `pre-`
     snapshots only for a rollback or a snapshot destroy; any other property, on a create
-    or a set, is refused (a `dredge:` one with `reserved_property`). Every dataset
+    or a set, is refused (one in the reserved retention namespace with
+    `reserved_property`). Every dataset
     change, snapshot and hold needs an `allow_datasets` entry (`denied`, rule
     `allow_datasets`); that scope is final.
   - **both:** `block_datasets` refuses a dataset and everything under it, and dockerd's
@@ -846,7 +857,7 @@ name, judged here.
   `homelab_compose_remove` tool and `hlctrl compose rm`): naming one service removes
   that service's stopped containers only, naming a container removes its service's,
   and naming the project removes the whole project's. An explicit `services` list
-  wins over that. `down` and `rmi` are per project and always were: they stop and
+  wins over that. `down` and `rmi` are per project: they stop and
   remove the project's containers (and, for `rmi`, its images), whatever the name you
   gave matched. Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
@@ -1127,9 +1138,10 @@ Each rule, with the right form:
   service lists its networks (no implicit `default`).
 
 - `standards:network_internal` (error): the project's own bridge networks are
-  `internal: true`. `standards:egress_owner` (error): an egress network (`net-internet`, on
-  some nodes `net-vpn`) is declared only by its configured owner; everyone else declares
-  it `external: true`.
+  `internal: true`; an egress network is the exception. `standards:egress_owner` (error): an
+  egress network (one the node's `egress` config lists with its owner project, for example
+  `net-internet`) is declared only by that owner; everyone else declares it
+  `external: true`.
 
   ```yaml
   networks:
@@ -1145,10 +1157,9 @@ Each rule, with the right form:
   (`services.<svc>.networks.<net>.gw_priority`, Docker Engine 28 and newer), so peers
   resolve on the internal network first and the default route stays on the egress one.
   The expected value comes from the network, never from the caller:
-  - **`label`:** the network's own label (the server's `standards.gw_priority_label`; this
-    homelab uses `com.example.gw-priority: "-1"`, beside its own marker
-    `com.example.egress: "true"`, which the checks do not read), read from the live network, or from
-    the compose file that declares it when it does not exist yet. A value that is not an
+  - **`label`:** the network's own label (the label key is the server's
+    `standards.gw_priority_label`, for example `com.example.gw-priority: "-1"`), read from
+    the live network, or from the compose file that declares it when it does not exist yet. A value that is not an
     integer is a `gw_priority_label` warning on the network.
   - **`derived`:** an unlabelled non-internal `bridge` network expects `-1`. Labelling the
     network makes it explicit.
@@ -1158,7 +1169,8 @@ Each rule, with the right form:
   Each finding names the service, the network, the `expected` value and its `source`, and
   carries `yaml`: the exact line to add under the attachment, or, for the list form
   `networks: [a, b]` (which cannot carry it), the whole `networks:` block in the map form.
-  The table below lists, per node, every network and what it expects.
+  `homelab_usage` appends a live table to this section (when the server can read the
+  nodes) that lists, per node, every network and what it expects.
 
   ```yaml
       networks:
@@ -1175,8 +1187,8 @@ Each rule, with the right form:
   `standards:net_traefik` (errors): a `traefik.enable=true` service has the label
   `traefik.docker.network=net-rp-<slug>` (slug at most 16 characters), joins that network
   and the project declares it `external: true`; a service without `traefik.enable=true`
-  joins no `net-rp-*`; nothing new joins the legacy `net-traefik` (what the project's
-  baseline already holds there stays).
+  joins no `net-rp-*`; nothing new joins the shared `net-traefik` network (what the
+  project's baseline already holds there stays).
 
   ```yaml
       labels:
@@ -1192,14 +1204,15 @@ Each rule, with the right form:
   are declared (not `external`) only by the configured traefik project.
 
 - `standards:address_range` (error), `standards:address_comment` (warning): an `ipam`
-  subnet or an `ipv4_address` pin lies inside the node's pinned range (the upper /17 of
-  its docker /16, never 172.x) and carries a comment, on its line or the line above,
-  naming what depends on it. Macvlan and ipvlan networks are exempt.
+  subnet or an `ipv4_address` pin lies inside the node's `pinned_range` (set per node in
+  the server's `standards` config; checked only when one is set) and carries a comment, on
+  its line or the line above, naming what depends on it. Macvlan and ipvlan networks are
+  exempt.
 
   ```yaml
       ipam:
         config:
-          - subnet: 198.51.130.0/24  # host policy routing for the VPN
+          - subnet: 203.0.113.0/24  # host policy routing for the VPN
   ```
 
 - `standards:socket_proxy` (error): every service that mounts `/var/run/docker.sock`,
@@ -1302,7 +1315,7 @@ Each rule, with the right form:
 Create, route, rename and tear down a project with the `homelab_project_*` tools rather
 than by hand: each is one call that plans every step first and then runs them in order.
 
-- **Plan first.** Pass `preflight: true` (create, teardown, rename, service create, service remove) to see the steps,
+- **Plan first.** Pass `preflight: true` (create, teardown, rename, service create, update and remove) to see the steps,
   the dependents and what is left for you, with nothing changed. A refusal at plan time
   changes nothing.
 - **A stopped call is re-run, not repaired.** A failed step ends the call with
@@ -1381,7 +1394,7 @@ than by hand: each is one call that plans every step first and then runs them in
   up to the file, since a container of it may be stopped or the one an earlier call left.
   Anything else in the
   file — a `depends_on`, a port, a mount, a top-level declaration — is edited with the
-  file tools, as before.
+  file tools.
 - **Removing a service** is `homelab_service_remove` (`hlctrl service-remove`): one call
   that stops and removes its containers and takes out everything only it used: its bind
   directories and files beneath the project directory, its child dataset or subvolume,
@@ -1414,8 +1427,9 @@ than by hand: each is one call that plans every step first and then runs them in
   remains to say what the service used — so no data, volume, network, env key or file is
   touched and `remove_data` has no effect. Job containers of that label are left for the
   job tools and listed in `warnings`.
-- **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's
-  traefik, or takes it away. Join the network from the project's own compose file.
+- **`homelab_project_route`** (`action` `add` or `remove`) adds or removes the
+  `net-rp-<slug>` network (slug `[a-z0-9][a-z0-9-]*`, at most 16 characters) on the node's
+  traefik project. Join the network from the project's own compose file.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
   host units and scripts, sanoid sections, other projects on its networks, and the lines
   of compose and `.env` files that name the project's directory. Those the tool does not
@@ -1503,10 +1517,11 @@ than by hand: each is one call that plans every step first and then runs them in
 - A directory with no compose file is still a project, so the first compose file can be
   written into it; compose operations there return `not_found` (`no_compose_file`).
 - A project that is not found is usually in a hidden directory, in `archive` or
-  `repositories`, nested below a top-level directory without `.hlctrl.yaml`, or not
-  a regular compose file name.
-- Service-name arguments use `[A-Za-z0-9._-]`, at most 64 characters, no leading `-`,
-  no wildcards.
+  `repositories`, nested below a top-level directory that has no `.hlctrl.yaml`
+  `discover.search` entry reaching it, or not a regular compose file name
+  (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`).
+- Service-name arguments are `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes, no wildcards.
+  Project names are `[a-z0-9][a-z0-9_-]*`, at most 64 bytes.
 
 ## refusals
 

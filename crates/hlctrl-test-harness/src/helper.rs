@@ -4,7 +4,7 @@
 //! policy, and the `hlctrl` account (whose key is the VM's test key). Suites
 //! reach it the way the controller does: a pooled SSH session as `hlctrl`, one
 //! session channel per connection running the forced relay (§3.2 of
-//! `docs/decisions/node-privileged-helper.md`). Setup and after-the-fact checks
+//! `docs/node-privileged-helper.md`). Setup and after-the-fact checks
 //! on the guest go through [`guest_root`], as the login user with sudo, never
 //! through the helper under test.
 

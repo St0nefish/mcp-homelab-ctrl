@@ -4,7 +4,7 @@
 //! Resolves the service to a single node+container as `homelab_logs` does
 //! ([`resolve_logs_container`]), then calls the helper op
 //! `docker.container_detail` (§11.9 of
-//! `docs/decisions/node-privileged-helper.md`) and masks the env it returns
+//! `docs/node-privileged-helper.md`) and masks the env it returns
 //! ([`inspect_of`]). The two steps are separate so a caller can authorize the
 //! resolved container before it is read; [`inspect`] runs both.
 //!

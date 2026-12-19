@@ -81,7 +81,7 @@ pub enum PolicyError {
         #[source]
         source: NameError,
     },
-    /// The `update` section: `field` is `registry_url` or `public_key`.
+    /// The `update` section: `field` is `releases_url` or `public_key`.
     #[error("update.{field} {rule}")]
     Update {
         field: &'static str,
@@ -90,6 +90,12 @@ pub enum PolicyError {
     /// `snapshots.pre_ttl` is not a [`SnapshotTtl`].
     #[error("snapshots.pre_ttl {value:?} {rule}")]
     PreTtl { value: String, rule: &'static str },
+    /// `snapshots.ttl_property` is not a ZFS user property name.
+    #[error("snapshots.ttl_property: {source}")]
+    TtlProperty {
+        #[source]
+        source: NameError,
+    },
     /// `sanoid.config` is not an absolute, normalized path to a file named
     /// `sanoid.conf`.
     #[error("sanoid.config {value:?} {rule}")]
@@ -142,7 +148,7 @@ impl Sanoid {
     }
 }
 
-/// The `dredge:ttl` stamped on a pre-op snapshot (one whose dataset sets or
+/// The retention TTL stamped on a pre-op snapshot (one whose dataset sets or
 /// inherits none) when the policy has no `snapshots.pre_ttl`.
 pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
 
@@ -150,10 +156,14 @@ pub const DEFAULT_PRE_SNAPSHOT_TTL: &str = "14d";
 /// types, whose `ttl` param is the same value.
 pub use crate::proto::zfs_ops::SnapshotTtl;
 
+/// The type of `snapshots.ttl_property` and its default; defined with the
+/// ZFS wire types, whose property checks take it.
+pub use crate::proto::zfs_ops::{DEFAULT_TTL_PROPERTY, TtlProperty};
+
 /// The validated `update` section (§11.2, `helper.update`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
-    registry_url: String,
+    releases_url: String,
     public_key: [u8; 32],
     channel: schema::UpdateChannel,
 }
@@ -165,12 +175,12 @@ impl Update {
     ///
     /// [`PolicyError::Update`] naming the field and the rule it broke.
     pub fn from_section(s: &schema::UpdateSection) -> Result<Self, PolicyError> {
-        check_registry_url(&s.registry_url).map_err(|rule| PolicyError::Update {
-            field: "registry_url",
+        check_releases_url(&s.releases_url).map_err(|rule| PolicyError::Update {
+            field: "releases_url",
             rule,
         })?;
         Ok(Self {
-            registry_url: s.registry_url.clone(),
+            releases_url: s.releases_url.clone(),
             public_key: decode_public_key(&s.public_key).map_err(|rule| PolicyError::Update {
                 field: "public_key",
                 rule,
@@ -179,9 +189,11 @@ impl Update {
         })
     }
 
-    /// The generic package base: `https://`, no trailing `/`.
-    pub fn registry_url(&self) -> &str {
-        &self.registry_url
+    /// The releases download base (on GitHub,
+    /// `https://github.com/<owner>/<repo>/releases/download`): `https://`, no
+    /// trailing `/`.
+    pub fn releases_url(&self) -> &str {
+        &self.releases_url
     }
 
     /// The raw Ed25519 public key.
@@ -198,7 +210,7 @@ impl Update {
 /// userinfo `@`, query `?`, fragment `#`, escape `%` or space), at most 512
 /// bytes, with a host, an optional numeric port, and a path of non-empty
 /// components none of which is `.` or `..`, and no trailing `/`.
-fn check_registry_url(url: &str) -> Result<(), &'static str> {
+fn check_releases_url(url: &str) -> Result<(), &'static str> {
     if url.len() > 512 {
         return Err("must be at most 512 bytes");
     }
@@ -355,6 +367,7 @@ pub struct Policy {
     sanoid: Option<Sanoid>,
     btrfs_subvolumes: Option<RuleSet>,
     pre_snapshot_ttl: SnapshotTtl,
+    ttl_property: TtlProperty,
 }
 
 impl Policy {
@@ -432,6 +445,16 @@ impl Policy {
             value: raw_ttl.to_string(),
             rule,
         })?;
+        let ttl_property = match file
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.ttl_property.as_deref())
+        {
+            Some(raw) => {
+                TtlProperty::parse(raw).map_err(|source| PolicyError::TtlProperty { source })?
+            }
+            None => TtlProperty::default(),
+        };
 
         Ok(Self {
             file,
@@ -443,14 +466,22 @@ impl Policy {
             sanoid,
             btrfs_subvolumes,
             pre_snapshot_ttl,
+            ttl_property,
         })
     }
 
-    /// The `dredge:ttl` `zfs.snapshot` stamps on each pre-op snapshot whose
+    /// The retention TTL `zfs.snapshot` stamps on each pre-op snapshot whose
     /// dataset sets or inherits none: `snapshots.pre_ttl`, or
     /// [`DEFAULT_PRE_SNAPSHOT_TTL`].
     pub fn pre_snapshot_ttl(&self) -> &SnapshotTtl {
         &self.pre_snapshot_ttl
+    }
+
+    /// The ZFS user property the node's snapshot reaper reads a `pre-`
+    /// snapshot's retention TTL from, whose namespace is reserved to the
+    /// admin: `snapshots.ttl_property`, or [`DEFAULT_TTL_PROPERTY`].
+    pub fn ttl_property(&self) -> &TtlProperty {
+        &self.ttl_property
     }
 
     /// The `update` section, when the policy has one: `helper.update` is
@@ -999,20 +1030,20 @@ pub(crate) mod tests {
     fn the_update_section_is_optional_and_validated() {
         assert!(policy(base()).unwrap().update().is_none());
         let p = with_update(serde_json::json!({
-            "registry_url": "https://git.example.org/api/packages/example-org/generic",
+            "releases_url": "https://github.com/example-org/hlctrl/releases/download",
             "public_key": KEY,
         }))
         .unwrap();
         let u = p.update().unwrap();
         assert_eq!(
-            u.registry_url(),
-            "https://git.example.org/api/packages/example-org/generic"
+            u.releases_url(),
+            "https://github.com/example-org/hlctrl/releases/download"
         );
         assert_eq!(u.public_key(), &[0; 32]);
         assert_eq!(u.channel(), schema::UpdateChannel::Release);
         // A port, and an explicit channel.
         with_update(serde_json::json!({
-            "registry_url": "https://git.example.test:8443/api/packages/o/generic",
+            "releases_url": "https://git.example.test:8443/o/hlctrl/releases/download",
             "public_key": KEY,
             "channel": "release",
         }))
@@ -1020,14 +1051,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_registry_url_must_be_a_plain_https_url() {
+    fn the_releases_url_must_be_a_plain_https_url() {
         for bad in [
-            "http://git.example.test/api/packages/o/generic",
+            "http://github.com/o/r/releases/download",
             "ftp://git.example.test/x",
             "git.example.test/x",
             "https://",
             "https:///x",
-            "https://git.example.test/api/packages/o/generic/",
+            "https://github.com/o/r/releases/download/",
             "https://git.example.test/",
             "https://user:pw@git.example.test/x",
             "https://user@git.example.test/x",
@@ -1046,13 +1077,13 @@ pub(crate) mod tests {
             "HTTPS://git.example.test/x",
             "https://git.example.test/x\n",
         ] {
-            let e = with_update(serde_json::json!({"registry_url": bad, "public_key": KEY}))
+            let e = with_update(serde_json::json!({"releases_url": bad, "public_key": KEY}))
                 .unwrap_err();
             assert!(
                 matches!(
                     e,
                     PolicyError::Update {
-                        field: "registry_url",
+                        field: "releases_url",
                         ..
                     }
                 ),
@@ -1061,9 +1092,9 @@ pub(crate) mod tests {
         }
         let long = format!("https://git.example.test/{}", "a".repeat(600));
         assert!(matches!(
-            with_update(serde_json::json!({"registry_url": long, "public_key": KEY})),
+            with_update(serde_json::json!({"releases_url": long, "public_key": KEY})),
             Err(PolicyError::Update {
-                field: "registry_url",
+                field: "releases_url",
                 ..
             })
         ));
@@ -1086,7 +1117,7 @@ pub(crate) mod tests {
             "MCowBQYDK2VwAyEA1CtOuIo/D/Sq3B73w7v+MuXJsE8D+gx0pqlz5D4fMjY=".into(),
         ] {
             let e = with_update(serde_json::json!({
-                "registry_url": "https://git.example.test/x",
+                "releases_url": "https://git.example.test/x",
                 "public_key": bad,
             }))
             .unwrap_err();
@@ -1106,9 +1137,9 @@ pub(crate) mod tests {
     #[test]
     fn the_update_section_refuses_unknown_keys_and_channels() {
         for bad in [
-            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "url": "x"}),
-            serde_json::json!({"registry_url": "https://g/x", "public_key": KEY, "channel": "dev"}),
-            serde_json::json!({"registry_url": "https://g/x"}),
+            serde_json::json!({"releases_url": "https://g/x", "public_key": KEY, "url": "x"}),
+            serde_json::json!({"releases_url": "https://g/x", "public_key": KEY, "channel": "dev"}),
+            serde_json::json!({"releases_url": "https://g/x"}),
             serde_json::json!({"public_key": KEY}),
         ] {
             let mut v = base();
@@ -1123,7 +1154,7 @@ pub(crate) mod tests {
     #[test]
     fn policy_get_never_carries_the_update_section() {
         let p = with_update(serde_json::json!({
-            "registry_url": "https://git.example.test/x",
+            "releases_url": "https://git.example.test/x",
             "public_key": KEY,
         }))
         .unwrap();
@@ -1132,6 +1163,7 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         let file = get.to_file();
         assert!(file.update.is_none());
@@ -1182,6 +1214,7 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         assert!(get.to_file().sanoid.is_none());
     }
@@ -1234,7 +1267,58 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
+            ttl_property: None,
         };
         assert!(get.to_file().snapshots.is_none());
+    }
+
+    #[test]
+    fn the_ttl_property_defaults_and_is_overridable() {
+        assert_eq!(
+            policy(base()).unwrap().ttl_property().as_str(),
+            DEFAULT_TTL_PROPERTY
+        );
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"pre_ttl": "7d"});
+        assert_eq!(
+            policy(v).unwrap().ttl_property().as_str(),
+            DEFAULT_TTL_PROPERTY
+        );
+        let mut v = base();
+        v["snapshots"] = serde_json::json!({"ttl_property": "org.example:retain"});
+        let p = policy(v).unwrap();
+        assert_eq!(p.ttl_property().as_str(), "org.example:retain");
+        assert_eq!(p.ttl_property().namespace(), "org.example:");
+        // The property, and only it of the section, reaches the controller.
+        let get = crate::proto::ops::PolicyGetResult {
+            digest: "sha256:00".into(),
+            peer_uid: p.peer_uid(),
+            roots: p.file().roots.clone(),
+            fs: p.file().fs.clone(),
+            ttl_property: Some(p.ttl_property().clone()),
+        };
+        let back = Policy::from_file(get.to_file()).unwrap();
+        assert_eq!(back.ttl_property().as_str(), "org.example:retain");
+    }
+
+    #[test]
+    fn a_bad_ttl_property_fails_the_load() {
+        for bad in [
+            "",
+            "ttl",
+            "Dredge:ttl",
+            "dredge:",
+            "-x:ttl",
+            "a b:c",
+            "x:ttl\n",
+        ] {
+            let mut v = base();
+            v["snapshots"] = serde_json::json!({"ttl_property": bad});
+            let e = policy(v).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::TtlProperty { .. }),
+                "{bad:?}: {e}"
+            );
+        }
     }
 }

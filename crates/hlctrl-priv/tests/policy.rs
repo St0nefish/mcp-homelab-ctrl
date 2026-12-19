@@ -978,6 +978,11 @@ fn a_retired_key_fails_the_load_and_says_where_it_moved() {
             "compose.pull_budget_secs",
             "pulls no image",
         ),
+        (
+            "update:\n  registry_url: https://git.example.org/api/packages/o/generic\n  public_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+            "update.registry_url",
+            "`update.releases_url`",
+        ),
     ] {
         let yaml = format!("version: 1\npeer_uid: 1000\n{body}");
         let e = parse_policy(&yaml).expect_err(body);

@@ -4,9 +4,8 @@
 # the version; by hand, from the repository root:
 #   ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/update-binary.yml \
 #     -e hlctrl_priv_version=X.Y.Z --ask-become-pass --check --diff
-# The registry token is hlctrl_priv_registry_token, or read with `op read` from the
-# 1Password reference hlctrl_deploy_op_registry_token (then the `op` CLI must be signed in
-# on the controller), or absent for an anonymous download; as in deploy.yml.
+# The release is the asset of GitHub release v<version> under hlctrl_priv_releases_url
+# (role default), or hlctrl_priv_url; the download sends no credentials.
 #
 # The helper is one process per connection (socket Accept=yes), so the renamed binary
 # serves the next connection; nothing is restarted. The relay is the same binary, so a
@@ -31,16 +30,6 @@
     hlctrl_update_new_path: "{{ hlctrl_priv_binary_path }}.new"
     hlctrl_update_prev_path: "{{ hlctrl_priv_binary_path }}.prev"
   pre_tasks:
-    # Read on the controller (lookups run there), from the same reference deploy.yml
-    # uses. With serial: 1 every node is its own batch, so `op read` runs once per node.
-    - name: Read the registry token from 1Password
-      ansible.builtin.set_fact:
-        hlctrl_priv_registry_token: "{{ lookup('ansible.builtin.pipe', 'op read ' ~ (hlctrl_deploy_op_registry_token | quote)) }}"
-      no_log: true
-      when:
-        - hlctrl_priv_registry_token is not defined
-        - hlctrl_deploy_op_registry_token is defined
-
     # hlctrl_priv_sha256 is a lookup of the release's .sha256 file, evaluated anew on
     # every use. Pinned here once per node, so the check below and the download verify
     # against the same value.
@@ -52,12 +41,15 @@
       ansible.builtin.assert:
         that:
           - hlctrl_priv_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
-          - hlctrl_priv_url is match('^https?://')
+          - hlctrl_priv_url is match('^https://')
+          - hlctrl_priv_registry_base is not defined
           - hlctrl_update_sha256 is match('^[0-9a-f]{64}$')
         fail_msg: >-
-          hlctrl_priv_version must be X.Y.Z, hlctrl_priv_registry_base (or hlctrl_priv_url)
-          must name the generic package registry, and the .sha256 of release
-          {{ hlctrl_priv_version }} must be published.
+          hlctrl_priv_version must be X.Y.Z, hlctrl_priv_url (by default the release asset
+          under hlctrl_priv_releases_url) must be https, and the .sha256 of release
+          {{ hlctrl_priv_version }} must be published. hlctrl_priv_registry_base is retired:
+          set hlctrl_priv_releases_url (default: the GitHub releases download base) or
+          hlctrl_priv_url.
 
   tasks:
     - name: Read the installed version
@@ -138,30 +130,24 @@
       when: hlctrl_update_installed != hlctrl_priv_version
       vars:
         hlctrl_update_sig_path: "{{ hlctrl_update_new_path }}.sig"
-        hlctrl_update_headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
       block:
         - name: Download the release next to the installed binary
           ansible.builtin.get_url:
             url: "{{ hlctrl_priv_url }}"
             dest: "{{ hlctrl_update_new_path }}"
             checksum: "sha256:{{ hlctrl_update_sha256 }}"
-            headers: "{{ hlctrl_update_headers }}"
             owner: root
             group: root
             mode: "0755"
-          # The Authorization header carries the registry token.
-          no_log: true
 
         - name: Download the release's signature
           ansible.builtin.get_url:
             url: "{{ hlctrl_priv_url }}.sig"
             dest: "{{ hlctrl_update_sig_path }}"
-            headers: "{{ hlctrl_update_headers }}"
             owner: root
             group: root
             mode: "0644"
             force: true
-          no_log: true
 
         # Before the new file is run at all: only a binary signed by the release key is.
         - name: Verify the signature against the release key

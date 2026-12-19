@@ -4,7 +4,7 @@
 //! Two sources:
 //!
 //! - **docker**: the helper op `docker.logs` (§11.9 of
-//!   `docs/decisions/node-privileged-helper.md`), which streams the
+//!   `docs/node-privileged-helper.md`), which streams the
 //!   container's stdout and stderr back as streams 1 and 2 ([`logs_of`]). The
 //!   container's current logs only; `tail` and a `since` in the helper's
 //!   grammar ([`Since`]).

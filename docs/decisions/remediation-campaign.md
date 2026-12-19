@@ -1,3 +1,5 @@
+# Deep-Review Remediation Campaign — State & Resume Guide
+
 > **Historical artifact.** A working state/resume doc for the multi-wave
 > campaign (Waves 0–8 plus the `#42` test-harness pass) that fixed the
 > findings in `docs/decisions/deep-code-review.md` and
@@ -9,9 +11,7 @@
 > `master`. A further, undocumented review cycle (Waves A–E) continued the
 > same effort on 2026-06-10. Do not use this document to judge the current
 > state of the code or the repository's working conventions.
-
-# Deep-Review Remediation Campaign — State & Resume Guide
-
+>
 > Working doc for the multi-wave campaign that fixes everything in
 > `docs/decisions/deep-code-review.md`. Written so the campaign can resume cleanly after a
 > context compaction. **Read this + `docs/decisions/deep-code-review.md` (findings) +

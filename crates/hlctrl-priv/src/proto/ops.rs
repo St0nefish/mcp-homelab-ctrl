@@ -167,10 +167,17 @@ pub struct PolicyGetResult {
     pub peer_uid: u32,
     pub roots: std::collections::BTreeMap<super::types::RootName, crate::policy::schema::RootEntry>,
     pub fs: crate::policy::schema::FsSection,
+    /// The node's retention TTL property (`snapshots.ttl_property`, or its
+    /// default), which the controller needs to tell a reserved property
+    /// from an ordinary one. Absent from a helper that does not report it:
+    /// the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_property: Option<super::zfs_ops::TtlProperty>,
 }
 
 impl PolicyGetResult {
-    /// The policy file this result describes, for re-validation.
+    /// The policy file this result describes, for re-validation. Of the
+    /// `snapshots` section it carries only `ttl_property`.
     pub fn to_file(&self) -> crate::policy::schema::PolicyFile {
         crate::policy::schema::PolicyFile {
             version: crate::policy::POLICY_VERSION,
@@ -178,7 +185,12 @@ impl PolicyGetResult {
             roots: self.roots.clone(),
             fs: self.fs.clone(),
             update: None,
-            snapshots: None,
+            snapshots: self.ttl_property.as_ref().map(|p| {
+                crate::policy::schema::SnapshotsSection {
+                    ttl_property: Some(p.to_string()),
+                    ..Default::default()
+                }
+            }),
             sanoid: None,
             btrfs: None,
         }
@@ -294,9 +306,9 @@ impl std::fmt::Display for HelperVersion {
 }
 
 /// `helper.update` (§11.2): install the signed release `version` of the
-/// helper from the policy's `update.registry_url` (Debian), or start the
+/// helper from the policy's `update.releases_url` (Debian), or start the
 /// node's `nixos-upgrade.service` (NixOS). The request names only the
-/// version: the URL, package, file and key come from the node.
+/// version: the URL, asset, file and key come from the node.
 pub struct HelperUpdate;
 
 impl Op for HelperUpdate {

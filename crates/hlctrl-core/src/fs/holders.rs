@@ -9,7 +9,7 @@
 //! # What is read
 //!
 //! The node helper walks `/proc` (`proc.mount_holders`, §11.8 of
-//! `docs/decisions/node-privileged-helper.md`) and reports, per process, its
+//! `docs/node-privileged-helper.md`) and reports, per process, its
 //! mount namespace, its `comm`, the container whose namespace it is in (when
 //! the helper can tell), and what ties it to the dataset: its `cwd`, `root` or
 //! `exe` on one of the dataset's devices, or (`mount`) a namespace other than

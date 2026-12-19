@@ -5,7 +5,7 @@ test infrastructure used by the `hlctrl-core` (which holds the node-helper
 suite), `hlctrl-mcp`, `hlctrl-compose` and `hlctrl-cli` integration suites.
 
 Every controller operation on a node goes through the node helper,
-`hlctrl-priv` (`docs/decisions/node-privileged-helper.md`), so a booted guest is
+`hlctrl-priv` (`docs/node-privileged-helper.md`), so a booted guest is
 first **provisioned** with it: `scripts/provision-helper.sh` installs the static
 helper, the units and sshd block from `packaging/`, the suite policy
 (`helper/policy.yaml`) and the fixtures its tests name (`helper/guest-setup.sh`).
@@ -29,8 +29,8 @@ All test suites use the same env vars to reach the VM:
 
 | Variable | Description |
 |----------|-------------|
-| `VM_GUEST_ADDR` | Hostname or IP of the guest (the guest's LAN hostname in CI; the QEMU host addr with a port-forward locally) |
-| `VM_GUEST_PORT` | SSH port (`22` in CI; the `VM_QEMU_FWD_PORT` port-forward locally) |
+| `VM_GUEST_ADDR` | Hostname or IP of the guest (the guest's LAN hostname in bridge mode; the QEMU host address with a port-forward otherwise) |
+| `VM_GUEST_PORT` | SSH port (`22` in bridge mode; the `VM_QEMU_FWD_PORT` port-forward otherwise) |
 | `VM_GUEST_USER` | SSH login user inside the VM (`deployer`), for setup and checks |
 | `VM_GUEST_SSH_KEY` | Path to the private SSH key authorised in the VM (for both `deployer` and `hlctrl`) |
 
@@ -124,8 +124,8 @@ Override paths via `VM_IMAGE_DIR` / `VM_RUN_DIR`.
 
 ### Passwordless sudo (tap devices — bridge mode only)
 
-Only needed when `VM_BRIDGE` is set (CI sets it from the `VM_BRIDGE` repository
-variable; locally, leave it empty to skip this):
+Only needed when `VM_BRIDGE` is set (the `vm.conf` default is `br0`; set it empty to
+skip this and use user-mode networking only):
 
 ```text
 # /etc/sudoers.d/deployer
@@ -135,8 +135,8 @@ deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* master *
 deployer ALL=(root) NOPASSWD: /usr/bin/ip link set tap-vm-* up
 ```
 
-The VM suite (`integration/vm-local-test.sh`) runs with a bridge when `VM_BRIDGE` is
-set, and then exercises these rules.
+`integration/vm-local-test.sh` runs with a bridge when `VM_BRIDGE` is set, and then
+exercises these rules.
 
 ### Disk space
 
@@ -149,8 +149,8 @@ set, and then exercises these rules.
 ## One-time: build the base image
 
 The base image (`base-ubuntu-zfs-ctrl-<version>.qcow2`) must exist on `VM_IMAGE_DIR`
-before any tests can run. Build it once by hand; after that `master.yml` rebuilds it (with the next patch
-version) on every push to `master` that changes `packer/`:
+before any tests can run. Build it once by hand, and again after a change to `packer/` (each build is the next patch
+version; the suites pick the latest image):
 
 ```bash
 # From your dev machine (needs SSH access to the KVM host):
@@ -174,7 +174,7 @@ The script:
 ### Step 1 — Generate an ephemeral SSH key pair
 
 ```bash
-# CI generates a fresh key per run; locally vm-local-test.sh does it automatically.
+# vm-local-test.sh does this automatically.
 ssh-keygen -t ed25519 -f /tmp/vm-test-key -N "" -C "vm-test"
 export VM_SSH_PUBKEY="$(cat /tmp/vm-test-key.pub)"
 export VM_SSH_PRIVATE_KEY="/tmp/vm-test-key"
@@ -297,8 +297,8 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to a file in a temp dir that the script removes on exit, points this variable at that file and unsets the content (`integration/vm-local-test.sh`, `integration/vm-test.sh`) |
-| `VM_HOST_KNOWN_HOSTS_FILE` | _(empty)_ | known_hosts file with the hypervisor's host keys. The hypervisor's key is always checked (`StrictHostKeyChecking=yes`): against this file alone when set, else against your own `~/.ssh/known_hosts` (connect once by hand first). CI sets it to the pinned keys. The guest's key is never checked: it is a fresh VM with a new host key on every boot |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: `VM_HOST_SSH_KEY_CONTENT`, when set, is written to a file in a temp dir that the script removes on exit, this variable is pointed at that file and the content is unset (`integration/vm-local-test.sh`, `integration/vm-test.sh`) |
+| `VM_HOST_KNOWN_HOSTS_FILE` | _(empty)_ | known_hosts file with the hypervisor's host keys. The hypervisor's key is always checked (`StrictHostKeyChecking=yes`): against this file alone when set, else against your own `~/.ssh/known_hosts` (connect once by hand first). The guest's key is never checked: it is a fresh VM with a new host key on every boot |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
 | `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |
@@ -307,7 +307,7 @@ or environment variables.
 | `VM_RUN_DIR` | `/var/lib/qemu/transient` | Ephemeral disk storage on hypervisor |
 | `VM_QEMU_MEMORY` | `4096` | VM RAM in MiB |
 | `VM_QEMU_CPUS` | `2` | VM vCPU count |
-| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only; CI passes the `VM_BRIDGE` repository variable) |
+| `VM_BRIDGE` | `br0` | Bridge for optional NIC2 (empty = user-mode-only) |
 | `VM_HOSTNAME` | `hlctrl-testvm` | VM hostname (DHCP registration) |
 | `VM_EXTRA_SSH_KEY` | _(empty)_ | Additional SSH public key to inject (local debugging) |
 | `VM_BASE_IMAGE_NAME` | `base-ubuntu-zfs-ctrl` | Image name prefix (repo-unique, so other projects can keep base images in the same dir) |
@@ -317,11 +317,30 @@ or environment variables.
 
 ## CI model
 
-The GitHub-hosted workflows never boot a VM: `ci-fast` runs fmt, clippy, the workspace
-unit tests and the advisory check, and `ci-slow` compile-checks every integration test
-target (`cargo test --workspace --all-targets --no-run`). The VM suites need a KVM host
-and run where you have one, with `integration/vm-local-test.sh` (see *Local development
-shortcut*); run them before a change that touches the helper, the file or secret ops, or
+CI runs on the maintainer's self-hosted runners. `ci-fast` runs fmt, clippy, the workspace
+unit tests and the advisory check and boots no VM. The slow tier (`ci-slow`, armed PRs only)
+runs the workspace tests on the PR merged onto master, compiles every integration test target
+and then runs the VM suites: the `vm` job of `.github/workflows/checks.yml` calls
+`.github/scripts/vm-suite.sh`, which
+
+1. boots a fresh guest on the KVM host over ssh, in bridge mode (`VM_BRIDGE`), and reaches it
+   by its DHCP-registered hostname, `hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>`, with
+   `VM_NAMESPACE` set to `ci-<run id>`;
+2. builds the test and app binaries, and installs the static helper built by
+   `.github/scripts/build-priv-binary.sh` in the guest with `vm-test.sh --provision-helper`;
+3. runs the core (with the helper suite), mcp, compose and cli suites in the `ci-test`
+   container (`ci-test-image/`; the registry's `:latest`, or a local build of the PR's sources
+   when it changes `ci-test-image/`);
+4. always stops the guest and removes the host's ssh material.
+
+The helper binary the suites tested is kept as a workflow artifact, and a release publishes
+those bytes. On every merge to `master`, `master.yml` rebuilds the `ci-test` image when
+`ci-test-image/` changed and builds the next `base-ubuntu-zfs-ctrl-<version>.qcow2` on the KVM
+host when `packer/` changed, never replacing an existing image. The repository secret and
+variables the job reads, and what the runner needs, are listed in `AGENTS.md`, _Workflow_.
+
+To run the suites yourself, use `integration/vm-local-test.sh` (see _Local development
+shortcut_); run them before a change that touches the helper, the file or secret ops, or
 the compose engine.
 
 ---
@@ -343,9 +362,9 @@ the compose engine.
 
 ## Networking notes
 
-### Bridge networking in CI
+### Bridge networking
 
-With `VM_BRIDGE` set (CI: the `VM_BRIDGE` repository variable):
+With `VM_BRIDGE` set:
 
 - NIC1 (user-mode, `eth-internal`, MAC `52:54:00:00:00:01`) is always created.
 - NIC2 (`eth-lan`, a MAC derived from `VM_NAMESPACE`, see below) is added via

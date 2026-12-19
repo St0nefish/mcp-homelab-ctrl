@@ -5,11 +5,10 @@
 #   packaging/ansible/update-binary.sh [--version X.Y.Z] [--check] [--diff] [--limit HOSTS]
 #                                      [--no-become-pass]
 #
-# The version, when not given, is the highest X.Y.Z of the generic package hlctrl-priv in
-# the Gitea registry HLCTRL_REGISTRY_URL (e.g. https://git.example.org) under the owner
-# HLCTRL_REGISTRY_OWNER, read with the token HLCTRL_REGISTRY_TOKEN, or with `op read` of
-# the 1Password reference HLCTRL_REGISTRY_TOKEN_OP, or anonymously when neither is set.
-# The playbook reads its own registry settings from the inventory, as deploy.yml does.
+# The version, when not given, is the latest GitHub release of HLCTRL_GITHUB_REPO
+# (owner/repo, default St0nefish/mcp-homelab-ctrl): the tag github.com/<repo>/releases/latest
+# redirects to, read anonymously. The playbook downloads from hlctrl_priv_releases_url (the
+# role default, or the inventory's), as deploy.yml does.
 # --no-become-pass skips the sudo password prompt, for nodes with passwordless sudo.
 # The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl state path)/ansible/inventory
 # (homelab-state).
@@ -18,11 +17,10 @@ shopt -s inherit_errexit
 
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 inventory=${HLCTRL_ANSIBLE_INVENTORY:-}
-registry=${HLCTRL_REGISTRY_URL:-}
-owner=${HLCTRL_REGISTRY_OWNER:-}
+repo=${HLCTRL_GITHUB_REPO:-St0nefish/mcp-homelab-ctrl}
 
 usage() {
-  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 version=
@@ -66,27 +64,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Highest stable X.Y.Z among the published hlctrl-priv versions. The package search also
-# matches hlctrl-priv-tree, so the name is matched exactly; the list is paged.
+# The latest release's X.Y.Z: GitHub answers /releases/latest with a redirect to
+# /releases/tag/vX.Y.Z (no API call, so no API rate limit). GitHub's latest release is never
+# a draft or a prerelease; a tag that is not vX.Y.Z is reported, not used.
 latest_version() {
-  local token page body versions=""
-  if [ -z "${registry}" ] || [ -z "${owner}" ]; then
-    echo "set HLCTRL_REGISTRY_URL and HLCTRL_REGISTRY_OWNER to find the latest release, or pass --version X.Y.Z" >&2
-    return 1
-  fi
-  token=${HLCTRL_REGISTRY_TOKEN:-}
-  if [ -z "${token}" ] && [ -n "${HLCTRL_REGISTRY_TOKEN_OP:-}" ]; then
-    token=$(op read "${HLCTRL_REGISTRY_TOKEN_OP}")
-  fi
-  for ((page = 1; page <= 20; page++)); do
-    # The header goes in on stdin (`-K -`) so the token never appears in argv.
-    body=$({ [ -z "${token}" ] || printf 'header = "Authorization: token %s"\n' "${token}"; } | curl -fsS -K - \
-      "${registry%/}/api/v1/packages/${owner}?type=generic&q=hlctrl-priv&limit=50&page=${page}")
-    [ "$(jq length <<<"${body}")" -gt 0 ] || break
-    versions+=$(jq -r '.[] | select(.name == "hlctrl-priv") | .version' <<<"${body}")$'\n'
+  local target v
+  for v in HLCTRL_REGISTRY_URL HLCTRL_REGISTRY_OWNER HLCTRL_REGISTRY_TOKEN HLCTRL_REGISTRY_TOKEN_OP; do
+    if [ -n "${!v:-}" ]; then
+      echo "${v} is retired: releases are GitHub releases; set HLCTRL_GITHUB_REPO (owner/repo) or pass --version X.Y.Z" >&2
+      return 1
+    fi
   done
-  # grep exits 1 when nothing matches; the caller reports an empty result.
-  { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"${versions}" || true; } | sort -V | tail -n 1
+  [[ "${repo}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+    echo "HLCTRL_GITHUB_REPO '${repo}' is not owner/repo" >&2
+    return 1
+  }
+  target=$(curl -fsS --proto =https -o /dev/null --max-redirs 0 -w '%{redirect_url}' \
+    "https://github.com/${repo}/releases/latest")
+  if [[ "${target}" =~ ^https://github\.com/[^/]+/[^/]+/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "github.com/${repo}/releases/latest redirected to '${target}', not a vX.Y.Z release" >&2
+  fi
 }
 
 if [ -z "${version}" ]; then

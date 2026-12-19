@@ -1,5 +1,7 @@
 # Shipping `docker.exec` Without the `PlanHash` Binding
 
+> Point-in-time record. Not a specification: see [DESIGN.md](../DESIGN.md) and [TOOLS.md](../TOOLS.md) for the current contract.
+
 **Status:** Proposed. **Not reviewed by the owner.** This record states a
 decision the code already embodies (`homelab_docker_exec` and `hlctrl
 docker-exec` are on master, commit `c50907a`); it takes effect as a decision

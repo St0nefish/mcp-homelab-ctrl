@@ -14,7 +14,7 @@
 //!    the file differs.
 //!
 //! [`write_file`] is the whole sequence of §11.11 item 1 of
-//! `docs/decisions/node-privileged-helper.md`: validation, the session, the
+//! `docs/node-privileged-helper.md`: validation, the session, the
 //! pre-write snapshot, validation again under the lock, the write.
 //!
 //! Any refusal happens before the write: no match, an ambiguous match, a
@@ -476,7 +476,7 @@ pub fn write_holder(tool: HolderTool, op: &str, reason: Option<&str>) -> Holder 
 }
 
 /// Write `after` to `resolved`: §11.11 item 1 of
-/// `docs/decisions/node-privileged-helper.md`.
+/// `docs/node-privileged-helper.md`.
 ///
 /// 1. Outside any lock: the size cap, and for one of the project's compose
 ///    files `compose.config{candidate}` (`resolved` itself came from

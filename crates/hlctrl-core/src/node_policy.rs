@@ -1,5 +1,5 @@
 //! A node's policy as its helper reports it (`meta.policy_get`, §5.5 of
-//! `docs/decisions/node-privileged-helper.md`).
+//! `docs/node-privileged-helper.md`).
 //!
 //! The policy lives on the node (`/etc/hlctrl/policy.yaml`); `nodes.yaml` no
 //! longer carries `fs_rules`. The controller fetches the policy once per
@@ -220,6 +220,7 @@ mod tests {
                 })
                 .collect(),
             fs,
+            ttl_property: None,
         }
     }
 

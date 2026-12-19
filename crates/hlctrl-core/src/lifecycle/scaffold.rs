@@ -24,6 +24,19 @@ use crate::error::{HlError, Result};
 use crate::standards::NET_PREFIX;
 
 /// The image a scaffold `probe` mounts its static busybox from.
+///
+/// A service whose image has no shell, `wget` or `curl` (a scratch or
+/// distroless image) cannot run an in-container healthcheck. The probe mounts
+/// this image's `bin` directory read-only at `/probe` (a compose `image`
+/// volume), so the healthcheck can run `/probe/busybox wget ...` without
+/// adding anything to the service's own image.
+///
+/// The tag is not `latest` on purpose: the `musl` variant's busybox is a single
+/// static binary that runs where there is no libc, which the default build is
+/// not relied on to be. A non-`latest` tag is allowed when its line
+/// says why, which the emitted `source:` line does (the `standards:image_pin`
+/// rule reads that comment). It is a tag, never a digest (`standards:image_digest`
+/// refuses one).
 pub const PROBE_IMAGE: &str = "busybox:musl";
 
 /// The egress network a scaffolded service joins.

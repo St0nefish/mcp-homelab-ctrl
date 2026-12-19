@@ -2,7 +2,7 @@
 //!
 //! Discovery asks the node's helper (`compose.discover`), which lists the
 //! projects directly inside the roots of its policy marked `projects = true`
-//! (§10.1 of `docs/decisions/node-privileged-helper.md`). These tests seed
+//! (§10.1 of `docs/node-privileged-helper.md`). These tests seed
 //! projects flat under `TEST_DOCKER_ROOT`, the guest policy's `itest` root.
 //! The node also holds other projects (the helper suite's fixtures), so every
 //! assertion is about this test's own, uniquely named projects only.

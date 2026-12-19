@@ -1,4 +1,4 @@
-# §6.4 of docs/decisions/node-privileged-helper.md: the helper never names a
+# §6.4 of docs/node-privileged-helper.md: the helper never names a
 # path to the kernel except through the resolver (`openat2` from a root fd) or
 # the fixed-path module `fsops::fixed`. Outside test fixtures, the only
 # `#[allow(clippy::disallowed_methods)]`s are that module, the lock layer's

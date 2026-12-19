@@ -5,7 +5,7 @@
 //!
 //! The node helper (`hlctrl-priv`) runs `btrfs` and parses its output
 //! (`btrfs.filesystems`, `btrfs.usage`, `btrfs.subvolumes`,
-//! `btrfs.subvolume_show`, §11.7 of `docs/decisions/node-privileged-helper.md`);
+//! `btrfs.subvolume_show`, §11.7 of `docs/node-privileged-helper.md`);
 //! the controller never sees btrfs text. This module maps the typed results
 //! onto the shapes the storage report has always used.
 //!

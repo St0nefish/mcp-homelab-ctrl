@@ -3,7 +3,7 @@
 > Image pinning described below was removed per the owner's image policy (AGENTS.md, Image Tags).
 
 **Status:** Historical decision record. This document was the pre-implementation design
-gate for absorbing the legacy `homelab-deployer` (~57k LOC, sync) into the async workspace
+gate for absorbing the legacy `deployer` (~57k LOC, sync) into the async workspace
 crate `crates/hlctrl-deploy` (lib + bin). **The work it describes is complete** — the
 `StorageManager` trait (ZFS/btrfs/directory backends), the 14-step async `deploy_inner`
 pipeline, per-node concurrency via `node_deployment.rs`, and the `hlctrl-core::lock`
@@ -11,14 +11,14 @@ lock-unification it specifies all exist in the tree as designed. It is kept for 
 rationale still worth citing (e.g. the per-node concurrency default of 1, justified by
 ZFS/btrfs snapshot operations being node-global — see §6.2), not as a contract for future
 work. The `staging/` vendored copies referenced throughout have since been removed; paths
-like `staging/homelab-deployer/...` are historical records of where source files were
+like `staging/deployer/...` are historical records of where source files were
 ported from.
 
 ---
 
 ## 1. Executive Summary
 
-P3 absorbs `staging/homelab-deployer` (~57 k LOC, sync Rust) into a new workspace crate `crates/hlctrl-deploy` (lib + binary `hlctrl-deploy`). The crate takes a **tokio-async** architecture throughout: every blocking sync call (`std::thread::sleep`, `std::process::Command`, `reqwest::blocking`) is replaced with its async equivalent. The 14-step `Deployer::deploy_inner` pipeline (`deployment.rs::deploy_inner`) is converted to an `async fn` but remains internally sequential per project — only the outer node loop gains parallelism.
+P3 absorbs `staging/deployer` (~57 k LOC, sync Rust) into a new workspace crate `crates/hlctrl-deploy` (lib + binary `hlctrl-deploy`). The crate takes a **tokio-async** architecture throughout: every blocking sync call (`std::thread::sleep`, `std::process::Command`, `reqwest::blocking`) is replaced with its async equivalent. The 14-step `Deployer::deploy_inner` pipeline (`deployment.rs::deploy_inner`) is converted to an `async fn` but remains internally sequential per project — only the outer node loop gains parallelism.
 
 Multi-project parallelism is introduced by routing `NodeDeployer::deploy_all` through `hlctrl-compose`'s existing two-level-concurrency scheduler (`crates/hlctrl-compose/src/scheduler.rs`) rather than its current plain `for` loop (`node_deployment.rs::deploy_all`). Each project becomes a scheduler task; global and per-node concurrency caps apply. The 14 inner steps stay ordered within a task.
 
@@ -26,7 +26,7 @@ The remote deploy lock is **upgraded** from `hlctrl-core::lock`'s colocated sche
 
 Infra reuse verdict: SSH command execution reuses `hlctrl-core::SshRunner`; the file-push layer (rsync, `write_remote_file`, `prepare_directory`) is ported into `hlctrl-deploy` as a thin `SshPush` module wrapping `&Arc<dyn SshRunner>`. Docker pull/up reuses `hlctrl-compose::dispatch::run_compose_streaming`; inspection/digest/rollback is ported into `hlctrl-deploy::docker_ops`. Gitea deploy-ops and git utilities are ported into `hlctrl-deploy` (orthogonal to core's PR-lifecycle gitea). Deploy-specific subsystems (healthcheck, storage, env_merger, validation, report, progress, output) port wholesale with mechanical sync→async conversion.
 
-The deployer integration test harness is rewritten from `docker exec deployer-container homelab-deploy …` to directly invoking the `hlctrl-deploy` binary via `CARGO_BIN_EXE_hlctrl_deploy`, mirroring the existing `hlctrl-cli` harness. Storage tests require a VM image with two extra disks (ZFS on vdb, btrfs on vdc); a new packer variant extends the current single-disk image. The `docker/deploy/` image packages the statically-linked `hlctrl-deploy` binary on Alpine, mirroring the legacy `homelab-deployer/Dockerfile`.
+The deployer integration test harness is rewritten from `docker exec deployer-container homelab-deploy …` to directly invoking the `hlctrl-deploy` binary via `CARGO_BIN_EXE_hlctrl_deploy`, mirroring the existing `hlctrl-cli` harness. Storage tests require a VM image with two extra disks (ZFS on vdb, btrfs on vdc); a new packer variant extends the current single-disk image. The `docker/deploy/` image packages the statically-linked `hlctrl-deploy` binary on Alpine, mirroring the legacy `deployer/Dockerfile`.
 
 Config/inventory convergence (`node.json`, `deploy.json`, `global.json`, `RunConfig`) is **deferred to P5**. P3 preserves the deployer's config model as-is, ported into `hlctrl-deploy::config`. The only cross-crate config seam in P3 is that `docker_root` (from the project's `path` field) flows to the lock path formula.
 
@@ -243,7 +243,7 @@ Add a `locks_dir: Option<String>` field to `RunConfig` (default: `<docker_root>/
 
 - Pro: Flexibility for restricted environments.
 - Con: Adds a config surface that could diverge between tools (tool A uses default, tool B overrides → they don't see each other's locks). Path contract must be documented.
-- **Recommendation: Add as a `HLCTRL_DEPLOY_LOCKS_DIR` env override with the canonical default, documented in `docs/deploy-lock.md`. Do not add to `RunConfig` in P3** — keep the contract simple.
+- **Recommendation: Add as a `HLCTRL_DEPLOY_LOCKS_DIR` env override with the canonical default, documented in the deploy-lock doc (since folded into the `hlctrl-core::lock` module docs). Do not add to `RunConfig` in P3** — keep the contract simple.
 
 ### 3.5 `.deploy-lock` vs `.deploy.lock` naming
 
@@ -313,7 +313,7 @@ impl DockerOps {
 
 ### 4.3 Gitea deploy ops
 
-Port `staging/homelab-deployer/src/gitea.rs` to `hlctrl-deploy::gitea_deploy.rs`. Key types:
+Port `staging/deployer/src/gitea.rs` to `hlctrl-deploy::gitea_deploy.rs`. Key types:
 
 ```rust
 #[async_trait]
@@ -330,7 +330,7 @@ pub trait DeployGiteaClient: Send + Sync {
 
 ### 4.4 Git ops
 
-Port `staging/homelab-deployer/src/git.rs` to `hlctrl-deploy::git_ops.rs`. All 6 functions use `tokio::process::Command` instead of `std::process::Command`. `WorkingTreeGuard` (RAII `git checkout` restore for git-based rollback, `deployment.rs::WorkingTreeGuard`) moves here. No overlap with `hlctrl-core::git` (which handles SSH-side git; these are local operations on the deploy repo).
+Port `staging/deployer/src/git.rs` to `hlctrl-deploy::git_ops.rs`. All 6 functions use `tokio::process::Command` instead of `std::process::Command`. `WorkingTreeGuard` (RAII `git checkout` restore for git-based rollback, `deployment.rs::WorkingTreeGuard`) moves here. No overlap with `hlctrl-core::git` (which handles SSH-side git; these are local operations on the deploy repo).
 
 ---
 
@@ -586,7 +586,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp target/release/hlctrl-deploy /usr/local/bin/hlctrl-deploy
 
 FROM alpine:3.21
-# Fix /var/run symlink (Gitea Actions act compatibility — infra-tracker#33)
+# Fix /var/run symlink (Gitea Actions act compatibility)
 RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 RUN apk add --no-cache openssh-client rsync git git-crypt curl ca-certificates docker-cli docker-cli-compose
 RUN mkdir -p /root/.ssh && chmod 700 /root/.ssh
@@ -597,11 +597,11 @@ ENV HLCTRL_DEPLOY_GIT_SHA=${HLCTRL_DEPLOY_GIT_SHA}
 CMD ["hlctrl-deploy", "--help"]
 ```
 
-Differences from `staging/homelab-deployer/Dockerfile`:
+Differences from `staging/deployer/Dockerfile`:
 
 - Binary name: `hlctrl-deploy` (was `homelab-deploy`)
 - Build source: full workspace COPY (workspace build), not single-crate COPY
-- Cache mount ID: `hlctrl-deploy-target` (was `homelab-deployer-target`)
+- Cache mount ID: `hlctrl-deploy-target` (was `deployer-target`)
 - Build arg: `HLCTRL_DEPLOY_GIT_SHA` (was `HOMELAB_DEPLOY_GIT_SHA`)
 - No separate `build.rs` COPY step (build.rs stays in `crates/hlctrl-deploy/`)
 
@@ -760,10 +760,10 @@ Review focus: test harness completeness, fixture parity, removed-behavior flags.
 > equivalents now live in `crates/hlctrl-deploy/src/`.
 
 - `crates/hlctrl-core/src/lock.rs`
-- `crates/hlctrl-deploy/src/deployment.rs` (ported from the legacy homelab-deployer `deployment.rs`)
+- `crates/hlctrl-deploy/src/deployment.rs` (ported from the legacy deployer `deployment.rs`)
 - `crates/hlctrl-core/src/ssh.rs`
 - `crates/hlctrl-compose/src/scheduler.rs`
-- `crates/hlctrl-deploy/tests/integration/common/` (ported from the legacy homelab-deployer test harness)
+- `crates/hlctrl-deploy/tests/integration/common/` (ported from the legacy deployer test harness)
 
 ---
 

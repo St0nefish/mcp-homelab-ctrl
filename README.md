@@ -2,192 +2,188 @@
 
 [![CI fast](https://github.com/St0nefish/mcp-homelab-ctrl/actions/workflows/ci-fast.yml/badge.svg)](https://github.com/St0nefish/mcp-homelab-ctrl/actions/workflows/ci-fast.yml)
 
-Repository: `mcp-homelab-ctrl`. The crates and binaries keep their `hlctrl-*` names; the
-image is `ghcr.io/st0nefish/mcp-homelab-ctrl`.
+**A control plane for a homelab of Docker hosts, built so that you can hand an AI agent
+real sysadmin power without handing it ssh as root.** It is an MCP server (`hlctrl-mcp`), a
+CLI (`hlctrl`) and a small root helper on each node (`hlctrl-priv`), written in Rust.
 
-A Rust control plane for the homelab: the owner's sysadmin tool, and a contained way to
-hand one project to a headless agent. Every node operation is a typed op served by a
-privileged helper on the node; the controller decides who may ask for what.
+## What it does
 
-**Why.** Handing an agent ssh as root is unsafe; handing it a locked-down toolbox gets
-bypassed. This project gives the owner better sysadmin control than ssh (every change
-checked, logged and snapshotted, risky ones asked about once) and gives a headless agent
-full freedom inside one project and nothing outside it. Architecture in one page:
+You run one controller and install the helper on each node. From then on you (and the agents
+you allow) manage the nodes' Docker Compose projects, files, secrets and storage through typed
+operations, instead of ssh:
+
+- **You** get better control than ssh: every change is checked, logged in a changelog and
+  snapshotted first, and a risky one (a new network, bind mount, capability, a write outside
+  the policy roots) asks you once and is remembered. Everything short of a small
+  host-safety floor can be approved.
+- **A headless agent** gets a scoped token for one project: full freedom to edit, deploy,
+  update and read logs inside it, and nothing outside it. It is never prompted; what is not
+  allowed is refused.
+
+This works because the controller never builds a shell command for a node and holds no
+`sudo`. Each node runs `hlctrl-priv`, a root helper that serves a closed set of typed
+operations and applies a per-node policy file. One page on how the pieces fit:
 [`docs/architecture.md`](docs/architecture.md).
 
-## Requirements
+## Features
 
-- **Controller:** Docker to run the server image; Rust (the version pinned in
-  `rust-toolchain.toml`, installed automatically by rustup) to build the CLI or the image.
-- **Nodes:** x86_64 Linux, systemd, sshd, the distribution's Docker with the compose plugin,
-  kernel 5.11 or newer. ZFS and btrfs are optional (storage tools only).
-- **A git repo** for the state (inventory, `server.yaml`, node policies, changelog).
-- **Optional:** an OAuth provider, 1Password, Loki, Gitea (webhook live reload, infra issues).
+- **Compose lifecycle**, parallel across nodes and dependency-ordered: up, down, pull, start,
+  stop, restart, rebuild, kill, rm, rmi, plus an image-staleness check and a homelab
+  compose-standards check. In the CLI, a terminal UI, NDJSON or plain output.
+- **Service discovery**: find where a service runs, its containers, status, logs (docker or
+  Loki) and a read-only container inspect.
+- **File and secret tools** that edit a service's directory in place with a path guard and a
+  `pre-` snapshot before each write; docker secrets written from a 1Password reference,
+  generated on the node, or copied between services, and scrubbed from tool output.
+- **Storage** on ZFS, btrfs or plain directories: datasets and subvolumes, snapshots, diffs,
+  rollback, NFS sharing, sanoid retention. Destructive operations are separate tools with
+  preflights.
+- **Project and service lifecycles**: create, route, rename, tear down and drift-check a
+  project, each as a planned, journaled sequence.
+- **Approval that follows the change**: the server decides from what a change adds, then asks
+  by MCP elicitation, a flagged `homelab_approve` call, or an approval link. A tenant can
+  instead *propose* a change for the owner to approve on a dashboard.
+- **Scoped grants** for agents: a whitelist of operations by target, with per-rule allowances,
+  expiry, revocation and an audit log.
+- **A changelog** of every change, written to the state git repo, searchable by agents.
+- **OAuth 2.1 resource server** for the admin (or a static bearer token for a first run), and
+  signed helper releases with a checksum and an Ed25519 signature.
 
-Build-time and runtime dependencies are in `Cargo.lock` (crates.io only); the image adds
-`openssh-client`, `git`, `curl` and the 1Password CLI.
-
-## Quick start
-
-```bash
-git clone https://github.com/St0nefish/mcp-homelab-ctrl && cd mcp-homelab-ctrl
-cargo build --release -p hlctrl-cli -p hlctrl-mcp   # target/release/{hlctrl,hlctrl-mcp}
-target/release/hlctrl --help
-docker pull ghcr.io/st0nefish/mcp-homelab-ctrl:latest   # the server image (login needed while private)
-```
-
-Standing up a controller and nodes end to end: [`docs/setup.md`](docs/setup.md). Artifacts
-and image pulling: [`docs/deployment.md`](docs/deployment.md).
+The complete tool list, with arguments and errors, is [`docs/TOOLS.md`](docs/TOOLS.md).
 
 ## Who uses it
 
-Three kinds of caller, in this order of priority. Each behaviour in the docs says which
-one it applies to.
+Each doc says which caller a behaviour applies to.
 
-- **Admin (first-class).** The owner, through interactive Claude Code sessions over OAuth
-  (the operator tier of `hlctrl-mcp`) and through the `hlctrl` CLI, which is always admin.
-  The baseline it is measured against is ssh as root, so the admin may do everything
-  except the host-safety floor (writes escaping through links, `/proc`/`/sys`/`/dev`,
-  writes under `.zfs`/`.snapshots`, dockerd's own storage, pool roots, the helper's own
-  integrity). A risky change asks once: the server decides from the content what the
-  change adds (a new network, bind, capability, privileged service, a write outside the
-  policy roots), asks the owner by elicitation, a flagged `homelab_approve` or an approval
-  link, and records what was approved in the project's baseline so it is not asked again.
-  A change that adds nothing risky just runs.
-- **Tenant.** A grant token (`hlg_`, route `/mcp/grant`) handed to a headless agent,
-  usually on a devbox. Inside the grant's projects it may do everything (edit, deploy,
-  update, restart, rebuild, read logs) without asking. Outside them it is confined to the
-  grant's allowances (networks, binds, capabilities and the like, per rule) plus the
-  server's `shared` set in `server.yaml`. What the admin set up in the project stays
-  usable (the baseline is the ceiling the admin set): the tenant may run with less and
-  put an item back later, up to the ceiling, and it can add nothing new beyond the grant. A tenant never
-  prompts; what is not allowed is refused.
-- **Trusted automation.** An authenticated OAuth client approved upstream, such as
-  agent-sandbox's `dbm`, which mints and manages devbox grants with a client-credentials
-  token. Its gate is `none` (`approval.gate.clients.<client_id>: none` in `server.yaml`):
-  it is never asked, and every call that would have asked is audited `approved_upstream`.
-  Only an authenticated identity selects `none`; it is never a default.
+- **Admin** (first-class): the owner, through interactive Claude Code sessions over OAuth and
+  through the `hlctrl` CLI, which is always admin. Measured against ssh as root, so the admin
+  may do everything except the host-safety floor (writes escaping through links,
+  `/proc`/`/sys`/`/dev`, writes under `.zfs`/`.snapshots`, dockerd's own storage, pool roots,
+  the helper's own integrity). Approved changes are recorded in the project's baseline so
+  they are not asked again.
+- **Tenant**: a grant token (`hlg_`, route `/mcp/grant`) handed to a headless agent, usually
+  on a devbox (a sandboxed agent container, such as those run by
+  agent-sandbox). Confined to the grant's projects, its allowances and the server's `shared`
+  set. What the admin set up in the project stays usable; the tenant can add nothing new
+  beyond the grant.
+- **Trusted automation**: an authenticated OAuth client approved upstream, for example a
+  devbox manager that mints grant tokens (agent-sandbox's `dbm` is one). Never asked; every call that would have asked is
+  audited `approved_upstream`.
 
-The node policy (`nodes/<host>/policy.yaml`) holds only the node's own facts (filesystem
-layout, roots, update settings); per-caller scope and approval live in the server
-(`server.yaml` and the grant definitions). The model is stated in `AGENTS.md`, "Who This
-Tool Serves", and recorded in
-[`docs/decisions/two-caller-roles.md`](docs/decisions/two-caller-roles.md).
+The full model: [`docs/decisions/two-caller-roles.md`](docs/decisions/two-caller-roles.md).
 
-## Crates
+## Status
 
-- **`hlctrl-priv`** (library + binary `hlctrl-priv`) — the node-side privileged helper:
-  runs as root on each node and serves a closed set of typed JSON-RPC ops. Every node
-  operation goes through it. Its library also hosts the YAML layer (`yaml`) that every
-  crate reads and writes YAML through.
-- **`hlctrl-validate`** (library) — syntax checks (YAML, JSON, `.env`, `.toml`) for files
-  written through the file tools; it takes `hlctrl-priv`'s library (default features off)
-  for the YAML check.
-- **`hlctrl-core`** (library) — all shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, and the client for the node-side
-  `hlctrl-priv` helper.
-- **`hlctrl-compose`** (library) — parallel compose engine built on `hlctrl-core`:
-  dispatch through the node helper (`compose.run`, `compose.build` over
-  `SshRunner::priv_client`), `RunEvent` streaming, two-level concurrency (global +
-  per-node semaphores, acquired global-then-node), dependency-ordered scheduling, and an
-  image-staleness checker. Modules: `event`, `model`, `dispatch`, `outcome`, `deps`,
-  `discovery`, `filter`, `scheduler`, `checker`, `registry`.
-- **`hlctrl-tui`** (library) — ratatui TUI driven by the `RunEvent` stream from
-  `hlctrl-compose`.
-- **`hlctrl`** / **`hlctrl-cli`** (binary) — thin CLI: arg parsing → `hlctrl-core` /
-  `hlctrl-compose` / `hlctrl-tui` calls. Compose surface:
-  `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check>`
-  with single-service / `--node` / `--all-nodes` target selection and
-  TUI (default on a terminal) / `--json` (NDJSON) / `--no-tui` (headless) rendering.
-- **`hlctrl-mcp`** (binary) — MCP server that lets agents in any project, on any
-  machine, drive homelab ops: inventory, discovery, compose operations, file and
-  storage tools, and the changelog.
-- **`hlctrl-test-harness`** (library) — shared harness for the VM integration tests.
+Built for and run on the author's own homelab by a single maintainer. It is not a turnkey
+product: setting it up means following a runbook ([`docs/setup.md`](docs/setup.md)), not
+running an installer.
 
-`hlctrl` and `hlctrl-mcp` are thin wrappers over the shared libraries; neither
-shells out to the other.
+- Nodes are x86_64 Linux only (the helper is built for `x86_64-unknown-linux-musl`).
+- Some of the design is implemented but not yet exercised against live systems; the
+  *Implementation status* table (section 12) in
+  [`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md) marks
+  them *Unverified*. Read it before relying on a feature for something that matters.
 
-## Getting started
+## Deployment
 
-To stand up your own controller and node, follow [`docs/setup.md`](docs/setup.md): a
-runbook written for a coding agent to execute, with a human doing the steps that need one.
-The sibling project `agent-sandbox` (sandboxed agent containers) is an optional consumer of
-this server's grant routes; `docs/setup.md` Stage 5 covers it.
+### Requirements
+
+- **Controller:** Docker to run the server image.
+- **Nodes:** x86_64 Linux, systemd, sshd, the distribution's Docker with the compose plugin,
+  kernel 5.11 or newer. ZFS and btrfs are optional (the dataset and snapshot tools).
+- **A git repo** for the state: inventory, `server.yaml`, node policies, the changelog. Any
+  git remote works; live reload on push needs a Gitea webhook.
+- **Optional:** an OAuth provider, 1Password, Loki, Gitea (infra issues, webhook).
+
+### Pieces
+
+| Piece | Runs | Artifact |
+|---|---|---|
+| `hlctrl-mcp` (server) | one controller host, in Docker | `ghcr.io/st0nefish/mcp-homelab-ctrl` |
+| `hlctrl-priv` (node helper) | every node, as root, socket-activated | static binary, signed, on each GitHub release; NixOS module and Ansible role in [`packaging/`](packaging/README.md) |
+| `hlctrl` (CLI) | your workstation or the controller | built from source |
+
+```bash
+docker pull ghcr.io/st0nefish/mcp-homelab-ctrl:latest      # the server
+git clone https://github.com/St0nefish/mcp-homelab-ctrl && cd mcp-homelab-ctrl
+cargo build --release -p hlctrl-cli                         # target/release/hlctrl
+```
+
+Building needs Rust at the version pinned in `rust-toolchain.toml` (rustup installs it). The
+server image adds `openssh-client`, `git`, `curl` and the 1Password CLI.
+
+### Stand it up
+
+Follow [`docs/setup.md`](docs/setup.md): a runbook for a coding agent to
+execute with a human doing the steps that need one (it reads top to bottom for a person too).
+A first run needs one git repo for the state, one Linux node and one SSH key, and can use a
+static bearer token and plain-directory storage (no OAuth provider, no ZFS). Artifacts, image
+tags and the helper's install paths: [`docs/deployment.md`](docs/deployment.md). Every setting
+and where it lives: [`docs/configuration.md`](docs/configuration.md).
+
+The server speaks plain HTTP: put a TLS reverse proxy in front of it, never expose it
+directly to the internet.
+
+## Use
+
+### From Claude Code or another MCP client
+
+Any client that speaks streamable HTTP and MCP 2026-07-28 or later works:
+
+```bash
+claude mcp add --transport http controller https://hlctrl.example.org/mcp \
+  --header "Authorization: Bearer $HOMELAB_MCP_TOKEN"
+```
+
+Then ask for what you want: the agent reads the layout and bind rules with `homelab_usage`,
+finds a service with `homelab_which`, edits its compose file with `homelab_file_edit` and
+brings it up with `homelab_compose`. A risky step asks you first. OAuth sign-in for the admin,
+and minting a grant token for a headless agent: [`docs/setup.md`](docs/setup.md), Stages 4
+and 5.
+
+### From a terminal
+
+```bash
+hlctrl nodes                       # nodes in the inventory
+hlctrl status                      # containers across nodes
+hlctrl which grafana               # where a service runs
+hlctrl logs grafana
+hlctrl compose pull grafana        # then: hlctrl compose up grafana
+hlctrl compose check --all-nodes   # which images are stale
+hlctrl --help                      # file, secret, storage, snapshot and docker commands
+```
+
+Every CLI command mirrors an MCP tool and names it in [`docs/TOOLS.md`](docs/TOOLS.md).
 
 ## Documentation
 
-- [`docs/setup.md`](docs/setup.md) — runbook: deploying a controller and its nodes.
-- [`docs/deployment.md`](docs/deployment.md) — artifacts: server image, node helper, CLI.
-- [`docs/configuration.md`](docs/configuration.md) — every setting and where it lives.
-- [`docs/architecture.md`](docs/architecture.md) — one-page orientation.
-- [`docs/DESIGN.md`](docs/DESIGN.md) — architecture, auth model, build phasing.
-- [`docs/TOOLS.md`](docs/TOOLS.md) — the MCP tool contract and server configuration.
-- [`docs/mcp-oauth-design.md`](docs/mcp-oauth-design.md) — OAuth resource-server authentication.
-- [`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md) — the safety contract: layering, operation catalogue, reversibility, approval, path guard.
-- [`docs/filesystem-privileges.md`](docs/filesystem-privileges.md) — what a node must grant the helper.
-- [`docs/file-management-design.md`](docs/file-management-design.md) — the file and secret tools.
-- [`packaging/README.md`](packaging/README.md) — installing the node helper (NixOS, Ansible, units).
-- [`integration/README.md`](integration/README.md) — the VM integration-test harness.
-- [`crates/hlctrl-core/docs/service-usage.md`](crates/hlctrl-core/docs/service-usage.md) — the rules agents read through `homelab_usage` / `hlctrl usage`.
-- [`docs/decisions/`](docs/decisions/) — point-in-time records (migration plans, review write-ups), not specifications.
-
-## Configuration
-
-The CLI and the server read their settings from the environment. One git repo,
-`homelab-state`, holds the data: the configuration (inventory, `server.yaml`,
-`nodes/<host>/policy.yaml`, written by the human admin) and the tool-written changelog
-(`changes/`). Point the CLI at it with `HL_STATE_URL` (it clones it under
-`$XDG_DATA_HOME/hlctrl/` when missing), or at an existing clone with `HL_STATE_REPO`.
-There is no default remote.
-The full list is the module documentation of `hlctrl_core::config` and
-[`docs/DESIGN.md`](docs/DESIGN.md) §11; the server's is in
-[`docs/TOOLS.md`](docs/TOOLS.md) (Configuration).
-
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the full architecture, auth model, and
-build phasing.
-
-## Development and tests
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-.github/scripts/cargo-test.sh            # unit tests as CI runs them
-cargo test --workspace --all-targets --no-run   # compile the integration suites, no VM
-rumdl check .                            # markdown lint (config: .rumdl.toml)
-```
-
-`hlctrl-priv` builds on Linux only; on macOS use `docker/dev/run.sh`. The VM integration
-suites need a KVM host (`integration/README.md`). Conventions for people and coding agents
-are in [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` just imports it).
+- [`docs/setup.md`](docs/setup.md): runbook for deploying a controller and its nodes.
+- [`docs/deployment.md`](docs/deployment.md): the server image, node helper and CLI.
+- [`docs/configuration.md`](docs/configuration.md): where each setting lives.
+- [`docs/TOOLS.md`](docs/TOOLS.md): the MCP tool contract and server configuration.
+- [`docs/architecture.md`](docs/architecture.md) and [`docs/DESIGN.md`](docs/DESIGN.md): how it fits together, and the auth model.
+- [`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md): the safety contract (layering, operations, reversibility, approval, path guard).
+- [`docs/mcp-oauth-design.md`](docs/mcp-oauth-design.md): OAuth resource-server authentication.
+- [`docs/node-privileged-helper.md`](docs/node-privileged-helper.md): the `hlctrl-priv` helper spec: protocol, node policy, path safety, ops.
+- [`docs/filesystem-privileges.md`](docs/filesystem-privileges.md): what a node must grant the helper.
+- [`docs/filesystem-capabilities.md`](docs/filesystem-capabilities.md): what a node's storage can do and how the controller knows.
+- [`docs/file-management-design.md`](docs/file-management-design.md): the file and secret tools.
+- [`packaging/README.md`](packaging/README.md): installing the node helper (NixOS, Ansible, units).
+- [`crates/hlctrl-core/docs/service-usage.md`](crates/hlctrl-core/docs/service-usage.md): the rules agents read through `homelab_usage` / `hlctrl usage`.
+- [`docs/decisions/`](docs/decisions/): point-in-time design records, not specifications.
 
 ## Security
 
 Secrets are never stored in the repo: the server reads them from `_FILE` paths or 1Password
-references ([`docs/configuration.md`](docs/configuration.md)). The server speaks plain HTTP
-and must sit behind a TLS proxy, never on the internet. Report vulnerabilities privately as
-described in [`SECURITY.md`](SECURITY.md).
+references ([`docs/configuration.md`](docs/configuration.md)). This software runs root-level
+operations on your hosts: read
+[`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md) before
+deploying it. Report vulnerabilities privately, as described in [`SECURITY.md`](SECURITY.md).
 
 ## Contributing
 
-One PR per task, merge commits only, Conventional Commits, docs updated with the code
-([`AGENTS.md`](AGENTS.md), Workflow and Conventions). CI must be green (`ci-fast`, `ci-slow`).
-
-## CI and releases
-
-GitHub Actions, the `pr-manual-release` pattern: a PR runs `ci-fast` (fmt, clippy, workspace
-tests, advisories, actionlint, shellcheck), then, once armed for auto-merge, `ci-slow` (the PR
-merged onto master: every test target compiles, the `hlctrl-mcp` image is built, smoke-tested
-and tagged `:tree-<tree>` on GHCR). Every merge retags the tested image `:sha-<commit>`,
-`:x.y.z-dev.N` and `:dev` and ships nothing else. The VM suites need a KVM host and run
-locally (`integration/vm-local-test.sh`). A release is the owner's act:
-
-```bash
-gh release create vX.Y.Z --target <full master sha> --title vX.Y.Z --generate-notes
-```
-
-where `X.Y.Z` is `[workspace.package] version` at that commit; it promotes the tested image to
-`:vX.Y.Z`/`:latest`, signs and uploads the node helper `hlctrl-priv`, and opens the PR that
-rolls master to the next patch. Details: `AGENTS.md` → Workflow.
+Development setup, the crate map, conventions, CI and the release process are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 

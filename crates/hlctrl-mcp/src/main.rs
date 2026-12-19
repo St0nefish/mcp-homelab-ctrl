@@ -2300,8 +2300,9 @@ struct DatasetCreateParams {
     /// `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `reservation`,
     /// `refreservation`, `xattr`, `acltype`, `sharenfs`, or a user property
     /// `ns:name`, each value as `homelab_dataset_set` checks it. The owner may
-    /// also give what `homelab_dataset_set` lets the owner set (the reserved
-    /// `dredge:` namespace, `readonly`, `canmount`, `snapdir`, `copies`, `sync`,
+    /// also give what `homelab_dataset_set` lets the owner set (the node's
+    /// reserved retention namespace, `dredge:` by default, `readonly`,
+    /// `canmount`, `snapdir`, `copies`, `sync`,
     /// `primarycache`, `volsize`, a wider `sharenfs`; not `mountpoint`, which is
     /// the argument above) and is asked to approve such a create. Sizes are
     /// plain decimal bytes.
@@ -2515,12 +2516,13 @@ struct SnapshotCreateParams {
     /// the hold (`release_hold`). Absent: no hold. Required with `snapshot`.
     #[serde(default)]
     hold: Option<String>,
-    /// The new snapshot's `dredge:ttl`: 1 to 6 digits (no leading 0) and one
-    /// unit of s, m, h, d, w or y, e.g. `90m`, `14d`, `1y`; `never` and a bare
-    /// number are rejected. Stamped even when the dataset sets or inherits
-    /// its own. Absent: the dataset's `dredge:ttl` when it has one, otherwise
-    /// the node policy's `snapshots.pre_ttl` (default `14d`). Not valid with
-    /// `snapshot`.
+    /// The new snapshot's retention TTL, stamped in the node's TTL property
+    /// (policy `snapshots.ttl_property`, `dredge:ttl` by default): 1 to 6
+    /// digits (no leading 0) and one unit of s, m, h, d, w or y, e.g. `90m`,
+    /// `14d`, `1y`; `never` and a bare number are rejected. Stamped even when
+    /// the dataset sets or inherits its own. Absent: the dataset's when it has
+    /// one, otherwise the node policy's `snapshots.pre_ttl` (default `14d`).
+    /// Not valid with `snapshot`.
     #[serde(default)]
     ttl: Option<String>,
     /// An existing snapshot, `pool/dataset@name` (any snapshot, not only
@@ -5333,10 +5335,11 @@ impl HomelabServer {
                        Optionally with a mountpoint (which the node's policy must allow), the \
                        mountpoint directory's owner, group and mode, and up to 16 properties \
                        from the set homelab_dataset_set can change (sharenfs included); the owner may also \
-                       give the reserved `dredge:` namespace and the owner-only properties of \
+                       give the node's reserved retention namespace (that of its TTL property, \
+                       `dredge:` by default) and the owner-only properties of \
                        homelab_dataset_set, except `mountpoint` (the argument), and is asked to approve a \
                        create that does (trigger `dataset_props`; a create of ordinary properties runs \
-                       unasked), while a grant is refused them (`dredge:` is `denied`, rule \
+                       unasked), while a grant is refused them (the reserved namespace is `denied`, rule \
                        `reserved_property`; the rest `invalid_input`). A grant's dataset must be \
                        allowed by the node's policy (`allow_datasets`), otherwise `denied`; the \
                        owner is asked instead (trigger `write_unlisted_dataset`), and \
@@ -5382,12 +5385,13 @@ impl HomelabServer {
                     .dataset_create_target(&principal, OP, req, p.node.as_deref())
                     .await?;
                 let mountpoint = auth.req.params().mountpoint.as_ref().map(|m| m.as_str());
+                let ttl = auth.mgr.ttl_property().await?;
                 self.approve_dataset_props(
                     &principal,
                     &auth.node,
                     &auth.req.dataset.to_string(),
                     mountpoint,
-                    auth.req.relaxed_props(),
+                    auth.req.relaxed_props(&ttl),
                 )
                 .await?;
                 // An admin's create outside `fs.allow_datasets` runs (the
@@ -5439,9 +5443,10 @@ impl HomelabServer {
                        user property `ns:name`. The owner may also set mountpoint (beneath a \
                        policy root, onto an absent or empty directory, or none/legacy), \
                        readonly, canmount, snapdir, copies, sync, primarycache, volsize and \
-                       the reserved `dredge:` namespace (a `dredge:ttl` is a retention such \
-                       as `30d`); a grant is refused those (`dredge:` is `denied`, rule \
-                       `reserved_property`). encryption is never settable. On a dataset mounted \
+                       the node's reserved retention namespace (that of the TTL property its \
+                       policy names, `dredge:ttl` by default, whose value is a retention such \
+                       as `30d`); a grant is refused those (the reserved namespace is `denied`, \
+                       rule `reserved_property`). encryption is never settable. On a dataset mounted \
                        where the helper's own files are, a change of mountpoint, canmount, \
                        readonly or sharenfs is `denied` (rule `helper_integrity`); a tuning \
                        property is not. A sharenfs value is `off`, or \
@@ -5796,7 +5801,8 @@ impl HomelabServer {
                        until the hold is released (homelab_snapshot_destroy with \
                        `release_hold`); if the hold fails after the snapshot was taken, the \
                        error says so (`data.unheld: true`, `data.snapshot`). `ttl` (e.g. `14d`) \
-                       is stamped as the snapshot's `dredge:ttl`; absent, it gets the \
+                       is stamped in the snapshot's TTL property (the node policy's \
+                       `ttl_property`, `dredge:ttl` by default); absent, it gets the \
                        dataset's own or the node policy's `pre_ttl`. Name an existing \
                        `snapshot` (with `hold`, without `dataset` and `slug`) to hold it \
                        instead of taking a new one (op snapshot.hold); a tag it already \
@@ -20782,7 +20788,7 @@ nodes:
         }
 
         /// A grant is refused the relaxed properties, never asked: the
-        /// owner-only natives as `invalid_input`, the `dredge:` namespace by
+        /// owner-only natives as `invalid_input`, a user property (the TTL property among them) by
         /// the grant's property set; and a mountpoint is no property.
         #[tokio::test]
         async fn a_grant_create_is_refused_the_relaxed_properties() {
@@ -20910,14 +20916,15 @@ nodes:
             // An operator is the owner: `mountpoint`, `readonly`, `canmount`
             // and a wide `sharenfs` are its to set (H5.6, H5.7), so only what
             // no caller may set is refused here. A grant's narrower set is
-            // judged by `authz::grant_may_set` and the helper.
+            // judged by `authz::grant_may_set` and the helper. Whether a
+            // value of the node's TTL property is a TTL is the helper's call:
+            // only it knows which property that is.
             for (prop, value) in [
                 ("mountpoint", "/a/../b"),
                 ("canmount", "maybe"),
                 ("encryption", "on"),
                 ("sharenfs", "rw=@10.0.0.0/8;reboot"),
                 ("sharenfs", "rw=a b"),
-                ("dredge:ttl", "soon"),
                 ("atime", "maybe"),
                 ("recordsize", "1000"),
                 ("quota", "10G"),

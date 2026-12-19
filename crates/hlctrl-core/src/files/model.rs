@@ -238,35 +238,6 @@ pub struct SecretSource {
     pub path: String,
 }
 
-/// Why a lint finding fired. The value is never reported — only that a value
-/// at this key looks like a secret.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LintRule {
-    /// The key name matches the secret-name pattern.
-    KeyName,
-    /// The value's entropy is above the threshold for its length.
-    HighEntropy,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LintFinding {
-    pub node: String,
-    pub service: String,
-    pub path: String,
-    /// The key whose value looks like a secret. Never the value itself.
-    pub key: String,
-    pub rule: LintRule,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LintResult {
-    pub findings: Vec<LintFinding>,
-    /// How many files were examined, so a clean result is distinguishable
-    /// from a result that scanned nothing.
-    pub scanned: usize,
-}
-
 /// Hex-encoded SHA-256 of `content` — the read-hash that edits are checked
 /// against.
 pub fn content_hash(content: &str) -> String {
