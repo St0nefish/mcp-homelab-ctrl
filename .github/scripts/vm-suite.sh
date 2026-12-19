@@ -34,6 +34,18 @@ shopt -s inherit_errexit
 : "${VM_HOST_ADDR:?set the VM_HOST_ADDR repository variable to the KVM host the suite boots its VM on}"
 : "${VM_HOST_KNOWN_HOSTS:?set the VM_HOST_KNOWN_HOSTS repository variable to the known_hosts lines of the KVM host (ssh-keyscan <host>, checked against the host)}"
 : "${VM_NAMESPACE:?}" "${VM_GUEST_ADDR:?}"
+# The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at 15
+# characters, so it may be at most 8. A longer one (ci-<run id>) is shortened to ci- plus its
+# last five digits, and the guest's address, which carries it, follows.
+if ((${#VM_NAMESPACE} > 8)); then
+  short="ci-${VM_NAMESPACE: -5}"
+  prefix="hlctrl-testvm-${VM_NAMESPACE}"
+  if [[ "$VM_GUEST_ADDR" == "$prefix"* ]]; then
+    VM_GUEST_ADDR="hlctrl-testvm-${short}${VM_GUEST_ADDR#"$prefix"}"
+  fi
+  VM_NAMESPACE=$short
+  export VM_NAMESPACE VM_GUEST_ADDR
+fi
 : "${CI_TEST_IMAGE_REPO:?CI_TEST_IMAGE_REPO (the ci-test image repository, ghcr.io/<owner>/<repo>/ci-test) is not set}"
 workspace=${GITHUB_WORKSPACE:-$(pwd)}
 export GITHUB_WORKSPACE=$workspace
