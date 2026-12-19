@@ -1,0 +1,47 @@
+name: Set up Rust
+description: >-
+  The pinned Rust toolchain (rust-toolchain.toml, via .github/scripts/rust-version.sh) on a
+  self-hosted runner, which is plain Ubuntu with no Rust: installs the build packages with
+  apt and the toolchain with dtolnay/rust-toolchain. Needs the repository checked out.
+
+inputs:
+  targets:
+    description: Comma-separated extra rustup targets (e.g. x86_64-unknown-linux-musl)
+    required: false
+    default: ""
+  components:
+    description: Comma-separated rustup components (e.g. clippy, rustfmt)
+    required: false
+    default: ""
+  apt:
+    description: Extra apt packages, space-separated
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: The pinned toolchain version
+    value: ${{ steps.version.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install build packages
+      shell: bash
+      env:
+        EXTRA_APT: ${{ inputs.apt }}
+      run: |
+        # shellcheck disable=SC2086 # EXTRA_APT is a word list on purpose
+        sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends \
+          build-essential pkg-config libssl-dev git curl jq file ca-certificates $EXTRA_APT
+
+    - name: Read the pinned toolchain version
+      id: version
+      shell: bash
+      run: echo "version=$(.github/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.version.outputs.version }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}

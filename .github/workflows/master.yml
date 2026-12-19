@@ -46,7 +46,7 @@ permissions:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 10
     permissions:
       contents: read
@@ -136,6 +136,10 @@ jobs:
   fallback:
     needs: [prepare]
     if: needs.prepare.outputs.mode == 'fallback'
+    permissions:
+      contents: read
+      packages: read
+    secrets: inherit
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ needs.prepare.outputs.commit }}
@@ -162,7 +166,7 @@ jobs:
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
       (needs.prepare.outputs.mode == 'inherit' || needs.build.result == 'success')
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     permissions:
       contents: read
@@ -253,7 +257,7 @@ jobs:
     needs: [prepare, fallback]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.mode != 'none'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     permissions:
       contents: read
@@ -308,7 +312,7 @@ jobs:
 
   rolls:
     needs: [prepare]
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 5
     permissions:
       contents: write # --delete-branch
@@ -339,3 +343,174 @@ jobs:
                   --comment "Closed automatically: master's version is already ${current}, so rolling to ${target} is obsolete (a version bump landed by hand)."
               fi
             done
+
+  # Test infrastructure, not shipped: the VM suite's ci-test container. When this commit
+  # changed integration/ci-test-image/, push `<repo>/ci-test:latest` (checks.yml `vm` reads
+  # it; a PR that changes the sources builds its own copy locally instead).
+  build-ci-test-image:
+    needs: [prepare]
+    if: needs.prepare.result == 'success'
+    runs-on: self-hosted
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Did this commit change integration/ci-test-image/?
+        id: check
+        run: |
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null ||
+            ! git diff --quiet HEAD^1 HEAD -- integration/ci-test-image/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "ci-test image sources changed: rebuilding"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "ci-test image sources unchanged: nothing to do"
+          fi
+
+      - name: Name the image
+        if: steps.check.outputs.changed == 'true'
+        id: name
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/ci-test" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      # Keeps .github/scripts aside (the smoke script runs with the registry credentials).
+      - uses: St0nefish/ci-tools/actions/prepare-tree@v0.9.0
+        if: steps.check.outputs.changed == 'true'
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          tree: ${{ steps.name.outputs.tree }}
+
+      # Left as :build-tree-<tree> (tag-tree false); :latest is what the VM suite reads.
+      - name: Build and smoke-test the ci-test image
+        id: build
+        if: steps.check.outputs.changed == 'true'
+        uses: St0nefish/ci-tools/actions/image-build@v0.9.0
+        with:
+          image: ${{ steps.name.outputs.image }}
+          tree: ${{ steps.name.outputs.tree }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          tag-tree: "false"
+          cache: registry
+          file: integration/ci-test-image/Dockerfile
+          smoke-script: smoke-test-ci-test-image.sh
+
+      - name: Tag ci-test:latest
+        if: steps.check.outputs.changed == 'true'
+        uses: St0nefish/ci-tools/actions/retag-image@v0.9.0
+        with:
+          image: ${{ steps.name.outputs.image }}
+          digest: ${{ steps.build.outputs.digest }}
+          tags: latest
+
+  # Test infrastructure: when this commit changed integration/packer/, build the next
+  # base-ubuntu-zfs-ctrl-<ver>.qcow2 on the VM host (over SSH) for the VM suite.
+  build-vm-base-image:
+    needs: [prepare]
+    if: needs.prepare.result == 'success'
+    runs-on: self-hosted
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      VM_HOST_ADDR: ${{ vars.VM_HOST_ADDR }}
+      VM_HOST_USER: ${{ vars.VM_HOST_USER }}
+      VM_IMAGE_DIR: ${{ vars.VM_IMAGE_DIR }}
+      # Repo-unique prefix: other projects may build their base images into the same dir.
+      VM_BASE_IMAGE_NAME: base-ubuntu-zfs-ctrl
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Did this commit change integration/packer/?
+        id: check
+        run: |
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null ||
+            ! git diff --quiet HEAD^1 HEAD -- integration/packer/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "packer sources changed: rebuilding the VM base image"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "packer sources unchanged: nothing to do"
+          fi
+
+      # The key and the VM host's pinned host keys go to a job temp dir (never ~/.ssh),
+      # used through `ssh -F` / `scp -F` and removed by the last step.
+      - name: Setup SSH
+        if: steps.check.outputs.changed == 'true'
+        env:
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ vars.VM_HOST_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "${RUNNER_TEMP}/vm-host-ssh.XXXXXX")
+          echo "VM_SSH_DIR=${dir}" >> "$GITHUB_ENV"
+          echo "VM_SSH_CONFIG=${dir}/config" >> "$GITHUB_ENV"
+          .github/scripts/vm-host-ssh.sh "${dir}"
+
+      - name: Calculate image version
+        if: steps.check.outputs.changed == 'true'
+        id: version
+        run: |
+          # shellcheck disable=SC2029 # the remote command is built here on purpose
+          CURRENT=$(ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" \
+            "ls -1 ${VM_IMAGE_DIR}/${VM_BASE_IMAGE_NAME}-*.qcow2 2>/dev/null | sed 's/.*${VM_BASE_IMAGE_NAME}-//' | sed 's/.qcow2//' | sort -V | tail -1" || true)
+          # First image under this name: the pipeline exits 0 with empty output.
+          CURRENT="${CURRENT:-0.1.0}"
+          MAJOR=$(echo "$CURRENT" | cut -d. -f1)
+          MINOR=$(echo "$CURRENT" | cut -d. -f2)
+          PATCH=$(echo "$CURRENT" | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "New base image version: ${NEW_VERSION}"
+
+      - name: Build base image with packer
+        if: steps.check.outputs.changed == 'true'
+        timeout-minutes: 30
+        shell: bash
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="${VM_BASE_IMAGE_NAME}-${NEW_VERSION}"
+
+          BUILD_DIR=$(ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" "mktemp -d")
+          echo "BUILD_DIR=${BUILD_DIR}" >> "$GITHUB_ENV"
+
+          scp -F "${VM_SSH_CONFIG}" -r integration/packer/* "${VM_HOST_USER}@${VM_HOST_ADDR}:${BUILD_DIR}/"
+
+          ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" bash -c "'
+            set -euo pipefail
+            cd ${BUILD_DIR}
+            packer init .
+            packer build \
+              -var output_directory=output \
+              -var image_name=${IMAGE_NAME} \
+              .
+            # Additive only: never replace an image already in the shared dir.
+            if [ -e ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2 ]; then echo \"refusing to overwrite ${VM_IMAGE_DIR}/${IMAGE_NAME}.qcow2\" >&2; exit 1; fi
+            mv -n output/${IMAGE_NAME}.qcow2 ${VM_IMAGE_DIR}/
+          '"
+
+      - name: Cleanup build directory
+        if: always() && steps.check.outputs.changed == 'true'
+        run: |
+          if [ -n "${BUILD_DIR:-}" ] && [ -n "${VM_SSH_CONFIG:-}" ]; then
+            # shellcheck disable=SC2029 # BUILD_DIR is the remote path, expanded here on purpose
+            ssh -F "${VM_SSH_CONFIG}" "${VM_HOST_USER}@${VM_HOST_ADDR}" "rm -rf ${BUILD_DIR}" || true
+          fi
+
+      - name: Remove the SSH key
+        if: always()
+        run: if [ -n "${VM_SSH_DIR:-}" ]; then rm -rf "${VM_SSH_DIR}"; fi

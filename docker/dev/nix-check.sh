@@ -125,4 +125,21 @@ if [[ "${git_common}" != "${ROOT}"/* ]]; then
 fi
 
 echo ">> validating flake.nix via ${NIX_IMAGE} (cache volume: ${NIX_VOLUME})"
+if [[ -n "${DOCKER_HOST:-}" ]]; then
+  # A remote daemon (a CI runner's dind) cannot bind-mount this checkout: copy the tracked
+  # files into a created container instead and run it there.
+  name="ci-hlctrl-${ci_job}-nixcheck-${ci_run}-${GITHUB_RUN_ATTEMPT:-1}"
+  rargs=(
+    create
+    --name "${name}"
+    --label ci.repo=hlctrl --label "ci.job=${ci_job}" --label "ci.run=${ci_run}"
+    -e NIX_CONFIG="experimental-features = nix-command flakes"
+    -v "${NIX_VOLUME}:/nix"
+  )
+  cid=$(docker "${rargs[@]}" "${NIX_IMAGE}" sh -c "${script}")
+  trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+  (cd "${ROOT}" && git ls-files -z | tar --null -T - --transform 's,^,repo/,' -cf -) | docker cp - "${cid}:/"
+  docker start -a "${cid}"
+  exit $?
+fi
 exec docker "${args[@]}" "${NIX_IMAGE}" sh -c "${script}"
