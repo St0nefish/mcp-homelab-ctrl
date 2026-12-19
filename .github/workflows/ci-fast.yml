@@ -111,6 +111,11 @@ jobs:
   checks:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
+    # checks.yml's slow-tier `vm` job asks for packages: read; a called workflow cannot
+    # hold more than its caller grants, even for jobs this tier skips.
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/checks.yml
     with:
       fast: true
