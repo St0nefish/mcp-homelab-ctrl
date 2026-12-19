@@ -1,5 +1,5 @@
 //! Client for the node helper, `hlctrl-priv` (§12.2 of
-//! `docs/decisions/node-privileged-helper.md`).
+//! `docs/node-privileged-helper.md`).
 //!
 //! Every call is a fresh connection to the helper: one SSH session channel on
 //! the pooled session, whose forced command is the node's relay

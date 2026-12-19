@@ -1,7 +1,7 @@
 //! Remote project enumeration and compose-file reads, through the node's
 //! helper.
 //!
-//! `compose.discover` (§10.1 of `docs/decisions/node-privileged-helper.md`)
+//! `compose.discover` (§10.1 of `docs/node-privileged-helper.md`)
 //! lists the projects of the node's project roots — a compose file at depth 2
 //! of a `projects = true` root, or the labels of a container — and
 //! `compose.locate` names one project's directory and files. Both answer with

@@ -202,7 +202,7 @@ pub fn shown_diff(resolved: &ResolvedFile, before: &str, after: &str) -> Option<
 
 /// Validate `after`, lock, snapshot, write, and describe the change.
 ///
-/// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
+/// The order is §11.11 item 1 of `docs/node-privileged-helper.md`
 /// ([`write_file`]), and each step exists because the one before it can fail
 /// cheaply: content is validated before anything on the node is touched, the
 /// project lock is held across snapshot and write so a deploy cannot

@@ -6,7 +6,7 @@ Defines how `hlctrl` exposes operations to an AI agent over MCP: the layering, t
 operation catalogue, and the controls on command construction, secrets, host
 paths and irreversible actions. The node side (the privileged helper, its wire
 protocol, its policy file) is specified in
-`docs/decisions/node-privileged-helper.md`; this document is the safety contract
+`docs/node-privileged-helper.md`; this document is the safety contract
 those pieces implement.
 
 ---
@@ -242,7 +242,7 @@ its argument. No operation can emit `zfs destroy -R`, `-f`, `create -p` or
 `snapshot -r`; only `zfs.destroy` and `zfs.rollback` emit `-r` on a mutating
 verb, each with its own preconditions (§9.4). A clippy ban on path-taking
 `std::fs` calls and on process spawning outside one module keeps the helper's
-own code on this discipline (`docs/decisions/node-privileged-helper.md` §6.4).
+own code on this discipline (`docs/node-privileged-helper.md` §6.4).
 
 `SshRunner::run_remote*` still takes a `&RemoteCmd` (`hlctrl_core::remote_cmd`),
 so a `format!`-built string does not compile; the ctrl surface has no production
@@ -256,7 +256,7 @@ compile time.
 
 An operation is a helper method with typed params and result. An MCP tool is
 a controller-side composition of one or more operations. Each operation
-declares, in `docs/decisions/node-privileged-helper.md` §11:
+declares, in `docs/node-privileged-helper.md` §11:
 
 - its params (validated newtypes and enums; closed value sets are Rust enums);
 - the lock keys it takes (§9.3 of the same document);
@@ -2112,7 +2112,7 @@ to it (run with less, put an item back later), never beyond it, and never change
 The helper keeps each project's **baseline** on the node
 (`/var/lib/hlctrl-priv/baseline/<project>.json`, root 0700, a record of the
 out-of-scope items per service and per project), because the CLI never goes
-through the server. The contract (`docs/decisions/node-privileged-helper.md`
+through the server. The contract (`docs/node-privileged-helper.md`
 §10.11):
 
 - **An admin run records it.** Every run that deploys the render (`up`,
@@ -2359,7 +2359,7 @@ found by device, not by mountpoint prefix. btrfs uses `btrfs subvolume show`.
   sit well with a snapshot on every write and are filesystem-wide to turn
   on; a btrfs rollback is a delete-and-resnapshot that changes the
   subvolume's id and needs its users stopped. The reasons are in
-  `docs/decisions/filesystem-capabilities.md`.
+  `docs/filesystem-capabilities.md`.
 - Snapshot identity differs structurally: ZFS `dataset@name` versus a btrfs
   path under `.snapshots/`. On the helper's wire a ZFS snapshot is a
   `SnapshotName` and a btrfs one a `PathRef`; on the controller an opaque
@@ -2380,7 +2380,7 @@ found by device, not by mountpoint prefix. btrfs uses `btrfs subvolume show`.
 
 What each filesystem serves is one exhaustive table, `Filesystem::supports`
 (`hlctrl_core::fs::capability`; the table is in
-`docs/decisions/filesystem-capabilities.md`). A storage tool needs one
+`docs/filesystem-capabilities.md`). A storage tool needs one
 capability; it is not served when no enabled node has it, and a call naming a
 node without it is `unsupported` before the node is asked. btrfs serves the
 pre-write snapshot, the storage report, subvolume create/destroy (and its

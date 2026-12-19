@@ -73,7 +73,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   parser events through `saphyr-parser` directly for byte positions; every value is
   read through `yaml`. The `server` feature (default) builds the helper. It depends
   on no other workspace crate. Build spec:
-  `docs/decisions/node-privileged-helper.md`.
+  `docs/node-privileged-helper.md`.
 - **`hlctrl-core`** (library) — shared logic: inventory, the SSH session pool
   (`ssh_pool`), `priv_client` (the helper client), `node_policy`, service
   discovery, compose-file reads, the file/secret/dataset tool layers, the
@@ -215,7 +215,7 @@ On every managed node:
 - **The caller's role on every request.** Each op that judges or touches
   content carries a required `role` in its params: `admin`, or a `tenant`
   with the projects the call is authorized for and an allowance
-  (`docs/decisions/node-privileged-helper.md` §4.7). The CLI is always
+  (`docs/node-privileged-helper.md` §4.7). The CLI is always
   `admin`; `hlctrl-mcp` maps an operator principal to `admin` (trusted
   automation, an operator client whose approval gate is `none`, is an operator
   and so an admin too) and a grant principal to a tenant, never to `admin`. The
@@ -301,13 +301,13 @@ On every managed node:
   a read-only op with a tolerant decoder) is a warning, and the call
   proceeds; a missing op then fails with the helper's typed
   `unsupported_operation`. A different helper build version alone is
-  informational. Spec: §4.6 of `docs/decisions/node-privileged-helper.md`.
+  informational. Spec: §4.6 of `docs/node-privileged-helper.md`.
   `hlctrl privileges --check` calls `meta.hello` on each enabled node
   with a helper (a node marked `helper: false` in the inventory, such as the
   firewall, is reported skipped, not contacted) and fails the check on an
   unreachable node or an unavailable helper.
 - **Helper updates.** A node's helper replaces its own binary with the `helper.update` op
-  (§11.2 of `docs/decisions/node-privileged-helper.md`), reached by
+  (§11.2 of `docs/node-privileged-helper.md`), reached by
   `hlctrl privileges --update` and `homelab_helper_update`; `homelab_helper_status` and
   `hlctrl privileges --status` read the version and update state. The node opts in with an `update` section in its policy: the
   GitHub releases download base (`releases_url`) and the Ed25519 public key that releases
@@ -887,7 +887,7 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   subvolume created or deleted (never recursive, refused while anything
   mounts or uses it), and `pre-` snapshots in its `.snapshots`. Properties,
   quotas, rollback, diff, share and sanoid are ZFS-only
-  (`docs/decisions/filesystem-capabilities.md`).
+  (`docs/filesystem-capabilities.md`).
 - `homelab_docker_image_prune` — images only.
 - `homelab_docker_volume_remove` — one volume no container mounts; irreversible (operator only).
 - `homelab_helper_update` — update a node's helper to a release (§2.3, *Helper updates*); the
@@ -1884,7 +1884,7 @@ controller decides:
     (`homelab_secret_list`, `_check`, `_delete`, `_wire`).
 
   The full rule set is in `operation-safety-architecture.md` §8.5–§8.6 and
-  `docs/decisions/node-privileged-helper.md` §10.3 and §10.10. Writing compose
+  `docs/node-privileged-helper.md` §10.3 and §10.10. Writing compose
   files and running compose are both inside the op set on purpose: an admin
   who writes `privileged: true` gets a privileged container, which is root on
   the host.
@@ -1895,7 +1895,7 @@ is the sysadmin, the floor holds, and the risky part of a change asks through
 the helper against the role's projects and allowance) and the baseline only
 shrinks, so an agent that ignores its instructions stays inside its grant. See
 `operation-safety-architecture.md` for the threat model and
-`docs/decisions/node-privileged-helper.md` for the helper's.
+`docs/node-privileged-helper.md` for the helper's.
 
 ### 6.5 Threat model & accepted residual
 

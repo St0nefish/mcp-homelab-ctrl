@@ -13,7 +13,7 @@
 //!   report, datasets (subvolume create, destroy and its preflight) and
 //!   snapshots (list, take, destroy `pre-*`). Not properties, quotas,
 //!   rollback, diff, NFS share, retention or owning-dataset lookup, which are `unsupported` there
-//!   (`docs/decisions/filesystem-capabilities.md` says why for each).
+//!   (`docs/filesystem-capabilities.md` says why for each).
 //! - **directory** — a plain directory tree on any filesystem (ext4, xfs, or
 //!   a CoW filesystem whose features are not used). Nothing in this table:
 //!   no snapshot is taken before a write, there are no datasets, and no

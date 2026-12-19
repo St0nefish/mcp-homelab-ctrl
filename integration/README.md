@@ -5,7 +5,7 @@ test infrastructure used by the `hlctrl-core` (which holds the node-helper
 suite), `hlctrl-mcp`, `hlctrl-compose` and `hlctrl-cli` integration suites.
 
 Every controller operation on a node goes through the node helper,
-`hlctrl-priv` (`docs/decisions/node-privileged-helper.md`), so a booted guest is
+`hlctrl-priv` (`docs/node-privileged-helper.md`), so a booted guest is
 first **provisioned** with it: `scripts/provision-helper.sh` installs the static
 helper, the units and sshd block from `packaging/`, the suite policy
 (`helper/policy.yaml`) and the fixtures its tests name (`helper/guest-setup.sh`).

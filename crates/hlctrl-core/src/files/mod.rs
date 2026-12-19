@@ -8,7 +8,7 @@
 //! This module is *service-scoped file access*, distinct from [`crate::fs`],
 //! which is the storage-backend layer (datasets, subvolumes, snapshots).
 //! Every node operation here is a call to the node's helper (`hlctrl-priv`,
-//! `docs/decisions/node-privileged-helper.md`), which re-checks every path
+//! `docs/node-privileged-helper.md`), which re-checks every path
 //! against its own policy; [`crate::fs::guard::PathGuard`] evaluates each path
 //! on the controller first, for an early error and for redaction.
 //!

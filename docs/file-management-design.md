@@ -2,7 +2,7 @@
 
 **Builds on:** [`operation-safety-architecture.md`](operation-safety-architecture.md)
 (path guard, operation catalogue, approval, reversibility) and
-[`decisions/node-privileged-helper.md`](decisions/node-privileged-helper.md)
+[`node-privileged-helper.md`](node-privileged-helper.md)
 (the node-side helper every file operation goes through).
 **Related:** [`mcp-oauth-design.md`](mcp-oauth-design.md), [`TOOLS.md`](TOOLS.md)
 (the tool contract).

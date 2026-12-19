@@ -5,14 +5,14 @@
 This is the spec for `hlctrl-priv`: a root-run helper on each managed node, plus the
 controller-side client through which the ctrl surface reaches nodes. It carries the
 helper's own contract: protocol, node policy, path safety, the floor, ops and packaging. The
-controller's side is in [DESIGN.md](../DESIGN.md) (architecture, auth),
-[TOOLS.md](../TOOLS.md) (MCP tools), [operation-safety-architecture.md](../operation-safety-architecture.md)
-(safety contract) and [filesystem-privileges.md](../filesystem-privileges.md) (node privileges).
+controller's side is in [DESIGN.md](DESIGN.md) (architecture, auth),
+[TOOLS.md](TOOLS.md) (MCP tools), [operation-safety-architecture.md](operation-safety-architecture.md)
+(safety contract) and [filesystem-privileges.md](filesystem-privileges.md) (node privileges).
 
 The helper serves two callers, `admin` and `tenant`, and tells them apart by the role each
 request asserts (§4.7). Every rule below says which caller it binds; a rule that names neither
 binds both (the floor, §8). The reasoning for the split is in
-[two-caller-roles.md](two-caller-roles.md).
+[two-caller-roles.md](decisions/two-caller-roles.md).
 
 Code is cited by file path (relative to the repository root) and symbol name, never by line
 number.
@@ -3103,7 +3103,7 @@ editing node policy or using ssh to the node: sign a commit that touches
 `nodes/<host>/` with a key listed in the node's `allowed_signers`, or redeploy
 `allowed_signers` through the Ansible role (`hlctrl_priv_policy_signers`) or the NixOS
 module (`policySigners`). The reasoning and the alternatives are in
-[`signed-node-policy.md`](signed-node-policy.md).
+[`signed-node-policy.md`](decisions/signed-node-policy.md).
 
 `helper.update` and `helper.update_status` serve the helper's own binary. Both are registered
 in the policy-dependent runtime, so a broken policy makes them unavailable like any other op.
@@ -3743,7 +3743,7 @@ a request names which, never a path.
 
 ### 12.1 Crate layout
 
-- **`crates/hlctrl-priv`** is a workspace member with `publish = ["gitea"]`, a lib and a bin.
+- **`crates/hlctrl-priv`** is a workspace member with `publish = false`, a lib and a bin.
   - Default features off: the lib holds `proto` (the JSON-RPC types, the op enum with a typed
     params and result struct per op, `HelperError` and its kinds, stream framing), and the
     dependency-light primitives both sides need.
@@ -3825,7 +3825,7 @@ a request names which, never a path.
 
 ### 12.3 Tool and CLI surfaces
 
-MCP tool names and shapes are specified in [TOOLS.md](../TOOLS.md). The ops they expose:
+MCP tool names and shapes are specified in [TOOLS.md](TOOLS.md). The ops they expose:
 
 - `secret.env_keys` and `secret.env_set` (the key path of `homelab_secret_set`);
 - `file.remove`, `dir.remove`, `dir.remove_tree`, `file.rename`;
@@ -3836,7 +3836,7 @@ MCP tool names and shapes are specified in [TOOLS.md](../TOOLS.md). The ops they
 
 The CLI has the matching subcommands, plus `hlctrl lock-status`.
 The approval tiers for the mutating tools are set per
-[operation-safety-architecture.md](../operation-safety-architecture.md) §6.
+[operation-safety-architecture.md](operation-safety-architecture.md) §6.
 
 ### 12.4 `hlctrl privileges --check`
 
@@ -3900,9 +3900,9 @@ affect it.
 **Rust version.** No packaging file names a Rust version. The toolchain comes only from
 `channel` in `rust-toolchain.toml`:
 
-- CI reads it with `.gitea/scripts/rust-version.sh`;
+- CI reads it with `.github/scripts/rust-version.sh`;
 - Nix reads `rust-toolchain.toml` directly;
-- `.gitea/scripts/check-rust-pins.sh` covers every file.
+- `.github/scripts/check-rust-pin.sh` covers every file.
 
 ### 13.1 `flake.nix` (repository root)
 
@@ -4013,14 +4013,6 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
 
 ### 13.3 CI
 
-- **`dev.yaml`** builds `cargo build --release -p hlctrl-priv --target
-  x86_64-unknown-linux-musl`, using the toolchain from `rust-version.sh` plus the musl
-  target. It is path-filtered like the other jobs. Its smoke test:
-  - `file` reports the binary as statically linked, and `ldd` reports it as not a dynamic
-    executable;
-  - `hlctrl-priv --version` prints the workspace version;
-  - `hlctrl-priv check-policy <fixture>` validates the repo's example policy.
-
 - **`release.yml`** (`release: published`). Its `binaries` job builds `hlctrl-priv` from a
   fresh cargo home and target directory (`.github/scripts/build-priv-binary.sh`), signs it
   (`.github/scripts/sign-priv-binary.sh`) and uploads these assets to the GitHub release
@@ -4043,12 +4035,9 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
   The public key is also printed as a notice in the run. The private key is written to a 0600
   file in a temporary directory, never printed and never in argv.
 
-- **`nixbump`** runs after `binaries` and opens a pull request on the GitHub repository
-  named by the `NIX_CONFIG_REPO` variable, moving its `homelab-ctrl` flake input to the
-  released tag (`.gitea/scripts/open-nix-config-bump.sh`, secret `NIX_CONFIG_PAT`). It is
-  optional: without the variable it is skipped and without the secret it warns and succeeds, `roll` does not wait for it, and a failure
-  blocks nothing. It is how a NixOS node picks the release up through its normal
-  `nixos-upgrade` flow.
+  `.github/scripts/build-priv-binary.sh` checks that the binary is static and smoke-tests
+  `hlctrl-priv --version` before it is signed. A NixOS node picks a release up by moving
+  its flake input to the released tag.
 
 - **Release asset layout:** `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`.
   GitHub answers a download there with a redirect to its asset storage host, which

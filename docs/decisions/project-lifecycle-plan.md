@@ -608,7 +608,7 @@ traefik_service: traefik
 
 - **`docs/operation-safety-architecture.md`:** the operation catalogue (rename is reversible, network remove can be recreated, ref scan is read-only), lifecycle approval, and the *Implementation status* rows.
 
-- **`docs/decisions/node-privileged-helper.md`:** the §11 entries for the new ops (validation, locks, argv).
+- **`docs/node-privileged-helper.md`:** the §11 entries for the new ops (validation, locks, argv).
 
 - **`docs/filesystem-privileges.md`:** `zfs rename`, `docker network rm`, and reads of `/etc/systemd`, cron and `authorized_keys.d`.
 

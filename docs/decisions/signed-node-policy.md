@@ -1,7 +1,7 @@
 # Signed node policy: verifying commits in `policy.sync`
 
 Point-in-time record of the design behind Gitea issue #210. The living specs
-([`node-privileged-helper.md`](node-privileged-helper.md), section 11.2 `policy.sync`;
+([`node-privileged-helper.md`](../node-privileged-helper.md), section 11.2 `policy.sync`;
 [`../filesystem-privileges.md`](../filesystem-privileges.md), clone mode;
 [`../setup.md`](../setup.md), the admin signing workflow) describe the behaviour as built;
 this record holds the reasoning and the alternatives that were weighed, so it may mention

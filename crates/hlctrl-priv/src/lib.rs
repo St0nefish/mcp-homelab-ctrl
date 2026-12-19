@@ -1,7 +1,7 @@
 //! `hlctrl-priv`: the root-run node helper, and the protocol library it shares
 //! with its controller-side client (`hlctrl_core::priv_client`).
 //!
-//! The build spec is `docs/decisions/node-privileged-helper.md`. Section
+//! The build spec is `docs/node-privileged-helper.md`. Section
 //! numbers (§n) in this crate's docs refer to it.
 //!
 //! - [`proto`] — the JSON-RPC 2.0 wire protocol (§4): framing, the op

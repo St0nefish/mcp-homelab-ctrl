@@ -4,7 +4,7 @@ How `hlctrl-priv` gets onto a managed node. The helper's socket is `/run/hlctrl-
 (root:hlctrl 0660) on every platform. The `hlctrl` login reaches it only through the relay,
 `hlctrl-priv relay`, which sshd runs as its `ForceCommand`: every session channel the
 controller opens is one connection to the helper, and the login has no forwarding, TTY or
-command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
+command of its own. The design is in `docs/node-privileged-helper.md`.
 
 ## What is where
 
@@ -268,7 +268,7 @@ Neither the update block nor the token file is placed by the Ansible role: the p
 the role's input, so the block can be part of it (or of the node's policy in the
 homelab-state repo), and the token file is placed by the operator. On NixOS the op starts the
 node's `nixos-upgrade.service`; the controller waits until the helper reports the version.
-Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
+Spec: §11.2 of `docs/node-privileged-helper.md`.
 
 ### Updating the helper binary with Ansible
 
@@ -319,7 +319,7 @@ configuration repo and a rebuild.
 `hlctrl privileges --update --all-nodes`); only a helper without `helper.update` needs
 `update-binary.sh`. Then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
 schemas differ from the controller's, marking the ones the controller refuses (§4.6 of
-`docs/decisions/node-privileged-helper.md`), and the helper version beside the controller's.
+`docs/node-privileged-helper.md`), and the helper version beside the controller's.
 A running controller does not need a reconnect to pick up an updated helper: a call it
 would refuse re-fetches `meta.hello` first (at most once per ten seconds per node). A lock
 session already open keeps the hello it opened with, as its connection keeps the old helper

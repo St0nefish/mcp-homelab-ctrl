@@ -8,17 +8,6 @@ when written, and the code and the living specs in [`docs/`](../) have moved on 
 Where a record and the code disagree, the code is the truth. Paths, names and numbers in
 a record are as of when it was written.
 
-Two files here are not history. They are living specs that are kept in this directory:
-[`node-privileged-helper.md`](node-privileged-helper.md) and
-[`filesystem-capabilities.md`](filesystem-capabilities.md).
-
-## Living specs kept here
-
-- [`node-privileged-helper.md`](node-privileged-helper.md): the spec of the `hlctrl-priv`
-  helper: protocol, node policy, path safety, the floor, ops and packaging.
-- [`filesystem-capabilities.md`](filesystem-capabilities.md): what a node's storage can
-  do, how the controller knows it, and what happens when a node cannot do something.
-
 ## Two caller roles (admin and tenant)
 
 - [`two-caller-roles.md`](two-caller-roles.md): the model of two callers (the admin and the

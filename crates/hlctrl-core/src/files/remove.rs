@@ -3,7 +3,7 @@
 //! and `dir.create`.
 //!
 //! Each runs the edit sequence of §11.11 item 3 of
-//! `docs/decisions/node-privileged-helper.md`, the one [`write_file`] runs
+//! `docs/node-privileged-helper.md`, the one [`write_file`] runs
 //! for a write: a session holding the project lock, the pre-write snapshot
 //! (fail-closed, [`capture_pre_write`]), then the op, inside that session.
 //! The helper refuses what it must: a directory that is not empty, a root, a

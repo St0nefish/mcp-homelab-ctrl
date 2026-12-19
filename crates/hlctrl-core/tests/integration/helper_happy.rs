@@ -1,6 +1,6 @@
 //! Helper VM suite, happy paths: the real `hlctrl-priv`, through the real
 //! client, over real SSH relay channels as `hlctrl`
-//! (`docs/decisions/node-privileged-helper.md` §14.4).
+//! (`docs/node-privileged-helper.md` §14.4).
 //!
 //! The guest is provisioned by `integration/scripts/provision-helper.sh`; the
 //! roots, datasets and projects named here are the ones

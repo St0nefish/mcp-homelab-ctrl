@@ -148,7 +148,7 @@ pub use hlctrl_priv::secret_shape::value_looks_random;
 // ---------------------------------------------------------------------------
 //
 // The node's helper owns the secret area (§8.1 of
-// `docs/decisions/node-privileged-helper.md`): `secret.set` and
+// `docs/node-privileged-helper.md`): `secret.set` and
 // `secret.env_set` write `<project dir>/secrets/<name>`, creating the
 // directory (0700) when missing, and `secret.env_keys` reads an env file's
 // key names. No secret byte is read back to the controller.
@@ -328,7 +328,7 @@ impl SecretWritten {
 /// `transform`, and streams the result to the node's helper. The value is
 /// never returned, logged, or placed in an error.
 ///
-/// The sequence is §9.6 of `docs/decisions/node-privileged-helper.md`: the
+/// The sequence is §9.6 of `docs/node-privileged-helper.md`: the
 /// reference is resolved first, outside any lock, so the lock is never held
 /// across a 1Password round trip; then a session holding the project lock
 /// takes the pre-write snapshot and writes (`secret.set`, or with `key`
@@ -680,7 +680,7 @@ const WITHHELD_DIGEST: &str = "withheld";
 //
 // `secret.generate` draws a random value inside the node's helper and
 // `secret.copy` reads one project's secret and writes it to another's inside
-// the helper (§11.5 of `docs/decisions/node-privileged-helper.md`). Neither
+// the helper (§11.5 of `docs/node-privileged-helper.md`). Neither
 // value reaches the controller: the helper's results are stats, and no
 // digest of either value is asked for or reported.
 

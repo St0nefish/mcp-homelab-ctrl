@@ -7,7 +7,7 @@ Every privileged action the ctrl surface takes on a node is an operation served 
 `hlctrl-priv`, a root helper installed on that node. The controller holds no sudo grant, no
 `docker` group membership and no shell on the node. This document lists what the node must
 provide for that to work. The operations themselves are in
-[`node-privileged-helper.md`](decisions/node-privileged-helper.md) (build spec),
+[`node-privileged-helper.md`](node-privileged-helper.md) (build spec),
 [`TOOLS.md`](TOOLS.md) (the MCP tools) and
 [`operation-safety-architecture.md`](operation-safety-architecture.md) (the safety contract).
 The artifacts that provide these requirements are in `packaging/` (see its `README.md`), and
@@ -135,7 +135,7 @@ reboots:
 
 `baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
 items an admin established, the ceiling a tenant may work up to (the baseline ceiling,
-`docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
+`docs/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
 `compose.build` replace the entries of the services they deploy, and `compose.baseline_set`,
 `_add` and `_remove` (admin only) replace a service's entry, add and drop items, and
 `compose.baseline_forget` (admin only) deletes the whole record of a project that no longer
@@ -531,7 +531,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   project a filesystem probe of each `projects = true` root finds, for the node-wide set),
   feeds the scrub of every other op's output: `docker.logs`, `docker.container_detail`,
   the compose ops, `file.read` and `secret.scrub` (`ops::scrub::Secrets`,
-  `docs/decisions/node-privileged-helper.md` §8.2). No privilege beyond the reads the
+  `docs/node-privileged-helper.md` §8.2). No privilege beyond the reads the
   secret ops already make.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge
@@ -696,7 +696,7 @@ neither every enabled node is addressed. `--status` reads each helper's version 
 live), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
 `update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` (no confirmation; `--yes` is accepted and ignored) runs `helper.update` on each node
-whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
+whose helper is behind the version (`docs/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
 an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
 (NixOS), waits up to 20 minutes for a started update, writes the changelog entry of each
 node changed when `--reason` is given, prints one line per node (or `-o json`) and exits 1
@@ -730,7 +730,7 @@ the helper's `meta.hello` reports op schema digests, `schema_mismatch` lists the
 params and/or result schema digests differ from this client's, and `refused_ops` names those
 the client refuses to call on that node (every call to one fails with
 `helper_schema_mismatch` before anything is sent; §4.6 of
-`docs/decisions/node-privileged-helper.md`); for one that did not,
+`docs/node-privileged-helper.md`); for one that did not,
 `{node, host, status: <error code>, message}`; for a node marked `helper: false` `{node,
 host, status: "skipped", reason: "helper: false"}`.
 

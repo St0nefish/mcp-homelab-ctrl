@@ -3,7 +3,7 @@
 //! `docs/file-management-design.md` §5 step 6 requires a snapshot before
 //! every file write. The node's helper resolves the volume that owns a path
 //! and takes the snapshot, inside the write's session (§11.11 of
-//! `docs/decisions/node-privileged-helper.md`):
+//! `docs/node-privileged-helper.md`):
 //!
 //! - ZFS: `zfs.resolve_path` names the dataset mounted where the file lives
 //!   (by device, so a nested dataset is found), then `zfs.snapshot` takes

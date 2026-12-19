@@ -164,7 +164,9 @@ Every CLI command mirrors an MCP tool and names it in [`docs/TOOLS.md`](docs/TOO
 - [`docs/architecture.md`](docs/architecture.md) and [`docs/DESIGN.md`](docs/DESIGN.md): how it fits together, and the auth model.
 - [`docs/operation-safety-architecture.md`](docs/operation-safety-architecture.md): the safety contract (layering, operations, reversibility, approval, path guard).
 - [`docs/mcp-oauth-design.md`](docs/mcp-oauth-design.md): OAuth resource-server authentication.
+- [`docs/node-privileged-helper.md`](docs/node-privileged-helper.md): the `hlctrl-priv` helper spec: protocol, node policy, path safety, ops.
 - [`docs/filesystem-privileges.md`](docs/filesystem-privileges.md): what a node must grant the helper.
+- [`docs/filesystem-capabilities.md`](docs/filesystem-capabilities.md): what a node's storage can do and how the controller knows.
 - [`docs/file-management-design.md`](docs/file-management-design.md): the file and secret tools.
 - [`packaging/README.md`](packaging/README.md): installing the node helper (NixOS, Ansible, units).
 - [`crates/hlctrl-core/docs/service-usage.md`](crates/hlctrl-core/docs/service-usage.md): the rules agents read through `homelab_usage` / `hlctrl usage`.

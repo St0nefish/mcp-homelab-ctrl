@@ -1,7 +1,7 @@
 //! The btrfs subvolume and snapshot operations behind the dataset and
 //! snapshot tools: subvolume create, destroy preflight and destroy, snapshot
 //! list, take and destroy. One node-helper op each (§11.7 of
-//! `docs/decisions/node-privileged-helper.md`); nothing here builds a
+//! `docs/node-privileged-helper.md`); nothing here builds a
 //! command or reads btrfs output, and every check that guards a delete runs
 //! in the helper, under the delete's own lock.
 //!

@@ -129,7 +129,7 @@ An image-based safety check is never the answer to a security finding. Contain t
 
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
   helper: runs as root, socket-activated, and serves a closed set of typed
-  JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
+  JSON-RPC ops. Spec: `docs/node-privileged-helper.md`. `hlctrl-core`
   depends on its lib, which owns `line`, the path newtypes and the YAML layer
   `yaml` (`serde-saphyr`; the only module that names the YAML library, and the
   one place every crate reads a YAML value and writes YAML: profiles `Config`,

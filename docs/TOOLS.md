@@ -50,7 +50,7 @@ applied push to the state repo; a change sends `notifications/tools/list_changed
 recorded grant session and open `subscriptions/listen` request (§Routes and
 principals, *Tool-list change notifications*). In a mixed fleet a call naming a node that lacks the
 capability is `unsupported` (§Conventions, *Error model*). The table of which filesystem serves
-which capability is `docs/decisions/filesystem-capabilities.md`.
+which capability is `docs/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
@@ -869,7 +869,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     inventory `filesystem` cannot serve the storage `capability` the call
     needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
     `share`, `retention`, `storage_report`, `owning_dataset`; see
-    `docs/decisions/filesystem-capabilities.md`): a dataset, snapshot or
+    `docs/filesystem-capabilities.md`): a dataset, snapshot or
     sanoid call naming a `directory` node, a ZFS-only call (set, share,
     rollback, diff, sanoid) naming a btrfs node or given a btrfs path, or
     `homelab_dataset_list` on a `directory` node, or `homelab_dataset_for_path`
@@ -1898,7 +1898,7 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
 - `filesystem` is the node's declared `filesystem: zfs | btrfs | directory`
   (`directory` when the inventory names none; any other value, or a `zfs`
   key, fails the inventory load). `capabilities` is what it
-  lets the node do (`docs/decisions/filesystem-capabilities.md`); empty for
+  lets the node do (`docs/filesystem-capabilities.md`); empty for
   a `directory` node, whose writes have no snapshot to roll back to.
 
 - `ssh_user` is inventory data only: the controller reaches every node as
@@ -7168,7 +7168,7 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
 Read the node's sanoid configuration (the `sanoid.config` file of the node
 policy, typically `/etc/sanoid/sanoid.conf`) and what applies to one dataset.
 Read-only: `sanoid.get` on the node's helper (§11.12 of
-`docs/decisions/node-privileged-helper.md`).
+`docs/node-privileged-helper.md`).
 
 - **Args:** `dataset`, `node?`. The dataset need not exist on the node: a
   section outlives its dataset, and sanoid works the policy out from the
@@ -7803,7 +7803,7 @@ changelog entry is written.
 
 ### `homelab_helper_update`
 
-Update a node's `hlctrl-priv` helper to a release (`helper.update`, `docs/decisions/node-privileged-helper.md`
+Update a node's `hlctrl-priv` helper to a release (`helper.update`, `docs/node-privileged-helper.md`
 §11.2). The tool first fetches the helper's `meta.hello` and compares its version with the
 requested one: only a helper behind it is sent `helper.update`. On a Debian node the helper
 downloads the release from the registry in its own policy, verifies the Ed25519 signature
@@ -8080,7 +8080,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   environment variable the server did not name (a secret under an innocuous
   name with an ordinary-looking value). A named value longer than 4096 bytes
   is scrubbed only as the first 4096 bytes. It is best-effort, not a boundary. The
-  argv is not filtered. Helper design `docs/decisions/node-privileged-helper.md`
+  argv is not filtered. Helper design `docs/node-privileged-helper.md`
   §10.5.
 - **Privileged containers, by role.** An operator session (admin) execs into
   a privileged container once the user approves it (*Approval* above), and a

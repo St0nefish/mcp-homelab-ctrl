@@ -3,7 +3,7 @@
 //!
 //! The controller's `hlctrl_core::fs::guard::PathGuard` wraps [`RuleSet`] and
 //! adds redaction; the node helper's policy (§5 of
-//! `docs/decisions/node-privileged-helper.md`) compiles its `fs` table into
+//! `docs/node-privileged-helper.md`) compiles its `fs` table into
 //! one [`RuleSet`] per namespace. Both evaluate rules through this code, so a
 //! pattern can never mean one thing on the controller and another on a node.
 //!

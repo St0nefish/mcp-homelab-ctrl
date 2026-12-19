@@ -1,5 +1,5 @@
 //! Lines from a node helper's output streams (§4.3 of
-//! `docs/decisions/node-privileged-helper.md`).
+//! `docs/node-privileged-helper.md`).
 //!
 //! The helper forwards a child's stdout (stream 1) and stderr (stream 2) as
 //! raw chunks: a chunk boundary can fall anywhere, including inside a line,

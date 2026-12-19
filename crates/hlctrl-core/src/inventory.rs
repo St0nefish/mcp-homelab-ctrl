@@ -29,7 +29,7 @@ fn default_true() -> bool {
 // ---------------------------------------------------------------------------
 
 /// The redact rule and its inline-secrets switch: one definition, the node
-/// policy's (`fs.redact`, §5.2 of `docs/decisions/node-privileged-helper.md`).
+/// policy's (`fs.redact`, §5.2 of `docs/node-privileged-helper.md`).
 pub use hlctrl_priv::policy::schema::{InlineSecrets, RedactRule};
 
 /// A single node entry as stored in `nodes.yaml`.
