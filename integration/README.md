@@ -317,11 +317,30 @@ or environment variables.
 
 ## CI model
 
-The GitHub-hosted workflows never boot a VM: `ci-fast` runs fmt, clippy, the workspace
-unit tests and the advisory check, and `ci-slow` compile-checks every integration test
-target (`cargo test --workspace --all-targets --no-run`). The VM suites need a KVM host
-and run where you have one, with `integration/vm-local-test.sh` (see *Local development
-shortcut*); run them before a change that touches the helper, the file or secret ops, or
+CI runs on the maintainer's self-hosted runners. `ci-fast` runs fmt, clippy, the workspace
+unit tests and the advisory check and boots no VM. The slow tier (`ci-slow`, armed PRs only)
+runs the workspace tests on the PR merged onto master, compiles every integration test target
+and then runs the VM suites: the `vm` job of `.github/workflows/checks.yml` calls
+`.github/scripts/vm-suite.sh`, which
+
+1. boots a fresh guest on the KVM host over ssh, in bridge mode (`VM_BRIDGE`), and reaches it
+   by its DHCP-registered hostname, `hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>`, with
+   `VM_NAMESPACE` set to `ci-<run id>`;
+2. builds the test and app binaries, and installs the static helper built by
+   `.github/scripts/build-priv-binary.sh` in the guest with `vm-test.sh --provision-helper`;
+3. runs the core (with the helper suite), mcp, compose and cli suites in the `ci-test`
+   container (`ci-test-image/`; the registry's `:latest`, or a local build of the PR's sources
+   when it changes `ci-test-image/`);
+4. always stops the guest and removes the host's ssh material.
+
+The helper binary the suites tested is kept as a workflow artifact, and a release publishes
+those bytes. On every merge to `master`, `master.yml` rebuilds the `ci-test` image when
+`ci-test-image/` changed and builds the next `base-ubuntu-zfs-ctrl-<version>.qcow2` on the KVM
+host when `packer/` changed, never replacing an existing image. The repository secret and
+variables the job reads, and what the runner needs, are listed in `AGENTS.md`, _Workflow_.
+
+To run the suites yourself, use `integration/vm-local-test.sh` (see _Local development
+shortcut_); run them before a change that touches the helper, the file or secret ops, or
 the compose engine.
 
 ---

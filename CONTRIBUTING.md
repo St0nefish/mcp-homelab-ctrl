@@ -21,8 +21,8 @@ cargo test --workspace --all-targets --no-run   # compile the integration suites
 rumdl check .                                   # markdown lint (config: .rumdl.toml)
 ```
 
-The VM integration suites need a KVM host and are not run by hosted CI; see
-[`integration/README.md`](integration/README.md). Some helper tests need preconditions (root,
+The VM integration suites need a KVM host. CI runs them in its slow tier on the maintainer's
+host; to run them yourself, see [`integration/README.md`](integration/README.md). Some helper tests need preconditions (root,
 `/dev/shm`, `git`) and skip when they are missing; `AGENTS.md`, *Commands*, explains how CI
 makes a skip a failure and how to check locally that nothing skips.
 
@@ -68,22 +68,31 @@ The Capability, Not The Output*).
 
 ## CI and releases
 
-GitHub Actions, the `pr-manual-release` pattern.
+GitHub Actions, the `pr-manual-release` pattern, on the maintainer's self-hosted runners.
 
 - A PR runs `ci-fast`: fmt, clippy, workspace unit tests, RustSec advisories, actionlint,
-  shellcheck and the script tests. It is a required check.
-- Once a PR is armed for auto-merge, `ci-slow` merges it onto `master`, compiles every
-  integration test target, and builds and smoke-tests the `hlctrl-mcp` image, tagged
-  `:tree-<tree>` on GHCR. It is the second required check.
-- A merge to `master` retags the tested image `:sha-<commit>`, `:x.y.z-dev.N` and `:dev`, and
-  ships nothing else.
+  shellcheck, the script tests, the Rust-version pin and the workspace version rules. It is a
+  required check. A PR that changes no code path (docs only) skips the Rust checks.
+- Once a PR is armed for auto-merge, `ci-slow` merges it onto `master`, runs the workspace
+  tests on that merge, compiles every integration test target, **runs the VM integration
+  suites** against a fresh guest on a KVM host (with the exact node helper binary a release
+  would publish), and builds and smoke-tests the `hlctrl-mcp` image, tagged `:tree-<tree>` on
+  GHCR. It is the second required check. A fork's PR gets it when the maintainer arms it.
+- A merge to `master` attaches the tested image to the commit (`:sha-<commit>`,
+  `:x.y.z-dev.N`, and `:dev` while it is the tip) and records that the tree was tested.
+  It ships nothing else.
 - **A release is the maintainer's manual act:**
   `gh release create vX.Y.Z --target <full master sha> --generate-notes`, where `X.Y.Z` is the
   workspace version at that commit. It promotes the tested image to `:vX.Y.Z` and `:latest`,
-  builds, signs (Ed25519) and uploads the node helper binary to the release, and opens a PR
-  rolling `master` to the next patch.
+  signs (Ed25519) the node helper binary the VM suites tested and uploads it to the release
+  (it never rebuilds it), redeploys the maintainer's server through Watchtower, optionally
+  opens a version-bump PR on the maintainer's NixOS configuration repo, and opens a PR rolling
+  `master` to the next patch.
 
-Details and recovery steps: `AGENTS.md`, *Workflow*.
+The jobs, the runner and VM host requirements, and the repository secrets and variables the
+workflows read are listed in `AGENTS.md`, *Workflow*, along with recovery steps. You do not need
+any of it to build, test or contribute: a fork runs the unit tests and the lint locally with
+the commands above.
 
 ## Security
 

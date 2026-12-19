@@ -77,3 +77,10 @@ protects every later update: a release signed with any other key is refused. Det
 
 A release is manual and owner-only; see [`CONTRIBUTING.md`](../CONTRIBUTING.md), *CI and releases*, and
 [`AGENTS.md`](../AGENTS.md), Workflow.
+
+What a release publishes: the server image, promoted from the image CI already tested to
+`:vX.Y.Z` and `:latest`, and the node helper binary with its `.sha256`, `.sig` and
+`hlctrl-priv-release-key.pub`. The binary is the one the VM integration suites ran against,
+never rebuilt for the release. `:latest` moves only on a release, so a Watchtower (or any
+updater following `:latest`) rolls your server to releases only; the maintainer's own pipeline
+pokes Watchtower after each release and checks `/healthz` for the new version.

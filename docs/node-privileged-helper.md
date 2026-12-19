@@ -4013,10 +4013,16 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
 
 ### 13.3 CI
 
-- **`release.yml`** (`release: published`). Its `binaries` job builds `hlctrl-priv` from a
-  fresh cargo home and target directory (`.github/scripts/build-priv-binary.sh`), signs it
-  (`.github/scripts/sign-priv-binary.sh`) and uploads these assets to the GitHub release
-  (`gh release upload --clobber`), so each is served at
+- **The slow tier** (`checks.yml`, job `vm`, run for an armed PR on its merge onto master).
+  It builds `hlctrl-priv` from a fresh cargo home and target directory
+  (`.github/scripts/build-priv-binary.sh`), installs that binary in a fresh VM guest and runs
+  the VM suites against it (§14.4), and keeps the binary as a workflow artifact named by the
+  tree it was built from.
+
+- **`release.yml`** (`release: published`). Its `binaries` job builds nothing: it downloads
+  the artifact the VM suites tested for the tree of the image being promoted (it fails when
+  none is left), signs those bytes (`.github/scripts/sign-priv-binary.sh`) and uploads these
+  assets to the GitHub release (`gh release upload --clobber`), so each is served at
   `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`:
   - `hlctrl-priv-x86_64-unknown-linux-musl`;
   - `hlctrl-priv-x86_64-unknown-linux-musl.sha256`;
@@ -4036,8 +4042,12 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
   file in a temporary directory, never printed and never in argv.
 
   `.github/scripts/build-priv-binary.sh` checks that the binary is static and smoke-tests
-  `hlctrl-priv --version` before it is signed. A NixOS node picks a release up by moving
-  its flake input to the released tag.
+  `hlctrl-priv --version` before the suites run, so only a binary that passed them is signed.
+  A NixOS node picks a release up by moving its flake input to the released tag. The
+  optional `nixbump` job opens that bump as a PR on the flake repo named by the repository
+  variable `NIX_CONFIG_REPO` (with `NIX_CONFIG_PAT`); it runs after the binaries are
+  published and nothing waits for it. The `deploy` job then redeploys the controller
+  through Watchtower; the new server updates each opted-in node's helper at startup (§11.2).
 
 - **Release asset layout:** `https://github.com/<owner>/<repo>/releases/download/v<X.Y.Z>/<file>`.
   GitHub answers a download there with a redirect to its asset storage host, which
@@ -4110,10 +4120,11 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
 - the `zfs list -H` row parser;
 - the `/proc/locks` parser.
 
-### 14.4 VM integration (`integration/`, run by `./integration/vm-local-test.sh`)
+### 14.4 VM integration (`integration/`; CI's slow tier, or `./integration/vm-local-test.sh`)
 
 The helper, units, policy and `hlctrl` user are installed in the Ubuntu guest. Every case
-below runs through the real relay channel, as `hlctrl`.
+below runs through the real relay channel, as `hlctrl`. CI runs them for every armed PR on
+the maintainer's KVM host (`.github/scripts/vm-suite.sh`; `integration/README.md`, *CI model*).
 
 **Adversarial cases:**
 

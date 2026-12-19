@@ -401,8 +401,9 @@ node's other deployed services.
   CI builds and pushes the image to GHCR (`ghcr.io/st0nefish/mcp-homelab-ctrl`) on every source change to `master`
   (`:dev`, `:sha-<commit>`) and moves `:latest` only when a release is
   published; the deployment's compose pulls it. The node helper is a separate artifact:
-  the release workflow publishes a static musl `hlctrl-priv` binary and its
-  checksum, signature and signing public key (`hlctrl-priv-release-key.pub`) as release
+  the release workflow publishes the static musl `hlctrl-priv` binary the VM suite
+  tested (never rebuilt) and its checksum, signature and signing public key
+  (`hlctrl-priv-release-key.pub`) as release
   assets for the Ansible role and `helper.update`; the NixOS
   module builds it from source (`flake.nix`). Node packaging lives in
   `packaging/`.
@@ -2302,12 +2303,14 @@ node it meant to reach.
   node operation of the control surface (files, secrets, datasets, docker,
   compose, locks) goes through it. `packaging/` holds the systemd units, the
   sshd block, the Ansible role and the `flake.nix` NixOS module.
-- **Verification.** Unit and in-process tests run in CI (`ci-fast`). `ci-slow`
-  compile-checks every integration test target and builds and smoke-tests the
-  server image. The VM integration suites (`integration/`) need a KVM host and
-  run with `integration/vm-local-test.sh`. The VM suite covers an Ubuntu guest
-  only, so the compiled-in program paths and the docker compose plugin location
-  on other distributions are unverified.
+- **Verification.** Unit and in-process tests run in CI (`ci-fast`). `ci-slow`,
+  run on the PR merged onto master once the PR is armed for auto-merge, runs the
+  workspace tests on that merge, compiles every integration test target, runs the
+  VM integration suites (`integration/`) against a fresh guest on a KVM host, with
+  the node helper binary a release would publish, and builds and smoke-tests the
+  server image. The same suites run locally with `integration/vm-local-test.sh`.
+  The VM suite covers an Ubuntu guest only, so the compiled-in program paths and
+  the docker compose plugin location on other distributions are unverified.
 
 The MCP server deploys as a **container on the control-plane node** (§3): the
 image is built and pushed to GHCR by CI and pulled by that node's compose

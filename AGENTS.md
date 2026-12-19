@@ -283,8 +283,11 @@ An image-based safety check is never the answer to a security finding. Contain t
   the other crates. `integration/scripts/provision-helper.sh` installs the static
   helper, the `packaging/` units and sshd block, the suite policy
   (`integration/helper/policy.yaml`) and fixtures in the guest; the helper suite
-  itself is `crates/hlctrl-core/tests/integration/helper_*.rs`. See
-  `integration/README.md` for the full boot/test/teardown sequence and config
+  itself is `crates/hlctrl-core/tests/integration/helper_*.rs`. The slow tier of CI
+  runs the suites against a fresh guest on the VM host through
+  `.github/scripts/vm-suite.sh` (see **Workflow**); `integration/ci-test-image/` is
+  the container they run in and `integration/packer/` builds the guest's base image.
+  See `integration/README.md` for the full boot/test/teardown sequence and config
   reference.
 - `docs/DESIGN.md` — architecture, auth model, components and verification (source of
   truth for how the pieces fit together). `docs/TOOLS.md` — MCP tool
@@ -350,8 +353,8 @@ docker/dev/run.sh --shell                     # interactive shell
 
 `flake.nix` (NixOS module, `hlctrl-priv` package, checks) is validated without a
 host Nix install by `docker/dev/nix-check.sh`, which runs the flake's checks directly
-when `nix` is on PATH (the CI runner image) and otherwise in a pinned `nixos/nix`
-container (`NIX_DIRECT=0` or `1` forces one).
+when `nix` is on PATH and otherwise in a pinned `nixos/nix` container, which is how
+CI's `flake` job runs it on the runner's docker daemon (`NIX_DIRECT=0` or `1` forces one).
 `git add` new files first; flakes only see tracked files:
 
 ```bash
@@ -360,9 +363,9 @@ docker/dev/nix-check.sh module-policy-modes  # one check; this one is eval-only
 ```
 
 VM-backed integration tests are `#[ignore]`d and require a live QEMU VM (see
-`integration/README.md`). GitHub-hosted CI only compiles them; run them where you have a
-KVM host (needs
-`integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
+`integration/README.md`). CI runs them in the slow tier on the owner's KVM host
+(`vm` job of `checks.yml`; see **Workflow**). Run them yourself where you have a KVM host
+(needs `integration/vm.conf.local` and the `x86_64-unknown-linux-musl` target):
 
 ```bash
 ./integration/vm-local-test.sh            # boot, provision the helper, run every VM suite, tear down
@@ -709,36 +712,104 @@ position.
 
 GitHub repository `St0nefish/mcp-homelab-ctrl`; use the `gh` CLI for PRs, issues and CI.
 The pipeline is the owner's `pr-manual-release` pattern (the template repo
-`St0nefish/template-pr-manual-release-github`), adapted to this workspace.
+`St0nefish/template-pr-manual-release-github`), adapted to this workspace. Every job runs
+on the owner's self-hosted runners (**CI infrastructure**, below).
 
-- PR open -> `ci-fast` (`.github/workflows/ci-fast.yml`: `changes`, `lint` = shellcheck,
-  actionlint, script tests, Rust-version pin; `checks` = fmt, clippy, workspace tests via
-  `.github/scripts/cargo-test.sh`, RustSec advisories; fan-in `ci-fast` is a required check).
-- Armed for auto-merge -> `slow-trigger.yml` dispatches `slow.yml`, which waits for `ci-fast`,
-  merges the head onto master, compiles every integration test target, builds and
-  smoke-tests the `hlctrl-mcp` image as `ghcr.io/st0nefish/mcp-homelab-ctrl:tree-<tree>` and
-  posts the `ci-slow` commit status (the second required check). Merge commits only;
-  never push to master.
+- PR open -> `ci-fast` (`.github/workflows/ci-fast.yml`): `changes` (did the PR touch a code
+  path? `.github/scripts/code-paths.sh`, the one definition), `lint` (shellcheck, actionlint,
+  script tests, the Rust-version pin, the workspace version rules in
+  `.github/scripts/check-workspace-version.sh`), `flake` (the flake's `module-policy-modes`
+  check) and `checks` (`checks.yml`, fast tier: fmt, clippy, workspace tests via
+  `.github/scripts/cargo-test.sh`, RustSec advisories). `flake` and `checks` run only when a code
+  path changed, so a docs-only PR still gets `ci-fast`. The fan-in job `ci-fast` is a required
+  check.
+- Arming for auto-merge starts the slow tier. `auto-merge.yml` arms the owner's PRs (with the
+  GitHub App's token, which is what lets arming start a workflow); arming a contributor's PR
+  by hand is the approval to run the slow tier on it. `slow-trigger.yml` (master's copy, via
+  `pull_request_target`, doing nothing but dispatching) runs `slow.yml` on master, which:
+  waits for `ci-fast` on the PR head, merges the head onto master
+  (`.github/scripts/merge-tree.sh`) and posts `ci-slow` pending; then, when a code path
+  changed, runs the slow tier of `checks.yml` on that merge (workspace tests, every test
+  target compiled, and the `vm` job below) and `build-image.yml` (the `hlctrl-mcp` image,
+  smoke-tested, as `ghcr.io/st0nefish/mcp-homelab-ctrl:tree-<tree>`); and posts the `ci-slow`
+  commit status (the second required check; a status rather than a job check, so only
+  master's copy of `slow.yml` can satisfy it). Re-test a head by hand:
+  `gh workflow run slow.yml --ref master -f pr=<n>`. Merge commits only; never push to master.
+- **The `vm` job** builds the static node helper (`.github/scripts/build-priv-binary.sh`:
+  fresh cargo home and target directory, checked static, smoke-tested), boots a fresh test
+  VM on the VM host, installs that helper in it and runs the VM suites (core with the helper
+  suite, mcp, compose, cli) in the `ci-test` container (`.github/scripts/vm-suite.sh`). The
+  helper it tested is kept as the artifact `hlctrl-priv-<tree>` (90 days) for the release.
 - **Minimize the number of PRs: one PR per working session or task.** CI is long-running;
   barely related changes go in as separate commits of the one PR.
-- A merge to master (`master.yml`) retags the tested image `:sha-<commit>`,
-  `:x.y.z-dev.N` and `:dev` and posts the `verified` status. It ships nothing else.
+- A merge to master (`master.yml`) attaches the tested artifacts to the commit and proves its
+  tree was tested: it retags the tested image `:sha-<commit>` and `:x.y.z-dev.N`, moves `:dev`
+  while the commit is master's tip, and posts the `verified` status. A tree nobody tested
+  (master moved after `ci-slow`, or the gate was bypassed) runs both tiers first; a commit with
+  no code change inherits its parent's artifacts; a version-only commit (the roll PR, a hand
+  bump) gets none, so it cannot be released. The same workflow rebuilds the `ci-test` image
+  (`:latest`) when `integration/ci-test-image/` changed, builds the next VM base image on the
+  VM host when `integration/packer/` changed, and closes roll PRs a hand bump made obsolete.
+  It ships nothing else.
 - Release is MANUAL, owner-only:
   `gh release create vX.Y.Z --target <full verified master sha> --title vX.Y.Z --generate-notes`.
   The tag must equal `[workspace.package] version` in the root `Cargo.toml`, which on master
-  always holds the NEXT version. `release.yml` never builds the image: it promotes the tested
-  digest to `:vX.Y.Z` and `:latest`, builds, signs (`HLCTRL_SIGNING_KEY` secret, Ed25519) and
-  uploads `hlctrl-priv` to the release, then `roll` opens the PR that moves master to the
-  next patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI).
+  always holds the NEXT version. `release.yml` builds nothing. After `check` (sender, tag,
+  commit on master, highest tag, tested image, `verified` status) it runs:
+  - `image`: promotes the tested digest to `:vX.Y.Z` and `:latest`;
+  - `binaries`: fetches the `hlctrl-priv` the VM suite tested for that image's tree (the
+    slow-tier artifact above, never rebuilt; it fails closed when none is left), signs it
+    (`HLCTRL_SIGNING_KEY`, Ed25519) and uploads it with its `.sha256`, `.sig` and
+    `hlctrl-priv-release-key.pub`;
+  - `nixbump` (optional): when the variable `NIX_CONFIG_REPO` is set, opens a PR on that flake
+    repo moving its `homelab-ctrl` input to the tag (`.github/scripts/open-nix-config-bump.sh`;
+    needs the secret `NIX_CONFIG_PAT`, else it warns and passes). Not a deliverable: `roll`
+    does not wait for it and its failure blocks nothing;
+  - `deploy`: after `image` and `binaries`, pokes Watchtower and gates on the deployed
+    `/healthz` reporting this release's version and tree
+    (`.github/scripts/deploy-watchtower.sh`; without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN`
+    it warns and skips, without `DEPLOY_HEALTHZ_URL` it warns that the rollout is
+    unverified). The new server then updates the nodes' helpers at its startup;
+  - `notes`: fills an empty release body;
+  - `roll`: only after everything above shipped, opens the PR that moves master to the next
+    patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI).
 - Minor/major bumps are made by hand in the PR that warrants them:
   `cargo release version minor --execute --no-confirm`.
 - `deps-weekly.yml` runs the advisory and outdated-dependency checks every Monday and keeps
   one issue, "deps: outdated or advised dependencies", in step.
-- The VM suites (`integration/`) need a KVM host and are not run by GitHub-hosted CI.
 
 **Settings** (repository): merge commits only, delete branch on merge; branch protection on
-`master` requiring `ci-fast` and `ci-slow`; tag ruleset on `v*`; environment `release`;
-secrets `HLCTRL_SIGNING_KEY`, `APP_PRIVATE_KEY`; variable `APP_ID`.
+`master` requiring `ci-fast` and `ci-slow`; tag ruleset on `v*`; environment `release` (the
+`image` and `binaries` jobs run in it). The names below are what the workflows read; set the
+values in the repository, never in a file.
+
+- Secrets: `HLCTRL_SIGNING_KEY` (release signing key), `APP_PRIVATE_KEY`, `VM_HOST_SSH_KEY`
+  (the private key of the VM host login), and optionally `NIX_CONFIG_PAT` and `WATCHTOWER_TOKEN`.
+- Variables: `APP_ID`; for the VM suites `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_HOST_KNOWN_HOSTS`
+  (required: the VM host's known_hosts lines, which the jobs pin; keys scanned during a job
+  would trust whatever answers), `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`
+  (the LAN domain with its leading dot, which completes the guest's DHCP-registered hostname)
+  and optionally `VM_EXTRA_SSH_KEY` and `VM_DEBUG`; optionally `NIX_CONFIG_REPO` and
+  `CI_COMMIT_EMAIL` (nixbump), `WATCHTOWER_URL`, `DEPLOY_CONTAINER` and `DEPLOY_HEALTHZ_URL`
+  (deploy).
+
+**CI infrastructure.** What the workflows need besides those settings:
+
+- **Runners.** Self-hosted, x86_64 Ubuntu with a passwordless `sudo` (the jobs install build
+  packages with apt and the pinned toolchain with `.github/actions/rust`, so the image needs
+  no Rust), a docker CLI with buildx and a docker daemon (the runner's own, or a dind one
+  through `DOCKER_HOST`), and the network to reach GitHub, GHCR, crates.io, the VM host and
+  its guests on the LAN, and, for `deploy`, Watchtower and the deployed server. A job keeps its
+  registry login in a job-local docker config (`.github/scripts/docker-config.sh`) and removes
+  it at the end.
+- **VM host.** A KVM host the runner can ssh to as `VM_HOST_USER`, set up as
+  `integration/README.md` describes (*Host prerequisites*), whose LAN bridge the guests join.
+  The newest `base-ubuntu-zfs-ctrl-*.qcow2` in `VM_IMAGE_DIR` is the guest's base image;
+  `master.yml` builds the next one with packer over ssh when `integration/packer/` changes and
+  never replaces an existing image. The ssh material is written to a job temp directory and
+  removed afterwards (`.github/scripts/vm-host-ssh.sh`); nothing goes to `~/.ssh`.
+- **Forks.** GitHub withholds the App secrets from a fork's PR, so `auto-merge.yml` arms only
+  same-repo branches; a fork's PR gets the slow tier when the owner arms it by hand.
 
 Recovery: re-run failed jobs (all idempotent). A broken release is not repaired:
 `gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still names X.Y.Z), release

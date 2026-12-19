@@ -329,7 +329,12 @@ process; the next session picks up the new one.
 
 `.github/scripts/build-priv-binary.sh` builds `hlctrl-priv` for `x86_64-unknown-linux-musl`
 from a fresh `CARGO_HOME` and target directory, checks that it is static, and checks that
-`hlctrl-priv --version` prints the workspace version. The release workflow (`release.yml`,
-`binaries`) signs it (`.github/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with the
-`HLCTRL_SIGNING_KEY` secret) and uploads it to the GitHub release with its `.sha256` and
-`.sig`.
+`hlctrl-priv --version` prints the workspace version. CI's slow tier (`checks.yml`, `vm`) runs
+it, installs that binary in the VM test guest and runs the VM suites against it, then keeps it
+as an artifact. The release workflow (`release.yml`, `binaries`) does not build: it fetches the
+artifact of the tree the promoted image was built from, so the published bytes are the ones the
+suites tested, signs them (`.github/scripts/sign-priv-binary.sh`: a raw Ed25519 signature with
+the `HLCTRL_SIGNING_KEY` secret) and uploads them to the GitHub release with the `.sha256`,
+`.sig` and release public key. It fails closed when the artifact is gone. For a NixOS node, an
+optional `nixbump` job of the release workflow opens a PR on the maintainer's configuration
+repo that moves its `homelab-ctrl` flake input to the new tag.
