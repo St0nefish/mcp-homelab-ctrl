@@ -808,8 +808,17 @@ values in the repository, never in a file.
   `master.yml` builds the next one with packer over ssh when `integration/packer/` changes and
   never replaces an existing image. The ssh material is written to a job temp directory and
   removed afterwards (`.github/scripts/vm-host-ssh.sh`); nothing goes to `~/.ssh`.
-- **Forks.** GitHub withholds the App secrets from a fork's PR, so `auto-merge.yml` arms only
-  same-repo branches; a fork's PR gets the slow tier when the owner arms it by hand.
+- **Forks.** A fork's PR must never run its own steps on a self-hosted runner. Two layers:
+  - *In the workflows.* `auto-merge.yml`, `slow-trigger.yml` and `claude-review.yml` run on
+    `pull_request_target`, so GitHub uses master's copy of the file (and its `if`); none of
+    them checks out or runs PR code, and for a fork's PR the `if` is false, so no runner is
+    allocated. `ci-fast.yml` runs on `pull_request` by design (a PR tests its own CI
+    changes), so a fork can edit its own copy: the runner-selection guard in it is defence in
+    depth only. A fork's PR gets the slow tier only when the owner arms it by hand.
+  - *In the repository settings, the real control.* Actions, General, *Fork pull request
+    workflows from outside collaborators*: **Require approval for all outside collaborators**.
+    Read a fork PR's `.github/` changes before approving its run: an approved run executes
+    the fork's workflow files on the self-hosted runner.
 
 Recovery: re-run failed jobs (all idempotent). A broken release is not repaired:
 `gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still names X.Y.Z), release
