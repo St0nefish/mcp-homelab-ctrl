@@ -2051,15 +2051,38 @@ mod tests {
             op: "test".into(),
             reason: None,
         };
+        // Other threads fork children all the while (as the rest of this
+        // crate's tests do): a child holds a copy of every open fd until it
+        // execs, so a lock file just closed can stay flocked for a moment.
+        // Sessions therefore wait for their keys, as production callers do
+        // (`WRITE_LOCK_WAIT_MS`); a wait cannot absorb an `order` violation.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawners: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
         for i in 0..300 {
             // "media" sorts after "films": a stale "media" key would refuse "films".
-            let a = c.session(vec![key("media")], 0, holder()).await.unwrap();
+            let a = c
+                .session(vec![key("media")], 5_000, holder())
+                .await
+                .unwrap_or_else(|e| panic!("round {i}: {e:?}"));
             drop(a);
             let b = c
-                .session(vec![key("films")], 0, holder())
+                .session(vec![key("films")], 5_000, holder())
                 .await
                 .unwrap_or_else(|e| panic!("round {i}: {e:?}"));
             drop(b);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in spawners {
+            t.join().unwrap();
         }
     }
 

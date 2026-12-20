@@ -248,9 +248,23 @@ impl Registry {
         set
     }
 
-    /// The fd carrying `target`, if this process holds it.
-    pub fn fd(&self, target: &LockTarget) -> Option<Arc<OwnedFd>> {
-        self.held.get(target).and_then(|s| s.fd.upgrade())
+    /// Every live key with its mode and the fd carrying it, taken in one
+    /// step. A scope releases its fds without this registry (so a flock is
+    /// never kept waiting on it), so a key can lose its last fd at any moment:
+    /// a held set read first and the fds fetched after would disagree about
+    /// such a key. Here a key is live exactly when its fd was upgraded, and
+    /// the returned strong references keep it live until they are dropped.
+    pub fn live(&mut self) -> (KeySet, BTreeMap<LockTarget, Arc<OwnedFd>>) {
+        let mut set = KeySet::new();
+        let mut fds = BTreeMap::new();
+        for (t, s) in &self.held {
+            if let Some(fd) = s.fd.upgrade() {
+                set.insert(t.clone(), s.mode);
+                fds.insert(t.clone(), fd);
+            }
+        }
+        self.prune();
+        (set, fds)
     }
 
     /// Record newly taken keys (and a session's holder) and rewrite the

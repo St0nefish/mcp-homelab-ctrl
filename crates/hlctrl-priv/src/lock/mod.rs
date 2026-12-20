@@ -392,14 +392,14 @@ impl Locker {
         // it was checked against is still the held set when the new keys are
         // recorded. Releases never need it to give up their flocks.
         let mut reg = self.registry();
-        let held = reg.held_set();
+        let (held, mut live) = reg.live();
         let mut fds = Vec::with_capacity(keys.len());
         let mut extras = KeySet::new();
         for (t, need) in keys.iter() {
             match held.get(t) {
-                Some(h) if mode_satisfies(h, need) => match reg.fd(t) {
+                Some(h) if mode_satisfies(h, need) => match live.remove(t) {
                     Some(fd) => fds.push(fd),
-                    None => return Err(HelperError::internal("a held key lost its fd")),
+                    None => return Err(HelperError::internal("a held key has no fd")),
                 },
                 Some(_) => return Err(violation(t, need, Violation::Mode)),
                 None => extras.insert(t.clone(), need),
@@ -424,6 +424,7 @@ impl Locker {
                 &taken,
             )?)
         };
+        drop(live);
         drop(reg);
         fds.extend(taken.into_iter().map(|t| t.fd));
         Ok(LockScope {
