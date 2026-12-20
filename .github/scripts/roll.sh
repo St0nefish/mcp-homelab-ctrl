@@ -6,7 +6,9 @@
 #
 #   - master's version is not <released> (a hand minor/major bump already moved it):
 #     nothing to roll, exit 0;
-#   - an open PR from release/roll-v<next> exists: reused (re-armed);
+#   - an open PR from release/roll-v<next> exists, from this repository and opened by this
+#     App (`app/<APP_SLUG>`): reused (re-armed). A same-named PR from a fork, or one anybody
+#     else opened, is never armed;
 #   - otherwise `cargo release version patch` on branch release/roll-v<next> (Cargo.toml +
 #     Cargo.lock; adapt per project type), and — if the repo keeps a CHANGELOG.md — the
 #     `## [Unreleased]` entries are dated `## [<released>] - <date>` under a fresh
@@ -42,8 +44,12 @@ if [[ "$current" != "$released" ]]; then
   exit 0
 fi
 
+# `--head` matches the branch name only, which a fork can choose: reuse a PR only when it is
+# from this repository and was opened by this App.
 pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base master --state open \
-  --json number --jq '.[0].number // empty')
+  --json number,isCrossRepository,author |
+  jq -r --arg author "app/${APP_SLUG}" \
+    '[.[] | select(.isCrossRepository == false and .author.login == $author)] | .[0].number // empty')
 if [[ -n "$pr" ]]; then
   echo "#${pr} already rolls to ${next}; reusing it."
 else

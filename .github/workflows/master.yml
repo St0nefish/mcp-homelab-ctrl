@@ -139,6 +139,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+      # checks.yml `vm` re-reads the PR (merge mode)
+      pull-requests: read
     secrets: inherit
     uses: ./.github/workflows/checks.yml
     with:
@@ -269,6 +271,9 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
+      # The status also pins the tested node helper: the id of the artifact
+      # hlctrl-priv-<tree> that passed tested-helper.sh (this repository's own slow.yml or
+      # master.yml, on master, never a fork's run). release.yml signs only that artifact.
       - name: Post the verified status
         env:
           GH_TOKEN: ${{ github.token }}
@@ -280,11 +285,25 @@ jobs:
         run: |
           # shellcheck source=/dev/null
           . .github/scripts/status-lib.sh
+          # The pinned helper for <tree>, or a failed `verified`: a tested tree always has one.
+          helper_for() {
+            local id
+            id=$(.github/scripts/tested-helper.sh find "$1")
+            if [[ -z "$id" ]]; then
+              post_status "$COMMIT" verified failure "no tested hlctrl-priv artifact for tree ${1:0:12}" >&2
+              exit 1
+            fi
+            echo "$id"
+          }
           case "$MODE" in
-            tested) post_status "$COMMIT" verified success "tree ${TREE} passed ci-slow before the merge" ;;
+            tested)
+              helper=$(helper_for "$TREE")
+              post_status "$COMMIT" verified success "tree ${TREE} passed ci-slow before the merge; helper ${helper}"
+              ;;
             fallback)
               if [[ "$FALLBACK" == success ]]; then
-                post_status "$COMMIT" verified success "tree ${TREE} passed both tiers after the merge"
+                helper=$(helper_for "$TREE")
+                post_status "$COMMIT" verified success "tree ${TREE} passed both tiers after the merge; helper ${helper}"
               else
                 post_status "$COMMIT" verified failure "post-merge tests: ${FALLBACK}"
                 exit 1
@@ -296,7 +315,14 @@ jobs:
               while :; do
                 st=$(latest_status "$PARENT" verified)
                 if [[ "$st" == success* ]]; then
-                  post_status "$COMMIT" verified success "no code change; inherits ${PARENT:0:7}"
+                  # The parent's pinned helper; a parent verified before pinning existed
+                  # gets one looked up by its own tree.
+                  if [[ "$st" =~ helper\ ([0-9]+)$ ]]; then
+                    helper=${BASH_REMATCH[1]}
+                  else
+                    helper=$(helper_for "$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${PARENT}" --jq .tree.sha)")
+                  fi
+                  post_status "$COMMIT" verified success "no code change; inherits ${PARENT:0:7}; helper ${helper}"
                   break
                 fi
                 running=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow master.yml --commit "$PARENT" \
@@ -329,12 +355,19 @@ jobs:
       - name: Close obsolete roll PRs
         env:
           GH_TOKEN: ${{ github.token }}
+          ROLL_AUTHOR: app/st0nefish-ci
         run: |
           current=$(awk '
             /^\[/ { in_package = ($0 == "[package]") }
             in_package && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*$/, ""); print; exit }' Cargo.toml)
-          gh pr list --repo "$GITHUB_REPOSITORY" --base master --state open --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("release/roll-v")) | "\(.number) \(.headRefName)"' |
+          # Only a real roll PR: from this repository (never a fork's same-named branch) and
+          # opened by the CI App.
+          gh pr list --repo "$GITHUB_REPOSITORY" --base master --state open \
+            --json number,headRefName,isCrossRepository,author |
+            jq -r --arg author "$ROLL_AUTHOR" '.[]
+              | select(.headRefName | startswith("release/roll-v"))
+              | select(.isCrossRepository == false and .author.login == $author)
+              | "\(.number) \(.headRefName)"' |
             while read -r num ref; do
               target=${ref#release/roll-v}
               if [[ "$(printf '%s\n' "$target" "$current" | sort -V | tail -n1)" == "$current" ]]; then

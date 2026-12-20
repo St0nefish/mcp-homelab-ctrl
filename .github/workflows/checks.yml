@@ -11,6 +11,8 @@ name: Checks
 #   vm               the static node helper, then the VM suites (core with the helper
 #                    suite, mcp, compose, cli) against a fresh test VM on the LAN KVM
 #                    host, driven over SSH from the runner's own docker daemon      slow
+#   vm-stop          stops that VM, always (holds the VM host key; runs no code of the
+#                    tree under test)                                                slow
 #
 # Every job runs on the self-hosted runners (plain Ubuntu: .github/actions/rust installs
 # the toolchain). `vm` needs docker (DOCKER_HOST, the runner's dind), SSH to the KVM host
@@ -41,6 +43,11 @@ on:
         required: false
         default: ""
       expected-tree:
+        type: string
+        required: false
+        default: ""
+      pr:
+        description: "Merge mode: the PR whose head is head-sha (the vm job re-checks it)"
         type: string
         required: false
         default: ""
@@ -194,7 +201,20 @@ jobs:
 
   # The static node helper, then the VM suite with that helper installed in a fresh guest
   # (.github/scripts/vm-suite.sh). The tested helper is kept as an artifact named by the
-  # tree; release.yml `binaries` publishes exactly those bytes.
+  # tree; release.yml `binaries` publishes exactly those bytes (the one master.yml pins).
+  #
+  # The tree under test may be a PR's, and the VM host's SSH key must never reach its code:
+  #   - the tooling that holds the key (vm-suite.sh, vm-host-ssh.sh, integration/vm-test.sh's
+  #     boot and stop, .github/actions/rust) is master's copy at .ci-tooling, never the
+  #     tree's: the base commit in merge mode (pinned master), the tested commit itself in
+  #     ref mode (master.yml's fallback, a master commit);
+  #   - the key is in exactly one step of this job, `Boot the VM`, which runs before any code
+  #     of the tree under test has run here; the VM is stopped by `vm-stop`, its own job,
+  #     which runs no code of the tree at all;
+  #   - the guest steps (provision, the suites) run the tree's own integration/ scripts with
+  #     no host secret but the guest's address;
+  #   - a fork's PR head runs only when the owner armed it, and only while it is still the
+  #     PR's head (checked again here, before any checkout).
   vm:
     if: inputs.slow
     runs-on: self-hosted
@@ -202,9 +222,36 @@ jobs:
     permissions:
       contents: read
       packages: read
+      pull-requests: read
     env:
       REGISTRY: ghcr.io
+      # The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at 15
+      # characters: ci- plus the last five digits of the run id is the longest that fits.
+      # vm-stop derives the same names.
+      VM_NAMESPACE: ci-${{ github.run_id }}
+      VM_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      VM_GUEST_PORT: "22"
+      VM_DEBUG: "0"
     steps:
+      - name: Refuse a fork head the owner did not arm
+        if: inputs.head-sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head-sha }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::merge mode needs the PR number (input pr), got '${PR}'"; exit 1; }
+          pr=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}")
+          if ! jq -e --arg head "$HEAD_SHA" '.head.sha == $head' <<<"$pr" >/dev/null; then
+            echo "::error::#${PR}'s head is no longer ${HEAD_SHA}; refusing to test it."
+            exit 1
+          fi
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" \
+            '(.head.repo.full_name // "") == $repo or .auto_merge.enabled_by.login == "St0nefish"' <<<"$pr" >/dev/null; then
+            echo "::error::#${PR} is a fork's PR not armed by St0nefish; refusing to run it."
+            exit 1
+          fi
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.base-sha || inputs.ref }}
@@ -212,6 +259,7 @@ jobs:
           # merge-tree.sh may fetch the PR head, then drops the credentials.
           persist-credentials: ${{ inputs.expected-tree != '' }}
 
+      # The base is master, so this is master's merge-tree.sh.
       - name: Merge the PR onto the pinned master
         if: inputs.expected-tree != ''
         env:
@@ -220,11 +268,48 @@ jobs:
           EXPECTED_TREE: ${{ inputs.expected-tree }}
         run: .github/scripts/merge-tree.sh "$BASE_SHA" "$HEAD_SHA" "$EXPECTED_TREE"
 
-      - uses: ./.github/actions/rust
+      # After the merge (merge-tree.sh cleans the workspace).
+      - name: Check out master's CI tooling
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref || github.sha }}
+          path: .ci-tooling
+          sparse-checkout: |
+            .github
+            integration
+          persist-credentials: false
+
+      - uses: ./.ci-tooling/.github/actions/rust
         with:
           # The helper installed in the VM is the static musl build.
           targets: x86_64-unknown-linux-musl
           apt: musl-tools openssh-client
+
+      - name: Name the tree and the ci-test image
+        id: names
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "CI_TEST_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}/ci-test" >> "$GITHUB_ENV"
+
+      # The only step of this job with the VM host's key; nothing of the tree under test has
+      # run yet.
+      - name: Boot the VM
+        timeout-minutes: 10
+        env:
+          VM_TOOLING: ${{ github.workspace }}/.ci-tooling
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ secrets.VM_HOST_KNOWN_HOSTS }}
+          VM_HOST_ADDR: ${{ secrets.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ secrets.VM_HOST_USER }}
+          VM_IMAGE_DIR: ${{ secrets.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ secrets.VM_RUN_DIR }}
+          # The guest joins the LAN on the VM_BRIDGE bridge and is reached by its
+          # DHCP-registered hostname hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>
+          # (VM_GUEST_SUFFIX is the LAN domain with its leading dot).
+          VM_BRIDGE: ${{ secrets.VM_BRIDGE }}
+          VM_GUEST_SUFFIX: ${{ secrets.VM_GUEST_SUFFIX }}
+          VM_EXTRA_SSH_KEY: ${{ secrets.VM_EXTRA_SSH_KEY }}
+        run: .ci-tooling/.github/scripts/vm-suite.sh boot
 
       # For the suite's test and app binaries only. build-priv-binary.sh uses a fresh
       # CARGO_HOME and target dir, so the helper is built from none of this cache.
@@ -234,20 +319,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build the node helper (static, checked, smoke-tested)
-        run: .github/scripts/build-priv-binary.sh
-
-      - name: Name the tree and the ci-test image
-        id: names
-        run: |
-          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-          echo "CI_TEST_IMAGE_REPO=ghcr.io/${GITHUB_REPOSITORY,,}/ci-test" >> "$GITHUB_ENV"
-          # The namespace names the VM's tap device (tap-vm-<namespace>), which Linux caps at
-          # 15 characters: ci- plus the last five digits of the run id is the longest that fits.
-          echo "ns=ci-${GITHUB_RUN_ID: -5}" >> "$GITHUB_OUTPUT"
+        run: .ci-tooling/.github/scripts/build-priv-binary.sh
 
       # The registry login goes to a job-local docker config, emptied by the last step.
       - name: Use a job-local docker config
-        run: .github/scripts/docker-config.sh setup
+        run: .ci-tooling/.github/scripts/docker-config.sh setup
 
       - name: Pick buildx driver
         id: buildx-driver
@@ -267,28 +343,18 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: echo "${TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
 
+      - name: Build the suites and the ci-test image (merged tree)
+        env:
+          CI_TEST_BASE: ${{ inputs.base-sha }}
+        run: .ci-tooling/.github/scripts/vm-suite.sh build
+
       - name: VM integration suite (merged tree)
         timeout-minutes: 100
         env:
           HLCTRL_PRIV_BIN: ${{ github.workspace }}/dist/hlctrl-priv/hlctrl-priv-x86_64-unknown-linux-musl
-          CI_TEST_BASE: ${{ inputs.base-sha }}
-          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
-          VM_HOST_KNOWN_HOSTS: ${{ secrets.VM_HOST_KNOWN_HOSTS }}
-          VM_HOST_ADDR: ${{ secrets.VM_HOST_ADDR }}
-          VM_HOST_USER: ${{ secrets.VM_HOST_USER }}
-          VM_IMAGE_DIR: ${{ secrets.VM_IMAGE_DIR }}
-          VM_RUN_DIR: ${{ secrets.VM_RUN_DIR }}
-          # The guest joins the LAN on the VM_BRIDGE bridge and is reached by its
-          # DHCP-registered hostname hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>
-          # (VM_GUEST_SUFFIX is the LAN domain with its leading dot).
-          VM_BRIDGE: ${{ secrets.VM_BRIDGE }}
-          VM_EXTRA_SSH_KEY: ${{ secrets.VM_EXTRA_SSH_KEY }}
-          VM_DEBUG: "0"
-          VM_NAMESPACE: ${{ steps.names.outputs.ns }}
           # vm-suite.sh builds the guest address from the namespace and this suffix.
           VM_GUEST_SUFFIX: ${{ secrets.VM_GUEST_SUFFIX }}
-          VM_GUEST_PORT: "22"
-        run: .github/scripts/vm-suite.sh
+        run: .ci-tooling/.github/scripts/vm-suite.sh test
 
       # The bytes the suite just tested, for release.yml `binaries`. Named by the tree, which
       # is the image's revision label, so a release finds them from the image it promotes.
@@ -302,4 +368,42 @@ jobs:
 
       - name: Remove the registry credentials
         if: always()
-        run: if [ -n "${DOCKER_CONFIG:-}" ]; then REGISTRY=ghcr.io .github/scripts/docker-config.sh cleanup; fi
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then REGISTRY=ghcr.io .ci-tooling/.github/scripts/docker-config.sh cleanup; fi
+
+  # Stops the VM `vm` booted, always, in a job of its own: it holds the VM host's key and
+  # runs no code of the tree under test, only master's tooling (see `vm`).
+  vm-stop:
+    needs: [vm]
+    if: always() && inputs.slow
+    runs-on: self-hosted
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VM_NAMESPACE: ci-${{ github.run_id }}
+      VM_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      VM_GUEST_PORT: "22"
+      VM_DEBUG: "0"
+    steps:
+      - name: Check out master's CI tooling
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.base-sha || inputs.ref || github.sha }}
+          path: .ci-tooling
+          sparse-checkout: |
+            .github
+            integration
+          persist-credentials: false
+
+      - name: Stop the VM
+        env:
+          VM_TOOLING: ${{ github.workspace }}/.ci-tooling
+          VM_HOST_SSH_KEY_CONTENT: ${{ secrets.VM_HOST_SSH_KEY }}
+          VM_HOST_KNOWN_HOSTS: ${{ secrets.VM_HOST_KNOWN_HOSTS }}
+          VM_HOST_ADDR: ${{ secrets.VM_HOST_ADDR }}
+          VM_HOST_USER: ${{ secrets.VM_HOST_USER }}
+          VM_IMAGE_DIR: ${{ secrets.VM_IMAGE_DIR }}
+          VM_RUN_DIR: ${{ secrets.VM_RUN_DIR }}
+          VM_BRIDGE: ${{ secrets.VM_BRIDGE }}
+          VM_GUEST_SUFFIX: ${{ secrets.VM_GUEST_SUFFIX }}
+        run: .ci-tooling/.github/scripts/vm-suite.sh stop
