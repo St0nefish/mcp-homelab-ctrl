@@ -126,7 +126,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: unit
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -191,7 +191,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: slow-test
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
       - name: Workspace tests (merged tree)
         run: .github/scripts/cargo-test.sh
@@ -316,7 +316,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: slow-vm
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
       - name: Build the node helper (static, checked, smoke-tested)
         run: .ci-tooling/.github/scripts/build-priv-binary.sh
