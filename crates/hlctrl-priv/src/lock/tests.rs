@@ -153,6 +153,37 @@ fn overlapping_scopes_share_one_fd_per_key() {
     let _now = take_after_release(&other, &one(&web, LockMode::Ex)).unwrap();
 }
 
+/// A scope releases its fd without the registry, so a key can lose its last
+/// fd between a scope's reading the held set and its using the key's fd. An
+/// acquisition on a key another thread is releasing either reuses the fd or
+/// takes the key afresh; it is never an `internal` error.
+#[test]
+fn acquiring_a_key_another_thread_is_releasing_never_loses_its_fd() {
+    let Some(fx) = fx() else { return };
+    let l = Locker::new(fx.dirs.clone());
+    let key = one(&project("media"), LockMode::Ex);
+    let failures = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..5_000 {
+                    // The wait absorbs a forked child's copy of a just-closed
+                    // fd (see `take_after_release`); it cannot hide `internal`.
+                    match l.acquire(&key, Duration::from_secs(5), owner()) {
+                        Ok(scope) => drop(scope),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            failures.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    assert!(l.held().is_empty());
+}
+
 #[test]
 fn a_second_scope_out_of_order_is_refused() {
     let Some(fx) = fx() else { return };
