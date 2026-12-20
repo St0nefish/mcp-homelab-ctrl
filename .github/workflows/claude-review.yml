@@ -24,7 +24,10 @@ permissions: {} # the action uses the App token, not GITHUB_TOKEN
 
 jobs:
   review:
-    if: github.event.label.name == 'claude-review' && github.event.sender.login == 'St0nefish'
+    # Same-repo head only: a fork's PR never reaches the self-hosted runner (a null head repo fails too).
+    if: >-
+      github.event.label.name == 'claude-review' && github.event.sender.login == 'St0nefish' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: self-hosted
     timeout-minutes: 20
     steps:

@@ -809,16 +809,19 @@ values in the repository, never in a file.
   never replaces an existing image. The ssh material is written to a job temp directory and
   removed afterwards (`.github/scripts/vm-host-ssh.sh`); nothing goes to `~/.ssh`.
 - **Forks.** A fork's PR must never run its own steps on a self-hosted runner. Two layers:
-  - *In the workflows.* `auto-merge.yml`, `slow-trigger.yml` and `claude-review.yml` run on
-    `pull_request_target`, so GitHub uses master's copy of the file (and its `if`); none of
-    them checks out or runs PR code, and for a fork's PR the `if` is false, so no runner is
-    allocated. `ci-fast.yml` runs on `pull_request` by design (a PR tests its own CI
-    changes), so a fork can edit its own copy: the runner-selection guard in it is defence in
-    depth only. A fork's PR gets the slow tier only when the owner arms it by hand.
-  - *In the repository settings, the real control.* Actions, General, *Fork pull request
-    workflows from outside collaborators*: **Require approval for all outside collaborators**.
-    Read a fork PR's `.github/` changes before approving its run: an approved run executes
-    the fork's workflow files on the self-hosted runner.
+  - *In the workflows.* Every job a PR event can reach on a self-hosted runner carries the
+    job-level guard `github.event.pull_request.head.repo.full_name == github.repository`
+    (`claude-review.yml`, and the jobs of `ci-fast.yml`). `slow-trigger.yml` is the one
+    exception: it runs master's code only, checks nothing out, and only dispatches `slow.yml`,
+    which refuses a fork head unless `auto_merge.enabled_by.login` is `St0nefish` (before any
+    checkout), then runs the fast tier and posts `ci-fast` for it. Arming a fork's PR is the
+    owner's approval to run it. `pull_request_target` workflows run master's copy and ignore
+    the fork-approval settings, so these guards are the control for them. `ci-fast.yml` runs
+    on `pull_request` (a PR tests its own CI changes), so a fork can edit its own copy of it.
+  - *In the repository settings.* This repo is private, so *Fork pull request workflows*
+    (`fork-pr-workflows-private-repos`) stays all off: no workflow runs on a fork's
+    `pull_request` event. ("Require approval for all outside collaborators" is not available
+    on a private repository; the API returns 422.)
 
 Recovery: re-run failed jobs (all idempotent). A broken release is not repaired:
 `gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still names X.Y.Z), release
