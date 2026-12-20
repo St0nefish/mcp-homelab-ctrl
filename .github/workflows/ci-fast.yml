@@ -12,11 +12,12 @@ name: CI fast
 #            a code path changed — a docs-only or version-only PR still gets `ci-fast`
 #   ci-fast  the required check; never skipped, every needed job named explicitly
 #
-# Runs the PR's own copy of this file. The fast tier runs on the self-hosted runners only for
-# a PR the owner opened from this repository; any other PR (a fork's, a bot's) runs on
-# GitHub-hosted runners, so unreviewed code never reaches the LAN. A fork can edit this guard
-# in its own copy, so the repository's "Require approval for fork pull request workflows"
-# setting is the real control and this is defence in depth.
+# Runs the PR's own copy of this file. Every job that can reach a self-hosted runner carries
+# the job-level guard `head.repo.full_name == github.repository`, and the fast tier runs
+# self-hosted only for a PR the owner opened from this repository. A fork's PR runs nothing
+# here (a fork can edit its own copy of this guard, so the repository's fork-PR workflow
+# setting, all off on this private repo, is the real control): once the owner arms it,
+# slow.yml runs the fast tier on master's code and posts the `ci-fast` status.
 
 on:
   pull_request:
@@ -53,6 +54,7 @@ jobs:
           echo "code=${code}" | tee -a "$GITHUB_OUTPUT"
 
   lint:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
@@ -101,7 +103,7 @@ jobs:
   # container on the runner's docker daemon).
   flake:
     needs: [changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
@@ -114,7 +116,7 @@ jobs:
 
   checks:
     needs: [changes]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event.pull_request.head.repo.full_name == github.repository
     # checks.yml's slow-tier `vm` job asks for packages: read; a called workflow cannot
     # hold more than its caller grants, even for jobs this tier skips.
     permissions:
@@ -128,7 +130,8 @@ jobs:
 
   ci-fast:
     needs: [changes, lint, flake, checks]
-    if: always()
+    # A fork's PR gets no ci-fast here: slow.yml runs the fast tier and posts the status once the owner arms it.
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
