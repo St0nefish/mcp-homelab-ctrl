@@ -321,17 +321,24 @@ CI runs on the maintainer's self-hosted runners. `ci-fast` runs fmt, clippy, the
 unit tests and the advisory check and boots no VM. The slow tier (`ci-slow`, armed PRs only)
 runs the workspace tests on the PR merged onto master, compiles every integration test target
 and then runs the VM suites: the `vm` job of `.github/workflows/checks.yml` calls
-`.github/scripts/vm-suite.sh`, which
+`.github/scripts/vm-suite.sh` in phases. The tree under test may be a PR's, so the VM host's
+ssh key reaches only master's copy of the tooling (checked out at `.ci-tooling`), and only in
+the phases that touch the host:
 
-1. boots a fresh guest on the KVM host over ssh, in bridge mode (`VM_BRIDGE`), and reaches it
-   by its DHCP-registered hostname, `hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>`, with
-   `VM_NAMESPACE` set to `ci-<run id>`;
-2. builds the test and app binaries, and installs the static helper built by
-   `.github/scripts/build-priv-binary.sh` in the guest with `vm-test.sh --provision-helper`;
-3. runs the core (with the helper suite), mcp, compose and cli suites in the `ci-test`
-   container (`ci-test-image/`; the registry's `:latest`, or a local build of the PR's sources
-   when it changes `ci-test-image/`);
-4. always stops the guest and removes the host's ssh material.
+1. `boot` (host key, before any code of the tree has run in the job): boots a fresh guest on
+   the KVM host over ssh, in bridge mode (`VM_BRIDGE`), reached by its DHCP-registered
+   hostname, `hlctrl-testvm-<VM_NAMESPACE><VM_GUEST_SUFFIX>`, with `VM_NAMESPACE` set to
+   `ci-<run id>` and the disks named by `VM_RUN_ID`; then removes the host's ssh material;
+2. `build` (no secret): the test and app binaries, and the `ci-test` image (the registry's
+   `:latest`, or a local build of the PR's sources when it changes `ci-test-image/`);
+3. `test` (no host key): the tree's own `vm-test.sh` installs the static helper built by
+   `.github/scripts/build-priv-binary.sh` in the guest (`--provision-helper`) and runs the core
+   (with the helper suite), mcp, compose and cli suites in the `ci-test` container;
+4. `stop` (host key): the separate `vm-stop` job, which runs no code of the tree, always
+   stops the guest and removes its disks.
+
+A PR's changes to the host side of `vm-test.sh` (boot, stop), `vm.conf` or `cloud-init/` are
+therefore exercised only once they are on master.
 
 The helper binary the suites tested is kept as a workflow artifact, and a release publishes
 those bytes. On every merge to `master`, `master.yml` rebuilds the `ci-test` image when

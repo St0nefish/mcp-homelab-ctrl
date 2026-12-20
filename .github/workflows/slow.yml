@@ -180,12 +180,15 @@ jobs:
     permissions:
       contents: read
       packages: read
+      # checks.yml `vm` re-reads the PR (merge mode)
+      pull-requests: read
     secrets: inherit
     uses: ./.github/workflows/checks.yml
     with:
       base-sha: ${{ needs.prepare.outputs.base }}
       head-sha: ${{ needs.prepare.outputs.head }}
       expected-tree: ${{ needs.prepare.outputs.tree }}
+      pr: ${{ inputs.pr }}
       fast: ${{ needs.prepare.outputs.fork == 'true' }}
       slow: true
 

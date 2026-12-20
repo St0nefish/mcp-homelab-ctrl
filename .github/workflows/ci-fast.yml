@@ -122,6 +122,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+      # checks.yml `vm` re-reads the PR (merge mode)
+      pull-requests: read
     uses: ./.github/workflows/checks.yml
     with:
       runner: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}

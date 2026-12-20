@@ -25,6 +25,9 @@
 #   VM_SSH_PUBKEY      Public key to inject into VM (for --boot)
 #   VM_SSH_PRIVATE_KEY Private key path for SSH access
 #   GITHUB_WORKSPACE   Workspace root to copy into the volume (for --compose-up)
+#   VM_RUN_ID          Optional run id naming the VM's disks (--boot); --stop uses it when
+#                      this checkout holds no .run_id file (a stop from another CI job)
+#   VM_HOST_SSH_CONFIG Optional ssh_config for every connection to VM_HOST (ssh -F)
 #
 # Configuration is loaded from vm.conf (and vm.conf.local if present)
 
@@ -44,10 +47,12 @@ source "${SCRIPT_DIR}/lib/bridge-net.sh"
 # (StrictHostKeyChecking=yes): against VM_HOST_KNOWN_HOSTS_FILE alone when set (CI: the
 # pinned keys, integration/vm-test.sh), else against the user's own known_hosts.
 # VM_HOST_SSH_KEY (optional) pins a specific identity; empty => default resolution.
+# VM_HOST_SSH_CONFIG (optional) is an ssh_config passed with -F, so neither ~/.ssh/config
+# nor /etc/ssh/ssh_config is read (CI: the one .github/scripts/vm-host-ssh.sh writes).
 # The guest is different: it is a fresh VM with a new host key on every boot, reached
 # with a throwaway key, so its connections (wait_for_vm_ssh, the suites) do not check
 # its host key.
-VM_HOST_SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=yes${VM_HOST_KNOWN_HOSTS_FILE:+ -o UserKnownHostsFile=${VM_HOST_KNOWN_HOSTS_FILE} -o GlobalKnownHostsFile=/dev/null}${VM_HOST_SSH_KEY:+ -o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}}"
+VM_HOST_SSH_OPTS="${VM_HOST_SSH_CONFIG:+-F ${VM_HOST_SSH_CONFIG} }-o BatchMode=yes -o StrictHostKeyChecking=yes${VM_HOST_KNOWN_HOSTS_FILE:+ -o UserKnownHostsFile=${VM_HOST_KNOWN_HOSTS_FILE} -o GlobalKnownHostsFile=/dev/null}${VM_HOST_SSH_KEY:+ -o IdentitiesOnly=yes -i ${VM_HOST_SSH_KEY}}"
 
 # Debug logging (set VM_DEBUG=1 or VM_DEBUG=2 for verbose)
 VM_DEBUG="${VM_DEBUG:-0}"
@@ -348,7 +353,12 @@ RUN_ID=""
 boot_vm() {
   echo "==> Booting VM on ${VM_HOST_ADDR}..."
 
-  RUN_ID="$(date +%s)-$$"
+  # VM_RUN_ID (optional) lets a caller that stops the VM from another job name the run.
+  RUN_ID="${VM_RUN_ID:-$(date +%s)-$$}"
+  [[ "${RUN_ID}" =~ ^[A-Za-z0-9-]+$ ]] || {
+    echo "  ERROR: VM_RUN_ID '${RUN_ID}' may hold only letters, digits and '-'"
+    return 1
+  }
   debug "RUN_ID: ${RUN_ID}"
 
   # Persist RUN_ID so stop_vm (called in a separate invocation) can clean up
@@ -578,6 +588,9 @@ stop_vm() {
   elif [[ -n "${RUN_ID:-}" ]]; then
     stored_run_id="${RUN_ID}"
     debug "Using in-process RUN_ID=${stored_run_id}"
+  elif [[ "${VM_RUN_ID:-}" =~ ^[A-Za-z0-9-]+$ ]]; then
+    stored_run_id="${VM_RUN_ID}"
+    debug "Using VM_RUN_ID=${stored_run_id}"
   fi
 
   debug "Cleaning ephemeral disks..."

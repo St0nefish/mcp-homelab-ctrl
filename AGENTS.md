@@ -739,7 +739,13 @@ on the owner's self-hosted runners (**CI infrastructure**, below).
   fresh cargo home and target directory, checked static, smoke-tested), boots a fresh test
   VM on the VM host, installs that helper in it and runs the VM suites (core with the helper
   suite, mcp, compose, cli) in the `ci-test` container (`.github/scripts/vm-suite.sh`). The
-  helper it tested is kept as the artifact `hlctrl-priv-<tree>` (90 days) for the release.
+  VM host's ssh key reaches only master's copy of the tooling (`.ci-tooling`), in the boot
+  step (before any of the tree's code runs) and the separate `vm-stop` job; the guest steps
+  run the tree's own `integration/` scripts without it (`integration/README.md`, *CI model*).
+  The helper it tested is kept as the artifact `hlctrl-priv-<tree>` (90 days) for the
+  release; `master.yml` pins that artifact's id in `verified` after checking where it came
+  from (`.github/scripts/tested-helper.sh`: this repository's own `slow.yml` or `master.yml`
+  on master, never a fork's run), and the release signs only that artifact.
 - **Minimize the number of PRs: one PR per working session or task.** CI is long-running;
   barely related changes go in as separate commits of the one PR.
 - A merge to master (`master.yml`) attaches the tested artifacts to the commit and proves its
@@ -749,8 +755,9 @@ on the owner's self-hosted runners (**CI infrastructure**, below).
   no code change inherits its parent's artifacts; a version-only commit (the roll PR, a hand
   bump) gets none, so it cannot be released. The same workflow rebuilds the `ci-test` image
   (`:latest`) when `integration/ci-test-image/` changed, builds the next VM base image on the
-  VM host when `integration/packer/` changed, and closes roll PRs a hand bump made obsolete.
-  It ships nothing else.
+  VM host when `integration/packer/` changed, and closes roll PRs a hand bump made obsolete
+  (only a roll PR from this repository opened by the CI App, `app/st0nefish-ci`; a fork's
+  same-named branch is never touched). It ships nothing else.
 - Release is MANUAL, owner-only:
   `gh release create vX.Y.Z --target <full verified master sha> --title vX.Y.Z --generate-notes`.
   The tag must equal `[workspace.package] version` in the root `Cargo.toml`, which on master
@@ -758,7 +765,8 @@ on the owner's self-hosted runners (**CI infrastructure**, below).
   commit on master, highest tag, tested image, `verified` status) it runs:
   - `image`: promotes the tested digest to `:vX.Y.Z` and `:latest`;
   - `binaries`: fetches the `hlctrl-priv` the VM suite tested for that image's tree (the
-    slow-tier artifact above, never rebuilt; it fails closed when none is left), signs it
+    slow-tier artifact that `verified` pins, re-checked by `tested-helper.sh`, never rebuilt;
+    it fails closed when there is none or it fails the check), signs it
     (`HLCTRL_SIGNING_KEY`, Ed25519) and uploads it with its `.sha256`, `.sig` and
     `hlctrl-priv-release-key.pub`;
   - `nixbump` (optional): when the variable `NIX_CONFIG_REPO` is set, opens a PR on that flake
@@ -772,7 +780,8 @@ on the owner's self-hosted runners (**CI infrastructure**, below).
     unverified). The new server then updates the nodes' helpers at its startup;
   - `notes`: fills an empty release body;
   - `roll`: only after everything above shipped, opens the PR that moves master to the next
-    patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI).
+    patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI). It reuses an
+    open roll PR only when it is from this repository and opened by the App.
 - Minor/major bumps are made by hand in the PR that warrants them:
   `cargo release version minor --execute --no-confirm`.
 - `deps-weekly.yml` runs the advisory and outdated-dependency checks every Monday and keeps
