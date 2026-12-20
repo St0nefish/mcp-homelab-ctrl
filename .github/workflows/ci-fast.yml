@@ -12,12 +12,14 @@ name: CI fast
 #            a code path changed — a docs-only or version-only PR still gets `ci-fast`
 #   ci-fast  the required check; never skipped, every needed job named explicitly
 #
-# Runs the PR's own copy of this file. Every job that can reach a self-hosted runner carries
-# the job-level guard `head.repo.full_name == github.repository`, and the fast tier runs
-# self-hosted only for a PR the owner opened from this repository. A fork's PR runs nothing
-# here (a fork can edit its own copy of this guard, so the repository's fork-PR workflow
-# setting, all off on this private repo, is the real control): once the owner arms it,
-# slow.yml runs the fast tier on master's code and posts the `ci-fast` status.
+# Runs the PR's own copy of this file, and the repository is public. Every job that can reach
+# a self-hosted runner carries the job-level guard `head.repo.full_name == github.repository`,
+# and the fast tier runs self-hosted only for a PR the owner opened from this repository. A
+# fork's PR runs nothing here. A fork can edit its own copy of these guards, so the real
+# control is the repository setting that every outside contributor's fork run needs
+# approval (`all_external_contributors`), and the owner never approves one. Once the owner
+# arms a fork's PR, slow.yml (master's copy) runs the fast and slow tiers on master's
+# workflows and posts the `ci-fast` and `ci-slow` statuses.
 
 on:
   pull_request:

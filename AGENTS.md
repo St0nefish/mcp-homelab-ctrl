@@ -792,14 +792,19 @@ on the owner's self-hosted runners (**CI infrastructure**, below).
 `image` and `binaries` jobs run in it). The names below are what the workflows read; set the
 values in the repository, never in a file.
 
+The repository is public, so every run log is public. A variable is printed unmasked in
+a step's env block; a secret is masked. Anything that names the owner's infrastructure (a
+host, a path, a URL, an address) is therefore a secret even when it is not a credential.
+
 - Secrets: `HLCTRL_SIGNING_KEY` (release signing key), `APP_PRIVATE_KEY`, `VM_HOST_SSH_KEY`
-  (the private key of the VM host login), and optionally `NIX_CONFIG_PAT` and `WATCHTOWER_TOKEN`.
-- Variables: `APP_ID`; for the VM suites `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_HOST_KNOWN_HOSTS`
-  (required: the VM host's known_hosts lines, which the jobs pin; keys scanned during a job
-  would trust whatever answers), `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`
-  (the LAN domain with its leading dot, which completes the guest's DHCP-registered hostname)
-  and optionally `VM_EXTRA_SSH_KEY` and `VM_DEBUG`; optionally `NIX_CONFIG_REPO` and
-  `CI_COMMIT_EMAIL` (nixbump), `WATCHTOWER_URL`, `DEPLOY_CONTAINER` and `DEPLOY_HEALTHZ_URL`
+  (the private key of the VM host login); for the VM suites `VM_HOST_ADDR`, `VM_HOST_USER`,
+  `VM_HOST_KNOWN_HOSTS` (required: the VM host's known_hosts lines, which the jobs pin; keys
+  scanned during a job would trust whatever answers), `VM_IMAGE_DIR`, `VM_RUN_DIR`,
+  `VM_BRIDGE`, `VM_GUEST_SUFFIX` (the LAN domain with its leading dot, which completes the
+  guest's DHCP-registered hostname) and optionally `VM_EXTRA_SSH_KEY`; optionally
+  `NIX_CONFIG_PAT` and `CI_COMMIT_EMAIL` (nixbump), and `WATCHTOWER_URL`, `WATCHTOWER_TOKEN`
+  and `DEPLOY_HEALTHZ_URL` (deploy).
+- Variables: `APP_ID`; optionally `NIX_CONFIG_REPO` (nixbump) and `DEPLOY_CONTAINER`
   (deploy).
 
 **CI infrastructure.** What the workflows need besides those settings:
@@ -817,7 +822,9 @@ values in the repository, never in a file.
   `master.yml` builds the next one with packer over ssh when `integration/packer/` changes and
   never replaces an existing image. The ssh material is written to a job temp directory and
   removed afterwards (`.github/scripts/vm-host-ssh.sh`); nothing goes to `~/.ssh`.
-- **Forks.** A fork's PR must never run its own steps on a self-hosted runner. Two layers:
+- **Forks.** The repository is public. A fork's PR must never run its own steps on a
+  self-hosted runner, and its code reaches the slow tier only when the owner arms it. Two
+  layers:
   - *In the workflows.* Every job a PR event can reach on a self-hosted runner carries the
     job-level guard `github.event.pull_request.head.repo.full_name == github.repository`
     (`claude-review.yml`, and the jobs of `ci-fast.yml`). `slow-trigger.yml` is the one
@@ -827,10 +834,13 @@ values in the repository, never in a file.
     owner's approval to run it. `pull_request_target` workflows run master's copy and ignore
     the fork-approval settings, so these guards are the control for them. `ci-fast.yml` runs
     on `pull_request` (a PR tests its own CI changes), so a fork can edit its own copy of it.
-  - *In the repository settings.* This repo is private, so *Fork pull request workflows*
-    (`fork-pr-workflows-private-repos`) stays all off: no workflow runs on a fork's
-    `pull_request` event. ("Require approval for all outside collaborators" is not available
-    on a private repository; the API returns 422.)
+  - *In the repository settings.* Fork pull request workflows need approval for every
+    outside contributor (`PUT repos/<repo>/actions/permissions/fork-pr-contributor-approval`
+    with `approval_policy: all_external_contributors`; set at the flip to public,
+    since a private repository cannot hold it). No fork run is ever approved: a fork's
+    `pull_request` run would execute the fork's own copy of `ci-fast.yml`, guards included,
+    so this setting is the control for it. The fork's code is tested only by `slow.yml`
+    (master's workflows), and only after the owner arms the PR.
 
 Recovery: re-run failed jobs (all idempotent). A broken release is not repaired:
 `gh release delete vX.Y.Z --cleanup-tag`, merge the fix (master still names X.Y.Z), release

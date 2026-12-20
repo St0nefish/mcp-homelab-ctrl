@@ -30,7 +30,7 @@ poll_s="${DEPLOY_POLL_S:-5}"
 repoke_s="${DEPLOY_REPOKE_S:-120}"
 
 if [ -z "${WATCHTOWER_URL}" ] || [ -z "${WATCHTOWER_TOKEN}" ]; then
-  echo "::warning::WATCHTOWER_URL (variable) or WATCHTOWER_TOKEN (secret) is not set; redeploy skipped. :latest was moved; pull it manually."
+  echo "::warning::the WATCHTOWER_URL or WATCHTOWER_TOKEN secret is not set; redeploy skipped. :latest was moved; pull it manually."
   exit 0
 fi
 
@@ -66,7 +66,7 @@ poke() {
 poke || exit 1
 
 if [ -z "${DEPLOY_HEALTHZ_URL}" ]; then
-  echo "::warning::Deploy unverified: DEPLOY_HEALTHZ_URL is not set; Watchtower was poked asynchronously and nothing confirms the rollout."
+  echo "::warning::Deploy unverified: the DEPLOY_HEALTHZ_URL secret is not set; Watchtower was poked asynchronously and nothing confirms the rollout."
   exit 0
 fi
 

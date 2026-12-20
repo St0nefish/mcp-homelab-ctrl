@@ -361,7 +361,7 @@ jobs:
         env:
           NIX_CONFIG_TOKEN: ${{ steps.app-token.outputs.token }}
           NIX_CONFIG_REPO: ${{ vars.NIX_CONFIG_REPO }}
-          BUMP_AUTHOR_EMAIL: ${{ vars.CI_COMMIT_EMAIL }}
+          BUMP_AUTHOR_EMAIL: ${{ secrets.CI_COMMIT_EMAIL }}
           VERSION: ${{ needs.check.outputs.version }}
         run: .github/scripts/open-nix-config-bump.sh
   # ── end module ──
@@ -387,10 +387,10 @@ jobs:
       - name: Redeploy and verify
         shell: bash
         env:
-          WATCHTOWER_URL: ${{ vars.WATCHTOWER_URL }}
+          WATCHTOWER_URL: ${{ secrets.WATCHTOWER_URL }}
           WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
           DEPLOY_CONTAINER: ${{ vars.DEPLOY_CONTAINER }}
-          DEPLOY_HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
+          DEPLOY_HEALTHZ_URL: ${{ secrets.DEPLOY_HEALTHZ_URL }}
           MCP_IMAGE: ${{ needs.check.outputs.image }}
           REVISION: ${{ needs.check.outputs.revision }}
           VERSION: ${{ needs.check.outputs.version }}
