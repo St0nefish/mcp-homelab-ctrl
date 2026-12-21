@@ -1,5 +1,5 @@
 ---
-source: crates/hl-core/tests/wire_format.rs
+source: crates/hlctrl-core/tests/wire_format.rs
 expression: resp
 ---
 {
