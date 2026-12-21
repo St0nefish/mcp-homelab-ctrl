@@ -807,6 +807,12 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   guest's DHCP-registered hostname) and optionally `VM_EXTRA_SSH_KEY`; optionally
   `NIX_CONFIG_PAT` and `CI_COMMIT_EMAIL` (nixbump), and `WATCHTOWER_URL`, `WATCHTOWER_TOKEN`
   and `DEPLOY_HEALTHZ_URL` (deploy).
+- The `release` environment (deployments only from `master` and `v*` tags) holds
+  `HLCTRL_SIGNING_KEY`, `WATCHTOWER_TOKEN` and `APP_PRIVATE_KEY`; an environment secret wins
+  over a repository secret of the same name. Every job that mints an App token or uses a
+  release secret runs in it (`release.yml` `binaries`, `nixbump`, `deploy`, `roll`;
+  `claude-review.yml`). `auto-merge.yml` is the one exception: it still reads the
+  repository-level `APP_PRIVATE_KEY`, which goes away with it.
 - Variables: `APP_ID`; optionally `NIX_CONFIG_REPO` (nixbump) and `DEPLOY_CONTAINER`
   (deploy).
 
@@ -825,6 +831,13 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   `master.yml` builds the next one with packer over ssh when `integration/packer/` changes and
   never replaces an existing image. The ssh material is written to a job temp directory and
   removed afterwards (`.github/scripts/vm-host-ssh.sh`); nothing goes to `~/.ssh`.
+  On the VM host, `VM_HOST_SSH_KEY` has a forced command, no forwarding and no pty. The
+  command allows only the connectivity probe and `bash -s` scripts whose every line matches
+  the commands `integration/vm-test.sh` sends to boot and stop a VM (`run_on_host`), with the
+  host's paths, bridge and names pinned. It refuses anything else and logs to syslog. So a
+  change to a host-side command in `vm-test.sh` fails the VM tier until the owner updates
+  that allowlist on the host. The `master.yml` packer build (scp plus `packer build`) is not
+  allowed either: rebuild the base image by hand.
 - **Forks.** The repository is public. A fork's PR must never run its own steps on a
   self-hosted runner, and its code reaches the slow tier only when the owner arms it. Two
   layers:
