@@ -254,6 +254,9 @@ COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.vm-test.yml"
 COMPOSE_PROJECT="hlctrl-vm-test-${VM_NAMESPACE}"
 
 # Run a command on VM_HOST via SSH
+# In CI the host checks every line of the script against an allowlist of the commands this
+# file sends (AGENTS.md, *VM host*): a new or reworded host-side command here needs the
+# owner to extend that allowlist first, or the VM tier fails with "ci-vm-gate: refused".
 run_on_host() {
   debug "run_on_host: $*"
   local output
