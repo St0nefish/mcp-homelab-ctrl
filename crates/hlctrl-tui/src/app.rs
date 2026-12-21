@@ -32,7 +32,6 @@ pub enum ProjectStatus {
 #[derive(Debug, Clone)]
 pub struct OutputLine {
     pub text: String,
-    #[allow(dead_code)]
     pub is_stderr: bool,
     pub timestamp: Instant,
 }
