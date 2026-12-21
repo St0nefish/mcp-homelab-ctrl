@@ -190,6 +190,13 @@ mod tests {
     }
 
     #[test]
+    fn kind_for_name_matching_is_case_sensitive() {
+        assert_eq!(kind_for("/srv/app/Compose.yaml"), ContentKind::Yaml);
+        assert_eq!(kind_for("/srv/app/CONFIG.JSON"), ContentKind::Unknown);
+        assert_eq!(kind_for("/srv/app/.ENV"), ContentKind::Unknown);
+    }
+
+    #[test]
     fn kind_for_defaults_to_unknown() {
         assert_eq!(kind_for("/srv/app/README.md"), ContentKind::Unknown);
         assert_eq!(kind_for("/srv/app/data.db"), ContentKind::Unknown);
@@ -231,6 +238,17 @@ mod tests {
     #[test]
     fn rejects_an_env_line_with_an_empty_key() {
         assert!(validate(ContentKind::Env, "=novalue\n").is_err());
+    }
+
+    #[test]
+    fn env_value_is_everything_after_the_first_equals() {
+        validate(ContentKind::Env, "URL=postgres://u:p@h/db?a=b&c=d\n").expect("= in a value");
+    }
+
+    #[test]
+    fn env_export_prefix_is_stripped_before_the_key_check() {
+        assert!(validate(ContentKind::Env, "export =novalue\n").is_err());
+        assert!(validate(ContentKind::Env, "export FOO\n").is_err());
     }
 
     /// Characterization of the YAML check (issue #347): pins what the
