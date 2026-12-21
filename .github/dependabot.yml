@@ -1,14 +1,16 @@
-# Only the shared CI actions are watched: a new St0nefish/ci-tools tag opens one bump PR,
-# which is how a change there reaches this repo. Not owner-authored, so arm it by hand.
+# Bumps the actions the workflows pin by commit SHA (the tag stays in the trailing comment), weekly, in one
+# grouped PR. A new St0nefish/ci-tools tag arrives the same way. Not owner-authored, so arm it by hand.
 version: 2
 
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    # / covers .github/workflows; the composite action in .github/actions pins one too.
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]
     commit-message:
       prefix: "chore(ci)"
-    allow:
-      - dependency-name: "St0nefish/ci-tools*"

@@ -52,7 +52,7 @@ jobs:
     steps:
       # Keeps .github/scripts aside as the caller's (master's) copy before any merge: the
       # PR's code is built and run, but never with the registry credentials in reach.
-      - uses: St0nefish/ci-tools/actions/prepare-tree@v0.9.0
+      - uses: St0nefish/ci-tools/actions/prepare-tree@e4494cedc7d01baa7b4ad17991371d7afbf5f097 # v0.9.0
         with:
           ref: ${{ inputs.ref }}
           base-sha: ${{ inputs.base-sha }}
@@ -71,7 +71,7 @@ jobs:
 
       - name: Build, smoke-test and tag
         id: image
-        uses: St0nefish/ci-tools/actions/image-build@v0.9.0
+        uses: St0nefish/ci-tools/actions/image-build@e4494cedc7d01baa7b4ad17991371d7afbf5f097 # v0.9.0
         with:
           image: ${{ steps.meta.outputs.image }}
           tree: ${{ inputs.tree }}
