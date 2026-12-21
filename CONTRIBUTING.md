@@ -2,7 +2,7 @@
 
 Thanks for looking. This file is for working on the code; for running the tool see the
 [README](README.md) and [`docs/setup.md`](docs/setup.md). The full conventions, written for
-people and coding agents alike, are in [`AGENTS.md`](AGENTS.md) (`CLAUDE.md` only imports it).
+people and coding agents alike, are in [`AGENTS.md`](AGENTS.md).
 Read its *Who This Tool Serves* and *Node Operations* sections before changing behaviour: they
 are the project's non-negotiable rules.
 
