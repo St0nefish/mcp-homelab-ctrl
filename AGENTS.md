@@ -726,9 +726,10 @@ job, and `lint`/`flake` for a PR that is not the owner's own) may use GitHub-hos
   `.github/scripts/cargo-test.sh`, RustSec advisories). `flake` and `checks` run only when a code
   path changed, so a docs-only PR still gets `ci-fast`. The fan-in job `ci-fast` is a required
   check.
-- Arming for auto-merge starts the slow tier. `auto-merge.yml` arms the owner's PRs (with the
-  GitHub App's token, which is what lets arming start a workflow); arming a contributor's PR
-  by hand is the approval to run the slow tier on it. `slow-trigger.yml` (master's copy, via
+- Arming for auto-merge starts the slow tier. Whoever opens a PR arms it right away with
+  `gh pr merge <n> --auto --merge` (no `--subject`/`--body`); roll PRs are armed by the `roll`
+  job, with the CI App's token; arming a Dependabot, outside or fork PR is the owner's
+  approval to run the slow tier on it. pr-gate posts a `pr-gate/approval` check on each PR. `slow-trigger.yml` (master's copy, via
   `pull_request_target`, doing nothing but dispatching) runs `slow.yml` on master, which:
   waits for `ci-fast` on the PR head, merges the head onto master
   (`.github/scripts/merge-tree.sh`) and posts `ci-slow` pending; then, when a code path
@@ -783,7 +784,7 @@ job, and `lint`/`flake` for a PR that is not the owner's own) may use GitHub-hos
     unverified). The new server then updates the nodes' helpers at its startup;
   - `notes`: fills an empty release body;
   - `roll`: only after everything above shipped, opens the PR that moves master to the next
-    patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI). It reuses an
+    patch (GitHub App `APP_ID` / `APP_PRIVATE_KEY`, so the roll PR gets CI, and arms it). It reuses an
     open roll PR only when it is from this repository and opened by the App.
 - Minor/major bumps are made by hand in the PR that warrants them:
   `cargo release version minor --execute --no-confirm`.
@@ -799,7 +800,7 @@ The repository is public, so every run log is public. A variable is printed unma
 a step's env block; a secret is masked. Anything that names the owner's infrastructure (a
 host, a path, a URL, an address) is therefore a secret even when it is not a credential.
 
-- Secrets: `HLCTRL_SIGNING_KEY` (release signing key), `APP_PRIVATE_KEY`, `VM_HOST_SSH_KEY`
+- Secrets: `HLCTRL_SIGNING_KEY` (release signing key), `VM_HOST_SSH_KEY`
   (the private key of the VM host login); for the VM suites `VM_HOST_ADDR`, `VM_HOST_USER`,
   `VM_HOST_KNOWN_HOSTS` (required: the VM host's known_hosts lines, which the jobs pin; keys
   scanned during a job would trust whatever answers), `VM_IMAGE_DIR`, `VM_RUN_DIR`,
@@ -811,8 +812,7 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   `HLCTRL_SIGNING_KEY`, `WATCHTOWER_TOKEN` and `APP_PRIVATE_KEY`; an environment secret wins
   over a repository secret of the same name. Every job that mints an App token or uses a
   release secret runs in it (`release.yml` `binaries`, `nixbump`, `deploy`, `roll`;
-  `claude-review.yml`). `auto-merge.yml` is the one exception: it still reads the
-  repository-level `APP_PRIVATE_KEY`, which goes away with it.
+  `claude-review.yml`). `APP_PRIVATE_KEY` exists only there, no longer as a repository secret.
 - Variables: `APP_ID`; optionally `NIX_CONFIG_REPO` (nixbump) and `DEPLOY_CONTAINER`
   (deploy).
 
