@@ -64,6 +64,45 @@ fn gone(e: Errno) -> bool {
     matches!(e, Errno::NOENT | Errno::SRCH)
 }
 
+/// The pauses between the tries of a `/proc/<pid>` call that root was refused
+/// (`EACCES`): about a quarter of a second in all.
+const ACCESS_PAUSES_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// `op`, tried again after each of [`ACCESS_PAUSES_MS`] while it fails
+/// `EACCES` and `root` holds.
+///
+/// Root is refused another process's `/proc` entries (the ptrace check) only
+/// when it lacks `CAP_SYS_PTRACE` and the process is not dumpable or holds
+/// credentials root's do not cover. In a container without that capability
+/// this is the `runc:[2:INIT]` of a `docker exec` (a healthcheck, say): runc
+/// makes itself non-dumpable while it joins the container and the exec of the
+/// command ends it a few milliseconds later. A refusal that outlasts the tries
+/// is returned. Not root, the refusal is lasting (another uid's process), so it
+/// is returned at once.
+fn retry_access<T>(
+    root: bool,
+    pause: impl Fn(std::time::Duration),
+    mut op: impl FnMut() -> rustix::io::Result<T>,
+) -> rustix::io::Result<T> {
+    let mut r = op();
+    if !root {
+        return r;
+    }
+    for ms in ACCESS_PAUSES_MS {
+        if !matches!(r, Err(Errno::ACCESS)) {
+            break;
+        }
+        pause(std::time::Duration::from_millis(ms));
+        r = op();
+    }
+    r
+}
+
+/// [`retry_access`] as root when the helper is, sleeping between tries.
+fn with_access_retry<T>(op: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    retry_access(rustix::process::geteuid().is_root(), std::thread::sleep, op)
+}
+
 impl ProcRoot {
     /// Open `base` (`/proc`, or a test's stand-in).
     ///
@@ -77,12 +116,14 @@ impl ProcRoot {
     }
 
     fn open_at(&self, rel: &str, flags: OFlags) -> Result<Option<OwnedFd>, FsOpError> {
-        match rustix::fs::openat(
-            self.fd.as_fd(),
-            rel,
-            flags | OFlags::CLOEXEC | OFlags::NOCTTY,
-            Mode::empty(),
-        ) {
+        match with_access_retry(|| {
+            rustix::fs::openat(
+                self.fd.as_fd(),
+                rel,
+                flags | OFlags::CLOEXEC | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+        }) {
             Ok(fd) => Ok(Some(fd)),
             Err(e) if gone(e) => Ok(None),
             Err(e) => Err(FsOpError::syscall("openat(/proc)", e)),
@@ -199,13 +240,14 @@ impl ProcRoot {
     }
 
     /// `stat` `rel`, following a final (magic) link: `<pid>/cwd` is the
-    /// directory the process is in. `None` when gone.
+    /// directory the process is in. `None` when gone. As root, an `EACCES` is
+    /// tried again for a moment ([`retry_access`]), as is every `*at` call here.
     ///
     /// # Errors
     ///
     /// [`FsOpError::Syscall`] (`EACCES` included).
     pub fn stat(&self, rel: &str) -> Result<Option<Stat>, FsOpError> {
-        match rustix::fs::statat(self.fd.as_fd(), rel, AtFlags::empty()) {
+        match with_access_retry(|| rustix::fs::statat(self.fd.as_fd(), rel, AtFlags::empty())) {
             Ok(st) => Ok(Some(st)),
             Err(e) if gone(e) => Ok(None),
             Err(e) => Err(FsOpError::syscall("stat(/proc)", e)),
@@ -219,7 +261,7 @@ impl ProcRoot {
     ///
     /// [`FsOpError::Syscall`] (`EACCES` included).
     pub fn read_link(&self, rel: &str) -> Result<Option<Vec<u8>>, FsOpError> {
-        match rustix::fs::readlinkat(self.fd.as_fd(), rel, Vec::new()) {
+        match with_access_retry(|| rustix::fs::readlinkat(self.fd.as_fd(), rel, Vec::new())) {
             Ok(s) => Ok(Some(s.into_bytes())),
             Err(e) if gone(e) => Ok(None),
             Err(e) => Err(FsOpError::syscall("readlink(/proc)", e)),
@@ -270,6 +312,59 @@ mod tests {
     use super::*;
 
     type Lines = Result<Option<Vec<Vec<u8>>>, LinesError<()>>;
+
+    /// `retry_access` over `answers` in turn: the result, the calls made and
+    /// the pauses taken.
+    fn retried(
+        root: bool,
+        answers: &[rustix::io::Result<()>],
+    ) -> (rustix::io::Result<()>, usize, usize) {
+        let calls = std::cell::Cell::new(0);
+        let pauses = std::cell::Cell::new(0);
+        let r = retry_access(
+            root,
+            |_| pauses.set(pauses.get() + 1),
+            || {
+                let i = calls.get();
+                calls.set(i + 1);
+                answers[i.min(answers.len() - 1)]
+            },
+        );
+        (r, calls.get(), pauses.get())
+    }
+
+    #[test]
+    fn root_tries_a_refused_proc_call_again_until_it_passes() {
+        let a = Err(Errno::ACCESS);
+        assert_eq!(retried(true, &[a, a, Ok(())]), (Ok(()), 3, 2));
+        assert_eq!(
+            retried(true, &[a, Err(Errno::SRCH)]),
+            (Err(Errno::SRCH), 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_lasting_refusal_is_returned_after_the_tries() {
+        let n = ACCESS_PAUSES_MS.len();
+        assert_eq!(
+            retried(true, &[Err(Errno::ACCESS)]),
+            (Err(Errno::ACCESS), n + 1, n)
+        );
+        assert!(ACCESS_PAUSES_MS.iter().sum::<u64>() <= 300);
+    }
+
+    #[test]
+    fn not_root_or_another_error_is_returned_at_once() {
+        assert_eq!(
+            retried(false, &[Err(Errno::ACCESS), Ok(())]),
+            (Err(Errno::ACCESS), 1, 0)
+        );
+        assert_eq!(
+            retried(true, &[Err(Errno::PERM), Ok(())]),
+            (Err(Errno::PERM), 1, 0)
+        );
+        assert_eq!(retried(true, &[Ok(())]), (Ok(()), 1, 0));
+    }
 
     fn lines_of(content: &[u8], max_line: usize) -> Lines {
         let dir = tempfile::tempdir().unwrap();
