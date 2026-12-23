@@ -712,7 +712,7 @@ position.
 
 GitHub repository `St0nefish/mcp-homelab-ctrl`; use the `gh` CLI for PRs, issues and CI.
 The pipeline is the owner's `pr-manual-release` pattern (the template repo
-`St0nefish/template-pr-manual-release-github`), adapted to this workspace. Every job runs
+`St0nefish/template-pr-manual-release`), adapted to this workspace. Every job runs
 on the owner's self-hosted runners (**CI infrastructure**, below), never on a GitHub-hosted
 Linux runner; `ci-fast`'s `no-hosted-linux` step fails a workflow that names one.
 

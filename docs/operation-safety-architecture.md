@@ -25,14 +25,14 @@ There are two callers, and the controls differ by caller (the model is stated in
   it asks the owner once (§6) and is then remembered in the project baseline
   (§8.7).
 - **Tenant**: a grant token (`hlg_`, described below), for a headless agent
-  (for example one in a sandboxed dev environment such as agent-sandbox's devboxes) working one project
+  (for example one in a sandboxed dev environment such as agent-devbox's devboxes) working one project
   unsupervised. Inside its projects it may do
   anything. Outside them it is contained by its grant's allowance plus the
   server's `shared` set and the project's baseline (the ceiling the admin set: what
   the admin set up stays usable, the tenant may run with less and put an item back
   up to the ceiling, nothing new is added beyond the grant). A tenant is never asked: a refusal is final.
 - **Trusted automation**: an authenticated operator OAuth client or the static
-  token whose approval gate is `none` (§6, *Gates*), such as agent-sandbox's `dbm`, a devbox manager
+  token whose approval gate is `none` (§6, *Gates*), such as agent-devbox's `dbm`, a devbox manager
   that mints grants for headless agents. It is an admin that asks nothing; every would-be ask is audited
   `approved_upstream` and its content items join the baseline.
 
@@ -952,7 +952,7 @@ only a trigger made ask (default `allow`: the call runs unasked, audited
 `no_gate_available`, with an `approval_warning` in the result) and `always`
 for a call of an `always` tool (default `refuse`: `approval_unavailable`). A call asks once, for every
 reason it gathered. `none` (trusted automation approved upstream, such
-as agent-sandbox's `dbm`, a devbox manager that mints grants) asks nothing: the call runs, audited
+as agent-devbox's `dbm`, a devbox manager that mints grants) asks nothing: the call runs, audited
 `approved_upstream` with the client, and only `clients.<client_id>` or
 `static_token` can select it, never `default`, a grant or the self-declared
 `clientInfo.name`. The summary is the server's, built from what the call

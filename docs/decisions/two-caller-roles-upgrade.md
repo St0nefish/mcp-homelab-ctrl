@@ -256,7 +256,7 @@ longer, so update them soon after the canary checks pass:
       `homelab_dataset_inherit` is refused, the message naming the current one), and
       `approval.gate.default` is never `none`.
 
-- [ ] **agent-sandbox `dbm` (D19): put its gate in the draft, or devbox grant minting is
+- [ ] **agent-devbox `dbm` (D19): put its gate in the draft, or devbox grant minting is
       refused after the upgrade.** dbm calls `homelab_grant_create`, `_update`, `_revoke`,
       `_show`, `_schema` and `_validate` as an operator, declares no elicitation, and is
       approved upstream at devbox creation. The grant tools that change a grant are
@@ -311,7 +311,7 @@ longer, so update them soon after the canary checks pass:
 
 - [ ] No approval-page OIDC client is needed: the `link` gate is not built in this release.
 
-- [x] The `client_id` of agent-sandbox `dbm`'s client-credentials client is `dbm-manager`
+- [x] The `client_id` of agent-devbox `dbm`'s client-credentials client is `dbm-manager`
       (1.8).
 
 - [x] **Pre-release check, verified 2026-11-09.** The access token Authelia issues to dbm's
@@ -515,7 +515,7 @@ network is refused it; operator sessions are unaffected.
       default: auto              # auto | elicitation | approve_tool | link (never none)
       honours_flag: [claude-code]
       clients:                   # OAuth client_id -> elicitation | approve_tool | link | none
-        dbm-manager: none        # agent-sandbox dbm (1.8, D19)
+        dbm-manager: none        # agent-devbox dbm (1.8, D19)
       # static_token: none       # the static bearer's gate; it reaches no grant tool, so not dbm's
       pending_ttl: 5m
       link_ttl: 10m
@@ -630,7 +630,7 @@ network is refused it; operator sessions are unaffected.
       every stored grant at the server's first start (a rule left with nothing but
       `services` loses its `compose`), so a grant made on a test deployment of the unreleased work keeps
       loading, wider than before. Check each such grant with `homelab_grant_get` and drop
-      the rules the image alone justified. The grant callers (agent-sandbox and any other
+      the rules the image alone justified. The grant callers (agent-devbox and any other
       script) send no `image` either.
 - [ ] No grant allowance names `socket_proxy`: the docker socket is root on the node, and a
       tenant has it only from the baseline an admin recorded. A spec or patch that still

@@ -29,7 +29,7 @@ the only client identity the server can trust), by `approval.gate.static_token`
 for a static-token request, then by `approval.gate.default`, then from what the
 client declared in the request's `_meta` (the server holds no MCP session, and an elicitation
 is answered by retrying the call). A **trusted-automation** client (an
-unattended operator such as agent-sandbox's `dbm`, a devbox manager that mints grants) is
+unattended operator such as agent-devbox's `dbm`, a devbox manager that mints grants) is
 named gate `none` under `clients`: it is asked nothing, and every call that
 would have asked is an audit row `approved_upstream`. A grant token (the
 **tenant** role, `/mcp/grant`) never meets a gate; OAuth plays no part on that
@@ -125,7 +125,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
     values, and a client registers the server at user scope with
     `claude mcp add --transport http --client-id … --callback-port …`.
 
-- **Trusted automation** (an unattended operator, for example agent-sandbox's `dbm`, the devbox manager that mints grants for headless agents) authenticates as its own OAuth
+- **Trusted automation** (an unattended operator, for example agent-devbox's `dbm`, the devbox manager that mints grants for headless agents) authenticates as its own OAuth
   client with the client-credentials grant (a provider-side setting, unverified
   for Authelia here), mints, updates, revokes, shows and validates grants,
   and has no human to ask. Its

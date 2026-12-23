@@ -407,7 +407,7 @@ and disagree resolve to the stricter (`propose` over `required` over
 
   - **`none`:** no gate, for trusted automation whose approval happens
     upstream, such as the devbox manager `dbm` of
-    agent-sandbox (sandboxed
+    agent-devbox (sandboxed
     agent containers), which mints devbox grants
     (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
     `_validate`) once a human approved the devbox's creation and declares no
@@ -5674,7 +5674,7 @@ Prompt arguments are strings.
   with the approved spec; pass the
   returned token to the devbox manager on standard input (`devbox create
   <box-spec.yaml> --grant-token -`, as the
-  agent-sandbox docs describe it),
+  agent-devbox docs describe it),
   never echoing it, writing it to a file, putting it in an argument or
   repeating it; confirm with `homelab_grant_show` and `homelab_audit_list`;
   report the grant's id, label and expiry, not its token.
@@ -10771,7 +10771,7 @@ Both MCP endpoints share these transport settings (`http_config`,
   `Content-Length` declares it or it is streamed; the bound applies after
   authentication, so a request without a credential is answered 401 first.
 
-The two sidecar endpoints are where an agent-sandbox sidecar looks for them:
+The two sidecar endpoints are where an agent-devbox sidecar looks for them:
 `sandbox-agent/liveness` and `sandbox-agent/log` joined onto its controller
 URL, which is this server's `/mcp/grant`.
 

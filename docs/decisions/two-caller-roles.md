@@ -9,7 +9,7 @@ Status: **implemented; open points marked.** Written 2026-11-07 against the mast
 was never cut; this work ships in the next release instead. Three callers appear in it:
 the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
 **tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
-client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm` devbox manager).
+client or the static token whose approval gate is `none`, such as agent-devbox's `dbm` devbox manager).
 The code is the truth where this record and it differ. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
 helper rules and "S" rows are server rules.
@@ -427,7 +427,7 @@ Further rules:
   map; the scalar form `unavailable: allow` or `unavailable: refuse` that D13 wrote is
   refused at load, as is any other retired form in `server.yaml` (a former tool name as
   an `approval.tools` key included).
-- **`none`: trusted automation approved upstream** (owner decision D19). agent-sandbox's
+- **`none`: trusted automation approved upstream** (owner decision D19). agent-devbox's
   `dbm` mints, updates, revokes, shows and validates devbox grants as an operator, with a
   client-credentials OAuth token and no elicitation (the grant and audit tools need an
   operator signed in with OAuth, `admin_caller`; the static bearer is refused them, so
