@@ -726,17 +726,28 @@ job, and `lint`/`flake` for a PR that is not the owner's own) may use GitHub-hos
   `.github/scripts/cargo-test.sh`, RustSec advisories). `flake` and `checks` run only when a code
   path changed, so a docs-only PR still gets `ci-fast`. The fan-in job `ci-fast` is a required
   check.
-- Arming for auto-merge starts the slow tier. Whoever opens a PR arms it right away with
-  `gh pr merge <n> --auto --merge` (no `--subject`/`--body`); roll PRs are armed by the `roll`
-  job, with the CI App's token; arming a Dependabot, outside or fork PR is the owner's
-  approval to run the slow tier on it. pr-gate posts a `pr-gate/approval` check on each PR. `slow-trigger.yml` (master's copy, via
-  `pull_request_target`, doing nothing but dispatching) runs `slow.yml` on master, which:
+- **Required checks: exactly `ci-fast`, `ci-slow` and `pr-gate/approval`**, the first two
+  pinned to GitHub Actions, the third to the pr-gate App.
+- **Merge approval.** pr-gate (a service outside this repo, `St0nefish/pr-gate`) posts
+  `pr-gate/approval`:
+  - **Owner PRs** pass at once. The owner (or the owner's agent) arms them with
+    `gh pr merge <n> --auto --merge`; nothing arms them on open.
+  - **Other PRs** need the owner's APPROVE review, or an arm by the owner after the last push.
+  - **Bot PRs** (`st0nefish-hermes[bot]`, `dependabot[bot]`) pass on the reviewer App's APPROVE
+    of the head, requested by the `agent-review` label.
+  - **Automation PRs** from the CI App (`release/roll-v*`) pass on their own and arm themselves.
+
+  Dependabot PRs carry `agent-review`; `.github/workflows/dependabot-arm.yml` arms them every 15
+  minutes as `st0nefish-ci`, so each merges once the reviewer approves and CI is green.
+- Arming for auto-merge starts the slow tier. Arm without `--subject`/`--body`; arming an
+  outside or fork PR is the owner's approval to run the slow tier on it. `slow-trigger.yml`
+  (master's copy, via `pull_request_target`, doing nothing but dispatching) runs `slow.yml` on master, which:
   waits for `ci-fast` on the PR head, merges the head onto master
   (`.github/scripts/merge-tree.sh`) and posts `ci-slow` pending; then, when a code path
   changed, runs the slow tier of `checks.yml` on that merge (workspace tests, every test
   target compiled, and the `vm` job below) and `build-image.yml` (the `hlctrl-mcp` image,
   smoke-tested, as `ghcr.io/st0nefish/mcp-homelab-ctrl:tree-<tree>`); and posts the `ci-slow`
-  commit status (the second required check; a status rather than a job check, so only
+  commit status (required; a status rather than a job check, so only
   master's copy of `slow.yml` can satisfy it). Re-test a head by hand:
   `gh workflow run slow.yml --ref master -f pr=<n>`. Merge commits only; never push to master.
 - **The `vm` job** builds the static node helper (`.github/scripts/build-priv-binary.sh`:
@@ -792,7 +803,7 @@ job, and `lint`/`flake` for a PR that is not the owner's own) may use GitHub-hos
   one issue, "deps: outdated or advised dependencies", in step.
 
 **Settings** (repository): merge commits only, delete branch on merge; branch protection on
-`master` requiring `ci-fast` and `ci-slow`; tag ruleset on `v*`; environment `release` (the
+`master` requiring `ci-fast`, `ci-slow` and `pr-gate/approval`; tag ruleset on `v*`; environment `release` (the
 `image` and `binaries` jobs run in it). The names below are what the workflows read; set the
 values in the repository, never in a file.
 

@@ -1,5 +1,5 @@
 # Bumps the actions the workflows pin by commit SHA (the tag stays in the trailing comment), weekly, in one
-# grouped PR. A new St0nefish/ci-tools tag arrives the same way. Not owner-authored, so arm it by hand.
+# grouped PR. A new St0nefish/ci-tools tag arrives the same way. dependabot-arm.yml arms it; the reviewer approves.
 version: 2
 
 updates:
