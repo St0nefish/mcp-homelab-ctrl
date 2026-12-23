@@ -36,14 +36,14 @@ jobs:
       # given to the model step.
       - name: Generate App token
         id: app-token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-contents: read
           permission-pull-requests: write
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -54,7 +54,7 @@ jobs:
           echo "$RUNNER_TEMP/claude/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/claude/bin/claude" --version
 
-      - uses: St0nefish/ci-tools/actions/claude-review@e4494cedc7d01baa7b4ad17991371d7afbf5f097 # v0.9.0
+      - uses: St0nefish/ci-tools/actions/claude-review@b671abc595830f8dd9fcbd0bf0fd6a21b322c7bd # v0.12.0
         with:
           allowed-labelers: St0nefish
           any-author-labelers: St0nefish

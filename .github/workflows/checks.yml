@@ -99,7 +99,7 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref }}
           fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
@@ -137,7 +137,7 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref }}
           fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
@@ -162,7 +162,7 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref }}
           fetch-depth: ${{ inputs.expected-tree == '' && 1 || 0 }}
@@ -247,7 +247,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref }}
           fetch-depth: 0
@@ -265,7 +265,7 @@ jobs:
 
       # After the merge (merge-tree.sh cleans the workspace).
       - name: Check out master's CI tooling
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref || github.sha }}
           path: .ci-tooling
@@ -327,7 +327,7 @@ jobs:
           if [ -n "${DOCKER_HOST:-}" ]; then echo "driver=docker" >> "$GITHUB_OUTPUT"; else echo "driver=docker-container" >> "$GITHUB_OUTPUT"; fi
 
       - name: Set up builder
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver: ${{ steps.buildx-driver.outputs.driver }}
           name: ${{ steps.buildx-driver.outputs.driver == 'docker-container' && format('ci-mcp-homelab-ctrl-{0}-buildx-{1}', github.job, github.run_id) || '' }}
@@ -354,7 +354,7 @@ jobs:
       # The bytes the suite just tested, for release.yml `binaries`. Named by the tree, which
       # is the image's revision label, so a release finds them from the image it promotes.
       - name: Keep the tested node helper for the release
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hlctrl-priv-${{ steps.names.outputs.tree }}
           path: dist/hlctrl-priv/
@@ -381,7 +381,7 @@ jobs:
       VM_DEBUG: "0"
     steps:
       - name: Check out master's CI tooling
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base-sha || inputs.ref || github.sha }}
           path: .ci-tooling
