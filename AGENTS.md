@@ -739,7 +739,8 @@ Linux runner; `ci-fast`'s `no-hosted-linux` step fails a workflow that names one
   minutes as `st0nefish-ci`, so each merges once the reviewer approves and CI is green.
 - Arming for auto-merge starts the slow tier. Arm without `--subject`/`--body`; arming an
   outside or fork PR is the owner's approval to run the slow tier on it. `slow-trigger.yml`
-  (master's copy, via `pull_request_target`, doing nothing but dispatching) runs `slow.yml` on master, which:
+  (on arming, and when `CI fast` finishes on an armed PR's head; it only dispatches) runs
+  `slow.yml` on master, which:
   waits for `ci-fast` on the PR head, merges the head onto master
   (`.github/scripts/merge-tree.sh`) and posts `ci-slow` pending; then, when a code path
   changed, runs the slow tier of `checks.yml` on that merge (workspace tests, every test
@@ -852,12 +853,13 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   layers:
   - *In the workflows.* Every job a PR event can reach on a self-hosted runner carries the
     job-level guard `github.event.pull_request.head.repo.full_name == github.repository`
-    (the jobs of `ci-fast.yml`). `slow-trigger.yml` is the one
-    exception: it runs master's code only, checks nothing out, and only dispatches `slow.yml`,
-    which refuses a fork head unless `auto_merge.enabled_by.login` is `St0nefish` (before any
-    checkout), then runs the fast tier and posts `ci-fast` for it. Arming a fork's PR is the
-    owner's approval to run it. `pull_request_target` workflows run master's copy and ignore
-    the fork-approval settings, so these guards are the control for them. `ci-fast.yml` runs
+    (the jobs of `ci-fast.yml`). `slow-trigger.yml` checks
+    nothing out and only dispatches `slow.yml` on master, which refuses a fork head unless
+    `auto_merge.enabled_by.login` is `St0nefish` (before any checkout), then runs the fast
+    tier and posts `ci-fast` for it. Arming a fork's PR is the owner's approval to run it,
+    but starts nothing by itself: dispatch it with
+    `gh workflow run slow.yml --ref master -f pr=<n>`. GitHub blocks `pull_request_target`
+    in public repositories by default, so no workflow uses it. `ci-fast.yml` runs
     on `pull_request` (a PR tests its own CI changes), so a fork can edit its own copy of it.
   - *In the repository settings.* Fork pull request workflows need approval for every
     outside contributor (`PUT repos/<repo>/actions/permissions/fork-pr-contributor-approval`
