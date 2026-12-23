@@ -784,8 +784,8 @@ Linux runner; `ci-fast`'s `no-hosted-linux` step fails a workflow that names one
     `hlctrl-priv-release-key.pub`;
   - `nixbump` (optional): when the variable `NIX_CONFIG_REPO` is set, opens a PR on that flake
     repo moving its `homelab-ctrl` input to the tag (`.github/scripts/open-nix-config-bump.sh`;
-    needs the secret `NIX_CONFIG_PAT`, else it warns and passes). Not a deliverable: `roll`
-    does not wait for it and its failure blocks nothing;
+    uses a CI App token scoped to that repo). Not a deliverable: `roll` does not wait for it
+    and its failure blocks nothing;
   - `deploy`: after `image` and `binaries`, pokes Watchtower and gates on the deployed
     `/healthz` reporting this release's version and tree
     (`.github/scripts/deploy-watchtower.sh`; without `WATCHTOWER_URL` and `WATCHTOWER_TOKEN`
@@ -815,13 +815,13 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   scanned during a job would trust whatever answers), `VM_IMAGE_DIR`, `VM_RUN_DIR`,
   `VM_BRIDGE`, `VM_GUEST_SUFFIX` (the LAN domain with its leading dot, which completes the
   guest's DHCP-registered hostname) and optionally `VM_EXTRA_SSH_KEY`; optionally
-  `NIX_CONFIG_PAT` and `CI_COMMIT_EMAIL` (nixbump), and `WATCHTOWER_URL`, `WATCHTOWER_TOKEN`
-  and `DEPLOY_HEALTHZ_URL` (deploy).
+  `CI_COMMIT_EMAIL` (nixbump), and `WATCHTOWER_URL`, `WATCHTOWER_TOKEN` and
+  `DEPLOY_HEALTHZ_URL` (deploy).
 - The `release` environment (deployments only from `master` and `v*` tags) holds
-  `HLCTRL_SIGNING_KEY`, `WATCHTOWER_TOKEN` and `APP_PRIVATE_KEY`; an environment secret wins
-  over a repository secret of the same name. Every job that mints an App token or uses a
+  `HLCTRL_SIGNING_KEY`, `WATCHTOWER_TOKEN` and `APP_PRIVATE_KEY`, which exist only there, not
+  as repository secrets. Every job that mints an App token or uses a
   release secret runs in it (`release.yml` `binaries`, `nixbump`, `deploy`, `roll`;
-  `claude-review.yml`). `APP_PRIVATE_KEY` exists only there, no longer as a repository secret.
+  `dependabot-arm.yml`).
 - Variables: `APP_ID`; optionally `NIX_CONFIG_REPO` (nixbump) and `DEPLOY_CONTAINER`
   (deploy).
 
@@ -852,7 +852,7 @@ host, a path, a URL, an address) is therefore a secret even when it is not a cre
   layers:
   - *In the workflows.* Every job a PR event can reach on a self-hosted runner carries the
     job-level guard `github.event.pull_request.head.repo.full_name == github.repository`
-    (`claude-review.yml`, and the jobs of `ci-fast.yml`). `slow-trigger.yml` is the one
+    (the jobs of `ci-fast.yml`). `slow-trigger.yml` is the one
     exception: it runs master's code only, checks nothing out, and only dispatches `slow.yml`,
     which refuses a fork head unless `auto_merge.enabled_by.login` is `St0nefish` (before any
     checkout), then runs the fast tier and posts `ci-fast` for it. Arming a fork's PR is the
