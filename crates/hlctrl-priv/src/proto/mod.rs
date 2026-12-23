@@ -20,6 +20,7 @@
 //! - [`host_ops`] — the `host.*` ops.
 //! - [`storage_ops`] — `storage.identify`, the policy-free storage identity
 //!   read.
+//! - [`system_ops`] — `system.stats`, live CPU, memory and GPU use.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -36,6 +37,7 @@ pub mod role;
 pub mod sanoid_ops;
 pub mod storage_ops;
 pub mod stream;
+pub mod system_ops;
 pub mod types;
 pub mod version;
 pub mod wire;

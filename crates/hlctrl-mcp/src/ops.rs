@@ -684,6 +684,7 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Node,
         true,
     ),
+    entry("homelab_node_stats", &["node.stats"], Node, true),
     entry(
         "homelab_docker_image_prune",
         &["docker.image_prune"],
@@ -961,6 +962,7 @@ const READ_OPS: &[&str] = &[
     "dataset.diff",
     "node.dataset_for_path",
     "node.list",
+    "node.stats",
     "snapshot.list",
     "sanoid.get",
     "docker.df",

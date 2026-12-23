@@ -764,7 +764,7 @@ shape see an op schema mismatch.
   `zfs.destroy_keys` and `zfs.rename_keys`) and `zfs.diff` and `zfs.resolve_path`; the `btrfs.*`
   mutations (with `btrfs.snapshots` and `btrfs.destroy_preflight`, which share their params) and
   `btrfs.usage`, `btrfs.subvolumes` and `btrfs.subvolume_show`; `proc.mount_holders`,
-  `nfsd.unlock_filesystem` and `host.ref_scan`. `Method::takes_role` is that list, as an exhaustive match; a unit
+  `nfsd.unlock_filesystem`, `host.ref_scan` and `system.stats`. `Method::takes_role` is that list, as an exhaustive match; a unit
   test checks it against the params schemas. Every other op takes no role. An op that checks a
   path against the path policy judges it as its role: an admin's read or
   mutation needs no `fs.allow_paths` entry, a tenant's does (the closed fallthrough), and
@@ -850,6 +850,8 @@ shape see an op schema mismatch.
     only for a project (or a network labelled with a project) of its own;
   - `zfs.rename`, `zfs.rename_keys`, `dir.rename` and `dir.remove_tree` are the admin's
     (`admin_only`), as is `host.ref_scan`;
+  - `system.stats` serves a tenant the totals and leaves out the process list, which names
+    what other projects run;
   - the ZFS mutations (§11.6): the properties a caller may name, the `sharenfs` grammar, and
     whether a snapshot that is not `pre-*` may be rolled back to or destroyed.
   The path guard's symlink and hardlink rules, the setuid rules (§7.2) and the rest of the
@@ -1208,6 +1210,7 @@ Gaps the method ban cannot see are closed separately:
 | `btrfs` | `/usr/bin/btrfs`, `/bin/btrfs`, `/usr/sbin/btrfs` | `/run/current-system/sw/bin/btrfs` |
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
 | `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
+| `nvidia-smi` | `/usr/bin/nvidia-smi` | `/run/current-system/sw/bin/nvidia-smi` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
 
@@ -1235,7 +1238,8 @@ Gaps the method ban cannot see are closed separately:
   - No usable candidate means the program is unavailable: an op that needs it fails
     `unavailable` with `data.feature` (`zfs` for `zfs` and `zpool`, `btrfs`, `docker`) and
     `data.program`. `meta.hello` reports `zfs` when both `zfs` and `zpool` resolved,
-    `btrfs` and `docker` likewise; `nfsd_unlock` is not a program.
+    `btrfs` and `docker` likewise; `nfsd_unlock` is not a program. `nvidia-smi` is no
+    `meta.hello` feature: without it `system.stats` answers with no NVIDIA figures.
 
 - **Child environment.** Cleared, then exactly: `PATH` (on `debian`,
   `/usr/sbin:/usr/bin:/sbin:/bin`; on `nixos`, `/run/current-system/sw/bin`),
@@ -3738,6 +3742,15 @@ a request names which, never a path.
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `host.ref_scan` | `needles: [{path: AbsPath} \| {ipv4: "a.b.c.d[/n]"}]` (1 to 16, no duplicate; a path of at least two components); `scopes: [systemd_units \| unit_exec_targets \| systemd_network \| cron \| local_bin \| sanoid \| ssh_authorized_keys]` (no duplicate); `role` | `{matches: [{scope, path, line, text, needles: [index], managed?: nix}], truncated, skipped: [{scope, path, why}], skipped_truncated, symlinks_outside, files_read, redactions, scrub_incomplete}` | - | - | `PrivClient::host_ref_scan` (`crates/hlctrl-core/src/priv_client.rs`); no tool | native: `openat2` beneath the host's `/`, `getdents64`, `readlinkat` | Read. The admin's: a tenant is `denied` (`admin_only`). Places: `systemd_units` `/etc/systemd/system` and `/usr/local/lib/systemd/system` (three levels: units, drop-ins, `.wants`); `unit_exec_targets` the absolute first word of each `Exec*=` and `EnvironmentFile=` line of those units (systemd's `-@:+!` prefixes removed; at most 500; read once, no recursion); `systemd_network` `/etc/systemd/network` (two levels); `cron` `/etc/crontab`, `/etc/cron.d`, `/var/spool/cron/crontabs`; `local_bin` `/usr/local/bin`, `/usr/local/sbin` (one level); `sanoid` the policy's `sanoid.conf` (`skipped`, `no_sanoid`, without a `sanoid` section); `ssh_authorized_keys` `/etc/ssh/authorized_keys.d`. No symlink on the way to a place is followed. Inside one, a symlink is followed once, only when its target lies beneath the same place or in `/nix/store` (a match there is `managed: nix`); one elsewhere (an enablement link into `/lib`) is counted in `symlinks_outside`. A file the floor or the path policy keeps from an admin's read (the helper's own files and credentials among them) is skipped (`refused`) unread. Regular files only, at most 256 KiB each (`too_large`), 2000 files and 16 MiB a call (`budget`); a file holding a NUL is `binary`. Matching is a literal byte search, never a pattern: a path matches where the byte after it is `/`, a quote, whitespace, `:` or the line's end and the byte before it does not continue a path (`/a/media` does not match `/a/media-tools`); an address where no digit or `.` surrounds it. Only matched lines leave: cut at 256 bytes and scrubbed with the node-wide set (§8.2); at most 500 matches, 200 skipped entries |
+
+### 11.14 `system.*`
+
+Live use of the node's CPU, memory and GPUs. The helper reads fixed paths under `/proc` and
+`/sys`; no value of the request reaches a path or an argv.
+
+| op | params | result | locks | stream | ctrl caller | argv | safety |
+|---|---|---|---|---|---|---|---|
+| `system.stats` | `window_seconds: 1..=30`; `top: 0..=50`; `role` | `{window_ms, samples, cpu, memory, gpus, processes?: {by_memory, by_gpu_memory}, processes_withheld, unavailable: [{what, reason}]}` (`proto::system_ops`; fields under `homelab_node_stats` in `docs/TOOLS.md`) | - | - | `homelab_node_stats` and `hlctrl node-stats` | native reads of `/proc` and `/sys`; on a node with an NVIDIA GPU `$NVIDIA_SMI --query-gpu=pci.bus_id,name,memory.total,memory.used,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.sm,clocks.mem --format=csv,noheader,nounits` and, for an admin's process list, `$NVIDIA_SMI --query-compute-apps=gpu_bus_id,pid,used_gpu_memory --format=csv,noheader,nounits`; for the process list's container names `$DOCKER ps --no-trunc --format <PS_FORMAT>` | Read. The process list is the admin's: a tenant's answer has `processes: null` and `processes_withheld: true`, and no process is looked at. Command lines are never read. `/proc` and sysfs are sampled every 250 ms and `nvidia-smi` about once a second, each run limited to 10 s. Only an unreadable or unparsable `/proc/stat` or `/proc/meminfo` fails the call; any other source that cannot be read gives `null` figures and a row in `unavailable` |
 
 ## 12. Controller integration
 

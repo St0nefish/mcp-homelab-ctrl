@@ -4257,6 +4257,28 @@ impl HomelabServer {
         node_ops::docker_df(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &auth.0).await
     }
 
+    /// `system.stats` on the authorized node, asked in the caller's role: the
+    /// helper withholds the process list from a tenant.
+    pub(crate) async fn node_stats_on(
+        &self,
+        auth: &Authorized<Node>,
+        window_seconds: Option<u32>,
+        top: Option<u32>,
+    ) -> Result<hlctrl_core::priv_client::proto::system_ops::SystemStatsResult, HlError> {
+        auth.require("node.stats")?;
+        let inv = self.load_inventory().await?;
+        node_ops::node_stats(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            window_seconds,
+            top,
+            auth.caller(),
+        )
+        .await
+    }
+
     pub(crate) async fn docker_image_prune_on(
         &self,
         auth: &Authorized<Node>,

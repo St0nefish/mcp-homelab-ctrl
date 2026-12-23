@@ -20,6 +20,7 @@ mod dataset_destroy;
 mod explore_cmds;
 mod lifecycle_cmds;
 mod node_cmds;
+mod node_stats;
 mod privileges;
 
 /// Who every command runs for: the `hlctrl` CLI is the owner at a terminal,
@@ -2917,6 +2918,13 @@ fn format_remove_preflight(out: &mut String, v: &serde_json::Value) {
 fn format_table_value_raw(v: &serde_json::Value) -> String {
     use std::fmt::Write as FmtWrite;
     let mut out = String::new();
+
+    // A node's load (`hlctrl node-stats`): the only result with both `cpu`
+    // and `gpus`.
+    if v.get("cpu").is_some() && v.get("gpus").is_some() {
+        node_stats::format(&mut out, v);
+        return out;
+    }
 
     // A compose baseline (`hlctrl compose-baseline`): keyed `project_items`
     // beside a `services` map, which no other result carries.

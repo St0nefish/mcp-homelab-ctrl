@@ -1,5 +1,6 @@
 //! Node-scoped helper ops that name no service and no dataset: the docker
 //! image surface (`docker.image_ls`, `docker.df`, `docker.image_prune`),
+//! the node's load (`system.stats`),
 //! `docker.exec` into an already-resolved container, `compose.oneshot` in a
 //! service of an already-resolved compose project, `compose.job_start` in one
 //! of them (a detached run whose container is left behind), and `lock.status`.
@@ -15,7 +16,7 @@
 
 use crate::caller::CallerRole;
 use hlctrl_priv::proto::role::Role;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hlctrl_priv::proto::Method;
 use hlctrl_priv::proto::docker_ops::{
@@ -32,6 +33,9 @@ use hlctrl_priv::proto::ops::{
 };
 use hlctrl_priv::proto::role::VolumeName;
 use hlctrl_priv::proto::stream::Sha256Hex;
+use hlctrl_priv::proto::system_ops::{
+    OutOfRange, SystemStats, SystemStatsParams, SystemStatsResult, TopCount, WindowSeconds,
+};
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Dataset;
 use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -224,6 +228,60 @@ pub async fn docker_df(
 ) -> Result<DfResult> {
     node_client(runner, inv, user, node)?
         .call::<DockerDf>(&NoParams {})
+        .await
+}
+
+/// What `system.stats` may take beyond its window: `nvidia-smi` is given up on
+/// after 10 seconds and may run twice past it, `docker ps` after 10, and the
+/// scan of open GPU files after 3.
+const STATS_OVERHEAD: Duration = Duration::from_secs(40);
+
+/// The bound of a `system.stats` call that samples for `window`: the client's
+/// own bound, extended by the window and [`STATS_OVERHEAD`].
+fn stats_timeout(client: Option<Duration>, window: WindowSeconds) -> Option<Duration> {
+    client.map(|t| t + Duration::from_secs(window.get().into()) + STATS_OVERHEAD)
+}
+
+/// A node's CPU, memory and GPU use (`system.stats`), sampled for `window`
+/// seconds, with the `top` processes by memory and by GPU memory. An omitted
+/// number is the helper protocol's default. The helper leaves the process
+/// list out for a tenant.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a number outside its range, before anything
+/// is sent; otherwise as [`docker_image_ls`].
+pub async fn node_stats(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    window: Option<u32>,
+    top: Option<u32>,
+    caller: CallerRole,
+) -> Result<SystemStatsResult> {
+    let invalid = |e: OutOfRange| HlError::InvalidInput {
+        message: e.to_string(),
+    };
+    let window_seconds = window
+        .map(WindowSeconds::new)
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or_default();
+    let top = top
+        .map(TopCount::new)
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or_default();
+    let client = node_client(runner, inv, user, node)?;
+    let timeout = stats_timeout(client.call_timeout(), window_seconds);
+    client
+        .with_call_timeout(timeout)
+        .call::<SystemStats>(&SystemStatsParams {
+            role: caller.role_outside_projects(),
+            window_seconds,
+            top,
+        })
         .await
 }
 
@@ -2861,6 +2919,76 @@ mod tests {
         assert_eq!(rows[0].tag, "1.27");
         let df = docker_df(&h, &inv(), "hlctrl", "box4").await.unwrap();
         assert_eq!(df.images.reclaimable, "500MB");
+    }
+
+    #[tokio::test]
+    async fn node_stats_sends_the_window_the_list_length_and_the_role() {
+        let h = FakeHelper::new();
+        h.on::<SystemStats, _>(|_| Ok(SystemStatsResult::default()));
+        let (h, inv) = (&h, &inv());
+        let ask = |window, top, caller| async move {
+            node_stats(h, inv, "hlctrl", "box4", window, top, caller)
+                .await
+                .unwrap()
+        };
+        ask(None, None, CallerRole::Admin).await;
+        ask(Some(30), Some(0), CallerRole::Tenant(Default::default())).await;
+        let calls = h.calls_of(Method::SystemStats);
+        assert_eq!(
+            calls[0].params,
+            serde_json::json!({
+                "role": "admin",
+                "window_seconds": WindowSeconds::default().get(),
+                "top": TopCount::default().get(),
+            })
+        );
+        assert_eq!(calls[1].params["window_seconds"], 30);
+        assert_eq!(calls[1].params["top"], 0);
+        assert!(
+            calls[1].params["role"].get("tenant").is_some(),
+            "{:?}",
+            calls[1].params
+        );
+    }
+
+    #[tokio::test]
+    async fn node_stats_refuses_bad_numbers_and_nodes_and_calls_nothing() {
+        let h = FakeHelper::new();
+        for (window, top) in [(Some(0), None), (Some(31), None), (None, Some(51))] {
+            let e = node_stats(&h, &inv(), "hlctrl", "box4", window, top, CallerRole::Admin)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+        }
+        for node in ["nope", "off", "box4*"] {
+            let e = node_stats(&h, &inv(), "hlctrl", node, None, None, CallerRole::Admin)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, HlError::UnknownNode { .. }), "{node}: {e:?}");
+        }
+        assert!(h.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_stats_of_a_helper_without_the_op_is_unsupported() {
+        let h = FakeHelper::new();
+        let e = node_stats(&h, &inv(), "hlctrl", "box4", None, None, CallerRole::Admin)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, HlError::UnsupportedOperation { op, .. } if op == "system.stats"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn the_stats_call_may_outlast_its_window() {
+        let window = WindowSeconds::new(30).unwrap();
+        assert_eq!(
+            stats_timeout(Some(Duration::from_secs(60)), window),
+            Some(Duration::from_secs(130))
+        );
+        assert_eq!(stats_timeout(None, window), None);
     }
 
     #[tokio::test]

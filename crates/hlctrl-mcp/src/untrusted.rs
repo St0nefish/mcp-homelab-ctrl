@@ -266,6 +266,19 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_docker_usage",
         &["/images/*/repository", "/images/*/tag"],
     ),
+    // Process and container names, a GPU's name as its driver gives it, and
+    // reasons that quote a command or the kernel.
+    (
+        "homelab_node_stats",
+        &[
+            "/gpus/*/name",
+            "/processes/by_memory/*/name",
+            "/processes/by_memory/*/container",
+            "/processes/by_gpu_memory/*/name",
+            "/processes/by_gpu_memory/*/container",
+            "/unavailable/*/reason",
+        ],
+    ),
     ("homelab_docker_image_prune", &[]),
     (
         "homelab_docker_volumes",
@@ -1117,6 +1130,32 @@ mod tests {
             "homelab_docker_usage",
             &[json!({"node": "n1", "images": [row]}), df],
         );
+
+        {
+            use hlctrl_priv::proto::system_ops::{
+                GpuStats, GpuVendor, ProcessRow, ProcessStats, SystemStatsResult, Unavailable,
+            };
+            let row = ProcessRow {
+                name: s("llama-server"),
+                container: Some(s("llm-1")),
+                ..Default::default()
+            };
+            let mut gpu = GpuStats::new(s("0000:03:00.0"), GpuVendor::Amd);
+            gpu.name = Some(s("card"));
+            let stats = SystemStatsResult {
+                gpus: vec![gpu],
+                processes: Some(ProcessStats {
+                    by_memory: vec![row.clone()],
+                    by_gpu_memory: vec![row],
+                }),
+                unavailable: vec![Unavailable {
+                    what: s("nvidia"),
+                    reason: s("exit 9"),
+                }],
+                ..Default::default()
+            };
+            assert_paths_resolve("homelab_node_stats", &serde_json::to_value(stats).unwrap());
+        }
 
         let zfs = NodeVolumes {
             node: s("n1"),

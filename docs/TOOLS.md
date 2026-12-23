@@ -54,7 +54,7 @@ which capability is `docs/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_node_stats`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -7669,6 +7669,66 @@ serves only that view.
 - **CLI:** `hlctrl docker-image-ls <node>` and `hlctrl docker-df <node>`, one
   command per op.
 
+### `homelab_node_stats`
+
+What a node's CPU, memory and GPUs are doing, sampled over a short window (op
+`system.stats`), and which processes hold the memory. Read-only, tier: base;
+nothing is asked of the operator. The admin gets the whole answer. A tenant
+needs a grant rule on the node for `node.stats` and gets the totals without the
+process list.
+
+- **Args:** `node` (required; an enabled inventory node, else `unknown_node`),
+  `window_seconds?` (how long to sample, 1 to 30, default 1), `top?` (how many
+  processes each list holds, 0 to 50, default 10; 0 looks at no process). A
+  value out of range is refused.
+- **Returns:** `{ "node", "window_ms", "samples", "cpu", "memory", "gpus",
+  "processes", "processes_withheld", "unavailable" }`. A value that could not
+  be read is `null`, never 0. Memory figures are bytes. A figure sampled over
+  the window is `{ "last", "avg", "peak" }`.
+  - `window_ms` is how long was sampled; `samples` how many times CPU, memory
+    and AMD GPUs were read.
+  - `cpu`: `{ "threads", "busy_percent", "iowait_percent",
+    "per_thread_percent", "load", "temperature_c" }`. `busy_percent` and
+    `iowait_percent` are sampled percentages; busy is time neither idle nor
+    waiting for I/O. `per_thread_percent` is the busy average of each online
+    logical CPU, in number order (an offline one has no entry); `load` the 1, 5 and 15 minute load averages.
+  - `memory`: `{ "total", "used", "available", "free", "cached", "shmem",
+    "mlocked", "swap_total", "swap_used", "zfs_arc" }`. `used` (`total` minus
+    `available`) and `swap_used` are sampled; the rest is the newest reading.
+    `available` does not count the reclaimable part of the ZFS ARC, which
+    `zfs_arc` reports as `{ "size", "min", "max" }` (`null` without ZFS).
+  - `gpus`: the AMD, NVIDIA and Intel GPUs, by PCI address:
+    `{ "id", "vendor" (amd | nvidia | intel), "name", "device_id",
+    "vram_total", "vram_used", "gtt_total", "gtt_used", "busy_percent",
+    "memory_busy_percent", "power_watts", "temperature_c",
+    "memory_temperature_c", "core_clock_mhz", "memory_clock_mhz" }`.
+    `vram_used`, `gtt_used`, `busy_percent` and `memory_busy_percent` are
+    sampled. `gtt_*` (system memory the GPU maps) is AMD only.
+    `memory_busy_percent` is the memory controller's load, not how full the
+    memory is. NVIDIA figures come from `nvidia-smi`; an Intel GPU is
+    identified but carries no figures.
+  - `processes`: `{ "by_memory", "by_gpu_memory" }`, largest first, read at the
+    end of the window; `by_gpu_memory` holds only processes with GPU memory.
+    Processes sharing a GPU context each show all of it, so rows do not add up.
+    A row is `{ "pid", "name", "container", "rss", "rss_anon", "rss_file",
+    "rss_shmem", "locked", "swap", "gpus": [{ "gpu", "vram", "gtt" }] }`.
+    `name` is the kernel's short name; the command line is never read.
+    `container` is `null` for a host process or one docker does not list;
+    `gtt` is AMD only. NVIDIA process memory covers compute processes. `null`
+    for a tenant, and when `top` is 0.
+  - `processes_withheld`: true for a tenant, whose answer never holds process
+    rows.
+  - `unavailable`: `[{ "what", "reason" }]`, what could not be read
+    (`sysfs`, `gpus`, `nvidia`, `processes`, `process_gpu_memory`,
+    `containers`). Each costs only its own figures.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
+  `unreachable`, `forbidden_by_grant`, `denied`, `helper`.
+- **`untrusted`:** the GPU, process and container names, and each
+  `unavailable` reason.
+- Grantable, on a `node` rule; op key `node.stats`, a member of `@read`.
+- **CLI.** `hlctrl node-stats NODE [--window-seconds N] [--top N]` (`--window` is
+  the same flag), the admin's: a table, or the same fields with `-o json`.
+
 ### `homelab_docker_image_prune`
 
 Remove unused images on a node (`docker image prune -f`). **IRREVERSIBLE**: a
@@ -9780,7 +9840,7 @@ changelog entry*).
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status`, `lock.status` and `job.read`: `server.yaml` in the state clone can
+  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `node.stats`, `helper.status`, `lock.status` and `job.read`: `server.yaml` in the state clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -10938,7 +10998,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   as a listing's are.
   Stated limits of a deny:
   - The ops whose only target is the node (`logs.host_read`, `docker.df`,
-    `docker.image_ls`, `lock.status`, `helper.status`) are refused only by a
+    `docker.image_ls`, `node.stats`, `lock.status`, `helper.status`) are refused only by a
     `node` deny, not by a project, container or path deny. The global ops
     (the changelog ops, `issue.infra_search`) are refused by no deny: a deny
     cannot name the global scope, so withhold them by not granting them (list
@@ -11353,6 +11413,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
 | `homelab_docker_volumes` | `docker.volume_ls` | node | no (operator only) |
 | `homelab_docker_volume_remove` | `docker.volume_remove` and its preflight (`docker.volume_remove_preflight`) | node | no (operator only) |
+| `homelab_node_stats` | `node.stats` | node | yes |
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |

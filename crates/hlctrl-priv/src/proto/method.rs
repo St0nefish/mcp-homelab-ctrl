@@ -152,6 +152,8 @@ methods! {
     HostRefScan => "host.ref_scan",
     // Storage identity: how a path is stored, read without policy.
     StorageIdentify => "storage.identify",
+    // Live CPU, memory and GPU use.
+    SystemStats => "system.stats",
 }
 
 impl Method {
@@ -215,6 +217,7 @@ impl Method {
             | Method::ComposeDrift
             | Method::HostRefScan
             | Method::StorageIdentify
+            | Method::SystemStats
             | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -355,6 +358,7 @@ impl Method {
             | Method::ComposeDrift
             | Method::SecretDirEnsure
             | Method::HostRefScan
+            | Method::SystemStats
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet
@@ -445,6 +449,7 @@ mod tests {
             Method::DockerContainerDetail,
             Method::ComposeConfig,
             Method::StorageIdentify,
+            Method::SystemStats,
         ] {
             assert!(!m.is_mutating(), "{m} is read-only");
         }

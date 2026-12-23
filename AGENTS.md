@@ -184,7 +184,7 @@ An image-based safety check is never the answer to a security finding. Contain t
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
   `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
-  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`, `compose-baseline-set|add|remove`); each tool's *CLI* paragraph
+  infra-issue commands, `storage`, `node-stats`, `usage`, `changelog`, `compose-baseline`, `compose-baseline-set|add|remove`); each tool's *CLI* paragraph
   in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
