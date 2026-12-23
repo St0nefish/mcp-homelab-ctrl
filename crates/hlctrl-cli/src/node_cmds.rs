@@ -2,7 +2,7 @@
 //! directory, a ZFS dataset, docker's images or the helper's locks:
 //! `file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `dataset-create`,
 //! `dataset-set`, `dataset-inherit`, `dataset-share`, `dataset-rollback`,
-//! `snapshot-destroy`, `inspect`, `docker-image-ls`, `docker-df`,
+//! `snapshot-destroy`, `inspect`, `docker-image-ls`, `docker-df`, `node-stats`,
 //! `docker-image-prune`, `lock-status`, and the Gitea-backed
 //! `infra-issue-file` and `infra-issue-search`.
 //!
@@ -21,7 +21,7 @@
 //! `file-edit`, `file-write` and `file-attrs` run `hlctrl_core::files::change`,
 //! the implementation behind the MCP tools of the same names. Every command
 //! here that changes something (all but the `*-list`, `*-ls`, `inspect`,
-//! `docker-df`, `lock-status` and `infra-issue-*` ones) takes `--reason`, which writes
+//! `docker-df`, `node-stats`, `lock-status` and `infra-issue-*` ones) takes `--reason`, which writes
 //! the changelog entry the MCP twin writes (same area, op, node and subject),
 //! after the change succeeded; without it no entry is written
 //! (`changelog: {"logged": false, "reason": "no reason"}`), and a changelog
@@ -1506,6 +1506,24 @@ pub enum RuntimeCmd {
     DockerDf {
         /// The inventory node to ask.
         node: String,
+    },
+
+    /// Show a node's CPU, memory, swap and GPU use, and what holds the most
+    /// memory and VRAM (read-only).
+    ///
+    /// The MCP tool `homelab_node_stats`. A longer window shows peaks. GTT is
+    /// system memory an AMD GPU maps: what spilled out of VRAM, or where
+    /// models live on an APU. The ZFS ARC counts as used but is reclaimable.
+    #[command(name = "node-stats")]
+    NodeStats {
+        /// The inventory node to measure.
+        node: String,
+        /// How long to sample, in seconds (1 to 30; default 1).
+        #[arg(long = "window-seconds", visible_alias = "window")]
+        window: Option<u32>,
+        /// How many processes each list holds (0 to 50; default 10).
+        #[arg(long)]
+        top: Option<u32>,
     },
 
     /// Remove unused docker images on a node. IRREVERSIBLE. Images only.
@@ -3514,6 +3532,20 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             Ok(with_node(&node, &df))
         }
 
+        RuntimeCmd::NodeStats { node, window, top } => {
+            let stats = node_ops::node_stats(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &node,
+                window,
+                top,
+                crate::CLI_CALLER,
+            )
+            .await?;
+            Ok(with_node(&node, &stats))
+        }
+
         RuntimeCmd::DockerImagePrune {
             node,
             unused_older_than_hours,
@@ -5017,6 +5049,7 @@ mod tests {
             ],
             &["docker-image-ls", "box4"],
             &["docker-df", "box4"],
+            &["node-stats", "box4", "--window-seconds", "5", "--top", "3"],
             &["inspect", "myapp", "--node", "box4"],
             &[
                 "docker-exec",
@@ -6566,6 +6599,32 @@ mod tests {
         assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
         assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
         assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_stats_asks_as_the_admin_and_names_the_node() {
+        use hlctrl_core::priv_client::proto::system_ops::{SystemStats, SystemStatsResult};
+        let h = FakeHelper::new();
+        h.on::<SystemStats, _>(|_| Ok(SystemStatsResult::default()));
+        let args = ["node-stats", "box4", "--window", "5", "--top", "3"];
+        let out = run_cmd(&h, &args, &never_asked).await.unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["processes"], Value::Null);
+        assert_eq!(
+            h.calls_of(Method::SystemStats)[0].params,
+            json!({"role": "admin", "window_seconds": 5, "top": 3})
+        );
+        for bad in [["--window", "0"], ["--window", "31"], ["--top", "51"]] {
+            let e = run_cmd(&h, &["node-stats", "box4", bad[0], bad[1]], &never_asked)
+                .await
+                .unwrap_err();
+            assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        }
+        let e = run_cmd(&h, &["node-stats", "nope"], &never_asked)
+            .await
+            .unwrap_err();
+        assert!(matches!(hl(&e), HlError::UnknownNode { .. }), "{e:?}");
+        assert_eq!(h.calls_of(Method::SystemStats).len(), 1);
     }
 
     #[tokio::test]

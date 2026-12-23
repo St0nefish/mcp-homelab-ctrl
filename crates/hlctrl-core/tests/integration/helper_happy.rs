@@ -32,6 +32,7 @@ use hlctrl_core::priv_client::proto::fs_ops::{
     SecretKind, SecretList, SecretSet,
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
+use hlctrl_core::priv_client::proto::system_ops::SystemStats;
 use hlctrl_core::priv_client::proto::zfs_ops::{
     ZfsCreate, ZfsDestroyKeys, ZfsRollback, ZfsShare, ZfsSnapshot, ZfsUnshare,
 };
@@ -75,6 +76,44 @@ async fn helper_hello_reports_the_guest() {
     assert!(info.skew.is_empty(), "same build, no skew: {:?}", info.skew);
     let on_disk = guest_sha256("/etc/hlctrl/policy.yaml");
     assert_eq!(h.policy_digest, format!("sha256:{on_disk}"));
+}
+
+/// `system.stats` against the guest's own `/proc`: the memory total and CPU
+/// count are the guest's, the ARC of its pool is there, and a running
+/// container's process carries the container's name. The guest has no GPU.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_system_stats_reports_the_guest() {
+    let client = helper::client();
+    let c = GuestContainer::start("stats", "");
+    let r = call::<SystemStats>(&client, json!({"window_seconds": 2, "top": 50}))
+        .await
+        .expect("system.stats");
+    let kb: u64 = guest_root_ok("awk '/^MemTotal:/ {print $2}' /proc/meminfo")
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(r.memory.total, kb * 1024);
+    let cpus: u32 = guest_root_ok("nproc --all").trim().parse().unwrap();
+    assert_eq!(r.cpu.threads, cpus);
+    assert!(r.window_ms >= 2000 && r.samples >= 2, "{r:?}");
+    assert!(r.memory.used.peak >= r.memory.used.avg, "{r:?}");
+    assert!(r.memory.zfs_arc.is_some_and(|a| a.size > 0), "{r:?}");
+    assert!(!r.processes_withheld);
+    let p = r.processes.expect("the admin's process list");
+    assert!(!p.by_memory.is_empty());
+    let pid: u32 = guest_root_ok(&format!(
+        "docker inspect --format '{{{{.State.Pid}}}}' {}",
+        c.0
+    ))
+    .trim()
+    .parse()
+    .unwrap();
+    // A small process may fall outside the list on a busy guest.
+    if let Some(row) = p.by_memory.iter().find(|row| row.pid == pid) {
+        assert_eq!(row.container.as_deref(), Some(c.0.as_str()));
+    }
 }
 
 /// A new file takes its parent's ids and the parent's mode without x

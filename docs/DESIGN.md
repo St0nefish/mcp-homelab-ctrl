@@ -770,6 +770,7 @@ Gated only by base server auth (§6.1). No approval prompt.
   value's length. Never content, a hash or a fingerprint.
 - `homelab_docker_usage` — a node's docker images or docker disk usage.
 - `homelab_docker_volumes` — a node's docker volumes with their compose labels, referencing containers and `orphan` (operator only).
+- `homelab_node_stats` — a node's CPU, memory and GPU use over a short window; the process list is the admin's.
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
 - `homelab_job_status` — a project's jobs (`job.read`): each detached one-off

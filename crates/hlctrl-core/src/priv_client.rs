@@ -977,6 +977,11 @@ impl PrivClient {
         self
     }
 
+    /// The bound of each call; `None` when calls are not bounded.
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.call_timeout
+    }
+
     /// The least time between two re-fetches of the cached hello prompted by
     /// a refused call or a hello without digests (default
     /// [`HELLO_REFRESH_INTERVAL`]; see [`HelloCell`]).

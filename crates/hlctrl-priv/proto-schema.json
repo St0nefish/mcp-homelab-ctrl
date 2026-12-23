@@ -28368,6 +28368,917 @@
         "type": "object"
       }
     },
+    "system.stats": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allowance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "entries": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "fields": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "annotations": {
+                                      "type": "boolean"
+                                    },
+                                    "bind_classes": {
+                                      "items": {
+                                        "enum": [
+                                          "docker_state",
+                                          "gpu",
+                                          "host_logs",
+                                          "host_metrics"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "binds": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "mode": {
+                                            "enum": [
+                                              "ro",
+                                              "rw"
+                                            ],
+                                            "type": "string"
+                                          },
+                                          "source": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "mode",
+                                          "source"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "cap_add": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "device_cgroup_rules": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "devices": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "gpu": {
+                                      "type": "boolean"
+                                    },
+                                    "group_add": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "host_namespaces": {
+                                      "items": {
+                                        "enum": [
+                                          "cgroup",
+                                          "ipc",
+                                          "pid",
+                                          "userns",
+                                          "uts"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "host_network": {
+                                      "type": "boolean"
+                                    },
+                                    "log_drivers": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "network_drivers": {
+                                      "items": {
+                                        "enum": [
+                                          "ipvlan",
+                                          "macvlan"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "networks": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "oom": {
+                                      "type": "boolean"
+                                    },
+                                    "privileged": {
+                                      "type": "boolean"
+                                    },
+                                    "secret_mounts": {
+                                      "type": "boolean"
+                                    },
+                                    "security_opt": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "volume_drivers": {
+                                      "items": {
+                                        "enum": [
+                                          "cifs",
+                                          "nfs"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "volumes": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "mode": {
+                                            "enum": [
+                                              "ro",
+                                              "rw"
+                                            ],
+                                            "type": "string"
+                                          },
+                                          "name": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "mode",
+                                          "name"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    }
+                                  },
+                                  "type": "object"
+                                },
+                                "services": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "projects": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "projects"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "top": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_seconds": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role",
+          "top",
+          "window_seconds"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "cpu": {
+            "properties": {
+              "busy_percent": {
+                "properties": {
+                  "avg": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "last": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "peak": {
+                    "format": "double",
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "avg",
+                  "last",
+                  "peak"
+                ],
+                "type": "object"
+              },
+              "iowait_percent": {
+                "properties": {
+                  "avg": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "last": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "peak": {
+                    "format": "double",
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "avg",
+                  "last",
+                  "peak"
+                ],
+                "type": "object"
+              },
+              "load": {
+                "default": null,
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "per_thread_percent": {
+                "items": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "type": "array"
+              },
+              "temperature_c": {
+                "default": null,
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "threads": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "busy_percent",
+              "iowait_percent",
+              "per_thread_percent",
+              "threads"
+            ],
+            "type": "object"
+          },
+          "gpus": {
+            "items": {
+              "properties": {
+                "busy_percent": {
+                  "default": null,
+                  "properties": {
+                    "avg": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "last": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "peak": {
+                      "format": "double",
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "avg",
+                    "last",
+                    "peak"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "core_clock_mhz": {
+                  "default": null,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "device_id": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "gtt_total": {
+                  "default": null,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "gtt_used": {
+                  "default": null,
+                  "properties": {
+                    "avg": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "last": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peak": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "avg",
+                    "last",
+                    "peak"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "memory_busy_percent": {
+                  "default": null,
+                  "properties": {
+                    "avg": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "last": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "peak": {
+                      "format": "double",
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "avg",
+                    "last",
+                    "peak"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "memory_clock_mhz": {
+                  "default": null,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "memory_temperature_c": {
+                  "default": null,
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "power_watts": {
+                  "default": null,
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "temperature_c": {
+                  "default": null,
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "vendor": {
+                  "enum": [
+                    "amd",
+                    "intel",
+                    "nvidia"
+                  ],
+                  "type": "string"
+                },
+                "vram_total": {
+                  "default": null,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "vram_used": {
+                  "default": null,
+                  "properties": {
+                    "avg": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "last": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "peak": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "avg",
+                    "last",
+                    "peak"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "vendor"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "memory": {
+            "properties": {
+              "available": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cached": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "free": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mlocked": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "shmem": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "swap_total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "swap_used": {
+                "properties": {
+                  "avg": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "last": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "peak": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "avg",
+                  "last",
+                  "peak"
+                ],
+                "type": "object"
+              },
+              "total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "used": {
+                "properties": {
+                  "avg": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "last": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "peak": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "avg",
+                  "last",
+                  "peak"
+                ],
+                "type": "object"
+              },
+              "zfs_arc": {
+                "default": null,
+                "properties": {
+                  "max": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "size": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max",
+                  "min",
+                  "size"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "available",
+              "cached",
+              "free",
+              "mlocked",
+              "shmem",
+              "swap_total",
+              "swap_used",
+              "total",
+              "used"
+            ],
+            "type": "object"
+          },
+          "processes": {
+            "default": null,
+            "properties": {
+              "by_gpu_memory": {
+                "items": {
+                  "properties": {
+                    "container": {
+                      "default": null,
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "gpus": {
+                      "items": {
+                        "properties": {
+                          "gpu": {
+                            "type": "string"
+                          },
+                          "gtt": {
+                            "default": null,
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "vram": {
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "gpu",
+                          "vram"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "locked": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_anon": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_file": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_shmem": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "swap": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "gpus",
+                    "locked",
+                    "name",
+                    "pid",
+                    "rss",
+                    "rss_anon",
+                    "rss_file",
+                    "rss_shmem",
+                    "swap"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "by_memory": {
+                "items": {
+                  "properties": {
+                    "container": {
+                      "default": null,
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "gpus": {
+                      "items": {
+                        "properties": {
+                          "gpu": {
+                            "type": "string"
+                          },
+                          "gtt": {
+                            "default": null,
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "vram": {
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "gpu",
+                          "vram"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "locked": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "pid": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_anon": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_file": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "rss_shmem": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "swap": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "gpus",
+                    "locked",
+                    "name",
+                    "pid",
+                    "rss",
+                    "rss_anon",
+                    "rss_file",
+                    "rss_shmem",
+                    "swap"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "by_gpu_memory",
+              "by_memory"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "processes_withheld": {
+            "type": "boolean"
+          },
+          "samples": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unavailable": {
+            "items": {
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "what": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "reason",
+                "what"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "window_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu",
+          "gpus",
+          "memory",
+          "processes_withheld",
+          "samples",
+          "unavailable",
+          "window_ms"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.create": {
       "params": {
         "additionalProperties": false,

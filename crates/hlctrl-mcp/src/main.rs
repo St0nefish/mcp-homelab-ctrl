@@ -2595,6 +2595,20 @@ struct DockerUsageParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct NodeStatsParams {
+    /// The inventory node to measure.
+    node: String,
+    /// How long to sample, 1 to 30 seconds (default 1). The call takes at
+    /// least this long; a longer window catches peaks.
+    #[serde(default)]
+    window_seconds: Option<u32>,
+    /// How many processes each list holds, 0 to 50 (default 10). 0 leaves
+    /// the lists out.
+    #[serde(default)]
+    top: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DockerImagePruneParams {
     /// The inventory node to prune.
     node: String,
@@ -6079,6 +6093,35 @@ impl HomelabServer {
                     Ok(node_body(&p.node, &df, None))
                 }
             }
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_node_stats",
+        description = "A node's CPU, memory, swap and GPU use now, in bytes and percent: VRAM \
+                       and RAM while tuning model serving (quantization, KV cache, offload), or \
+                       what loads a node. Sampled over window_seconds (1 to 30, default 1) with \
+                       last, avg and peak: use a longer window during a benchmark to catch \
+                       peaks. Each GPU has vram_total and vram_used, busy, power, temperature \
+                       and clocks; gtt_used (AMD) is system RAM the GPU maps: what spilled out \
+                       of VRAM on a discrete card, where models live on an APU. memory.zfs_arc \
+                       counts as used but is reclaimable. `processes` lists the top holders of \
+                       RAM and of GPU memory with their container; a grant gets none \
+                       (`processes_withheld`). null means not readable, never 0; `unavailable` \
+                       says why. Read-only."
+    )]
+    async fn homelab_node_stats(
+        &self,
+        Parameters(p): Parameters<NodeStatsParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "node.stats";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let stats = self.node_stats_on(&auth, p.window_seconds, p.top).await?;
+            Ok(node_body(&p.node, &stats, None))
         }
         .await;
         reply(result)
@@ -11698,6 +11741,7 @@ mod tests {
             "changelog_list",
             "changelog_show",
             "docker_df",
+            "node_stats",
             "docker_image_ls",
             "docker_image_prune",
             "docker_volume_ls",
@@ -22148,6 +22192,45 @@ nodes:
         }
 
         #[tokio::test]
+        async fn node_stats_reports_for_the_named_node_and_bounds_its_numbers() {
+            use hlctrl_priv::proto::system_ops::{SystemStats, SystemStatsResult};
+            let h = FakeHelper::new();
+            h.on::<SystemStats, _>(|_| {
+                Ok(SystemStatsResult {
+                    samples: 7,
+                    ..Default::default()
+                })
+            });
+            let (_dir, server) = zfs_server(&h);
+            let ask = |node: &str, window_seconds, top| {
+                Parameters(NodeStatsParams {
+                    node: node.into(),
+                    window_seconds,
+                    top,
+                })
+            };
+            let Json(out) = server
+                .homelab_node_stats(ask("box4", Some(5), Some(3)))
+                .await;
+            assert_eq!(out.0["node"], "box4", "{:?}", out.0);
+            assert_eq!(out.0["samples"], 7);
+            let calls = h.calls_of(Method::SystemStats);
+            assert_eq!(
+                calls[0].params,
+                json!({"role": "admin", "window_seconds": 5, "top": 3})
+            );
+            for (node, window, top, code) in [
+                ("box4", Some(31), None, "invalid_input"),
+                ("box4", None, Some(51), "invalid_input"),
+                ("nope", None, None, "unknown_node"),
+            ] {
+                let Json(out) = server.homelab_node_stats(ask(node, window, top)).await;
+                assert_eq!(out.0["error"], code, "{:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::SystemStats).len(), 1);
+        }
+
+        #[tokio::test]
         async fn docker_image_prune_modes_and_validation() {
             let h = FakeHelper::new();
             h.on::<DockerImagePrune, _>(|_| {
@@ -27192,6 +27275,41 @@ nodes:
             assert!(h.calls().is_empty(), "{:?}", h.methods());
         }
 
+        /// A grant's `homelab_node_stats` reaches the helper as a tenant, which
+        /// is what withholds the process list; another node is refused unasked.
+        #[tokio::test]
+        async fn a_grants_node_stats_is_asked_as_a_tenant() {
+            use hlctrl_priv::proto::system_ops::{SystemStats, SystemStatsResult};
+            let (_d, server, h) = server_with(vec![]);
+            h.on::<SystemStats, _>(|_| {
+                Ok(SystemStatsResult {
+                    processes_withheld: true,
+                    ..Default::default()
+                })
+            });
+            let me = grant(json!({"allow": [{"ops": ["node.stats"],
+                "target": {"type": "node", "node": "nodeA"}}]}));
+            let ask = |node: &str| {
+                Parameters(NodeStatsParams {
+                    node: node.into(),
+                    window_seconds: None,
+                    top: None,
+                })
+            };
+            let Json(out) =
+                principal::scope(me.clone(), server.homelab_node_stats(ask("nodeB"))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+            assert!(h.calls().is_empty(), "{:?}", h.methods());
+            let Json(out) = principal::scope(me, server.homelab_node_stats(ask("nodeA"))).await;
+            assert_eq!(out.0["processes_withheld"], true, "{}", out.0);
+            let calls = h.calls_of(Method::SystemStats);
+            assert!(
+                calls[0].params["role"].get("tenant").is_some(),
+                "{:?}",
+                calls[0].params
+            );
+        }
+
         /// `homelab_changelog_list` lists under `changelog.list` and shows
         /// one entry, given an `id`, under `changelog.show`: a grant listing
         /// only the first may not show. An `id` with a filter is refused
@@ -32110,6 +32228,7 @@ nodes:
                 "homelab_snapshot_list",
                 "homelab_sanoid_get",
                 "homelab_docker_usage",
+                "homelab_node_stats",
                 "homelab_helper_status",
                 "homelab_lock_status",
                 "homelab_changelog_list",
@@ -33783,6 +33902,7 @@ nodes:
                 }
                 "homelab_lock_status" => json!({"node": "nodeA"}),
                 "homelab_docker_usage" => json!({"node": "nodeA", "view": "df"}),
+                "homelab_node_stats" => json!({"node": "nodeA"}),
                 "homelab_docker_image_prune" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_status" => json!({"node": "nodeA"}),
@@ -33868,6 +33988,7 @@ nodes:
                 "homelab_snapshot_create" => server.homelab_snapshot_create(p(args)).await,
                 "homelab_snapshot_destroy" => server.homelab_snapshot_destroy(p(args)).await,
                 "homelab_docker_usage" => server.homelab_docker_usage(p(args)).await,
+                "homelab_node_stats" => server.homelab_node_stats(p(args)).await,
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
                 "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,

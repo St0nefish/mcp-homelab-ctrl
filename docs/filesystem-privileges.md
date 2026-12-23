@@ -344,6 +344,7 @@ policy; the first candidate that passes the trust check is used.
 | `curl` (`helper.update`) | `/usr/bin/curl`, `/bin/curl` | `/run/current-system/sw/bin/curl` |
 | `systemctl` (`helper.update`, `helper.update_status`) | `/usr/bin/systemctl`, `/bin/systemctl` | `/run/current-system/sw/bin/systemctl` |
 | `sanoid` (`sanoid.set`, `sanoid.remove`) | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` (the ops are refused on NixOS) |
+| `nvidia-smi` (`system.stats`) | `/usr/bin/nvidia-smi` | `/run/current-system/sw/bin/nvidia-smi` |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is
@@ -352,7 +353,8 @@ exception). `docker compose` is the docker CLI plugin; its plugin directories (t
 system directories, `$DOCKER_CONFIG/cli-plugins` and `cliPluginsExtraDirs` from root's
 `config.json`) must pass the same rules, or `docker` is unavailable. A missing program makes
 only the operations that need it fail with `unavailable` (`feature`: `zfs`, `btrfs` or
-`docker`); the rest of the helper works. `meta.hello` reports which features resolved.
+`docker`); the rest of the helper works. `meta.hello` reports which features resolved. Without
+`nvidia-smi`, `system.stats` still answers, with no NVIDIA figures.
 
 **Unverified:** the candidate lists on live nodes (they are exercised on the
 VM test guest only), and the docker compose plugin location for root on live nodes and on
@@ -657,6 +659,15 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   an `O_PATH` fd, which no read or listing accepts, takes the filesystem type from
   `fstatfs`, and runs only `btrfs subvolume show` on a btrfs directory. It never reads a
   file's content, lists a directory or runs `zfs`.
+- `system.stats` reports the node's CPU, memory and GPU use, and changes nothing. It reads
+  `/proc/{stat,meminfo,loadavg}`, the ZFS `arcstats`, and under `/sys` the hwmon sensors,
+  the GPUs on the PCI bus with amdgpu's figures and amdkfd's per-process memory; on an
+  NVIDIA node it runs `nvidia-smi`. For an admin's process list it also reads each
+  process's `status` and `cgroup`, on a node with an AMD GPU its `fd` links and `fdinfo`
+  (GPU memory), and runs `docker ps` for container names. A tenant gets the totals only,
+  and no process is looked at. The command line is never read. The kernel guards
+  `/proc/<pid>/fd` and `fdinfo` with the ptrace check, so a process may be refused even to
+  root; such processes are counted in `unavailable`.
 - The path ops also take an absolute path outside the roots, from an admin only (a
   tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
   helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |

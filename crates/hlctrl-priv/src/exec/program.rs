@@ -62,6 +62,10 @@ pub enum Program {
     /// as `/proc/self/fd/N` and the signed payload on stdin. No `meta.hello`
     /// feature: `policy.sync` reports its absence when the file is present.
     SshKeygen,
+    /// `nvidia-smi`, for `system.stats`: two fixed queries, no value from a
+    /// request. No `meta.hello` feature: a node without it reports no NVIDIA
+    /// figures.
+    NvidiaSmi,
     /// A downloaded helper release staged next to the installed binary, run
     /// by `helper.update` (`--version`, `check-policy`) after its signature
     /// verified and before it is installed. It has no candidates, so
@@ -72,7 +76,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Program; 10] = [
+    pub const ALL: [Program; 11] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
@@ -82,6 +86,7 @@ impl Program {
         Program::Systemctl,
         Program::Sanoid,
         Program::SshKeygen,
+        Program::NvidiaSmi,
         Program::StagedHelper,
     ];
 
@@ -97,12 +102,13 @@ impl Program {
             Program::Systemctl => "systemctl",
             Program::Sanoid => "sanoid",
             Program::SshKeygen => "ssh-keygen",
+            Program::NvidiaSmi => "nvidia-smi",
             Program::StagedHelper => "hlctrl-priv (staged)",
         }
     }
 
     /// The `meta.hello` feature (§4.6) and `unavailable.data.feature` this
-    /// program serves. `git`, `curl`, `systemctl`, `ssh-keygen` and the staged
+    /// program serves. `git`, `curl`, `systemctl`, `ssh-keygen`, `nvidia-smi` and the staged
     /// helper name only an `unavailable.data.feature`.
     pub const fn feature(self) -> &'static str {
         match self {
@@ -114,6 +120,7 @@ impl Program {
             Program::Systemctl => "systemctl",
             Program::Sanoid => "sanoid",
             Program::SshKeygen => "ssh-keygen",
+            Program::NvidiaSmi => "nvidia-smi",
             Program::StagedHelper => "update",
         }
     }
@@ -145,6 +152,8 @@ impl Program {
             (Program::Sanoid, Platform::Nixos) => &["/run/current-system/sw/bin/sanoid"],
             (Program::SshKeygen, Platform::Debian) => &["/usr/bin/ssh-keygen"],
             (Program::SshKeygen, Platform::Nixos) => &["/run/current-system/sw/bin/ssh-keygen"],
+            (Program::NvidiaSmi, Platform::Debian) => &["/usr/bin/nvidia-smi"],
+            (Program::NvidiaSmi, Platform::Nixos) => &["/run/current-system/sw/bin/nvidia-smi"],
             (Program::StagedHelper, _) => &[],
         }
     }
@@ -160,7 +169,8 @@ impl Program {
             Program::Systemctl => 6,
             Program::Sanoid => 7,
             Program::SshKeygen => 8,
-            Program::StagedHelper => 9,
+            Program::NvidiaSmi => 9,
+            Program::StagedHelper => 10,
         }
     }
 }
@@ -1309,13 +1319,14 @@ mod tests {
                 (Program::Curl, "/bin/sh"),
                 (Program::Systemctl, "/bin/sh"),
                 (Program::SshKeygen, "/bin/sh"),
+                (Program::NvidiaSmi, "/bin/sh"),
             ],
         )
         .features();
         assert_eq!(
             f,
             Features::default(),
-            "curl, systemctl and ssh-keygen are no feature"
+            "curl, systemctl, ssh-keygen and nvidia-smi are no feature"
         );
     }
 
