@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   arm:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     environment: release # holds the App key; master and v* only
     timeout-minutes: 5
     steps:
