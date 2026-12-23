@@ -1,21 +1,21 @@
 name: CI fast
 
-# The fast tier, on every PR open and push. Its fan-in job `ci-fast` is one of the two
-# required checks (the other, `ci-slow`, is a commit status slow.yml posts once the PR is
+# The fast tier, on every PR open and push. Its fan-in job `ci-fast` is a required
+# check (another, `ci-slow`, is a commit status slow.yml posts once the PR is
 # armed for auto-merge, and only after `ci-fast` passed on the same head).
 #
 #   changes  did the PR touch a code path? (.github/scripts/code-paths.sh)
 #   lint     always: actionlint (pinned, checksum-verified), shellcheck of the CI
-#            scripts, the Rust-version single-source check
+#            scripts, no hosted Linux runner in any workflow, the Rust-version single-source check
 #   flake    the flake's module-policy-modes check (docker), only when a code path changed
 #   checks   checks.yml fast tier (fmt, clippy, unit tests, advisories), only when
 #            a code path changed — a docs-only or version-only PR still gets `ci-fast`
 #   ci-fast  the required check; never skipped, every needed job named explicitly
 #
-# Runs the PR's own copy of this file, and the repository is public. Every job that can reach
-# a self-hosted runner carries the job-level guard `head.repo.full_name == github.repository`,
-# and the fast tier runs self-hosted only for a PR the owner opened from this repository. A
-# fork's PR runs nothing here. A fork can edit its own copy of these guards, so the real
+# Runs the PR's own copy of this file, and the repository is public. Every job runs
+# self-hosted (never on a GitHub-hosted Linux runner: `lint` checks it) and carries the
+# job-level guard `head.repo.full_name == github.repository`, so a fork's PR runs nothing
+# here. A fork can edit its own copy of these guards, so the real
 # control is the repository setting that every outside contributor's fork run needs
 # approval (`all_external_contributors`), and the owner never approves one. Once the owner
 # arms a fork's PR, slow.yml (master's copy) runs the fast and slow tiers on master's
@@ -35,7 +35,8 @@ permissions:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: self-hosted
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -57,7 +58,7 @@ jobs:
 
   lint:
     if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: self-hosted
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -87,6 +88,15 @@ jobs:
           "${tmp}/actionlint" -version
           "${tmp}/actionlint"
 
+      # Hosted Linux runners are never used: they are billed whenever the repository is private.
+      # `[^-]` lets the VM image name (base-ubuntu-...) pass; `[-]` keeps this line from matching.
+      - name: no-hosted-linux
+        run: |
+          if grep -rnE '(^|[^-])ubuntu[-]' .github/workflows; then
+            echo "::error::a workflow names a GitHub-hosted Linux runner; use self-hosted."
+            exit 1
+          fi
+
       - name: Script tests
         run: |
           for t in .github/scripts/tests/*-test.sh; do
@@ -106,7 +116,7 @@ jobs:
   flake:
     needs: [changes]
     if: needs.changes.outputs.code == 'true' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
+    runs-on: self-hosted
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -128,7 +138,6 @@ jobs:
       pull-requests: read
     uses: ./.github/workflows/checks.yml
     with:
-      runner: ${{ (github.event.pull_request.user.login == 'St0nefish' && github.event.pull_request.head.repo.full_name == github.repository) && 'self-hosted' || 'ubuntu-latest' }}
       fast: true
       slow: false
 
@@ -136,7 +145,7 @@ jobs:
     needs: [changes, lint, flake, checks]
     # A fork's PR gets no ci-fast here: slow.yml runs the fast tier and posts the status once the owner arms it.
     if: always() && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 5
     steps:
       - name: Require every job to have passed

@@ -712,11 +712,9 @@ position.
 
 GitHub repository `St0nefish/mcp-homelab-ctrl`; use the `gh` CLI for PRs, issues and CI.
 The pipeline is the owner's `pr-manual-release` pattern (the template repo
-`St0nefish/template-pr-manual-release-github`), adapted to this workspace. Jobs that need the
-LAN or the VMs run on the owner's self-hosted runners (**CI infrastructure**, below). The
-repository is public, so the LAN-free jobs of `ci-fast.yml` (`changes`, the `ci-fast` status
-job, and `lint`/`flake` for a PR that is not the owner's own) may use GitHub-hosted
-`ubuntu-latest`; the owner's own PRs run `lint` and `flake` on self-hosted.
+`St0nefish/template-pr-manual-release-github`), adapted to this workspace. Every job runs
+on the owner's self-hosted runners (**CI infrastructure**, below), never on a GitHub-hosted
+Linux runner; `ci-fast`'s `no-hosted-linux` step fails a workflow that names one.
 
 - PR open -> `ci-fast` (`.github/workflows/ci-fast.yml`): `changes` (did the PR touch a code
   path? `.github/scripts/code-paths.sh`, the one definition), `lint` (shellcheck, actionlint,
