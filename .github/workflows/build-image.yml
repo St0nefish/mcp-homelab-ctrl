@@ -49,6 +49,10 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.image.outputs.digest }}
+    env:
+      # image-build's docker/build-push-action uploads a build record: the full build trace,
+      # with the builder's network addresses. This repo's artifacts are public.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       # Keeps .github/scripts aside as the caller's (master's) copy before any merge: the
       # PR's code is built and run, but never with the registry credentials in reach.

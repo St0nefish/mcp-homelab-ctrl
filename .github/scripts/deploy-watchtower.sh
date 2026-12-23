@@ -44,6 +44,22 @@ else
 fi
 url="${WATCHTOWER_URL}?${target}&async=true"
 
+# This repo's logs are public. GitHub masks a secret only as a whole, and curl errors name
+# the host alone, so mask the hosts too.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  for u in "${WATCHTOWER_URL}" "${DEPLOY_HEALTHZ_URL}"; do
+    host="${u#*://}"
+    host="${host%%[:/]*}"
+    [ -z "${host}" ] || echo "::add-mask::${host}"
+  done
+fi
+
+# The parts of a /healthz body that are safe in a public log. The rest names the nodes and
+# the state repo's head, so never print the body itself.
+health_summary() {
+  jq -er 'objects | "status=\(.status) version=\(.version) sha=\(.sha)"' <<<"${1:-null}" 2>/dev/null || echo "no /healthz JSON"
+}
+
 # Sends the async poke. Returns 1 only on 401/403; everything else warns and returns 0.
 poke() {
   local status rc=0
@@ -97,14 +113,14 @@ while :; do
     jq -e --arg sha "${SHORT_SHA}" --arg v "${VERSION}" \
       '.sha == $sha and .version == $v' <<<"${last_body}" >/dev/null 2>&1; then
     if ! jq -e '.status == "ok"' <<<"${last_body}" >/dev/null 2>&1; then
-      echo "::warning::Deployed ${VERSION} (${SHORT_SHA}) but /healthz status is not ok (degraded): ${last_body}"
+      echo "::warning::Deployed ${VERSION} (${SHORT_SHA}) but /healthz status is not ok (degraded): $(health_summary "${last_body}"). See /healthz for the failing check."
     fi
-    echo "Deployed after ${elapsed}s: ${last_body}"
+    echo "Deployed after ${elapsed}s: $(health_summary "${last_body}")"
     exit 0
   fi
 
   if ((elapsed + poll_s > deadline_s)); then
-    echo "::error::${DEPLOY_HEALTHZ_URL} did not report sha ${SHORT_SHA} / version ${VERSION} within ${deadline_s}s. Last answer: HTTP ${last_status}, body: ${last_body}"
+    echo "::error::${DEPLOY_HEALTHZ_URL} did not report sha ${SHORT_SHA} / version ${VERSION} within ${deadline_s}s. Last answer: HTTP ${last_status}, $(health_summary "${last_body}")"
     exit 1
   fi
   if [ "${repoked}" = false ] && ((elapsed >= repoke_s)); then
@@ -112,6 +128,6 @@ while :; do
     echo "Not rolled out after ${elapsed}s; poking Watchtower again."
     poke || exit 1
   fi
-  echo "Not rolled out yet (HTTP ${last_status}: ${last_body}); next check in ${poll_s}s."
+  echo "Not rolled out yet (HTTP ${last_status}, $(health_summary "${last_body}")); next check in ${poll_s}s."
   sleep "${poll_s}"
 done
