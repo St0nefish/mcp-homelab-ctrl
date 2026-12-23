@@ -4058,7 +4058,7 @@ rename) and also checks the SHA-256 of the release's `.sha256` file.
   `hlctrl-priv --version` before the suites run, so only a binary that passed them is signed.
   A NixOS node picks a release up by moving its flake input to the released tag. The
   optional `nixbump` job opens that bump as a PR on the flake repo named by the repository
-  variable `NIX_CONFIG_REPO` (with `NIX_CONFIG_PAT`); it runs after the binaries are
+  variable `NIX_CONFIG_REPO`, with a CI App token; it runs after the binaries are
   published and nothing waits for it. The `deploy` job then redeploys the controller
   through Watchtower; the new server updates each opted-in node's helper at startup (§11.2).
 
