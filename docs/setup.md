@@ -25,7 +25,7 @@ The controller serves three kinds of caller. Each step below says which one it s
   Stage 5.
 - **Trusted automation**: an OAuth client (client credentials) whose approval happens
   upstream, such as a devbox manager that mints grants once a human approved the devbox (the
-  `dbm` of agent-sandbox, a sibling project that
+  `dbm` of agent-devbox, a sibling project that
   runs agents in sandboxed containers, is one). `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
   would have asked is audited `approved_upstream`. Set up in Stage 5.
 
@@ -91,7 +91,7 @@ Ask the operator these and record the answers. Defaults are the simplest working
 | 3 | Node OS: Ubuntu/Debian, or NixOS? | Ubuntu, manual install | Stage 2 |
 | 4 | Node filesystem: plain directories, ZFS or btrfs? | Plain directories (`filesystem: directory`) | Plain directories mean no pre-write snapshot safety net |
 | 5 | Where does the server container run, and what hostname and TLS front end does it get? | Any Docker host behind a reverse proxy | Stage 3 |
-| 6 | Will sandboxed agents (tenants) and agent-sandbox's `dbm` (trusted automation) use it? | No | Stage 5 |
+| 6 | Will sandboxed agents (tenants) and agent-devbox's `dbm` (trusted automation) use it? | No | Stage 5 |
 
 ## Stage 0: what you need, and what you do not
 
@@ -463,7 +463,7 @@ no tool, a retired tool name (the error names the tool that replaced it) or `hom
 asked for its calls, every call that would have asked runs, and each writes an audit row
 `approved_upstream` naming the client; new compose items it ran with join the project's
 baseline as approved. A `none` client lists no `homelab_approve` and no tool flagged.
-agent-sandbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
+agent-devbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
 `clients.<client_id>` and `static_token`: `gate.default: none` refuses the whole file (it
 would run every unnamed client's calls unasked), a grant never has it, and the self-declared
 `clientInfo.name` never selects it. `static_token: none` exists, but the static token reaches
@@ -1367,7 +1367,7 @@ A sandboxed agent runs in a container that holds no credentials. It reaches this
 through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the `/mcp/grant` route;
 the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness` endpoint and posts to
 `/mcp/grant/sandbox-agent/log` ([`TOOLS.md`](TOOLS.md), Routes and principals). The sibling
-agent-sandbox project (sandboxed agent containers
+agent-devbox project (sandboxed agent containers
 and the `dbm` devbox manager that mints their grant tokens) is such a runner; any client that
 holds a grant token works. Everything
 else in this runbook stands alone without it.
@@ -1453,7 +1453,7 @@ server in the sandbox.
 
 ### 5.3 A `none` client for trusted automation (a devbox manager such as `dbm`)
 
-A devbox manager (agent-sandbox's `dbm`) mints, updates, shows and revokes grants as an
+A devbox manager (agent-devbox's `dbm`) mints, updates, shows and revokes grants as an
 operator once a human approved the devbox; that approval is upstream, so the server must not
 ask again. It declares no elicitation and is not in `honours_flag`, so under the defaults
 `auto` gives it `link`, no gate can ask, and every `always` grant tool answers
