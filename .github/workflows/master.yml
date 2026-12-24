@@ -419,7 +419,7 @@ jobs:
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       # Keeps .github/scripts aside (the smoke script runs with the registry credentials).
-      - uses: St0nefish/ci-tools/actions/prepare-tree@710b07bc478172213539d47d84a26ddf1a79a36b # v0.13.1
+      - uses: St0nefish/ci-tools/actions/prepare-tree@df443325ec77e599d885625d1bee3604df10730c # v0.15.1
         if: steps.check.outputs.changed == 'true'
         with:
           ref: ${{ needs.prepare.outputs.commit }}
@@ -429,7 +429,7 @@ jobs:
       - name: Build and smoke-test the ci-test image
         id: build
         if: steps.check.outputs.changed == 'true'
-        uses: St0nefish/ci-tools/actions/image-build@710b07bc478172213539d47d84a26ddf1a79a36b # v0.13.1
+        uses: St0nefish/ci-tools/actions/image-build@df443325ec77e599d885625d1bee3604df10730c # v0.15.1
         with:
           image: ${{ steps.name.outputs.image }}
           tree: ${{ steps.name.outputs.tree }}
@@ -442,7 +442,7 @@ jobs:
 
       - name: Tag ci-test:latest
         if: steps.check.outputs.changed == 'true'
-        uses: St0nefish/ci-tools/actions/retag-image@710b07bc478172213539d47d84a26ddf1a79a36b # v0.13.1
+        uses: St0nefish/ci-tools/actions/retag-image@df443325ec77e599d885625d1bee3604df10730c # v0.15.1
         with:
           image: ${{ steps.name.outputs.image }}
           digest: ${{ steps.build.outputs.digest }}
