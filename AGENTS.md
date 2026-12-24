@@ -741,7 +741,7 @@ Linux runner; `ci-fast`'s `no-hosted-linux` step fails a workflow that names one
   outside or fork PR is the owner's approval to run the slow tier on it. `slow-trigger.yml`
   (on arming, and when `CI fast` finishes on an armed PR's head; it only dispatches) runs
   `slow.yml` on master, which:
-  waits for `ci-fast` on the PR head, merges the head onto master
+  requires `ci-fast` to have finished on the PR head (else it returns, and the end of `CI fast` dispatches it again), merges the head onto master
   (`.github/scripts/merge-tree.sh`) and posts `ci-slow` pending; then, when a code path
   changed, runs the slow tier of `checks.yml` on that merge (workspace tests, every test
   target compiled, and the `vm` job below) and `build-image.yml` (the `hlctrl-mcp` image,
