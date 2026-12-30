@@ -21,6 +21,7 @@ use hlctrl_priv::proto::types::{PathRef, PreOpSlug, Stat};
 use crate::error::HlError;
 use crate::fs::btrfs::BtrfsManager;
 use crate::fs::btrfs_target::{BtrfsSnapshotPath, SubvolumePath};
+use crate::fs::holders::{UninspectedProcess, require_admin_to_accept};
 use crate::fs::path::NormPath;
 use crate::priv_client::PrivClient;
 
@@ -54,8 +55,32 @@ pub struct SubvolumePreflight {
     /// each is also a `nested_subvolume` blocker.
     pub snapshots: Vec<String>,
     pub containers_known: bool,
-    pub blockers: Vec<BtrfsBlocker>,
+    pub blockers: Vec<SubvolumeBlocker>,
 }
+
+/// What stands between a subvolume and its destroy: a blocker the helper
+/// found, or a process it could not inspect. Both serialize with a `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SubvolumeBlocker {
+    Node(BtrfsBlocker),
+    Uninspected(UninspectedBlocker),
+}
+
+/// A process the kernel refused the helper to inspect: it may hold the
+/// subvolume (`kind: uninspected_process`). The admin can accept it for the
+/// controller's own checks; the helper's delete refuses all the same while
+/// the process runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename = "uninspected_process")]
+pub struct UninspectedBlocker {
+    #[serde(flatten)]
+    pub process: UninspectedProcess,
+}
+
+/// The rule of a btrfs destroy refused for a process that could not be
+/// inspected.
+pub const UNINSPECTED_RULE: &str = "uninspected_process";
 
 /// A destroyed subvolume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,7 +190,7 @@ impl BtrfsManager {
             .call::<BtrfsDestroyPreflight>(&BtrfsDestroyPreflightParams {
                 role: self.role(),
                 subvolume,
-                report_uninspected: false,
+                report_uninspected: true,
             })
             .await?;
         Ok(SubvolumePreflight {
@@ -180,7 +205,16 @@ impl BtrfsManager {
                 .map(|s| format!("{}/{s}", path.snapshot_dir()))
                 .collect(),
             containers_known: c.containers_known,
-            blockers: c.blockers,
+            blockers: c
+                .blockers
+                .into_iter()
+                .map(SubvolumeBlocker::Node)
+                .chain(
+                    c.uninspected.into_iter().map(|process| {
+                        SubvolumeBlocker::Uninspected(UninspectedBlocker { process })
+                    }),
+                )
+                .collect(),
         })
     }
 
@@ -188,21 +222,58 @@ impl BtrfsManager {
     /// `btrfs.subvolume_delete` deletes that id after the helper has found,
     /// under its lock, no blocker. Never recursive. IRREVERSIBLE.
     ///
+    /// A process that could not be inspected refuses it here unless
+    /// `accept_uninspected` (admin only). Accepted, the delete is asked for,
+    /// and the helper's own check still refuses it while the process runs.
+    ///
     /// # Errors
     ///
+    /// `denied`: rule `admin_only` for a tenant's `accept_uninspected`, rule
+    /// [`UNINSPECTED_RULE`] (the processes in `data.blockers`) without it.
     /// As [`destroy_preflight`](Self::destroy_preflight), plus `helper` with
     /// `kind: conflict` and `data.reason: blocked` (the blockers in
     /// `data.blockers`) or `changed` (another subvolume is at the path now).
-    pub async fn destroy_subvolume(&self, path: &SubvolumePath) -> Result<SubvolumeDestroyed> {
+    pub async fn destroy_subvolume(
+        &self,
+        path: &SubvolumePath,
+        accept_uninspected: bool,
+    ) -> Result<SubvolumeDestroyed> {
+        require_admin_to_accept(accept_uninspected, self.role().kind())?;
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let checked = client
             .call::<BtrfsDestroyPreflight>(&BtrfsDestroyPreflightParams {
                 role: self.role(),
                 subvolume: subvolume.clone(),
-                report_uninspected: false,
+                report_uninspected: true,
             })
             .await?;
+        if !accept_uninspected && !checked.uninspected.is_empty() {
+            let named: Vec<String> = checked
+                .uninspected
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let blockers: Vec<UninspectedBlocker> = checked
+                .uninspected
+                .into_iter()
+                .map(|process| UninspectedBlocker { process })
+                .collect();
+            let mut e = HlError::denied_by(
+                UNINSPECTED_RULE,
+                format!(
+                    "{path} may be in use: {}; nothing was deleted",
+                    named.join("; ")
+                ),
+            );
+            if let HlError::Denied { data, .. } = &mut e {
+                data.insert(
+                    "blockers".into(),
+                    serde_json::to_value(&blockers).unwrap_or_default(),
+                );
+            }
+            return Err(e);
+        }
         let out = client
             .call::<BtrfsSubvolumeDelete>(&BtrfsSubvolumeDeleteParams {
                 role: self.role(),
@@ -429,7 +500,7 @@ mod tests {
             })
         });
         let out = mgr(&h)
-            .destroy_subvolume(&sv("/srv/data/web"))
+            .destroy_subvolume(&sv("/srv/data/web"), false)
             .await
             .unwrap();
         assert!(out.destroyed);
@@ -461,7 +532,7 @@ mod tests {
                 ))
         });
         let e = mgr(&h)
-            .destroy_subvolume(&sv("/srv/data/web"))
+            .destroy_subvolume(&sv("/srv/data/web"), false)
             .await
             .unwrap_err();
         match e {
@@ -472,6 +543,67 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A process the helper could not inspect is a blocker of the preflight
+    /// and refuses the delete until accepted; the helper's own refusal then
+    /// stands. A tenant cannot accept it.
+    #[tokio::test]
+    async fn an_uninspected_process_blocks_a_subvolume_until_accepted() {
+        let h = helper();
+        h.on::<BtrfsDestroyPreflight, _>(|p| {
+            assert!(p.report_uninspected);
+            Ok(BtrfsDestroyCheck {
+                uninspected: vec![UninspectedProcess {
+                    pid: 4242,
+                    comm: Some("fuse-overlayfs".into()),
+                    what: vec!["root".into()],
+                    errno: 13,
+                }],
+                ..check(vec![])
+            })
+        });
+        h.on::<BtrfsSubvolumeDelete, _>(|_p: BtrfsSubvolumeDeleteParams| {
+            Err(HelperError::new(ErrorKind::Io, "refused").with("pid", 4242))
+        });
+        let m = mgr(&h);
+        let at = sv("/srv/data/web");
+        let pre = m.destroy_preflight(&at).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&pre.blockers).unwrap(),
+            serde_json::json!([{"kind": "uninspected_process", "pid": 4242,
+                "comm": "fuse-overlayfs", "what": ["root"], "errno": 13}])
+        );
+        match m.destroy_subvolume(&at, false).await.unwrap_err() {
+            HlError::Denied { data, message } => {
+                assert_eq!(data["rule"], UNINSPECTED_RULE);
+                assert_eq!(data["blockers"][0]["pid"], 4242);
+                assert!(
+                    message.contains("process 4242 (fuse-overlayfs)"),
+                    "{message}"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(h.calls_of(Method::BtrfsSubvolumeDelete).is_empty());
+        match m.destroy_subvolume(&at, true).await.unwrap_err() {
+            HlError::Helper { error, .. } => assert_eq!(error.data["pid"], 4242),
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(h.calls_of(Method::BtrfsSubvolumeDelete).len(), 1);
+
+        let calls = h.methods().len();
+        let tenant = BtrfsManager::new(
+            Arc::new(h.clone()) as Arc<dyn SshRunner>,
+            "host",
+            "hlctrl",
+            crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+        );
+        match tenant.destroy_subvolume(&at, true).await.unwrap_err() {
+            HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(h.methods().len(), calls, "refused before any call");
     }
 
     #[tokio::test]

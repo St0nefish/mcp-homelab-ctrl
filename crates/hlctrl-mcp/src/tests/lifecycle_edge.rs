@@ -63,6 +63,36 @@ fn assert_steps_listed(summary: &str, actions: &[&str]) {
     }
 }
 
+/// An uninspected process refuses the teardown before the prompt;
+/// `accept_uninspected` runs it, and the prompt names the process.
+#[tokio::test]
+async fn teardown_accepts_an_uninspected_process_only_when_told() {
+    let Some(lab) = Lab::new() else { return };
+    lab.uninspected(4242, "fuse-overlayfs");
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["rule"], "lifecycle:destroy_blocked", "{}", out.0);
+    assert_eq!(out.0["data"]["blockers"][0]["pid"], 4242, "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    let mut a = teardown_args();
+    a["accept_uninspected"] = json!(true);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(a)),
+    )
+    .await;
+    assert_eq!(out.0["outcome"], "complete", "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert_steps_listed(&asked[0], &["process 4242 (fuse-overlayfs)"]);
+}
+
 #[tokio::test]
 async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     let Some(lab) = Lab::new() else { return };

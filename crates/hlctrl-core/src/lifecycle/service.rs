@@ -3447,7 +3447,8 @@ pub async fn plan_remove(
                         }
                         StorageRemoval::Subvolume { .. } => {
                             let binding =
-                                super::storage::btrfs_blockers(ctx, &node, &c.abs, &own).await?;
+                                super::storage::btrfs_blockers(ctx, &node, &c.abs, &own, false)
+                                    .await?;
                             if !binding.is_empty() {
                                 return Err(super::teardown::blocked(
                                     &c.abs,

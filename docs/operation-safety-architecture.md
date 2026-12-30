@@ -2467,6 +2467,7 @@ not a blocker, because the destroy releases it (step 3).
 | `container_holder` | A running container holds the dataset. | not remediable by the tool |
 | `namespace_holder` | A process or non-container mount namespace holds the dataset. Carries each mount's propagation (`mounts`) and the host's peer mounts (`host_peers`) it was judged against. | nothing (stop the namespace's owner or unmount inside the namespace) |
 | `overlay_mount` | An overlay mount (in the host namespace or another) has its `upperdir`, `workdir` or a lower layer on the hierarchy; overlayfs keeps its own reference, so the dataset stays busy after its own mounts are gone. Names the containers that have the overlay mounted. | nothing (stop them, unmount the overlay) |
+| `uninspected_process` | The kernel refused the helper an entry of a process (`EACCES`), so it may hold the dataset. | `accept_uninspected`, the admin only (a tenant setting it is `denied`, `admin_only`) |
 | `holder_scan_truncated` | The holder scan stopped at its pid limit, so a holder may be missing. | nothing |
 | `mount_covered` | A filesystem NFS clients hold state on has another mount stacked over every one of its mounts, so the unlock the destroy uses would act on the covering mount. | nothing (unmount what covers it) |
 | `dry_run_failed` | `zfs destroy -r -nv` failed. | nothing |
@@ -2535,8 +2536,9 @@ dataset and every descendant, SH on ancestors):
    point first, each as its own step. A dataset already unmounted ("not
    currently mounted", matched whole) is not an error; any other failure stops
    here with nothing destroyed.
-5. Re-read the mount table and re-run the holder scan; anything still mounted
-   stops the run with nothing destroyed.
+5. Re-read the mount table and re-run the holder scan; anything still mounted,
+   or a process that cannot be inspected unless the admin accepted that, stops
+   the run with nothing destroyed.
 6. `zfs.release` for each named hold.
 7. `zfs.destroy`. The helper refuses a pool root and any dataset of the tree not
    allowed by policy, checks every snapshot of the tree for a clone outside it,
@@ -2558,6 +2560,11 @@ mutation, so a partial run is reportable.
   destroy -r` after the unmount, with snapshots possibly already gone. Restart
   `nfs-server` or reboot the node, then run the destroy again: a retry is safe,
   because a fresh preflight proceeds from what is left.
+- **An accepted uninspected process.** `accept_uninspected` adds no force: if
+  the process does hold the dataset, `zfs destroy -r` fails busy after it may
+  have destroyed snapshots. A btrfs delete has no such acceptance: the helper
+  refuses it for every caller while a process cannot be inspected, and a
+  project teardown therefore checks again before it removes anything.
 - **NFS client mounts.** A client that mounted the share must unmount it on the
   client first. A plain client mount with no open state leaves nothing in nfsd's
   client table, so the server-side scan cannot see it.

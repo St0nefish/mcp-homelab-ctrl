@@ -4164,9 +4164,12 @@ impl HomelabServer {
     pub(crate) async fn btrfs_destroy_of(
         &self,
         auth: &Authorized<BtrfsSubvolume>,
+        accept_uninspected: bool,
     ) -> Result<hlctrl_core::fs::btrfs_mutate::SubvolumeDestroyed, HlError> {
         auth.require("dataset.destroy")?;
-        auth.mgr.destroy_subvolume(&auth.path).await
+        auth.mgr
+            .destroy_subvolume(&auth.path, accept_uninspected)
+            .await
     }
 
     pub(crate) async fn btrfs_snapshot_list_of(

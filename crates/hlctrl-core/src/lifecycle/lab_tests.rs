@@ -250,6 +250,96 @@ async fn a_hold_on_the_dataset_refuses_the_teardown_for_the_admin_until_released
     assert_eq!(j.outcome, super::Outcome::Planned);
 }
 
+/// A process no scan can inspect refuses the teardown, named, before
+/// anything is asked; `accept_uninspected` clears it for the source and the
+/// replica, and the approval names it on both steps.
+#[tokio::test]
+async fn an_uninspected_process_refuses_the_teardown_until_accepted() {
+    let Some(t) = T::new() else { return };
+    t.lab.uninspected(4242, "fuse-overlayfs");
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:destroy_blocked"));
+    let env = crate::error::envelope(&e);
+    assert_eq!(env["data"]["blockers"][0]["kind"], "uninspected_process");
+    assert_eq!(env["data"]["blockers"][0]["pid"], 4242);
+    assert!(t.judge.asked().is_empty());
+    assert!(t.compose_runs().is_empty());
+
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let j = super::teardown::preflight(&t.ctx(), req.clone())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Planned);
+    let j = super::teardown::teardown(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let ds = t.datasets();
+    assert!(!ds.contains(&"tank/apps/media".to_string()), "{ds:?}");
+    assert!(
+        !ds.contains(&format!("{REPLICA_PREFIX}/tank/apps/media")),
+        "{ds:?}"
+    );
+    let asked = t.judge.asked();
+    let of = |what: &str| {
+        asked[0]
+            .steps
+            .iter()
+            .find(|s| s.starts_with(what))
+            .unwrap()
+            .clone()
+    };
+    let source = of("destroy dataset");
+    assert!(source.contains("process 4242 (fuse-overlayfs)"), "{source}");
+    let replica = of("destroy replica");
+    assert!(replica.contains("cannot be inspected"), "{replica}");
+}
+
+/// Accepting is the owner's alone, at every point: a tenant's teardown with
+/// it is `denied` before anything is read.
+#[tokio::test]
+async fn a_tenant_teardown_cannot_accept_an_uninspected_process() {
+    let Some(t) = T::new() else { return };
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let before = t.lab.h.methods().len();
+    let e = super::teardown::preflight(&t.ctx_as(tenant()), req)
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("admin_only"), "{e:?}");
+    assert_eq!(t.lab.h.methods().len(), before);
+}
+
+/// On btrfs the acceptance clears the plan, and a process still there after
+/// the project is down stops the destroy step with nothing removed: the
+/// node would refuse the delete after the compose files were gone. Once it
+/// is gone the same call finishes.
+#[tokio::test]
+async fn accepting_on_btrfs_covers_the_plan_and_never_strands_the_subvolume() {
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    t.lab.uninspected(4242, "fuse-overlayfs");
+    let e = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:destroy_blocked"));
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let e = super::teardown::teardown(&t.ctx(), req.clone())
+        .await
+        .unwrap_err();
+    let (j, cause) = partial(e);
+    let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+    assert_eq!(destroy.status, Failed, "{}", j.render());
+    assert_eq!(rule(&cause).as_deref(), Some("lifecycle:destroy_blocked"));
+    assert!(t.lab.apps().join("media/compose.yaml").is_file());
+    t.lab.st().uninspected.clear();
+    let j = super::teardown::teardown(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+}
+
 #[tokio::test]
 async fn a_failed_destroy_stops_the_teardown_and_keeps_the_sanoid_section() {
     let Some(t) = T::new() else { return };

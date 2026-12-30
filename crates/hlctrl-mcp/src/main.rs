@@ -140,6 +140,7 @@ use hlctrl_core::{
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
         guard::Operation,
+        holders::require_admin_to_accept,
         observer::FsObserver,
         resolve,
     },
@@ -1087,6 +1088,14 @@ struct DatasetDestroyParams {
     /// destroy. A hold the fresh preflight does not find refuses the call.
     #[serde(default)]
     release_holds: Vec<HoldRefParams>,
+    /// Go on although the kernel refuses the node to inspect a process, which
+    /// may then hold the dataset (`uninspected_process` in the preflight's
+    /// `blockers`). On ZFS a dataset one does hold is still
+    /// refused as busy, but its snapshots may already be gone by then; on
+    /// btrfs the node refuses the delete while such a process runs. Operators only: a grant's call with `true` is
+    /// `denied` (`admin_only`).
+    #[serde(default)]
+    accept_uninspected: bool,
     /// Why; required when the `dataset.destroy` policy says so.
     #[serde(default)]
     reason: Option<String>,
@@ -1709,6 +1718,14 @@ struct ProjectTeardownParams {
     /// them.
     #[serde(default)]
     release_holds: Vec<ReleaseHoldArg>,
+    /// Go on although the kernel refuses the node to inspect a process, which
+    /// may then hold the storage (`uninspected_process` in the preflight's
+    /// `blockers`). Covers the source and the replica on
+    /// ZFS; on btrfs the plan only: one still there once the project is down
+    /// stops the destroy step with nothing removed. Operators only: a grant's call with `true` is
+    /// `denied` (`admin_only`).
+    #[serde(default)]
+    accept_uninspected: bool,
     /// Keep the project's syncoid replica (default: destroy it).
     #[serde(default)]
     keep_replica: bool,
@@ -3620,7 +3637,9 @@ impl HomelabServer {
                        container names are known, and the `blockers` (top level, default \
                        subvolume, nested subvolumes, mounts of or beneath it, other mount \
                        namespaces and processes using it, a project directory, a truncated \
-                       process scan)."
+                       process scan). On either, an `uninspected_process` blocker names a \
+                       process the kernel refuses the node to look into, which may hold the \
+                       target: the operator can pass `accept_uninspected` to the destroy."
     )]
     async fn homelab_dataset_destroy_preflight(
         &self,
@@ -3759,7 +3778,9 @@ impl HomelabServer {
         description = "Destroy a ZFS dataset with its snapshots and descendants (`zfs destroy \
                        -r`). IRREVERSIBLE. Re-runs the preflight and refuses while any blocker \
                        is not covered by a requested remediation: `release_holds` (holds exactly \
-                       as the preflight listed them). NFS needs no argument: the destroy \
+                       as the preflight listed them), `accept_uninspected` (operators only: a \
+                       process the node could not inspect may hold the dataset; if it does, zfs \
+                       fails busy and keeps the dataset, but snapshots may be gone). NFS needs no argument: the destroy \
                        unshares the hierarchy's exports and releases NFS client state on it \
                        with nfsd's per-filesystem `unlock_filesystem` itself, and fails before \
                        unmounting anything only if state survives that. Errors carry \
@@ -3771,7 +3792,8 @@ impl HomelabServer {
                        with homelab_snapshot_destroy), and the helper refuses while any \
                        blocker of \
                        homelab_dataset_destroy_preflight stands (`conflict`, reason \
-                       `blocked`, `data.blockers`); nothing is remediated for you, and \
+                       `blocked`, `data.blockers`), or a process it cannot inspect runs, \
+                       `accept_uninspected` or not; nothing is remediated for you, and \
                        `release_holds` is `invalid_input`."
     )]
     async fn homelab_dataset_destroy(
@@ -3785,6 +3807,7 @@ impl HomelabServer {
         let auth = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let principal = Self::caller()?;
+            require_admin_to_accept(p.accept_uninspected, principal.caller_role().kind())?;
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
@@ -3806,12 +3829,14 @@ impl HomelabServer {
                     tag: h.tag,
                 })
                 .collect(),
+            accept_uninspected: p.accept_uninspected,
         };
         info!(
             dataset = %name,
             node = %node,
             reason = ?p.reason,
             release_holds = opts.release_holds.len(),
+            accept_uninspected = opts.accept_uninspected,
             "homelab_dataset_destroy: destroying"
         );
         let destroyed = match self
@@ -7859,7 +7884,8 @@ impl HomelabServer {
                        it, attached containers, named volumes, policy entries, sanoid \
                        sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
-                       not in `release_holds`, clones, mounts, other holders, other \
+                       not in `release_holds`, clones, mounts, other holders, processes the \
+                       node cannot inspect unless `accept_uninspected`, other \
                        projects' containers binding into it, a symlink or hard-linked file \
                        a directory teardown cannot remove; `denied`, rule \
                        `lifecycle:destroy_blocked`), the traefik project, this server's own \
@@ -7907,6 +7933,7 @@ impl HomelabServer {
                         tag: h.tag.clone(),
                     })
                     .collect(),
+                accept_uninspected: p.accept_uninspected,
                 keep_replica: p.keep_replica,
             };
             if p.preflight {
@@ -9202,6 +9229,7 @@ impl HomelabServer {
             }
             self.enforce_policy(OP, None, p.reason.as_deref())?;
             let principal = Self::caller()?;
+            require_admin_to_accept(p.accept_uninspected, principal.caller_role().kind())?;
             let auth = self
                 .btrfs_target(&principal, OP, &p.dataset, p.node.as_deref())
                 .await?;
@@ -9211,7 +9239,7 @@ impl HomelabServer {
                 reason = ?p.reason,
                 "homelab_dataset_destroy: destroying a btrfs subvolume"
             );
-            let out = self.btrfs_destroy_of(&auth).await?;
+            let out = self.btrfs_destroy_of(&auth, p.accept_uninspected).await?;
             info!(subvolume = %auth.path, node = %auth.node, "homelab_dataset_destroy: destroyed");
             // The delete already happened: a changelog failure is reported in
             // the response, never as a failed destroy.
@@ -16864,6 +16892,7 @@ mod tests {
             dataset: dataset.to_string(),
             node: Some("box4".to_string()),
             release_holds: vec![],
+            accept_uninspected: false,
             reason: None,
         }
     }
@@ -35421,6 +35450,7 @@ nodes:
                     dataset: dataset.into(),
                     node: None,
                     release_holds: vec![],
+                    accept_uninspected: false,
                     reason: None,
                 })
             };
@@ -35451,6 +35481,30 @@ nodes:
             )
             .await;
             assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// `accept_uninspected` is the operator's: a grant's destroy with it
+        /// is `denied` on either backend before anything is sent.
+        #[tokio::test]
+        async fn a_grant_cannot_accept_an_uninspected_process() {
+            for dataset in ["pool3/test/devbox-a", "/mnt/data/web"] {
+                let (_d, server, h) = devbox_node();
+                let Json(out) = principal::scope(
+                    grant(devbox_a(&["dataset.destroy"])),
+                    server.homelab_dataset_destroy(Parameters(DatasetDestroyParams {
+                        changelog: None,
+                        dataset: dataset.into(),
+                        node: None,
+                        release_holds: vec![],
+                        accept_uninspected: true,
+                        reason: None,
+                    })),
+                )
+                .await;
+                assert_eq!(out.0["error"], "denied", "{dataset}: {}", out.0);
+                assert_eq!(out.0["rule"], "admin_only", "{dataset}: {}", out.0);
+                assert!(h.methods().is_empty(), "{:?}", h.methods());
+            }
         }
 
         /// A create is authorized on the name it would create, under a
@@ -39303,6 +39357,7 @@ nodes:
                 dataset: dataset.into(),
                 node: None,
                 release_holds: vec![],
+                accept_uninspected: false,
                 reason: None,
             }
         }
@@ -39527,6 +39582,46 @@ nodes:
                 .await;
             assert_eq!(out.0["error"], "helper", "{:?}", out.0);
             assert_eq!(out.0["kind"], "conflict", "{:?}", out.0);
+        }
+
+        /// A process the node could not inspect refuses the delete, named;
+        /// accepted, the node is asked.
+        #[tokio::test]
+        async fn an_uninspected_process_refuses_the_delete_until_accepted() {
+            let h = helper();
+            h.on::<BtrfsDestroyPreflight, _>(|_| {
+                Ok(BtrfsDestroyCheck {
+                    uninspected: vec![hlctrl_priv::proto::zfs_ops::UninspectedProcess {
+                        pid: 4242,
+                        comm: Some("fuse-overlayfs".into()),
+                        what: vec!["cwd".into()],
+                        errno: 13,
+                    }],
+                    ..check(vec![])
+                })
+            });
+            h.on::<BtrfsSubvolumeDelete, _>(|p| {
+                Ok(BtrfsDeleteResult {
+                    deleted: p.subvolume,
+                    subvolume_id: p.subvolume_id,
+                    before: None,
+                })
+            });
+            let (_dir, server) = server(&h);
+            let Json(out) = server
+                .homelab_dataset_destroy(Parameters(destroy("/mnt/data/web")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{}", out.0);
+            assert_eq!(out.0["rule"], "uninspected_process");
+            assert_eq!(out.0["data"]["blockers"][0]["pid"], 4242, "{}", out.0);
+            assert!(h.calls_of(Method::BtrfsSubvolumeDelete).is_empty());
+            let Json(out) = server
+                .homelab_dataset_destroy(Parameters(DatasetDestroyParams {
+                    accept_uninspected: true,
+                    ..destroy("/mnt/data/web")
+                }))
+                .await;
+            assert_eq!(out.0["destroyed"], true, "{}", out.0);
         }
 
         #[tokio::test]

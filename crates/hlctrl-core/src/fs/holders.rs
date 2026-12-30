@@ -103,9 +103,12 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use hlctrl_priv::proto::role::CallerKind;
 use hlctrl_priv::proto::zfs_ops::{self as wire, HolderRef, MountHoldersResult};
 
-pub use hlctrl_priv::proto::zfs_ops::OverlayOption;
+use crate::error::HlError;
+
+pub use hlctrl_priv::proto::zfs_ops::{OverlayOption, UninspectedProcess};
 
 /// What kind of holder a namespace is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -206,6 +209,10 @@ pub struct HolderScan {
     /// The helper's `/proc` walk stopped at its bound: the list may be
     /// incomplete.
     pub truncated: bool,
+    /// Processes the kernel refused to have inspected: each may hold the
+    /// dataset. Absent from a report when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub uninspected: Vec<UninspectedProcess>,
 }
 
 impl HolderScan {
@@ -291,7 +298,28 @@ impl HolderScan {
             overlays,
             containers_known: r.containers_known,
             truncated: r.truncated,
+            uninspected: r.uninspected,
         }
+    }
+}
+
+/// Refuse `accept_uninspected` to a tenant (`denied`, rule `admin_only`):
+/// only the owner takes the risk of a holder nobody could look for.
+///
+/// # Errors
+///
+/// [`HlError::Denied`] for a tenant that asks for it.
+pub fn require_admin_to_accept(
+    accept_uninspected: bool,
+    caller: CallerKind,
+) -> Result<(), HlError> {
+    match caller {
+        CallerKind::Tenant if accept_uninspected => Err(HlError::denied_by(
+            hlctrl_priv::ops::compose::ADMIN_ONLY,
+            "accept_uninspected is the operator's alone: a process that could not be inspected \
+             may hold the dataset; call without it",
+        )),
+        _ => Ok(()),
     }
 }
 

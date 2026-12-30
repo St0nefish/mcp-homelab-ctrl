@@ -10,7 +10,11 @@
 //! on btrfs `btrfs.destroy_preflight` less what the teardown resolves (its
 //! `pre-` snapshots, its compose files, its own containers); on a directory
 //! node the tree walked ([`super::storage::walk`]: a mount, symlink or
-//! hard-linked file in it) and another project binding into it. Anything
+//! hard-linked file in it) and another project binding into it. A process
+//! the node cannot inspect may hold the dataset or subvolume: the admin's
+//! `accept_uninspected` clears it on ZFS for the whole call, the replica
+//! included, and on btrfs for the plan only, since the node refuses the
+//! delete while it still runs after `compose_down`. Anything
 //! else refuses the call for every caller, nothing done. The traefik project
 //! and the server's own project are refused too.
 //!
@@ -73,6 +77,8 @@ pub struct TeardownReq {
     pub node: String,
     pub project: String,
     pub release_holds: Vec<HoldRef>,
+    /// Go on although a process could not be inspected (admin only).
+    pub accept_uninspected: bool,
     pub keep_replica: bool,
 }
 
@@ -385,8 +391,10 @@ fn refuse(reason: &str, message: String) -> HlError {
 /// # Errors
 ///
 /// `denied` (`lifecycle:traefik_project`, `lifecycle:destroy_blocked`,
+/// `admin_only` for a tenant's `accept_uninspected`,
 /// `self_target` through the judge), `not_found`, and the reads'.
 pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPlan> {
+    crate::fs::holders::require_admin_to_accept(req.accept_uninspected, ctx.caller.kind())?;
     let node = req.node.clone();
     let at = locate(ctx, &node, &req.project).await?;
     if let Ok((tp, _)) = ctx.traefik(&node)
@@ -414,7 +422,10 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     .await?;
     let opts = DestroyOptions {
         release_holds: req.release_holds.clone(),
+        accept_uninspected: req.accept_uninspected,
     };
+    // The processes the caller accepts, for the step the owner approves.
+    let mut accepted: Vec<String> = Vec::new();
     let mut left = Vec::new();
     if let Some(ds) = &at.dataset {
         let zfs = ctx.zfs(&node, Lifecycle::Teardown.op()).await?;
@@ -422,6 +433,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             .dataset_destroy_preflight(ds)
             .await
             .map_err(HlError::from)?;
+        if opts.accept_uninspected {
+            accepted.extend(pre.holders.uninspected.iter().map(ToString::to_string));
+        }
         let binding: Vec<Blocker> = pre
             .unresolved(&opts)
             .into_iter()
@@ -437,8 +451,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             return Err(HlError::Denied {
                 message: format!(
                     "{ds} cannot be destroyed ({} blocker(s): holds, clones, mounts or holders \
-                     outside the project); nothing was changed. data.blockers lists them; \
-                     release_holds covers a hold",
+                     outside the project, or processes that could not be inspected); nothing was \
+                     changed. data.blockers lists them; release_holds covers a hold, \
+                     accept_uninspected (operator) an uninspected process",
                     binding.len()
                 ),
                 data,
@@ -448,8 +463,14 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     match at.storage {
         Storage::Zfs => {}
         Storage::Btrfs => {
-            let binding =
-                super::storage::btrfs_blockers(ctx, &node, &at.dir, &at.containers).await?;
+            let binding = super::storage::btrfs_blockers(
+                ctx,
+                &node,
+                &at.dir,
+                &at.containers,
+                req.accept_uninspected,
+            )
+            .await?;
             if !binding.is_empty() {
                 return Err(blocked(
                     &at.dir,
@@ -536,11 +557,24 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         steps.extend(r.steps.iter().cloned());
     }
     let gone = at.storage.after_teardown();
+    let accepting = match (req.accept_uninspected, at.storage) {
+        (false, _) | (true, Storage::Directory) => String::new(),
+        (true, Storage::Zfs) if accepted.is_empty() => {
+            "; accepting any process that cannot be inspected".to_string()
+        }
+        (true, Storage::Zfs) => format!(
+            "; accepting any process that cannot be inspected, now: {}",
+            accepted.join("; ")
+        ),
+        (true, Storage::Btrfs) => "; a process that still cannot be inspected then stops this \
+                                   step, nothing removed"
+            .to_string(),
+    };
     match (&at.dataset, at.storage) {
         (Some(ds), _) => {
             steps.push(PlannedStep::new(
                 "destroy",
-                format!("destroy dataset {ds} (zfs destroy -r; {gone})"),
+                format!("destroy dataset {ds} (zfs destroy -r; {gone}){accepting}"),
             ));
             steps.push(PlannedStep::new(
                 "sanoid",
@@ -550,7 +584,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         (None, Storage::Btrfs) => steps.push(PlannedStep::new(
             "destroy",
             format!(
-                "delete btrfs subvolume {} with its compose files and pre- snapshots ({gone})",
+                "delete btrfs subvolume {} with its compose files and pre- snapshots ({gone}){accepting}",
                 at.dir
             ),
         )),
@@ -566,7 +600,14 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     if let Some((rn, rd)) = &replica {
         steps.push(PlannedStep::new(
             "destroy_replica",
-            format!("destroy replica {rd} on {rn}"),
+            format!(
+                "destroy replica {rd} on {rn}{}",
+                if req.accept_uninspected {
+                    "; accepting any process that cannot be inspected"
+                } else {
+                    ""
+                }
+            ),
         ));
     }
     // The compose baseline record outlives the directory unless the teardown
@@ -759,7 +800,11 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     if let Some((rn, rd)) = &p.replica {
         run.step("destroy_replica", async {
             let zfs = ctx.zfs(rn, Lifecycle::Teardown.op()).await?;
-            match zfs.destroy_dataset(rd, &DestroyOptions::default()).await {
+            let opts = DestroyOptions {
+                accept_uninspected: p.opts.accept_uninspected,
+                ..DestroyOptions::default()
+            };
+            match zfs.destroy_dataset(rd, &opts).await {
                 Ok(o) => Ok(StepEnd::Done(json!({"node": rn, "destroyed": o.destroyed}))),
                 Err(e) => {
                     let e = HlError::from(e);

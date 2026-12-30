@@ -166,13 +166,15 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     // The processes and containers holding the dataset (ZFS: `holders`, and
     // the holder and overlay blockers; btrfs: the namespace, open-reference
-    // and project-directory blockers), and the hold tags.
+    // and project-directory blockers; both: a process that could not be
+    // inspected), and the hold tags.
     (
         "homelab_dataset_destroy_preflight",
         &[
             "/holders/holders/*/comm",
             "/holders/holders/*/container/name",
             "/holders/overlays/*/containers/*/name",
+            "/holders/uninspected/*/comm",
             "/holds/*/tag",
             "/blockers/*/comm",
             "/blockers/*/container",
@@ -1245,6 +1247,12 @@ mod tests {
             }],
             containers_known: true,
             truncated: false,
+            uninspected: vec![hlctrl_core::fs::holders::UninspectedProcess {
+                pid: 2,
+                comm: Some(s("fuse-overlayfs")),
+                what: vec![s("cwd")],
+                errno: 13,
+            }],
         };
         let zfs_blockers = vec![
             Blocker::ContainerHolder {

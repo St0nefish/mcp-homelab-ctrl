@@ -19,7 +19,7 @@ use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
 use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::files::apply::{HolderTool, write_holder};
-use hlctrl_core::fs::btrfs_mutate::SubvolumePreflight;
+use hlctrl_core::fs::btrfs_mutate::{SubvolumeBlocker, SubvolumePreflight};
 use hlctrl_core::fs::btrfs_target::{self, SubvolumePath};
 use hlctrl_core::fs::destroy::{Blocker, DestroyError, DestroyOptions, DestroyPreflight, HoldRef};
 use hlctrl_core::fs::observer::FsObserver;
@@ -38,6 +38,8 @@ use hlctrl_core::ssh::SshRunner;
 pub struct Remediations {
     /// Release every user hold the preflight lists.
     pub release_holds: bool,
+    /// Go on although a process could not be inspected.
+    pub accept_uninspected: bool,
 }
 
 /// What `hlctrl dataset-destroy` was asked to do.
@@ -73,6 +75,7 @@ pub fn options_from_preflight(pre: &DestroyPreflight, r: Remediations) -> Destro
         } else {
             Vec::new()
         },
+        accept_uninspected: r.accept_uninspected,
     }
 }
 
@@ -372,7 +375,16 @@ pub async fn run(
 }
 
 /// One line per btrfs blocker, as the preflight text shows it.
-fn btrfs_blocker_line(b: &BtrfsBlocker) -> String {
+fn btrfs_blocker_line(b: &SubvolumeBlocker) -> String {
+    let b = match b {
+        SubvolumeBlocker::Uninspected(u) => {
+            return format!(
+                "{}, so it may hold the subvolume; the node refuses the delete while it runs",
+                u.process
+            );
+        }
+        SubvolumeBlocker::Node(b) => b,
+    };
     match b {
         BtrfsBlocker::Denied { rule, reason } => {
             format!("denied by the node policy ({rule}): {reason}")
@@ -455,8 +467,9 @@ fn render_btrfs_preflight_raw(pre: &SubvolumePreflight, node: &str) -> String {
     s
 }
 
-/// [`run`] for a btrfs subvolume path: no remediation is offered (btrfs has
-/// no holds, and the helper refuses while any blocker stands), and the
+/// [`run`] for a btrfs subvolume path: no hold can be released (btrfs has
+/// none), `accept_uninspected` covers this command's own check only (the
+/// helper refuses while any blocker or uninspected process stands), and the
 /// subvolume alone is deleted, never recursively.
 async fn run_btrfs(
     inv: &Inventory,
@@ -489,7 +502,9 @@ async fn run_btrfs(
         } else {
             print!("{}", render_btrfs_preflight(&pre, &node));
         }
-        return Ok(pre.blockers.is_empty());
+        return Ok(pre.blockers.iter().all(|b| {
+            req.remediations.accept_uninspected && matches!(b, SubvolumeBlocker::Uninspected(_))
+        }));
     }
     if req.json {
         eprint!("{}", render_btrfs_preflight(&pre, &node));
@@ -508,7 +523,9 @@ async fn run_btrfs(
             bail!("confirmation did not match {path}; nothing was destroyed");
         }
     }
-    let out = mgr.destroy_subvolume(&path).await?;
+    let out = mgr
+        .destroy_subvolume(&path, req.remediations.accept_uninspected)
+        .await?;
     // The delete already happened: a changelog failure is reported, never a
     // failed destroy.
     let changelog = hlctrl_core::changelog::log_change(
@@ -546,8 +563,9 @@ async fn run_btrfs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hlctrl_core::fs::btrfs_mutate::UninspectedBlocker;
     use hlctrl_core::fs::destroy::{CompletedStep, DryRun, SnapshotHold};
-    use hlctrl_core::fs::holders::HolderScan;
+    use hlctrl_core::fs::holders::{HolderScan, UninspectedProcess};
 
     fn ds(s: &str) -> DatasetName {
         DatasetName::parse(s).unwrap()
@@ -589,6 +607,7 @@ mod tests {
             &preflight(),
             Remediations {
                 release_holds: true,
+                ..Remediations::default()
             },
         );
         assert_eq!(o.release_holds.len(), 2);
@@ -741,6 +760,7 @@ mod tests {
             &pre,
             Remediations {
                 release_holds: true,
+                ..Remediations::default()
             },
         );
         assert_eq!(
@@ -750,6 +770,38 @@ mod tests {
             }],
             "a blocker no flag covers stays"
         );
+    }
+
+    fn unseen() -> UninspectedProcess {
+        UninspectedProcess {
+            pid: 4242,
+            comm: Some("fuse-overlayfs".into()),
+            what: vec!["cwd".into()],
+            errno: 13,
+        }
+    }
+
+    #[test]
+    fn an_uninspected_process_is_named_and_cleared_only_by_its_flag() {
+        let mut pre = preflight();
+        pre.holds.clear();
+        pre.blockers = vec![Blocker::UninspectedProcess(unseen())];
+        let text = render_preflight(&pre, "box4");
+        assert!(
+            text.contains("  - process 4242 (fuse-overlayfs) could not be inspected"),
+            "{text}"
+        );
+        let opts = |release_holds, accept_uninspected| {
+            options_from_preflight(
+                &pre,
+                Remediations {
+                    release_holds,
+                    accept_uninspected,
+                },
+            )
+        };
+        assert_eq!(pre.unresolved(&opts(true, false)).len(), 1);
+        assert!(pre.unresolved(&opts(false, true)).is_empty());
     }
 
     #[test]
@@ -768,6 +820,7 @@ mod tests {
             &pre,
             Remediations {
                 release_holds: true,
+                ..Remediations::default()
             },
         );
         let v = preflight_json(&pre, "box4", &pre.unresolved(&opts));
@@ -851,15 +904,16 @@ mod tests {
             snapshots: vec!["/mnt/data/web/.snapshots/pre-x-20240101T000000".into()],
             containers_known: false,
             blockers: vec![
-                BtrfsBlocker::NestedSubvolume {
+                SubvolumeBlocker::Node(BtrfsBlocker::NestedSubvolume {
                     path: ".snapshots/pre-x-20240101T000000".into(),
                     subvolume_id: 301,
-                },
-                BtrfsBlocker::OpenReference {
+                }),
+                SubvolumeBlocker::Node(BtrfsBlocker::OpenReference {
                     pid: 7,
                     comm: "sh".into(),
                     container: Some("web-1".into()),
-                },
+                }),
+                SubvolumeBlocker::Uninspected(UninspectedBlocker { process: unseen() }),
             ],
         };
         let text = render_btrfs_preflight(&pre, "desk");
@@ -870,6 +924,10 @@ mod tests {
         );
         assert!(
             text.contains("in use by pid 7 sh, container web-1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("process 4242 (fuse-overlayfs) could not be inspected"),
             "{text}"
         );
         assert!(text.contains("Container names could not be read"), "{text}");

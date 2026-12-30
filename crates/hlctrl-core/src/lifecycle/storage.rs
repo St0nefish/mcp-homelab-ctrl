@@ -30,6 +30,7 @@ use super::StepEnd;
 use super::ctx::LifecycleCtx;
 use crate::error::{HlError, Result};
 use crate::fs::btrfs::BtrfsManager;
+use crate::fs::btrfs_mutate::SubvolumeBlocker;
 use crate::fs::btrfs_target::{BtrfsSnapshotPath, SubvolumePath};
 use crate::fs::capability::Filesystem;
 use crate::inventory::NodeEntry;
@@ -382,7 +383,8 @@ fn rel_below(rel: &RelPath, base: &RelPath) -> String {
 /// Why a btrfs subvolume cannot be torn down now: the preflight's
 /// blockers, less what the teardown itself resolves (its `pre-` snapshots,
 /// which it deletes first; its compose files, which it removes; its own
-/// containers, which `compose_down` stops).
+/// containers, which `compose_down` stops) and, with `accept_uninspected`,
+/// the processes that could not be inspected.
 ///
 /// # Errors
 ///
@@ -392,7 +394,8 @@ pub async fn btrfs_blockers(
     node: &str,
     dir: &str,
     own: &std::collections::BTreeSet<String>,
-) -> Result<Vec<BtrfsBlocker>> {
+    accept_uninspected: bool,
+) -> Result<Vec<SubvolumeBlocker>> {
     let pre = btrfs(ctx, node)
         .await?
         .destroy_preflight(&subvolume(dir)?)
@@ -400,18 +403,24 @@ pub async fn btrfs_blockers(
     Ok(pre
         .blockers
         .into_iter()
-        .filter(|b| match b {
-            BtrfsBlocker::ProjectDirectory { .. } => false,
-            BtrfsBlocker::NestedSubvolume { path, .. } => !path
-                .strip_prefix(".snapshots/")
-                .is_some_and(|l| l.starts_with("pre-") && !l.contains('/')),
-            BtrfsBlocker::NamespaceMount {
-                container: Some(c), ..
+        .filter(|b| {
+            let b = match b {
+                SubvolumeBlocker::Node(b) => b,
+                SubvolumeBlocker::Uninspected(_) => return !accept_uninspected,
+            };
+            match b {
+                BtrfsBlocker::ProjectDirectory { .. } => false,
+                BtrfsBlocker::NestedSubvolume { path, .. } => !path
+                    .strip_prefix(".snapshots/")
+                    .is_some_and(|l| l.starts_with("pre-") && !l.contains('/')),
+                BtrfsBlocker::NamespaceMount {
+                    container: Some(c), ..
+                }
+                | BtrfsBlocker::OpenReference {
+                    container: Some(c), ..
+                } => !own.contains(c),
+                _ => true,
             }
-            | BtrfsBlocker::OpenReference {
-                container: Some(c), ..
-            } => !own.contains(c),
-            _ => true,
         })
         .collect())
 }
@@ -520,9 +529,12 @@ pub async fn destroy(
             let sub = subvolume(dir)?;
             // Everything that would refuse the delete, found while nothing
             // is removed. The project's containers are down by now (the
-            // lifecycle stopped them), so none is excused.
+            // lifecycle stopped them), so none is excused, and neither is a
+            // process that cannot be inspected, accepted or not: the
+            // helper's delete refuses while one runs, which would leave the
+            // subvolume without its compose files and snapshots.
             let binding =
-                btrfs_blockers(ctx, node, dir, &std::collections::BTreeSet::new()).await?;
+                btrfs_blockers(ctx, node, dir, &std::collections::BTreeSet::new(), false).await?;
             if !binding.is_empty() {
                 return Err(super::teardown::blocked(
                     dir,
@@ -550,7 +562,7 @@ pub async fn destroy(
                     .await?;
                 progress.snapshots.push(leaf.to_string());
             }
-            let gone = m.destroy_subvolume(&sub).await?;
+            let gone = m.destroy_subvolume(&sub, false).await?;
             Ok(StepEnd::Done(json!({
                 "backend": "btrfs", "subvolume": dir,
                 "subvolume_id": gone.subvolume_id,

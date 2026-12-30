@@ -1985,6 +1985,23 @@ pub struct UninspectedProcess {
     pub errno: i32,
 }
 
+/// Which process, and what of it was refused.
+impl std::fmt::Display for UninspectedProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process {}", self.pid)?;
+        if let Some(comm) = &self.comm {
+            write!(f, " ({comm})")?;
+        }
+        write!(
+            f,
+            " could not be inspected (/proc/{}/{{{}}}: errno {})",
+            self.pid,
+            self.what.join(","),
+            self.errno
+        )
+    }
+}
+
 /// How a holder relates to the dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
