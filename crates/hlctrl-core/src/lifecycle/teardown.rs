@@ -741,7 +741,8 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
             .await?;
         // The down removes the project's networks itself. Docker keeps one
         // with a running container of another project on it (`own_networks`
-        // then fails), but not one only a stopped container needs.
+        // then fails), but not one only a stopped container needs. One that
+        // could not be read is among the `dependents` already.
         let networks = p.at.networks.iter().cloned().collect();
         refuse_needed(ctx, node, &p.at.project, &networks, &p.at.containers).await?;
         let d = ctx

@@ -9061,8 +9061,8 @@ internal, labelled with the traefik project), for `remove`
 `network_remove` (`docker.network_remove`, refused while a container is
 attached, or while one that is not running needs the network, since it could
 not start without it: `lifecycle_incomplete` with the cause `conflict`, reason
-`in_use`, `data.target` and `data.containers`; reason `users_unknown` when a
-container that is not running could not be inspected, which the message names).
+`in_use`, `data.target` and `data.containers`; a container that could not be
+inspected refuses nothing and is named in the step's `detail.unchecked`).
 Docker's member list holds running containers only, so the others are read with
 `docker.ps` and `docker.container_detail` just before the removal. Remove the
 named container and make the same call again to finish.
@@ -9672,8 +9672,9 @@ render the project, containers or not, so a repeated call removes images a
 first one left; with nothing running and no render it is `skipped`, and the
 images stay. It fails with nothing run while a stopped container of another
 project needs one of the project's networks, which the `down` would remove:
-`conflict`, `in_use` or `users_unknown` as for `homelab_project_route`'s
-`network_remove`. A running one does not stop the `down`, which keeps its
+`conflict`, `in_use`, as for `homelab_project_route`'s `network_remove`; one
+that could not be inspected is a `foreign_attachment` dependent and stops
+nothing. A running one does not stop the `down`, which keeps its
 network: `own_networks` then fails. The project's own containers never count);
 `own_networks` (each network labelled with the
 project still present, `docker.network_remove`, refused the same way); the

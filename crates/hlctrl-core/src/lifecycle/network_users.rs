@@ -140,8 +140,12 @@ pub(super) const UNCHECKED_FOR_TENANT: &str = "whether a stopped container of an
 /// Refuse to remove any of `networks` while a stopped container needs it, in
 /// the shape of the helper's own refusal of a network with containers
 /// attached: `conflict`, reason `in_use`, `data.target` and
-/// `data.containers`. When a container could not be read the reason is
-/// `users_unknown`. Either clears once the named container is removed.
+/// `data.containers`. It clears once the named containers are removed.
+///
+/// A container that could not be read refuses nothing: one unreadable
+/// container anywhere on the node would otherwise stop every teardown, and
+/// the most it can lose is a network its project's `up` makes again. Why it is
+/// not known is returned, for the caller to say.
 ///
 /// # Errors
 ///
@@ -152,34 +156,32 @@ pub(super) async fn refuse_needed(
     project: &ProjectName,
     networks: &BTreeSet<String>,
     leaving: &BTreeSet<String>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let users = stopped_users(ctx, node, project, networks, leaving).await?;
+    let mut unchecked = None;
     for n in networks {
-        let error = match users.of(n) {
+        let containers = match users.of(n) {
             Need::None => continue,
-            Need::By(containers) => HelperError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "network {n} is needed by stopped containers ({}), which could not start \
-                     without it; remove them first",
-                    containers.join(", ")
-                ),
-            )
-            .with("reason", "in_use")
-            .with("containers", containers),
-            Need::Unknown(why) => HelperError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "whether a stopped container needs network {n} is not known: {why}; the \
-                     network was not removed. Remove that container, or make it readable, first"
-                ),
-            )
-            .with("reason", "users_unknown"),
+            Need::Unknown(why) => {
+                unchecked = Some(why);
+                continue;
+            }
+            Need::By(containers) => containers,
         };
+        let error = HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "network {n} is needed by stopped containers ({}), which could not start \
+                     without it; remove them first",
+                containers.join(", ")
+            ),
+        )
+        .with("reason", "in_use")
+        .with("containers", containers);
         return Err(HlError::Helper {
             node: node.to_string(),
             error: Box::new(error.with("target", n.as_str())),
         });
     }
-    Ok(())
+    Ok(unchecked)
 }

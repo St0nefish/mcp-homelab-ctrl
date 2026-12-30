@@ -512,12 +512,12 @@ pub async fn run_steps(ctx: &LifecycleCtx<'_>, plan: &RoutePlan, run: &mut Run) 
 /// The helper refuses one with running containers attached. One that a
 /// container which is not running needs is refused here
 /// ([`refuse_needed`]), less those in `leaving`; the container list is read
-/// just before the removal, not under the helper's lock.
+/// just before the removal, not under the helper's lock. A container that
+/// could not be read is named in the detail's `unchecked`.
 ///
 /// # Errors
 ///
-/// `conflict`: `in_use`, with the containers, and `users_unknown`; the
-/// helper's.
+/// `conflict`: `in_use`, with the containers; the helper's.
 pub async fn remove_network(
     ctx: &LifecycleCtx<'_>,
     node: &str,
@@ -534,6 +534,7 @@ pub async fn remove_network(
     let client = ctx.client(node)?;
     let listed = client.docker_networks(&Role::Admin).await?;
     // Asked only of a network that is there and that the helper would remove.
+    let mut unchecked = None;
     if listed
         .networks
         .iter()
@@ -541,13 +542,20 @@ pub async fn remove_network(
         .map_or(listed.truncated, |n| n.members.is_empty())
     {
         let one = BTreeSet::from([network.to_string()]);
-        refuse_needed(ctx, node, expect, &one, leaving).await?;
+        unchecked = refuse_needed(ctx, node, expect, &one, leaving).await?;
     }
     match client
         .docker_network_remove(&name, Some(expect), &Role::Admin)
         .await
     {
-        Ok(r) => Ok(StepEnd::Done(json!({"network": r.name, "id": r.id}))),
+        Ok(r) => {
+            let mut detail = json!({"network": r.name, "id": r.id});
+            if let Some(why) = unchecked {
+                detail["unchecked"] =
+                    format!("whether a stopped container needed it is not known: {why}").into();
+            }
+            Ok(StepEnd::Done(detail))
+        }
         Err(HlError::NotFound { .. }) => Ok(StepEnd::Skipped(format!("{network} does not exist"))),
         Err(e) => Err(e),
     }
