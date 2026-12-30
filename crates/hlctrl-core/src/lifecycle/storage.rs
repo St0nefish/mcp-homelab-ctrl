@@ -30,7 +30,7 @@ use super::StepEnd;
 use super::ctx::LifecycleCtx;
 use crate::error::{HlError, Result};
 use crate::fs::btrfs::BtrfsManager;
-use crate::fs::btrfs_mutate::SubvolumeBlocker;
+use crate::fs::btrfs_mutate::{SubvolumeBlocker, UNINSPECTED_RULE};
 use crate::fs::btrfs_target::{BtrfsSnapshotPath, SubvolumePath};
 use crate::fs::capability::Filesystem;
 use crate::inventory::NodeEntry;
@@ -465,6 +465,36 @@ fn pre_snapshot(path: &str) -> Option<&str> {
     path.rsplit('/').next().filter(|l| l.starts_with("pre-"))
 }
 
+/// `denied`: `binding` keeps the subvolume `dir` from being deleted, at a
+/// `destroy` step that has removed nothing; the steps before it did run. The
+/// rule is [`UNINSPECTED_RULE`] when a process that could not be inspected is
+/// among them, since accepting it is no way past the node's delete, else
+/// `lifecycle:destroy_blocked`.
+fn destroy_blocked(dir: &str, binding: &[SubvolumeBlocker]) -> HlError {
+    let uninspected = binding
+        .iter()
+        .any(|b| matches!(b, SubvolumeBlocker::Uninspected(_)));
+    let mut data = crate::error::ErrorData::new();
+    data.insert(
+        "rule".into(),
+        if uninspected {
+            UNINSPECTED_RULE
+        } else {
+            "lifecycle:destroy_blocked"
+        }
+        .into(),
+    );
+    data.insert("blockers".into(), json!(binding));
+    HlError::Denied {
+        message: format!(
+            "{dir} cannot be deleted ({} blocker(s)); nothing of its storage was removed, and \
+             the steps before this one stand. data.blockers lists them",
+            binding.len()
+        ),
+        data,
+    }
+}
+
 /// Tear the storage down: a subvolume's compose files, its `pre-`
 /// snapshots, then the subvolume; a directory's files, then its directories,
 /// deepest first, then itself. Skipped when it is gone.
@@ -485,8 +515,8 @@ fn pre_snapshot(path: &str) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// The helper's, the first that refuses; `denied` (`lifecycle:destroy_blocked`)
-/// for a subvolume with a blocker and `conflict` (`blocked`) for a tree that
+/// The helper's, the first that refuses; `denied` (`lifecycle:destroy_blocked`,
+/// or [`UNINSPECTED_RULE`]) for a subvolume with a blocker and `conflict` (`blocked`) for a tree that
 /// holds what the file tools cannot remove.
 pub async fn destroy(
     ctx: &LifecycleCtx<'_>,
@@ -536,10 +566,7 @@ pub async fn destroy(
             let binding =
                 btrfs_blockers(ctx, node, dir, &std::collections::BTreeSet::new(), false).await?;
             if !binding.is_empty() {
-                return Err(super::teardown::blocked(
-                    dir,
-                    serde_json::to_value(&binding).unwrap_or_default(),
-                ));
+                return Err(destroy_blocked(dir, &binding));
             }
             let mut s = session().await?;
             for name in COMPOSE_NAMES {

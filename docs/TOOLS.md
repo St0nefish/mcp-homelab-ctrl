@@ -6898,7 +6898,8 @@ emitted.
   always prints the preflight first. `--dry-run` stops there and exits 1 when
   blockers remain that the requested remediation flags do not cover, so its
   exit status says whether the same flags without `--dry-run` would proceed.
-  A dry run that reports blockers the flags do cover exits 0.
+  A dry run that reports blockers the flags do cover exits 0; on btrfs no flag
+  covers a blocker (§btrfs subvolumes).
   Otherwise the dataset name must be retyped to confirm, unless `--yes` (`-y`);
   a stdin that is not a terminal is refused without `--yes`. `--release-holds`
   releases every hold the preflight lists, and the destroy re-checks each
@@ -7045,7 +7046,9 @@ The changelog area of a btrfs change is `btrfs`. The `hlctrl` commands of the
 same names (`dataset-create`, `dataset-destroy`, `snapshot-list`,
 `snapshot-create`, `snapshot-destroy`) take the same paths with the same
 refusals; `hlctrl dataset-destroy --dry-run` prints the btrfs preflight and
-exits 1 when anything blocks.
+exits 1 when anything blocks, an uninspected process included: with
+`--accept-uninspected` too, because the helper refuses the delete while one
+runs.
 
 ### `homelab_dataset_create`
 
@@ -9625,8 +9628,9 @@ call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
 inspect (`uninspected_process`), unless `accept_uninspected`: on ZFS that
 covers the whole call, the replica's destroy included; on btrfs only the
 plan, and such a process still there after `compose_down` stops the
-`destroy` step with nothing removed, because the helper would refuse the
-delete once the compose files were gone. The approval's steps say what is
+`destroy` step (`denied`, rule `uninspected_process`) with nothing of the
+storage removed, because the helper would refuse the
+delete once the compose files were gone; the steps before it stand. The approval's steps say what is
 accepted and name the processes seen. On ZFS: a hold not in
 `release_holds`, a clone, a mount
 or a holder that is not one of the project's own containers (those the
@@ -9675,7 +9679,9 @@ destroy: a failed destroy leaves the data snapshotted) and
 `standards.nodes.<node>.replica` node, unless `keep_replica`); on btrfs
 the subvolume's delete preflight run again first (a holder, a mount or a
 snapshot that is not a `pre-` one that appeared since the plan fails the step
-with nothing removed), then its compose files removed (the helper refuses to
+with nothing of the storage removed: `lifecycle:destroy_blocked`, or
+`uninspected_process` when a process that could not be inspected is among
+them), then its compose files removed (the helper refuses to
 delete a subvolume that still holds one), each `pre-` snapshot deleted
 (oldest first; only `pre-` snapshots are the teardown's), then the
 subvolume deleted, the helper re-checking every blocker under its lock. A

@@ -371,7 +371,21 @@ async fn accepting_on_btrfs_covers_the_plan_and_never_strands_the_subvolume() {
     let (j, cause) = partial(e);
     let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
     assert_eq!(destroy.status, Failed, "{}", j.render());
-    assert_eq!(rule(&cause).as_deref(), Some("lifecycle:destroy_blocked"));
+    // The rule whose hint is to stop the process, not to accept it, and no
+    // claim that nothing changed: the project is down by now.
+    assert_eq!(
+        rule(&cause).as_deref(),
+        Some(crate::fs::btrfs_mutate::UNINSPECTED_RULE)
+    );
+    let env = crate::error::envelope(&cause);
+    assert_eq!(env["data"]["blockers"][0]["pid"], 4242, "{env}");
+    let text = cause.to_string();
+    assert!(!text.contains("nothing was changed"), "{text}");
+    assert!(
+        text.contains("nothing of its storage was removed")
+            && text.contains("steps before this one stand"),
+        "{text}"
+    );
     assert!(t.lab.apps().join("media/compose.yaml").is_file());
     t.lab.st().uninspected.clear();
     let j = super::teardown::teardown(&t.ctx(), req).await.unwrap();
@@ -1544,6 +1558,10 @@ async fn a_blocker_that_appears_after_the_plan_removes_nothing_on_btrfs() {
             rule(&cause).as_deref(),
             Some("lifecycle:destroy_blocked"),
             "{late}: {cause:?}"
+        );
+        assert!(
+            !cause.to_string().contains("nothing was changed"),
+            "{late}: {cause}"
         );
         {
             let st = t.lab.st();

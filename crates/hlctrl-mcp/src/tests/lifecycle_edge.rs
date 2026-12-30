@@ -91,6 +91,20 @@ async fn teardown_accepts_an_uninspected_process_only_when_told() {
     assert_eq!(out.0["outcome"], "complete", "{}", out.0);
     assert_eq!(asked.len(), 1);
     assert_steps_listed(&asked[0], &["process 4242 (fuse-overlayfs)"]);
+    // A process names itself, and the journal's actions quote it.
+    assert!(
+        out.0["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["action"].as_str().unwrap().contains("fuse-overlayfs")),
+        "{}",
+        out.0
+    );
+    assert!(
+        crate::untrusted::paths("homelab_project_teardown").contains(&"/steps/*/action"),
+        "the actions are marked"
+    );
 }
 
 #[tokio::test]

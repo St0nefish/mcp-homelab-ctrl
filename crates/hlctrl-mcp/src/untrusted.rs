@@ -496,9 +496,12 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/next/*/args",
         ],
     ),
+    // As a project lifecycle's journal; the destroy step's action names the
+    // processes it accepts, by the names they gave themselves.
     (
         "homelab_project_teardown",
         &[
+            "/steps/*/action",
             "/steps/*/detail",
             "/steps/*/error/message",
             "/dependents/*/text",

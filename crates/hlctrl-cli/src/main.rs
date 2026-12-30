@@ -387,7 +387,7 @@ enum Cmd {
         /// process, which may then hold the dataset. The preflight names each.
         /// On ZFS a dataset one does hold is still refused as busy, but its
         /// snapshots may already be gone by then; on btrfs the node refuses
-        /// the delete while such a process runs.
+        /// the delete while such a process runs, so `--dry-run` exits 1 then.
         #[arg(long)]
         accept_uninspected: bool,
         /// Why; recorded in the changelog once the dataset is destroyed (not

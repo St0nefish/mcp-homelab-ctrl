@@ -438,9 +438,9 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "lifecycle:destroy_blocked" => h(
             "lifecycle",
-            "Clear each blocker in `data.blockers` (`release_holds`; operator: \
-             `accept_uninspected`); for a mount unit remove its declaration, masking does not \
-             clear it.",
+            "Clear each blocker in `data.blockers`; a project teardown takes \
+             `release_holds` and (operator) `accept_uninspected`; for a mount unit remove its \
+             declaration.",
         ),
         crate::fs::btrfs_mutate::UNINSPECTED_RULE => h(
             "lifecycle",
@@ -793,6 +793,18 @@ mod tests {
         "lifecycle:service_has_dependents",
         "lifecycle:plan_changed",
     ];
+
+    /// The rule is a service removal's too, which has neither flag: the hint
+    /// names whose they are.
+    #[test]
+    fn the_destroy_blocked_hint_gives_its_flags_to_the_teardown() {
+        let h = denied_hint("lifecycle:destroy_blocked").unwrap();
+        assert!(
+            h.text.contains("a project teardown takes `release_holds`"),
+            "{}",
+            h.text
+        );
+    }
 
     /// Every bind rule id the helper emits that has a hint: each
     /// [`BindRule`] but `io`, which is the helper failing to inspect the path.

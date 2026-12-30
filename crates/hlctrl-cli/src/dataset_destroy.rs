@@ -251,7 +251,7 @@ impl FsObserver for StderrObserver {
 }
 
 /// Run the command. Returns `Ok(false)` for a `--dry-run` that found blockers
-/// the requested remediations do not cover (the caller exits non-zero), so the
+/// the requested remediations do not cover, on btrfs any blocker at all (the caller exits non-zero), so the
 /// exit status says whether the same flags without `--dry-run` would proceed.
 pub async fn run(
     inv: &Inventory,
@@ -502,9 +502,9 @@ async fn run_btrfs(
         } else {
             print!("{}", render_btrfs_preflight(&pre, &node));
         }
-        return Ok(pre.blockers.iter().all(|b| {
-            req.remediations.accept_uninspected && matches!(b, SubvolumeBlocker::Uninspected(_))
-        }));
+        // Whatever is accepted: the helper refuses the delete while a process
+        // it cannot inspect runs.
+        return Ok(pre.blockers.is_empty());
     }
     if req.json {
         eprint!("{}", render_btrfs_preflight(&pre, &node));
@@ -891,6 +891,47 @@ mod tests {
         };
         let v = error_json(&e);
         assert_eq!(v["blockers"][0]["kind"], "pool_root");
+    }
+
+    /// `--dry-run` answers whether the delete would go through: on btrfs not
+    /// while a process cannot be inspected, whatever is accepted, since the
+    /// helper refuses it; with nothing in the way it would.
+    #[tokio::test]
+    async fn a_btrfs_dry_run_fails_on_an_accepted_uninspected_process() {
+        use hlctrl_core::lifecycle::lab::{Filesystem, Lab, NODE};
+        let Some(lab) = Lab::with(Filesystem::Btrfs) else {
+            return;
+        };
+        let media = lab.apps().join("media");
+        // Not a project any more, so the process alone is in the way.
+        std::fs::remove_file(media.join("compose.yaml")).unwrap();
+        let cfg = Config::with_state_root(std::path::PathBuf::from("/nonexistent"));
+        let inv = lab.inventory();
+        let dataset = media.display().to_string();
+        let dry_run = |accept_uninspected| {
+            run(
+                &inv,
+                &cfg,
+                Arc::new(lab.h.clone()),
+                Request {
+                    dataset: &dataset,
+                    node: Some(NODE),
+                    dry_run: true,
+                    yes: false,
+                    remediations: Remediations {
+                        accept_uninspected,
+                        ..Remediations::default()
+                    },
+                    json: true,
+                    reason: None,
+                    changelog: Default::default(),
+                },
+            )
+        };
+        assert!(dry_run(false).await.unwrap());
+        lab.uninspected(4242, "fuse-overlayfs");
+        assert!(!dry_run(false).await.unwrap());
+        assert!(!dry_run(true).await.unwrap());
     }
 
     #[test]
