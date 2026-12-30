@@ -2354,6 +2354,113 @@ async fn an_unread_include_leaves_an_orphans_resources() {
     );
 }
 
+/// `kept` and `left_for_you` of the orphan's own volume and network, `(why,
+/// why)` each, with neither planned for removal and no step for them.
+fn spared(j: &super::Journal) -> (Vec<String>, Vec<String>) {
+    assert!(names(&j.removed, "volume").is_empty(), "{}", j.render());
+    assert!(names(&j.removed, "network").is_empty(), "{}", j.render());
+    assert_eq!(
+        statuses(j),
+        ids(&[("orphan_rm:media-old", NotRun), ("verify", NotRun)])
+    );
+    (
+        j.kept
+            .iter()
+            .filter(|i| i.detail.as_deref() == Some("media_old"))
+            .filter_map(|i| i.why.clone())
+            .collect(),
+        j.left_for_you
+            .iter()
+            .filter(|l| l.what.ends_with(" media_old"))
+            .map(|l| l.why.clone())
+            .collect(),
+    )
+}
+
+/// A project of the node with no container, `other`, whose compose file is
+/// `text`.
+fn idle_project(t: &T, text: &str) {
+    let dir = t.lab.apps().join("other");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), text).unwrap();
+}
+
+/// A volume or network another project declares stays, though that project
+/// has no container to show it, however the declaration spells the name.
+#[tokio::test]
+async fn an_orphan_keeps_what_an_idle_project_declares() {
+    let svc = "name: other\n\nservices:\n  app:\n    image: nginx:latest\n";
+    for decl in [
+        "  x:\n    name: media_old\n    external: true\n",
+        "  media_old:\n    external: true\n",
+        "  x:\n    external:\n      name: media_old\n",
+        // Not external: compose uses the one that exists all the same.
+        "  x:\n    name: media_old\n",
+    ] {
+        let Some(t) = T::new() else { return };
+        leftovers(&t);
+        idle_project(&t, &format!("{svc}\nvolumes:\n{decl}\nnetworks:\n{decl}"));
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+            .await
+            .unwrap();
+        let (kept, left) = spared(&pre);
+        assert_eq!(kept.len(), 2, "{decl}: {kept:?} {left:?}");
+        assert!(
+            kept.iter()
+                .all(|w| w.ends_with("project declares it: other"))
+        );
+        service::remove(&t.ctx(), rm("media", "old")).await.unwrap();
+        assert!(volume_names(&t).contains(&"media_old".to_string()));
+        assert!(network_names(&t).contains(&"media_old".to_string()));
+    }
+
+    // One section says nothing of the other, and another name is no claim.
+    let Some(t) = T::new() else { return };
+    leftovers(&t);
+    idle_project(
+        &t,
+        &format!("{svc}\nvolumes:\n  media_old:\n    external: true\n"),
+    );
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert!(names(&pre.removed, "volume").is_empty());
+    assert_eq!(names(&pre.removed, "network"), ["media_old"]);
+}
+
+/// Another project that cannot be rendered, or whose declarations cannot all
+/// be read, leaves both to the owner, naming the project.
+#[tokio::test]
+async fn an_orphan_leaves_what_another_project_might_declare() {
+    let svc = "name: other\n\nservices:\n  app:\n    image: nginx:latest\n";
+    for (text, why) in [
+        (svc.to_string(), "could not be rendered"),
+        (
+            format!("include:\n  - ../shared.yaml\n{svc}"),
+            "includes a file that was not read",
+        ),
+    ] {
+        let Some(t) = T::new() else { return };
+        leftovers(&t);
+        std::fs::write(t.lab.apps().join("shared.yaml"), "services: {}\n").unwrap();
+        idle_project(&t, &text);
+        if why == "could not be rendered" {
+            t.lab.unrenderable("other");
+        }
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+            .await
+            .unwrap();
+        let (kept, left) = spared(&pre);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(
+            left.iter()
+                .all(|w| w.contains("project other: ") && w.contains(why)),
+            "{left:?}"
+        );
+    }
+}
+
 /// With anchors: no definition and no container is `not_found`; a defined
 /// service's removal is still edited by hand.
 #[tokio::test]

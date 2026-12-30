@@ -44,6 +44,7 @@ use hlctrl_priv::yaml::Value as Yaml;
 use super::Dependent;
 use super::ctx::LifecycleCtx;
 use crate::error::{HlError, Result};
+use crate::files::validate::RenderCheck;
 
 /// The project a scan is about.
 #[derive(Debug, Clone)]
@@ -258,9 +259,6 @@ async fn other_projects(
 ) -> Result<Vec<(String, String, Option<u32>, String)>> {
     let roots =
         crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, s.node).await?;
-    let entry = ctx.entry(s.node)?;
-    let host = entry.ssh_host.clone();
-    let user = ctx.cfg.deploy_user.clone();
     let others: Vec<ProjectName> = roots
         .keys()
         .filter(|p| p.as_str() != s.project.as_str())
@@ -268,26 +266,7 @@ async fn other_projects(
         .collect();
     let nets: BTreeSet<&str> = s.networks.iter().map(String::as_str).collect();
     let dir_prefix = format!("{}/", s.dir);
-    let found = stream::iter(others)
-        .map(|p| {
-            let host = host.clone();
-            let user = user.clone();
-            async move {
-                let check = crate::files::validate::dry_run(
-                    ctx.runner.as_ref(),
-                    &host,
-                    &user,
-                    &p,
-                    Role::Admin,
-                    None,
-                )
-                .await;
-                (p, check)
-            }
-        })
-        .buffer_unordered(RENDER_PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
+    let found = render_projects(ctx, s.node, others).await?;
     let mut out = Vec::new();
     for (p, check) in found {
         // A project that does not render is not this scan's to judge.
@@ -344,6 +323,38 @@ async fn other_projects(
     }
     out.sort();
     Ok(out)
+}
+
+/// The admin's render of each of `projects` on `node` as it stands, at most
+/// [`RENDER_PARALLEL`] at once, in no particular order. One that does not
+/// render is its error.
+///
+/// # Errors
+///
+/// `unknown_node`.
+pub(super) async fn render_projects(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    projects: Vec<ProjectName>,
+) -> Result<Vec<(ProjectName, Result<RenderCheck>)>> {
+    let host = &ctx.entry(node)?.ssh_host;
+    let user = &ctx.cfg.deploy_user;
+    Ok(stream::iter(projects)
+        .map(|p| async move {
+            let check = crate::files::validate::dry_run(
+                ctx.runner.as_ref(),
+                host,
+                user,
+                &p,
+                Role::Admin,
+                None,
+            )
+            .await;
+            (p, check)
+        })
+        .buffer_unordered(RENDER_PARALLEL)
+        .collect::<Vec<_>>()
+        .await)
 }
 
 /// The byte offsets in `text` where `path` occurs as a whole path: not
@@ -437,34 +448,12 @@ pub async fn external_consumers(
 ) -> Result<Vec<(ProjectName, String, Option<u32>)>> {
     let roots =
         crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, node).await?;
-    let entry = ctx.entry(node)?;
-    let host = entry.ssh_host.clone();
-    let user = ctx.cfg.deploy_user.clone();
     let others: Vec<ProjectName> = roots
         .keys()
         .filter_map(|p| ProjectName::parse(p).ok())
         .filter(|p| !exclude.contains(p))
         .collect();
-    let found = stream::iter(others)
-        .map(|p| {
-            let host = host.clone();
-            let user = user.clone();
-            async move {
-                let check = crate::files::validate::dry_run(
-                    ctx.runner.as_ref(),
-                    &host,
-                    &user,
-                    &p,
-                    Role::Admin,
-                    None,
-                )
-                .await;
-                (p, check)
-            }
-        })
-        .buffer_unordered(RENDER_PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
+    let found = render_projects(ctx, node, others).await?;
     let mut out = Vec::new();
     for (p, check) in found {
         let Some(src) = check.ok().and_then(|c| c.standards) else {

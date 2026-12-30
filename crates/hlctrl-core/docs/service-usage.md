@@ -1426,7 +1426,8 @@ than by hand: each is one call that plans every step first and then runs them in
   show as orphans in `homelab_docker_volumes`. No file is edited, so the compose file may
   use anchors or anything else. For the **admin** the named volumes and networks only the
   orphan used go too: labelled with the project, used by no other container (stopped ones
-  included) and declared by no compose or included file. `remove_data` decides the volumes
+  included) and declared by no compose or included file, of this project or of any other
+  on the node. `remove_data` decides the volumes
   (a removed volume has no undo); what cannot be shown to be the orphan's alone stays, in
   `kept` or `left_for_you`. A **tenant** removes the containers only and finds the volumes
   and networks in `left_for_you`. No definition remains to say what else the service used,

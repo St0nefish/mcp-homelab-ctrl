@@ -9528,13 +9528,17 @@ A volume or network is removed only when all of these hold: it carries the
 project's compose label; no container outside the ones being removed uses
 it, stopped ones included (`docker.volume_ls` names a volume's users;
 `docker.networks` lists only running members, so every other container that
-is not running is read with `docker.container_detail`); and no compose or
-included file declares it (read from the files as written, merge keys
-applied, and the render). The volumes follow `remove_data`; the networks go
-either way. One that is shared, declared, not labelled with the project or
-kept by `remove_data: false` is in `kept` or `left_for_you`; so is one that
+is not running is read with `docker.container_detail`); no compose or
+included file of the project declares it (read from the files as written, merge keys
+applied, and the render); and none of any other project on the node declares
+that docker name, `external` or not, whether or not that project has a
+container (`compose.discover`, then `compose.config` of each, read only when
+something is left to remove). The volumes follow `remove_data`; the networks go
+either way. One that is shared, declared (by another project: its `why` names it), not
+labelled with the project or kept by `remove_data: false` is in `kept` or `left_for_you`; so is one that
 cannot be shown to be the orphan's alone (a compose file not read or
-parsed, a truncated list, a container that cannot be inspected). The volume
+parsed, a truncated list, a container that cannot be inspected, another project
+that does not render or whose files were not all read, which the item names). The volume
 and network lists are the admin's, so for a **tenant** nothing but the
 containers is removed: the volumes and networks they used are in
 `left_for_you` (`kept` when a compose file declares them).
