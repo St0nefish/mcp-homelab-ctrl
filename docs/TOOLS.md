@@ -6024,7 +6024,8 @@ digest.
   `routine` (a routine op without `changelog: true`), the first that applies
   (§Conventions, *The automatic changelog entry*).
 
-  The success body also carries `dropped_lines` (when non-zero),
+  The success body also carries `dropped_lines` (when non-zero), `note` (an
+  `rmi` that could not enable every profile),
   `image_status` (`pull`), `stage` (`up`, for a `rebuild` with build options),
   and the request's `services`, `signal`, `no_cache`, `pull` and
   `force_recreate` when given.
@@ -6512,7 +6513,7 @@ compose files and runs `docker compose`.
       does not enable. When compose cannot list the profiles, or refuses the
       project with all of them on (two profiles' services sharing a
       `container_name`), it runs with compose's default, as `down` does, and
-      its output's first line says so. The
+      the success body's `note` says so. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
     For both callers, and for `hlctrl compose` too, `down` and `rmi` do not
@@ -9028,7 +9029,8 @@ undone.
 
 Give a project its own reverse-proxy network on a node's traefik, or take
 one away. Op `project.route`, mode `dynamic` (trigger `rp_change`: an edit of
-traefik's file, or a removal whose steps name a stopped container).
+traefik's file, or a removal whose steps name a stopped container or say that
+one could not be checked).
 
 **Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
 `[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`

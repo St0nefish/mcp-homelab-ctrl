@@ -13,7 +13,7 @@ pub enum AppEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Tick,
-    Docker(RunEvent),
+    Docker(Box<RunEvent>),
     /// Terminal closed (EOF / SIGHUP) or unrecoverable input error — the run
     /// loop must break and restore the terminal cleanly.
     Quit,
@@ -68,7 +68,7 @@ pub async fn next_event(
         // when docker events arrive continuously.
 
         Some(docker_event) = docker_rx.recv() => {
-            AppEvent::Docker(docker_event)
+            AppEvent::Docker(Box::new(docker_event))
         }
         maybe_event = input_stream.next() => {
             // Terminal closed (EOF/SIGHUP → None) or unrecoverable error — signal

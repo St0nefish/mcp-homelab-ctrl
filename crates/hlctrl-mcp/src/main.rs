@@ -7888,8 +7888,9 @@ impl HomelabServer {
                        `left_for_you` and does not fail the call. `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
-                       it, attached containers and stopped ones that need a network (named \
-                       in the approval too; none stops the call), named volumes, policy \
+                       it, attached containers (a running one fails `own_networks`) and \
+                       stopped ones that need a network (named in the approval too, and \
+                       they stop nothing), named volumes, policy \
                        entries, sanoid sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
                        not in `release_holds`, clones, mounts, other holders, processes the \
@@ -8532,6 +8533,7 @@ impl HomelabServer {
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             }
         });
@@ -10239,6 +10241,14 @@ fn build_compose_success(
         && let Some(obj) = body.as_object_mut()
     {
         obj.insert("dropped_lines".into(), json!(result.dropped_lines));
+    }
+    if result.without_profiles
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "note".into(),
+            json!(hlctrl_priv::proto::docker_ops::RMI_WITHOUT_PROFILES),
+        );
     }
     body
 }
@@ -13816,6 +13826,12 @@ mod tests {
         let v = build_compose_success("up", "monitoring", "box1", &result, json!({}));
         assert_eq!(v["dropped_lines"], 1234);
         assert_eq!(v["stdout"], "tail");
+        // What an `rmi` could not cover is said beside `ok: true`.
+        assert!(v.get("note").is_none());
+        let said = hlctrl_priv::proto::docker_ops::RMI_WITHOUT_PROFILES;
+        result.without_profiles = true;
+        let v = build_compose_success("rmi", "monitoring", "box1", &result, json!({}));
+        assert_eq!(v["note"], said);
     }
 
     /// A pull's result says which containers `up -d` would put on a new image;

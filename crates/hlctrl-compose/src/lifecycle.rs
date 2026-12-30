@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::dispatch::run_compose_streaming;
-use crate::event::RunEvent;
 use crate::model::{BuildOpts, ComposeCmd, ComposeTarget};
 
 /// The dispatch-backed [`ComposeStep`].
@@ -80,18 +79,9 @@ impl ComposeStep for DispatchCompose {
         .with_holder_tool(self.tool)
         .with_services(services.iter().map(ToString::to_string).collect());
         let (tx, mut rx) = mpsc::channel(256);
-        // Of the output, the detail keeps one line: images may be left. The
-        // result's tail could have dropped it.
-        let drain = tokio::spawn(async move {
-            let mut without_profiles = false;
-            while let Some(ev) = rx.recv().await {
-                without_profiles |=
-                    matches!(&ev, RunEvent::Output { line, .. } if line == RMI_WITHOUT_PROFILES);
-            }
-            without_profiles
-        });
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let out = run_compose_streaming(self.runner.as_ref(), &target, cmd_of(&verb)?, tx).await;
-        let without_profiles = drain.await.unwrap_or_default();
+        let _ = drain.await;
         let out = out?;
         // A run of named services none of which has a container keeps its
         // typed error: a lifecycle that knows the service from its compose
@@ -119,7 +109,7 @@ impl ComposeStep for DispatchCompose {
             "services": services.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "duration_ms": out.duration_ms,
         });
-        if without_profiles {
+        if out.without_profiles {
             detail["note"] = RMI_WITHOUT_PROFILES.into();
         }
         Ok(detail)

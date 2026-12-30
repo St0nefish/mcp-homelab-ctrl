@@ -554,3 +554,33 @@ fn a_write_shows_the_attributes_it_sets() {
     assert!(!build(&plain).contains("chmod"));
     assert_ne!(plain.digest(), chmod.digest());
 }
+
+/// A step is shown whole, however long: a teardown names at its end the
+/// stopped containers that lose their network.
+#[test]
+fn a_long_step_is_wrapped_and_never_cut() {
+    let (_, mut r) = examples(true)
+        .into_iter()
+        .find(|(_, r)| {
+            r.reasons
+                .iter()
+                .any(|r| matches!(r, Reason::LifecycleSteps { .. }))
+        })
+        .unwrap();
+    let names: Vec<String> = (0..20)
+        .map(|i| format!("other-backup-runner-{i}"))
+        .collect();
+    for reason in &mut r.reasons {
+        if let Reason::LifecycleSteps { steps, .. } = reason {
+            steps[0] = format!("compose down; stopped: {}", names.join(", "));
+        }
+    }
+    fit(&mut r).unwrap();
+    let text = build(&r);
+    // The wrap may fall inside a name.
+    let joined: String = text.lines().map(str::trim_start).collect();
+    for n in &names {
+        assert!(joined.contains(n.as_str()), "{n}: {text}");
+    }
+    assert!(!text.contains("(cut)"), "{text}");
+}

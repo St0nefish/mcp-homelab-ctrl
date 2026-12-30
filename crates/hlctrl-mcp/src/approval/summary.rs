@@ -550,7 +550,8 @@ fn reason_long(r: &Reason) -> String {
             escape_line(op)
         ),
         Reason::RpChange { node, network, add } => format!(
-            "it {} {} on {}'s traefik, which recreates traefik (about 2 s without any route)",
+            "it {} {} on {}'s traefik; an edit of its file recreates traefik (about 2 s without \
+             any route)",
             if *add { "adds" } else { "removes" },
             shown_str(network, false),
             shown_str(node, false)
@@ -950,10 +951,8 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
         if let Reason::LifecycleSteps { steps, .. } = r {
             out.push("Steps:".to_string());
             for (i, s) in steps.iter().enumerate() {
-                out.push(capped(
-                    &format!("  {}. {}", i + 1, shown_str(s, false)),
-                    ITEM_MAX,
-                ));
+                // Whole: a step can name what it breaks at its end.
+                out.extend(wrapped(&format!("  {}. ", i + 1), &shown_str(s, false)));
             }
         }
     }

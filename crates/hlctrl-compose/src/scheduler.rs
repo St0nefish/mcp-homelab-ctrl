@@ -148,6 +148,7 @@ impl Scheduler {
                             lock_failed: false,
                             stage: None,
                             dropped_lines: 0,
+                            without_profiles: false,
                             error: None,
                         };
                         let _ = tx
@@ -277,6 +278,7 @@ impl Scheduler {
                         lock_failed: false,
                         stage: None,
                         dropped_lines: 0,
+                        without_profiles: false,
                         error: None,
                     };
                     let _ = tx
@@ -388,6 +390,7 @@ impl Scheduler {
                                     lock_failed: false,
                                     stage: None,
                                     dropped_lines: 0,
+                                    without_profiles: false,
                                     error: None,
                                 };
                                 return finish!(result, false);
@@ -422,6 +425,7 @@ impl Scheduler {
                                         lock_failed: false,
                                         stage: None,
                                         dropped_lines: 0,
+                                        without_profiles: false,
                                         error: None,
                                     };
                                     return finish!(result, false);
@@ -578,6 +582,7 @@ impl Scheduler {
                         lock_failed: false,
                         stage: None,
                         dropped_lines: 0,
+                        without_profiles: false,
                         error: None,
                     };
                     let _ = tx
@@ -616,6 +621,7 @@ impl Scheduler {
                     lock_failed: false,
                     stage: None,
                     dropped_lines: 0,
+                    without_profiles: false,
                     error: None,
                 })
             })
@@ -651,6 +657,7 @@ pub(crate) fn call_failure(
         lock_failed,
         stage,
         dropped_lines: 0,
+        without_profiles: false,
         error: Some(Box::new(envelope(e))),
     }
 }

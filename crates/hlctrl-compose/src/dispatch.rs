@@ -21,7 +21,8 @@ use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::stream_lines::{LineSink, StreamLine};
 use hlctrl_priv::proto::Op;
 use hlctrl_priv::proto::docker_ops::{
-    BuildParams, ComposeBuild, ComposeLocate, ComposeRun, ComposeVerb, ProjectParams, RunParams,
+    BuildParams, ComposeBuild, ComposeLocate, ComposeRun, ComposeVerb, ProjectParams,
+    RMI_WITHOUT_PROFILES, RunParams,
 };
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode};
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
@@ -227,6 +228,8 @@ impl Tail {
 struct Tails {
     stdout: Tail,
     stderr: Tail,
+    /// [`ComposeResult::without_profiles`].
+    without_profiles: bool,
 }
 
 /// Where a streaming helper call is made: on the node's pooled client (the
@@ -293,6 +296,7 @@ async fn stream_op<O: Op>(
                 }
             }
             if is_stderr {
+                tails.without_profiles |= line == RMI_WITHOUT_PROFILES;
                 tails.stderr.push(line);
             } else {
                 tails.stdout.push(line);
@@ -473,6 +477,7 @@ fn failed(
         stdout: tails.stdout.text(),
         duration_ms: start.elapsed().as_millis() as u64,
         dropped_lines: tails.stdout.dropped + tails.stderr.dropped,
+        without_profiles: tails.without_profiles,
         ..call_failure(target, &e, stage)
     }
 }
@@ -502,6 +507,7 @@ fn finished(
         lock_failed: false,
         stage,
         dropped_lines: tails.stdout.dropped + tails.stderr.dropped,
+        without_profiles: tails.without_profiles,
         error: None,
     }
 }

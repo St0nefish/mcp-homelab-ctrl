@@ -1219,6 +1219,8 @@ async fn an_attached_container_that_is_not_running_is_listed_once() {
         .map(|d| d.text.as_str())
         .collect();
     assert_eq!(found, ["container other-paused (project other)"]);
+    // Nor does the approval call it stopped: docker refuses its network.
+    assert!(!pre.steps.iter().any(|s| s.action.contains("other-paused")));
 }
 
 /// A stopped container that cannot be read is said in the approval and the

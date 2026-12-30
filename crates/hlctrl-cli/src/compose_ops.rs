@@ -1860,6 +1860,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -1978,6 +1979,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -2386,6 +2388,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -2427,6 +2430,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: Some(Box::new(hlctrl_core::error::envelope(&refusal))),
             },
         };

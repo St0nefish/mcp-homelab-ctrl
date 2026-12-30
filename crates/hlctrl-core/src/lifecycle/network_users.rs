@@ -47,7 +47,9 @@ pub(super) enum Need {
 
 impl StoppedUsers {
     /// [`stopped_users`] for a removal that goes ahead whatever it finds: a
-    /// container list that cannot be read is one more thing not known.
+    /// container list that cannot be read is one more thing not known. One
+    /// attached to a network now (paused, restarting) is left out: docker
+    /// refuses the removal for it.
     pub(super) async fn read(
         ctx: &LifecycleCtx<'_>,
         node: &str,
@@ -55,7 +57,15 @@ impl StoppedUsers {
         networks: &BTreeSet<String>,
         leaving: &BTreeSet<String>,
     ) -> Self {
-        stopped_users(ctx, node, project, networks, leaving)
+        let mut leaving = leaving.clone();
+        if let Ok(client) = ctx.client(node)
+            && let Ok(live) = client.docker_networks(&Role::Admin).await
+        {
+            let rows = live.networks.into_iter();
+            let asked = rows.filter(|n| networks.contains(&n.name));
+            leaving.extend(asked.flat_map(|n| n.members).map(|m| m.container));
+        }
+        stopped_users(ctx, node, project, networks, &leaving)
             .await
             .unwrap_or_else(|e| Self {
                 unknown: vec![format!("the containers could not be listed ({e})")],
