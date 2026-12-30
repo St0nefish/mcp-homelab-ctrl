@@ -32,7 +32,8 @@
 //!    update. For a tag serving an index, the previous one is fetched by the
 //!    local id; an index whose entry for this platform is `P` is no update (it
 //!    changed only for another platform or an attestation), anything else is.
-//!    A previous index the registry no longer serves cannot be compared
+//!    A local id the registry does not serve (the index was replaced since, or
+//!    the image was built locally) cannot be compared
 //!    ([`RegistryError::PreviousIndexGone`]).
 //!
 //! A platform manifest is fetched by digest only when rules 1 and `P` did not
@@ -210,8 +211,8 @@ pub enum RegistryError {
     #[error("{image}: the index has no manifest for {platform}")]
     NoPlatform { image: String, platform: String },
     #[error(
-        "{url}: the previous index is no longer served, so it cannot be compared with the \
-         one the tag serves now"
+        "{url}: the registry does not serve the local image's digest (replaced since, or built \
+         locally), so it cannot be compared"
     )]
     PreviousIndexGone { url: String },
     #[error("{image}: the lookup took longer than {}s", deadline.as_secs())]
@@ -230,8 +231,8 @@ pub enum RegistryErrorKind {
     Unreachable,
     /// A request or the whole lookup ran out of time.
     Timeout,
-    /// The registry has no such repository or tag (`404`), or no longer
-    /// serves the previous index the comparison needs.
+    /// The registry has no such repository or tag (`404`), or does not serve
+    /// the local image's digest, which the comparison needs.
     NotFound,
     /// The registry is throttling (`429`).
     RateLimited,

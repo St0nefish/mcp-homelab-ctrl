@@ -3408,8 +3408,9 @@ just to *look* at whether an update is pending.
     token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
     `no_platform` (the index has no manifest for the local image's
     platform), `invalid_reference`, or `node_local_registry` (see below).
-    `not_found` also covers a comparison that needs the previous index when
-    the registry no longer serves it (see below).
+    `not_found` also covers a comparison that needs the local image's digest
+    when the registry does not serve it: replaced since, or built locally (see
+    below).
 - **`registry_digest`** — the digest the registry serves for the image's tag
   (an index's or a manifest's); `null` unless `registry.state` is `checked`.
   On Docker's containerd image store it can equal `local_digest`. On the
@@ -3451,10 +3452,11 @@ just to *look* at whether an update is pending.
   3. The local id is no `RepoDigests` digest (the classic store, or none
      recorded): `true`.
   4. Otherwise (the containerd store): `true` for a single manifest. For an
-     index, the previous one is fetched by the local id: `false` when its entry
+     index, the local image's is fetched by the local id: `false` when its entry
      for this platform is `P` (only another platform or an attestation
-     changed), else `true`. When the registry answers `404` for it, the image
-     is `check_failed` / `not_found` and `update_available` is `null`.
+     changed), else `true`. When the registry answers `404` for it (it was
+     replaced since, or the image was built locally), the image is
+     `check_failed` / `not_found` and `update_available` is `null`.
 - **Errors:** each `errors[]` entry is one failed project (or container), its
   cause in `error`. A project whose node was never reached has `error.error`
   `unreachable`; a `compose.ps` the helper refused carries the helper's error

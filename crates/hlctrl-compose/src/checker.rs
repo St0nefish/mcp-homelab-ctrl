@@ -1908,6 +1908,8 @@ mod tests {
         assert_eq!(c.update_available, Some(true));
     }
 
+    /// The registry does not serve the local digest: the index was replaced,
+    /// or the image was built here and never pushed. The message fits both.
     #[tokio::test]
     async fn containerd_previous_index_gone_cannot_be_compared() {
         let (c, _) = check_one(&index_digest(), &[index_digest()], newer_index()).await;
@@ -1917,7 +1919,7 @@ mod tests {
             RegistryCheck::CheckFailed { kind, message } => {
                 assert_eq!(*kind, RegistryErrorKind::NotFound);
                 assert!(
-                    message.contains("previous index is no longer served"),
+                    message.contains("replaced since, or built locally"),
                     "{message}"
                 );
             }
