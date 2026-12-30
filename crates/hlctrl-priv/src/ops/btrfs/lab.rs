@@ -37,6 +37,14 @@ fn sub(rel: &str) -> BtrfsSubvolumeParams {
     }
 }
 
+fn checked(rel: &str) -> BtrfsDestroyPreflightParams {
+    BtrfsDestroyPreflightParams {
+        role: crate::proto::Role::Admin,
+        subvolume: pref(rel),
+        report_uninspected: false,
+    }
+}
+
 fn kinds(c: &BtrfsDestroyCheck) -> Vec<&'static str> {
     c.blockers
         .iter()
@@ -140,7 +148,7 @@ fn lab_subvolume_lifecycle() {
 
     // The snapshot is a nested subvolume: the destroy is refused, and no
     // ancestor is reported as a blocker.
-    let pre = destroy_preflight(&env, &sub(web)).unwrap();
+    let pre = destroy_preflight(&env, &checked(web)).unwrap();
     assert_eq!(kinds(&pre), ["nested_subvolume"], "{:?}", pre.blockers);
     assert_eq!(pre.snapshots, std::slice::from_ref(&snap_name));
     let refused = subvolume_delete(
@@ -170,7 +178,7 @@ fn lab_subvolume_lifecycle() {
     // Nothing blocks it. (The mount and process blockers need a bind mount and
     // a child process, which this crate's sources may not spawn; they were
     // checked by hand against the same filesystem.)
-    let pre = destroy_preflight(&env, &sub(web)).unwrap();
+    let pre = destroy_preflight(&env, &checked(web)).unwrap();
     assert!(pre.blockers.is_empty(), "{:?}", pre.blockers);
     subvolume_delete(
         &env,

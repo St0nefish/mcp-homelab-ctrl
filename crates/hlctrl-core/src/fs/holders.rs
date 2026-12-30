@@ -349,6 +349,7 @@ mod tests {
             truncated: false,
             overlays: Vec::new(),
             host_peers: host,
+            uninspected: Vec::new(),
         })
     }
 
@@ -604,6 +605,7 @@ mod tests {
             truncated: false,
             overlays: Vec::new(),
             host_peers: Some(Vec::new()),
+            uninspected: Vec::new(),
         })
     }
 
@@ -664,6 +666,7 @@ mod tests {
             truncated: true,
             overlays: vec![],
             host_peers: None,
+            uninspected: Vec::new(),
         });
         assert!(s.holders.is_empty() && !s.containers_known && s.truncated);
         assert!(s.overlays.is_empty());
@@ -676,6 +679,7 @@ mod tests {
             containers_known: true,
             truncated: false,
             host_peers: None,
+            uninspected: Vec::new(),
             overlays: vec![wire::OverlayHolder {
                 mount_point: "/srv/merged".into(),
                 ns: 7,

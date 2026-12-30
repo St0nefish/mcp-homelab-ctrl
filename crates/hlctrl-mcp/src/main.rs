@@ -17029,6 +17029,7 @@ mod tests {
                 truncated: false,
                 overlays: vec![],
                 host_peers: Some(vec![]),
+                uninspected: Vec::new(),
             })
         });
         h.on::<ZfsDestroy, _>(move |p| {
@@ -39278,6 +39279,7 @@ nodes:
                 snapshots: vec![],
                 containers_known: true,
                 blockers,
+                uninspected: Vec::new(),
             }
         }
 

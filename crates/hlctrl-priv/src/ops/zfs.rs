@@ -2100,7 +2100,8 @@ fn plan_rename<'a>(
 /// would fail busy), a namespace mount of it the host's unmount does not
 /// remove (a container's `rprivate` bind: it would keep the old path alive
 /// and the container writing there), or an overlay with a directory on it.
-/// A walk cut at its bound refuses too.
+/// A walk cut at its bound refuses too, and so does a process that cannot be
+/// inspected (the scan's own error, which names it).
 ///
 /// A namespace that only has a propagated copy of the mount (a systemd
 /// unit's private namespace, any slave of the host's tree, a peer copy at
@@ -2127,12 +2128,14 @@ fn refuse_namespace_holders(
         .collect();
     let containers = env.containers.containers()?;
     let proc = env.proc()?;
-    let held = crate::zfs::holders::scan(&proc, from, &anchors, containers.as_deref()).map_err(
-        |e| match e {
-            crate::zfs::holders::ScanError::Fs(e) => helper_error(e, "/proc"),
-            crate::zfs::holders::ScanError::Output(e) => e.into(),
-        },
-    )?;
+    let held = crate::zfs::holders::scan(
+        &proc,
+        from,
+        &anchors,
+        containers.as_deref(),
+        crate::zfs::holders::OnRefusal::Fail,
+    )
+    .map_err(super::scan_error)?;
     if held.truncated {
         return Err(conflict(
             "held",

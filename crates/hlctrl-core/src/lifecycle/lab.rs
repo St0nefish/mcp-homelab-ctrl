@@ -956,6 +956,7 @@ impl Lab {
                 truncated: false,
                 overlays: vec![],
                 host_peers: Some(vec![]),
+                uninspected: Vec::new(),
             })
         });
 
@@ -2207,6 +2208,7 @@ impl Lab {
                     snapshots: snaps,
                     containers_known: true,
                     blockers,
+                    uninspected: Vec::new(),
                 })
             });
         }

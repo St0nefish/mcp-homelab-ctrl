@@ -12,9 +12,9 @@
 use serde::Serialize;
 
 use hlctrl_priv::proto::btrfs_ops::{
-    BtrfsBlocker, BtrfsDestroyPreflight, BtrfsSnapshot, BtrfsSnapshotDelete,
-    BtrfsSnapshotDeleteParams, BtrfsSnapshotParams, BtrfsSnapshots, BtrfsSubvolumeCreate,
-    BtrfsSubvolumeDelete, BtrfsSubvolumeDeleteParams, BtrfsSubvolumeParams,
+    BtrfsBlocker, BtrfsDestroyPreflight, BtrfsDestroyPreflightParams, BtrfsSnapshot,
+    BtrfsSnapshotDelete, BtrfsSnapshotDeleteParams, BtrfsSnapshotParams, BtrfsSnapshots,
+    BtrfsSubvolumeCreate, BtrfsSubvolumeDelete, BtrfsSubvolumeDeleteParams, BtrfsSubvolumeParams,
 };
 use hlctrl_priv::proto::types::{PathRef, PreOpSlug, Stat};
 
@@ -162,9 +162,10 @@ impl BtrfsManager {
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let c = client
-            .call::<BtrfsDestroyPreflight>(&BtrfsSubvolumeParams {
+            .call::<BtrfsDestroyPreflight>(&BtrfsDestroyPreflightParams {
                 role: self.role(),
                 subvolume,
+                report_uninspected: false,
             })
             .await?;
         Ok(SubvolumePreflight {
@@ -196,9 +197,10 @@ impl BtrfsManager {
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let checked = client
-            .call::<BtrfsDestroyPreflight>(&BtrfsSubvolumeParams {
+            .call::<BtrfsDestroyPreflight>(&BtrfsDestroyPreflightParams {
                 role: self.role(),
                 subvolume: subvolume.clone(),
+                report_uninspected: false,
             })
             .await?;
         let out = client
@@ -359,6 +361,7 @@ mod tests {
             snapshots: vec!["pre-web-20240101T000000".into()],
             containers_known: true,
             blockers,
+            uninspected: Vec::new(),
         }
     }
 
@@ -417,7 +420,7 @@ mod tests {
     #[tokio::test]
     async fn destroy_deletes_the_id_the_preflight_read() {
         let h = helper();
-        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsSubvolumeParams| Ok(check(vec![])));
+        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsDestroyPreflightParams| Ok(check(vec![])));
         h.on::<BtrfsSubvolumeDelete, _>(|p: BtrfsSubvolumeDeleteParams| {
             Ok(BtrfsDeleteResult {
                 deleted: p.subvolume,
@@ -446,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_destroy_keeps_the_helpers_conflict() {
         let h = helper();
-        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsSubvolumeParams| {
+        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsDestroyPreflightParams| {
             Ok(check(vec![BtrfsBlocker::DefaultSubvolume]))
         });
         h.on::<BtrfsSubvolumeDelete, _>(|_p: BtrfsSubvolumeDeleteParams| {
@@ -474,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn preflight_names_snapshots_by_absolute_path() {
         let h = helper();
-        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsSubvolumeParams| {
+        h.on::<BtrfsDestroyPreflight, _>(|_p: BtrfsDestroyPreflightParams| {
             Ok(check(vec![BtrfsBlocker::NestedSubvolume {
                 path: ".snapshots/pre-web-20240101T000000".into(),
                 subvolume_id: 301,

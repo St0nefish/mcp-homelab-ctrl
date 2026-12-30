@@ -185,6 +185,34 @@ pub fn helper_error(e: FsOpError, target: &str) -> HelperError {
     }
 }
 
+/// The wire envelope of a failed `/proc` scan. A failure reading one
+/// process's entry names it: `data.pid`, `data.comm` (when it could be
+/// read) and `data.entry` (`ns/mnt`, `mountinfo`, `cwd`, `root`, `exe`)
+/// beside the cause's own fields.
+pub fn scan_error(e: crate::zfs::holders::ScanError) -> HelperError {
+    use crate::zfs::holders::ScanError;
+    let msg = e.to_string();
+    match e {
+        ScanError::Fs(e) => helper_error(e, "/proc"),
+        ScanError::Output(e) => e.into(),
+        ScanError::Process {
+            pid,
+            comm,
+            what,
+            source,
+        } => {
+            let mut e = helper_error(source, "/proc")
+                .with("pid", pid)
+                .with("entry", what);
+            if let Some(comm) = comm {
+                e = e.with("comm", comm);
+            }
+            e.message = msg;
+            e
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Policy and floor check (§6.1 step "Policy check", §8)
 // ---------------------------------------------------------------------------

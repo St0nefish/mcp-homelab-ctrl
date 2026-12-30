@@ -187,6 +187,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "report_uninspected": {
+            "type": "boolean"
+          },
           "role": {
             "oneOf": [
               {
@@ -647,6 +650,40 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "uninspected": {
+            "items": {
+              "properties": {
+                "comm": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "errno": {
+                  "format": "int32",
+                  "type": "integer"
+                },
+                "pid": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "what": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "errno",
+                "pid",
+                "what"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           },
           "uuid": {
             "type": "string"
@@ -23874,6 +23911,9 @@
           "dataset": {
             "type": "string"
           },
+          "report_uninspected": {
+            "type": "boolean"
+          },
           "role": {
             "oneOf": [
               {
@@ -24384,6 +24424,40 @@
           },
           "truncated": {
             "type": "boolean"
+          },
+          "uninspected": {
+            "items": {
+              "properties": {
+                "comm": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "errno": {
+                  "format": "int32",
+                  "type": "integer"
+                },
+                "pid": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "what": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "errno",
+                "pid",
+                "what"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           }
         },
         "required": [

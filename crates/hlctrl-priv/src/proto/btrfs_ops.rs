@@ -6,6 +6,7 @@ use super::method::Method;
 use super::ops::{NoParams, Op};
 use super::role::Role;
 use super::types::{Mutated, PathRef, PreOpSlug};
+use super::zfs_ops::UninspectedProcess;
 
 /// `btrfs.filesystems`: every btrfs filesystem the node knows.
 pub struct BtrfsFilesystems;
@@ -301,8 +302,22 @@ pub struct BtrfsDestroyPreflight;
 
 impl Op for BtrfsDestroyPreflight {
     const METHOD: Method = Method::BtrfsDestroyPreflight;
-    type Params = BtrfsSubvolumeParams;
+    type Params = BtrfsDestroyPreflightParams;
     type Result = BtrfsDestroyCheck;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsDestroyPreflightParams {
+    pub subvolume: PathRef,
+    /// Report a process the kernel refuses to have inspected in
+    /// `uninspected` and go on. Unset, such a process fails the call, as it
+    /// always fails a delete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_uninspected: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// What stands between a subvolume (or a snapshot) and its deletion. The
@@ -323,6 +338,13 @@ pub struct BtrfsDestroyCheck {
     /// container's holder reported as a plain process.
     pub containers_known: bool,
     pub blockers: Vec<BtrfsBlocker>,
+    /// The processes that could not be inspected, in pid order: each may
+    /// hold the subvolume, and a delete is refused while one runs. At most
+    /// `holders::UNINSPECTED_MAX`; past that `blockers` has
+    /// `scan_truncated`. Filled only for a preflight with
+    /// `report_uninspected`; without it one fails the call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uninspected: Vec<UninspectedProcess>,
 }
 
 /// One reason a subvolume or snapshot cannot be deleted. None has a
@@ -355,7 +377,8 @@ pub enum BtrfsBlocker {
     },
     /// Another mount namespace (a container's, typically) mounts the
     /// subvolume or a directory in it: a bind mount keeps it in use after
-    /// the host's mounts are gone.
+    /// the host's mounts are gone. `mnt_ns` is 0 when the process's `ns/mnt`
+    /// was refused.
     NamespaceMount {
         pid: u32,
         comm: String,

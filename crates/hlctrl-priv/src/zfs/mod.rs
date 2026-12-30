@@ -26,6 +26,33 @@ pub mod parse;
 pub mod procfs;
 pub mod topology;
 
+/// A stand-in `/proc` entry the test's own uid is refused.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixtures are built with plain paths in a tempdir"
+)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    /// Make every access to `base/rel` fail `EACCES` for an unprivileged
+    /// uid: `rel` becomes a link into a directory without search permission.
+    pub(crate) fn refuse(base: &Path, rel: &str) {
+        let shut = base.join("refused");
+        if !shut.exists() {
+            std::fs::create_dir(&shut).unwrap();
+            // Readable, so the tempdir can still be removed.
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let at = base.join(rel);
+        if at.symlink_metadata().is_ok() {
+            std::fs::remove_file(&at).unwrap();
+        }
+        std::os::unix::fs::symlink(shut.join("x"), at).unwrap();
+    }
+}
+
 use crate::exec::{
     CaptureLimits, Captured, ChildStatus, Cmd, ExecError, LineFlow, LinesRun, Program, Programs,
 };

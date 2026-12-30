@@ -418,7 +418,12 @@ NixOS.
 - **Holder scan.** `proc.mount_holders` reads `/proc/<pid>/ns/mnt`, `cwd`, `root`, `exe` and
   each foreign namespace's mount table, which needs root and the host's `/proc`; it also runs
   `zfs list` and `zfs get mountpoint,canmount` on the tree (read-only) to place overlay
-  mounts by the tree's mountpoints. It does not inspect open file descriptors or memory maps,
+  mounts by the tree's mountpoints. Root can still be refused (`EACCES`) an entry of a process:
+  by the ptrace check when `CAP_SYS_PTRACE` or a security module's rules do not cover it. A
+  FUSE mount made in another user namespace can also refuse root a `stat`, so for `cwd`, `root`
+  and `exe` only the device is asked for, which it answers. A process still refused fails the
+  scan, or is listed as uninspected when the caller asked for that
+  (`docs/node-privileged-helper.md` §11.8). It does not inspect open file descriptors or memory maps,
   nor a mount namespace with no process in it.
 
 ### 2.9 Registry authentication

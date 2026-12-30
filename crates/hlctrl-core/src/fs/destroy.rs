@@ -166,9 +166,9 @@ use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode, Op};
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, DatasetType, FsTypeFilter, HOLDS_MAX, HostPeer, ListDepth, ListView,
-    MountPropagation, NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem, ProcMountHolders,
-    ProcMounts, ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy, ZfsDestroyKeys,
-    ZfsDestroyParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease,
+    MountHoldersParams, MountPropagation, NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem,
+    ProcMountHolders, ProcMounts, ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy,
+    ZfsDestroyKeys, ZfsDestroyParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease,
     ZfsReleaseParams, ZfsSnapshots, ZfsSnapshotsParams, ZfsUnmount, ZfsUnshare,
 };
 
@@ -1307,9 +1307,10 @@ impl ZfsManager {
     /// The mount-namespace holders of `root`.
     async fn holders(&self, conn: &mut Conn, root: &str) -> Result<HolderScan, FsError> {
         let r = conn
-            .call::<ProcMountHolders>(&DatasetParams {
+            .call::<ProcMountHolders>(&MountHoldersParams {
                 role: self.role(),
                 dataset: wire_dataset(root)?,
+                report_uninspected: false,
             })
             .await
             .map_err(|e| FsError::zfs_call(format!("Failed to read the holders of {root}"), e))?;
@@ -2364,6 +2365,7 @@ mod tests {
                 truncated: false,
                 overlays: n.overlays.clone(),
                 host_peers: n.host_peers.clone(),
+                uninspected: Vec::new(),
             })
         });
         let n = node.clone();
@@ -3123,6 +3125,7 @@ mod tests {
                 truncated: true,
                 overlays: Vec::new(),
                 host_peers: Some(Vec::new()),
+                uninspected: Vec::new(),
             })
         });
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();

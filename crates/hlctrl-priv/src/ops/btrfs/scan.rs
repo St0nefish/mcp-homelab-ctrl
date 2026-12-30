@@ -19,7 +19,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::proto::btrfs_ops::BtrfsBlocker;
-use crate::zfs::holders::{self, ContainerInit, ScanError};
+use crate::proto::zfs_ops::UninspectedProcess;
+use crate::zfs::holders::{
+    self, ContainerInit, Entry, Inspector, OnRefusal, ScanError, UNKNOWN_NS,
+};
 use crate::zfs::mountinfo::{DevId, Field, MountEntry, path_at_or_below};
 use crate::zfs::procfs::ProcRoot;
 
@@ -84,16 +87,13 @@ pub fn host_blockers(table: &[MountEntry], t: &Target<'_>) -> Vec<BtrfsBlocker> 
     out
 }
 
-fn comm(proc: &ProcRoot, pid: u32) -> Result<String, ScanError> {
-    Ok(proc
-        .read(&format!("{pid}/comm"), 64)?
-        .map(|b| String::from_utf8_lossy(crate::line::strip_line_ending_bytes(&b)).into_owned())
-        .unwrap_or_default())
-}
-
 /// The other mount namespaces and the processes that hold the subvolume,
 /// visiting at most `max_pids` pids (past that, [`BtrfsBlocker::ScanTruncated`]).
-/// `containers` names a namespace by its container when known.
+/// `containers` names a namespace by its container when known. The second
+/// value names the processes an entry of which was refused
+/// ([`OnRefusal::Report`]; `zfs::holders`, *Processes that cannot be
+/// inspected*): any of them may hold the subvolume. More than its bound is
+/// [`BtrfsBlocker::ScanTruncated`] too.
 ///
 /// # Errors
 ///
@@ -103,38 +103,45 @@ pub fn process_blockers(
     proc: &ProcRoot,
     t: &Target<'_>,
     containers: Option<&[ContainerInit]>,
+    on_refusal: OnRefusal,
     max_pids: usize,
-) -> Result<Vec<BtrfsBlocker>, ScanError> {
+) -> Result<(Vec<BtrfsBlocker>, Vec<UninspectedProcess>), ScanError> {
     let host_ns = proc
         .stat("self/ns/mnt")?
         .ok_or(crate::fsops::FsOpError::NotFound { what: "ns/mnt" })?
         .st_ino;
     let mut by_ns: BTreeMap<u64, String> = BTreeMap::new();
+    // Read on its own: the walk reports a process it is refused itself.
+    let mut inits = Inspector::new(proc, on_refusal);
     for c in containers.unwrap_or_default() {
-        if let Some(st) = proc.stat(&format!("{}/ns/mnt", c.pid))? {
-            by_ns.insert(st.st_ino, c.name.clone());
+        if let Entry::Read(ns) = inits.mnt_ns(c.pid)? {
+            by_ns.insert(ns, c.name.clone());
         }
     }
     let (pids, truncated) = holders::pids(proc, max_pids)?;
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let mut out = Vec::new();
+    let mut inspect = Inspector::new(proc, on_refusal);
     for pid in pids {
-        let Some(ns) = proc.stat(&format!("{pid}/ns/mnt"))? else {
-            continue;
+        let ns = match inspect.mnt_ns(pid)? {
+            Entry::Read(ns) => ns,
+            Entry::Gone => continue,
+            Entry::Refused => UNKNOWN_NS,
         };
-        let ns = ns.st_ino;
         let container = by_ns.get(&ns).cloned();
         // One namespace is read once, through the first of its processes
-        // whose table can be read.
+        // whose table can be read; an unknown one is each process's own.
         if ns != host_ns
             && !seen.contains(&ns)
-            && let Some(table) = holders::read_table(proc, &format!("{pid}/mountinfo"))?
+            && let Entry::Read(table) = inspect.table(pid)?
         {
-            seen.insert(ns);
+            if ns != UNKNOWN_NS {
+                seen.insert(ns);
+            }
             if table.iter().any(|m| on_subvolume(m, t) || overlay_on(m, t)) {
                 out.push(BtrfsBlocker::NamespaceMount {
                     pid,
-                    comm: comm(proc, pid)?,
+                    comm: inspect.comm(pid)?,
                     mnt_ns: ns,
                     container: container.clone(),
                 });
@@ -142,8 +149,8 @@ pub fn process_blockers(
         }
         let mut open = false;
         for link in ["cwd", "root", "exe"] {
-            if let Some(st) = proc.stat(&format!("{pid}/{link}"))?
-                && st.st_dev == t.st_dev
+            if let Entry::Read(dev) = inspect.device(pid, link)?
+                && dev == t.st_dev
             {
                 open = true;
             }
@@ -151,15 +158,16 @@ pub fn process_blockers(
         if open {
             out.push(BtrfsBlocker::OpenReference {
                 pid,
-                comm: comm(proc, pid)?,
+                comm: inspect.comm(pid)?,
                 container,
             });
         }
     }
-    if truncated {
+    let (uninspected, more_refused) = inspect.finish();
+    if truncated || more_refused {
         out.push(BtrfsBlocker::ScanTruncated);
     }
-    Ok(out)
+    Ok((out, uninspected))
 }
 
 #[cfg(test)]

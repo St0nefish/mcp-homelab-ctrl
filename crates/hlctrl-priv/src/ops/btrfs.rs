@@ -52,18 +52,19 @@ use crate::guard::{Decision, DenySource, Operation, Target};
 use crate::lock::KeySet;
 use crate::path::NormPath;
 use crate::proto::btrfs_ops::{
-    BtrfsBlocker, BtrfsDeleteResult, BtrfsDestroyCheck, BtrfsDestroyPreflight, BtrfsFilesystem,
-    BtrfsFilesystems, BtrfsSnapshot, BtrfsSnapshotDelete, BtrfsSnapshotDeleteParams,
-    BtrfsSnapshotParams, BtrfsSnapshotResult, BtrfsSnapshotRow, BtrfsSnapshots,
-    BtrfsSnapshotsResult, BtrfsSubvolumeCreate, BtrfsSubvolumeCreateResult, BtrfsSubvolumeDelete,
-    BtrfsSubvolumeDeleteParams, BtrfsSubvolumeInfo, BtrfsSubvolumeParams, BtrfsSubvolumeShow,
-    BtrfsSubvolumeShowParams, BtrfsSubvolumes, BtrfsSubvolumesParams, BtrfsSubvolumesResult,
-    BtrfsUsage, BtrfsUsageParams, BtrfsUsageResult,
+    BtrfsBlocker, BtrfsDeleteResult, BtrfsDestroyCheck, BtrfsDestroyPreflight,
+    BtrfsDestroyPreflightParams, BtrfsFilesystem, BtrfsFilesystems, BtrfsSnapshot,
+    BtrfsSnapshotDelete, BtrfsSnapshotDeleteParams, BtrfsSnapshotParams, BtrfsSnapshotResult,
+    BtrfsSnapshotRow, BtrfsSnapshots, BtrfsSnapshotsResult, BtrfsSubvolumeCreate,
+    BtrfsSubvolumeCreateResult, BtrfsSubvolumeDelete, BtrfsSubvolumeDeleteParams,
+    BtrfsSubvolumeInfo, BtrfsSubvolumeParams, BtrfsSubvolumeShow, BtrfsSubvolumeShowParams,
+    BtrfsSubvolumes, BtrfsSubvolumesParams, BtrfsSubvolumesResult, BtrfsUsage, BtrfsUsageParams,
+    BtrfsUsageResult,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::types::{Kind, PathRef, PreOpSlug, RelPath};
 use crate::server::Dispatcher;
-use crate::zfs::holders::ContainerLookup;
+use crate::zfs::holders::{ContainerLookup, OnRefusal};
 use crate::zfs::procfs::ProcRoot;
 use parse::{ParseError, Shown};
 
@@ -695,13 +696,16 @@ struct Subject<'a> {
 
 /// The blockers of deleting `s` ([`BtrfsDestroyCheck`]), `denial` (the
 /// policy's refusal, for the preflight) first. The delete ops refuse while
-/// any is found; the preflight reports them.
+/// any is found; the preflight reports them. A process that cannot be
+/// inspected fails the check, unless `on_refusal` has it reported in
+/// `uninspected`: the delete ops never do.
 fn destroy_check(
     env: &BtrfsEnv,
     prog: &ResolvedProgram,
     s: &Subject<'_>,
     project_dir: Option<String>,
     denial: Option<BtrfsBlocker>,
+    on_refusal: OnRefusal,
 ) -> Result<BtrfsDestroyCheck, HelperError> {
     let target = s.abs.to_string();
     let mut blockers: Vec<BtrfsBlocker> = denial.into_iter().collect();
@@ -744,10 +748,7 @@ fn destroy_check(
 
     // Mounts: the filesystem is the one the path is reached through.
     let proc = env.proc()?;
-    let scan_err = |e: crate::zfs::holders::ScanError| match e {
-        crate::zfs::holders::ScanError::Fs(e) => helper_error(e, "/proc"),
-        crate::zfs::holders::ScanError::Output(e) => e.into(),
-    };
+    let scan_err = super::scan_error;
     let table = crate::zfs::holders::read_table(&proc, "self/mountinfo")
         .map_err(scan_err)?
         .ok_or_else(|| HelperError::internal("the helper's mountinfo is unreadable"))?;
@@ -770,9 +771,10 @@ fn destroy_check(
     };
     blockers.extend(scan::host_blockers(&table, &t));
     let containers = env.containers.containers()?;
-    blockers.extend(
-        scan::process_blockers(&proc, &t, containers.as_deref(), env.max_pids).map_err(scan_err)?,
-    );
+    let (held, uninspected) =
+        scan::process_blockers(&proc, &t, containers.as_deref(), on_refusal, env.max_pids)
+            .map_err(scan_err)?;
+    blockers.extend(held);
     snapshots.sort();
     Ok(BtrfsDestroyCheck {
         subvolume_id: s.id,
@@ -781,6 +783,7 @@ fn destroy_check(
         snapshots,
         containers_known: containers.is_some(),
         blockers,
+        uninspected,
     })
 }
 
@@ -907,7 +910,7 @@ fn denial(rt: &Runtime, p: &PathRef, op: Operation, caller: &Caller) -> Option<B
 /// Read-only, and taken without a lock.
 pub fn destroy_preflight(
     env: &BtrfsEnv,
-    p: &BtrfsSubvolumeParams,
+    p: &BtrfsDestroyPreflightParams,
 ) -> Result<BtrfsDestroyCheck, HelperError> {
     let rt = &env.rt;
     let prog = rt.programs.get(Program::Btrfs)?;
@@ -929,6 +932,11 @@ pub fn destroy_preflight(
         &s,
         project_dir_of(&c, &p.subvolume.rel),
         denial(rt, &p.subvolume, Operation::Destroy, &Caller::of(&p.role)),
+        if p.report_uninspected {
+            OnRefusal::Report
+        } else {
+            OnRefusal::Fail
+        },
     )
 }
 
@@ -969,7 +977,14 @@ pub fn subvolume_delete(
         id,
         abs: &c.abs,
     };
-    let checked = destroy_check(env, prog, &s, project_dir_of(&c, &p.subvolume.rel), None)?;
+    let checked = destroy_check(
+        env,
+        prog,
+        &s,
+        project_dir_of(&c, &p.subvolume.rel),
+        None,
+        OnRefusal::Fail,
+    )?;
     if !checked.blockers.is_empty() {
         return Err(blocked(&target, &checked));
     }
@@ -1184,7 +1199,7 @@ pub fn snapshot_delete(
         id,
         abs: &snap_abs,
     };
-    let checked = destroy_check(env, prog, &s, None, None)?;
+    let checked = destroy_check(env, prog, &s, None, None, OnRefusal::Fail)?;
     if !checked.blockers.is_empty() {
         return Err(blocked(&target, &checked));
     }

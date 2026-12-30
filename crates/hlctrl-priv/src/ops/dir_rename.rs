@@ -267,10 +267,7 @@ fn comm(proc: &ProcRoot, pid: u32) -> String {
 /// `conflict` (`held`) when anything holds the directory at `abs` (see the
 /// module docs), naming each holder in `data.holders`.
 fn refuse_held(env: &DirRenameEnv, abs: &str) -> Result<(), HelperError> {
-    let scan_err = |e: ScanError| match e {
-        ScanError::Fs(e) => helper_error(e, "/proc"),
-        ScanError::Output(e) => e.into(),
-    };
+    let scan_err = super::scan_error;
     let proc = ProcRoot::open(&env.proc_base).map_err(|e| helper_error(e, &env.proc_base))?;
     let table = holders::read_table(&proc, "self/mountinfo")
         .map_err(scan_err)?

@@ -35,7 +35,7 @@ use crate::proto::wire::Request;
 use crate::proto::zfs_ops::DIFF_HIDDEN_MAX;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::Zfs;
-use crate::zfs::holders::{ContainerInit, ContainerLookup};
+use crate::zfs::holders::{ContainerInit, ContainerLookup, OnRefusal};
 use crate::zfs::mountinfo::DevId;
 use crate::zfs::procfs::ProcRoot;
 use crate::zfs::topology::ZfsTopology;
@@ -2729,6 +2729,183 @@ fn mount_holders_without_container_knowledge() {
     assert_eq!(result(&r)["holders"][0]["class"], "ns_only");
 }
 
+/// The entries of a process a scan reads.
+const ENTRIES: [&str; 5] = ["ns/mnt", "mountinfo", "cwd", "root", "exe"];
+
+/// Pid 200 in its own namespace with nothing on the dataset, refused
+/// `what`; pid 300 after it, with its cwd on the dataset.
+fn refused_fx(what: &str) -> Option<Fx> {
+    let fx = Fx::new(vec![ok(TREE_DATA, "tank/data\n")])?;
+    fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
+    fake_pid(&fx, 200, None, Path::new("/proc"), "fuse-overlayfs");
+    std::fs::write(
+        fx.path("proc/200/mountinfo"),
+        "90 1 0:77 / / rw - ext4 /dev/sda1 rw\n",
+    )
+    .unwrap();
+    fake_pid(&fx, 300, Some("proc/self/ns/mnt"), &fx.path("data"), "sh");
+    crate::zfs::test_support::refuse(&fx.path("proc/200"), what);
+    Some(fx)
+}
+
+/// Each entry the kernel refuses fails the scan with an error that names the
+/// process and the entry, its kind, errno and syscall kept.
+#[test]
+fn a_refused_process_fails_the_holder_scan_and_is_named() {
+    for what in ENTRIES {
+        let Some(fx) = refused_fx(what) else { return };
+        let r = fx.call("proc.mount_holders", json!({"dataset": "tank/data"}));
+        let e = &r["error"];
+        assert_eq!(e["data"]["kind"], "io", "{what}: {r}");
+        assert_eq!(e["data"]["errno"], 13, "{what}");
+        let syscall = match what {
+            "ns/mnt" => "stat(/proc)",
+            "mountinfo" => "openat(/proc)",
+            _ => "statx(/proc)",
+        };
+        assert_eq!(e["data"]["syscall"], syscall, "{what}");
+        assert_eq!(e["data"]["pid"], 200, "{what}");
+        assert_eq!(e["data"]["comm"], "fuse-overlayfs", "{what}");
+        assert_eq!(e["data"]["entry"], what);
+        let msg = e["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with(&format!(
+                "process 200 (fuse-overlayfs): /proc/200/{what}: {syscall} failed"
+            )),
+            "{msg}"
+        );
+    }
+}
+
+/// With `report_uninspected` the same process is listed and the scan goes
+/// on to the processes after it.
+#[test]
+fn a_refused_process_is_reported_when_asked_and_the_scan_goes_on() {
+    for what in ENTRIES {
+        let Some(fx) = refused_fx(what) else { return };
+        let r = fx.call(
+            "proc.mount_holders",
+            json!({"dataset": "tank/data", "report_uninspected": true}),
+        );
+        let res = result(&r);
+        assert_eq!(
+            res["uninspected"],
+            json!([{"pid": 200, "comm": "fuse-overlayfs", "what": [what], "errno": 13}]),
+            "{what}"
+        );
+        assert_eq!(res["truncated"], false);
+        let h = res["holders"].as_array().unwrap();
+        assert_eq!(h.len(), 1, "{what}: {res}");
+        assert_eq!(h[0]["pid"], 300);
+    }
+    // Nothing refused: the member is absent.
+    let Some(fx) = Fx::new(vec![ok(TREE_DATA, "tank/data\n")]) else {
+        return;
+    };
+    fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
+    let r = fx.call(
+        "proc.mount_holders",
+        json!({"dataset": "tank/data", "report_uninspected": true}),
+    );
+    assert!(result(&r).get("uninspected").is_none(), "{r}");
+}
+
+/// What can be read of a refused process still counts: a cwd on the dataset
+/// beside a refused `exe`, and, with the namespace unknown, its cwd and its
+/// own table's mounts, unless that table is the host's.
+#[test]
+fn a_partly_refused_process_is_still_a_holder() {
+    let scan = |fx: &Fx| {
+        let proc = ProcRoot::open(&fx.env.proc_base).unwrap();
+        crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None, OnRefusal::Report).unwrap()
+    };
+    let Some(fx) = Fx::new(vec![]) else { return };
+    fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
+    // 200: cwd on it, exe refused. 300: everything of its namespace refused,
+    // cwd on it. 400: namespace unknown, its own table mounts the dataset.
+    // 500: namespace unknown, its table is the host's.
+    fake_pid(&fx, 200, Some("proc/self/ns/mnt"), &fx.path("data"), "a");
+    fake_pid(&fx, 300, None, &fx.path("data"), "b");
+    fake_pid(&fx, 400, None, Path::new("/proc"), "c");
+    fake_pid(&fx, 500, None, Path::new("/proc"), "d");
+    std::fs::write(
+        fx.path("proc/400/mountinfo"),
+        "991 990 0:99 / /m rw - zfs tank/data rw\n",
+    )
+    .unwrap();
+    std::fs::copy(
+        fx.path("proc/self/mountinfo"),
+        fx.path("proc/500/mountinfo"),
+    )
+    .unwrap();
+    for (pid, what) in [
+        (200, "exe"),
+        (300, "ns/mnt"),
+        (300, "mountinfo"),
+        (400, "ns/mnt"),
+        (500, "ns/mnt"),
+    ] {
+        crate::zfs::test_support::refuse(&fx.path(&format!("proc/{pid}")), what);
+    }
+    let r = scan(&fx);
+    let held: Vec<_> = r
+        .holders
+        .iter()
+        .map(|h| (h.pid, h.refs.clone(), h.ns == 0))
+        .collect();
+    use crate::proto::zfs_ops::HolderRef;
+    assert_eq!(
+        held,
+        [
+            (200, vec![HolderRef::Cwd], false),
+            (300, vec![HolderRef::Cwd], true),
+            (400, vec![HolderRef::Mount], true),
+        ]
+    );
+    let refused: Vec<_> = r
+        .uninspected
+        .iter()
+        .map(|u| (u.pid, u.what.join(",")))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (200, "exe".to_string()),
+            (300, "ns/mnt,mountinfo".to_string()),
+            (400, "ns/mnt".to_string()),
+            (500, "ns/mnt".to_string()),
+        ]
+    );
+}
+
+/// More refused processes than the list holds is a truncated scan, never a
+/// complete-looking list.
+#[test]
+fn more_uninspected_processes_than_the_bound_is_truncated() {
+    use crate::zfs::holders::UNINSPECTED_MAX;
+    let Some(fx) = Fx::new(vec![]) else { return };
+    fx.mounts(&[("tank/data", &format!("{}/data", fx.td()), fx.dev)]);
+    let first = 1000;
+    let max = u32::try_from(UNINSPECTED_MAX).unwrap();
+    let scan = || {
+        let proc = ProcRoot::open(&fx.env.proc_base).unwrap();
+        crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None, OnRefusal::Report).unwrap()
+    };
+    for pid in first..first + max {
+        fake_pid(&fx, pid, Some("proc/self/ns/mnt"), Path::new("/proc"), "w");
+        crate::zfs::test_support::refuse(&fx.path(&format!("proc/{pid}")), "exe");
+    }
+    let r = scan();
+    assert_eq!(r.uninspected.len(), UNINSPECTED_MAX);
+    assert!(!r.truncated);
+    let last = first + max;
+    fake_pid(&fx, last, Some("proc/self/ns/mnt"), Path::new("/proc"), "w");
+    crate::zfs::test_support::refuse(&fx.path(&format!("proc/{last}")), "exe");
+    let r = scan();
+    assert_eq!(r.uninspected.len(), UNINSPECTED_MAX);
+    assert!(r.truncated);
+}
+
 // ---------------------------------------------------------------------------
 // nfsd.*
 // ---------------------------------------------------------------------------
@@ -3641,10 +3818,13 @@ fn a_truncated_holder_scan_says_so() {
         fake_pid(&fx, pid, Some("proc/self/ns/mnt"), &fx.path("data"), "w");
     }
     let proc = ProcRoot::open(&fx.env.proc_base).unwrap();
-    let all = crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None).unwrap();
+    let all =
+        crate::zfs::holders::scan(&proc, &ds("tank/data"), &[], None, OnRefusal::Fail).unwrap();
     assert!(!all.truncated);
     assert_eq!(all.holders.len(), 3);
-    let cut = crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), &[], None, 2).unwrap();
+    let cut =
+        crate::zfs::holders::scan_bounded(&proc, &ds("tank/data"), &[], None, OnRefusal::Fail, 2)
+            .unwrap();
     assert!(cut.truncated);
     assert_eq!(cut.holders.len(), 2);
     // The bound is far above a real node's process count.
@@ -4137,6 +4317,34 @@ fn rename_refuses_a_tree_another_namespace_holds() {
     assert_eq!(kind(&r), "conflict", "{r}");
     assert_eq!(data(&r, "reason"), "held");
     assert_eq!(data(&r, "pids"), &json!([200]));
+    assert!(!fx.ran("rename"));
+}
+
+/// A process that cannot be inspected may hold the tree: the rename refuses,
+/// naming it, and has no way to accept it.
+#[test]
+fn rename_refuses_while_a_process_cannot_be_inspected() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    fake_pid(
+        &fx,
+        200,
+        Some("proc/self/ns/mnt"),
+        Path::new("/proc"),
+        "fuse-overlayfs",
+    );
+    crate::zfs::test_support::refuse(&fx.path("proc/200"), "cwd");
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call(
+        "zfs.rename",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(kind(&r), "io", "{r}");
+    assert_eq!(data(&r, "pid"), 200);
+    assert_eq!(data(&r, "entry"), "cwd");
     assert!(!fx.ran("rename"));
 }
 

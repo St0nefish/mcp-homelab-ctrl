@@ -15,13 +15,13 @@ use crate::path::DatasetName;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::zfs_ops::{
-    DatasetParams, FsTypeFilter, MountHoldersResult, MountRow, NFSD_DEVS_MAX, NfsClientHeld,
-    NfsdClients, NfsdClientsParams, NfsdClientsResult, NfsdUnlockFilesystem, ProcMountHolders,
-    ProcMounts, ProcMountsParams, ProcMountsResult, UnlockResult,
+    DatasetParams, FsTypeFilter, MountHoldersParams, MountHoldersResult, MountRow, NFSD_DEVS_MAX,
+    NfsClientHeld, NfsdClients, NfsdClientsParams, NfsdClientsResult, NfsdUnlockFilesystem,
+    ProcMountHolders, ProcMounts, ProcMountsParams, ProcMountsResult, UnlockResult,
 };
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::OutputError;
-use crate::zfs::holders;
+use crate::zfs::holders::{self, OnRefusal};
 use crate::zfs::mount_unit::UnitDirs;
 use crate::zfs::mountinfo::{DevId, MountEntry, covered_flags};
 use crate::zfs::nfsd::{self, parse_info, parse_state_row};
@@ -126,7 +126,7 @@ fn mounts(
 fn mount_holders(
     env: &ZfsEnv,
     ctx: &mut CallContext<'_>,
-    p: DatasetParams,
+    p: MountHoldersParams,
 ) -> Result<MountHoldersResult, HelperError> {
     let d = p.dataset.name();
     dataset_check(&env.rt, d, Operation::Read)?;
@@ -145,10 +145,12 @@ fn mount_holders(
         .collect();
     let containers = env.containers.containers()?;
     let proc = env.proc()?;
-    holders::scan(&proc, d, &anchors, containers.as_deref()).map_err(|e| match e {
-        holders::ScanError::Fs(e) => helper_error(e, "/proc"),
-        holders::ScanError::Output(e) => e.into(),
-    })
+    let on_refusal = if p.report_uninspected {
+        OnRefusal::Report
+    } else {
+        OnRefusal::Fail
+    };
+    holders::scan(&proc, d, &anchors, containers.as_deref(), on_refusal).map_err(super::scan_error)
 }
 
 /// One client directory: how many of its states are on `devs`, with its
