@@ -175,10 +175,18 @@ pub async fn dependents(ctx: &LifecycleCtx<'_>, s: &Subject<'_>) -> Result<Vec<D
         let stopped = stopped_users(ctx, s.node, s.project, &names, &own).await?;
         for n in s.networks {
             let mut found = |text: String| push("foreign_attachment", n.clone(), None, text, false);
+            // One that is neither running nor stopped (paused, restarting) is
+            // a member too, and said above.
+            let member = |c: &str| {
+                nets.networks
+                    .iter()
+                    .filter(|r| r.name == *n)
+                    .any(|r| r.members.iter().any(|m| m.container == c))
+            };
             match stopped.of(n) {
                 Need::None => {}
                 Need::By(by) => {
-                    for c in by {
+                    for c in by.into_iter().filter(|c| !member(c)) {
                         let p = owner.get(&c).map_or("", String::as_str);
                         found(format!("stopped container {c} (project {})", nonempty(p)));
                     }

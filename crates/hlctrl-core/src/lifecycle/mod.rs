@@ -375,6 +375,12 @@ impl Journal {
             if let Some(why) = s.detail.get("why").and_then(Value::as_str) {
                 out.push_str(&format!(" ({why})"));
             }
+            // What the run found that the step's own text does not say.
+            if let Some(note) = s.detail.get("note").and_then(Value::as_str)
+                && !s.action.contains(note)
+            {
+                out.push_str(&format!("\n       note: {note}"));
+            }
             if let Some(e) = &s.error {
                 out.push_str(&format!(
                     "\n       error: {}",

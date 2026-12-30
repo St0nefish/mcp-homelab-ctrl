@@ -860,7 +860,9 @@ name, judged here.
   wins over that. `down` and `rmi` are per project: they stop and
   remove the project's containers (and, for `rmi`, its images), whatever the name you
   gave matched. `rmi` covers services behind `profiles:` too; `down` leaves the
-  containers of one that compose's default does not enable. Every answer carries `target` — the project, how your name matched
+  containers of one that compose's default does not enable. Neither checks stopped
+  containers of other projects: one that needs a network the project owns cannot start
+  once it is gone. Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
   never a guess. A service the compose file no longer defines (an orphan container that
   still carries its labels) is `not_found`: `homelab_service_remove` removes the
@@ -1413,7 +1415,8 @@ than by hand: each is one call that plans every step first and then runs them in
   `homelab_docker_volumes`). Every `.env` key stays when another service reads `.env`
   whole (`env_file: .env`), and a `COMPOSE_*` or `DOCKER_*` key always stays (compose
   reads it). A network a stopped container still needs stays too, in `kept` with the
-  container named, since that container could not start without it. For an **admin** every
+  container named, since that container could not start without it (a job or another
+  one-off does not count). For an **admin** every
   container of the node is checked; for a **tenant** its own project's, and `warnings`
   says the others were not. `remove_data` defaults to `true`; `false` keeps its bound data directories
   and files, datasets and volumes. A volume, a child
@@ -1431,7 +1434,7 @@ than by hand: each is one call that plans every step first and then runs them in
   use anchors or anything else. For the **admin** the named volumes and networks only the
   orphan used go too: labelled with the project, used by no other container (stopped ones
   included) and declared by no compose or included file, of this project or of any other
-  on the node. `remove_data` decides the volumes
+  the helper lists. `remove_data` decides the volumes
   (a removed volume has no undo); what cannot be shown to be the orphan's alone stays, in
   `kept` or `left_for_you`. A **tenant** removes the containers only and finds the volumes
   and networks in `left_for_you`. No definition remains to say what else the service used,
@@ -1440,8 +1443,11 @@ than by hand: each is one call that plans every step first and then runs them in
 - **`homelab_project_route`** (`action` `add` or `remove`) adds or removes the
   `net-rp-<slug>` network (slug `[a-z0-9][a-z0-9-]*`, at most 16 characters) on the node's
   traefik project. Join the network from the project's own compose file. A `remove` stops
-  at the network (`conflict`, reason `in_use`) while a container is attached to it or a
-  stopped one needs it: remove the container it names, then make the call again.
+  at the network (`conflict`, reason `in_use`) while a running container is attached to
+  it: remove the container it names, then make the call again. A stopped container that
+  needs the network does not stop it: the approval and the step's `detail.note` name it,
+  and it cannot start until it is taken off the network. The tool is
+  the **admin's** only.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
   host units and scripts, sanoid sections, other projects on its networks, and the lines
   of compose and `.env` files that name the project's directory. Those the tool does not
@@ -1452,9 +1458,9 @@ than by hand: each is one call that plans every step first and then runs them in
   are never rewritten: they stay in `left_for_you` with the replacement to make. Another
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
-  no other project joins), in one traefik edit. It stops before anything runs while a
-  stopped container of another project needs one of the project's networks: remove that
-  container (the message names it), then make the call again.
+  no other project joins), in one traefik edit. A stopped container of another
+  project that needs one of the networks does not stop it: the approval and the steps'
+  `detail.note` name it, and it cannot start until it is taken off the network.
 - **A teardown removes the images of the project's services** (admin; a tenant never tears
   a project down). One that a container of another project uses, running or stopped, is kept.
 - **A teardown forgets the project's compose baseline** (admin: the last step,

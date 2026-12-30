@@ -2,8 +2,13 @@
 //!
 //! `docker network inspect`, and so `docker.networks`, lists running members
 //! only, and docker removes a network a stopped container is configured on:
-//! that container can then not start. Every path that removes a network asks
-//! here first ([`stopped_users`], or [`refuse_needed`] for the refusal).
+//! that container can then not start.
+//!
+//! The planned network removals of [`super::service`] and [`super::orphan`]
+//! keep a network a stopped container needs ([`StoppedUsers::of`]). A project
+//! teardown and a route removal name such containers in the step the owner
+//! approves and in its detail, and go ahead ([`StoppedUsers::note`]).
+//! `homelab_compose_remove` and `hlctrl compose` `down` and `rmi` do not ask.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,10 +18,11 @@ use hlctrl_priv::proto::docker_ops::{
 };
 use hlctrl_priv::proto::role::{CallerKind, Role};
 use hlctrl_priv::proto::types::ProjectName;
-use hlctrl_priv::proto::{ErrorKind, HelperError};
+use serde_json::{Value, json};
 
 use super::ctx::LifecycleCtx;
 use crate::error::{HlError, Result};
+use crate::node_ops::{ONEOFF_LABEL, ONEOFF_TRUE};
 
 /// At most this many containers are inspected at once.
 const INSPECT_PARALLEL: usize = 4;
@@ -40,12 +46,52 @@ pub(super) enum Need {
 }
 
 impl StoppedUsers {
+    /// [`stopped_users`] for a removal that goes ahead whatever it finds: a
+    /// container list that cannot be read is one more thing not known.
+    pub(super) async fn read(
+        ctx: &LifecycleCtx<'_>,
+        node: &str,
+        project: &ProjectName,
+        networks: &BTreeSet<String>,
+        leaving: &BTreeSet<String>,
+    ) -> Self {
+        stopped_users(ctx, node, project, networks, leaving)
+            .await
+            .unwrap_or_else(|e| Self {
+                unknown: vec![format!("the containers could not be listed ({e})")],
+                ..Self::default()
+            })
+    }
+
     pub(super) fn of(&self, network: &str) -> Need {
         match self.by.get(network) {
             Some(by) => Need::By(by.clone()),
             None if self.unknown.is_empty() => Need::None,
             None => Need::Unknown(self.unknown.join("; ")),
         }
+    }
+
+    /// Which stopped containers need which of `networks`, and what could not
+    /// be read, in words for a step's text or detail. `None`: nothing to say.
+    pub(super) fn note<'a>(
+        &self,
+        networks: impl IntoIterator<Item = &'a String>,
+    ) -> Option<String> {
+        let mut said: Vec<String> = networks
+            .into_iter()
+            .filter_map(|n| Some((n, self.by.get(n)?)))
+            .map(|(n, by)| {
+                let by = by.join(", ");
+                format!("stopped containers need network {n} and cannot start without it: {by}")
+            })
+            .collect();
+        if !self.unknown.is_empty() {
+            said.push(format!(
+                "some stopped containers could not be checked: {}",
+                self.unknown.join("; ")
+            ));
+        }
+        (!said.is_empty()).then(|| said.join("; "))
     }
 }
 
@@ -55,6 +101,9 @@ impl StoppedUsers {
 /// For the admin that is every container of the node. A tenant reads its own
 /// `project`'s only: another project's stopped container is not looked at,
 /// and a caller with a tenant says so ([`UNCHECKED_FOR_TENANT`]).
+///
+/// A compose one-off (a job, a `docker compose run`) is no user: nothing
+/// starts it again.
 ///
 /// # Errors
 ///
@@ -113,6 +162,7 @@ pub(super) async fn stopped_users(
     found.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, detail) in found {
         match detail {
+            Ok(d) if d.labels.get(ONEOFF_LABEL).map(String::as_str) == Some(ONEOFF_TRUE) => {}
             Ok(d) => {
                 if d.networks.len() >= DETAIL_LIST_MAX {
                     out.unknown
@@ -137,51 +187,27 @@ pub(super) async fn stopped_users(
 pub(super) const UNCHECKED_FOR_TENANT: &str = "whether a stopped container of another project \
      needs it was not checked: a grant reads its own projects' containers only";
 
-/// Refuse to remove any of `networks` while a stopped container needs it, in
-/// the shape of the helper's own refusal of a network with containers
-/// attached: `conflict`, reason `in_use`, `data.target` and
-/// `data.containers`. It clears once the named containers are removed.
-///
-/// A container that could not be read refuses nothing: one unreadable
-/// container anywhere on the node would otherwise stop every teardown, and
-/// the most it can lose is a network its project's `up` makes again. Why it is
-/// not known is returned, for the caller to say.
-///
-/// # Errors
-///
-/// As described; [`stopped_users`]'s.
-pub(super) async fn refuse_needed(
+/// The [`StoppedUsers::note`] of all of `networks`, read now.
+pub(super) async fn stopped_note(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     project: &ProjectName,
     networks: &BTreeSet<String>,
     leaving: &BTreeSet<String>,
-) -> Result<Option<String>> {
-    let users = stopped_users(ctx, node, project, networks, leaving).await?;
-    let mut unchecked = None;
-    for n in networks {
-        let containers = match users.of(n) {
-            Need::None => continue,
-            Need::Unknown(why) => {
-                unchecked = Some(why);
-                continue;
-            }
-            Need::By(containers) => containers,
-        };
-        let error = HelperError::new(
-            ErrorKind::Conflict,
-            format!(
-                "network {n} is needed by stopped containers ({}), which could not start \
-                     without it; remove them first",
-                containers.join(", ")
-            ),
-        )
-        .with("reason", "in_use")
-        .with("containers", containers);
-        return Err(HlError::Helper {
-            node: node.to_string(),
-            error: Box::new(error.with("target", n.as_str())),
-        });
+) -> Option<String> {
+    StoppedUsers::read(ctx, node, project, networks, leaving)
+        .await
+        .note(networks)
+}
+
+/// Add `note` to a step detail's `note`, after what it already says.
+pub(super) fn add_note(detail: &mut Value, note: Option<String>) {
+    let Some(note) = note else { return };
+    if !detail.is_object() {
+        *detail = json!({});
     }
-    Ok(unchecked)
+    detail["note"] = match detail["note"].as_str() {
+        Some(had) => format!("{had}; {note}").into(),
+        None => note.into(),
+    };
 }

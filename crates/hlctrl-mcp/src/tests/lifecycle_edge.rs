@@ -395,8 +395,10 @@ async fn route_add_asks_with_the_rp_change_and_runs_its_steps() {
     assert_eq!(out["changelog"]["logged"], true, "{out}");
 }
 
-/// A route remove stops at the network while a stopped container needs it,
-/// with the cause a running one gives.
+/// A route remove goes ahead whatever stopped container needs the network:
+/// the approval and the step's detail name it, both marked as others' text.
+/// It is asked about though traefik's file, which never declared the network,
+/// is not edited.
 #[tokio::test]
 async fn route_remove_names_the_stopped_container_that_needs_the_network() {
     let Some(lab) = Lab::new() else { return };
@@ -409,7 +411,7 @@ async fn route_remove_names_the_stopped_container_that_needs_the_network() {
         &[],
     ));
     lab.stopped_user("other-idle", "other", "net-rp-books");
-    let (Json(out), _) = in_asking_session(
+    let (Json(out), asked) = in_asking_session(
         "homelab_project_route",
         &[Answer::Approved],
         server.homelab_project_route(args(
@@ -418,9 +420,17 @@ async fn route_remove_names_the_stopped_container_that_needs_the_network() {
     )
     .await;
     let out = out.0;
-    assert_eq!(out["error"], "lifecycle_incomplete", "{out}");
-    assert!(out.to_string().contains("other-idle"), "{out}");
-    assert!(out.to_string().contains("in_use"), "{out}");
+    assert_eq!(out["outcome"], "complete", "{out}");
+    let step = out["steps"].as_array().unwrap().last().unwrap();
+    for said in [&step["action"], &step["detail"]["note"]] {
+        assert!(said.as_str().unwrap().contains("other-idle"), "{out}");
+    }
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("other-idle"), "{}", asked[0]);
+    let paths = crate::untrusted::paths("homelab_project_route");
+    for p in ["/steps/*/action", "/steps/*/detail"] {
+        assert!(paths.contains(&p), "{p}");
+    }
 }
 
 #[tokio::test]

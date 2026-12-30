@@ -23,10 +23,11 @@
 //! without force, so docker keeps one any other container uses, running or
 //! stopped, and compose counts neither that nor an image already gone as a
 //! failure: the step can run again, and does while compose renders the
-//! project, so images an earlier run left are still removed. It is refused
-//! while a stopped container of another project needs one of the project's
-//! networks, which compose would remove from under it); `own_networks` (each network labelled with the
-//! project still present, removed); the route remove steps for every
+//! project, so images an earlier run left are still removed. A stopped
+//! container of another project that needs one of the networks does not keep
+//! it: the step's text, which the owner approves, and its detail name it);
+//! `own_networks` (each network labelled with the project still present,
+//! removed); the route remove steps for every
 //! `net-rp-*` network of the project no other project joins, in one edit of
 //! traefik's compose file ([`super::route::plan_remove_all`]; found in its
 //! compose files, read as written when compose does not render the project
@@ -57,7 +58,7 @@ use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
-use super::network_users::refuse_needed;
+use super::network_users::{add_note, stopped_note};
 use super::route::RoutePlan;
 use super::scan::{self, Subject};
 use super::storage::Storage;
@@ -547,10 +548,8 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             ));
         }
     }
-    let mut route = super::route::plan_remove_all(ctx, &node, &at.project, &own_rp).await?;
-    if let Some(r) = &mut route {
-        r.leaving.clone_from(&at.containers);
-    }
+    let route =
+        super::route::plan_remove_all(ctx, &node, &at.project, &own_rp, &at.containers).await?;
     let replica = match (&at.dataset, ctx.node_standards(&node).replica) {
         (Some(ds), Some(r)) if !req.keep_replica => Some((
             r.node.clone(),
@@ -559,12 +558,16 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         )),
         _ => None,
     };
+    let own_nets = at.networks.iter().cloned().collect();
+    let needed = stopped_note(ctx, &node, &at.project, &own_nets, &at.containers)
+        .await
+        .map_or_else(String::new, |n| format!("; {n}"));
     let mut steps = vec![
         PlannedStep::new(
             "compose_down",
             format!(
                 "compose down --rmi all {} on {node} (its containers and networks, and its \
-                 services' images; an image a container of another project uses is kept)",
+                 services' images; an image a container of another project uses is kept{needed})",
                 at.project
             ),
         ),
@@ -726,6 +729,9 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     let mut j = Journal::planned(Lifecycle::Teardown, node, p.at.project.as_str(), &p.steps);
     j.dependents = p.dependents.clone();
     let mut run = Run::new(j);
+    // Who needed a network, kept outside the step: one that fails has no
+    // detail to say it in.
+    let mut needed = None;
     run.step("compose_down", async {
         // With nothing running there may still be images to remove, which
         // only a project compose renders can name.
@@ -741,33 +747,46 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
             .await?;
         // The down removes the project's networks itself. Docker keeps one
         // with a running container of another project on it (`own_networks`
-        // then fails), but not one only a stopped container needs. One that
-        // could not be read is among the `dependents` already.
+        // then fails), but not one only a stopped container needs: the detail
+        // names that one.
         let networks = p.at.networks.iter().cloned().collect();
-        refuse_needed(ctx, node, &p.at.project, &networks, &p.at.containers).await?;
-        let d = ctx
+        needed = stopped_note(ctx, node, &p.at.project, &networks, &p.at.containers).await;
+        let mut d = ctx
             .compose
             .run(node, &p.at.project, ComposeVerb::Rmi, &[])
             .await?;
+        add_note(&mut d, needed.take());
         Ok(StepEnd::Done(d))
     })
     .await;
+    if let Some(n) = needed.take() {
+        run.warn(n);
+    }
+    let mut notes: Vec<String> = Vec::new();
     run.step("own_networks", async {
         let mut removed = Vec::new();
         for n in &p.at.networks {
-            if let StepEnd::Done(_) =
-                super::route::remove_network(ctx, node, n, &p.at.project, &p.at.containers).await?
+            if let StepEnd::Done(d) =
+                super::route::remove_network(ctx, node, n, &p.at.project).await?
             {
                 removed.push(n.clone());
+                notes.extend(d["note"].as_str().map(str::to_string));
             }
         }
         Ok(if removed.is_empty() {
             StepEnd::Skipped("none left after the down".into())
         } else {
-            StepEnd::Done(json!({"removed": removed}))
+            let mut d = json!({"removed": removed});
+            for n in notes.drain(..) {
+                add_note(&mut d, Some(n));
+            }
+            StepEnd::Done(d)
         })
     })
     .await;
+    for n in notes {
+        run.warn(n);
+    }
     if let Some(r) = &p.route {
         super::route::run_steps(ctx, r, &mut run).await;
     }

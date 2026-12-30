@@ -15,7 +15,9 @@
 //! `up` of the traefik service (which creates the network), and a check
 //! that the network exists, internal, labelled with the traefik project.
 //! For `remove`: the edit, the guard, the `up`, then `docker.network_remove`,
-//! which refuses while a container is attached or a stopped one needs it.
+//! which docker refuses while a running container is attached. A stopped
+//! container that needs the network does not keep it: the step's text, which
+//! the owner approves, and its detail name it.
 
 use std::collections::BTreeSet;
 
@@ -26,7 +28,7 @@ use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
-use super::network_users::refuse_needed;
+use super::network_users::{StoppedUsers, add_note, stopped_note};
 use super::{Journal, Lifecycle, PlannedStep, Run, StepEnd, rp};
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
@@ -66,9 +68,9 @@ pub struct RoutePlan {
     /// More networks taken out in the same edit ([`plan_remove_all`]):
     /// each is removed after `network`, in its own step.
     pub extra_networks: Vec<String>,
-    /// Containers whose need of a network does not keep it when they are not
-    /// running: a teardown's own, which have no project to start in.
-    pub leaving: BTreeSet<String>,
+    /// A step names a stopped container (needing its network, or not read):
+    /// the removal is asked about though traefik's file is not edited.
+    pub names_stopped: bool,
     pub steps: Vec<PlannedStep>,
     pub warnings: Vec<String>,
 }
@@ -180,6 +182,13 @@ async fn added_findings(
 /// with rule `lifecycle:slug_taken`, `not_found` (no traefik project), and
 /// the reads'.
 pub async fn plan(ctx: &LifecycleCtx<'_>, req: RouteRequest) -> Result<RoutePlan> {
+    let mut p = plan_edit(ctx, req).await?;
+    p.name_stopped(ctx, &BTreeSet::new()).await;
+    Ok(p)
+}
+
+/// [`plan`], without the stopped containers in the removal's text.
+async fn plan_edit(ctx: &LifecycleCtx<'_>, req: RouteRequest) -> Result<RoutePlan> {
     let slug = rp::parse_slug(&req.slug)?;
     let network = rp::network(&slug);
     let (traefik, service, resolved) = traefik_file(ctx, &req.node).await?;
@@ -278,7 +287,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RouteRequest) -> Result<RoutePlan
         before,
         after,
         extra_networks: Vec::new(),
-        leaving: BTreeSet::new(),
+        names_stopped: false,
         steps,
         warnings: Vec::new(),
     })
@@ -290,6 +299,36 @@ impl RoutePlan {
         std::iter::once(self.network.clone())
             .chain(self.extra_networks.iter().cloned())
             .collect()
+    }
+
+    /// Say in each `network_remove` step which stopped containers need its
+    /// network, less those in `leaving` and the traefik service's own, which
+    /// the `up` before it recreates off the network.
+    async fn name_stopped(&mut self, ctx: &LifecycleCtx<'_>, leaving: &BTreeSet<String>) {
+        if self.req.action != RouteAction::Remove {
+            return;
+        }
+        let node = self.req.node.as_str();
+        let mut leaving = leaving.clone();
+        // Not listed: at worst traefik's container is named too.
+        if let Ok(own) =
+            super::service::service_containers(ctx, node, &self.traefik, self.service.as_str())
+                .await
+        {
+            leaving.extend(own.into_iter().map(|(name, _)| name));
+        }
+        let networks = self.networks();
+        let all = networks.iter().cloned().collect();
+        let users = StoppedUsers::read(ctx, node, &self.traefik, &all, &leaving).await;
+        for (i, n) in networks.iter().enumerate() {
+            let id = network_remove_id(i, n);
+            if let Some(note) = users.note([n])
+                && let Some(step) = self.steps.iter_mut().find(|s| s.id == id)
+            {
+                step.action = format!("{} ({note})", step.action);
+                self.names_stopped = true;
+            }
+        }
     }
 }
 
@@ -305,7 +344,8 @@ fn network_remove_id(n: usize, network: &str) -> String {
 /// One route removal for every network of `networks` (a teardown's
 /// `net-rp-*` networks): one edit of traefik's compose file that takes them
 /// all out, one `up` of traefik, then each network removed. `None` for no
-/// network.
+/// network. `leaving` are containers that go before the networks do: none is
+/// named as needing one.
 ///
 /// # Errors
 ///
@@ -316,12 +356,13 @@ pub async fn plan_remove_all(
     node: &str,
     project: &ProjectName,
     networks: &[String],
+    leaving: &BTreeSet<String>,
 ) -> Result<Option<RoutePlan>> {
     let Some((first, rest)) = networks.split_first() else {
         return Ok(None);
     };
     let slug = |n: &str| n.trim_start_matches(RP_PREFIX).to_string();
-    let mut p = plan(
+    let mut p = plan_edit(
         ctx,
         RouteRequest {
             node: node.to_string(),
@@ -332,6 +373,7 @@ pub async fn plan_remove_all(
     )
     .await?;
     if rest.is_empty() {
+        p.name_stopped(ctx, leaving).await;
         return Ok(Some(p));
     }
     let mut text = p.after.clone().unwrap_or_else(|| p.before.clone());
@@ -365,6 +407,7 @@ pub async fn plan_remove_all(
             format!("remove network {n} on {node}"),
         ));
     }
+    p.name_stopped(ctx, leaving).await;
     Ok(Some(p))
 }
 
@@ -376,10 +419,8 @@ pub fn ask(plan: &RoutePlan) -> ApprovalAsk {
         project: plan.traefik.to_string(),
         steps: plan.steps.iter().map(|s| s.action.clone()).collect(),
         destructive: false,
-        rp_change: plan
-            .after
-            .as_ref()
-            .map(|_| (plan.network.clone(), plan.req.action == RouteAction::Add)),
+        rp_change: (plan.after.is_some() || plan.names_stopped)
+            .then(|| (plan.network.clone(), plan.req.action == RouteAction::Add)),
         unlisted_datasets: Vec::new(),
         props: Vec::new(),
         self_target: None,
@@ -498,7 +539,7 @@ pub async fn run_steps(ctx: &LifecycleCtx<'_>, plan: &RoutePlan, run: &mut Run) 
         RouteAction::Remove => {
             for (i, n) in plan.networks().iter().enumerate() {
                 run.step(&network_remove_id(i, n), async {
-                    remove_network(ctx, node, n, &plan.traefik, &plan.leaving).await
+                    remove_network(ctx, node, n, &plan.traefik).await
                 })
                 .await;
             }
@@ -509,21 +550,18 @@ pub async fn run_steps(ctx: &LifecycleCtx<'_>, plan: &RoutePlan, run: &mut Run) 
 /// `docker.network_remove` of `network`, which project `expect` made; skipped
 /// when it is gone. Every network a lifecycle removes goes through here.
 ///
-/// The helper refuses one with running containers attached. One that a
-/// container which is not running needs is refused here
-/// ([`refuse_needed`]), less those in `leaving`; the container list is read
-/// just before the removal, not under the helper's lock. A container that
-/// could not be read is named in the detail's `unchecked`.
+/// The helper refuses one with running containers attached. Containers that
+/// are not running and need it do not keep it: the detail's `note` names
+/// them, and any that could not be read, as they are just before the removal.
 ///
 /// # Errors
 ///
-/// `conflict`: `in_use`, with the containers; the helper's.
+/// The helper's: `conflict` (`in_use`), with the running containers.
 pub async fn remove_network(
     ctx: &LifecycleCtx<'_>,
     node: &str,
     network: &str,
     expect: &ProjectName,
-    leaving: &BTreeSet<String>,
 ) -> Result<StepEnd> {
     let name = NetworkName::parse(network).map_err(|e| HlError::InvalidInput {
         message: e.to_string(),
@@ -534,7 +572,7 @@ pub async fn remove_network(
     let client = ctx.client(node)?;
     let listed = client.docker_networks(&Role::Admin).await?;
     // Asked only of a network that is there and that the helper would remove.
-    let mut unchecked = None;
+    let mut note = None;
     if listed
         .networks
         .iter()
@@ -542,7 +580,7 @@ pub async fn remove_network(
         .map_or(listed.truncated, |n| n.members.is_empty())
     {
         let one = BTreeSet::from([network.to_string()]);
-        unchecked = refuse_needed(ctx, node, expect, &one, leaving).await?;
+        note = stopped_note(ctx, node, expect, &one, &BTreeSet::new()).await;
     }
     match client
         .docker_network_remove(&name, Some(expect), &Role::Admin)
@@ -550,10 +588,7 @@ pub async fn remove_network(
     {
         Ok(r) => {
             let mut detail = json!({"network": r.name, "id": r.id});
-            if let Some(why) = unchecked {
-                detail["unchecked"] =
-                    format!("whether a stopped container needed it is not known: {why}").into();
-            }
+            add_note(&mut detail, note);
             Ok(StepEnd::Done(detail))
         }
         Err(HlError::NotFound { .. }) => Ok(StepEnd::Skipped(format!("{network} does not exist"))),

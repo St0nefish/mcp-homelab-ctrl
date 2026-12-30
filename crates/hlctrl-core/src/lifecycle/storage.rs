@@ -516,8 +516,8 @@ fn destroy_blocked(dir: &str, binding: &[SubvolumeBlocker]) -> HlError {
 /// # Errors
 ///
 /// The helper's, the first that refuses; `denied` (`lifecycle:destroy_blocked`,
-/// or [`UNINSPECTED_RULE`]) for a subvolume with a blocker and `conflict` (`blocked`) for a tree that
-/// holds what the file tools cannot remove.
+/// or [`UNINSPECTED_RULE`]) for a subvolume with a blocker and `conflict`
+/// (`blocked`) for a tree that holds what the file tools cannot remove.
 pub async fn destroy(
     ctx: &LifecycleCtx<'_>,
     node: &str,

@@ -3111,8 +3111,7 @@ pub async fn plan_remove(
             .clone()
             .unwrap_or_else(|| format!("{}_{}", p.project, n.name))
     };
-    // The live rows list running members only. The service's own containers
-    // go, but `compose rm` leaves its job containers, which count.
+    // The live rows list running members only.
     let candidates: BTreeSet<String> = refs
         .networks
         .iter()
@@ -3120,12 +3119,7 @@ pub async fn plan_remove(
         .map(docker_name)
         .filter(|d| live_nets.iter().any(|r| r.name == *d))
         .collect();
-    let leaving: BTreeSet<String> = own
-        .iter()
-        .filter(|c| !is_job_container(c, p.project.as_str(), &s))
-        .cloned()
-        .collect();
-    let stopped = stopped_users(ctx, &node, &p.project, &candidates, &leaving).await?;
+    let stopped = stopped_users(ctx, &node, &p.project, &candidates, &own).await?;
     for n in &refs.networks {
         let docker = docker_name(n);
         if !n.exclusive() {
@@ -4481,7 +4475,7 @@ async fn remove_docker_objects(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Ser
     for n in &plan.networks {
         run.step(
             &format!("network:{n}"),
-            super::route::remove_network(ctx, node, n, &p.project, &BTreeSet::new()),
+            super::route::remove_network(ctx, node, n, &p.project),
         )
         .await;
     }

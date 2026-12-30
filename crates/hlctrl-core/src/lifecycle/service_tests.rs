@@ -2508,24 +2508,27 @@ async fn a_tenant_leaves_an_orphans_volumes_and_networks() {
 
 /// A defined service's network stays while a stopped container needs it,
 /// named; removing that container frees it. The removed service's own
-/// stopped container is no user of it, but a job container, which the
-/// removal leaves, is.
+/// stopped container is no user of it, and neither is a job container, which
+/// the removal leaves and nothing starts again, whichever service it is of.
 #[tokio::test]
 async fn a_removal_keeps_a_network_a_stopped_container_needs() {
     let job = format!("media-api-job-{}", "0a".repeat(8));
-    for (name, project) in [
-        ("other-idle", "traefik"),
-        ("media-idle", "media"),
-        (job.as_str(), "media"),
-    ] {
+    for (name, project) in [("other-idle", "traefik"), ("media-idle", "media")] {
         let Some(t) = T::new() else { return };
         two_services(&t);
         // The service's own, stopped: it goes with the service.
         t.lab.stopped_user("media-api-2", "media", "media-backend");
         t.lab.stopped_user(name, project, "media-backend");
+        t.lab.stopped_user(&job, "media", "media-backend");
+        t.lab
+            .stopped_user("other-run-1", "traefik", "media-backend");
         for c in &mut t.lab.st().containers {
             if c.name == "media-api-2" || c.name == job {
                 c.service = "api".into();
+            }
+            if c.name == "other-run-1" || c.name == job {
+                c.labels
+                    .insert("com.docker.compose.oneoff".into(), "True".into());
             }
         }
         let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))

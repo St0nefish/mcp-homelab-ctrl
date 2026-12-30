@@ -251,8 +251,9 @@ impl FsObserver for StderrObserver {
 }
 
 /// Run the command. Returns `Ok(false)` for a `--dry-run` that found blockers
-/// the requested remediations do not cover, on btrfs any blocker at all (the caller exits non-zero), so the
-/// exit status says whether the same flags without `--dry-run` would proceed.
+/// the requested remediations do not cover, on btrfs any blocker at all (the
+/// caller exits non-zero), so the exit status says whether the same flags
+/// without `--dry-run` would proceed.
 pub async fn run(
     inv: &Inventory,
     cfg: &Config,

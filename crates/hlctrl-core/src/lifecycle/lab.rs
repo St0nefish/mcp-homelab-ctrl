@@ -184,6 +184,8 @@ pub struct LabState {
     /// join. A network row's `members` hold the running ones only, as
     /// `docker network inspect` does.
     pub stopped_networks: Vec<(String, String)>,
+    /// Networks a `down` leaves in place.
+    pub down_keeps: Vec<String>,
     /// `docker.volume_remove` answers success and keeps the volume.
     pub sticky_volumes: bool,
     /// Every `compose.baseline_forget` the admin made: project and the lock
@@ -251,8 +253,12 @@ impl LabState {
                     n.members
                         .retain(|m| !m.container.starts_with(&format!("{project}-")));
                 }
-                self.networks
-                    .retain(|n| n.compose_project() != Some(project) || !n.members.is_empty());
+                let keeps = &self.down_keeps;
+                self.networks.retain(|n| {
+                    n.compose_project() != Some(project)
+                        || !n.members.is_empty()
+                        || keeps.contains(&n.name)
+                });
             }
             ComposeVerb::Stop => self
                 .containers
@@ -1153,7 +1159,7 @@ impl Lab {
                     env_withheld: 0,
                     mounts,
                     networks,
-                    labels: BTreeMap::new(),
+                    labels: c.labels.clone(),
                     restart_policy: String::new(),
                     truncated: false,
                     redactions: 0,

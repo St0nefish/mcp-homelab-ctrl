@@ -7,7 +7,7 @@
 //! service uses). One is removed only when all of these hold: it carries the
 //! project's compose label, no container outside the ones being removed uses
 //! it (stopped ones included), no compose or included file of the project
-//! declares it, and none of any other project on the node does
+//! declares it, and none of any other project the helper lists does
 //! ([`declared_elsewhere`]: a project with no container shows in no user
 //! list, and one that joins it as `external` could not start without it).
 //! What cannot be shown is left, and said so.
@@ -63,8 +63,9 @@ impl Declared {
     }
 }
 
-/// Why `parsed` is not every file compose reads: one `omitted` for size, or an `include` of one the render's sources do not hold
-/// (outside the project directory, remote, interpolated, unreadable).
+/// Why `parsed` is not every file compose reads: one `omitted` for size, or an
+/// `include` of one the render's sources do not hold (outside the project
+/// directory, remote, interpolated, unreadable).
 fn files_unknown(omitted: &[String], parsed: &[(String, Yaml)]) -> Option<String> {
     if let Some(f) = omitted.first() {
         return Some(format!("{f} was too large to be read"));

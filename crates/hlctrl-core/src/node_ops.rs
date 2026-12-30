@@ -1248,8 +1248,8 @@ pub fn parse_job_id(job_id: &str) -> Result<&str> {
 /// `docker.container_remove` with kind `job` (`hlctrl_priv::ops::docker`:
 /// `ONEOFF_LABEL`, and `True` for a detached run), so a container without them
 /// is not a job here either, whatever its name says.
-const ONEOFF_LABEL: &str = "com.docker.compose.oneoff";
-const ONEOFF_TRUE: &str = "True";
+pub(crate) const ONEOFF_LABEL: &str = "com.docker.compose.oneoff";
+pub(crate) const ONEOFF_TRUE: &str = "True";
 
 /// Whether a `docker.ps` row is a job container of `project`: it carries the
 /// project's label, its name parses as a job of the project, and its compose

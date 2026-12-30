@@ -7194,9 +7194,10 @@ impl HomelabServer {
                        traefik's service is attached to it, then traefik's service is brought \
                        `up` (which creates the network; traefik restarts, about 2 s for every \
                        route) and the network is checked; `remove` takes both out, brings \
-                       traefik up and removes the network, which fails while a container is \
-                       still attached or a stopped one needs it (`conflict`, `in_use`, naming \
-                       it). The traefik project and service are the `standards` \
+                       traefik up and removes the network, which fails while a running \
+                       container is still attached (`conflict`, `in_use`, naming it); a \
+                       stopped one that needs it is named in the approval and the step, and \
+                       does not stop it. The traefik project and service are the `standards` \
                        section's (`traefik_project`, `traefik_service`). The slug is refused \
                        when docker already has the network and traefik does not declare it, or \
                        another project joins it (`denied`, rule `lifecycle:slug_taken`), and \
@@ -7887,9 +7888,9 @@ impl HomelabServer {
                        `left_for_you` and does not fail the call. `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
-                       it, attached containers and stopped ones that need a network (one of \
-                       another project fails `compose_down` before it runs), named volumes, policy entries, sanoid \
-                       sections) and what blocks the destroy. Refused for every caller \
+                       it, attached containers and stopped ones that need a network (named \
+                       in the approval too; none stops the call), named volumes, policy \
+                       entries, sanoid sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
                        not in `release_holds`, clones, mounts, other holders, processes the \
                        node cannot inspect unless `accept_uninspected`, other \

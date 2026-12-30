@@ -6511,9 +6511,14 @@ compose files and runs `docker compose`.
       `profiles:` go too; `down` leaves the containers of one compose's default
       does not enable. When compose cannot list the profiles, or refuses the
       project with all of them on (two profiles' services sharing a
-      `container_name`), it runs with compose's default, as `down` does. The
+      `container_name`), it runs with compose's default, as `down` does, and
+      its output's first line says so. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
+    For both callers, and for `hlctrl compose` too, `down` and `rmi` do not
+    check stopped containers of other projects: docker keeps a network a
+    running container is attached to, but removes one only a stopped container
+    needs, which then cannot start. `homelab_project_teardown` names those.
   - `services` (array of strings, optional, default empty) —
     valid for `rm` only, with the same checks as on `homelab_compose`
     (wildcards, malformed names and more than 64 names are `invalid_input`;
@@ -9022,7 +9027,8 @@ undone.
 ### `homelab_project_route`
 
 Give a project its own reverse-proxy network on a node's traefik, or take
-one away. Op `project.route`, mode `dynamic` (trigger `rp_change`).
+one away. Op `project.route`, mode `dynamic` (trigger `rp_change`: an edit of
+traefik's file, or a removal whose steps name a stopped container).
 
 **Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
 `[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`
@@ -9058,14 +9064,15 @@ creates the network; traefik restarts, about 2 s for every route; on the
 server's own node the response may be lost, and the changelog entry's run
 id finds the outcome); then for `add` `confirm` (the network exists,
 internal, labelled with the traefik project), for `remove`
-`network_remove` (`docker.network_remove`, refused while a container is
-attached, or while one that is not running needs the network, since it could
-not start without it: `lifecycle_incomplete` with the cause `conflict`, reason
-`in_use`, `data.target` and `data.containers`; a container that could not be
-inspected refuses nothing and is named in the step's `detail.unchecked`).
-Docker's member list holds running containers only, so the others are read with
-`docker.ps` and `docker.container_detail` just before the removal. Remove the
-named container and make the same call again to finish.
+`network_remove` (`docker.network_remove`, refused while a running container
+is attached: `lifecycle_incomplete` with the cause `conflict`, reason `in_use`,
+`data.target` and `data.containers`). A container that is not running and
+needs the network cannot start without it, and does not stop the removal: the
+step's text names it, so the approval does, and `detail.note` says what was
+found just before the removal. Both also say which containers could not be
+inspected. Docker's member list holds running containers only, so the others
+are read with `docker.ps` and `docker.container_detail`; a one-off (a job, a
+`docker compose run`) does not count.
 
 **CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
 [--reason R] [--changelog | --no-changelog]`; `-o json` prints the journal.
@@ -9460,8 +9467,8 @@ irreversible?, why?, shared_with?}`:
 
 - **removed:** its containers; each project network only it joins (not
   external; kept when a container outside the service is attached to it, when
-  one that is not running needs it (its `why` names the container; the
-  service's job containers count, since the removal leaves them), or when
+  one that is not running needs it (its `why` names the container; a one-off,
+  such as a job, does not count, since nothing starts it again), or when
   docker labels it with another project; in `left_for_you` when a container
   could not be inspected, which it names. For the **admin** that is every
   container of the node, for a **tenant** its own project's: `warnings` says
@@ -9507,8 +9514,9 @@ it through `dir.remove_tree` for the admin, an empty directory or a file
 for a tenant; each removal takes the project lock and a `pre-` snapshot,
 none on a directory node: no undo); `volume:<name>` (`docker.volume_remove`,
 IRREVERSIBLE: no snapshot holds a volume); `network:<name>`
-(`docker.network_remove`, the project's own, refused as
-`homelab_project_route`'s `network_remove` is); `dataset:<name>` (`zfs
+(`docker.network_remove`, the project's own; a stopped container that came to
+need it since the plan is named as in `homelab_project_route`'s
+`network_remove`); `dataset:<name>` (`zfs
 destroy` of the child dataset with its snapshots, IRREVERSIBLE: the
 project's `pre-` snapshot does not hold a child dataset) and
 `sanoid:<name>` (its sections); `subvolume:<path>` (deleted with its `pre-`
@@ -9551,7 +9559,7 @@ it, stopped ones included (`docker.volume_ls` names a volume's users;
 `docker.networks` lists only running members, so every other container that
 is not running is read with `docker.container_detail`); no compose or
 included file of the project declares it (read from the files as written, merge keys
-applied, and the render); and none of any other project on the node declares
+applied, and the render); and no other project the helper lists declares
 that docker name, `external` or not, whether or not that project has a
 container (`compose.discover`, then `compose.config` of each, read only when
 something is left to remove). The volumes follow `remove_data`; the networks go
@@ -9670,14 +9678,15 @@ names. An image another project names while it has no container is removed and
 pulled again on that project's next `up`. The step runs whenever compose can
 render the project, containers or not, so a repeated call removes images a
 first one left; with nothing running and no render it is `skipped`, and the
-images stay. It fails with nothing run while a stopped container of another
-project needs one of the project's networks, which the `down` would remove:
-`conflict`, `in_use`, as for `homelab_project_route`'s `network_remove`; one
-that could not be inspected is a `foreign_attachment` dependent and stops
-nothing. A running one does not stop the `down`, which keeps its
-network: `own_networks` then fails. The project's own containers never count);
+images stay. When not every profile could be enabled, `detail.note` says so. A
+stopped container of another project that needs one of the project's networks,
+which the `down` removes, does not stop it: the step's text names it, so the
+approval does, and so does `detail.note`, as for `homelab_project_route`'s
+`network_remove` (a `warnings` entry when the step fails). A running one keeps
+its network: `own_networks` then fails. The project's own containers are not
+named);
 `own_networks` (each network labelled with the
-project still present, `docker.network_remove`, refused the same way); the
+project still present, `docker.network_remove`, with the same `detail.note`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in
 one `edit` and one `up` (a traefik compose that never declared the network
