@@ -476,6 +476,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
             "/warnings/*",
             "/removed",
             "/kept",
@@ -506,6 +507,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
+            "/left_for_you/*/error",
             "/warnings/*",
         ],
     ),
@@ -516,6 +519,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
             "/warnings/*",
         ],
     ),
@@ -534,6 +538,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     (
         "homelab_project_route",
         &[
+            "/steps/*/action",
             "/steps/*/detail",
             "/steps/*/error/message",
             "/dependents/*/text",
@@ -691,6 +696,21 @@ mod tests {
         let mut v = json!({"ok": true});
         mark("homelab_nodes", &mut v);
         assert!(v.get("untrusted").is_none(), "{v}");
+    }
+
+    /// `why` and `error` of what is left quote containers, compose files and
+    /// the helper; a step's action names containers.
+    #[test]
+    fn a_lifecycle_marks_why_an_item_was_left() {
+        for tool in [
+            "homelab_service_remove",
+            "homelab_project_teardown",
+            "homelab_project_rename",
+        ] {
+            assert!(paths(tool).contains(&"/left_for_you/*/why"), "{tool}");
+        }
+        assert!(paths("homelab_project_teardown").contains(&"/left_for_you/*/error"));
+        assert!(paths("homelab_project_route").contains(&"/steps/*/action"));
     }
 
     #[test]
