@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::HlError;
 use crate::caller::{CallerRole, TenantAllowance};
-use crate::hints::{Refusal, hint};
+use crate::hints::bind_violation_hint;
 use hlctrl_priv::proto::error::ErrorKind;
 use hlctrl_priv::proto::role::AllowanceFields;
 
@@ -216,14 +216,16 @@ pub fn annotated<T>(
 }
 
 /// The message tail of a `bind_denied`'s violations: the documented fix of
-/// each distinct rule that is a `floor:*` rule or that a violation marked
-/// `lift: floor` names (`<rule> (no grant or baseline lifts it): <fix>` for
-/// the latter, `<rule>: <fix>` for the rest), then a note when one is
-/// marked `listed`.
+/// each distinct rule and text ([`bind_violation_hint`], by the violation's
+/// `lift`) whose rule is a `floor:*` rule or that a violation marked `lift:
+/// floor` names (`<rule> (no grant or baseline lifts it): <fix>` for the
+/// latter, `<rule>: <fix>` for the rest), then a note when one is marked
+/// `listed`.
 fn violations_tail(violations: Option<&Value>) -> String {
     let all = violations.and_then(Value::as_array).into_iter().flatten();
-    // Each rule once, in order, and whether a violation of it is a floor.
-    let mut fixes: Vec<(&str, bool)> = Vec::new();
+    // Each rule and fix once, in order, and whether a violation of it is a
+    // floor.
+    let mut fixes: Vec<(&str, &str, bool)> = Vec::new();
     let mut listed = false;
     for v in all {
         let lift = v.get("lift").and_then(Value::as_str);
@@ -237,23 +239,27 @@ fn violations_tail(violations: Option<&Value>) -> String {
         if !floor && !rule.starts_with("floor:") {
             continue;
         }
-        match fixes.iter_mut().find(|(r, _)| *r == rule) {
-            Some((_, f)) => *f |= floor,
-            None => fixes.push((rule, floor)),
+        let Some(h) = bind_violation_hint(rule, lift) else {
+            continue;
+        };
+        match fixes
+            .iter_mut()
+            .find(|(r, t, _)| *r == rule && *t == h.text)
+        {
+            Some((_, _, f)) => *f |= floor,
+            None => fixes.push((rule, h.text, floor)),
         }
     }
     let mut out = String::new();
-    for (rule, floor) in fixes {
-        if let Some(h) = hint(Refusal::BindDenied, rule) {
-            // The hint is one sentence; this tail joins sentences itself.
-            let fix = h.text.strip_suffix('.').unwrap_or(h.text);
-            let unliftable = if floor {
-                " (no grant or baseline lifts it)"
-            } else {
-                ""
-            };
-            out.push_str(&format!(". {rule}{unliftable}: {fix}"));
-        }
+    for (rule, text, floor) in fixes {
+        // The hint is one sentence; this tail joins sentences itself.
+        let fix = text.strip_suffix('.').unwrap_or(text);
+        let unliftable = if floor {
+            " (no grant or baseline lifts it)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(". {rule}{unliftable}: {fix}"));
     }
     if listed {
         out.push_str(&format!(". {LISTED_NOTE}"));
@@ -316,6 +322,7 @@ pub const LISTED_NOTE: &str = "A violation marked `lift: listed` names an item a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hints::{Refusal, hint};
     use hlctrl_priv::proto::role::{
         AbsPath, Allowance, AllowanceEntry, BindGrant, DeviceName, Mode, NetworkName,
     };
@@ -479,7 +486,7 @@ mod tests {
         );
         assert!(error.message.contains(LISTED_NOTE), "{}", error.message);
         // A `floor:*` rule a grant field could lift gets its fix, unlabelled.
-        let secret = hint(Refusal::BindDenied, "floor:secret_dir")
+        let secret = bind_violation_hint("floor:secret_dir", Some("listed"))
             .unwrap()
             .text
             .trim_end_matches('.');

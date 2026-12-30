@@ -65,6 +65,31 @@ pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
     }
 }
 
+/// The hint for a `bind_denied` violation of `rule` with its `lift`: as
+/// [`hint`], except that `floor:secret_dir` says which placement was refused.
+/// `floor` is a bind or build context that nothing admits (inside `secrets/`);
+/// `allowance:secret_mounts` and `listed` are a mount of a parent holding
+/// one.
+pub fn bind_violation_hint(rule: &str, lift: Option<&str>) -> Option<Hint> {
+    let found = hint(Refusal::BindDenied, rule)?;
+    if BindRule::parse(rule) != Some(BindRule::Fixed(FixedBindRule::SecretDir)) {
+        return Some(found);
+    }
+    match lift {
+        Some("floor") => h(found.usage_section, SECRET_DIR_FLOOR_TEXT),
+        Some("allowance:secret_mounts" | "listed") => {
+            h(found.usage_section, SECRET_DIR_PARENT_TEXT)
+        }
+        _ => Some(found),
+    }
+}
+
+const SECRET_DIR_FLOOR_TEXT: &str = "No grant admits this: deliver secrets with `secrets:`, \
+     `configs:` or `env_file:`, and keep `secrets/` out of binds and build contexts.";
+
+const SECRET_DIR_PARENT_TEXT: &str = "Mount a narrower path, or ask the owner for \
+     `secret_mounts` beside the `binds` entry for this mount, on one grant rule.";
+
 /// The hint of a `bind_denied` rule. Per role:
 ///
 /// - An **admin** is refused only what no caller gets past (`invalid_path`,
@@ -106,10 +131,13 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Mount the compose file or `.env` read-only (`:ro`), or a subdirectory that holds \
              only the service's data.",
         ),
+        // Two placements share this rule; [`bind_violation_hint`] tells them
+        // apart by `lift`. This text is true for both, for a violation that
+        // carries none.
         B::Fixed(F::SecretDir) => h(
             "secrets",
-            "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding \
-             `secrets/` needs `secret_mounts` in the grant, which the owner sets.",
+            "Deliver secrets with `secrets:`, `configs:` or `env_file:`; no grant admits a \
+             bind inside `secrets/`, and one of a parent needs `secret_mounts`.",
         ),
         B::Fixed(F::OtherProject) => h(
             "bind-mounts",
@@ -471,9 +499,10 @@ fn denied_hint(rule: &str) -> Option<Hint> {
     }
 }
 
-/// The hints for `e`, in the order its rules appear, one per distinct rule:
-/// a `denied` error's `rule`, or each `bind_denied` violation's. Empty for
-/// any other error and for rules without a hint.
+/// The hints for `e`, in the order its rules appear, one per distinct rule
+/// and text: a `denied` error's `rule`, or each `bind_denied` violation's (by
+/// its `rule` and `lift`, [`bind_violation_hint`]). Empty for any other error
+/// and for rules without a hint.
 pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
     let mut out = rule_hints(e);
     // A tenant's content refusal that says what its call consulted.
@@ -524,18 +553,25 @@ fn rule_hints(e: &HlError) -> Vec<RuleHint> {
             .collect(),
         HlError::Helper { error, .. } if error.kind == ErrorKind::BindDenied => {
             let mut out: Vec<RuleHint> = Vec::new();
-            let rules = error
+            let violations = error
                 .data
                 .get("violations")
                 .and_then(Value::as_array)
                 .into_iter()
-                .flatten()
-                .filter_map(|v| v.get("rule").and_then(Value::as_str));
-            for rule in rules {
-                if out.iter().all(|h| h.rule != rule)
-                    && let Some(h) = with_rule(Refusal::BindDenied, rule)
+                .flatten();
+            for v in violations {
+                let Some(rule) = v.get("rule").and_then(Value::as_str) else {
+                    continue;
+                };
+                let lift = v.get("lift").and_then(Value::as_str);
+                if let Some(h) = bind_violation_hint(rule, lift)
+                    && out.iter().all(|o| o.rule != rule || o.text != h.text)
                 {
-                    out.push(h);
+                    out.push(RuleHint {
+                        rule: rule.to_string(),
+                        usage_section: h.usage_section,
+                        text: h.text,
+                    });
                 }
             }
             out
@@ -832,7 +868,10 @@ mod tests {
             .into_iter()
             .map(|r| hint(Refusal::BindDenied, &r))
             .chain(DENIED_RULES.iter().map(|r| hint(Refusal::Denied, r)));
-        for h in all.map(Option::unwrap) {
+        let lifted = ["floor", "allowance:secret_mounts", "listed"]
+            .into_iter()
+            .map(|l| bind_violation_hint("floor:secret_dir", Some(l)));
+        for h in all.chain(lifted).map(Option::unwrap) {
             let doc = crate::usage::usage(Some(h.usage_section)).expect(h.usage_section);
             assert_eq!(doc.section.as_deref(), Some(h.usage_section));
             assert!(h.text.len() <= 160, "{}", h.text);
@@ -840,6 +879,57 @@ mod tests {
             assert_eq!(h.text.matches(". ").count(), 0, "{}", h.text);
             assert!(!h.text.contains("tool fault"), "{}", h.text);
         }
+    }
+
+    /// `floor:secret_dir` covers a bind inside `secrets/` (`lift: floor`)
+    /// and a mount of a parent of one (`allowance:secret_mounts`, or
+    /// `listed`): the hint agrees with the `lift`, a refusal with both gets
+    /// both, and one without a `lift` claims neither.
+    #[test]
+    fn the_secret_dir_hint_agrees_with_the_violations_lift() {
+        let refusal = |lifts: &[Option<&str>]| {
+            let violations: Vec<Value> = lifts
+                .iter()
+                .map(|l| serde_json::json!({"rule": "floor:secret_dir", "lift": l}))
+                .collect();
+            let e = HlError::Helper {
+                node: "n".into(),
+                error: Box::new(
+                    hlctrl_priv::proto::HelperError::new(ErrorKind::BindDenied, "x")
+                        .with("violations", Value::Array(violations)),
+                ),
+            };
+            hints_for(&e)
+                .into_iter()
+                .map(|h| {
+                    assert_eq!(h.rule, "floor:secret_dir");
+                    h.text
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(refusal(&[Some("floor")]), [SECRET_DIR_FLOOR_TEXT]);
+        assert!(!SECRET_DIR_FLOOR_TEXT.contains("secret_mounts"));
+        for lift in ["allowance:secret_mounts", "listed"] {
+            assert_eq!(refusal(&[Some(lift)]), [SECRET_DIR_PARENT_TEXT]);
+        }
+        assert!(SECRET_DIR_PARENT_TEXT.contains("`secret_mounts`"));
+        assert!(SECRET_DIR_PARENT_TEXT.contains("`binds`"));
+        assert_eq!(
+            refusal(&[
+                Some("floor"),
+                Some("allowance:secret_mounts"),
+                Some("floor"),
+                Some("listed"),
+            ]),
+            [SECRET_DIR_FLOOR_TEXT, SECRET_DIR_PARENT_TEXT]
+        );
+        let unlifted = hint(Refusal::BindDenied, "floor:secret_dir").unwrap().text;
+        assert_eq!(refusal(&[None]), [unlifted]);
+        // Any other rule reads the same whatever its `lift`.
+        assert_eq!(
+            bind_violation_hint("not_allowed", Some("floor")),
+            hint(Refusal::BindDenied, "not_allowed")
+        );
     }
 
     #[test]
