@@ -11,6 +11,7 @@ hlctrl-core = { workspace = true }
 hlctrl-priv = { workspace = true }
 reqwest       = { workspace = true }
 base64        = { workspace = true }
+sha2          = { workspace = true }
 thiserror     = { workspace = true }
 tokio        = { workspace = true }
 serde         = { workspace = true }

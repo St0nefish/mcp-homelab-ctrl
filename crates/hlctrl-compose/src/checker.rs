@@ -10,12 +10,13 @@
 //! 2. `docker.container_inspect` per running container → the image id the
 //!    container was **started from**.
 //! 3. `docker.image_inspect` per running container's image reference → the
-//!    **current** local image id, and its os/architecture/variant.
+//!    **current** local image id, its `RepoDigests`, and its
+//!    os/architecture/variant.
 //!
 //! If `check_registry=true`, each unique image reference that is not pinned
 //! to a digest is looked up in its registry from the controller
-//! ([`crate::registry`]): the config digest of the manifest for the local
-//! image's platform, compared with the local image id.
+//! ([`crate::registry`], which holds the comparison rules for both of
+//! docker's image stores).
 //!
 //! # Missing / failed containers
 //!
@@ -46,7 +47,9 @@ use hlctrl_priv::proto::docker_ops::{
 use hlctrl_priv::proto::types::ProjectName;
 
 use crate::model::ComposeTarget;
-use crate::registry::{Platform, RegistryClient, RegistryError, RegistryErrorKind};
+use crate::registry::{
+    Comparison, LocalImage, Platform, RegistryClient, RegistryError, RegistryErrorKind,
+};
 
 // ---------------------------------------------------------------------------
 // ContainerCheck
@@ -68,12 +71,14 @@ pub struct ContainerCheck {
     /// `true` when `container_digest != local_digest` — container is running an
     /// older image and needs a `docker compose up -d`.
     pub is_stale: bool,
-    /// Config-digest fetched from the registry (present only when
-    /// [`registry`](Self::registry) is [`RegistryCheck::Checked`]).
+    /// The digest the registry serves for the image's tag (present only when
+    /// [`registry`](Self::registry) is [`RegistryCheck::Checked`]). On the
+    /// classic image store `local_digest` is a config digest, so the two
+    /// differ even for a current image; compare `update_available`, not them.
     pub registry_digest: Option<String>,
-    /// `Some(true)` when `local_digest != registry_digest` — a newer image is
-    /// in the registry and a `docker compose pull` would fetch it.
-    /// `Some(false)` only when the registry answered with the local digest;
+    /// `Some(true)` when the registry's tag holds a newer image for this
+    /// platform and a `docker compose pull` would fetch it.
+    /// `Some(false)` only when the registry answered with the local image;
     /// `None` whenever the registry was not asked or could not tell.
     pub update_available: Option<bool>,
     /// Whether, and how, the registry was asked.
@@ -88,7 +93,7 @@ pub enum RegistryCheck {
     NotChecked,
     /// The image reference is pinned to a digest: nothing newer to ask about.
     Pinned,
-    /// The registry answered; `registry_digest` is its config digest.
+    /// The registry answered; `registry_digest` is the digest it serves.
     Checked,
     /// The registry could not tell. `kind` says why; `message` is the error
     /// with its causes, for a human.
@@ -163,13 +168,6 @@ fn compute_is_stale(container_digest: &str, local_digest: &str) -> bool {
     !container_digest.is_empty() && !local_digest.is_empty() && container_digest != local_digest
 }
 
-/// Whether `registry_digest` differs from `local_digest`; `None` when either
-/// is empty, since an empty digest says nothing about the image.
-fn compute_update_available(local_digest: &str, registry_digest: &str) -> Option<bool> {
-    (!local_digest.is_empty() && !registry_digest.is_empty())
-        .then_some(registry_digest != local_digest)
-}
-
 /// `true` when the image ref is pinned to a specific digest (`image@sha256:…`).
 fn is_digest_pinned(image: &str) -> bool {
     image.contains("@sha256:")
@@ -179,17 +177,15 @@ fn is_digest_pinned(image: &str) -> bool {
 // Registry phase
 // ---------------------------------------------------------------------------
 
-/// Look up every image in `images` (`(reference, platform)`, unique, not
+/// Look up every image in `images` (`(reference, local image)`, unique, not
 /// digest-pinned) concurrently: latency is the slowest lookup, not the sum.
 async fn fetch_registry_digests_for(
     registry: &RegistryClient,
-    images: &[(String, Platform)],
-) -> HashMap<String, std::result::Result<String, RegistryError>> {
+    images: &[(String, LocalImage)],
+) -> HashMap<String, std::result::Result<Comparison, RegistryError>> {
     let futures: Vec<_> = images
         .iter()
-        .map(|(image, platform)| async move {
-            (image.clone(), registry.config_digest(image, platform).await)
-        })
+        .map(|(image, local)| async move { (image.clone(), registry.compare(image, local).await) })
         .collect();
     join_all(futures).await.into_iter().collect()
 }
@@ -249,8 +245,8 @@ pub async fn check_project_with(
     // --- Steps 2 & 3: per-container digest inspection ---
     let mut checks: Vec<ContainerCheck> = Vec::new();
     let mut errors: Vec<ContainerCheckError> = Vec::new();
-    // The image ref and platform of each check, for the registry phase.
-    let mut images: Vec<(String, Platform)> = Vec::new();
+    // The image ref and local image of each check, for the registry phase.
+    let mut images: Vec<(String, LocalImage)> = Vec::new();
 
     for row in rows {
         // Skip containers that are not in the "running" state (e.g. exited,
@@ -362,7 +358,7 @@ pub async fn check_project_with(
             service: row.service,
             container_name: row.name,
             container_digest,
-            local_digest: local.id,
+            local_digest: local.id.clone(),
             is_stale,
             registry_digest: None,
             update_available: None,
@@ -370,10 +366,14 @@ pub async fn check_project_with(
         });
         images.push((
             image_ref,
-            Platform {
-                os: local.os,
-                arch: local.arch,
-                variant: local.variant.filter(|v| !v.is_empty()),
+            LocalImage {
+                id: local.id,
+                repo_digests: local.repo_digests,
+                platform: Platform {
+                    os: local.os,
+                    arch: local.arch,
+                    variant: local.variant.filter(|v| !v.is_empty()),
+                },
             },
         ));
     }
@@ -383,7 +383,7 @@ pub async fn check_project_with(
         && !checks.is_empty()
     {
         // Unique image refs, digest-pinned ones skipped.
-        let unique: Vec<(String, Platform)> = {
+        let unique: Vec<(String, LocalImage)> = {
             let mut seen = std::collections::HashSet::new();
             images
                 .iter()
@@ -397,10 +397,11 @@ pub async fn check_project_with(
 
         for (check, (image_ref, _)) in checks.iter_mut().zip(images.iter()) {
             match registry_results.get(image_ref) {
-                Some(Ok(reg_digest)) => {
+                Some(Ok(answer)) => {
+                    // An empty id says nothing about the local image.
                     check.update_available =
-                        compute_update_available(&check.local_digest, reg_digest);
-                    check.registry_digest = Some(reg_digest.clone());
+                        (!check.local_digest.is_empty()).then_some(answer.update_available);
+                    check.registry_digest = Some(answer.digest.clone());
                     check.registry = RegistryCheck::Checked;
                 }
                 Some(Err(e)) => {
@@ -572,7 +573,7 @@ mod tests {
     use hlctrl_priv::proto::method::Method;
 
     // -----------------------------------------------------------------------
-    // compute_is_stale / compute_update_available
+    // compute_is_stale
     // -----------------------------------------------------------------------
 
     #[test]
@@ -590,37 +591,6 @@ mod tests {
         assert!(!compute_is_stale("", "sha256:bbb"));
         assert!(!compute_is_stale("sha256:aaa", ""));
         assert!(!compute_is_stale("", ""));
-    }
-
-    #[test]
-    fn update_available_when_digests_differ() {
-        assert_eq!(
-            compute_update_available("sha256:local", "sha256:registry"),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn no_update_when_digests_match() {
-        assert_eq!(
-            compute_update_available("sha256:aaa", "sha256:aaa"),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn update_unknown_when_local_empty() {
-        assert_eq!(compute_update_available("", "sha256:registry"), None);
-    }
-
-    #[test]
-    fn update_unknown_when_registry_digest_empty() {
-        assert_eq!(compute_update_available("sha256:local", ""), None);
-    }
-
-    #[test]
-    fn update_available_requires_both_digests_non_empty() {
-        assert_eq!(compute_update_available("", ""), None);
     }
 
     // -----------------------------------------------------------------------
@@ -1363,6 +1333,17 @@ mod tests {
     // Registry phase — against a local registry stub
     // -----------------------------------------------------------------------
 
+    /// The single manifest [`registry_stub`] serves for the config digest
+    /// `config`.
+    fn manifest_of(config: &str) -> String {
+        serde_json::json!({"schemaVersion": 2, "config": {"digest": config}}).to_string()
+    }
+
+    /// The digest the registry serves [`manifest_of`] `config` under.
+    fn served(config: &str) -> String {
+        crate::registry::body_digest(manifest_of(config).as_bytes())
+    }
+
     /// A registry answering `/v2/<repo>/manifests/<tag>` with a single
     /// manifest whose config digest is `manifests[<repo>:<tag>]`; any other
     /// path is 404. Records every path asked.
@@ -1385,9 +1366,7 @@ mod tests {
                 .map(|(repo, tag)| format!("{repo}:{tag}"));
             match key.and_then(|k| m.get(&k).cloned()) {
                 Some(d) => {
-                    let mut r = serde_json::json!({"schemaVersion": 2, "config": {"digest": d}})
-                        .to_string()
-                        .into_response();
+                    let mut r = manifest_of(&d).into_response();
                     r.headers_mut().insert(
                         "content-type",
                         "application/vnd.oci.image.manifest.v1+json"
@@ -1442,10 +1421,7 @@ mod tests {
         assert!(!check.is_stale);
         assert_eq!(check.update_available, Some(true));
         assert_eq!(check.registry, RegistryCheck::Checked);
-        assert_eq!(
-            check.registry_digest.as_deref(),
-            Some("sha256:newregistry111")
-        );
+        assert_eq!(check.registry_digest, Some(served("sha256:newregistry111")));
     }
 
     #[tokio::test]
@@ -1461,7 +1437,7 @@ mod tests {
             .unwrap()
             .checks;
         assert_eq!(result[0].update_available, Some(false));
-        assert_eq!(result[0].registry_digest.as_deref(), Some("sha256:same"));
+        assert_eq!(result[0].registry_digest, Some(served("sha256:same")));
         assert_eq!(result[0].registry, RegistryCheck::Checked);
     }
 
@@ -1493,14 +1469,14 @@ mod tests {
             .checks;
         let got: Vec<_> = result
             .iter()
-            .map(|c| (c.container_name.as_str(), c.registry_digest.as_deref()))
+            .map(|c| (c.container_name.as_str(), c.registry_digest.clone()))
             .collect();
         assert_eq!(
             got,
             [
-                ("a-1", Some("sha256:nginxreg")),
-                ("b-1", Some("sha256:redisreg")),
-                ("c-1", Some("sha256:nginxreg")),
+                ("a-1", Some(served("sha256:nginxreg"))),
+                ("b-1", Some(served("sha256:redisreg"))),
+                ("c-1", Some(served("sha256:nginxreg"))),
             ]
         );
         let mut paths = seen.lock().unwrap().clone();
@@ -1672,5 +1648,292 @@ mod tests {
             other => panic!("expected Config; got {other:?}"),
         }
         assert!(h.calls().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Both image stores, single manifests and indexes
+    // -----------------------------------------------------------------------
+
+    const REPO: &str = "ghcr.io/st0nefish/mcp-md-wiki";
+    const INDEX_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+    const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+
+    /// A full digest from the leading hex of one.
+    fn digest(prefix: &str) -> String {
+        format!("sha256:{prefix:0<64}")
+    }
+
+    /// The image a node holds as current: its index, amd64 manifest and
+    /// config digests.
+    fn index_digest() -> String {
+        digest("1e5bd755")
+    }
+    fn manifest_digest() -> String {
+        digest("18565bb9")
+    }
+    fn config_digest() -> String {
+        digest("540f4cf4")
+    }
+
+    /// One manifest the stub serves: the reference it answers to, its media
+    /// type, body, and `Docker-Content-Digest` (absent when `None`).
+    #[derive(Clone)]
+    struct Served {
+        reference: String,
+        media: &'static str,
+        body: String,
+        digest: Option<String>,
+    }
+
+    fn single(reference: &str, digest: &str, config: &str) -> Served {
+        Served {
+            reference: reference.into(),
+            media: MANIFEST_TYPE,
+            body: manifest_of(config),
+            digest: Some(digest.into()),
+        }
+    }
+
+    /// An index of an amd64 manifest, an arm64 one and an attestation.
+    fn index(reference: &str, digest: &str, amd64: &str, others: &str) -> Served {
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX_TYPE,
+            "manifests": [
+                {"digest": amd64, "platform": {"os": "linux", "architecture": "amd64"}},
+                {"digest": format!("{others}-arm"), "platform": {"os": "linux", "architecture": "arm64"}},
+                {"digest": format!("{others}-att"), "platform": {"os": "unknown", "architecture": "unknown"}},
+            ]
+        });
+        Served {
+            reference: reference.into(),
+            media: INDEX_TYPE,
+            body: body.to_string(),
+            digest: Some(digest.into()),
+        }
+    }
+
+    /// Check one container of `REPO:latest` whose local image has `id` and
+    /// `RepoDigests` for `pulled`, against a registry serving `manifests`.
+    /// Returns the check and the references asked.
+    async fn check_one(
+        id: &str,
+        pulled: &[String],
+        manifests: Vec<Served>,
+    ) -> (ContainerCheck, Vec<String>) {
+        use axum::extract::Request;
+        use axum::response::IntoResponse;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let asked = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |req: Request| async move {
+            let reference = req.uri().path().rsplit('/').next().unwrap().to_string();
+            asked.lock().unwrap().push(reference.clone());
+            let Some(m) = manifests.iter().find(|m| m.reference == reference) else {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            };
+            let mut r = m.body.clone().into_response();
+            r.headers_mut()
+                .insert("content-type", m.media.parse().unwrap());
+            if let Some(d) = &m.digest {
+                r.headers_mut()
+                    .insert("docker-content-digest", d.parse().unwrap());
+            }
+            r
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = RegistryClient::new(crate::registry::RegistryConfig {
+            insecure: ["ghcr.io".to_string()].into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_endpoint("ghcr.io", &host);
+
+        let image = format!("{REPO}:latest");
+        let h = helper(
+            vec![ps_row("myapp-web-1", "web", "running", &image)],
+            &[("myapp-web-1", id)],
+            &[(&image, id)],
+        );
+        let id = id.to_string();
+        let repo_digests: Vec<String> = pulled.iter().map(|d| format!("{REPO}@{d}")).collect();
+        h.on::<DockerImageInspect, _>(move |_| {
+            Ok(ImageInspect {
+                id: id.clone(),
+                repo_digests: repo_digests.clone(),
+                os: "linux".into(),
+                arch: "amd64".into(),
+                variant: None,
+                healthcheck: None,
+            })
+        });
+        let mut checks = check_project_with(&h, &target(), Some(&client))
+            .await
+            .unwrap()
+            .checks;
+        let asked = seen.lock().unwrap().clone();
+        (checks.remove(0), asked)
+    }
+
+    /// The index the tag serves now, and the manifest behind its amd64 entry.
+    fn current_index() -> Vec<Served> {
+        vec![
+            index("latest", &index_digest(), &manifest_digest(), "a"),
+            single(&manifest_digest(), &manifest_digest(), &config_digest()),
+        ]
+    }
+
+    /// A tag serving an index whose amd64 image is newer than the local one.
+    fn newer_index() -> Vec<Served> {
+        vec![
+            index("latest", &digest("aaaa"), &digest("bbbb"), "b"),
+            single(&digest("bbbb"), &digest("bbbb"), &digest("cccc")),
+        ]
+    }
+
+    /// The containerd store's image id is the index digest, never the config
+    /// digest: a current image needs one request and reports no update.
+    #[tokio::test]
+    async fn containerd_current_multi_platform_image_has_no_update() {
+        let (c, asked) = check_one(&index_digest(), &[index_digest()], current_index()).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(c.registry, RegistryCheck::Checked);
+        assert_eq!(c.registry_digest, Some(index_digest()));
+        assert_eq!(asked, ["latest"]);
+    }
+
+    #[tokio::test]
+    async fn classic_current_multi_platform_image_has_no_update() {
+        // Pulled: the index digest is recorded.
+        let (c, asked) = check_one(&config_digest(), &[index_digest()], current_index()).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(c.registry_digest, Some(index_digest()));
+        assert_eq!(asked, ["latest"]);
+        // Loaded: nothing recorded, so the config digest decides.
+        let (c, asked) = check_one(&config_digest(), &[], current_index()).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(asked, ["latest".to_string(), manifest_digest()]);
+    }
+
+    #[tokio::test]
+    async fn current_single_manifest_image_has_no_update_on_either_store() {
+        let m = manifest_digest();
+        for (id, pulled) in [
+            (m.clone(), vec![m.clone()]),
+            (config_digest(), vec![m.clone()]),
+            (config_digest(), vec![]),
+        ] {
+            let served = vec![single("latest", &m, &config_digest())];
+            let (c, _) = check_one(&id, &pulled, served).await;
+            assert_eq!(c.update_available, Some(false), "{id} {pulled:?}");
+            assert_eq!(c.registry_digest.as_ref(), Some(&m));
+        }
+    }
+
+    /// The image was pulled by a platform manifest, and the tag now serves an
+    /// index listing it.
+    #[tokio::test]
+    async fn a_platform_manifest_already_held_has_no_update() {
+        let (c, asked) = check_one(&manifest_digest(), &[manifest_digest()], current_index()).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(asked, ["latest"]);
+    }
+
+    #[tokio::test]
+    async fn a_newer_single_manifest_is_an_update_on_either_store() {
+        for id in [manifest_digest(), config_digest()] {
+            let served = vec![single("latest", &digest("bbbb"), &digest("cccc"))];
+            let (c, asked) = check_one(&id, &[manifest_digest()], served).await;
+            assert_eq!(c.update_available, Some(true), "{id}");
+            assert_eq!(c.registry_digest, Some(digest("bbbb")));
+            assert_eq!(asked, ["latest"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_newer_multi_platform_image_is_an_update() {
+        for pulled in [vec![index_digest()], vec![]] {
+            let (c, asked) = check_one(&config_digest(), &pulled, newer_index()).await;
+            assert_eq!(c.update_available, Some(true), "{pulled:?}");
+            assert_eq!(asked, ["latest".to_string(), digest("bbbb")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn containerd_newer_multi_platform_image_is_an_update() {
+        let mut served = newer_index();
+        served.push(index(
+            &index_digest(),
+            &index_digest(),
+            &manifest_digest(),
+            "a",
+        ));
+        let (c, asked) = check_one(&index_digest(), &[index_digest()], served).await;
+        assert_eq!(c.update_available, Some(true));
+        assert_eq!(c.registry_digest, Some(digest("aaaa")));
+        assert_eq!(
+            asked,
+            ["latest".to_string(), digest("bbbb"), index_digest()]
+        );
+    }
+
+    /// The index changed for another platform or an attestation only.
+    #[tokio::test]
+    async fn containerd_index_changed_elsewhere_is_no_update() {
+        let served = vec![
+            index("latest", &digest("aaaa"), &manifest_digest(), "b"),
+            single(&manifest_digest(), &manifest_digest(), &config_digest()),
+            index(&index_digest(), &index_digest(), &manifest_digest(), "a"),
+        ];
+        let (c, _) = check_one(&index_digest(), &[index_digest()], served).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(c.registry_digest, Some(digest("aaaa")));
+    }
+
+    /// The local id was a single manifest; the tag now serves an index
+    /// without it.
+    #[tokio::test]
+    async fn containerd_single_manifest_replaced_by_an_index_is_an_update() {
+        let mut served = newer_index();
+        served.push(single(
+            &manifest_digest(),
+            &manifest_digest(),
+            &config_digest(),
+        ));
+        let (c, _) = check_one(&manifest_digest(), &[manifest_digest()], served).await;
+        assert_eq!(c.update_available, Some(true));
+    }
+
+    #[tokio::test]
+    async fn containerd_previous_index_gone_cannot_be_compared() {
+        let (c, _) = check_one(&index_digest(), &[index_digest()], newer_index()).await;
+        assert_eq!(c.update_available, None);
+        assert_eq!(c.registry_digest, None);
+        match &c.registry {
+            RegistryCheck::CheckFailed { kind, message } => {
+                assert_eq!(*kind, RegistryErrorKind::NotFound);
+                assert!(
+                    message.contains("previous index is no longer served"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected check_failed; got {other:?}"),
+        }
+    }
+
+    /// Without the digest header the served digest is the body's hash.
+    #[tokio::test]
+    async fn a_current_image_without_a_digest_header_has_no_update() {
+        let mut served = index("latest", "", &manifest_digest(), "a");
+        served.digest = None;
+        let d = crate::registry::body_digest(served.body.as_bytes());
+        let (c, asked) = check_one(&d, std::slice::from_ref(&d), vec![served]).await;
+        assert_eq!(c.update_available, Some(false));
+        assert_eq!(c.registry_digest, Some(d));
+        assert_eq!(asked, ["latest"]);
     }
 }
