@@ -7195,7 +7195,8 @@ impl HomelabServer {
                        `up` (which creates the network; traefik restarts, about 2 s for every \
                        route) and the network is checked; `remove` takes both out, brings \
                        traefik up and removes the network, which fails while a container is \
-                       still attached. The traefik project and service are the `standards` \
+                       still attached or a stopped one needs it (`conflict`, `in_use`, naming \
+                       it). The traefik project and service are the `standards` \
                        section's (`traefik_project`, `traefik_service`). The slug is refused \
                        when docker already has the network and traefik does not declare it, or \
                        another project joins it (`denied`, rule `lifecycle:slug_taken`), and \
@@ -7743,7 +7744,8 @@ impl HomelabServer {
                        project directory, child datasets or subvolumes its data is kept in, \
                        the `.env` keys only it interpolates, the top-level declarations only it \
                        used, an included fragment it leaves empty with its `include` entry), \
-                       `kept` (what another service shares, with `shared_with`, and why), and \
+                       `kept` (what another service shares, with `shared_with`, and why; a \
+                       network a stopped container needs, a grant's own project's only), and \
                        `left_for_you` (what is never touched: anything outside the project \
                        directory, external networks and volumes, secret files under \
                        `secrets/`). Then apply with that `plan_digest`; a plan that changed \
@@ -7885,7 +7887,8 @@ impl HomelabServer {
                        `left_for_you` and does not fail the call. `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
-                       it, attached containers, named volumes, policy entries, sanoid \
+                       it, attached containers and stopped ones that need a network (one of \
+                       another project fails `compose_down` before it runs), named volumes, policy entries, sanoid \
                        sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
                        not in `release_holds`, clones, mounts, other holders, processes the \

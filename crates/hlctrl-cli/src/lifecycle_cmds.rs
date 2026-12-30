@@ -471,7 +471,8 @@ pub enum LifecycleCmd {
     /// Give a project its own reverse-proxy network (`net-rp-<slug>`) on a
     /// node's traefik, or take one away: the traefik compose file is
     /// edited (declaration and attachment), traefik's service brought up
-    /// (about 2 s without any route), and the network checked or removed.
+    /// (about 2 s without any route), and the network checked, or removed
+    /// (refused while a container, running or stopped, needs it).
     /// The traefik project and service are server.yaml `standards`'.
     #[command(name = "project-route")]
     Route {
@@ -1920,6 +1921,44 @@ mod tests {
                 ])
                 .await;
             assert!(r.unwrap(), "{out:?}");
+        }
+
+        /// `project-route remove` is refused while a stopped container needs
+        /// the network, naming it, and finishes once that is gone.
+        #[tokio::test]
+        async fn route_remove_names_the_stopped_container_that_needs_the_network() {
+            let Some(t) = Run::new() else { return };
+            t.lab
+                .st()
+                .networks
+                .push(hlctrl_core::lifecycle::lab::network(
+                    "net-rp-books",
+                    "traefik",
+                    true,
+                    &[],
+                ));
+            t.lab.stopped_user("other-idle", "other", "net-rp-books");
+            let remove = [
+                "project-route",
+                "remove",
+                "--node",
+                "box4",
+                "--slug",
+                "books",
+            ];
+            let (r, out) = t.run(&remove).await;
+            assert!(!r.unwrap(), "a partial run is not a success");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "partial", "{j}");
+            let error = j["error"].to_string();
+            assert!(
+                error.contains("other-idle") && error.contains("in_use"),
+                "{j}"
+            );
+            t.lab.st().containers.retain(|c| c.name != "other-idle");
+            let (r, out) = t.run(&remove).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!t.lab.st().networks.iter().any(|n| n.name == "net-rp-books"));
         }
 
         /// `--root` names the projects root a create lands in: the node's

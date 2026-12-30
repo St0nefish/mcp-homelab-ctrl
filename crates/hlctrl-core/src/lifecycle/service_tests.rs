@@ -2501,3 +2501,104 @@ async fn a_tenant_leaves_an_orphans_volumes_and_networks() {
     assert_eq!(volume_names(&t).len(), 3);
     assert!(network_names(&t).contains(&"media_old".to_string()));
 }
+
+// ---------------------------------------------------------------------------
+// service::remove and the containers that are not running
+// ---------------------------------------------------------------------------
+
+/// A defined service's network stays while a stopped container needs it,
+/// named; removing that container frees it. The removed service's own
+/// stopped container is no user of it, but a job container, which the
+/// removal leaves, is.
+#[tokio::test]
+async fn a_removal_keeps_a_network_a_stopped_container_needs() {
+    let job = format!("media-api-job-{}", "0a".repeat(8));
+    for (name, project) in [
+        ("other-idle", "traefik"),
+        ("media-idle", "media"),
+        (job.as_str(), "media"),
+    ] {
+        let Some(t) = T::new() else { return };
+        two_services(&t);
+        // The service's own, stopped: it goes with the service.
+        t.lab.stopped_user("media-api-2", "media", "media-backend");
+        t.lab.stopped_user(name, project, "media-backend");
+        for c in &mut t.lab.st().containers {
+            if c.name == "media-api-2" || c.name == job {
+                c.service = "api".into();
+            }
+        }
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+            .await
+            .unwrap();
+        assert!(names(&pre.removed, "network").is_empty(), "{name}");
+        let kept = pre.kept.iter().find(|k| k.name == "backend").unwrap();
+        let why = kept.why.as_deref().unwrap();
+        assert_eq!(why, format!("stopped container {name} needs it"));
+        assert!(!pre.steps.iter().any(|s| s.id.starts_with("network:")));
+
+        t.lab.st().containers.retain(|c| c.name != name);
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+            .await
+            .unwrap();
+        assert_eq!(names(&pre.removed, "network"), ["backend"], "{name}");
+    }
+}
+
+/// A container that cannot be inspected might need the network: it is left
+/// to the owner, saying which.
+#[tokio::test]
+async fn a_removal_leaves_a_network_an_unreadable_container_might_need() {
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    t.lab.stopped_user("not a name", "traefik", "elsewhere");
+    let j = service::remove(&t.ctx(), rm("media", "api")).await.unwrap();
+    assert!(names(&j.removed, "network").is_empty());
+    let left = j
+        .left_for_you
+        .iter()
+        .find(|l| l.what.contains("media-backend"))
+        .unwrap();
+    assert!(left.why.contains("not a name could not be inspected"));
+    assert!(network_names(&t).contains(&"media-backend".to_string()));
+}
+
+/// A tenant reads its own project's stopped containers and no other's: one
+/// of its own keeps the network; with none, the removal goes on and says
+/// what it did not check.
+#[tokio::test]
+async fn a_tenants_removal_checks_its_own_stopped_containers_and_says_so() {
+    use hlctrl_priv::proto::docker_ops::PsFilter;
+    let tenant = || CallerRole::Tenant(TenantAllowance::none());
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    t.lab.stopped_user("media-idle", "media", "media-backend");
+    let pre = service::remove_preflight(&t.ctx_as(tenant()), rm("media", "api"))
+        .await
+        .unwrap();
+    assert!(names(&pre.removed, "network").is_empty());
+    assert!(names(&pre.kept, "network").contains(&"backend".to_string()));
+
+    let Some(t) = T::new() else { return };
+    two_services(&t);
+    t.lab.stopped_user("other-idle", "traefik", "media-backend");
+    // The fixture is no standards-clean project, which a tenant's compose
+    // write would be refused for.
+    let mut ctx = t.ctx_as(tenant());
+    ctx.standards = None;
+    let j = service::remove(&ctx, rm("media", "api")).await.unwrap();
+    assert_eq!(names(&j.removed, "network"), ["backend"], "{}", j.render());
+    assert!(!network_names(&t).contains(&"media-backend".to_string()));
+    let said = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("media-backend"))
+        .unwrap();
+    assert!(said.contains("another project") && !said.contains("other-idle"));
+    // Nothing beyond its project was asked for.
+    for c in t.lab.h.calls_of(hlctrl_priv::proto::Method::DockerPs) {
+        let p: hlctrl_priv::proto::docker_ops::DockerPsParams =
+            serde_json::from_value(c.params.clone()).unwrap();
+        assert!(!matches!(p.filter, PsFilter::All), "{c:?}");
+    }
+}

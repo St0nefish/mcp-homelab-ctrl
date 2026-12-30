@@ -1082,6 +1082,128 @@ async fn a_route_add_edits_traefik_brings_it_up_and_confirms_the_network() {
     );
 }
 
+/// The `conflict` of a network removal: reason, target and containers.
+fn network_conflict(e: &HlError) -> (String, String, serde_json::Value) {
+    let HlError::Helper { error, .. } = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(error.kind, hlctrl_priv::proto::ErrorKind::Conflict);
+    let text = |k: &str| error.data[k].as_str().unwrap().to_string();
+    (
+        text("reason"),
+        text("target"),
+        error.data.get("containers").cloned().unwrap_or_default(),
+    )
+}
+
+/// Taking a reverse-proxy network away is refused while a stopped container
+/// needs it, as while a running one is attached; one that cannot be read
+/// refuses too, saying so. Removing the container clears either.
+#[tokio::test]
+async fn a_route_remove_is_refused_while_a_stopped_container_needs_the_network() {
+    use super::route::RouteAction;
+    for (name, on, reason) in [
+        ("other-idle", "net-rp-books", "in_use"),
+        ("not a name", "elsewhere", "users_unknown"),
+    ] {
+        let Some(t) = T::new() else { return };
+        super::route::route(&t.ctx(), route_req("books", RouteAction::Add))
+            .await
+            .unwrap();
+        // The lab's `up` leaves a network's members on it: traefik is off
+        // it after the removal's own `up`.
+        t.lab.stopped_user(name, "other", on);
+        let e = super::route::route(&t.ctx(), route_req("books", RouteAction::Remove))
+            .await
+            .unwrap_err();
+        let (j, cause) = partial(e);
+        let last = j.steps.last().unwrap();
+        assert_eq!((last.id.as_str(), last.status), ("network_remove", Failed));
+        let (r, target, containers) = network_conflict(&cause);
+        assert_eq!((r.as_str(), target.as_str()), (reason, "net-rp-books"));
+        assert!(cause.to_string().contains(name), "{cause}");
+        if reason == "in_use" {
+            assert_eq!(containers, serde_json::json!([name]));
+        }
+        t.lab.st().containers.retain(|c| c.name != name);
+        let j = super::route::route(&t.ctx(), route_req("books", RouteAction::Remove))
+            .await
+            .unwrap();
+        assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    }
+}
+
+/// A stopped container of another project that needs one of the project's
+/// networks is a dependent, as a running one is, and stops the teardown
+/// before the `down` that would remove the network. The project's own
+/// stopped containers do not count. Once it is gone the same call finishes.
+#[tokio::test]
+async fn a_teardown_stops_for_another_projects_stopped_container() {
+    for (name, on, reason) in [
+        ("other-idle", "net-media", "in_use"),
+        ("not a name", "elsewhere", "users_unknown"),
+    ] {
+        let Some(t) = T::new() else { return };
+        t.lab.stopped_user("media-old", "media", "net-media");
+        t.lab
+            .st()
+            .stopped_networks
+            .push(("media-old".into(), "net-rp-media".into()));
+        t.lab.stopped_user(name, "other", on);
+        let pre = super::teardown::preflight(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        let found: Vec<&str> = pre
+            .dependents
+            .iter()
+            .filter(|d| d.kind == "foreign_attachment")
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains(name), "{found:?}");
+
+        let e = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap_err();
+        let (j, cause) = partial(e);
+        assert_eq!(j.steps[0].id, "compose_down");
+        assert_eq!(j.steps[0].status, Failed, "{}", j.render());
+        assert_eq!(network_conflict(&cause).0, reason);
+        assert!(t.compose_runs().is_empty());
+        assert!(t.lab.st().networks.iter().any(|n| n.name == "net-media"));
+
+        t.lab.st().containers.retain(|c| c.name != name);
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    }
+}
+
+/// `own_networks` asks too: a container that appears once the project is
+/// down keeps a network the down left.
+#[tokio::test]
+async fn own_networks_refuses_a_network_a_stopped_container_needs() {
+    let Some(t) = T::new() else { return };
+    let project = hlctrl_priv::proto::types::ProjectName::parse("media").unwrap();
+    t.lab
+        .st()
+        .networks
+        .push(super::lab::network("media_left", "media", false, &[]));
+    t.lab.stopped_user("other-idle", "other", "media_left");
+    let none = std::collections::BTreeSet::new();
+    let ctx = t.ctx();
+    let remove = || super::route::remove_network(&ctx, "box4", "media_left", &project, &none);
+    let e = remove().await.unwrap_err();
+    assert_eq!(network_conflict(&e).0, "in_use");
+    t.lab.st().containers.retain(|c| c.name != "other-idle");
+    assert!(matches!(remove().await.unwrap(), super::StepEnd::Done(_)));
+    assert!(matches!(
+        remove().await.unwrap(),
+        super::StepEnd::Skipped(_)
+    ));
+}
+
 #[tokio::test]
 async fn a_route_whose_up_fails_stops_before_the_confirm() {
     use super::route::RouteAction;

@@ -2121,6 +2121,20 @@ impl Lab {
             });
     }
 
+    /// A container of `project` that is not running and needs `network`. A
+    /// `name` docker would not give one cannot be inspected.
+    pub fn stopped_user(&self, name: &str, project: &str, network: &str) {
+        let mut st = self.st();
+        st.containers.push(Ctr {
+            name: name.into(),
+            project: project.into(),
+            service: "idle".into(),
+            running: false,
+            labels: BTreeMap::new(),
+        });
+        st.stopped_networks.push((name.into(), network.into()));
+    }
+
     /// A blocker a btrfs delete preflight of project `project` reports
     /// beyond its own snapshots and compose files.
     pub fn btrfs_holder(&self, project: &str, b: hlctrl_priv::proto::btrfs_ops::BtrfsBlocker) {

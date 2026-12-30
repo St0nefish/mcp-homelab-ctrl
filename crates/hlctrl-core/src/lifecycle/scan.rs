@@ -9,7 +9,9 @@
 //!   project's dataset (`sanoid.get`; the ref scan's needles are paths, and
 //!   a section names a dataset);
 //! - `foreign_attachment`: containers of other projects attached to the
-//!   project's networks now (`docker.networks`, `docker.container_labels`);
+//!   project's networks now (`docker.networks`, `docker.container_labels`),
+//!   and those that are not running and need one
+//!   ([`super::network_users`]);
 //! - `external_network_consumer`: other projects whose raw compose files
 //!   join one of its networks as `external` (`compose.config`'s standards
 //!   sources, at most four projects at a time);
@@ -43,6 +45,7 @@ use hlctrl_priv::yaml::Value as Yaml;
 
 use super::Dependent;
 use super::ctx::LifecycleCtx;
+use super::network_users::{Need, stopped_users};
 use crate::error::{HlError, Result};
 use crate::files::validate::RenderCheck;
 
@@ -160,6 +163,29 @@ pub async fn dependents(ctx: &LifecycleCtx<'_>, s: &Subject<'_>) -> Result<Vec<D
                         false,
                     );
                 }
+            }
+        }
+        // And who needs one without running, which no member list shows.
+        let own: BTreeSet<String> = owner
+            .iter()
+            .filter(|(_, p)| p.as_str() == s.project.as_str())
+            .map(|(c, _)| c.clone())
+            .collect();
+        let names = s.networks.iter().cloned().collect();
+        let stopped = stopped_users(ctx, s.node, s.project, &names, &own).await?;
+        for n in s.networks {
+            let mut found = |text: String| push("foreign_attachment", n.clone(), None, text, false);
+            match stopped.of(n) {
+                Need::None => {}
+                Need::By(by) => {
+                    for c in by {
+                        let p = owner.get(&c).map_or("", String::as_str);
+                        found(format!("stopped container {c} (project {})", nonempty(p)));
+                    }
+                }
+                Need::Unknown(why) => found(format!(
+                    "whether a stopped container needs it is not known: {why}"
+                )),
             }
         }
     }
@@ -649,7 +675,7 @@ mod scan_tests {
     use hlctrl_priv::baseline::item::Item;
     use hlctrl_priv::policy::schema::FsSection;
     use hlctrl_priv::proto::docker_ops::{
-        ComposeDiscover, ConfigReport, DiscoverResult, DiscoveredProject, ItemStatus,
+        ComposeDiscover, ConfigReport, DiscoverResult, DiscoveredProject, DockerPs, ItemStatus,
         NetworkMember, NetworkRow, ProjectSource, RenderItem, StandardsFile, StandardsSources,
     };
     use hlctrl_priv::proto::host_ops::{Managed, RefMatch, RefScanResult};
@@ -723,6 +749,7 @@ mod scan_tests {
             ("foo-app-1".into(), label("foo")),
             ("bar-app-1".into(), label("bar")),
         ]);
+        h.on::<DockerPs, _>(|_| Ok(Vec::new()));
         h.with_volumes(&[("foo", "foo_db")]);
         h.on::<ComposeDiscover, _>(|_| {
             let proj = |n: &str| DiscoveredProject {

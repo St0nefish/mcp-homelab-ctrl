@@ -19,13 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hlctrl_priv::proto::docker_ops::{
     BUILTIN_NETWORKS, ComposeDiscover, ContainerDetail, ContainerParams, ContainerRef,
-    ContainerRow, DETAIL_LIST_MAX, DiscoverParams, DockerContainerDetail, PsFilter,
+    ContainerRow, DiscoverParams, DockerContainerDetail,
 };
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::yaml::Value as Yaml;
 use serde_json::Value;
 
 use super::ctx::LifecycleCtx;
+use super::network_users::{Need, stopped_users};
 use super::scan;
 use super::service::{ProjectCompose, RenderedProject};
 use super::{LeftItem, RemovalItem};
@@ -465,50 +466,26 @@ async fn networks(
         return Ok(Vec::new());
     }
 
-    // `docker network inspect` lists no stopped container, and docker removes
-    // a network one still needs, which then cannot start: ask each of them.
-    let entry = ctx.entry(node)?;
-    let all = crate::discovery::ps_on_node(
-        ctx.runner.as_ref(),
-        &entry.ssh_host,
-        &ctx.cfg.deploy_user,
-        PsFilter::All,
-        true,
-    )
-    .await?;
-    let mut unread = None;
-    for c in all
-        .iter()
-        .filter(|c| c.state != crate::discovery::STATE_RUNNING && !own.contains(c.name.as_str()))
-    {
-        match detail(ctx, p, &c.name, Role::Admin).await {
-            Ok(d) => {
-                if d.networks.len() >= DETAIL_LIST_MAX {
-                    unread = Some(format!("the network list of {} is truncated", c.name));
-                }
-                for n in d.networks {
-                    if let Some(item) = candidates.remove(&n.name) {
-                        out.kept
-                            .push(item.why(format!("stopped container {} needs it", c.name)));
-                    }
-                }
-            }
-            Err(HlError::NotFound { .. }) => {}
-            Err(e) => unread = Some(format!("{} could not be inspected ({e})", c.name)),
+    // The members are the running ones only: ask the others.
+    let own = own.iter().map(ToString::to_string).collect();
+    let names = candidates.keys().cloned().collect();
+    let stopped = stopped_users(ctx, node, &p.project, &names, &own).await?;
+    let mut free = Vec::new();
+    for (name, item) in candidates {
+        match stopped.of(&name) {
+            Need::None => free.push((name, item)),
+            Need::By(by) => out
+                .kept
+                .push(item.why(format!("stopped container {} needs it", by.join(", ")))),
+            Need::Unknown(why) => out.left.push(LeftItem::new(
+                "network",
+                node,
+                format!("network {name}"),
+                &format!("whether a stopped container needs it is not known: {why}"),
+            )),
         }
     }
-    let Some(why) = unread else {
-        return Ok(candidates.into_iter().collect());
-    };
-    for name in candidates.into_keys() {
-        out.left.push(LeftItem::new(
-            "network",
-            node,
-            format!("network {name}"),
-            &format!("whether a stopped container needs it is not known: {why}"),
-        ));
-    }
-    Ok(Vec::new())
+    Ok(free)
 }
 
 /// What the owner removes a docker `kind` with: networks have no tool.

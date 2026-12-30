@@ -1412,7 +1412,10 @@ than by hand: each is one call that plans every step first and then runs them in
   which stays until its container is removed and then shows as an orphan in
   `homelab_docker_volumes`). Every `.env` key stays when another service reads `.env`
   whole (`env_file: .env`), and a `COMPOSE_*` or `DOCKER_*` key always stays (compose
-  reads it). `remove_data` defaults to `true`; `false` keeps its bound data directories
+  reads it). A network a stopped container still needs stays too, in `kept` with the
+  container named, since that container could not start without it. For an **admin** every
+  container of the node is checked; for a **tenant** its own project's, and `warnings`
+  says the others were not. `remove_data` defaults to `true`; `false` keeps its bound data directories
   and files, datasets and volumes. A volume, a child
   dataset and a subvolume have no undo, and nor does anything on a directory node. The
   project's only service is refused (`lifecycle:last_service`: use
@@ -1436,7 +1439,9 @@ than by hand: each is one call that plans every step first and then runs them in
   for the job tools and listed in `warnings`.
 - **`homelab_project_route`** (`action` `add` or `remove`) adds or removes the
   `net-rp-<slug>` network (slug `[a-z0-9][a-z0-9-]*`, at most 16 characters) on the node's
-  traefik project. Join the network from the project's own compose file.
+  traefik project. Join the network from the project's own compose file. A `remove` stops
+  at the network (`conflict`, reason `in_use`) while a container is attached to it or a
+  stopped one needs it: remove the container it names, then make the call again.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
   host units and scripts, sanoid sections, other projects on its networks, and the lines
   of compose and `.env` files that name the project's directory. Those the tool does not
@@ -1447,7 +1452,9 @@ than by hand: each is one call that plans every step first and then runs them in
   are never rewritten: they stay in `left_for_you` with the replacement to make. Another
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
-  no other project joins), in one traefik edit.
+  no other project joins), in one traefik edit. It stops before anything runs while a
+  stopped container of another project needs one of the project's networks: remove that
+  container (the message names it), then make the call again.
 - **A teardown removes the images of the project's services** (admin; a tenant never tears
   a project down). One that a container of another project uses, running or stopped, is kept.
 - **A teardown forgets the project's compose baseline** (admin: the last step,

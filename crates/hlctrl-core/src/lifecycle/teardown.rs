@@ -23,7 +23,9 @@
 //! without force, so docker keeps one any other container uses, running or
 //! stopped, and compose counts neither that nor an image already gone as a
 //! failure: the step can run again, and does while compose renders the
-//! project, so images an earlier run left are still removed); `own_networks` (each network labelled with the
+//! project, so images an earlier run left are still removed. It is refused
+//! while a stopped container of another project needs one of the project's
+//! networks, which compose would remove from under it); `own_networks` (each network labelled with the
 //! project still present, removed); the route remove steps for every
 //! `net-rp-*` network of the project no other project joins, in one edit of
 //! traefik's compose file ([`super::route::plan_remove_all`]; found in its
@@ -55,6 +57,7 @@ use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
+use super::network_users::refuse_needed;
 use super::route::RoutePlan;
 use super::scan::{self, Subject};
 use super::storage::Storage;
@@ -544,7 +547,10 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             ));
         }
     }
-    let route = super::route::plan_remove_all(ctx, &node, &at.project, &own_rp).await?;
+    let mut route = super::route::plan_remove_all(ctx, &node, &at.project, &own_rp).await?;
+    if let Some(r) = &mut route {
+        r.leaving.clone_from(&at.containers);
+    }
     let replica = match (&at.dataset, ctx.node_standards(&node).replica) {
         (Some(ds), Some(r)) if !req.keep_replica => Some((
             r.node.clone(),
@@ -733,6 +739,11 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
         ctx.judge
             .self_network(node, p.at.project.as_str(), "compose.down")
             .await?;
+        // The down removes the project's networks itself. Docker keeps one
+        // with a running container of another project on it (`own_networks`
+        // then fails), but not one only a stopped container needs.
+        let networks = p.at.networks.iter().cloned().collect();
+        refuse_needed(ctx, node, &p.at.project, &networks, &p.at.containers).await?;
         let d = ctx
             .compose
             .run(node, &p.at.project, ComposeVerb::Rmi, &[])
@@ -744,7 +755,7 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
         let mut removed = Vec::new();
         for n in &p.at.networks {
             if let StepEnd::Done(_) =
-                super::route::remove_network(ctx, node, n, Some(&p.at.project)).await?
+                super::route::remove_network(ctx, node, n, &p.at.project, &p.at.containers).await?
             {
                 removed.push(n.clone());
             }

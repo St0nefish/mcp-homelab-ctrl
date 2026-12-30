@@ -56,6 +56,7 @@ use serde_json::{Value, json};
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
+use super::network_users::{Need, UNCHECKED_FOR_TENANT, stopped_users};
 use super::scaffold::{Layout, MountSource, NET_INTERNET, ScaffoldService, VolumeEntry};
 use super::storage::Storage;
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, RemovalItem, Run, StepEnd};
@@ -3105,11 +3106,28 @@ pub async fn plan_remove(
     } else {
         Vec::new()
     };
-    for n in &refs.networks {
-        let docker = n
-            .detail
+    let docker_name = |n: &Reference| {
+        n.detail
             .clone()
-            .unwrap_or_else(|| format!("{}_{}", p.project, n.name));
+            .unwrap_or_else(|| format!("{}_{}", p.project, n.name))
+    };
+    // The live rows list running members only. The service's own containers
+    // go, but `compose rm` leaves its job containers, which count.
+    let candidates: BTreeSet<String> = refs
+        .networks
+        .iter()
+        .filter(|n| n.exclusive() && !n.external)
+        .map(docker_name)
+        .filter(|d| live_nets.iter().any(|r| r.name == *d))
+        .collect();
+    let leaving: BTreeSet<String> = own
+        .iter()
+        .filter(|c| !is_job_container(c, p.project.as_str(), &s))
+        .cloned()
+        .collect();
+    let stopped = stopped_users(ctx, &node, &p.project, &candidates, &leaving).await?;
+    for n in &refs.networks {
+        let docker = docker_name(n);
         if !n.exclusive() {
             kept.push(
                 RemovalItem::new("network", &n.name)
@@ -3151,6 +3169,29 @@ pub async fn plan_remove(
                         .why("docker labels it with another project"),
                 );
                 continue;
+            }
+            match stopped.of(&docker) {
+                Need::None => {}
+                Need::By(by) => {
+                    kept.push(
+                        RemovalItem::new("network", &n.name)
+                            .detail(docker)
+                            .why(format!("stopped container {} needs it", joined(&by))),
+                    );
+                    continue;
+                }
+                Need::Unknown(why) => {
+                    left.push(LeftItem::new(
+                        "network",
+                        &node,
+                        format!("network {docker}, which only {s} joined"),
+                        &format!("whether a stopped container needs it is not known: {why}"),
+                    ));
+                    continue;
+                }
+            }
+            if tenant {
+                warnings.push(format!("network {docker}: {UNCHECKED_FOR_TENANT}"));
             }
         }
         if declared("networks", &n.name) {
@@ -4440,7 +4481,7 @@ async fn remove_docker_objects(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Ser
     for n in &plan.networks {
         run.step(
             &format!("network:{n}"),
-            super::route::remove_network(ctx, node, n, Some(&p.project)),
+            super::route::remove_network(ctx, node, n, &p.project, &BTreeSet::new()),
         )
         .await;
     }

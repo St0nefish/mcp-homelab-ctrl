@@ -395,6 +395,34 @@ async fn route_add_asks_with_the_rp_change_and_runs_its_steps() {
     assert_eq!(out["changelog"]["logged"], true, "{out}");
 }
 
+/// A route remove stops at the network while a stopped container needs it,
+/// with the cause a running one gives.
+#[tokio::test]
+async fn route_remove_names_the_stopped_container_that_needs_the_network() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().networks.push(hlctrl_core::lifecycle::lab::network(
+        "net-rp-books",
+        "traefik",
+        true,
+        &[],
+    ));
+    lab.stopped_user("other-idle", "other", "net-rp-books");
+    let (Json(out), _) = in_asking_session(
+        "homelab_project_route",
+        &[Answer::Approved],
+        server.homelab_project_route(args(
+            json!({"node": "box4", "slug": "books", "action": "remove", "reason": "r"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert_eq!(out["error"], "lifecycle_incomplete", "{out}");
+    assert!(out.to_string().contains("other-idle"), "{out}");
+    assert!(out.to_string().contains("in_use"), "{out}");
+}
+
 #[tokio::test]
 async fn create_runs_unasked_with_configured_props_and_asks_for_a_route() {
     let Some(lab) = Lab::new() else { return };
