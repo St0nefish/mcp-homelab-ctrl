@@ -1317,18 +1317,20 @@ and disagree resolve to the stricter (`propose` over `required` over
       "data": { "violations": [ … ] }, "message": "the compose check refuses: …",
       "hints": [
         { "rule": "floor:secret_dir", "usage_section": "secrets",
-          "text": "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding `secrets/` needs `secret_mounts` in the grant, which the owner sets." },
+          "text": "No grant admits this: deliver secrets with `secrets:`, `configs:` or `env_file:`, and keep `secrets/` out of binds and build contexts." },
         { "rule": "not_allowed", "usage_section": "bind-mounts", "text": "…" } ],
       "hints_note": "This is a policy refusal, not a tool fault: apply each hint, then retry once; do not try another route to the same path." }
     ```
 
     `hints` is computed from the structured rule ids, never from `message`
     (`hlctrl_core::hints`): for `helper` with `kind` `bind_denied`, one entry
-    per distinct `data.violations[].rule`, in the order the rules first
-    appear; for `denied`, one entry for its `rule`. Each entry's `rule` is
-    the rule as sent, `text` one
-    imperative sentence and `usage_section` the `homelab_usage` section that
-    explains it. `hints_note` is said once per error. A rule without a known
+    per distinct `data.violations[].rule` and text, in the order they first
+    appear (`floor:secret_dir` has one text for `lift: floor`, one for
+    `allowance:secret_mounts` or `listed`, and one covering both for a
+    violation without `lift`, so one refusal can carry two); for `denied`,
+    one entry for its `rule`. Each entry's `rule` is the rule as sent, `text`
+    one imperative sentence and `usage_section` the `homelab_usage` section
+    that explains it. `hints_note` is said once per error. A rule without a known
     fix contributes no entry (`io` in a violation is the helper failing to
     inspect the path, not a policy refusal); with no entry at all, both
     fields are absent. The same fields travel wherever the envelope does: a
@@ -1395,7 +1397,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     carries `"trusted": true` (and `"trusted_until"`, the RFC 3339 end, when
     the entry has one) and `text` ends `; trusted mode: on` (` until <time>`);
     otherwise neither key is present. The message ends with
-    `text`, then the hint of each distinct rule that is a `floor:*` id or
+    `text`, then each distinct hint of a rule that is a `floor:*` id or
     that a violation marked `lift: floor` names (`<rule> (no grant or
     baseline lifts it): <hint>` for the latter, `<rule>: <hint>` otherwise),
     and a note when a violation is `listed`. `hints` ends with one entry, rule
