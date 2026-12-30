@@ -33,6 +33,7 @@ pub mod judge;
 pub mod lab;
 #[cfg(test)]
 mod lab_tests;
+mod orphan;
 pub mod rename;
 pub mod route;
 pub mod rp;

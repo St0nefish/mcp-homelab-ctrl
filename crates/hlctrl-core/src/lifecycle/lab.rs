@@ -31,13 +31,14 @@ use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::HelperError;
 use hlctrl_priv::proto::docker_ops::{
     BaselineForgetResult, ComposeBaselineForget, ComposeConfig, ComposeDiscover, ComposeDrift,
-    ComposeLocate, ComposeRun, ComposeVerb, ConfigReport, ContainerLabelsResult,
-    ContainerLabelsRow, ContainerRemoveKind, ContainerRemoveResult, ContainerRow, DiscoverResult,
-    DiscoveredProject, DockerContainerLabels, DockerContainerRemove, DockerNetworkRemove,
-    DockerNetworks, DockerPs, DockerVolumeLs, DockerVolumeRemove, DockerVolumes, DriftContainer,
-    DriftResult, DriftStatus, ExitResult, LocateResult, NetworkMember, NetworkRemoveResult,
-    NetworkRow, NetworksResult, ProjectSource, PsFilter, StandardsFile, StandardsSources,
-    VolumeDetail, VolumeLsResult, VolumeRemoveResult, VolumeUser, VolumesResult, WellKnownLabel,
+    ComposeLocate, ComposeRun, ComposeVerb, ConfigReport, ContainerDetail, ContainerLabelsResult,
+    ContainerLabelsRow, ContainerRemoveKind, ContainerRemoveResult, ContainerRow, DetailMount,
+    DetailNetwork, DetailState, DiscoverResult, DiscoveredProject, DockerContainerDetail,
+    DockerContainerLabels, DockerContainerRemove, DockerNetworkRemove, DockerNetworks, DockerPs,
+    DockerVolumeLs, DockerVolumeRemove, DockerVolumes, DriftContainer, DriftResult, DriftStatus,
+    ExitResult, LocateResult, NetworkMember, NetworkRemoveResult, NetworkRow, NetworksResult,
+    ProjectSource, PsFilter, StandardsFile, StandardsSources, VolumeDetail, VolumeLsResult,
+    VolumeRemoveResult, VolumeUser, VolumesResult, WellKnownLabel,
 };
 use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
 use hlctrl_priv::proto::host_ops::{HostRefScan, RefMatch, RefScanResult};
@@ -177,6 +178,10 @@ pub struct LabState {
     pub candidate_refusals: Vec<hlctrl_priv::proto::docker_ops::BindViolation>,
     /// Docker volumes (`docker.volume_ls`, `docker.volume_remove`).
     pub volumes: Vec<LabVolume>,
+    /// `(container, network)`: what a stopped container is configured to
+    /// join. A network row's `members` hold the running ones only, as
+    /// `docker network inspect` does.
+    pub stopped_networks: Vec<(String, String)>,
     /// `docker.volume_remove` answers success and keeps the volume.
     pub sticky_volumes: bool,
     /// Every `compose.baseline_forget` the admin made: project and the lock
@@ -1083,6 +1088,75 @@ impl Lab {
         }
         {
             let state = state.clone();
+            h.on::<DockerContainerDetail, _>(move |p| {
+                let st = state.lock().unwrap();
+                let name = p.container.as_str();
+                let c = st
+                    .containers
+                    .iter()
+                    .find(|c| c.name == name)
+                    .ok_or_else(|| not_found(name))?;
+                let project = ProjectName::parse(&c.project).map_err(|_| not_found(&c.project))?;
+                if !role_holds(&p.role, &project) {
+                    return Err(tenant_scope(&c.project));
+                }
+                let networks = st
+                    .networks
+                    .iter()
+                    .filter(|n| n.members.iter().any(|m| m.container == c.name))
+                    .map(|n| n.name.clone())
+                    .chain(
+                        st.stopped_networks
+                            .iter()
+                            .filter(|(of, _)| *of == c.name)
+                            .map(|(_, n)| n.clone()),
+                    )
+                    .map(|name| DetailNetwork {
+                        name,
+                        ip: String::new(),
+                        aliases: vec![],
+                        gw_priority: None,
+                    })
+                    .collect();
+                let mounts = st
+                    .volumes
+                    .iter()
+                    .filter(|v| v.users.contains(&c.name))
+                    .map(|v| DetailMount {
+                        kind: "volume".into(),
+                        source: format!("/var/lib/docker/volumes/{}/_data", v.name),
+                        destination: "/data".into(),
+                        rw: true,
+                    })
+                    .collect();
+                Ok(ContainerDetail {
+                    id: format!("{:0>64}", c.name.len()),
+                    name: c.name.clone(),
+                    image_ref: "img:latest".into(),
+                    state: DetailState {
+                        status: if c.running { "running" } else { "exited" }.into(),
+                        exit_code: 0,
+                        restart_count: 0,
+                        started_at: String::new(),
+                        finished_at: String::new(),
+                        oom_killed: false,
+                        error: String::new(),
+                    },
+                    health: None,
+                    env: vec![],
+                    env_withheld: 0,
+                    mounts,
+                    networks,
+                    labels: BTreeMap::new(),
+                    restart_policy: String::new(),
+                    truncated: false,
+                    redactions: 0,
+                    scrub_incomplete: false,
+                })
+            });
+        }
+        {
+            let state = state.clone();
             h.on::<DockerContainerLabels, _>(move |p| {
                 if let Some(project) = &p.project
                     && !role_holds(&p.role, project)
@@ -1143,6 +1217,10 @@ impl Lab {
                                 })
                                 .collect();
                             VolumeDetail {
+                                compose_volume: v
+                                    .name
+                                    .strip_prefix(&format!("{}_", v.project))
+                                    .map(str::to_string),
                                 name: v.name.clone(),
                                 driver: "local".into(),
                                 project: Some(v.project.clone()),
@@ -1736,7 +1814,10 @@ fn merge_includes(
                 }
             }
         }
-        included.push((path.display().to_string(), ftext));
+        // The helper's sources hold only what lies in the project directory.
+        if !rel.starts_with("../") {
+            included.push((path.display().to_string(), ftext));
+        }
     }
     Ok(included)
 }

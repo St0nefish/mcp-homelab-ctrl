@@ -2395,16 +2395,28 @@ mod tests {
         #[tokio::test]
         async fn service_remove_takes_an_orphan_containers() {
             let Some(t) = Run::new() else { return };
-            t.lab
-                .st()
-                .containers
-                .push(hlctrl_core::lifecycle::lab::Ctr {
+            {
+                let mut st = t.lab.st();
+                st.containers.push(hlctrl_core::lifecycle::lab::Ctr {
                     name: "media-old".into(),
                     project: "media".into(),
                     service: "old".into(),
                     running: true,
                     labels: Default::default(),
                 });
+                // What only the orphan used.
+                st.volumes.push(hlctrl_core::lifecycle::lab::LabVolume {
+                    name: "media_old".into(),
+                    project: "media".into(),
+                    users: vec!["media-old".into()],
+                });
+                st.networks.push(hlctrl_core::lifecycle::lab::network(
+                    "media_old",
+                    "media",
+                    false,
+                    &["media-old"],
+                ));
+            }
             let compose =
                 || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
             let before = compose();
@@ -2422,7 +2434,12 @@ mod tests {
                     .iter()
                     .map(|s| s["id"].as_str().unwrap_or_default().to_string())
                     .collect::<Vec<_>>(),
-                ["orphan_rm:media-old", "verify"]
+                [
+                    "orphan_rm:media-old",
+                    "volume:media_old",
+                    "network:media_old",
+                    "verify"
+                ]
             );
             assert!(
                 pre["steps"][0]["action"]
@@ -2455,6 +2472,8 @@ mod tests {
             assert_eq!(j["post_state"]["ok"], true, "{j}");
             assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
             assert!(t.lab.st().containers.iter().any(|c| c.name == "media-web"));
+            assert!(t.lab.st().volumes.is_empty());
+            assert!(!t.lab.st().networks.iter().any(|n| n.name == "media_old"));
             assert_eq!(compose(), before, "the file never named it");
             assert_eq!(Lab::landed(t.tmp.path()).len(), landed + 1);
             // Nothing carries the label now: the same call is a not-found.

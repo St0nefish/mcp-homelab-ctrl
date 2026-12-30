@@ -2185,3 +2185,212 @@ async fn a_fragment_service_and_its_file_go_together() {
         t.lab.st().networks
     );
 }
+
+// ---------------------------------------------------------------------------
+// service::remove of an orphan: its volumes and networks
+// ---------------------------------------------------------------------------
+
+/// `media` as [`leftovers`] writes it: anchors, which the editor refuses.
+const ANCHORED: &str = "name: media\n\nx-common: &common\n  restart: unless-stopped\n\n\
+     services:\n  web:\n    <<: *common\n    image: nginx:latest\n    networks:\n      \
+     net-media: {}\n      net-rp-media: {}\n\nnetworks:\n  net-media:\n    name: net-media\n    \
+     internal: true\n  net-rp-media:\n    name: net-rp-media\n    external: true\n  \
+     declared-net:\n    name: media-declared\n\nvolumes:\n  declared: {}\n";
+
+/// An orphan `media-old` with the volumes `old` (its own), `shared` (also
+/// `media-web`'s) and `declared`, and the networks `media_old` (its own),
+/// `net-media` (shared), `media-declared` (declared, unused by any service)
+/// and `media_stopped` (a stopped container of `traefik` needs it too).
+fn leftovers(t: &T) {
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), ANCHORED).unwrap();
+    orphan(t, "media-old", "old", false, false);
+    let mut st = t.lab.st();
+    st.containers.push(super::lab::Ctr {
+        name: "other-stopped".into(),
+        project: "traefik".into(),
+        service: "gone".into(),
+        running: false,
+        labels: std::collections::BTreeMap::new(),
+    });
+    st.stopped_networks
+        .push(("other-stopped".into(), "media_stopped".into()));
+    for n in [
+        "media_old",
+        "net-media",
+        "media-declared",
+        "media_stopped",
+        "bridge",
+    ] {
+        st.stopped_networks.push(("media-old".into(), n.into()));
+    }
+    for n in ["media_old", "media-declared", "media_stopped"] {
+        st.networks
+            .push(super::lab::network(n, "media", false, &[]));
+    }
+    for (name, users) in [
+        ("media_old", vec!["media-old"]),
+        ("media_shared", vec!["media-old", "media-web"]),
+        ("media_declared", vec!["media-old"]),
+    ] {
+        st.volumes.push(LabVolume {
+            name: name.into(),
+            project: "media".into(),
+            users: users.into_iter().map(str::to_string).collect(),
+        });
+    }
+}
+
+fn volume_names(t: &T) -> Vec<String> {
+    t.lab.st().volumes.iter().map(|v| v.name.clone()).collect()
+}
+
+fn network_names(t: &T) -> Vec<String> {
+    t.lab.st().networks.iter().map(|n| n.name.clone()).collect()
+}
+
+/// An anchored compose file is no bar to an orphan's removal, which takes
+/// what only the orphan used and nothing else.
+#[tokio::test]
+async fn an_orphan_takes_the_volumes_and_networks_only_it_used() {
+    let Some(t) = T::new() else { return };
+    leftovers(&t);
+    let before = std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&pre),
+        ids(&[
+            ("orphan_rm:media-old", NotRun),
+            ("volume:media_old", NotRun),
+            ("network:media_old", NotRun),
+            ("verify", NotRun),
+        ])
+    );
+    assert!(
+        pre.steps
+            .iter()
+            .any(|s| s.id == "volume:media_old" && s.action.contains("IRREVERSIBLE"))
+    );
+    assert!(
+        pre.removed
+            .iter()
+            .any(|i| i.kind == "volume" && i.irreversible)
+    );
+    let mut kept = names(&pre.kept, "volume");
+    kept.sort();
+    assert_eq!(kept, ["declared", "shared"]);
+    let mut kept = names(&pre.kept, "network");
+    kept.sort();
+    assert_eq!(kept, ["media-declared", "media_stopped", "net-media"]);
+    assert!(
+        pre.kept
+            .iter()
+            .any(|i| i.name == "media_stopped"
+                && i.why.as_deref().unwrap().contains("other-stopped"))
+    );
+
+    let mut req = rm("media", "old");
+    req.plan_digest = pre.plan_digest.clone();
+    let j = service::remove(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, Outcome::Complete);
+    assert!(j.post_state["ok"].as_bool().unwrap());
+    assert_eq!(volume_names(&t), ["media_shared", "media_declared"]);
+    let left = network_names(&t);
+    assert!(!left.contains(&"media_old".to_string()), "{left:?}");
+    for n in ["net-media", "media-declared", "media_stopped"] {
+        assert!(left.contains(&n.to_string()), "{left:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap(),
+        before
+    );
+}
+
+/// `remove_data: false` keeps the volumes, not the networks, and is a
+/// different plan.
+#[tokio::test]
+async fn keep_data_keeps_an_orphans_volumes() {
+    let Some(t) = T::new() else { return };
+    leftovers(&t);
+    let with_data = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    let mut req = rm("media", "old");
+    req.remove_data = false;
+    let pre = service::remove_preflight(&t.ctx(), req.clone())
+        .await
+        .unwrap();
+    assert_ne!(pre.plan_digest, with_data.plan_digest);
+    assert!(names(&pre.removed, "volume").is_empty());
+    assert_eq!(names(&pre.removed, "network"), ["media_old"]);
+    service::remove(&t.ctx(), req).await.unwrap();
+    assert_eq!(volume_names(&t).len(), 3);
+    assert!(!network_names(&t).contains(&"media_old".to_string()));
+}
+
+/// An included file that was not read may declare anything: nothing goes.
+#[tokio::test]
+async fn an_unread_include_leaves_an_orphans_resources() {
+    let Some(t) = T::new() else { return };
+    leftovers(&t);
+    // Outside the project directory, so the render's sources do not hold it.
+    std::fs::write(t.lab.apps().join("shared.yaml"), "services: {}\n").unwrap();
+    std::fs::write(
+        t.lab.apps().join("media/compose.yaml"),
+        format!("include:\n  - ../shared.yaml\n{ANCHORED}"),
+    )
+    .unwrap();
+    let pre = service::remove_preflight(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap();
+    assert!(names(&pre.removed, "volume").is_empty());
+    assert!(names(&pre.removed, "network").is_empty());
+    assert!(
+        pre.left_for_you
+            .iter()
+            .any(|l| l.what.contains("media_old") && l.why.contains("not read"))
+    );
+}
+
+/// With anchors: no definition and no container is `not_found`; a defined
+/// service's removal is still edited by hand.
+#[tokio::test]
+async fn an_anchored_file_refuses_only_the_removal_that_edits_it() {
+    let Some(t) = T::new() else { return };
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), ANCHORED).unwrap();
+    let e = service::remove(&t.ctx(), rm("media", "old"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+    let e = service::remove(&t.ctx(), rm("media", "web"))
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:edit_by_hand"));
+}
+
+/// A grant cannot read who else uses a volume or a network: its orphan
+/// removal takes the containers and leaves both.
+#[tokio::test]
+async fn a_tenant_leaves_an_orphans_volumes_and_networks() {
+    let Some(t) = T::new() else { return };
+    leftovers(&t);
+    let tenant = CallerRole::Tenant(TenantAllowance::none());
+    let j = service::remove(&t.ctx_as(tenant), rm("media", "old"))
+        .await
+        .unwrap();
+    assert_eq!(
+        statuses(&j),
+        ids(&[("orphan_rm:media-old", Done), ("verify", Done)])
+    );
+    for name in ["docker volume media_old", "docker network media_old"] {
+        assert!(
+            j.left_for_you.iter().any(|l| l.what.contains(name)),
+            "{name}: {:?}",
+            j.left_for_you
+        );
+    }
+    assert_eq!(volume_names(&t).len(), 3);
+    assert!(network_names(&t).contains(&"media_old".to_string()));
+}

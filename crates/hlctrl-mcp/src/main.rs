@@ -7738,12 +7738,13 @@ impl HomelabServer {
                        is then one step per container (`orphan_rm:<container>`: docker stops a \
                        running one, then removes it with `docker rm` without -v, so its \
                        anonymous volumes stay) and `verify` (no container of the project \
-                       carries that service label). Nothing is traced for an orphan — no \
-                       definition remains to trace from — so no data, volume, network, env key \
-                       or file is touched, `remove_data` has no effect (said in `warnings`), \
-                       `left_for_you` names the anonymous volumes and the untraced data, and \
-                       job containers of that label are left for the job tools and listed in \
-                       `warnings`. A name the render lacks that no container carries is \
+                       carries that service label). It edits no file, so the compose file's \
+                       syntax is no bar. The named volumes (`remove_data`) and networks only \
+                       the orphan used go too: labelled with the project, used by no other \
+                       container, stopped ones included, and declared by no compose file; what \
+                       cannot be shown to be so is left. No bind, dataset, env key or file is \
+                       touched; a grant leaves the volumes and networks to the owner; job \
+                       containers of that label are left for the job tools. A name the render lacks that no container carries is \
                        `not_found`. Refused before anything runs: the \
                        project's only service (`lifecycle:last_service`: use \
                        homelab_project_teardown), a service others depend on \
