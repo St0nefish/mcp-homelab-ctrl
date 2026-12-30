@@ -131,7 +131,8 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
-    /// Take a compose project off a node whole: compose down, its networks,
+    /// Take a compose project off a node whole: compose down, its images
+    /// (one a container of another project uses is kept), its networks,
     /// its reverse-proxy networks on traefik, its storage (IRREVERSIBLE: a
     /// ZFS dataset with its sanoid sections and replica, a btrfs subvolume
     /// with its snapshots, or a plain directory tree). Prints the preflight (dependents,
@@ -1728,7 +1729,7 @@ mod tests {
             assert!(t.lab.st().sanoid.is_empty(), "removed through sanoid.get");
             assert_eq!(
                 t.lab.st().compose.iter().map(|c| c.1).collect::<Vec<_>>(),
-                vec![ComposeVerb::Down, ComposeVerb::Up]
+                vec![ComposeVerb::Rmi, ComposeVerb::Up]
             );
         }
 
@@ -2119,7 +2120,7 @@ mod tests {
             let Some(t) = Run::on(Filesystem::Btrfs) else {
                 return;
             };
-            t.lab.st().fail_compose.push(ComposeVerb::Down);
+            t.lab.st().fail_compose.push(ComposeVerb::Rmi);
             let (r, out) = t
                 .run(&["project-teardown", "media", "--node", "box4", "--yes"])
                 .await;

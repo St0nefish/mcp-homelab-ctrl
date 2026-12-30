@@ -18,7 +18,12 @@
 //! else refuses the call for every caller, nothing done. The traefik project
 //! and the server's own project are refused too.
 //!
-//! Steps: `compose_down`; `own_networks` (each network labelled with the
+//! Steps: `compose_down` (`docker compose down --rmi all`: the containers,
+//! the networks and the images of the services. Compose removes an image
+//! without force, so docker keeps one any other container uses, running or
+//! stopped, and compose counts neither that nor an image already gone as a
+//! failure: the step can run again, and does while compose renders the
+//! project, so images an earlier run left are still removed); `own_networks` (each network labelled with the
 //! project still present, removed); the route remove steps for every
 //! `net-rp-*` network of the project no other project joins, in one edit of
 //! traefik's compose file ([`super::route::plan_remove_all`]; found in its
@@ -69,6 +74,11 @@ pub const BASELINE_STEP: &str = "baseline";
 pub fn baseline_forgotten(j: &Journal) -> bool {
     j.step(BASELINE_STEP)
         .is_some_and(|s| s.status == super::StepStatus::Done)
+}
+
+/// Whether the node has no container and no network of the project.
+fn nothing_running(at: &Located) -> bool {
+    at.containers.is_empty() && at.networks.is_empty()
 }
 
 /// A teardown call.
@@ -546,7 +556,11 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     let mut steps = vec![
         PlannedStep::new(
             "compose_down",
-            format!("compose down {} on {node}", at.project),
+            format!(
+                "compose down --rmi all {} on {node} (its containers and networks, and its \
+                 services' images; an image a container of another project uses is kept)",
+                at.project
+            ),
         ),
         PlannedStep::new(
             "own_networks",
@@ -707,9 +721,13 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     j.dependents = p.dependents.clone();
     let mut run = Run::new(j);
     run.step("compose_down", async {
-        if p.at.containers.is_empty() && p.at.networks.is_empty() {
+        // With nothing running there may still be images to remove, which
+        // only a project compose renders can name.
+        if nothing_running(&p.at) && p.at.compose.render_error.is_some() {
             return Ok(StepEnd::Skipped(
-                "no container or network of the project".into(),
+                "no container or network of the project, and compose cannot render it to \
+                 name its images"
+                    .into(),
             ));
         }
         ctx.judge
@@ -717,7 +735,7 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
             .await?;
         let d = ctx
             .compose
-            .run(node, &p.at.project, ComposeVerb::Down, &[])
+            .run(node, &p.at.project, ComposeVerb::Rmi, &[])
             .await?;
         Ok(StepEnd::Done(d))
     })

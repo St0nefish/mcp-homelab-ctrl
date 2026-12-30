@@ -134,12 +134,12 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     assert_steps_listed(
         &asked[0],
         &[
-            "compose down media on box4",
+            "compose down --rmi all media on box4",
             "destroy dataset tank/apps/media",
             "remove sanoid sections at or under tank/apps/media",
         ],
     );
-    // Through the helper: compose.run down, then traefik's up.
+    // Through the helper: compose.run down --rmi all, then traefik's up.
     let runs: Vec<(String, ComposeVerb)> = lab
         .st()
         .compose
@@ -149,7 +149,7 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     assert_eq!(
         runs,
         vec![
-            ("media".to_string(), ComposeVerb::Down),
+            ("media".to_string(), ComposeVerb::Rmi),
             ("traefik".to_string(), ComposeVerb::Up)
         ]
     );
@@ -608,7 +608,7 @@ async fn teardown_refusal_and_partial_run_on_btrfs_and_directory() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
-    lab.st().fail_compose.push(ComposeVerb::Down);
+    lab.st().fail_compose.push(ComposeVerb::Rmi);
     let (Json(out), _) = in_asking_session(
         "homelab_project_teardown",
         &[Answer::Approved],

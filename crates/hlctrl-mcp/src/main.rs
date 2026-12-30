@@ -7865,8 +7865,9 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_project_teardown",
-        description = "Take a compose project off a node whole: compose down, its own \
-                       networks removed, its reverse-proxy network taken off traefik (when no \
+        description = "Take a compose project off a node whole: compose down with its \
+                       services' images (`--rmi all`; an image a container of another \
+                       project uses is kept), its own networks removed, its reverse-proxy network taken off traefik (when no \
                        other project joins it), its reverse-proxy networks (every net-rp-* no \
                        other project joins) taken off traefik in one edit and removed, then \
                        its storage, IRREVERSIBLE: on ZFS its dataset destroyed (zfs destroy \

@@ -9588,7 +9588,16 @@ project
 (`lifecycle:traefik_project`); this server's own project (`self_target`:
 use the CLI).
 
-**Steps:** `compose_down`; `own_networks` (each network labelled with the
+**Steps:** `compose_down` (`docker compose down --rmi all`: the containers, the
+networks and the images its compose files name or built. The removal is
+not forced: docker refuses to remove an image that any container, running or
+stopped, still uses, and compose does not count that, or an image already
+gone, as a failure. An image with several tags loses only the tag the project
+names. An image another project names while it has no container is removed and
+pulled again on that project's next `up`. The step runs whenever compose can
+render the project, containers or not, so a repeated call removes images a
+first one left; with nothing running and no render it is `skipped`, and the
+images stay); `own_networks` (each network labelled with the
 project still present, `docker.network_remove`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in

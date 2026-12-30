@@ -240,7 +240,7 @@ impl LabState {
             c.project == project && (services.is_empty() || services.contains(&c.service))
         };
         match verb {
-            ComposeVerb::Down => {
+            ComposeVerb::Down | ComposeVerb::Rmi => {
                 self.containers.retain(|c| c.project != project);
                 for n in &mut self.networks {
                     n.members

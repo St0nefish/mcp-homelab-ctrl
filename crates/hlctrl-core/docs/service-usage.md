@@ -1441,6 +1441,8 @@ than by hand: each is one call that plans every step first and then runs them in
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
   no other project joins), in one traefik edit.
+- **A teardown removes the images of the project's services** (admin; a tenant never tears
+  a project down). One that a container of another project uses, running or stopped, is kept.
 - **A teardown forgets the project's compose baseline** (admin: the last step,
   `baseline`, deletes the node's record of what the owner set up for it, and the copy in
   the state repo is removed too, `history` in the reply). A failure there does not fail

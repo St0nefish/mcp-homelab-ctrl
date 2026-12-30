@@ -174,7 +174,7 @@ async fn a_teardown_runs_every_step_in_order_and_leaves_the_rest_listed() {
     assert_eq!(
         t.compose_runs(),
         vec![
-            ("media".into(), ComposeVerb::Down, vec![]),
+            ("media".into(), ComposeVerb::Rmi, vec![]),
             ("traefik".into(), ComposeVerb::Up, vec!["proxy".into()]),
         ]
     );
@@ -248,6 +248,44 @@ async fn a_hold_on_the_dataset_refuses_the_teardown_for_the_admin_until_released
     }];
     let j = super::teardown::preflight(&t.ctx(), req).await.unwrap();
     assert_eq!(j.outcome, super::Outcome::Planned);
+}
+
+/// What an earlier `down` of media leaves: no container, no network of its
+/// own and nothing of it attached to another's.
+fn taken_down(t: &T) {
+    let mut st = t.lab.st();
+    st.containers.retain(|c| c.project != "media");
+    st.networks.retain(|n| n.compose_project() != Some("media"));
+    for n in &mut st.networks {
+        n.members.retain(|m| !m.container.starts_with("media-"));
+    }
+}
+
+/// The approval says the images go, and a teardown repeated after its
+/// containers are gone still runs the image removal; a project compose
+/// cannot render, with nothing running, has no image it could name.
+#[tokio::test]
+async fn a_teardown_removes_images_even_with_nothing_running() {
+    let Some(t) = T::new() else { return };
+    taken_down(&t);
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.steps[0].id, "compose_down");
+    assert_eq!(j.steps[0].status, Done, "{}", j.render());
+    assert_eq!(t.compose_runs()[0].1, ComposeVerb::Rmi);
+    let step = &t.judge.asked()[0].steps[0];
+    assert!(step.contains("--rmi all"), "{step}");
+    assert!(step.contains("another project uses is kept"), "{step}");
+
+    let Some(t) = T::new() else { return };
+    taken_down(&t);
+    t.lab.unrenderable("media");
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.steps[0].status, Skipped, "{}", j.render());
+    assert!(!t.compose_runs().iter().any(|r| r.1 == ComposeVerb::Rmi));
 }
 
 /// A process no scan can inspect refuses the teardown, named, before
@@ -1598,7 +1636,7 @@ async fn a_btrfs_destroy_that_stops_part_way_names_what_is_gone() {
 async fn a_failed_down_stops_the_teardown_on_every_backend() {
     for fs in [Filesystem::Zfs, Filesystem::Btrfs, Filesystem::Directory] {
         let Some(t) = T::on(fs) else { return };
-        t.lab.st().fail_compose.push(ComposeVerb::Down);
+        t.lab.st().fail_compose.push(ComposeVerb::Rmi);
         let e = super::teardown::teardown(&t.ctx(), teardown_req())
             .await
             .unwrap_err();
