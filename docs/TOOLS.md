@@ -3366,7 +3366,8 @@ just to *look* at whether an update is pending.
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
   `false` — when true, also queries the registry of each image not referenced
   by digest, costing
-  one manifest lookup per unique image, two for a multi-platform index).
+  one manifest request per unique image, and up to three for one whose tag
+  serves a multi-platform index the node does not already hold).
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
@@ -3392,7 +3393,8 @@ just to *look* at whether an update is pending.
   - `not_checked` — `registry` was false.
   - `pinned` — the container's image reference is a digest (a compose
     file `standards:image_digest` refuses); nothing is asked.
-  - `checked` — the registry answered; `registry_digest` is its config digest.
+  - `checked` — the registry answered; `registry_digest` is the digest it
+    serves for the tag.
   - `check_failed` — the registry could not tell. Carries `kind` and
     `message` (the error with its causes). `kind` is one of `auth`
     (credentials missing or refused: `401`/`403`, a challenge the auth file
@@ -3404,10 +3406,18 @@ just to *look* at whether an update is pending.
     token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
     `no_platform` (the index has no manifest for the local image's
     platform), `invalid_reference`, or `node_local_registry` (see below).
-- **`update_available`** — `true`: the registry holds a newer image than the
-  local one, and `docker compose pull` would fetch it. `false`: the registry
-  answered with the local image. `null` whenever `registry.state` is not
-  `checked` — "could not tell" is never reported as "nothing newer".
+    `not_found` also covers a comparison that needs the previous index when
+    the registry no longer serves it (see below).
+- **`registry_digest`** — the digest the registry serves for the image's tag
+  (an index's or a manifest's); `null` unless `registry.state` is `checked`.
+  On Docker's containerd image store it can equal `local_digest`. On the
+  classic store `local_digest` is a config digest, so the two differ even when
+  the image is current: read `update_available`, do not compare them.
+- **`update_available`** — `true`: the registry's tag holds a newer image for
+  the local image's platform, and `docker compose pull` would fetch it.
+  `false`: the registry answered with the local image. `null` whenever
+  `registry.state` is not `checked` — "could not tell" is never reported as
+  "nothing newer".
 - **Note:** unlike the write path this does **not** reject an ambiguous service
   name — checking every location a service runs on is a sensible read, and each
   result carries its own `node`/`key`.
@@ -3418,8 +3428,9 @@ just to *look* at whether an update is pending.
   `401` with a `Bearer` challenge fetches a token from the challenge's realm
   and retries; a `Basic` challenge retries with credentials. A
   multi-platform index is resolved to the entry matching the local image's
-  os/architecture/variant (from `docker.image_inspect`). The answer is that
-  manifest's config digest, compared with the local image id. Credentials
+  os/architecture/variant (from `docker.image_inspect`). The served digest is
+  the `Docker-Content-Digest` header, or the sha256 of the body when the header
+  is missing or malformed. Credentials
   come from the docker `config.json`-shaped file named by
   `HL_REGISTRY_AUTH_FILE` (`{"auths": {"<registry>": {"auth":
   "<base64 user:password>"}}}`, or `username`/`password`); unset, every
@@ -3428,6 +3439,20 @@ just to *look* at whether an update is pending.
   `127.0.0.0/8`, `::1`) names the node's own registry, which the server
   cannot reach: it is `check_failed` / `node_local_registry` and nothing is
   asked.
+- **Comparison:** digests are only compared; nothing is pinned or run by
+  digest. With `D` the served digest, `P` the platform manifest's (`D` for a
+  single manifest), `C` its config digest, and `R` the digests of the local
+  image's `RepoDigests` for the same repository, the first that applies
+  decides `update_available`:
+  1. `D` is in `R` or is the local image id: `false`.
+  2. `C` is the local id, or `P` is the local id or in `R`: `false`.
+  3. The local id is no `RepoDigests` digest (the classic store, or none
+     recorded): `true`.
+  4. Otherwise (the containerd store): `true` for a single manifest. For an
+     index, the previous one is fetched by the local id: `false` when its entry
+     for this platform is `P` (only another platform or an attestation
+     changed), else `true`. When the registry answers `404` for it, the image
+     is `check_failed` / `not_found` and `update_available` is `null`.
 - **Errors:** each `errors[]` entry is one failed project (or container), its
   cause in `error`. A project whose node was never reached has `error.error`
   `unreachable`; a `compose.ps` the helper refused carries the helper's error

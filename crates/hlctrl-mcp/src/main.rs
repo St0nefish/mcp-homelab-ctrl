@@ -971,7 +971,7 @@ struct CheckParams {
     node: Option<String>,
     /// Also ask each image's registry, from this server, for its current
     /// manifest, populating `registry_digest` / `update_available`;
-    /// `registry.state` says whether the lookup worked. Costs one or two
+    /// `registry.state` says whether the lookup worked. Costs one to three
     /// registry requests per unique image not referenced by digest, so it is
     /// opt-in.
     #[serde(default)]

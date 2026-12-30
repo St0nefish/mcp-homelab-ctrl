@@ -2705,8 +2705,10 @@ privileged target (`denied`, rule `exec_into_privileged`) and a target with unju
 
 `docker manifest inspect` is not a helper op. The staleness checker (`fetch_registry_digests_for`,
 `crates/hlctrl-compose/src/checker.rs`) queries the registry's
-distribution API from the controller. It gets the local image's platform and digests from
-`docker.image_inspect`.
+distribution API from the controller. It gets the local image's platform, id and
+`RepoDigests` from `docker.image_inspect`, and compares digests by the rules in the module
+docs of `hlctrl_compose::registry`, which cover both the classic and the containerd image
+store.
 
 The client is `hlctrl_compose::registry`:
 
@@ -2714,7 +2716,8 @@ The client is `hlctrl_compose::registry`:
   the realm, anonymous unless credentials are configured) or `Basic`.
 - It asks for the manifest with the OCI and Docker manifest and index media types. From an
   index or manifest list it picks the entry matching the local image's `os`, `architecture`
-  and `variant`.
+  and `variant`. The digest served for a tag is `Docker-Content-Digest`, or the sha256 of
+  the body without it.
 - **Credentials.** `HL_REGISTRY_AUTH_FILE` names a file in docker's `config.json` format
   (`auths.<registry>.auth`, base64 `user:password`), following the `*_FILE` convention for
   secrets. Unset, every lookup is anonymous. Set but unreadable or malformed, every
