@@ -28,6 +28,7 @@ use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
 use crate::proto::docker_ops::LogsResult;
+use crate::proto::docker_ops::RMI_WITHOUT_PROFILES;
 use crate::proto::error::ErrorKind;
 use crate::proto::error::HelperError;
 use crate::proto::frame::limits;
@@ -3883,9 +3884,22 @@ fn rmi_enables_every_profile_and_down_none() {
         );
         assert_eq!(last_of("down", &role), with(&["down"]));
     }
+    // The run says when it fell back, in fixed words only.
+    let said = |verb: &str| {
+        let params = json!({"project": "web", "verb": verb, "role": admin()});
+        let (out, err, res) = fx.call_in("compose.run", params, None);
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (text(&out), text(&err))
+    };
+    let clean = said("rmi");
+    assert!(!clean.1.contains(RMI_WITHOUT_PROFILES), "{clean:?}");
     for broken in ["fx/services_profiles.fail", "fx/profiles.fail"] {
         std::fs::write(fx.path(broken), "").unwrap();
         assert_eq!(last_of("rmi", &admin()), bare, "{broken}");
+        let want = format!("{RMI_WITHOUT_PROFILES}\n{}", clean.1);
+        assert_eq!(said("rmi"), (clean.0.clone(), want), "{broken}");
+        assert!(!said("down").1.contains(RMI_WITHOUT_PROFILES));
     }
 }
 

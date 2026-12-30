@@ -2686,6 +2686,12 @@ impl fmt::Display for Signal {
     }
 }
 
+/// The line `compose.run` `rmi` writes to stream 2, before compose's own
+/// output, when it runs with compose's default profiles because it could not
+/// enable every one: what compose said about it is not repeated.
+pub const RMI_WITHOUT_PROFILES: &str = "rmi: the project's profiles could not all be enabled, \
+     so the containers and images of services behind one may be left";
+
 /// A `compose.run` verb (§11.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]

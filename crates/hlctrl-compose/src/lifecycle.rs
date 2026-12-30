@@ -12,13 +12,14 @@ use std::collections::BTreeMap;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::lifecycle::compose_step::ComposeStep;
 use hlctrl_core::ssh::SshRunner;
-use hlctrl_priv::proto::docker_ops::ComposeVerb;
+use hlctrl_priv::proto::docker_ops::{ComposeVerb, RMI_WITHOUT_PROFILES};
 use hlctrl_priv::proto::ops::HolderTool;
 use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::dispatch::run_compose_streaming;
+use crate::event::RunEvent;
 use crate::model::{BuildOpts, ComposeCmd, ComposeTarget};
 
 /// The dispatch-backed [`ComposeStep`].
@@ -79,9 +80,18 @@ impl ComposeStep for DispatchCompose {
         .with_holder_tool(self.tool)
         .with_services(services.iter().map(ToString::to_string).collect());
         let (tx, mut rx) = mpsc::channel(256);
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        // Of the output, the detail keeps one line: images may be left. The
+        // result's tail could have dropped it.
+        let drain = tokio::spawn(async move {
+            let mut without_profiles = false;
+            while let Some(ev) = rx.recv().await {
+                without_profiles |=
+                    matches!(&ev, RunEvent::Output { line, .. } if line == RMI_WITHOUT_PROFILES);
+            }
+            without_profiles
+        });
         let out = run_compose_streaming(self.runner.as_ref(), &target, cmd_of(&verb)?, tx).await;
-        let _ = drain.await;
+        let without_profiles = drain.await.unwrap_or_default();
         let out = out?;
         // A run of named services none of which has a container keeps its
         // typed error: a lifecycle that knows the service from its compose
@@ -104,10 +114,57 @@ impl ComposeStep for DispatchCompose {
                 out.stderr.lines().last().unwrap_or("")
             )));
         }
-        Ok(json!({
+        let mut detail = json!({
             "verb": verb.words().join(" "),
             "services": services.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "duration_ms": out.duration_ms,
-        }))
+        });
+        if without_profiles {
+            detail["note"] = RMI_WITHOUT_PROFILES.into();
+        }
+        Ok(detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlctrl_core::priv_client::testing::FakeHelper;
+    use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+    use hlctrl_priv::proto::stream::STREAM_ERR;
+
+    /// The detail of an `rmi` whose helper writes `err` to stream 2.
+    async fn rmi_detail(err: String) -> Value {
+        let h = FakeHelper::new();
+        h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
+            ctx.write_output(STREAM_ERR, err.as_bytes())?;
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
+        let step = DispatchCompose {
+            runner: Arc::new(h),
+            hosts: [("box4".to_string(), "box4.lan".to_string())].into(),
+            user: "deploy".into(),
+            tool: HolderTool::Mcp,
+            caller: CallerRole::Admin,
+        };
+        let project = ProjectName::parse("media").unwrap();
+        step.run("box4", &project, ComposeVerb::Rmi, &[])
+            .await
+            .unwrap()
+    }
+
+    /// The line that says images may be left reaches the step's detail, past
+    /// more output than a result keeps; nothing else of the output does.
+    #[tokio::test]
+    async fn an_rmi_without_the_profiles_says_so_in_the_detail() {
+        let many = "noise\n".repeat(crate::event::OUTPUT_TAIL_LINES + 1);
+        let d = rmi_detail(format!("{RMI_WITHOUT_PROFILES}\n{many}")).await;
+        assert_eq!(d["note"], RMI_WITHOUT_PROFILES, "{d}");
+        assert!(!d.to_string().contains("noise"), "{d}");
+        let d = rmi_detail(many).await;
+        assert!(d.get("note").is_none(), "{d}");
     }
 }

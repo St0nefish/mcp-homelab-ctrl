@@ -62,13 +62,14 @@ use crate::proto::docker_ops::{
     ComposeJobStartParams, ComposeLocate, ComposeOneshot, ComposePs, ComposePsRow, ComposeRun,
     ComposeVerb, ConfigParams, ConfigReport, DiscoverParams, DiscoverResult, EXEC_ARGV_MAX,
     ExitResult, JOB_MAX, JobStartResult, LocateResult, OneshotParams, OneshotResult, ProjectParams,
-    PsParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
+    PsParams, RMI_WITHOUT_PROFILES, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
 use crate::proto::docker_ops::{
     ComposeDrift, DriftContainer, DriftParams, DriftResult, DriftStatus,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
+use crate::proto::stream::STREAM_ERR;
 use crate::proto::types::{LockName, ProjectName};
 use crate::server::{CallContext, Dispatcher};
 
@@ -717,8 +718,12 @@ fn run(
     )?;
     let profiles = match p.verb {
         ComposeVerb::Rmi => every_profile(rt, &o),
-        _ => prepared.profiles,
+        _ => Some(prepared.profiles),
     };
+    if profiles.is_none() {
+        ctx.write_output(STREAM_ERR, format!("{RMI_WITHOUT_PROFILES}\n").as_bytes())?;
+    }
+    let profiles = profiles.unwrap_or_default();
     let files = Files::Real;
     // A tenant's `start`/`restart` compares the containers of the services
     // it starts: a stale one can hold an item the tenant may not bring back.
@@ -755,25 +760,25 @@ fn run(
 
 /// Every profile the project declares, for `rmi`: `down` leaves the
 /// containers and images of a service whose profile is off, and `rmi` is asked
-/// to leave none. None, compose's own default, when compose cannot list them
+/// to leave none. `None`, compose's own default, when compose cannot list them
 /// or refuses the project with all of them on (two services of different
 /// profiles sharing a `container_name`, say), so `rmi` still runs wherever a
-/// `down` does.
+/// `down` does; the run says so ([`RMI_WITHOUT_PROFILES`]).
 ///
 /// Nothing more is judged for it. The pre-check has read every service of the
 /// raw files, whatever its profiles, and `rmi` starts nothing; the secret set
 /// is built from those files too. What compose says here is dropped, never
 /// returned.
-fn every_profile(rt: &Runtime, o: &compose::Opened<'_>) -> Vec<ProfileName> {
+fn every_profile(rt: &Runtime, o: &compose::Opened<'_>) -> Option<Vec<ProfileName>> {
     let Ok(Ok(all)) = compose::profiles(rt, o, &Files::Real) else {
-        return Vec::new();
+        return None;
     };
     if all.is_empty() {
-        return all;
+        return Some(all);
     }
     match compose::services(rt, o, &all) {
-        Ok(Ok(_)) => all,
-        _ => Vec::new(),
+        Ok(Ok(_)) => Some(all),
+        _ => None,
     }
 }
 
