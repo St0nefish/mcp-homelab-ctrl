@@ -303,7 +303,12 @@ impl HolderScan {
     }
 }
 
-/// Refuse `accept_uninspected` to a tenant (`denied`, rule `admin_only`):
+/// The rule id of a request only the admin may make, the helper's own
+/// (`hlctrl_priv::ops::compose::ADMIN_ONLY`, which a build of this crate alone
+/// does not have: it is behind the helper's `server` feature).
+pub const ADMIN_ONLY_RULE: &str = "admin_only";
+
+/// Refuse `accept_uninspected` to a tenant (`denied`, rule [`ADMIN_ONLY_RULE`]):
 /// only the owner takes the risk of a holder nobody could look for.
 ///
 /// # Errors
@@ -315,7 +320,7 @@ pub fn require_admin_to_accept(
 ) -> Result<(), HlError> {
     match caller {
         CallerKind::Tenant if accept_uninspected => Err(HlError::denied_by(
-            hlctrl_priv::ops::compose::ADMIN_ONLY,
+            ADMIN_ONLY_RULE,
             "accept_uninspected is the operator's alone: a process that could not be inspected \
              may hold the dataset; call without it",
         )),
@@ -328,6 +333,11 @@ mod tests {
     use hlctrl_priv::proto::zfs_ops::{ContainerId, HolderClass as WireClass, MountPropagation};
 
     use super::*;
+
+    #[test]
+    fn the_admin_only_rule_is_the_helpers() {
+        assert_eq!(ADMIN_ONLY_RULE, hlctrl_priv::ops::compose::ADMIN_ONLY);
+    }
 
     fn proc(pid: u32, ns: u64, refs: &[HolderRef], container: Option<&str>) -> wire::MountHolder {
         wire::MountHolder {
