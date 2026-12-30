@@ -9488,22 +9488,40 @@ step, so the removal is unverified, never `ok`.
 **An orphan service.** A name the project's render does not define, whose
 containers are still on the node carrying the project and service labels
 (what `homelab_drift` reports under `orphan_containers`), is removed by the
-same call. The plan is then the containers and nothing else: one step per
+same call, whatever the compose file's syntax: no file is edited, so
+`lifecycle:edit_by_hand` does not apply. The plan is one step per
 container, `orphan_rm:<container>` (`docker.container_remove`, kind
 `orphan`: docker stops a running container first — which is what removing
 the service asked for — then removes it with `docker rm` **without `-v`**,
-so its anonymous volumes stay), then `verify` (no container of the project
-carries that service label any more). `removed` lists each as
-`orphan_container` with its state, and a running one says it is stopped
-first. There is no definition left to trace from, so no data, volume,
-network, env key or file is classified: `remove_data` has no effect (said
-in `warnings`), `left_for_you` always names the anonymous volumes of the
-removed containers and the data that is not traced, and the compose files
-are not touched. The last-service rule and the dependents check do not
-apply: an orphan is not one of the project's services. Compose one-offs of
+so its anonymous volumes stay); then, for the admin, `volume:<name>`
+(IRREVERSIBLE) and `network:<name>` for what only the orphan used; then
+`verify` (no container of the project carries that service label any more,
+and `residual` lists a planned volume or network still there). `removed`
+lists each container as `orphan_container` with its state, and a running
+one says it is stopped first.
+
+A volume or network is removed only when all of these hold: it carries the
+project's compose label; no container outside the ones being removed uses
+it, stopped ones included (`docker.volume_ls` names a volume's users;
+`docker.networks` lists only running members, so every other container that
+is not running is read with `docker.container_detail`); and no compose or
+included file declares it (read from the files as written, merge keys
+applied, and the render). The volumes follow `remove_data`; the networks go
+either way. One that is shared, declared, not labelled with the project or
+kept by `remove_data: false` is in `kept` or `left_for_you`; so is one that
+cannot be shown to be the orphan's alone (a compose file not read or
+parsed, a truncated list, a container that cannot be inspected). The volume
+and network lists are the admin's, so for a **tenant** nothing but the
+containers is removed: the volumes and networks they used are in
+`left_for_you` (`kept` when a compose file declares them).
+
+No definition is left to trace anything else from: `left_for_you` always
+names the anonymous volumes of the removed containers and the binds,
+datasets, env keys and files that are not traced, and the compose files are
+not touched. The last-service rule and the dependents check do not apply: an orphan is not one of the project's services. Compose one-offs of
 that label (`<project>-<service>-job-<hex>`) are left out of the plan and
 listed in `warnings` for the job tools. `plan_digest` covers the container
-set, so a container that appeared, went away or changed state since the
+set and the volumes and networks the plan removes, so a container that appeared, went away or changed state since the
 preflight is `lifecycle:plan_changed`; a run whose containers are already
 gone skips every step and is complete. A name the render lacks that no
 container of the project carries is `not_found`. Both callers: the admin is

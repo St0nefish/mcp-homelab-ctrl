@@ -1423,10 +1423,15 @@ than by hand: each is one call that plans every step first and then runs them in
   the admin is asked as for any removal, a grant does it inside a project its grant
   covers. The plan is one step per container (a running one is stopped first), and
   `docker rm` runs **without `-v`**, so the containers' anonymous volumes are left: they
-  show as orphans in `homelab_docker_volumes`. Nothing else is traced — no definition
-  remains to say what the service used — so no data, volume, network, env key or file is
-  touched and `remove_data` has no effect. Job containers of that label are left for the
-  job tools and listed in `warnings`.
+  show as orphans in `homelab_docker_volumes`. No file is edited, so the compose file may
+  use anchors or anything else. For the **admin** the named volumes and networks only the
+  orphan used go too: labelled with the project, used by no other container (stopped ones
+  included) and declared by no compose or included file. `remove_data` decides the volumes
+  (a removed volume has no undo); what cannot be shown to be the orphan's alone stays, in
+  `kept` or `left_for_you`. A **tenant** removes the containers only and finds the volumes
+  and networks in `left_for_you`. No definition remains to say what else the service used,
+  so no bind, dataset, env key or file is touched. Job containers of that label are left
+  for the job tools and listed in `warnings`.
 - **`homelab_project_route`** (`action` `add` or `remove`) adds or removes the
   `net-rp-<slug>` network (slug `[a-z0-9][a-z0-9-]*`, at most 16 characters) on the node's
   traefik project. Join the network from the project's own compose file.
