@@ -438,8 +438,14 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "lifecycle:destroy_blocked" => h(
             "lifecycle",
-            "Clear each blocker in `data.blockers` (`release_holds` covers a hold); for a mount \
-             unit remove its declaration, since masking or stopping it does not clear it.",
+            "Clear each blocker in `data.blockers` (`release_holds`; operator: \
+             `accept_uninspected`); for a mount unit remove its declaration, masking does not \
+             clear it.",
+        ),
+        crate::fs::btrfs_mutate::UNINSPECTED_RULE => h(
+            "lifecycle",
+            "Stop the process named in `data.blockers`: the node refuses a btrfs delete \
+             while it runs, whatever is accepted.",
         ),
         "lifecycle:no_common_snapshot" => h(
             "lifecycle",
@@ -774,6 +780,7 @@ mod tests {
         "lifecycle:file_differs",
         "lifecycle:traefik_project",
         "lifecycle:destroy_blocked",
+        crate::fs::btrfs_mutate::UNINSPECTED_RULE,
         "lifecycle:no_common_snapshot",
         "lifecycle:healthcheck_required",
         "lifecycle:exists",

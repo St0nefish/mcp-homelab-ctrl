@@ -162,6 +162,8 @@ pub struct LabState {
     /// btrfs: blockers a subvolume's delete preflight reports beyond its
     /// compose files and snapshots (a holder outside the project).
     pub btrfs_holders: BTreeMap<String, Vec<hlctrl_priv::proto::btrfs_ops::BtrfsBlocker>>,
+    /// The processes every holder scan and btrfs preflight could not inspect.
+    pub uninspected: Vec<hlctrl_priv::proto::zfs_ops::UninspectedProcess>,
     /// btrfs: blockers that appear when the lifecycle's first compose run
     /// happens (after its plan was made), by subvolume path.
     pub late_holders: Vec<(String, hlctrl_priv::proto::btrfs_ops::BtrfsBlocker)>,
@@ -243,7 +245,7 @@ impl LabState {
             c.project == project && (services.is_empty() || services.contains(&c.service))
         };
         match verb {
-            ComposeVerb::Down => {
+            ComposeVerb::Down | ComposeVerb::Rmi => {
                 self.containers.retain(|c| c.project != project);
                 for n in &mut self.networks {
                     n.members
@@ -954,15 +956,19 @@ impl Lab {
                 Ok(ProcMountsResult { mounts, hidden: 0 })
             });
         }
-        h.on::<ProcMountHolders, _>(|_| {
-            Ok(MountHoldersResult {
-                holders: vec![],
-                containers_known: true,
-                truncated: false,
-                overlays: vec![],
-                host_peers: Some(vec![]),
-            })
-        });
+        {
+            let state = state.clone();
+            h.on::<ProcMountHolders, _>(move |_| {
+                Ok(MountHoldersResult {
+                    holders: vec![],
+                    containers_known: true,
+                    truncated: false,
+                    overlays: vec![],
+                    host_peers: Some(vec![]),
+                    uninspected: state.lock().unwrap().uninspected.clone(),
+                })
+            });
+        }
 
         // Sanoid.
         {
@@ -2103,6 +2109,18 @@ fn btrfs_check(
 }
 
 impl Lab {
+    /// A process no scan of the lab's nodes can inspect from now on.
+    pub fn uninspected(&self, pid: u32, comm: &str) {
+        self.st()
+            .uninspected
+            .push(hlctrl_priv::proto::zfs_ops::UninspectedProcess {
+                pid,
+                comm: Some(comm.to_string()),
+                what: vec!["cwd".to_string()],
+                errno: 13,
+            });
+    }
+
     /// A blocker a btrfs delete preflight of project `project` reports
     /// beyond its own snapshots and compose files.
     pub fn btrfs_holder(&self, project: &str, b: hlctrl_priv::proto::btrfs_ops::BtrfsBlocker) {
@@ -2288,6 +2306,7 @@ impl Lab {
                     snapshots: snaps,
                     containers_known: true,
                     blockers,
+                    uninspected: st.uninspected.clone(),
                 })
             });
         }

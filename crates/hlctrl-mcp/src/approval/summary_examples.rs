@@ -62,6 +62,14 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "always-dataset-destroy-accept-uninspected",
+            always(
+                "homelab_dataset_destroy",
+                json!({"dataset": "tank/apps/old-wiki", "node": "box1",
+                       "accept_uninspected": true}),
+            ),
+        ),
+        (
             "always-dataset-rollback",
             always(
                 "homelab_dataset_rollback",

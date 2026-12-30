@@ -3861,7 +3861,12 @@ or state rows reach the caller.
     `containers_known` is `false` when the helper could not match namespaces to
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
-    incomplete. Open file descriptors and memory maps are not inspected.
+    incomplete. `uninspected` (absent when there is none) lists the processes
+    the kernel refused the helper to look into (`EACCES`), each
+    `{ pid, comm, what, errno }`: `comm` is absent when it could not be read,
+    `what` names the refused `/proc/<pid>` entries (`ns/mnt`, `mountinfo`,
+    `cwd`, `root`, `exe`). Whatever else of such a process could be read is
+    still judged. Open file descriptors and memory maps are not inspected.
     `overlays` lists every overlay mount, in the host's mount table or a
     namespace's, with a directory on the hierarchy (empty when none):
     `mount_point` is where it is mounted, in the namespace it was found in;
@@ -3899,6 +3904,7 @@ or state rows reach the caller.
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
+  | `uninspected_process` | `pid`, `comm` (absent when unreadable), `what`, `errno` | The kernel refused the helper an entry of this process (`holders.uninspected`), so it may hold the dataset. Stop it, or, as the **admin** only, accept it with `accept_uninspected`. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
   | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
@@ -3932,7 +3938,8 @@ or state rows reach the caller.
   false, a container's namespace is classified `ns_only` and is judged the
   same way.
 
-  The destroy call clears exactly one kind: `hold`, with `release_holds`.
+  The destroy call clears two kinds: `hold`, with `release_holds`, and, for
+  the **admin** only, `uninspected_process`, with `accept_uninspected`.
   Every other kind, `mount_covered` included, is cleared on the node, and the
   preflight run again.
 
@@ -6620,6 +6627,14 @@ emitted.
     default empty) — user holds to release, exactly as the preflight's `holds`
     listed them; they are released just before the destroy, after the unmount.
     A hold the fresh preflight does not find refuses the call.
+  - `accept_uninspected` (boolean, default false) — go on although the kernel
+    refused the node to inspect a process (`uninspected_process`), whichever
+    it is, in the fresh preflight and in the re-check after the unmount. It
+    clears no other blocker. If such a process does hold the dataset,
+    `zfs destroy -r` still fails busy and the dataset stays, but its snapshots
+    may already be gone. **Admin** only: a **tenant**'s call with `true` is
+    `denied` (rule `admin_only`) before anything is read. On btrfs see
+    §btrfs subvolumes.
   - `reason` (string, optional unless the `dataset.destroy` policy requires
     it) — the changelog summary of a successful destroy (see
     **Auto-changelog**).
@@ -6694,8 +6709,8 @@ emitted.
      step runs inside the session.
   3. A fresh preflight. A dataset it lists that the session does not hold
      (created since step 2) is refused as stale, as is a requested hold it did
-     not find, and any blocker not covered by `release_holds` refuses the
-     call, returning those blockers.
+     not find, and any blocker not covered by `release_holds` or
+     `accept_uninspected` refuses the call, returning those blockers.
   4. Every request that changes anything is built, and every guard evaluation
      made, before the first of them is sent. Each value in them is one the
      preflight enumerated, never the request's own: the request only selects
@@ -6723,6 +6738,7 @@ emitted.
      host namespace or another (ZFS's own `.zfs/snapshot` automounts aside),
      or an overlay with a directory on it (placed by the `mountpoint`
      properties too, so it is still found once the hierarchy is unmounted),
+     or a process that cannot be inspected (unless `accept_uninspected`),
      aborts the run here with nothing destroyed, and the survivors are
      returned as `blockers`.
   9. Release the named holds (`zfs.release`, `released_hold`).
@@ -6832,15 +6848,16 @@ emitted.
     mounted: `host_mount` (`systemd_mount_unit` for a mount with a unit),
     `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
-    preflight judged it blocking, and an `overlay_mount` entry for every
-    overlay with a directory on it. A surviving mount of a dataset the guard hides
+    preflight judged it blocking, an `overlay_mount` entry for every
+    overlay with a directory on it, and an `uninspected_process` entry for
+    every process that could not be inspected and was not accepted. A surviving mount of a dataset the guard hides
     reads `(hidden by the guard)` in both `source` and `mount_point`.
 
   | Code | When | Anything changed? |
   |---|---|---|
   | `reason_required` | the `dataset.destroy` policy requires a `reason` and none was given | no |
   | `invalid_input`, `unknown_node`, `not_found`, `ambiguous`, `unreachable`, `config`/`io` | the target cannot be resolved or read, as for the preflight tool (a missing dataset is `not_found`); `invalid_input` also for a pool's root dataset the guard would allow destroying | no |
-  | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it | no |
+  | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it; a tenant passed `accept_uninspected` (rule `admin_only`) | no |
   | `locked` | another operation holds a key of the lock set past the 10 s wait | no |
   | `helper` (`kind: schema`) | the hierarchy needs more lock keys than one session may declare (4096) | no |
   | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), a dataset created since the lock set was read, or a requested hold the fresh preflight did not find | no |
@@ -6865,7 +6882,7 @@ emitted.
 
   ```text
   hlctrl dataset-destroy <dataset> [--node <name>] [--dry-run] [--yes | -y]
-                         [--release-holds] [--reason <text>]
+                         [--release-holds] [--accept-uninspected] [--reason <text>]
                          [--changelog | --no-changelog]
   ```
 
@@ -6880,7 +6897,8 @@ emitted.
   Otherwise the dataset name must be retyped to confirm, unless `--yes` (`-y`);
   a stdin that is not a terminal is refused without `--yes`. `--release-holds`
   releases every hold the preflight lists, and the destroy re-checks each
-  against its fresh preflight. NFS needs no flag, as above.
+  against its fresh preflight. `--accept-uninspected` is the tool's
+  `accept_uninspected`. NFS needs no flag, as above.
 
   Step narration always goes to stderr. With the global `-o json` flag the
   preflight printed ahead of the confirmation does too, so stdout stays a single
@@ -6984,14 +7002,20 @@ directory; anything else is `invalid_input` before any node is asked.
   (`mount_point`, `fs_type`; an overlay over it too), `namespace_mount`
   (`pid`, `comm`, `mnt_ns`, `container`), `open_reference` (`pid`, `comm`,
   `container`: a cwd, root or executable on it), `project_directory`
-  (`project`), `scan_truncated`.
+  (`project`), `scan_truncated`, and `uninspected_process` (`pid`, `comm`,
+  `what`, `errno`: a process the kernel refused the helper to look into).
 - **destroy** (`btrfs.destroy_preflight`, then `btrfs.subvolume_delete`):
   deletes that one subvolume once the id at the path is the one the preflight read
   (`btrfs subvolume delete --commit-after`), never recursive. The helper
   recomputes the blockers under its lock and refuses while any stands
   (`helper`, `kind: conflict`, reason `blocked`, `data.blockers`), and
-  refuses a different subvolume at the path (`changed`). Nothing is
-  remediated: destroy its snapshots first, stop what uses it. Returns
+  refuses a different subvolume at the path (`changed`). A process that
+  could not be inspected refuses the call (`denied`, rule
+  `uninspected_process`, `data.blockers`). The admin's `accept_uninspected`
+  sends the delete all the same, and the helper refuses it, for every
+  caller, while it still cannot inspect a process (`helper`, `kind: io`,
+  `data.pid`): stop the process. A tenant's `accept_uninspected` is
+  `denied` (rule `admin_only`). Nothing is remediated: destroy its snapshots first, stop what uses it. Returns
   `dataset`, `subvolume_id`, `destroyed: true`, `before`, `node`,
   `changelog`.
 - **snapshot_list** (`btrfs.snapshots`, read-only): the read-only snapshots
@@ -9566,7 +9590,8 @@ Take a compose project off a node whole. Ops `project.teardown` and (with
 grantable.
 
 **Arguments:** `project`; `node`; `release_holds?: [{snapshot, tag}]` (as
-`homelab_dataset_destroy`); `keep_replica?` (default false); `preflight?`;
+`homelab_dataset_destroy`); `accept_uninspected?` (default false, below);
+`keep_replica?` (default false); `preflight?`;
 `reason?`; `changelog?`.
 
 **Preflight** (also the plan) reports `dependents`, each with an `id`:
@@ -9587,7 +9612,14 @@ application allowlists are not checked (said in `warnings`).
 
 **Refused before anything runs, for every caller:** a destroy blocker the
 call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
-`data.blockers`). On ZFS: a hold not in `release_holds`, a clone, a mount
+`data.blockers`). On ZFS and btrfs a process the kernel refused the node to
+inspect (`uninspected_process`), unless `accept_uninspected`: on ZFS that
+covers the whole call, the replica's destroy included; on btrfs only the
+plan, and such a process still there after `compose_down` stops the
+`destroy` step with nothing removed, because the helper would refuse the
+delete once the compose files were gone. The approval's steps say what is
+accepted and name the processes seen. On ZFS: a hold not in
+`release_holds`, a clone, a mount
 or a holder that is not one of the project's own containers (those the
 `compose_down` step resolves). On btrfs: `btrfs.destroy_preflight`'s
 blockers less those the teardown resolves itself (its `pre-` snapshots,
@@ -9601,7 +9633,16 @@ project
 (`lifecycle:traefik_project`); this server's own project (`self_target`:
 use the CLI).
 
-**Steps:** `compose_down`; `own_networks` (each network labelled with the
+**Steps:** `compose_down` (`docker compose down --rmi all`: the containers, the
+networks and the images its compose files name or built. The removal is
+not forced: docker refuses to remove an image that any container, running or
+stopped, still uses, and compose does not count that, or an image already
+gone, as a failure. An image with several tags loses only the tag the project
+names. An image another project names while it has no container is removed and
+pulled again on that project's next `up`. The step runs whenever compose can
+render the project, containers or not, so a repeated call removes images a
+first one left; with nothing running and no render it is `skipped`, and the
+images stay); `own_networks` (each network labelled with the
 project still present, `docker.network_remove`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in
@@ -9662,7 +9703,7 @@ repo, see `homelab_compose_baseline_set`) removed from git, best effort
 policy entries, kopia policies.
 
 **CLI:** `hlctrl project-teardown <project> --node N [--release-holds]
-[--keep-replica] [--preflight] [--yes] [--reason R]
+[--accept-uninspected] [--keep-replica] [--preflight] [--yes] [--reason R]
 [--changelog | --no-changelog]`:
 prints the preflight, then asks for `<node>/<project>` typed unless
 `--yes`. The journal's `history` is printed after it (`-o json`: a `history`

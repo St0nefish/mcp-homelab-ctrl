@@ -1651,7 +1651,7 @@ impl Op for ZfsInherit {
 }
 
 /// A dataset-only params shape (`zfs.share`, `zfs.unshare`, `zfs.unmount`,
-/// `proc.mount_holders`, `nfsd.unlock_filesystem`).
+/// `nfsd.unlock_filesystem`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1956,6 +1956,52 @@ impl Op for ProcMounts {
 /// `proc.mount_holders`.
 pub struct ProcMountHolders;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MountHoldersParams {
+    pub dataset: Dataset,
+    /// Report a process the kernel refuses to have inspected in
+    /// `uninspected` and go on. Unset, such a process fails the call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_uninspected: bool,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// A process the kernel lastingly refused the scan (`EACCES`) at least one
+/// `/proc/<pid>` entry of: whether it holds what the scan looked for is not
+/// known. Reported only to a request with `report_uninspected`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct UninspectedProcess {
+    pub pid: u32,
+    /// Absent when it could not be read either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
+    /// The refused entries beneath `/proc/<pid>`: `ns/mnt`, `mountinfo`,
+    /// `cwd`, `root`, `exe`.
+    pub what: Vec<String>,
+    pub errno: i32,
+}
+
+/// Which process, and what of it was refused.
+impl std::fmt::Display for UninspectedProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process {}", self.pid)?;
+        if let Some(comm) = &self.comm {
+            write!(f, " ({comm})")?;
+        }
+        write!(
+            f,
+            " could not be inspected (/proc/{}/{{{}}}: errno {})",
+            self.pid,
+            self.what.join(","),
+            self.errno
+        )
+    }
+}
+
 /// How a holder relates to the dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -1998,7 +2044,8 @@ pub struct MountHolder {
     /// `/proc/<pid>/comm`, as the kernel reports it (may be lossily decoded).
     pub comm: String,
     pub class: HolderClass,
-    /// The mount namespace id (the nsfs inode).
+    /// The mount namespace id (the nsfs inode); 0 when the process's
+    /// `ns/mnt` was refused (it is then in `uninspected` too).
     pub ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ContainerId>,
@@ -2242,7 +2289,8 @@ pub struct MountHoldersResult {
     /// Whether namespaces could be matched to containers at all.
     pub containers_known: bool,
     /// The `/proc` walk stopped at its bound (`holders::MAX_PIDS`, 2^20
-    /// pids): `holders` is incomplete, and a caller deciding whether the
+    /// pids), or more processes could not be inspected than `uninspected`
+    /// names: `holders` is incomplete, and a caller deciding whether the
     /// dataset is free must refuse rather than proceed. Always present.
     pub truncated: bool,
     /// Overlay mounts, in the host's table or a namespace's, with a
@@ -2259,11 +2307,17 @@ pub struct MountHoldersResult {
     /// following the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_peers: Option<Vec<HostPeer>>,
+    /// The processes that could not be inspected, in pid order: each may
+    /// hold the dataset. At most `holders::UNINSPECTED_MAX`; past that
+    /// `truncated` is set. Filled only for a request with
+    /// `report_uninspected`; without it one fails the call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uninspected: Vec<UninspectedProcess>,
 }
 
 impl Op for ProcMountHolders {
     const METHOD: Method = Method::ProcMountHolders;
-    type Params = DatasetParams;
+    type Params = MountHoldersParams;
     type Result = MountHoldersResult;
 }
 

@@ -1202,6 +1202,14 @@ fn sub(root: &str, rel: &str) -> BtrfsSubvolumeParams {
     }
 }
 
+fn pre(root: &str, rel: &str) -> BtrfsDestroyPreflightParams {
+    BtrfsDestroyPreflightParams {
+        role: crate::proto::Role::Admin,
+        subvolume: pref(root, rel),
+        report_uninspected: false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // argv of the new shapes
 // ---------------------------------------------------------------------------
@@ -1344,7 +1352,7 @@ fn a_failed_create_is_command_failed_and_makes_no_snapshots_directory() {
 #[test]
 fn a_free_subvolume_has_no_blockers() {
     let Some(bx) = Bx::new() else { return };
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(c.subvolume_id, 300);
     assert_eq!(c.uuid, SUB_UUID);
     assert_eq!(c.fs_path, "@vol/mnt");
@@ -1366,7 +1374,7 @@ fn nested_subvolumes_and_snapshots_block_and_are_named() {
         "ID 301 gen 11 top level 300 path .snapshots/pre-web-20240101T000000\n\
          ID 302 gen 12 top level 300 path inner\n",
     );
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(c.snapshots, ["pre-web-20240101T000000"]);
     assert_eq!(
         c.blockers,
@@ -1391,7 +1399,7 @@ fn the_top_level_and_the_default_subvolume_block() {
         "subvolume_get-default",
         "ID 300 gen 10 top level 257 path @vol/mnt\n",
     );
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(c.blockers, [BtrfsBlocker::DefaultSubvolume]);
 
     bx.out(
@@ -1399,7 +1407,7 @@ fn the_top_level_and_the_default_subvolume_block() {
         &show_block("/", SUB_UUID, "-", 5, "-"),
     );
     bx.out("subvolume_get-default", "ID 5 (FS_TREE)\n");
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert!(
         c.blockers.contains(&BtrfsBlocker::TopLevel),
         "{:?}",
@@ -1412,7 +1420,7 @@ fn the_top_level_and_the_default_subvolume_block() {
 fn a_mounted_subvolume_blocks() {
     let Some(bx) = Bx::new() else { return };
     bx.mounts("40 22 0:42 /@vol/mnt /srv/web rw,relatime - btrfs /dev/vdb rw,subvol=/@vol/mnt\n");
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(
         c.blockers,
         [BtrfsBlocker::Mounted {
@@ -1431,7 +1439,7 @@ fn a_path_not_on_btrfs_is_a_conflict() {
         "22 1 0:30 / / rw - ext4 /dev/vda rw\n",
     )
     .unwrap();
-    let e = kind_and(destroy_preflight(&bx.env, &sub("data", "mnt")));
+    let e = kind_and(destroy_preflight(&bx.env, &pre("data", "mnt")));
     assert_eq!(e.kind, ErrorKind::Conflict);
     assert_eq!(e.data_str("reason"), Some("not_btrfs"));
 }
@@ -1447,7 +1455,7 @@ fn a_namespace_mount_and_an_open_process_block() {
     // A process whose working directory is in the subvolume.
     bx.process(300, "sh", "");
     std::os::unix::fs::symlink(bx.path("data/mnt"), bx.path("proc/300/cwd")).unwrap();
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(
         c.blockers
             .iter()
@@ -1470,6 +1478,84 @@ fn a_namespace_mount_and_an_open_process_block() {
     );
 }
 
+/// A process the kernel refuses an entry of fails the check, named; with
+/// `report_uninspected` the preflight lists it and still finds the holder
+/// after it. The delete always refuses.
+#[test]
+fn a_refused_process_is_named_and_reported_only_when_asked() {
+    for what in ["ns/mnt", "mountinfo", "cwd", "root", "exe"] {
+        let Some(bx) = Bx::new() else { return };
+        bx.process(200, "fuse-overlayfs", "");
+        crate::zfs::test_support::refuse(&bx.path("proc/200"), what);
+        bx.process(300, "sh", "");
+        std::os::unix::fs::symlink(bx.path("data/mnt"), bx.path("proc/300/cwd")).unwrap();
+        let mut p = pre("data", "mnt");
+        let named = |e: HelperError| {
+            assert_eq!(e.kind, ErrorKind::Io, "{what}: {e:?}");
+            assert_eq!(e.data["errno"], 13, "{what}");
+            assert_eq!(e.data["pid"], 200, "{what}");
+            assert_eq!(e.data["comm"], "fuse-overlayfs", "{what}");
+            assert_eq!(e.data["entry"], what);
+            assert!(
+                e.message.contains("process 200 (fuse-overlayfs)"),
+                "{}",
+                e.message
+            );
+        };
+        named(kind_and(destroy_preflight(&bx.env, &p)));
+
+        p.report_uninspected = true;
+        let c = destroy_preflight(&bx.env, &p).unwrap();
+        assert_eq!(c.uninspected.len(), 1, "{what}: {c:?}");
+        assert_eq!(c.uninspected[0].pid, 200);
+        assert_eq!(c.uninspected[0].what, [what]);
+        assert_eq!(c.uninspected[0].errno, 13);
+        assert!(
+            c.blockers
+                .iter()
+                .any(|b| matches!(b, BtrfsBlocker::OpenReference { pid: 300, .. })),
+            "{what}: {:?}",
+            c.blockers
+        );
+        assert!(!c.blockers.contains(&BtrfsBlocker::ScanTruncated));
+
+        named(kind_and(subvolume_delete(
+            &bx.env,
+            &BtrfsSubvolumeDeleteParams {
+                role: crate::proto::Role::Admin,
+                subvolume: pref("data", "mnt"),
+                subvolume_id: c.subvolume_id,
+            },
+        )));
+        assert!(!bx.log().contains("delete"), "{what}: {}", bx.log());
+    }
+}
+
+/// A table of a process whose namespace is not known is still searched.
+#[test]
+fn a_mount_in_an_unknown_namespace_blocks() {
+    let Some(bx) = Bx::new() else { return };
+    bx.process(
+        200,
+        "nginx",
+        "50 49 0:42 /@vol/mnt/html /usr/share/nginx/html rw - btrfs /dev/vdb rw\n",
+    );
+    crate::zfs::test_support::refuse(&bx.path("proc/200"), "ns/mnt");
+    let mut p = pre("data", "mnt");
+    p.report_uninspected = true;
+    let c = destroy_preflight(&bx.env, &p).unwrap();
+    assert!(
+        c.blockers.contains(&BtrfsBlocker::NamespaceMount {
+            pid: 200,
+            comm: "nginx".into(),
+            mnt_ns: 0,
+            container: None
+        }),
+        "{:?}",
+        c.blockers
+    );
+}
+
 #[test]
 fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
     let Some(bx) = Bx::new() else { return };
@@ -1479,7 +1565,7 @@ fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
         &show_block("@apps/web", SUB_UUID, "-", 300, "-"),
     );
     bx.out("subvolume_list", "");
-    let c = destroy_preflight(&bx.env, &sub("apps", "web")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("apps", "web")).unwrap();
     assert_eq!(
         c.blockers,
         [BtrfsBlocker::ProjectDirectory {
@@ -1490,7 +1576,7 @@ fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
     // Without a compose file (a teardown removed it first) it is no
     // longer a project directory.
     std::fs::remove_file(bx.path("apps/web/compose.yaml")).unwrap();
-    let c = destroy_preflight(&bx.env, &sub("apps", "web")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("apps", "web")).unwrap();
     assert_eq!(c.blockers, []);
 
     // `data/other` is outside `btrfs.subvolumes`: reported, not an error.
@@ -1499,7 +1585,7 @@ fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
         "subvolume_show@other",
         &show_block("@vol/other", SUB_UUID, "-", 300, "-"),
     );
-    let c = destroy_preflight(&bx.env, &sub("data", "other")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "other")).unwrap();
     assert!(
         matches!(&c.blockers[0], BtrfsBlocker::Denied { rule, .. } if rule == "btrfs_subvolumes"),
         "{:?}",
@@ -1516,7 +1602,7 @@ fn a_directory_that_is_not_a_subvolume_is_a_conflict() {
         "ERROR: Not a Btrfs subvolume: Invalid argument\n",
     )
     .unwrap();
-    let e = kind_and(destroy_preflight(&bx.env, &sub("data", "mnt")));
+    let e = kind_and(destroy_preflight(&bx.env, &pre("data", "mnt")));
     assert_eq!(e.data_str("reason"), Some("not_a_subvolume"));
 }
 
@@ -1862,7 +1948,7 @@ fn real_preflight_of_a_nested_subvolume_reports_only_what_is_below() {
         &show_block("hl/web", SUB_UUID, "-", 257, "-"),
     );
     bx.out("subvolume_list", LIST_WEB);
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert_eq!(c.snapshots, ["pre-1"]);
     assert_eq!(
         c.blockers,
@@ -1895,7 +1981,7 @@ fn real_preflight_of_a_leaf_subvolume_has_no_nested_blocker() {
          ID 258 gen 9 top level 257 path hl/web/.snapshots/pre-1\n\
          ID 259 gen 10 top level 257 path hl/web/inner\n",
     );
-    let c = destroy_preflight(&bx.env, &sub("data", "mnt")).unwrap();
+    let c = destroy_preflight(&bx.env, &pre("data", "mnt")).unwrap();
     assert!(c.blockers.is_empty(), "{:?}", c.blockers);
     assert!(c.snapshots.is_empty());
 }

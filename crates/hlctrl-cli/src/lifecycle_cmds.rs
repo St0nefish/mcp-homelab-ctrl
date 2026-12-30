@@ -131,7 +131,8 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
-    /// Take a compose project off a node whole: compose down, its networks,
+    /// Take a compose project off a node whole: compose down, its images
+    /// (one a container of another project uses is kept), its networks,
     /// its reverse-proxy networks on traefik, its storage (IRREVERSIBLE: a
     /// ZFS dataset with its sanoid sections and replica, a btrfs subvolume
     /// with its snapshots, or a plain directory tree). Prints the preflight (dependents,
@@ -145,6 +146,14 @@ pub enum LifecycleCmd {
         /// Release every user hold the destroy preflight lists.
         #[arg(long)]
         release_holds: bool,
+        /// Go on although the kernel refuses the node helper to inspect a
+        /// process, which may then hold the storage. The preflight names each.
+        /// On ZFS a dataset one does hold is still refused as busy, but its
+        /// snapshots may already be gone by then; on btrfs the node refuses
+        /// the delete while such a process runs, so
+        /// one still there once the project is down stops the teardown.
+        #[arg(long)]
+        accept_uninspected: bool,
         /// Keep the syncoid replica.
         #[arg(long)]
         keep_replica: bool,
@@ -711,6 +720,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             project,
             node,
             release_holds,
+            accept_uninspected,
             keep_replica,
             preflight,
             yes,
@@ -724,6 +734,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 node: node.clone(),
                 project: project.clone(),
                 release_holds: Vec::new(),
+                accept_uninspected,
                 keep_replica,
             };
             if release_holds {
@@ -1718,7 +1729,7 @@ mod tests {
             assert!(t.lab.st().sanoid.is_empty(), "removed through sanoid.get");
             assert_eq!(
                 t.lab.st().compose.iter().map(|c| c.1).collect::<Vec<_>>(),
-                vec![ComposeVerb::Down, ComposeVerb::Up]
+                vec![ComposeVerb::Rmi, ComposeVerb::Up]
             );
         }
 
@@ -1765,6 +1776,25 @@ mod tests {
                 ])
                 .await;
             assert!(r.unwrap());
+        }
+
+        #[tokio::test]
+        async fn an_uninspected_process_refuses_the_teardown_until_its_flag() {
+            let Some(t) = Run::new() else { return };
+            t.lab.uninspected(4242, "fuse-overlayfs");
+            let base = ["project-teardown", "media", "--node", "box4", "--yes"];
+            let (r, _) = t.run(&base).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("the typed refusal");
+            let env = hlctrl_core::error::envelope(e);
+            assert_eq!(env["rule"], "lifecycle:destroy_blocked");
+            assert_eq!(env["data"]["blockers"][0]["pid"], 4242, "{env}");
+            assert!(t.lab.st().compose.is_empty());
+            let mut with = base.to_vec();
+            with.push("--accept-uninspected");
+            let (r, out) = t.run(&with).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!t.datasets().contains(&"tank/apps/media".to_string()));
         }
 
         #[tokio::test]
@@ -2090,7 +2120,7 @@ mod tests {
             let Some(t) = Run::on(Filesystem::Btrfs) else {
                 return;
             };
-            t.lab.st().fail_compose.push(ComposeVerb::Down);
+            t.lab.st().fail_compose.push(ComposeVerb::Rmi);
             let (r, out) = t
                 .run(&["project-teardown", "media", "--node", "box4", "--yes"])
                 .await;
