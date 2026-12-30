@@ -46,6 +46,8 @@ pub enum ComposeOp {
     Stop,
     Rebuild,
     Rm,
+    /// `down` that also removes the images of every service, those behind a
+    /// profile included.
     Rmi,
     /// Send `--signal` (default KILL) to the `--services` named; nothing is
     /// removed.

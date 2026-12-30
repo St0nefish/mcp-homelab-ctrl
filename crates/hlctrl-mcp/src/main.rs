@@ -3127,8 +3127,9 @@ enum ComposeRemoveOperation {
     Down,
     /// `docker compose rm -f`: remove stopped containers; volumes are kept.
     Rm,
-    /// `docker compose down --rmi all`: remove containers, networks and all
-    /// images of the project's services; named volumes are kept.
+    /// `docker compose down --rmi all` with every profile the project declares
+    /// enabled: remove containers, networks and all images of the project's
+    /// services; named volumes are kept.
     Rmi,
 }
 
@@ -7033,8 +7034,9 @@ impl HomelabServer {
                        all is `ok: false`, `no_matching_containers`, and one the project's \
                        compose file does not define is `not_found`. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
-                       the project's containers, networks AND all images of its services (a \
-                       superset of `down`); named volumes are kept; `services` is not accepted. \
+                       the project's containers, networks AND all images of its services, those \
+                       behind a compose profile included (`down` leaves them); \
+                       named volumes are kept; `services` is not accepted. \
                        Every answer carries `target`: the project it resolved to, how the name \
                        matched (`project`, `service` or `container`) and what `rm` narrowed to. \
                        Images come back only by a later pull or rebuild. A reason given for \

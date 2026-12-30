@@ -6504,7 +6504,12 @@ compose files and runs `docker compose`.
       file no longer defines.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
-      volumes are kept. It is a superset of `down`. The
+      volumes are kept. For both callers it runs with every profile the project
+      declares enabled, so the containers and images of a service behind
+      `profiles:` go too; `down` leaves the containers of one compose's default
+      does not enable. When compose cannot list the profiles, or refuses the
+      project with all of them on (two profiles' services sharing a
+      `container_name`), it runs with compose's default, as `down` does. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
   - `services` (array of strings, optional, default empty) —
@@ -9638,7 +9643,8 @@ project
 use the CLI).
 
 **Steps:** `compose_down` (`docker compose down --rmi all`: the containers, the
-networks and the images its compose files name or built. The removal is
+networks and the images its compose files name or built, those of services
+behind `profiles:` included, as `homelab_compose_remove` `rmi`. The removal is
 not forced: docker refuses to remove an image that any container, running or
 stopped, still uses, and compose does not count that, or an image already
 gone, as a failure. An image with several tags loses only the tag the project

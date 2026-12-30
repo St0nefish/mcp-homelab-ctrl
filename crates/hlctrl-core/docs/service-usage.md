@@ -859,7 +859,8 @@ name, judged here.
   and naming the project removes the whole project's. An explicit `services` list
   wins over that. `down` and `rmi` are per project: they stop and
   remove the project's containers (and, for `rmi`, its images), whatever the name you
-  gave matched. Every answer carries `target` — the project, how your name matched
+  gave matched. `rmi` covers services behind `profiles:` too; `down` leaves the
+  containers of one that compose's default does not enable. Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
   never a guess. A service the compose file no longer defines (an orphan container that
   still carries its labels) is `not_found`: `homelab_service_remove` removes the
