@@ -9570,12 +9570,15 @@ mod tests {
     async fn docker_copy_in_keeps_a_conflict_and_a_failed_verify_typed() {
         use hlctrl_core::priv_client::proto::docker_ops::{CopyInResult, DockerCopyIn};
         let (h, inv) = copy_in_helper();
+        // From a file: a test must not wait for the end of its own stdin.
+        let file = tempfile::NamedTempFile::new().unwrap();
         let args = [
             "docker-copy-in",
             "myapp",
             "--path",
             "/etc/app.conf",
-            "--stdin",
+            "--from",
+            file.path().to_str().unwrap(),
         ];
         h.on::<DockerCopyIn, _>(|_| {
             Err(
