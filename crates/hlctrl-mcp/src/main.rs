@@ -7049,7 +7049,13 @@ impl HomelabServer {
                        prompt, no changelog entry. It lists the project's containers with what \
                        each would meet (`remove`, `keep_running` or `stop_and_remove`), the \
                        images `rmi` would remove, and for `down` and `rmi` the networks it \
-                       would remove — admin only, a tenant gets `networks_omitted`. Volumes \
+                       would remove — admin only, a tenant gets `networks_omitted`. For `down` \
+                       and `rmi` the preflight and the real call's answer carry \
+                       `stopped_users`: `needs`, the stopped containers of other projects that \
+                       need a network the call removes and cannot start without it (an admin's \
+                       approval prompt names them too; the removal goes ahead), and \
+                       `not_checked`, what was not read. A grant is named none: its \
+                       `not_checked` says other projects' containers were not checked. Volumes \
                        are `kept`. A protection the call would raise (this server's own \
                        project, a network it is attached to, an `rm` of services with no \
                        container) is `would_refuse`, and the preflight is still ok."
@@ -8494,6 +8500,16 @@ impl HomelabServer {
             None
         };
 
+        // ---- Step 4b: the stopped containers that lose a network ----
+        //
+        // `down` and `rmi` take the project's networks, so who needs one is
+        // read before the run. An admin's prompt names them; they are no
+        // reason to ask, and what could not be read stops nothing.
+        let stopped_users = self.compose_removal_needs(&auth, &inv).await;
+        if let Some(n) = &stopped_users {
+            approval::notice(approval::summary::Notice::of_network_needs(n));
+        }
+
         // ---- Step 5: run the compose operation ----
         if let Err(e) = self.settle_approval(&principal).await {
             return Json(ToolOutput::err(&e));
@@ -8568,7 +8584,7 @@ impl HomelabServer {
                         "duration_ms": result.duration_ms,
                     });
                     echo_request(&mut body, &p, result.stage);
-                    attach_target(&mut body, target_match.as_ref());
+                    attach_target(&mut body, target_match.as_ref(), stopped_users.as_ref());
                     return Json(ToolOutput::ok(body));
                 }
                 let mut body = (**error).clone();
@@ -8590,7 +8606,7 @@ impl HomelabServer {
                          leaves its anonymous volumes."
                     ));
                 }
-                attach_target(&mut body, target_match.as_ref());
+                attach_target(&mut body, target_match.as_ref(), stopped_users.as_ref());
                 return Json(ToolOutput(body));
             }
             // MC-10 fix: do NOT echo raw stdout/stderr from the compose command
@@ -8632,7 +8648,7 @@ impl HomelabServer {
             );
             // `stage` says whether the separate build or the `up` failed.
             echo_request(&mut body, &p, result.stage);
-            attach_target(&mut body, target_match.as_ref());
+            attach_target(&mut body, target_match.as_ref(), stopped_users.as_ref());
             if let Some(r) = &standards {
                 body["standards"] = r.to_value();
             }
@@ -8674,7 +8690,7 @@ impl HomelabServer {
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
         echo_request(&mut body, &p, result.stage);
-        attach_target(&mut body, target_match.as_ref());
+        attach_target(&mut body, target_match.as_ref(), stopped_users.as_ref());
         // The run recorded the render it ran in the baseline already (R11);
         // the approved items are added on top, so an item of a service the
         // run did not enable (a profile) is not asked about again either.
@@ -10287,12 +10303,20 @@ fn echo_request(
 /// Put a compose call's `target` on a `homelab_compose_remove` body: how the
 /// caller's name matched the project it resolved to, and what `rm` narrowed to
 /// (#356). Absent for every other tool, and on a body the call could not
-/// resolve a target for.
-fn attach_target(body: &mut Value, m: Option<&discovery::TargetMatch>) {
+/// resolve a target for. Beside it, for a `down` or `rmi`, `stopped_users`:
+/// the stopped containers that need a network it takes, as read before it ran.
+fn attach_target(
+    body: &mut Value,
+    m: Option<&discovery::TargetMatch>,
+    stopped_users: Option<&hlctrl_core::lifecycle::network_users::NetworkNeeds>,
+) {
     let (Some(m), Some(obj)) = (m, body.as_object_mut()) else {
         return;
     };
     obj.insert("target".into(), json!(m));
+    if let Some(n) = stopped_users {
+        obj.insert("stopped_users".into(), json!(n));
+    }
 }
 
 /// `body` with `image_status` (which containers `up -d` would put on a new
@@ -14985,6 +15009,221 @@ mod tests {
         // check for the real call too; nothing is run and nothing locked.
         assert!(compose_runs(&h).is_empty(), "{:?}", h.methods());
         assert!(h.sessions().is_empty(), "a preflight takes no lock");
+    }
+
+    /// [`pre_server`] with another project's stopped `other-idle` on the
+    /// network `myapp` owns, and `other-bad`, which cannot be inspected.
+    fn stopped_server() -> (
+        tempfile::TempDir,
+        HomelabServer,
+        hlctrl_core::priv_client::testing::FakeHelper,
+    ) {
+        use hlctrl_priv::proto::docker_ops::{DockerPs, NetworkRow, PsFilter};
+        let (dir, server, h) = pre_server(vec![]);
+        let mut rows = pre_rows();
+        rows.push(pre_row("other", "idle", "exited", "x:latest"));
+        rows.push(pre_row("other", "bad", "exited", "x:latest"));
+        h.on::<DockerPs, _>(move |p| {
+            let mut rows = rows.clone();
+            rows.retain(|r| match &p.filter {
+                PsFilter::All => true,
+                PsFilter::Service(s) => r.service.as_deref() == Some(s.as_str()),
+                PsFilter::Project(p) => r.project.as_deref() == Some(p.as_str()),
+                PsFilter::Name(n) => r.name == n.as_str(),
+            });
+            Ok(rows)
+        });
+        h.with_networks(vec![NetworkRow {
+            name: "myapp_default".into(),
+            labels: [("com.docker.compose.project".into(), "myapp".into())].into(),
+            ..Default::default()
+        }]);
+        h.with_stopped_containers(&[("other-idle", &["myapp_default"], false)]);
+        (dir, server, h)
+    }
+
+    /// `down` and `rmi` name the stopped containers that need a network they
+    /// take, in the admin's prompt and in the answer, as read before the run;
+    /// what could not be inspected is said, and the removal still runs.
+    #[tokio::test]
+    async fn compose_remove_names_the_stopped_containers_that_lose_a_network() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        for op in [ComposeRemoveOperation::Down, ComposeRemoveOperation::Rmi] {
+            let (_d, server, h) = stopped_server();
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[Answer::Approved],
+                server.homelab_compose_remove(remove_named(op, "web", &[])),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "one prompt: {asked:?}");
+            let lines: Vec<&str> = asked[0].lines().collect();
+            assert_eq!(
+                lines[2],
+                "stopped containers need a network it removes, and cannot start without it"
+            );
+            assert!(
+                lines.contains(&"Networks it removes (not why it asks):")
+                    && lines.contains(
+                        &"  - stopped containers need network myapp_default and cannot start \
+                          without it: other-idle"
+                    ),
+                "{}",
+                asked[0]
+            );
+            assert!(asked[0].contains("not checked: other-bad"), "{}", asked[0]);
+            let users = &out.0["stopped_users"];
+            assert_eq!(
+                users["needs"],
+                json!([{"network": "myapp_default", "containers": ["other-idle"]}]),
+                "{users}"
+            );
+            assert_eq!(users["not_checked"].as_array().unwrap().len(), 1, "{users}");
+            let methods = h.methods();
+            let at = |m: Method| methods.iter().rposition(|x| *x == m).unwrap();
+            assert!(at(Method::DockerContainerDetail) < at(Method::ComposeRun));
+        }
+    }
+
+    /// A `down` that fails, in compose or before it, still carries the names
+    /// it read, and they are marked untrusted beside the error's own text.
+    #[tokio::test]
+    async fn a_failed_compose_down_marks_what_it_names_untrusted() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+        use hlctrl_priv::proto::{ErrorKind, HelperError};
+        for early in [false, true] {
+            let (_d, server, h) = stopped_server();
+            h.on::<ComposeRun, _>(move |_| {
+                if early {
+                    return Err(HelperError::new(ErrorKind::Internal, "broken"));
+                }
+                Ok(ExitResult {
+                    exit_code: 1,
+                    redactions: 0,
+                })
+            });
+            let Json(mut out) = server
+                .homelab_compose_remove(remove_named(ComposeRemoveOperation::Down, "web", &[]))
+                .await;
+            assert!(out.0["error"].is_string(), "{}", out.0);
+            assert_eq!(
+                out.0["stopped_users"]["needs"][0]["containers"],
+                json!(["other-idle"])
+            );
+            assert!(untrusted::mark("homelab_compose_remove", &mut out.0));
+            let marked = out.0["untrusted"].as_array().unwrap();
+            for p in [
+                "/message",
+                "/target/project",
+                "/stopped_users/needs/*/network",
+                "/stopped_users/needs/*/containers/*",
+                "/stopped_users/not_checked/*",
+            ] {
+                assert!(marked.contains(&json!(p)), "{p}: {marked:?}");
+            }
+            assert!(!marked.contains(&json!("/images/*")), "{marked:?}");
+        }
+    }
+
+    /// Where the call asks nothing, the report asks nothing either: it is in
+    /// the answer, as it is in a preflight's.
+    #[tokio::test]
+    async fn an_unasked_compose_remove_still_reports_who_loses_a_network() {
+        let (_d, mut server, h) = stopped_server();
+        server.policy = policy::SharedPolicy::new(
+            policy::PolicyConfig::from_yaml("approval: {tools: {homelab_compose_remove: dynamic}}")
+                .unwrap(),
+        );
+        for params in [
+            remove_pre(ComposeRemoveOperation::Down, "web", &[]),
+            remove_named(ComposeRemoveOperation::Down, "web", &[]),
+        ] {
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[],
+                server.homelab_compose_remove(params),
+            )
+            .await;
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(
+                out.0["stopped_users"]["needs"][0]["containers"],
+                json!(["other-idle"]),
+                "{}",
+                out.0
+            );
+        }
+        assert_eq!(compose_runs(&h).len(), 1);
+    }
+
+    /// `rm` takes no network: nothing more is read, asked or answered.
+    #[tokio::test]
+    async fn compose_remove_rm_reads_and_reports_no_stopped_users() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = stopped_server();
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(remove_named(ComposeRemoveOperation::Rm, "web", &[])),
+        )
+        .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        assert!(out.0.get("stopped_users").is_none(), "{}", out.0);
+        assert!(
+            !asked[0].contains("stopped containers need"),
+            "{}",
+            asked[0]
+        );
+        for m in [
+            Method::DockerNetworks,
+            Method::ComposeNetworks,
+            Method::DockerContainerDetail,
+        ] {
+            assert!(h.calls_of(m).is_empty(), "{:?}", h.methods());
+        }
+    }
+
+    /// A grant's preflight and removal say other projects' containers were not
+    /// checked, and name no container and no network; nothing of them is read.
+    #[tokio::test]
+    async fn a_grants_compose_remove_leaks_no_stopped_container() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = stopped_server();
+        let grant = grant_with(json!({"allow": [{
+            "ops": ["compose.down", "compose.remove_preflight"],
+            "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}));
+        for mut p in [
+            remove_pre(ComposeRemoveOperation::Down, "web", &[]),
+            remove_named(ComposeRemoveOperation::Down, "web", &[]),
+        ] {
+            p.0.reason = Some("checking".into());
+            let Json(out) = principal::scope(grant.clone(), server.homelab_compose_remove(p)).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                out.0["stopped_users"],
+                json!({"needs": [], "not_checked": [
+                    "other projects' stopped containers: a grant reads its own projects' \
+                     containers only"]}),
+                "{}",
+                out.0
+            );
+            let text = out.0.to_string();
+            for hidden in ["other-idle", "other-bad", "myapp_default"] {
+                assert!(!text.contains(hidden), "{hidden}: {text}");
+            }
+        }
+        assert_eq!(compose_runs(&h).len(), 1);
+        for m in [Method::DockerNetworks, Method::DockerContainerDetail] {
+            assert!(h.calls_of(m).is_empty(), "{:?}", h.methods());
+        }
+        let ps = h.calls_of(Method::DockerPs);
+        assert!(
+            ps.iter()
+                .all(|c| !c.params["filter"].to_string().contains("all")),
+            "{ps:?}"
+        );
     }
 
     /// `rmi` previews the images of the containers it would take, once each.
@@ -37980,6 +38219,37 @@ nodes:
                 assert!(ran.get("error").is_none(), "{ran}");
                 assert_eq!(ran["lifecycle"], "service_remove", "{ran}");
                 assert!(!compose().unwrap().contains("  api:"));
+                client.cancel().await.unwrap();
+            }
+
+            /// The stopped containers a compose `down` names are no part of
+            /// what is approved: when they change before the replay (here one
+            /// more, and none inspectable), the approved call still runs.
+            #[tokio::test]
+            async fn an_approved_compose_down_runs_though_its_stopped_users_changed() {
+                let (_d, server, h) = stopped_server();
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(
+                    &client,
+                    "homelab_compose_remove",
+                    json!({"service": "web", "operation": "down"}),
+                )
+                .await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert!(summary.contains("other-idle"), "{summary}");
+                assert!(compose_runs(&h).is_empty());
+                h.with_stopped_containers(&[]);
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"], "summary": summary}),
+                )
+                .await;
+                assert_eq!(ran["ok"], true, "{ran}");
+                assert_eq!(compose_runs(&h).len(), 1);
+                let unread = ran["stopped_users"]["not_checked"].as_array().unwrap();
+                assert_eq!(unread.len(), 2, "{ran}");
                 client.cancel().await.unwrap();
             }
 

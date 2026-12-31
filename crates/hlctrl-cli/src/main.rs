@@ -1787,6 +1787,7 @@ async fn run_compose_cmd(
                 verb,
                 &t.services,
                 matched.clone(),
+                &compose_ops::projects_on(&targets, &t.node),
             )
             .await;
             match report {
@@ -1978,6 +1979,22 @@ async fn run_compose_cmd(
             eprintln!("{}", target_line(op_name(op), m));
         } else {
             println!("{}", target_line(op_name(op), m));
+        }
+    }
+
+    // `down` and `rmi` take the projects' networks: who else needs one is read
+    // and said before anything runs, and stops nothing.
+    for (t, needs) in compose_ops::stopped_users_of(runner.as_ref(), inv, cfg, op, &targets).await {
+        if use_json {
+            println!("{}", compose_ops::stopped_users_json(t, &needs));
+            continue;
+        }
+        for line in compose_ops::stopped_users_lines(t, &needs) {
+            if use_tui {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
         }
     }
 

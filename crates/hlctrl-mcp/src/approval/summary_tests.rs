@@ -584,3 +584,40 @@ fn a_long_step_is_wrapped_and_never_cut() {
     }
     assert!(!text.contains("(cut)"), "{text}");
 }
+
+/// A notice that does not fit is cut and says so; it never refuses the
+/// request, whatever room the request leaves, and stays out of the digest.
+#[test]
+fn a_long_notice_is_cut_and_refuses_nothing() {
+    use hlctrl_core::lifecycle::network_users::{NetworkNeed, NetworkNeeds};
+    let needs = NetworkNeeds {
+        needs: vec![NetworkNeed {
+            network: "web_default".into(),
+            containers: (0..400).map(|i| format!("other-idle-{i}")).collect(),
+        }],
+        not_checked: vec!["other\u{1b}[2J".into()],
+    };
+    let notice = Notice::of_network_needs(&needs).unwrap();
+    let mut small = example("file-edit-compose-new-items");
+    fit(&mut small).unwrap();
+    let text = build_with(&small, Some(&notice));
+    assert!(text.len() <= SUMMARY_MAX, "{}", text.len());
+    assert!(text.contains("other-idle-0,"), "{text}");
+    assert!(text.contains("cut here"), "{text}");
+
+    let mut full = req(json!({"node": "box1", "project": "x".repeat(SUMMARY_MAX - 700)}));
+    fit(&mut full).unwrap();
+    assert!(build_with(&full, Some(&notice)).len() <= SUMMARY_MAX);
+
+    let short = Notice::of_network_needs(&NetworkNeeds {
+        needs: vec![],
+        ..needs
+    })
+    .unwrap();
+    let text = build_with(&req(json!({"node": "box1"})), Some(&short));
+    assert!(
+        text.contains(r"other\u001b[2J") && !text.contains('\u{1b}'),
+        "{text}"
+    );
+    assert_eq!(Notice::of_network_needs(&NetworkNeeds::default()), None);
+}

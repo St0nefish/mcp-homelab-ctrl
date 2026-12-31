@@ -13,7 +13,7 @@
 //! - [`render_event`] — convert a single `RunEvent` to a human-readable string.
 //! - [`op_to_cmd`] — map a `ComposeOp` to a `ComposeCmd`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -26,6 +26,7 @@ use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{self, MatchedAs, TargetMatch};
 use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::inventory::Inventory;
+use hlctrl_core::lifecycle::network_users::{self, NetworkNeeds};
 use hlctrl_core::priv_client::proto::docker_ops::Signal;
 use hlctrl_core::priv_client::proto::types::ProjectName;
 use hlctrl_core::ssh::SshRunner;
@@ -206,8 +207,69 @@ pub fn preflight_lines(key: &str, pre: &discovery::RemovePreflight) -> Vec<Strin
     } else if let Some(why) = &pre.networks_omitted {
         out.push(format!("  networks: {why}"));
     }
+    if let Some(needs) = &pre.stopped_users {
+        out.extend(needs.lines().iter().map(|l| format!("  {}", esc(l))));
+    }
     out.push(format!("  volumes: {}", pre.volumes));
     out
+}
+
+/// The projects a run over `targets` takes on `node`.
+pub fn projects_on(targets: &[ComposeTarget], node: &str) -> BTreeSet<String> {
+    let on = targets.iter().filter(|t| t.node == node);
+    on.map(|t| t.project.clone()).collect()
+}
+
+/// For a `down` or `rmi` over `targets`, each target with the stopped
+/// containers that need a network it takes away, read before the run (the
+/// tool's `stopped_users`). Empty for any other op. A container the same run
+/// removes with another project does not count, and each node is read once,
+/// beside the others.
+pub async fn stopped_users_of<'t>(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    op: ComposeOp,
+    targets: &'t [ComposeTarget],
+) -> Vec<(&'t ComposeTarget, NetworkNeeds)> {
+    if !matches!(op, ComposeOp::Down | ComposeOp::Rmi) {
+        return Vec::new();
+    }
+    let nodes: BTreeSet<&str> = targets.iter().map(|t| t.node.as_str()).collect();
+    let mut by_node: BTreeMap<&str, BTreeMap<String, NetworkNeeds>> =
+        join_all(nodes.into_iter().map(|node| async move {
+            let projects = projects_on(targets, node);
+            let found =
+                network_users::removal_needs(runner, inv, cfg, &crate::CLI_CALLER, node, &projects)
+                    .await;
+            (node, found)
+        }))
+        .await
+        .into_iter()
+        .collect();
+    targets
+        .iter()
+        .filter_map(|t| {
+            let needs = by_node.get_mut(t.node.as_str())?.remove(&t.project)?;
+            Some((t, needs))
+        })
+        .collect()
+}
+
+/// What a run says of one target's [`stopped_users_of`], for the terminal:
+/// nothing when every stopped container was checked and none needs a network.
+pub fn stopped_users_lines(target: &ComposeTarget, needs: &NetworkNeeds) -> Vec<String> {
+    let lines = needs.lines();
+    lines
+        .iter()
+        .map(|l| escape_line(&format!("warning: {}: {l}", target.key)).into_owned())
+        .collect()
+}
+
+/// The same as one NDJSON object.
+pub fn stopped_users_json(target: &ComposeTarget, needs: &NetworkNeeds) -> serde_json::Value {
+    serde_json::json!({"key": target.key, "node": target.node, "project": target.project,
+                       "stopped_users": needs})
 }
 
 // ---------------------------------------------------------------------------
@@ -2241,6 +2303,7 @@ nodes:
                     verb,
                     &services,
                     None,
+                    &BTreeSet::new(),
                 )
                 .await
                 .unwrap();
@@ -2315,6 +2378,99 @@ nodes:
         );
     }
 
+    /// `down` over several projects names, per project and before the run, the
+    /// stopped containers that need a network it takes, escaped; one the same
+    /// run removes is not named. The preflight shows the same line, and `rm`
+    /// reads nothing.
+    #[tokio::test]
+    async fn a_down_names_the_stopped_containers_that_lose_a_network() {
+        use hlctrl_priv::proto::docker_ops::NetworkRow;
+        let row = |project: &str, name: &str| ContainerRow {
+            name: name.into(),
+            project: Some(project.into()),
+            ..pre_row("x", "exited", "x:latest")
+        };
+        let h = pre_helper(vec![
+            row("myapp", "myapp-old"),
+            row("second", "second-idle"),
+            row("other", "other-idle"),
+            row("other", "other\u{1b}[2J"),
+        ]);
+        h.with_networks(vec![NetworkRow {
+            name: "myapp_default".into(),
+            labels: [("com.docker.compose.project".into(), "myapp".into())].into(),
+            ..Default::default()
+        }]);
+        h.with_stopped_containers(&[
+            ("second-idle", &["myapp_default"], false),
+            ("other-idle", &["myapp_default"], false),
+        ]);
+        let runner = Nodes::new().up("box4.lan", h.clone());
+        let target = |project: &str| {
+            ComposeTarget::new(
+                "box4",
+                project,
+                "box4.lan",
+                "hlctrl",
+                "/p/compose.yaml",
+                crate::CLI_CALLER,
+            )
+        };
+        let targets = [target("myapp"), target("second")];
+        let (inv, cfg) = (test_inv(), test_cfg());
+
+        for op in [ComposeOp::Rm, ComposeOp::Stop] {
+            let none = stopped_users_of(&runner, &inv, &cfg, op, &targets).await;
+            assert!(none.is_empty() && h.methods().is_empty(), "{op:?}");
+        }
+
+        let found = stopped_users_of(&runner, &inv, &cfg, ComposeOp::Down, &targets).await;
+        assert_eq!(found.len(), 2);
+        let (t, needs) = &found[0];
+        let lines = stopped_users_lines(t, needs);
+        assert_eq!(
+            lines[0],
+            format!(
+                "warning: {}: stopped containers need network myapp_default and cannot start \
+                 without it: other-idle",
+                t.key
+            )
+        );
+        assert!(lines[1].contains("not checked: other\\u{1b}"), "{lines:?}");
+        assert!(!lines.concat().contains('\u{1b}'), "{lines:?}");
+        let v = stopped_users_json(t, needs);
+        assert_eq!(v["project"], "myapp");
+        assert_eq!(
+            v["stopped_users"]["needs"],
+            serde_json::json!([{"network": "myapp_default", "containers": ["other-idle"]}])
+        );
+
+        let pre = discovery::remove_preflight(
+            &runner,
+            &inv,
+            &cfg,
+            "box4",
+            "myapp",
+            &crate::CLI_CALLER,
+            discovery::RemoveOp::Down,
+            &[],
+            None,
+            &projects_on(&targets, "box4"),
+        )
+        .await
+        .unwrap();
+        let lines = preflight_lines("box4/myapp", &pre);
+        assert!(
+            lines.contains(
+                &"  stopped containers need network myapp_default and cannot start without it: \
+                  other-idle"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(!lines.concat().contains('\u{1b}'), "{lines:?}");
+    }
+
     /// What the rendering says when the call would be refused, when the
     /// networks are not the caller's to see, and when a name came off a node
     /// with an escape in it.
@@ -2353,6 +2509,7 @@ nodes:
             images: None,
             networks: None,
             networks_omitted: Some("admin only".into()),
+            stopped_users: None,
             volumes: discovery::VOLUMES_KEPT,
             would_refuse: None,
         };
