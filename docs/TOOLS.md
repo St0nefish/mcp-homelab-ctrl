@@ -1420,7 +1420,9 @@ and disagree resolve to the stricter (`propose` over `required` over
   is absent when the tool has no such fields; it applies to every principal.
   An error envelope carries `untrusted` for every tool, with `/message`,
   `/data` and `/holders/*/holder/reason`: its `message` quotes what the node,
-  a command, a forge or a file said. Paths by tool:
+  a command, a forge or a file said. Those of the tool's own paths that the
+  envelope carries (what a failed call read, such as `target` or
+  `stopped_users`) are listed after them. Paths by tool:
   `homelab_which` `/matches/*/project`, `/matches/*/service`,
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
   `/skipped/*/error`, `/notes`, and of its detail `/projects/*/project`,
@@ -1474,7 +1476,9 @@ and disagree resolve to the stricter (`propose` over `required` over
   `homelab_compose` and `homelab_compose_remove` `/stdout`,
   `/containers/*/reported`; `homelab_compose_remove` also
   `/target/project` and `/target/narrowed_to/*`, the names its `target` echoes
-  are the labels the node's containers carry, and, for its preflight,
+  are the labels the node's containers carry, `/stopped_users/needs/*/network`,
+  `/stopped_users/needs/*/containers/*` and `/stopped_users/not_checked/*`, and,
+  for its preflight,
   `/containers/*/name`, `/containers/*/service`, `/containers/*/state`,
   `/images/*`, `/networks/*` and `/would_refuse/message`,
   `/would_refuse/data`; `homelab_file_remove` `/entries/*` (a preflight's
@@ -6558,10 +6562,19 @@ compose files and runs `docker compose`.
   label, and one another project's container is attached to. It leaves out the
   project's own containers and compose one-offs (jobs), which nothing starts
   again. `not_checked` says in words what was not read. It is a report for both
-  callers: it refuses nothing and adds no prompt, a read that fails or takes
-  longer than 10 seconds is in `not_checked`, and the removal goes on. `rm`
-  takes no network, so it reads and carries none of it.
-  - **admin:** every container of the node is looked at. When the call asks for
+  callers: it refuses nothing and adds no prompt, and the removal goes on.
+  `rm` takes no network, so it reads and carries none of it.
+  - **admin:** every container of the node is looked at, for at most 10
+    seconds in all (the first 5 for the lists and the projects' renders). Each
+    read that fails or is late is one entry of `not_checked`, with its cause;
+    what the others found is still in `needs`. When it cannot be read whether
+    docker would keep a network, the network counts, that is said, and only
+    containers that are `created`, `exited` or `dead` are named for it. Every
+    container of the project counts as leaving with it, although `down` leaves
+    the containers of a service behind a profile compose's default does not
+    enable: one of those that is stopped and needs a network `down` takes is
+    not named. An OAuth client restricted through `principals` is an admin
+    here and sees the names. When the call asks for
     approval and there is something to say, the prompt says so on its third line
     and lists it under `Networks it removes (not why it asks):`, cut with a
     note when it is very long. The approval does not cover the list: a held
@@ -6570,7 +6583,9 @@ compose files and runs `docker compose`.
     carries it.
   - **tenant:** nothing beyond its own project's containers is read, `needs` is
     always empty, and `not_checked` says that other projects' stopped
-    containers were not checked, whether or not there are any.
+    containers were not checked, whether or not there are any. When a grant
+    proposes a `down` or `rmi` (§The proposals dashboard), the dashboard does
+    not show the owner this list either: run the preflight as an admin first.
 
 - An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
@@ -6596,7 +6611,8 @@ compose files and runs `docker compose`.
   container needs and per thing not checked (`-o json`: one line `{ "key",
   "node", "project", "stopped_users" }` per project). Over several projects each
   node's containers are read once, and a container the same run removes with its
-  own project is not named. The CLI also
+  own project is not named; `--preflight` repeats the node's reads for each
+  project. The CLI also
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks

@@ -109,6 +109,8 @@ struct Inner {
     node_lost: std::sync::atomic::AtomicBool,
     /// The hosts whose policy does not load: served the recovery set only.
     broken_policy: Mutex<std::collections::HashSet<String>>,
+    /// The containers whose canned detail is held back, and until when.
+    held_detail: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 /// What a registration closure records into, for one connection.
@@ -375,6 +377,15 @@ impl FakeHelper {
         })
     }
 
+    /// Have [`with_stopped_containers`](Self::with_stopped_containers) answer
+    /// for `container` no sooner than `until`.
+    pub fn hold_container_detail(&self, container: &str, until: std::time::Instant) -> &Self {
+        let mut held = self.inner.held_detail.lock().unwrap();
+        held.insert(container.to_string(), until);
+        drop(held);
+        self
+    }
+
     /// Answer `docker.container_detail` for the stopped containers `of`: each
     /// with its networks and whether it is a compose one-off. Any other
     /// container is refused, as an inspect that fails is.
@@ -389,7 +400,12 @@ impl FakeHelper {
                 (name.to_string(), (nets, *oneoff))
             })
             .collect();
+        let held = Arc::clone(&self.inner.held_detail);
         self.on::<DockerContainerDetail, _>(move |p| {
+            let until = held.lock().unwrap().get(p.container.as_str()).copied();
+            if let Some(at) = until {
+                std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+            }
             let Some((nets, oneoff)) = of.get(p.container.as_str()) else {
                 return Err(HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Internal,

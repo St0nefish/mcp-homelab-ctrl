@@ -15087,6 +15087,46 @@ mod tests {
         }
     }
 
+    /// A `down` that fails, in compose or before it, still carries the names
+    /// it read, and they are marked untrusted beside the error's own text.
+    #[tokio::test]
+    async fn a_failed_compose_down_marks_what_it_names_untrusted() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
+        use hlctrl_priv::proto::{ErrorKind, HelperError};
+        for early in [false, true] {
+            let (_d, server, h) = stopped_server();
+            h.on::<ComposeRun, _>(move |_| {
+                if early {
+                    return Err(HelperError::new(ErrorKind::Internal, "broken"));
+                }
+                Ok(ExitResult {
+                    exit_code: 1,
+                    redactions: 0,
+                })
+            });
+            let Json(mut out) = server
+                .homelab_compose_remove(remove_named(ComposeRemoveOperation::Down, "web", &[]))
+                .await;
+            assert!(out.0["error"].is_string(), "{}", out.0);
+            assert_eq!(
+                out.0["stopped_users"]["needs"][0]["containers"],
+                json!(["other-idle"])
+            );
+            assert!(untrusted::mark("homelab_compose_remove", &mut out.0));
+            let marked = out.0["untrusted"].as_array().unwrap();
+            for p in [
+                "/message",
+                "/target/project",
+                "/stopped_users/needs/*/network",
+                "/stopped_users/needs/*/containers/*",
+                "/stopped_users/not_checked/*",
+            ] {
+                assert!(marked.contains(&json!(p)), "{p}: {marked:?}");
+            }
+            assert!(!marked.contains(&json!("/images/*")), "{marked:?}");
+        }
+    }
+
     /// Where the call asks nothing, the report asks nothing either: it is in
     /// the answer, as it is in a preflight's.
     #[tokio::test]

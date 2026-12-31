@@ -1199,11 +1199,12 @@ pub async fn remove_preflight(
     let (networks, networks_omitted, stopped_users) = if operation.removes_networks() {
         // The render failed: the preflight cannot say what would go, and says
         // that instead of guessing at an empty list.
-        let own = if *caller == CallerRole::Admin {
+        let (own, omitted) = if *caller == CallerRole::Admin {
             let report = self_network::project_networks(runner, inv, cfg, node, project).await;
-            network_users::own_networks(report)
+            let own = network_users::own_networks(report.map_err(|e| error_chain(&e)));
+            (own, network_users::NOT_RENDERED)
         } else {
-            Err("admin only")
+            (Err(String::new()), "admin only")
         };
         let needs = network_users::project_needs(
             runner,
@@ -1218,7 +1219,7 @@ pub async fn remove_preflight(
         .await;
         (
             own.as_ref().ok().cloned(),
-            own.err().map(str::to_string),
+            own.is_err().then(|| omitted.to_string()),
             Some(needs),
         )
     } else {
@@ -1485,7 +1486,7 @@ mod tests {
     use hlctrl_priv::proto::HelperError;
     use hlctrl_priv::proto::docker_ops::{
         ComposeNetworks, DockerNetworks, LocateResult, NetworkMember, NetworkRow, NetworkSpec,
-        NetworksReport, ProjectNetwork, ProjectSource,
+        NetworksReport, NetworksResult, ProjectNetwork, ProjectSource,
     };
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::types::RootName;
@@ -3844,17 +3845,52 @@ nodes:
         let h = needs_helper(&others);
         h.on::<ComposeNetworks, _>(move |_| Err(fail()));
         let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
-        assert_eq!(
-            v["not_checked"],
-            serde_json::json!(["the project's networks could not be rendered"])
+        let why = v["not_checked"][0].as_str().unwrap();
+        assert!(
+            why.contains("could not be rendered (") && why.contains("broken"),
+            "{why}"
         );
 
-        // No network list: every own network counts.
-        let h = needs_helper(&others[1..]);
-        h.with_stopped_containers(stopped);
-        h.on::<DockerNetworks, _>(move |_| Err(fail()));
-        let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
-        assert_eq!(v["needs"], named, "{v}");
+        // No network list, a cut one, or a cut member list: the network counts,
+        // that docker may keep it is said, and what is only paused (docker
+        // keeps its network) is not called stopped.
+        let cut = |networks: Vec<NetworkRow>| NetworksResult {
+            networks,
+            truncated: true,
+        };
+        let members_cut = NetworkRow {
+            members_truncated: true,
+            ..live_net("myapp_default", "myapp", &["myapp-web"])
+        };
+        for (live, cause) in [
+            (None, "broken"),
+            (Some(cut(vec![])), "network list is truncated"),
+            (
+                Some(cut(vec![members_cut])),
+                "attached containers is truncated",
+            ),
+        ] {
+            let h = needs_helper(&[
+                ("other-idle", "exited"),
+                ("other-paused", "paused"),
+                ("other-again", "restarting"),
+            ]);
+            h.with_stopped_containers(&[
+                ("other-idle", &["myapp_default"], false),
+                ("other-paused", &["myapp_default"], false),
+                ("other-again", &["myapp_default"], false),
+            ]);
+            h.on::<DockerNetworks, _>(move |_| live.clone().ok_or_else(fail));
+            let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
+            assert_eq!(v["needs"], named, "{v}");
+            assert_eq!(v["not_checked"].as_array().unwrap().len(), 1, "{v}");
+            let why = v["not_checked"][0].as_str().unwrap();
+            assert!(
+                why.starts_with("whether docker would keep network myapp_default could not")
+                    && why.contains(cause),
+                "{why}"
+            );
+        }
     }
 
     /// A tenant is told other projects' containers were not checked: no

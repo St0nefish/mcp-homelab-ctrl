@@ -696,7 +696,9 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
   the global semaphore before the per-node one.
 - **Rendering:**
   - Default (stdout is a tty): interactive ratatui TUI fed by `RunEvent` stream.
-  - `--json`: emit each `RunEvent` as a single NDJSON line (implies `--no-tui`).
+  - `--json`: NDJSON, one object per line (implies `--no-tui`): each `RunEvent`,
+    after the lines a removal says before it runs, which are not events: its
+    `target`, and for `down` and `rmi` one per project with `stopped_users`.
     A `completed` result whose helper call failed before compose ran carries
     `error`: the failure in the MCP error envelope (`{"error": "<code>",
     "message", ...}`, e.g. `unreachable`, `locked` with `holders`, `denied`
