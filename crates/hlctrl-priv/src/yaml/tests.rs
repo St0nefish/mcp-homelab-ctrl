@@ -123,6 +123,7 @@ fn integers_past_64_bits_are_refused_into_a_value() {
         "18446744073709551616",
         "-9223372036854775809",
         "0x10000000000000000",
+        "0b10000000000000000000000000000000000000000000000000000000000000000",
     ] {
         assert!(
             matches!(
@@ -139,6 +140,53 @@ fn integers_past_64_bits_are_refused_into_a_value() {
     let m: BTreeMap<String, String> =
         from_str("a: 18446744073709551616\n", Profile::Config).unwrap();
     assert_eq!(m["a"], "18446744073709551616");
+}
+
+#[test]
+fn an_integer_past_64_bits_that_nobody_reads_is_tolerated() {
+    #[derive(Debug, Deserialize)]
+    struct Flat {
+        n: u32,
+        #[serde(default)]
+        s: Option<String>,
+        #[serde(flatten)]
+        rest: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let read = |t: &str| from_str::<Flat>(t, Profile::Config);
+    let big = "18446744073709551616";
+    let flat = read(&format!(
+        "n: 1\ns: x\nbig: {big}\nneg: -{big}\nl: [{{x: [{big}]}}, 0x1{}, ~, a, 1.5, true]\n",
+        "0".repeat(16)
+    ))
+    .unwrap();
+    assert_eq!((flat.n, flat.s.as_deref()), (1, Some("x")));
+    assert_eq!(flat.rest.len(), 3);
+    // a field that is read still refuses one, and a non-mapping is refused
+    assert!(read(&format!("n: {big}\n")).is_err());
+    assert!(read("[1]\n").is_err());
+    // an untyped field and an enum's payload take one; a `Value` read does not
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Kind {
+        One(Flat),
+        Two { n: u8, x: Value },
+    }
+    let kinds: Vec<Kind> = from_str(
+        &format!("- one: {{n: 1, x: {big}}}\n- two: {{n: 2, x: {big}}}\n"),
+        Profile::DocumentMerged,
+    )
+    .unwrap();
+    assert!(matches!(&kinds[0], Kind::One(f) if f.n == 1));
+    assert!(matches!(
+        &kinds[1],
+        Kind::Two {
+            n: 2,
+            x: Value::Number(_)
+        }
+    ));
+    for t in [format!("a: {big}\n"), format!("a: !foo {big}\n")] {
+        assert!(value(&t).is_err(), "{t}");
+    }
 }
 
 #[test]
@@ -221,6 +269,231 @@ fn a_string_field_takes_a_number_or_boolean_as_its_text_but_not_null() {
         assert!(e.to_string().contains("null"), "{t:?}: {e}");
     }
     assert_eq!(from_str::<Plain>("s: ''\n", Profile::Config).unwrap().s, "");
+}
+
+/// The library reads `1_000` and `0X1F` one way for typed and untyped
+/// targets; the layer keeps them strings for one and numbers for the other.
+#[test]
+fn underscores_and_upper_case_prefixes_are_strings_untyped_and_numbers_typed() {
+    for t in [
+        "1_000", "0x1_0", "0b1_0", "1_000.5", "0X1F", "0O17", "0B11", "-0X1F",
+    ] {
+        assert_eq!(scalar(t), s(t), "{t}");
+        assert_eq!(scalar(&format!("!foo {t}")), s(t), "{t}");
+        for profile in [Profile::Config, Profile::DocumentMerged] {
+            let text = format!("a: {t}\n");
+            assert_eq!(from_str::<Value>(&text, profile).unwrap()["a"], s(t), "{t}");
+        }
+        assert_eq!(out(&format!("a: {t}\n")), format!("a: \"{t}\"\n"));
+    }
+    for (t, want) in [
+        ("0X1F", 31),
+        ("0O17", 15),
+        ("0B11", 3),
+        ("0x1_0", 16),
+        ("'0X1F'", 31),
+    ] {
+        assert_eq!(conf(&format!("n: {t}\n")).unwrap().n, want, "{t}");
+    }
+    // a string beside a number so spelled keeps its text
+    assert_eq!(
+        conf("n: 1_000\ns: 2_000\n").unwrap(),
+        Conf {
+            n: 1000,
+            s: Some("2_000".into()),
+            b: None
+        }
+    );
+    // what still is no number is refused with the ordinary message
+    assert_eq!(
+        conf_err("n: 1_000_000_000_000\n"),
+        "invalid u32 at line 1, column 4"
+    );
+    // as a key, such a spelling is a string and not the integer
+    assert_eq!(
+        v("{0X1F: a, 31: b}"),
+        map(vec![(s("0X1F"), s("a")), (n(31), s("b"))])
+    );
+    assert_eq!(
+        v("{1_000: a, 1000: b}"),
+        map(vec![(s("1_000"), s("a")), (n(1000), s("b"))])
+    );
+}
+
+#[test]
+fn typed_floats() {
+    let f = |t: &str| {
+        from_str::<BTreeMap<String, f64>>(&format!("a: {t}\n"), Profile::Config).map(|m| m["a"])
+    };
+    for (t, want) in [
+        ("1", 1.0),
+        ("1.5", 1.5),
+        ("01.5", 1.5),
+        ("1e3", 1000.0),
+        ("\"2.5\"", 2.5),
+        ("0x10", 16.0),
+        (".inf", f64::INFINITY),
+    ] {
+        assert_eq!(f(t).unwrap(), want, "{t}");
+    }
+    for t in ["01", "0644", "x", "~", "true", "! 1", "!!str 1"] {
+        assert!(f(t).is_err(), "{t}");
+    }
+}
+
+/// A local tag that shares a core tag's name is a local tag: ignored.
+#[test]
+fn a_local_tag_is_not_the_core_tag_of_its_name() {
+    assert_eq!(scalar("!str 1"), n(1));
+    assert_eq!(scalar("!int x"), s("x"));
+    assert_eq!(scalar("!null x"), s("x"));
+    assert_eq!(scalar("!bool"), Value::Null);
+    assert_eq!(scalar("!seq {b: 1}"), map(vec![(s("b"), n(1))]));
+    assert_eq!(conf("n: !str 5\ns: !int x\n").unwrap().n, 5);
+    // on a field name too
+    assert_eq!(conf("!foo n: 5\n").unwrap().n, 5);
+    // the standalone `!` makes a string, and a core tag must fit its text
+    assert_eq!(scalar("! 1"), s("1"));
+    let _ = conf_err("n: ! 5\n");
+    for t in ["!!null x", "!!int x", "!!bool yes", "!!float 01"] {
+        assert!(value(&format!("a: {t}\n")).is_err(), "{t}");
+    }
+}
+
+#[test]
+fn a_tagged_null_is_a_null_to_a_typed_read() {
+    type Map = BTreeMap<String, Option<String>>;
+    let read = |t: &str| {
+        from_str::<Map>(t, Profile::DocumentMerged).unwrap_or_else(|e| panic!("{t:?}: {e}"))
+    };
+    let of = |pairs: &[(&str, Option<&str>)]| -> Map {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect()
+    };
+    for t in [
+        "a: !foo ~\nb: x\n",
+        "a: !reset null\nb: x\n",
+        "a: !reset\nb: x\n",
+        "a: !null NULL\nb: x\n",
+        "a: !!l\nb: x\n",
+        "%TAG !y! tag:y,2000:\n---\na: !y!z ~\nb: x\n",
+        "a: !foo &k ~\nb: x\n",
+        "a: &k !foo ~\nb: x\n",
+        "a: !f\n  &longname ~\nb: x\n",
+        "a: !foo # é\n  # c\n  ~\nb: x\n",
+        "{a: !foo , b: x}\n",
+        "\u{feff}# é\na: !foo ~ # é\nb: x\n",
+    ] {
+        assert_eq!(read(t), of(&[("a", None), ("b", Some("x"))]), "{t:?}");
+    }
+    // in a list, through an alias, and as an empty collection
+    assert_eq!(
+        from_str::<Vec<Option<u8>>>("[!foo , 1, !foo null]", Profile::Config).unwrap(),
+        [None, Some(1), None]
+    );
+    assert_eq!(
+        read("a: !foo &k ~\nb: *k\n"),
+        of(&[("a", None), ("b", None)])
+    );
+    #[derive(Debug, Deserialize)]
+    struct Empty {
+        #[serde(deserialize_with = "null_default")]
+        m: Map,
+    }
+    let e: Empty = from_str("m: !reset\n", Profile::Config).unwrap();
+    assert!(e.m.is_empty());
+    assert_eq!(
+        from_str_opt::<Map>("!foo ~", Profile::Config).unwrap(),
+        None
+    );
+    // a text that does not parse is still refused
+    for t in ["!!x *k\n", "a: !foo ~\nb: [\n", "a: !foo *k\nb: !foo ~\n"] {
+        assert!(from_str::<Value>(t, Profile::Config).is_err(), "{t:?}");
+    }
+    // what is a string stays one, and a value keeps its place in an error
+    assert_eq!(read("a: ! ~\n"), of(&[("a", Some("~"))]));
+    assert_eq!(read("a: !foo '~'\n"), of(&[("a", Some("~"))]));
+    assert_eq!(
+        conf_err("{s: !foo ~, n: é}\n"),
+        "invalid u32 at line 1, column 16"
+    );
+}
+
+#[test]
+fn how_one_number_is_spelled_changes_no_other_scalar() {
+    let wide = "99_999_999_999_999_999_999";
+    let text = format!("a: !!int 1_000\nb: 1_000\nc: 0X1F\nd: {wide}\ne: !!int -0X1_F # é\n");
+    let want = map(vec![
+        (s("a"), n(1000)),
+        (s("b"), s("1_000")),
+        (s("c"), s("0X1F")),
+        (s("d"), s(wide)),
+        (s("e"), Value::Number((-31i64).into())),
+    ]);
+    assert_eq!(v(&text), want);
+    assert_eq!(value_merged(&text).unwrap(), want);
+    assert_eq!(from_str::<Value>(&text, Profile::Config).unwrap(), want);
+    crate::yaml_guard::check_duplicate_keys(&text).unwrap();
+    assert_eq!(
+        v("{!!int 0X1F: a, 0O17: b, x: 1_0}"),
+        map(vec![
+            (n(31), s("a")),
+            (s("0O17"), s("b")),
+            (s("x"), s("1_0"))
+        ])
+    );
+
+    // an untyped field beside a typed number
+    #[derive(Debug, Deserialize)]
+    struct Mixed {
+        n: i64,
+        q: u64,
+        m: BTreeMap<i64, Value>,
+        x: Value,
+    }
+    let m: Mixed = from_str(
+        "n: -0X1_F\nq: '1_000'\nm: {1_0: 1_0, 2_0: 0B11}\nx: [1_000, 0X1F]\n",
+        Profile::Config,
+    )
+    .unwrap();
+    assert_eq!((m.n, m.q), (-31, 1000));
+    assert_eq!(m.m, BTreeMap::from([(10, s("1_0")), (20, s("0B11"))]));
+    assert_eq!(m.x, Value::Sequence(vec![s("1_000"), s("0X1F")]));
+    // an error after one keeps its position
+    assert_eq!(
+        conf_err("{n: 1_0, b: é}\n"),
+        "invalid boolean (true or false expected) at line 1, column 13"
+    );
+}
+
+#[test]
+fn rereading_a_text_for_its_numbers_is_bounded() {
+    let many = |n: usize| "- 1_0\n".repeat(n);
+    let read = |n: usize| from_str::<Vec<u8>>(&many(n), Profile::Config);
+    assert_eq!(read(500).unwrap(), vec![10; 500]);
+    assert!(read(20_000).is_err());
+}
+
+#[test]
+fn a_timestamp_scalar_is_refused_by_every_read() {
+    for t in [
+        "n: 1\ns: !!timestamp 2001-01-01\n",
+        "n: 1\ns: !<tag:yaml.org,2002:timestamp> 2001-01-01\n",
+        "%TAG !y! tag:yaml.org,2002:\n---\nn: 1\ns: !y!timestamp 2001-01-01\n",
+        "n: 1\n!!timestamp s: x\n",
+    ] {
+        assert!(matches!(conf(t), Err(Error::Tag { .. })), "{t:?}");
+        assert!(matches!(value(t), Err(Error::Tag { .. })), "{t:?}");
+        assert!(matches!(value_merged(t), Err(Error::Tag { .. })), "{t:?}");
+        assert!(
+            from_str_opt::<BTreeMap<String, String>>(t, Profile::Generic).is_err(),
+            "{t:?}"
+        );
+    }
+    // the local tag of that name is ignored
+    assert_eq!(scalar("!timestamp 2001-01-01"), s("2001-01-01"));
 }
 
 // ------------------------------------------------------- document shape
@@ -328,6 +601,67 @@ fn duplicate_keys_are_refused_everywhere() {
         .map(|k| k.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(keys, ["z", "a", "m"]);
+}
+
+/// The library takes a key with a local tag and its untagged twin for two
+/// keys; a typed map would keep the last value.
+#[test]
+fn a_tagged_key_repeats_its_untagged_twin() {
+    type Map = BTreeMap<String, u8>;
+    for t in [
+        "{!foo a: 1, a: 2}",
+        "{a: 1, !foo a: 2}",
+        "{!foo a: 1, !bar a: 2}",
+        "{!str a: 1, a: 2}",
+        "{!int 0x1F: 1, 31: 2}",
+        "{!foo true: 1, \"true\": 2}",
+    ] {
+        for profile in [Profile::Config, Profile::Document, Profile::DocumentMerged] {
+            let e = from_str::<Map>(t, profile).unwrap_err().to_string();
+            assert!(e.contains("duplicate mapping key"), "{t:?}: {e}");
+            assert!(from_str_opt::<Map>(t, profile).is_err(), "{t:?}");
+        }
+        assert!(value(t).is_err(), "{t:?}");
+        assert!(value_merged(t).is_err(), "{t:?}");
+    }
+    // nested, below a mapping that is fine
+    assert!(
+        from_str::<BTreeMap<String, Map>>("x: {b: 1}\ny: {!foo a: 1, a: 2}\n", Profile::Config)
+            .is_err()
+    );
+    // a key the standalone `!` makes a string is not the integer
+    assert_eq!(
+        v("{! 1: a, 1: b}"),
+        map(vec![(s("1"), s("a")), (n(1), s("b"))])
+    );
+    assert!(value("{! 1: a, \"1\": b}").is_err());
+    // an integer or null key is not its quoted spelling, tagged or not, and
+    // two merge keys may stand in one mapping
+    let m = from_str::<BTreeMap<String, Option<u8>>>("{!foo a: 1, b: 2, ~: 3}", Profile::Config);
+    assert!(m.is_err(), "a null into a String key");
+    assert_eq!(
+        from_str::<Value>("{!foo 1: a, \"1\": b, ~: c, \"null\": d}", Profile::Config)
+            .unwrap()
+            .as_mapping()
+            .map(Mapping::len),
+        Some(4)
+    );
+    let merged: Map = from_str(
+        "{!foo a: 1, <<: {b: 2}, <<: {c: 3}}",
+        Profile::DocumentMerged,
+    )
+    .unwrap();
+    assert_eq!(merged.len(), 3);
+}
+
+/// The node budget is the layer's own number, not the library's default.
+#[test]
+fn a_document_past_the_node_budget_is_refused() {
+    let list = |items: usize| "- 1\n".repeat(items);
+    // the list itself is a node
+    assert!(value(&list(MAX_NODES - 1)).is_ok());
+    assert!(value(&list(MAX_NODES)).is_err());
+    assert!(from_str::<Value>(&list(CONFIG_MAX_NODES), Profile::Config).is_err());
 }
 
 #[test]
@@ -544,7 +878,7 @@ fn errors_are_one_line_with_a_position_and_do_not_quote_the_value() {
         ("n: x\n", "invalid u32 at line 1, column 4"),
         (
             "n: 1\nzz: 1\n",
-            "unknown field `zz`, expected one of n, s, b at line 2, column 1",
+            "unknown field `zz`, expected one of `n`, `s`, `b` at line 2, column 1",
         ),
         ("s: x\n", "missing field `n` at line 1, column 1"),
         (
@@ -912,7 +1246,7 @@ fn comment_run(count: usize, indent: &str) -> String {
 /// More comment lines than the parser's cap on buffered comments, which is a
 /// default of the library and may change on an upgrade: re-check that this
 /// stays above it.
-const LONG_RUN: usize = 250;
+const LONG_RUN: usize = 2000;
 
 /// Documents holding a long run of comments where the parser looks ahead:
 /// between a key and its block value, before a key, between entries, between
