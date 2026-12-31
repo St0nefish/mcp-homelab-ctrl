@@ -131,7 +131,8 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
-    /// Take a compose project off a node whole: compose down, its networks,
+    /// Take a compose project off a node whole: compose down, its images
+    /// (one a container of another project uses is kept), its networks,
     /// its reverse-proxy networks on traefik, its storage (IRREVERSIBLE: a
     /// ZFS dataset with its sanoid sections and replica, a btrfs subvolume
     /// with its snapshots, or a plain directory tree). Prints the preflight (dependents,
@@ -145,6 +146,14 @@ pub enum LifecycleCmd {
         /// Release every user hold the destroy preflight lists.
         #[arg(long)]
         release_holds: bool,
+        /// Go on although the kernel refuses the node helper to inspect a
+        /// process, which may then hold the storage. The preflight names each.
+        /// On ZFS a dataset one does hold is still refused as busy, but its
+        /// snapshots may already be gone by then; on btrfs the node refuses
+        /// the delete while such a process runs, so
+        /// one still there once the project is down stops the teardown.
+        #[arg(long)]
+        accept_uninspected: bool,
         /// Keep the syncoid replica.
         #[arg(long)]
         keep_replica: bool,
@@ -462,7 +471,9 @@ pub enum LifecycleCmd {
     /// Give a project its own reverse-proxy network (`net-rp-<slug>`) on a
     /// node's traefik, or take one away: the traefik compose file is
     /// edited (declaration and attachment), traefik's service brought up
-    /// (about 2 s without any route), and the network checked or removed.
+    /// (about 2 s without any route), and the network checked, or removed
+    /// (refused while a running container is attached; a stopped one that
+    /// needs it is named and does not stop the removal).
     /// The traefik project and service are server.yaml `standards`'.
     #[command(name = "project-route")]
     Route {
@@ -711,6 +722,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             project,
             node,
             release_holds,
+            accept_uninspected,
             keep_replica,
             preflight,
             yes,
@@ -724,6 +736,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 node: node.clone(),
                 project: project.clone(),
                 release_holds: Vec::new(),
+                accept_uninspected,
                 keep_replica,
             };
             if release_holds {
@@ -1718,7 +1731,7 @@ mod tests {
             assert!(t.lab.st().sanoid.is_empty(), "removed through sanoid.get");
             assert_eq!(
                 t.lab.st().compose.iter().map(|c| c.1).collect::<Vec<_>>(),
-                vec![ComposeVerb::Down, ComposeVerb::Up]
+                vec![ComposeVerb::Rmi, ComposeVerb::Up]
             );
         }
 
@@ -1765,6 +1778,25 @@ mod tests {
                 ])
                 .await;
             assert!(r.unwrap());
+        }
+
+        #[tokio::test]
+        async fn an_uninspected_process_refuses_the_teardown_until_its_flag() {
+            let Some(t) = Run::new() else { return };
+            t.lab.uninspected(4242, "fuse-overlayfs");
+            let base = ["project-teardown", "media", "--node", "box4", "--yes"];
+            let (r, _) = t.run(&base).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("the typed refusal");
+            let env = hlctrl_core::error::envelope(e);
+            assert_eq!(env["rule"], "lifecycle:destroy_blocked");
+            assert_eq!(env["data"]["blockers"][0]["pid"], 4242, "{env}");
+            assert!(t.lab.st().compose.is_empty());
+            let mut with = base.to_vec();
+            with.push("--accept-uninspected");
+            let (r, out) = t.run(&with).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert!(!t.datasets().contains(&"tank/apps/media".to_string()));
         }
 
         #[tokio::test]
@@ -1890,6 +1922,40 @@ mod tests {
                 ])
                 .await;
             assert!(r.unwrap(), "{out:?}");
+        }
+
+        /// `project-route remove` finishes whatever stopped container needs
+        /// the network, naming it in the step and its detail.
+        #[tokio::test]
+        async fn route_remove_names_the_stopped_container_that_needs_the_network() {
+            let Some(t) = Run::new() else { return };
+            t.lab
+                .st()
+                .networks
+                .push(hlctrl_core::lifecycle::lab::network(
+                    "net-rp-books",
+                    "traefik",
+                    true,
+                    &[],
+                ));
+            t.lab.stopped_user("other-idle", "other", "net-rp-books");
+            let remove = [
+                "project-route",
+                "remove",
+                "--node",
+                "box4",
+                "--slug",
+                "books",
+            ];
+            let (r, out) = t.run(&remove).await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "complete", "{j}");
+            let step = j["steps"].as_array().unwrap().last().unwrap();
+            for said in [&step["action"], &step["detail"]["note"]] {
+                assert!(said.as_str().unwrap().contains("other-idle"), "{j}");
+            }
+            assert!(!t.lab.st().networks.iter().any(|n| n.name == "net-rp-books"));
         }
 
         /// `--root` names the projects root a create lands in: the node's
@@ -2090,7 +2156,7 @@ mod tests {
             let Some(t) = Run::on(Filesystem::Btrfs) else {
                 return;
             };
-            t.lab.st().fail_compose.push(ComposeVerb::Down);
+            t.lab.st().fail_compose.push(ComposeVerb::Rmi);
             let (r, out) = t
                 .run(&["project-teardown", "media", "--node", "box4", "--yes"])
                 .await;
@@ -2395,16 +2461,28 @@ mod tests {
         #[tokio::test]
         async fn service_remove_takes_an_orphan_containers() {
             let Some(t) = Run::new() else { return };
-            t.lab
-                .st()
-                .containers
-                .push(hlctrl_core::lifecycle::lab::Ctr {
+            {
+                let mut st = t.lab.st();
+                st.containers.push(hlctrl_core::lifecycle::lab::Ctr {
                     name: "media-old".into(),
                     project: "media".into(),
                     service: "old".into(),
                     running: true,
                     labels: Default::default(),
                 });
+                // What only the orphan used.
+                st.volumes.push(hlctrl_core::lifecycle::lab::LabVolume {
+                    name: "media_old".into(),
+                    project: "media".into(),
+                    users: vec!["media-old".into()],
+                });
+                st.networks.push(hlctrl_core::lifecycle::lab::network(
+                    "media_old",
+                    "media",
+                    false,
+                    &["media-old"],
+                ));
+            }
             let compose =
                 || std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
             let before = compose();
@@ -2422,7 +2500,12 @@ mod tests {
                     .iter()
                     .map(|s| s["id"].as_str().unwrap_or_default().to_string())
                     .collect::<Vec<_>>(),
-                ["orphan_rm:media-old", "verify"]
+                [
+                    "orphan_rm:media-old",
+                    "volume:media_old",
+                    "network:media_old",
+                    "verify"
+                ]
             );
             assert!(
                 pre["steps"][0]["action"]
@@ -2455,6 +2538,8 @@ mod tests {
             assert_eq!(j["post_state"]["ok"], true, "{j}");
             assert!(!t.lab.st().containers.iter().any(|c| c.name == "media-old"));
             assert!(t.lab.st().containers.iter().any(|c| c.name == "media-web"));
+            assert!(t.lab.st().volumes.is_empty());
+            assert!(!t.lab.st().networks.iter().any(|n| n.name == "media_old"));
             assert_eq!(compose(), before, "the file never named it");
             assert_eq!(Lab::landed(t.tmp.path()).len(), landed + 1);
             // Nothing carries the label now: the same call is a not-found.

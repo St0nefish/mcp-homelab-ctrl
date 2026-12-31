@@ -2,17 +2,42 @@
 //!
 //! The node helper never talks to a registry: whether a newer image exists is
 //! asked here, over the OCI distribution API, and compared with the image id
-//! the node's `docker.image_inspect` reports.
+//! and `RepoDigests` the node's `docker.image_inspect` reports. Digests are
+//! only compared; nothing is pinned or run by digest.
 //!
 //! A lookup is `GET /v2/<repository>/manifests/<tag>` with the manifest and
 //! index media types in `Accept`. A `401` answered with a `Bearer` challenge
 //! (`WWW-Authenticate: Bearer realm=…,service=…,scope=…`) fetches a token
 //! from the realm — anonymously, or with the registry's credentials when the
 //! auth file has them — and retries; a `Basic` challenge retries with the
-//! credentials. An index (multi-platform list) is resolved to the entry for
-//! the node image's own os/architecture/variant, and that manifest fetched by
-//! digest. The answer is the manifest's `config.digest`: the image id the
-//! registry's image would have once pulled.
+//! credentials. The digest served for the tag is the response's
+//! `Docker-Content-Digest`, or the sha256 of the body when the header is
+//! missing or malformed. An index (multi-platform list) is resolved to the
+//! entry for the node image's own os/architecture/variant.
+//!
+//! # Comparison
+//!
+//! What the image id is depends on the node's image store: the classic store's
+//! is the image's config digest, the containerd store's is the digest of the
+//! index or manifest that was pulled. With `D` the digest served for the tag,
+//! `P` the platform's manifest digest (`D` for a single manifest), `C` its
+//! config digest, and `R` the digests of the `RepoDigests` entries naming the
+//! same repository, the first rule that applies decides:
+//!
+//! 1. `D` is in `R` or is the local id: no update.
+//! 2. `C` is the local id, or `P` is the local id or in `R`: no update.
+//! 3. The local id is no `RepoDigests` digest (the classic store, or none
+//!    recorded): update.
+//! 4. Otherwise (the containerd store): a tag serving a single manifest is an
+//!    update. For a tag serving an index, the previous one is fetched by the
+//!    local id; an index whose entry for this platform is `P` is no update (it
+//!    changed only for another platform or an attestation), anything else is.
+//!    A local id the registry does not serve (the index was replaced since, or
+//!    the image was built locally) cannot be compared
+//!    ([`RegistryError::PreviousIndexGone`]).
+//!
+//! A platform manifest is fetched by digest only when rules 1 and `P` did not
+//! decide, so a current image costs one manifest request.
 //!
 //! Configuration, from the environment of the controller process:
 //!
@@ -43,6 +68,7 @@ use base64::Engine as _;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 /// The environment variable naming the registry auth file: docker's
 /// `config.json` shape, `{"auths": {"<registry>": {"auth": "<base64 user:password>"}}}`
@@ -57,6 +83,9 @@ pub const INSECURE_ENV: &str = "HL_REGISTRY_INSECURE";
 /// The registry docker names `docker.io`, and the host serving its API.
 const DOCKER_HUB: &str = "docker.io";
 const DOCKER_HUB_API: &str = "registry-1.docker.io";
+
+/// The response header naming the served manifest's digest.
+const CONTENT_DIGEST: &str = "docker-content-digest";
 
 /// Media types a manifest lookup accepts: an index or a single manifest,
 /// OCI or docker schema 2.
@@ -181,6 +210,11 @@ pub enum RegistryError {
     Manifest { url: String, message: String },
     #[error("{image}: the index has no manifest for {platform}")]
     NoPlatform { image: String, platform: String },
+    #[error(
+        "{url}: the registry does not serve the local image's digest (replaced since, or built \
+         locally), so it cannot be compared"
+    )]
+    PreviousIndexGone { url: String },
     #[error("{image}: the lookup took longer than {}s", deadline.as_secs())]
     Deadline { image: String, deadline: Duration },
 }
@@ -197,7 +231,8 @@ pub enum RegistryErrorKind {
     Unreachable,
     /// A request or the whole lookup ran out of time.
     Timeout,
-    /// The registry has no such repository or tag (`404`).
+    /// The registry has no such repository or tag (`404`), or does not serve
+    /// the local image's digest, which the comparison needs.
     NotFound,
     /// The registry is throttling (`429`).
     RateLimited,
@@ -235,6 +270,7 @@ impl RegistryError {
             | Self::TooLarge { .. }
             | Self::Manifest { .. } => K::Protocol,
             Self::NoCredentials { .. } => K::Auth,
+            Self::PreviousIndexGone { .. } => K::NotFound,
             Self::NoPlatform { .. } => K::NoPlatform,
             Self::Deadline { .. } => K::Timeout,
         }
@@ -331,6 +367,46 @@ impl std::fmt::Display for Platform {
         }
         Ok(())
     }
+}
+
+/// The node's local image for a reference, from `docker.image_inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalImage {
+    /// The image id.
+    pub id: String,
+    /// `RepoDigests`: `repository@digest` entries.
+    pub repo_digests: Vec<String>,
+    pub platform: Platform,
+}
+
+impl LocalImage {
+    /// The digests of the `RepoDigests` entries naming `r`'s repository.
+    fn digests_of(&self, r: &Reference) -> HashSet<String> {
+        self.repo_digests
+            .iter()
+            .filter(|e| e.contains('@'))
+            .filter_map(|e| Reference::parse(e))
+            .filter(|e| e.registry == r.registry && e.repository == r.repository)
+            .map(|e| e.reference)
+            .collect()
+    }
+
+    /// Whether the id is the digest of any `RepoDigests` entry: the image is
+    /// identified by what was pulled (the containerd store).
+    fn id_is_a_repo_digest(&self) -> bool {
+        self.repo_digests
+            .iter()
+            .any(|e| e.split_once('@').is_some_and(|(_, d)| d == self.id))
+    }
+}
+
+/// The registry's answer about a local image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// The digest served for the tag.
+    pub digest: String,
+    /// Whether the tag holds a different image for the local image's platform.
+    pub update_available: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -491,7 +567,7 @@ fn build_http(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, Regist
         .map_err(RegistryConfigError::Client)
 }
 
-/// Asks registries for an image's current config digest.
+/// Asks registries whether a tag holds a newer image than the local one.
 pub struct RegistryClient {
     http: reqwest::Client,
     creds: Credentials,
@@ -550,13 +626,13 @@ impl RegistryClient {
         format!("{scheme}://{host}")
     }
 
-    /// The config digest of `image` for `platform` in its registry, within
-    /// the lookup deadline.
-    pub async fn config_digest(
+    /// Compare what the registry serves for `image` with `local` (the module
+    /// docs' rules), within the lookup deadline.
+    pub async fn compare(
         &self,
         image: &str,
-        platform: &Platform,
-    ) -> Result<String, RegistryError> {
+        local: &LocalImage,
+    ) -> Result<Comparison, RegistryError> {
         let r =
             Reference::parse(image).ok_or_else(|| RegistryError::Reference(image.to_string()))?;
         if is_node_local(&r.registry) {
@@ -565,7 +641,7 @@ impl RegistryClient {
                 registry: r.registry,
             });
         }
-        tokio::time::timeout(self.deadline, self.lookup(image, &r, platform))
+        tokio::time::timeout(self.deadline, self.lookup(image, &r, local))
             .await
             .unwrap_or_else(|_| {
                 Err(RegistryError::Deadline {
@@ -579,23 +655,63 @@ impl RegistryClient {
         &self,
         image: &str,
         r: &Reference,
-        platform: &Platform,
-    ) -> Result<String, RegistryError> {
+        local: &LocalImage,
+    ) -> Result<Comparison, RegistryError> {
         let base = self.base(r);
+        let manifest_url =
+            |reference: &str| format!("{base}/v2/{}/manifests/{reference}", r.repository);
         let mut auth = None;
-        let url = format!("{base}/v2/{}/manifests/{}", r.repository, r.reference);
-        let manifest = self.fetch(r, &url, &mut auth).await?;
-        if !is_index(&manifest) {
-            return config_digest_of(&url, &manifest);
+        let url = manifest_url(&r.reference);
+        let served = self.fetch(r, &url, &mut auth).await?;
+        let answer = |update_available| {
+            Ok(Comparison {
+                digest: served.digest.clone(),
+                update_available,
+            })
+        };
+
+        let pulled = local.digests_of(r);
+        let is_local = |d: &str| d == local.id || pulled.contains(d);
+        if is_local(&served.digest) {
+            return answer(false);
         }
-        let digest =
-            pick_platform(&manifest, platform).ok_or_else(|| RegistryError::NoPlatform {
-                image: image.to_string(),
-                platform: platform.to_string(),
+        let index = is_index(&served);
+        let platform_digest = if index {
+            let digest = pick_platform(&served, &local.platform).ok_or_else(|| {
+                RegistryError::NoPlatform {
+                    image: image.to_string(),
+                    platform: local.platform.to_string(),
+                }
             })?;
-        let url = format!("{base}/v2/{}/manifests/{digest}", r.repository);
-        let manifest = self.fetch(r, &url, &mut auth).await?;
-        config_digest_of(&url, &manifest)
+            if is_local(&digest) {
+                return answer(false);
+            }
+            let url = manifest_url(&digest);
+            let manifest = self.fetch(r, &url, &mut auth).await?;
+            if config_digest_of(&url, &manifest)? == local.id {
+                return answer(false);
+            }
+            digest
+        } else {
+            if config_digest_of(&url, &served)? == local.id {
+                return answer(false);
+            }
+            served.digest.clone()
+        };
+        if !index || !local.id_is_a_repo_digest() {
+            return answer(true);
+        }
+        let url = manifest_url(&local.id);
+        let previous = match self.fetch(r, &url, &mut auth).await {
+            Err(RegistryError::Status { status: 404, url }) => {
+                return Err(RegistryError::PreviousIndexGone { url });
+            }
+            other => other?,
+        };
+        answer(
+            !is_index(&previous)
+                || pick_platform(&previous, &local.platform) != Some(platform_digest),
+        )
     }
 
     /// GET a manifest, authorizing on a `401` once; `auth` carries the
@@ -630,8 +746,20 @@ impl RegistryClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(';').next().unwrap_or(v).to_string());
-        let body = read_json_capped(resp, url, MANIFEST_MAX_BYTES).await?;
-        Ok(Manifest { media_type, body })
+        let declared = resp
+            .headers()
+            .get(CONTENT_DIGEST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| is_digest(v))
+            .map(str::to_string);
+        let raw = read_capped(resp, url, MANIFEST_MAX_BYTES).await?;
+        let digest = declared.unwrap_or_else(|| body_digest(&raw));
+        let body = parse_json(&raw, url)?;
+        Ok(Manifest {
+            media_type,
+            digest,
+            body,
+        })
     }
 
     async fn get(
@@ -724,17 +852,54 @@ impl RegistryClient {
     }
 }
 
-/// Read a response body as JSON, holding at most `limit` bytes of it.
+/// Whether `value` is a well-formed `sha256:` or `sha512:` digest.
+fn is_digest(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(algorithm, hex)| {
+        let length = match algorithm {
+            "sha256" => 64,
+            "sha512" => 128,
+            _ => return false,
+        };
+        hex.len() == length && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The `sha256:` digest of a manifest's bytes, as a registry computes it.
+pub(crate) fn body_digest(body: &[u8]) -> String {
+    let hex: String = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// [`read_capped`], parsed as JSON.
+async fn read_json_capped(
+    resp: reqwest::Response,
+    url: &str,
+    limit: usize,
+) -> Result<serde_json::Value, RegistryError> {
+    parse_json(&read_capped(resp, url, limit).await?, url)
+}
+
+fn parse_json(body: &[u8], url: &str) -> Result<serde_json::Value, RegistryError> {
+    serde_json::from_slice(body).map_err(|e| RegistryError::Manifest {
+        url: url.to_string(),
+        message: format!("the response is not JSON: {e}"),
+    })
+}
+
+/// Read a response body, holding at most `limit` bytes of it.
 ///
 /// A declared `Content-Length` over the limit is refused before the body is
 /// read; otherwise the body is read chunk by chunk and refused as soon as the
 /// running total passes the limit, so an endless or oversized body is never
 /// buffered whole.
-async fn read_json_capped(
+async fn read_capped(
     mut resp: reqwest::Response,
     url: &str,
     limit: usize,
-) -> Result<serde_json::Value, RegistryError> {
+) -> Result<Vec<u8>, RegistryError> {
     let too_large = || RegistryError::TooLarge {
         url: url.to_string(),
         limit,
@@ -755,10 +920,7 @@ async fn read_json_capped(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|e| RegistryError::Manifest {
-        url: url.to_string(),
-        message: format!("the response is not JSON: {e}"),
-    })
+    Ok(body)
 }
 
 /// The `key="value"` parameters of a challenge. A quoted value may hold a
@@ -790,6 +952,8 @@ fn challenge_params(s: &str) -> HashMap<String, String> {
 
 struct Manifest {
     media_type: Option<String>,
+    /// The digest the registry serves this manifest under.
+    digest: String,
     body: serde_json::Value,
 }
 
@@ -1200,6 +1364,22 @@ mod tests {
                 s.base
             )),
             "/bigtoken" => json_text("application/json", "t".repeat(TOKEN_MAX_BYTES + 1)),
+            // The digest header: well-formed, malformed, absent.
+            p @ ("/v2/digest/manifests/declared"
+            | "/v2/digest/manifests/malformed"
+            | "/v2/digest/manifests/absent") => {
+                let mut r = json_text(MANIFEST, DIGEST_BODY.to_string());
+                let value = match p.rsplit('/').next().unwrap() {
+                    "declared" => Some(format!("sha256:{}", "a".repeat(64))),
+                    "malformed" => Some("sha256:../../x".to_string()),
+                    _ => None,
+                };
+                if let Some(v) = value {
+                    r.headers_mut()
+                        .insert(CONTENT_DIGEST, HeaderValue::from_str(&v).unwrap());
+                }
+                r
+            }
             // A registry that never answers in time.
             "/v2/slow/manifests/latest" => {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1231,6 +1411,20 @@ mod tests {
         }
     }
 
+    /// A local image on `platform` with the id `id` and no `RepoDigests`.
+    fn local(id: &str, platform: Platform) -> LocalImage {
+        LocalImage {
+            id: id.into(),
+            repo_digests: vec![],
+            platform,
+        }
+    }
+
+    /// A local image matching nothing the stub serves.
+    fn other() -> LocalImage {
+        local("sha256:other", amd64())
+    }
+
     fn host_of(s: &Stub) -> String {
         s.base.trim_start_matches("http://").to_string()
     }
@@ -1251,8 +1445,12 @@ mod tests {
     async fn anonymous_bearer_flow_resolves_an_index_by_platform() {
         let s = stub().await;
         let c = client(&s, Credentials::default());
-        let d = c.config_digest("nginx", &amd64()).await.unwrap();
-        assert_eq!(d, "sha256:cfg-amd64");
+        let got = c
+            .compare("nginx", &local("sha256:cfg-amd64", amd64()))
+            .await
+            .unwrap();
+        assert!(!got.update_available);
+        assert!(is_digest(&got.digest), "{got:?}");
         let seen = s.seen.lock().unwrap().clone();
         let paths: Vec<_> = seen
             .iter()
@@ -1281,16 +1479,25 @@ mod tests {
             arch: "arm".into(),
             variant: Some("v7".into()),
         };
-        assert_eq!(
-            c.config_digest("nginx:latest", &arm7).await.unwrap(),
-            "sha256:cfg-arm7"
-        );
+        let newer = c
+            .compare("nginx:latest", &local("sha256:cfg-arm6", arm7.clone()))
+            .await
+            .unwrap();
+        assert!(newer.update_available);
+        let same = c
+            .compare("nginx:latest", &local("sha256:cfg-arm7", arm7))
+            .await
+            .unwrap();
+        assert!(!same.update_available);
         let s390 = Platform {
             os: "linux".into(),
             arch: "s390x".into(),
             variant: None,
         };
-        let e = c.config_digest("nginx", &s390).await.unwrap_err();
+        let e = c
+            .compare("nginx", &local("sha256:other", s390))
+            .await
+            .unwrap_err();
         assert!(matches!(e, RegistryError::NoPlatform { .. }), "{e:?}");
         assert_eq!(e.kind(), RegistryErrorKind::NoPlatform);
     }
@@ -1303,7 +1510,7 @@ mod tests {
             .by_registry
             .insert("docker.io".into(), ("bob".into(), "pw".into()));
         let c = client(&s, creds);
-        c.config_digest("nginx", &amd64()).await.unwrap();
+        c.compare("nginx", &other()).await.unwrap();
         let seen = s.seen.lock().unwrap().clone();
         assert!(
             seen.iter()
@@ -1335,12 +1542,14 @@ mod tests {
     async fn an_open_registry_answers_a_single_manifest() {
         let s = stub().await;
         let c = client(&s, Credentials::default());
-        assert_eq!(
-            c.config_digest(&format!("{STUB}/app:1.0"), &amd64())
-                .await
-                .unwrap(),
-            "sha256:cfg-app"
-        );
+        let got = c
+            .compare(
+                &format!("{STUB}/app:1.0"),
+                &local("sha256:cfg-app", amd64()),
+            )
+            .await
+            .unwrap();
+        assert!(!got.update_available);
     }
 
     /// Without the registry in the insecure list the lookup is HTTPS, which
@@ -1352,7 +1561,7 @@ mod tests {
             .unwrap()
             .with_endpoint(STUB, &host_of(&s));
         let e = c
-            .config_digest(&format!("{STUB}/app:1.0"), &amd64())
+            .compare(&format!("{STUB}/app:1.0"), &other())
             .await
             .unwrap_err();
         match &e {
@@ -1372,7 +1581,7 @@ mod tests {
             "localhost:5000/app:1.0".to_string(),
             "[::1]:5000/app".to_string(),
         ] {
-            let e = c.config_digest(&image, &amd64()).await.unwrap_err();
+            let e = c.compare(&image, &other()).await.unwrap_err();
             assert!(
                 matches!(e, RegistryError::NodeLocal { .. }),
                 "{image}: {e:?}"
@@ -1388,7 +1597,7 @@ mod tests {
         let image = format!("{STUB}/private/x");
 
         let e = client(&s, Credentials::default())
-            .config_digest(&image, &amd64())
+            .compare(&image, &other())
             .await
             .unwrap_err();
         assert!(matches!(e, RegistryError::NoCredentials { .. }), "{e:?}");
@@ -1398,20 +1607,18 @@ mod tests {
         creds
             .by_registry
             .insert(STUB.into(), ("bob".into(), "pw".into()));
-        assert_eq!(
-            client(&s, creds)
-                .config_digest(&image, &amd64())
-                .await
-                .unwrap(),
-            "sha256:cfg-private"
-        );
+        let got = client(&s, creds)
+            .compare(&image, &local("sha256:cfg-private", amd64()))
+            .await
+            .unwrap();
+        assert!(!got.update_available);
     }
 
     #[tokio::test]
     async fn a_401_without_a_challenge_is_an_auth_failure() {
         let s = stub().await;
         let e = client(&s, Credentials::default())
-            .config_digest(&format!("{STUB}/refused"), &amd64())
+            .compare(&format!("{STUB}/refused"), &other())
             .await
             .unwrap_err();
         assert!(
@@ -1426,7 +1633,7 @@ mod tests {
         let s = stub().await;
         let c = client(&s, Credentials::default());
         let e = c
-            .config_digest(&format!("{STUB}/nope:1"), &amd64())
+            .compare(&format!("{STUB}/nope:1"), &other())
             .await
             .unwrap_err();
         assert!(
@@ -1441,7 +1648,7 @@ mod tests {
         let s = stub().await;
         let c = client(&s, Credentials::default()).with_deadline(Duration::from_millis(200));
         let e = c
-            .config_digest(&format!("{STUB}/slow"), &amd64())
+            .compare(&format!("{STUB}/slow"), &other())
             .await
             .unwrap_err();
         assert!(matches!(e, RegistryError::Deadline { .. }), "{e:?}");
@@ -1454,7 +1661,7 @@ mod tests {
         let c = client(&s, Credentials::default());
         for repo in ["huge", "endless"] {
             let e = c
-                .config_digest(&format!("{STUB}/{repo}"), &amd64())
+                .compare(&format!("{STUB}/{repo}"), &other())
                 .await
                 .unwrap_err();
             assert!(
@@ -1469,12 +1676,64 @@ mod tests {
     async fn an_oversize_token_response_is_refused() {
         let s = stub().await;
         let e = client(&s, Credentials::default())
-            .config_digest(&format!("{STUB}/bigtoken"), &amd64())
+            .compare(&format!("{STUB}/bigtoken"), &other())
             .await
             .unwrap_err();
         assert!(
             matches!(e, RegistryError::TooLarge { limit, .. } if limit == TOKEN_MAX_BYTES),
             "{e:?}"
         );
+    }
+
+    const DIGEST_BODY: &str = r#"{"config": {"digest": "sha256:cfg-digest"}}"#;
+
+    /// The served digest is the header's when well-formed, else the hash of
+    /// the body as received.
+    #[tokio::test]
+    async fn the_served_digest_comes_from_the_header_or_the_body() {
+        let s = stub().await;
+        let c = client(&s, Credentials::default());
+        let hashed = body_digest(DIGEST_BODY.as_bytes());
+        for (tag, want) in [
+            ("declared", format!("sha256:{}", "a".repeat(64))),
+            ("malformed", hashed.clone()),
+            ("absent", hashed),
+        ] {
+            let got = c
+                .compare(&format!("{STUB}/digest:{tag}"), &other())
+                .await
+                .unwrap();
+            assert_eq!(got.digest, want, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_body_digest_is_the_sha256_of_its_bytes() {
+        assert_eq!(
+            body_digest(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// Only the same repository's `RepoDigests` count, however each side
+    /// spells docker.io.
+    #[test]
+    fn repo_digests_are_matched_by_repository() {
+        let image = LocalImage {
+            id: "sha256:a".into(),
+            repo_digests: vec![
+                "nginx@sha256:a".into(),
+                "docker.io/library/nginx@sha256:b".into(),
+                "ghcr.io/library/nginx@sha256:c".into(),
+                "other@sha256:d".into(),
+            ],
+            platform: amd64(),
+        };
+        let r = Reference::parse("docker.io/library/nginx:1").unwrap();
+        assert_eq!(
+            image.digests_of(&r),
+            HashSet::from(["sha256:a".to_string(), "sha256:b".to_string()])
+        );
+        assert!(image.id_is_a_repo_digest());
     }
 }

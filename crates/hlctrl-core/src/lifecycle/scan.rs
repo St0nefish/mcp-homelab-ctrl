@@ -9,7 +9,9 @@
 //!   project's dataset (`sanoid.get`; the ref scan's needles are paths, and
 //!   a section names a dataset);
 //! - `foreign_attachment`: containers of other projects attached to the
-//!   project's networks now (`docker.networks`, `docker.container_labels`);
+//!   project's networks now (`docker.networks`, `docker.container_labels`),
+//!   and those that are not running and need one
+//!   ([`super::network_users`]);
 //! - `external_network_consumer`: other projects whose raw compose files
 //!   join one of its networks as `external` (`compose.config`'s standards
 //!   sources, at most four projects at a time);
@@ -43,7 +45,9 @@ use hlctrl_priv::yaml::Value as Yaml;
 
 use super::Dependent;
 use super::ctx::LifecycleCtx;
+use super::network_users::{Need, stopped_users};
 use crate::error::{HlError, Result};
+use crate::files::validate::RenderCheck;
 
 /// The project a scan is about.
 #[derive(Debug, Clone)]
@@ -161,6 +165,37 @@ pub async fn dependents(ctx: &LifecycleCtx<'_>, s: &Subject<'_>) -> Result<Vec<D
                 }
             }
         }
+        // And who needs one without running, which no member list shows.
+        let own: BTreeSet<String> = owner
+            .iter()
+            .filter(|(_, p)| p.as_str() == s.project.as_str())
+            .map(|(c, _)| c.clone())
+            .collect();
+        let names = s.networks.iter().cloned().collect();
+        let stopped = stopped_users(ctx, s.node, s.project, &names, &own).await?;
+        for n in s.networks {
+            let mut found = |text: String| push("foreign_attachment", n.clone(), None, text, false);
+            // One that is neither running nor stopped (paused, restarting) is
+            // a member too, and said above.
+            let member = |c: &str| {
+                nets.networks
+                    .iter()
+                    .filter(|r| r.name == *n)
+                    .any(|r| r.members.iter().any(|m| m.container == c))
+            };
+            match stopped.of(n) {
+                Need::None => {}
+                Need::By(by) => {
+                    for c in by.into_iter().filter(|c| !member(c)) {
+                        let p = owner.get(&c).map_or("", String::as_str);
+                        found(format!("stopped container {c} (project {})", nonempty(p)));
+                    }
+                }
+                Need::Unknown(why) => found(format!(
+                    "whether a stopped container needs it is not known: {why}"
+                )),
+            }
+        }
     }
 
     // Volumes compose down keeps.
@@ -258,9 +293,6 @@ async fn other_projects(
 ) -> Result<Vec<(String, String, Option<u32>, String)>> {
     let roots =
         crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, s.node).await?;
-    let entry = ctx.entry(s.node)?;
-    let host = entry.ssh_host.clone();
-    let user = ctx.cfg.deploy_user.clone();
     let others: Vec<ProjectName> = roots
         .keys()
         .filter(|p| p.as_str() != s.project.as_str())
@@ -268,26 +300,7 @@ async fn other_projects(
         .collect();
     let nets: BTreeSet<&str> = s.networks.iter().map(String::as_str).collect();
     let dir_prefix = format!("{}/", s.dir);
-    let found = stream::iter(others)
-        .map(|p| {
-            let host = host.clone();
-            let user = user.clone();
-            async move {
-                let check = crate::files::validate::dry_run(
-                    ctx.runner.as_ref(),
-                    &host,
-                    &user,
-                    &p,
-                    Role::Admin,
-                    None,
-                )
-                .await;
-                (p, check)
-            }
-        })
-        .buffer_unordered(RENDER_PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
+    let found = render_projects(ctx, s.node, others).await?;
     let mut out = Vec::new();
     for (p, check) in found {
         // A project that does not render is not this scan's to judge.
@@ -344,6 +357,38 @@ async fn other_projects(
     }
     out.sort();
     Ok(out)
+}
+
+/// The admin's render of each of `projects` on `node` as it stands, at most
+/// [`RENDER_PARALLEL`] at once, in no particular order. One that does not
+/// render is its error.
+///
+/// # Errors
+///
+/// `unknown_node`.
+pub(super) async fn render_projects(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    projects: Vec<ProjectName>,
+) -> Result<Vec<(ProjectName, Result<RenderCheck>)>> {
+    let host = &ctx.entry(node)?.ssh_host;
+    let user = &ctx.cfg.deploy_user;
+    Ok(stream::iter(projects)
+        .map(|p| async move {
+            let check = crate::files::validate::dry_run(
+                ctx.runner.as_ref(),
+                host,
+                user,
+                &p,
+                Role::Admin,
+                None,
+            )
+            .await;
+            (p, check)
+        })
+        .buffer_unordered(RENDER_PARALLEL)
+        .collect::<Vec<_>>()
+        .await)
 }
 
 /// The byte offsets in `text` where `path` occurs as a whole path: not
@@ -437,34 +482,12 @@ pub async fn external_consumers(
 ) -> Result<Vec<(ProjectName, String, Option<u32>)>> {
     let roots =
         crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, node).await?;
-    let entry = ctx.entry(node)?;
-    let host = entry.ssh_host.clone();
-    let user = ctx.cfg.deploy_user.clone();
     let others: Vec<ProjectName> = roots
         .keys()
         .filter_map(|p| ProjectName::parse(p).ok())
         .filter(|p| !exclude.contains(p))
         .collect();
-    let found = stream::iter(others)
-        .map(|p| {
-            let host = host.clone();
-            let user = user.clone();
-            async move {
-                let check = crate::files::validate::dry_run(
-                    ctx.runner.as_ref(),
-                    &host,
-                    &user,
-                    &p,
-                    Role::Admin,
-                    None,
-                )
-                .await;
-                (p, check)
-            }
-        })
-        .buffer_unordered(RENDER_PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
+    let found = render_projects(ctx, node, others).await?;
     let mut out = Vec::new();
     for (p, check) in found {
         let Some(src) = check.ok().and_then(|c| c.standards) else {
@@ -660,7 +683,7 @@ mod scan_tests {
     use hlctrl_priv::baseline::item::Item;
     use hlctrl_priv::policy::schema::FsSection;
     use hlctrl_priv::proto::docker_ops::{
-        ComposeDiscover, ConfigReport, DiscoverResult, DiscoveredProject, ItemStatus,
+        ComposeDiscover, ConfigReport, DiscoverResult, DiscoveredProject, DockerPs, ItemStatus,
         NetworkMember, NetworkRow, ProjectSource, RenderItem, StandardsFile, StandardsSources,
     };
     use hlctrl_priv::proto::host_ops::{Managed, RefMatch, RefScanResult};
@@ -734,6 +757,7 @@ mod scan_tests {
             ("foo-app-1".into(), label("foo")),
             ("bar-app-1".into(), label("bar")),
         ]);
+        h.on::<DockerPs, _>(|_| Ok(Vec::new()));
         h.with_volumes(&[("foo", "foo_db")]);
         h.on::<ComposeDiscover, _>(|_| {
             let proj = |n: &str| DiscoveredProject {

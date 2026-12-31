@@ -859,7 +859,10 @@ name, judged here.
   and naming the project removes the whole project's. An explicit `services` list
   wins over that. `down` and `rmi` are per project: they stop and
   remove the project's containers (and, for `rmi`, its images), whatever the name you
-  gave matched. Every answer carries `target` — the project, how your name matched
+  gave matched. `rmi` covers services behind `profiles:` too; `down` leaves the
+  containers of one that compose's default does not enable. Neither checks stopped
+  containers of other projects: one that needs a network the project owns cannot start
+  once it is gone. Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
   never a guess. A service the compose file no longer defines (an orphan container that
   still carries its labels) is `not_found`: `homelab_service_remove` removes the
@@ -1411,7 +1414,11 @@ than by hand: each is one call that plans every step first and then runs them in
   which stays until its container is removed and then shows as an orphan in
   `homelab_docker_volumes`). Every `.env` key stays when another service reads `.env`
   whole (`env_file: .env`), and a `COMPOSE_*` or `DOCKER_*` key always stays (compose
-  reads it). `remove_data` defaults to `true`; `false` keeps its bound data directories
+  reads it). A network a stopped container still needs stays too, in `kept` with the
+  container named, since that container could not start without it (a job or another
+  one-off does not count). For an **admin** every
+  container of the node is checked; for a **tenant** its own project's, and `warnings`
+  says the others were not. `remove_data` defaults to `true`; `false` keeps its bound data directories
   and files, datasets and volumes. A volume, a child
   dataset and a subvolume have no undo, and nor does anything on a directory node. The
   project's only service is refused (`lifecycle:last_service`: use
@@ -1423,13 +1430,24 @@ than by hand: each is one call that plans every step first and then runs them in
   the admin is asked as for any removal, a grant does it inside a project its grant
   covers. The plan is one step per container (a running one is stopped first), and
   `docker rm` runs **without `-v`**, so the containers' anonymous volumes are left: they
-  show as orphans in `homelab_docker_volumes`. Nothing else is traced — no definition
-  remains to say what the service used — so no data, volume, network, env key or file is
-  touched and `remove_data` has no effect. Job containers of that label are left for the
-  job tools and listed in `warnings`.
+  show as orphans in `homelab_docker_volumes`. No file is edited, so the compose file may
+  use anchors or anything else. For the **admin** the named volumes and networks only the
+  orphan used go too: labelled with the project, used by no other container (stopped ones
+  included) and declared by no compose or included file, of this project or of any other
+  the helper lists. `remove_data` decides the volumes
+  (a removed volume has no undo); what cannot be shown to be the orphan's alone stays, in
+  `kept` or `left_for_you`. A **tenant** removes the containers only and finds the volumes
+  and networks in `left_for_you`. No definition remains to say what else the service used,
+  so no bind, dataset, env key or file is touched. Job containers of that label are left
+  for the job tools and listed in `warnings`.
 - **`homelab_project_route`** (`action` `add` or `remove`) adds or removes the
   `net-rp-<slug>` network (slug `[a-z0-9][a-z0-9-]*`, at most 16 characters) on the node's
-  traefik project. Join the network from the project's own compose file.
+  traefik project. Join the network from the project's own compose file. A `remove` stops
+  at the network (`conflict`, reason `in_use`) while a running container is attached to
+  it: remove the container it names, then make the call again. A stopped container that
+  needs the network does not stop it: the approval and the step's `detail.note` name it,
+  and it cannot start until it is taken off the network. The tool is
+  the **admin's** only.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
   host units and scripts, sanoid sections, other projects on its networks, and the lines
   of compose and `.env` files that name the project's directory. Those the tool does not
@@ -1440,7 +1458,11 @@ than by hand: each is one call that plans every step first and then runs them in
   are never rewritten: they stay in `left_for_you` with the replacement to make. Another
   project whose file changed needs its own `up` to use the new path.
 - **A teardown removes every reverse-proxy network the project owns** (each `net-rp-*`
-  no other project joins), in one traefik edit.
+  no other project joins), in one traefik edit. A stopped container of another
+  project that needs one of the networks does not stop it: the approval and the steps'
+  `detail.note` name it, and it cannot start until it is taken off the network.
+- **A teardown removes the images of the project's services** (admin; a tenant never tears
+  a project down). One that a container of another project uses, running or stopped, is kept.
 - **A teardown forgets the project's compose baseline** (admin: the last step,
   `baseline`, deletes the node's record of what the owner set up for it, and the copy in
   the state repo is removed too, `history` in the reply). A failure there does not fail
@@ -1561,7 +1583,8 @@ for a `network_mode: service:` chain that names no service or loops.
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, copy-in, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. A tenant's refusal also carries `data.allowance` (see below); its findings carry no `lift`, as no grant field lifts a standards finding. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
-| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
+| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`; a btrfs teardown can also stop with it at its `destroy` step, where nothing of the storage was removed but the steps before it stand), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Otherwise nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
+| blocker, or `denied` rule, `uninspected_process` (dataset destroy, project teardown) | The kernel refused the node to look into the process the blocker names, so it may hold the storage. | Stop the process, or pass `accept_uninspected: true` to the destroy or teardown. On ZFS a dataset it does hold is still refused as busy, with snapshots possibly gone; on btrfs the node refuses the delete until the process is gone. | `accept_uninspected` is refused (`denied`, rule `admin_only`): ask the owner. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |

@@ -157,7 +157,7 @@ pub async fn run_tui(
 
         match app_event {
             event::AppEvent::Docker(ev) => {
-                app.handle_run_event(ev);
+                app.handle_run_event(*ev);
             }
             event::AppEvent::Key(key) => {
                 if event::handle_key(&mut app, key) {

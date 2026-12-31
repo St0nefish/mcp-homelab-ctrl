@@ -864,9 +864,9 @@ pub fn stream_options(timeout: std::time::Duration) -> crate::exec::RunOptions {
     }
 }
 
-/// `compose … config --services`: the services enabled without a
-/// `--profile` (compose's own default, `COMPOSE_PROFILES` included). It
-/// resolves no `env_file`, so it answers for a project whose full render
+/// `compose … [--profile <p>…] config --services`: the services enabled with
+/// `profiles`, or with none by compose's own default (`COMPOSE_PROFILES`
+/// included). It resolves no `env_file`, so it answers for a project whose full render
 /// fails on one.
 ///
 /// # Errors
@@ -875,9 +875,11 @@ pub fn stream_options(timeout: std::time::Duration) -> crate::exec::RunOptions {
 pub fn services(
     rt: &Runtime,
     o: &Opened<'_>,
+    profiles: &[ProfileName],
 ) -> Result<Result<BTreeSet<String>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--services"]);
+    let c = with_profiles(compose_cmd(program, o, &Files::Real, false)?, profiles)?
+        .lits(&["config", "--services"]);
     let out = docker::capture(&c)?;
     if !out.status().success() {
         return Ok(Err(redacted_stderr(&out)));

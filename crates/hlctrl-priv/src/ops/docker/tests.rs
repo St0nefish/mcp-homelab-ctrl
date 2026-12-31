@@ -28,6 +28,7 @@ use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
 use crate::proto::docker_ops::LogsResult;
+use crate::proto::docker_ops::RMI_WITHOUT_PROFILES;
 use crate::proto::error::ErrorKind;
 use crate::proto::error::HelperError;
 use crate::proto::frame::limits;
@@ -154,9 +155,11 @@ compose)
     s=; prev=; for a in "$@"; do if [ "$prev" = "--hash" ]; then s=$a; fi; prev=$a; done
     if [ "$s" = "*" ]; then cat "$T/fx/hashes_all.out" 2>/dev/null; else grep "^$s " "$T/fx/hashes.out"; true; fi ;;
   *" config --profiles"*)
+    if [ -e "$T/fx/profiles.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
     if [ -e "$T/fx/profiles.sleep" ]; then sleep "$(cat "$T/fx/profiles.sleep")"; fi
     if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*)
+    case "$*" in *' --profile '*) if [ -e "$T/fx/services_profiles.fail" ]; then echo 'container name "x" is already in use' >&2; exit 15; fi ;; esac
     if [ -e "$T/fx/services.out" ]; then cat "$T/fx/services.out"; else cut -d" " -f1 "$T/fx/hashes.out"; fi ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
   *" run --rm "*)
@@ -3842,6 +3845,119 @@ fn a_named_service_behind_a_profile_runs_with_its_profile() {
         .collect();
     assert_eq!(renders.len(), 1, "{renders:?}");
     assert_eq!(profile_args(&fx.last()), strs(&["debug", "tools"]));
+}
+
+/// `rmi` enables every profile the project declares, for both callers, so a
+/// profiled service's containers and images go too; `down` enables none. When
+/// compose cannot list the profiles, or refuses the project with all of them
+/// on, `rmi` runs with none.
+#[test]
+fn rmi_enables_every_profile_and_down_none() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.out"), "debug\ntools\n").unwrap();
+    let last_of = |verb: &str, role: &serde_json::Value| {
+        let res = fx.call_as("compose.run", json!({"project": "web", "verb": verb}), role);
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        fx.last().argv
+    };
+    let with = |tail: &[&str]| {
+        let mut want = compose_prefix(&["compose.yml"]);
+        want.extend(strs(tail));
+        want
+    };
+    let bare = with(&["down", "--rmi", "all"]);
+    for role in [admin(), web_tenant()] {
+        assert_eq!(
+            last_of("rmi", &role),
+            with(&[
+                "--profile",
+                "debug",
+                "--profile",
+                "tools",
+                "down",
+                "--rmi",
+                "all"
+            ])
+        );
+        assert_eq!(last_of("down", &role), with(&["down"]));
+    }
+    // The run says when it fell back, in fixed words only.
+    let said = |verb: &str| {
+        let params = json!({"project": "web", "verb": verb, "role": admin()});
+        let (out, err, res) = fx.call_in("compose.run", params, None);
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (text(&out), text(&err))
+    };
+    let clean = said("rmi");
+    assert!(!clean.1.contains(RMI_WITHOUT_PROFILES), "{clean:?}");
+    for broken in ["fx/services_profiles.fail", "fx/profiles.fail"] {
+        std::fs::write(fx.path(broken), "").unwrap();
+        assert_eq!(last_of("rmi", &admin()), bare, "{broken}");
+        let want = format!("{RMI_WITHOUT_PROFILES}\n{}", clean.1);
+        assert_eq!(said("rmi"), (clean.0.clone(), want), "{broken}");
+        assert!(!said("down").1.contains(RMI_WITHOUT_PROFILES));
+    }
+}
+
+/// What `rmi` with every profile on rests on: a profiled service is judged
+/// by the pre-check (a tenant's foreign `env_file` is refused before compose
+/// runs at all), and compose's output is scrubbed of the values of the
+/// project's `secrets/`.
+#[test]
+fn rmi_judges_and_scrubs_a_profiled_service() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.out"), "debug\n").unwrap();
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::set_permissions(
+        fx.path("apps/web/secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/secrets/dbg.env"), "PW=hunter22secret\n").unwrap();
+    std::fs::set_permissions(
+        fx.path("apps/web/secrets/dbg.env"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(fx.path("fx/run.out"), "pw hunter22secret\n").unwrap();
+    let compose = |env_file: &str| {
+        std::fs::write(
+            fx.path("apps/web/compose.yml"),
+            format!(
+                "services:\n  web:\n    image: nginx\n  dbg:\n    image: x\n    \
+                 profiles: [debug]\n    env_file: {env_file}\n"
+            ),
+        )
+        .unwrap();
+    };
+    compose("secrets/dbg.env");
+    for role in [admin(), web_tenant()] {
+        let mut params = json!({"project": "web", "verb": "rmi"});
+        params["role"] = role.clone();
+        let (out, err, res) = fx.call_in("compose.run", params, None);
+        assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+        for s in [&out, &err] {
+            let s = String::from_utf8_lossy(s);
+            assert!(s.contains("pw ") && !s.contains("hunter22secret"), "{s}");
+        }
+    }
+    compose("/etc/passwd");
+    fx.clear_log();
+    let res = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "rmi"}),
+        &web_tenant(),
+    );
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    assert_eq!(res["error"]["data"]["violations"][0]["service"], "dbg");
+    assert!(fx.runs().iter().all(|r| r.argv[0] != "compose"));
 }
 
 /// `--profile` replaces compose's default (`COMPOSE_PROFILES`), so a run

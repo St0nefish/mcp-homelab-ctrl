@@ -56,6 +56,7 @@ use serde_json::{Value, json};
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
+use super::network_users::{Need, UNCHECKED_FOR_TENANT, stopped_users};
 use super::scaffold::{Layout, MountSource, NET_INTERNET, ScaffoldService, VolumeEntry};
 use super::storage::Storage;
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, RemovalItem, Run, StepEnd};
@@ -390,6 +391,18 @@ pub async fn load_project(
     node: &str,
     project: &str,
 ) -> Result<ProjectCompose> {
+    read_project(ctx, node, project, true).await
+}
+
+/// [`load_project`], with the edit parse only when `edit` is set: without it
+/// nothing is refused for its syntax and `parsed` is null. For a call that
+/// may rewrite no file.
+async fn read_project(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &str,
+    edit: bool,
+) -> Result<ProjectCompose> {
     let project = ProjectName::parse(project).map_err(|e| invalid(e.to_string()))?;
     let resolved = resolve_file(
         ctx.runner.as_ref(),
@@ -418,7 +431,11 @@ pub async fn load_project(
     let text = crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved)
         .await?
         .content;
-    let parsed = parse_for_edit(&resolved.path, &text)?;
+    let parsed = if edit {
+        parse_for_edit(&resolved.path, &text)?
+    } else {
+        Yaml::Null
+    };
     let entry = ctx.entry(node)?;
     let check = crate::files::validate::dry_run(
         ctx.runner.as_ref(),
@@ -2689,7 +2706,7 @@ pub struct ServiceRemovePlan {
     /// The containers of an orphan-only removal: a service the render no
     /// longer defines, whose containers still carry its labels. Empty for a
     /// service the render defines; one step per container, and nothing else
-    /// is traced.
+    /// but `volumes` and `networks` is removed.
     pub orphans: Vec<OrphanRemoval>,
     pub removed: Vec<RemovalItem>,
     pub kept: Vec<RemovalItem>,
@@ -2908,7 +2925,7 @@ fn holds_nothing(y: &Yaml) -> bool {
 
 /// The path an `include` item names (a plain path, or `path:` holding
 /// one), absolute against the including file's directory.
-fn include_path(including: &str, item: &Yaml) -> Option<String> {
+pub(super) fn include_path(including: &str, item: &Yaml) -> Option<String> {
     let raw = match item {
         Yaml::String(s) => s.clone(),
         Yaml::Mapping(m) => m.get("path")?.as_str()?.to_string(),
@@ -2996,12 +3013,14 @@ pub async fn plan_remove(
     }
     let service = ServiceName::parse(&req.service).map_err(|e| invalid(e.to_string()))?;
     let s = service.as_str().to_string();
-    let p = load_project(ctx, &req.node, &req.project).await?;
+    let mut p = read_project(ctx, &req.node, &req.project, false).await?;
     let node = p.node.clone();
     let services = p.rendered.services();
     if !services.contains_key(&s) {
         return plan_orphans(ctx, req, p, service).await;
     }
+    // Only now is a file about to be rewritten.
+    p.parsed = parse_for_edit(&p.resolved.path, &p.text)?;
     if services.len() == 1 {
         return Err(refusal(
             "last_service",
@@ -3087,11 +3106,22 @@ pub async fn plan_remove(
     } else {
         Vec::new()
     };
-    for n in &refs.networks {
-        let docker = n
-            .detail
+    let docker_name = |n: &Reference| {
+        n.detail
             .clone()
-            .unwrap_or_else(|| format!("{}_{}", p.project, n.name));
+            .unwrap_or_else(|| format!("{}_{}", p.project, n.name))
+    };
+    // The live rows list running members only.
+    let candidates: BTreeSet<String> = refs
+        .networks
+        .iter()
+        .filter(|n| n.exclusive() && !n.external)
+        .map(docker_name)
+        .filter(|d| live_nets.iter().any(|r| r.name == *d))
+        .collect();
+    let stopped = stopped_users(ctx, &node, &p.project, &candidates, &own).await?;
+    for n in &refs.networks {
+        let docker = docker_name(n);
         if !n.exclusive() {
             kept.push(
                 RemovalItem::new("network", &n.name)
@@ -3133,6 +3163,29 @@ pub async fn plan_remove(
                         .why("docker labels it with another project"),
                 );
                 continue;
+            }
+            match stopped.of(&docker) {
+                Need::None => {}
+                Need::By(by) => {
+                    kept.push(
+                        RemovalItem::new("network", &n.name)
+                            .detail(docker)
+                            .why(format!("stopped container {} needs it", joined(&by))),
+                    );
+                    continue;
+                }
+                Need::Unknown(why) => {
+                    left.push(LeftItem::new(
+                        "network",
+                        &node,
+                        format!("network {docker}, which only {s} joined"),
+                        &format!("whether a stopped container needs it is not known: {why}"),
+                    ));
+                    continue;
+                }
+            }
+            if tenant {
+                warnings.push(format!("network {docker}: {UNCHECKED_FOR_TENANT}"));
             }
         }
         if declared("networks", &n.name) {
@@ -3447,7 +3500,8 @@ pub async fn plan_remove(
                         }
                         StorageRemoval::Subvolume { .. } => {
                             let binding =
-                                super::storage::btrfs_blockers(ctx, &node, &c.abs, &own).await?;
+                                super::storage::btrfs_blockers(ctx, &node, &c.abs, &own, false)
+                                    .await?;
                             if !binding.is_empty() {
                                 return Err(super::teardown::blocked(
                                     &c.abs,
@@ -3846,16 +3900,10 @@ pub async fn plan_remove(
         ));
     }
     for v in &volumes {
-        steps.push(PlannedStep::new(
-            &format!("volume:{v}"),
-            format!("remove docker volume {v} (IRREVERSIBLE, no undo: no snapshot holds a volume)"),
-        ));
+        steps.push(volume_step(v));
     }
     for n in &networks {
-        steps.push(PlannedStep::new(
-            &format!("network:{n}"),
-            format!("remove network {n}"),
-        ));
+        steps.push(network_step(n));
     }
     for st in &stores {
         match st {
@@ -3978,6 +4026,17 @@ pub async fn plan_remove(
     })
 }
 
+fn volume_step(v: &str) -> PlannedStep {
+    PlannedStep::new(
+        &format!("volume:{v}"),
+        format!("remove docker volume {v} (IRREVERSIBLE, no undo: no snapshot holds a volume)"),
+    )
+}
+
+fn network_step(n: &str) -> PlannedStep {
+    PlannedStep::new(&format!("network:{n}"), format!("remove network {n}"))
+}
+
 /// The refusal of a plan that is not the one the caller's digest named.
 fn plan_changed(service: &str, project: &str, want: &str, digest: &str) -> HlError {
     let mut data = crate::error::ErrorData::new();
@@ -4040,11 +4099,12 @@ async fn labelled_containers(
 }
 
 /// Plan the removal of a service the project's render no longer defines:
-/// the containers that still carry its labels, and nothing else.
+/// the containers that still carry its labels, and the volumes and networks
+/// only they used ([`super::orphan::resources`]; `remove_data` decides the
+/// volumes). It rewrites no file, so the compose file's syntax is no bar.
 ///
-/// No definition remains to trace from, so no data, volume, network, env key
-/// or file is classified: `remove_data` has no effect, and what the old
-/// service used is left in place and said so. Job containers (compose
+/// No definition remains to trace from, so no bind, dataset, env key or file
+/// is classified, and said so. Job containers (compose
 /// one-offs of the same service label) are left out of the plan and listed
 /// in `warnings`: the job tools remove those. The last-service rule and the
 /// dependents check do not apply: an orphan is not one of the project's
@@ -4117,12 +4177,20 @@ async fn plan_orphans(
             stop: running,
         });
     }
+    let found = super::orphan::resources(ctx, &p, req.remove_data, &orphans).await?;
+    for v in &found.volumes {
+        steps.push(volume_step(v));
+    }
+    for n in &found.networks {
+        steps.push(network_step(n));
+    }
     steps.push(PlannedStep::new(
         "verify",
         format!("check no container of {project} carries the service label {s} any more"),
     ));
+    removed.extend(found.removed);
 
-    let left = vec![
+    let mut left = vec![
         LeftItem::new(
             "anonymous_volume",
             &node,
@@ -4134,13 +4202,14 @@ async fn plan_orphans(
             "data",
             &node,
             "the data the service used",
-            "data is not traced: no service definition remains to say what it used, so no \
-             bind, dataset, volume, network, env key or file is removed",
+            "no service definition remains to say what it used, so no bind, dataset, env key \
+             or file is removed",
         ),
     ];
+    left.extend(found.left);
     let mut warnings = vec![format!(
-        "remove_data has no effect on {s}: the project's compose files no longer define it, so \
-         there is nothing to trace its data from and only its containers are removed"
+        "the project's compose files no longer define {s}: remove_data decides only its docker \
+         volumes, and no bind or dataset it used is traced"
     )];
     if !jobs.is_empty() {
         let names: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
@@ -4183,15 +4252,15 @@ async fn plan_orphans(
         project: p,
         service,
         paths: Vec::new(),
-        volumes: Vec::new(),
-        networks: Vec::new(),
+        volumes: found.volumes,
+        networks: found.networks,
         stores: Vec::new(),
         writes: Vec::new(),
         deletes: Vec::new(),
         env: None,
         orphans: plan_orphans,
         removed,
-        kept: Vec::new(),
+        kept: found.kept,
         left,
         steps,
         warnings,
@@ -4381,19 +4450,10 @@ pub async fn run_remove(ctx: &LifecycleCtx<'_>, plan: ServiceRemovePlan) -> Resu
     run.finish()
 }
 
-/// The steps of a service the render defines: its containers, its data and
-/// what docker holds, the compose files, then `.env`.
-async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
+/// The volumes, then the networks, the plan names.
+async fn remove_docker_objects(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
     let p = &plan.project;
     let node = p.node.as_str();
-    run.step("stop", remove_verb(ctx, plan, ComposeVerb::Stop))
-        .await;
-    run.step("rm", remove_verb(ctx, plan, ComposeVerb::Rm))
-        .await;
-    for x in &plan.paths {
-        run.step(&format!("path:{}", x.rel), remove_path(ctx, plan, x))
-            .await;
-    }
     for v in &plan.volumes {
         run.step(&format!("volume:{v}"), async {
             let name = hlctrl_priv::proto::role::VolumeName::parse(v)
@@ -4415,10 +4475,26 @@ async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Service
     for n in &plan.networks {
         run.step(
             &format!("network:{n}"),
-            super::route::remove_network(ctx, node, n, Some(&p.project)),
+            super::route::remove_network(ctx, node, n, &p.project),
         )
         .await;
     }
+}
+
+/// The steps of a service the render defines: its containers, its data and
+/// what docker holds, the compose files, then `.env`.
+async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
+    let p = &plan.project;
+    let node = p.node.as_str();
+    run.step("stop", remove_verb(ctx, plan, ComposeVerb::Stop))
+        .await;
+    run.step("rm", remove_verb(ctx, plan, ComposeVerb::Rm))
+        .await;
+    for x in &plan.paths {
+        run.step(&format!("path:{}", x.rel), remove_path(ctx, plan, x))
+            .await;
+    }
+    remove_docker_objects(run, ctx, plan).await;
     for st in &plan.stores {
         match st {
             StorageRemoval::Dataset { dataset, .. } => {
@@ -4505,7 +4581,7 @@ async fn run_service_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &Service
 }
 
 /// The steps of an orphan-only removal: one per container, in the plan's
-/// order. A container the node no longer has is skipped, so a re-run of a
+/// order, then its volumes and networks. A container the node no longer has is skipped, so a re-run of a
 /// partial removal finishes it and a run whose containers all went away is
 /// complete, not an error.
 async fn run_orphan_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) {
@@ -4516,6 +4592,7 @@ async fn run_orphan_steps(run: &mut Run, ctx: &LifecycleCtx<'_>, plan: &ServiceR
         )
         .await;
     }
+    remove_docker_objects(run, ctx, plan).await;
 }
 
 /// Remove one orphan container through the node's helper. The helper
@@ -4640,6 +4717,23 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
             }
         }
     }
+    residual.extend(residual_docker_objects(ctx, plan).await?);
+    Ok(json!({
+        "service": s,
+        "service_exists": false,
+        "containers": containers,
+        "residual": residual,
+        "ok": residual.is_empty(),
+    }))
+}
+
+/// The planned volumes and networks the node still has.
+async fn residual_docker_objects(
+    ctx: &LifecycleCtx<'_>,
+    plan: &ServiceRemovePlan,
+) -> Result<Vec<String>> {
+    let client = ctx.client(&plan.project.node)?;
+    let mut residual = Vec::new();
     if !plan.volumes.is_empty() {
         let live = client.docker_volume_ls(false, &Role::Admin).await?.volumes;
         residual.extend(
@@ -4658,18 +4752,12 @@ async fn removal_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) ->
                 .cloned(),
         );
     }
-    Ok(json!({
-        "service": s,
-        "service_exists": false,
-        "containers": containers,
-        "residual": residual,
-        "ok": residual.is_empty(),
-    }))
+    Ok(residual)
 }
 
 /// The project after an orphan-only removal: no container of it carries the
 /// service label any more, except the job containers the plan left to the
-/// job tools. Nothing else was planned, so nothing else is read back.
+/// job tools, and which planned volumes and networks are still there.
 ///
 /// # Errors
 ///
@@ -4688,13 +4776,14 @@ async fn orphan_post_state(ctx: &LifecycleCtx<'_>, plan: &ServiceRemovePlan) -> 
         )));
     }
     let jobs: Vec<String> = jobs.iter().map(|c| c.name.clone()).collect();
+    let residual = residual_docker_objects(ctx, plan).await?;
     Ok(json!({
         "service": s,
         "service_exists": false,
         "containers": [],
         "job_containers": jobs,
-        "residual": [],
-        "ok": true,
+        "ok": residual.is_empty(),
+        "residual": residual,
     }))
 }
 

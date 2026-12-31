@@ -61,7 +61,11 @@
 //!   mounted). overlayfs keeps its own reference to those directories, so the
 //!   dataset stays busy after its own mounts are gone and `zfs destroy -r`
 //!   would fail busy part-way. No remediation covers one: stop what uses the
-//!   overlay and unmount it.
+//!   overlay and unmount it;
+//! - a process the kernel refuses the helper to inspect
+//!   ([`Blocker::UninspectedProcess`]): it may hold the hierarchy, and only
+//!   the owner accepts that ([`DestroyOptions::accept_uninspected`]; a tenant
+//!   asking for it is `denied`, rule `admin_only`, before any call).
 //!
 //! # Destroy ([`ZfsManager::destroy_dataset`])
 //!
@@ -106,7 +110,8 @@
 //!    overlays included. Anything of the hierarchy still mounted, in the host
 //!    namespace or another, or an overlay with a directory on it, stops the
 //!    run with [`DestroyError::StillMounted`]: nothing has been destroyed. This is what decides that the unmount worked — not the
-//!    preflight's guess about which mounts propagation would remove.
+//!    preflight's guess about which mounts propagation would remove. A process
+//!    that cannot be inspected stops it too, unless accepted.
 //! 7. Release the named holds (`zfs.release`). They go last of the reversible
 //!    steps, so every abort before this leaves them in place.
 //! 8. `zfs.destroy`. The helper re-checks, before destroying anything, that
@@ -128,6 +133,9 @@
 //!
 //! # Limits
 //!
+//! - An **accepted** uninspected process that does hold the hierarchy is not
+//!   detected: `zfs destroy -r` then fails busy, the dataset kept, but after
+//!   it may have destroyed snapshots.
 //! - A **volume** held open — a VM disk, an iSCSI LUN, swap, a filesystem
 //!   mounted from `/dev/zdN` — is not detected: no ZFS mount and no process
 //!   reference names it. `zfs destroy -r` destroys each dataset's snapshots
@@ -166,9 +174,9 @@ use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::ops::{LockKey, LockKind, LockMode, Op};
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, DatasetType, FsTypeFilter, HOLDS_MAX, HostPeer, ListDepth, ListView,
-    MountPropagation, NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem, ProcMountHolders,
-    ProcMounts, ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy, ZfsDestroyKeys,
-    ZfsDestroyParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease,
+    MountHoldersParams, MountPropagation, NFSD_DEVS_MAX, NfsdClients, NfsdUnlockFilesystem,
+    ProcMountHolders, ProcMounts, ProcMountsParams, SnapshotName, ZfsDepthN, ZfsDestroy,
+    ZfsDestroyKeys, ZfsDestroyParams, ZfsHolds, ZfsHoldsParams, ZfsList, ZfsListParams, ZfsRelease,
     ZfsReleaseParams, ZfsSnapshots, ZfsSnapshotsParams, ZfsUnmount, ZfsUnshare,
 };
 
@@ -177,6 +185,7 @@ use crate::fs::error::FsError;
 use crate::fs::guard::{Operation, Outcome, Target};
 use crate::fs::holders::{
     ContainerRef, HolderClass, HolderScan, MountHolder, OverlayDir, OverlayMount,
+    UninspectedProcess,
 };
 use crate::fs::model::DatasetId;
 use crate::fs::mountinfo::{DevId, source_within};
@@ -375,6 +384,10 @@ pub enum Blocker {
     },
     /// The dry run failed.
     DryRunFailed { error: String },
+    /// The kernel refused the helper an entry of this process, so whether it
+    /// holds the hierarchy is not known. Remediable, by the admin only, with
+    /// [`DestroyOptions::accept_uninspected`].
+    UninspectedProcess(UninspectedProcess),
 }
 
 impl fmt::Display for Blocker {
@@ -501,6 +514,12 @@ impl fmt::Display for Blocker {
                 f.write_str(": stop what uses it and unmount it")
             }
             Blocker::DryRunFailed { error } => write!(f, "dry run failed: {error}"),
+            Blocker::UninspectedProcess(p) => write!(
+                f,
+                "{p}, so it may hold the dataset; stop it, or the operator accepts it with \
+                 accept_uninspected (if it does hold the dataset, zfs refuses to destroy it as \
+                 busy, but snapshots may already be gone by then)"
+            ),
             Blocker::HolderScanTruncated => write!(
                 f,
                 "the node's scan of mount namespaces was truncated, so a holder of the \
@@ -526,7 +545,8 @@ pub struct DestroyPreflight {
 }
 
 impl DestroyPreflight {
-    /// The blockers `opts` leaves in the way: all but the holds it releases.
+    /// The blockers `opts` leaves in the way: all but the holds it releases
+    /// and, when it accepts them, the processes that could not be inspected.
     /// A destroy with these options starts exactly when this is empty (given
     /// a fresh preflight that reports the same).
     pub fn unresolved(&self, opts: &DestroyOptions) -> Vec<Blocker> {
@@ -541,6 +561,7 @@ impl DestroyPreflight {
                 Blocker::Hold { snapshot, tag } => {
                     !holds.contains(&(snapshot.as_str(), tag.as_str()))
                 }
+                Blocker::UninspectedProcess(_) => !opts.accept_uninspected,
                 _ => true,
             })
             .cloned()
@@ -560,6 +581,10 @@ impl DestroyPreflight {
 pub struct DestroyOptions {
     /// Holds to release, exactly as the preflight listed them.
     pub release_holds: Vec<HoldRef>,
+    /// Go on although a process could not be inspected, whichever it is: in
+    /// the preflight and again after the unmount. Not a list of pids, since
+    /// the processes of one scan need not be there at the next. Admin only.
+    pub accept_uninspected: bool,
 }
 
 /// A step a destroy run completed.
@@ -1307,9 +1332,10 @@ impl ZfsManager {
     /// The mount-namespace holders of `root`.
     async fn holders(&self, conn: &mut Conn, root: &str) -> Result<HolderScan, FsError> {
         let r = conn
-            .call::<ProcMountHolders>(&DatasetParams {
+            .call::<ProcMountHolders>(&MountHoldersParams {
                 role: self.role(),
                 dataset: wire_dataset(root)?,
+                report_uninspected: true,
             })
             .await
             .map_err(|e| FsError::zfs_call(format!("Failed to read the holders of {root}"), e))?;
@@ -1584,6 +1610,13 @@ impl ZfsManager {
                 .map(holder_blocker),
         );
         blockers.extend(holders.overlays.iter().map(overlay_blocker));
+        blockers.extend(
+            holders
+                .uninspected
+                .iter()
+                .cloned()
+                .map(Blocker::UninspectedProcess),
+        );
         if holders.truncated {
             blockers.push(Blocker::HolderScanTruncated);
         }
@@ -1627,6 +1660,8 @@ impl ZfsManager {
         dataset: &DatasetName,
         opts: &DestroyOptions,
     ) -> Result<DestroyOutcome, DestroyError> {
+        crate::fs::holders::require_admin_to_accept(opts.accept_uninspected, self.caller_kind())
+            .map_err(|e| FsError::zfs_call(format!("Refused to destroy {dataset}"), e))?;
         let guard = self.guard();
         let root = DatasetId::from_name(dataset.clone(), guard)?;
         // Before any call: a refused destroy costs nothing.
@@ -1742,6 +1777,10 @@ impl ZfsManager {
         root.token_for(guard, Operation::Destroy, self.caller_kind())?;
         let wire_root = Dataset::from(root.name().clone());
         let devs = devices(&pre.mounts);
+
+        for p in &pre.holders.uninspected {
+            self.emit_info(&format!("  Going on although {p}"));
+        }
 
         let mut done: Vec<CompletedStep> = Vec::new();
 
@@ -1906,6 +1945,13 @@ impl ZfsManager {
             .map(host_mount_blocker)
             .chain(scan.holders.iter().map(holder_blocker))
             .chain(scan.overlays.iter().map(overlay_blocker))
+            .chain(
+                scan.uninspected
+                    .iter()
+                    .filter(|_| !opts.accept_uninspected)
+                    .cloned()
+                    .map(Blocker::UninspectedProcess),
+            )
             .chain(scan.truncated.then_some(Blocker::HolderScanTruncated))
             .collect();
         if !survivors.is_empty() {
@@ -2068,6 +2114,9 @@ mod tests {
         host_peers: Option<Vec<HostPeer>>,
         /// Overlays on the tree; they stay through an unmount.
         overlays: Vec<WireOverlay>,
+        uninspected: Vec<UninspectedProcess>,
+        /// Reported by the holder scan once something was unmounted.
+        late_uninspected: Vec<UninspectedProcess>,
         /// An overlay that appears once the unmount step ran.
         overlay_after_unmount: Option<WireOverlay>,
         /// The project keys `zfs.destroy_keys` adds to the tree's.
@@ -2177,6 +2226,8 @@ mod tests {
             holders: vec![],
             host_peers: Some(vec![]),
             overlays: vec![],
+            uninspected: vec![],
+            late_uninspected: vec![],
             overlay_after_unmount: None,
             projects: vec![],
             unlock: Unlock::Releases,
@@ -2356,14 +2407,20 @@ mod tests {
             })
         });
         let n = node.clone();
-        h.on::<ProcMountHolders, _>(move |_| {
+        h.on::<ProcMountHolders, _>(move |p| {
+            assert!(
+                p.report_uninspected,
+                "the controller always asks for the list"
+            );
             let n = n.lock().unwrap();
+            let uninspected = n.uninspected.clone();
             Ok(MountHoldersResult {
                 holders: n.holders.clone(),
                 containers_known: true,
                 truncated: false,
                 overlays: n.overlays.clone(),
                 host_peers: n.host_peers.clone(),
+                uninspected,
             })
         });
         let n = node.clone();
@@ -2397,6 +2454,8 @@ mod tests {
             if !n.holders_stay {
                 n.holders.clear();
             }
+            let late = std::mem::take(&mut n.late_uninspected);
+            n.uninspected.extend(late);
             if let Some(o) = n.overlay_after_unmount.take() {
                 n.overlays.push(o);
             }
@@ -3123,6 +3182,7 @@ mod tests {
                 truncated: true,
                 overlays: Vec::new(),
                 host_peers: Some(Vec::new()),
+                uninspected: Vec::new(),
             })
         });
         let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
@@ -3762,6 +3822,7 @@ mod tests {
         let (_n, h, m) = setup(held());
         let opts = DestroyOptions {
             release_holds: vec![release("syncoid")],
+            ..DestroyOptions::default()
         };
         let e = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
         assert_eq!(
@@ -3779,6 +3840,7 @@ mod tests {
         let (_n, h, m) = setup(held());
         let opts = DestroyOptions {
             release_holds: vec![release("syncoid"), release("keep")],
+            ..DestroyOptions::default()
         };
         let out = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap();
         let ms = h.methods();
@@ -3814,6 +3876,7 @@ mod tests {
         let (_n, h, m) = setup(n);
         let opts = DestroyOptions {
             release_holds: vec![release("syncoid"), release("keep")],
+            ..DestroyOptions::default()
         };
         m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
         assert!(h.calls_of(Method::ZfsRelease).is_empty());
@@ -3824,10 +3887,132 @@ mod tests {
         let (_n, h, m) = setup(held());
         let opts = DestroyOptions {
             release_holds: vec![release("syncoid"), release("keep"), release("gone")],
+            ..DestroyOptions::default()
         };
         let e = m.destroy_dataset(&ds("pool/app"), &opts).await.unwrap_err();
         assert!(matches!(e, DestroyError::StaleRequest { .. }), "{e:?}");
         assert!(!h.methods().contains(&Method::ZfsUnmount));
+    }
+
+    // ── Processes that cannot be inspected ──────────────────────────────────
+
+    fn unseen(pid: u32) -> UninspectedProcess {
+        UninspectedProcess {
+            pid,
+            comm: Some("fuse-overlayfs".into()),
+            what: vec!["cwd".into(), "exe".into()],
+            errno: 13,
+        }
+    }
+
+    fn accepting() -> DestroyOptions {
+        DestroyOptions {
+            accept_uninspected: true,
+            ..DestroyOptions::default()
+        }
+    }
+
+    /// It blocks, named, until accepted; accepted, the same destroy runs.
+    #[tokio::test]
+    async fn an_uninspected_process_blocks_until_it_is_accepted() {
+        let mut n = app();
+        n.uninspected = vec![unseen(4242)];
+        let (_n, h, m) = setup(n);
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert_eq!(
+            pre.blockers,
+            [Blocker::UninspectedProcess(unseen(4242))],
+            "reported by the preflight"
+        );
+        let v = serde_json::to_value(&pre.blockers[0]).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"kind": "uninspected_process", "pid": 4242,
+                "comm": "fuse-overlayfs", "what": ["cwd", "exe"], "errno": 13})
+        );
+        assert_eq!(pre.unresolved(&nothing()).len(), 1);
+        assert!(pre.unresolved(&accepting()).is_empty());
+
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, DestroyError::Blocked { .. }), "{e:?}");
+        let text = e.to_string();
+        assert!(text.contains("process 4242 (fuse-overlayfs)"), "{text}");
+        assert!(text.contains("accept_uninspected"), "{text}");
+        assert!(!h.methods().contains(&Method::ZfsUnmount));
+        assert!(!destroyed(&h));
+
+        m.destroy_dataset(&ds("pool/app"), &accepting())
+            .await
+            .unwrap();
+        assert!(destroyed(&h));
+    }
+
+    /// The re-check after the unmount asks the same of a process first seen
+    /// there: it stops the run before the destroy, or is accepted.
+    #[tokio::test]
+    async fn an_uninspected_process_after_the_unmount_stops_the_run_unless_accepted() {
+        for accept in [false, true] {
+            let mut n = app();
+            n.late_uninspected = vec![unseen(77)];
+            let (_n, h, m) = setup(n);
+            let opts = DestroyOptions {
+                accept_uninspected: accept,
+                ..DestroyOptions::default()
+            };
+            let r = m.destroy_dataset(&ds("pool/app"), &opts).await;
+            assert!(h.methods().contains(&Method::ZfsUnmount));
+            assert_eq!(destroyed(&h), accept);
+            if accept {
+                r.unwrap();
+            } else {
+                let e = r.unwrap_err();
+                assert!(matches!(e, DestroyError::StillMounted { .. }), "{e:?}");
+                assert_eq!(e.blockers(), [Blocker::UninspectedProcess(unseen(77))]);
+            }
+        }
+    }
+
+    /// Accepting covers nothing else: a holder and a truncated scan refuse.
+    #[tokio::test]
+    async fn accepting_covers_only_the_uninspected_process() {
+        let mut n = app();
+        n.uninspected = vec![unseen(4242)];
+        n.holders = vec![holder(20, 3, &[HolderRef::Cwd], None)];
+        let (_n, h, m) = setup(n);
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &accepting())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e.blockers(), [Blocker::NamespaceHolder { pid: 20, .. }]),
+            "{e:?}"
+        );
+        assert!(!destroyed(&h));
+    }
+
+    /// A tenant's `accept_uninspected` is refused before any call.
+    #[tokio::test]
+    async fn a_tenant_cannot_accept_an_uninspected_process() {
+        let node = Arc::new(Mutex::new(app()));
+        let h = serve(&node);
+        let m = ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "deployer",
+            crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+        );
+        let e = m
+            .destroy_dataset(&ds("pool/app"), &accepting())
+            .await
+            .unwrap_err();
+        match HlError::from(e) {
+            HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            e => panic!("{e:?}"),
+        }
+        assert!(h.logged().is_empty());
     }
 
     // ── NFS ─────────────────────────────────────────────────────────────────

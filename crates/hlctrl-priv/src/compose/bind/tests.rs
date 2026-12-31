@@ -4337,3 +4337,27 @@ fn trusted_mode_leaves_the_allowance_as_it_is() {
         )
     );
 }
+
+/// One rule, `floor:secret_dir`, and two lifts for a bare tenant: a bind of
+/// the project's own `secrets/` or of anything in it is `floor`, one of a
+/// parent holding a `secrets/` is `allowance:secret_mounts`.
+#[test]
+fn a_bind_in_secrets_is_floor_and_one_above_them_is_secret_mounts() {
+    let paths = |p: &str| [HostPath::new(APP, K::VolumeBind, p, true)];
+    for (path, lift) in [
+        ("./secrets", "floor"),
+        ("./secrets/db.env", "floor"),
+        ("/pool4", "allowance:secret_mounts"),
+    ] {
+        assert_eq!(
+            verdict_and_lift(
+                &Env::web(),
+                &fs(),
+                &paths(path),
+                &tenant(Allowance::default())
+            ),
+            [("floor:secret_dir".to_string(), Some(lift.to_string()))],
+            "{path}"
+        );
+    }
+}

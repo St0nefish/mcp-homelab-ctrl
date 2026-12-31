@@ -166,13 +166,15 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     // The processes and containers holding the dataset (ZFS: `holders`, and
     // the holder and overlay blockers; btrfs: the namespace, open-reference
-    // and project-directory blockers), and the hold tags.
+    // and project-directory blockers; both: a process that could not be
+    // inspected), and the hold tags.
     (
         "homelab_dataset_destroy_preflight",
         &[
             "/holders/holders/*/comm",
             "/holders/holders/*/container/name",
             "/holders/overlays/*/containers/*/name",
+            "/holders/uninspected/*/comm",
             "/holds/*/tag",
             "/blockers/*/comm",
             "/blockers/*/container",
@@ -474,6 +476,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
             "/warnings/*",
             "/removed",
             "/kept",
@@ -494,13 +497,18 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/next/*/args",
         ],
     ),
+    // As a project lifecycle's journal; the destroy step's action names the
+    // processes it accepts, by the names they gave themselves.
     (
         "homelab_project_teardown",
         &[
+            "/steps/*/action",
             "/steps/*/detail",
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
+            "/left_for_you/*/error",
             "/warnings/*",
         ],
     ),
@@ -511,6 +519,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/steps/*/error/message",
             "/dependents/*/text",
             "/left_for_you/*/what",
+            "/left_for_you/*/why",
             "/warnings/*",
         ],
     ),
@@ -529,6 +538,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     (
         "homelab_project_route",
         &[
+            "/steps/*/action",
             "/steps/*/detail",
             "/steps/*/error/message",
             "/dependents/*/text",
@@ -686,6 +696,21 @@ mod tests {
         let mut v = json!({"ok": true});
         mark("homelab_nodes", &mut v);
         assert!(v.get("untrusted").is_none(), "{v}");
+    }
+
+    /// `why` and `error` of what is left quote containers, compose files and
+    /// the helper; a step's action names containers.
+    #[test]
+    fn a_lifecycle_marks_why_an_item_was_left() {
+        for tool in [
+            "homelab_service_remove",
+            "homelab_project_teardown",
+            "homelab_project_rename",
+        ] {
+            assert!(paths(tool).contains(&"/left_for_you/*/why"), "{tool}");
+        }
+        assert!(paths("homelab_project_teardown").contains(&"/left_for_you/*/error"));
+        assert!(paths("homelab_project_route").contains(&"/steps/*/action"));
     }
 
     #[test]
@@ -1245,6 +1270,12 @@ mod tests {
             }],
             containers_known: true,
             truncated: false,
+            uninspected: vec![hlctrl_core::fs::holders::UninspectedProcess {
+                pid: 2,
+                comm: Some(s("fuse-overlayfs")),
+                what: vec![s("cwd")],
+                errno: 13,
+            }],
         };
         let zfs_blockers = vec![
             Blocker::ContainerHolder {

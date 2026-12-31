@@ -46,6 +46,8 @@ pub enum ComposeOp {
     Stop,
     Rebuild,
     Rm,
+    /// `down` that also removes the images of every service, those behind a
+    /// profile included.
     Rmi,
     /// Send `--signal` (default KILL) to the `--services` named; nothing is
     /// removed.
@@ -1858,6 +1860,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -1976,6 +1979,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -2384,6 +2388,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: None,
             },
         };
@@ -2425,6 +2430,7 @@ nodes:
                 lock_failed: false,
                 stage: None,
                 dropped_lines: 0,
+                without_profiles: false,
                 error: Some(Box::new(hlctrl_core::error::envelope(&refusal))),
             },
         };

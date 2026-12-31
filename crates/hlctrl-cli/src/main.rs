@@ -365,7 +365,7 @@ enum Cmd {
     /// snapshots, mounts, processes and other namespaces using it, a project
     /// directory) is printed, and `btrfs subvolume delete` deletes
     /// that one subvolume once nothing blocks it; the helper re-checks under
-    /// its lock. No remediation applies: `--release-holds` is refused.
+    /// its lock. `--release-holds` is refused: btrfs has no holds.
     DatasetDestroy {
         /// Dataset to destroy, e.g. `tank/app`, or a btrfs subvolume's
         /// absolute path (that subvolume alone, never recursive). Wildcards
@@ -383,6 +383,13 @@ enum Cmd {
         /// Release every user hold the preflight lists.
         #[arg(long)]
         release_holds: bool,
+        /// Go on although the kernel refuses the node helper to inspect a
+        /// process, which may then hold the dataset. The preflight names each.
+        /// On ZFS a dataset one does hold is still refused as busy, but its
+        /// snapshots may already be gone by then; on btrfs the node refuses
+        /// the delete while such a process runs, so `--dry-run` exits 1 then.
+        #[arg(long)]
+        accept_uninspected: bool,
         /// Why; recorded in the changelog once the dataset is destroyed (not
         /// for `--dry-run`) and shown as the lock holder's reason.
         #[arg(long)]
@@ -540,7 +547,7 @@ enum Cmd {
         /// `check` only: also ask each image's registry, from this machine,
         /// for its current manifest, populating `registry_digest` /
         /// `update_available` (`registry.state` says whether that worked).
-        /// Costs one or two registry requests per unique image not referenced
+        /// Costs one to three registry requests per unique image not referenced
         /// by digest, so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
         /// registries: `HL_REGISTRY_INSECURE`.
         #[arg(long)]
@@ -1109,6 +1116,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             dry_run,
             yes,
             release_holds,
+            accept_uninspected,
             reason,
             log,
         } => {
@@ -1124,7 +1132,10 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     node: node.as_deref(),
                     dry_run,
                     yes,
-                    remediations: dataset_destroy::Remediations { release_holds },
+                    remediations: dataset_destroy::Remediations {
+                        release_holds,
+                        accept_uninspected,
+                    },
                     json: matches!(out, OutputFormat::Json),
                     reason: reason.as_deref(),
                     changelog: log.mode(),
@@ -3863,6 +3874,7 @@ mod tests {
             "box4",
             "--dry-run",
             "--release-holds",
+            "--accept-uninspected",
             "--yes",
         ])
         .expect("parses");
@@ -3873,11 +3885,12 @@ mod tests {
                 dry_run,
                 yes,
                 release_holds,
+                accept_uninspected,
                 ..
             } => {
                 assert_eq!(dataset, "tank/app");
                 assert_eq!(node.as_deref(), Some("box4"));
-                assert!(dry_run && yes && release_holds);
+                assert!(dry_run && yes && release_holds && accept_uninspected);
             }
             other => panic!("wrong command: {other:?}"),
         }
@@ -3893,6 +3906,7 @@ mod tests {
                 dry_run: false,
                 yes: false,
                 release_holds: false,
+                accept_uninspected: false,
                 ..
             }
         ));

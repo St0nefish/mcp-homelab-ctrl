@@ -70,6 +70,22 @@
 //! `containers_known: false` (every holder is then `open_proc` or
 //! `ns_only`).
 //!
+//! # Processes that cannot be inspected
+//!
+//! The kernel can refuse the helper (`EACCES`), root or not, an entry of a
+//! process for as long as it runs: `ns/mnt` and `mountinfo`, or following
+//! `cwd`, `root` or `exe`, by the ptrace check (a security module's rules, a
+//! missing `CAP_SYS_PTRACE`). The device of the last three is read by
+//! [`ProcRoot::device`], which a FUSE mount made in another user namespace
+//! answers although it refuses a full `stat`. For what is still refused the
+//! caller chooses ([`OnRefusal`]): the scan fails, naming the process and
+//! the entry ([`ScanError::Process`]), or it reports the process in
+//! `uninspected` and goes on, still using every entry of it that could be
+//! read. A process whose `ns/mnt` is refused has no known namespace: what
+//! else of it can be read is compared all the same, and a holder found that
+//! way has `ns: 0`. Its table, when that can be read, is the host's own when
+//! the two share a mount id (one id never names mounts of two namespaces).
+//!
 //! # Limits
 //!
 //! Open file descriptors and memory maps are not inspected. A host process
@@ -79,6 +95,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rustix::io::Errno;
+
 use super::OutputError;
 use super::mountinfo::{self, DevId, MountEntry};
 use super::procfs::ProcRoot;
@@ -87,7 +105,7 @@ use crate::path::DatasetName;
 use crate::proto::error::HelperError;
 use crate::proto::zfs_ops::{
     ContainerId, HolderClass, HolderRef, HostPeer, MountHolder, MountHoldersResult,
-    MountPropagation, OverlayDir, OverlayHolder,
+    MountPropagation, OverlayDir, OverlayHolder, UninspectedProcess,
 };
 
 /// The most pids the walk visits; past it the result is `truncated`. Above
@@ -98,6 +116,10 @@ pub const MAX_PIDS: usize = 1 << 20;
 
 /// The most bytes of one mountinfo table read.
 pub const MOUNTINFO_MAX: usize = 16 * 1024 * 1024;
+
+/// The most processes `uninspected` names; past it the result is
+/// `truncated`.
+pub const UNINSPECTED_MAX: usize = 1024;
 
 /// A running container's init process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +158,157 @@ pub enum ScanError {
     Fs(#[from] FsOpError),
     #[error(transparent)]
     Output(#[from] OutputError),
+    /// Reading one process's entry failed for a reason other than the
+    /// process being gone.
+    #[error(
+        "process {pid}{}: /proc/{pid}/{what}: {source}",
+        comm.as_ref().map(|c| format!(" ({c})")).unwrap_or_default()
+    )]
+    Process {
+        pid: u32,
+        /// `None` when it could not be read either.
+        comm: Option<String>,
+        /// The entry beneath `/proc/<pid>`.
+        what: &'static str,
+        #[source]
+        source: FsOpError,
+    },
+}
+
+/// What a scan does with a process an entry of which the kernel lastingly
+/// refuses (`EACCES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnRefusal {
+    /// The scan fails with [`ScanError::Process`].
+    Fail,
+    /// The process is reported in `uninspected` and the scan goes on.
+    Report,
+}
+
+/// One entry of a process.
+pub(crate) enum Entry<T> {
+    Read(T),
+    /// The process is gone.
+    Gone,
+    /// Refused, and recorded ([`OnRefusal::Report`] only).
+    Refused,
+}
+
+/// Reads the entries of other processes for a scan, deciding what a refused
+/// one means ([`OnRefusal`]) and keeping the processes it was refused.
+pub(crate) struct Inspector<'a> {
+    proc: &'a ProcRoot,
+    on_refusal: OnRefusal,
+    refused: Vec<UninspectedProcess>,
+    /// More processes were refused than [`UNINSPECTED_MAX`].
+    more: bool,
+}
+
+impl<'a> Inspector<'a> {
+    pub(crate) fn new(proc: &'a ProcRoot, on_refusal: OnRefusal) -> Self {
+        Self {
+            proc,
+            on_refusal,
+            refused: Vec::new(),
+            more: false,
+        }
+    }
+
+    /// `/proc/<pid>/<what>`, read by `read` (handed its relative name).
+    fn entry<T>(
+        &mut self,
+        pid: u32,
+        what: &'static str,
+        read: impl FnOnce(&ProcRoot, &str) -> Result<Option<T>, ScanError>,
+    ) -> Result<Entry<T>, ScanError> {
+        match read(self.proc, &format!("{pid}/{what}")) {
+            Ok(Some(t)) => Ok(Entry::Read(t)),
+            Ok(None) => Ok(Entry::Gone),
+            Err(ScanError::Fs(source)) => match source.errno() {
+                Some(errno) if errno == Errno::ACCESS && self.on_refusal == OnRefusal::Report => {
+                    self.record(pid, what, errno);
+                    Ok(Entry::Refused)
+                }
+                _ => Err(ScanError::Process {
+                    pid,
+                    comm: self.comm_if_readable(pid),
+                    what,
+                    source,
+                }),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn record(&mut self, pid: u32, what: &'static str, errno: Errno) {
+        // A scan reads one process at a time, so its row is the last.
+        if let Some(p) = self.refused.last_mut().filter(|p| p.pid == pid) {
+            p.what.push(what.to_string());
+        } else if self.refused.len() < UNINSPECTED_MAX {
+            let comm = self.comm_if_readable(pid);
+            self.refused.push(UninspectedProcess {
+                pid,
+                comm,
+                what: vec![what.to_string()],
+                errno: errno.raw_os_error(),
+            });
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// The inode of the process's mount namespace.
+    pub(crate) fn mnt_ns(&mut self, pid: u32) -> Result<Entry<u64>, ScanError> {
+        self.entry(pid, "ns/mnt", |p, rel| Ok(p.stat(rel)?.map(|st| st.st_ino)))
+    }
+
+    /// The process's own mount table.
+    pub(crate) fn table(&mut self, pid: u32) -> Result<Entry<Vec<MountEntry>>, ScanError> {
+        self.entry(pid, "mountinfo", read_table)
+    }
+
+    /// The device (`st_dev`) of what `link` (`cwd`, `root`, `exe`) leads to.
+    pub(crate) fn device(&mut self, pid: u32, link: &'static str) -> Result<Entry<u64>, ScanError> {
+        self.entry(pid, link, |p, rel| Ok(p.device(rel)?))
+    }
+
+    /// The process's `comm`; empty when it is gone, or was refused in a scan
+    /// that reports ([`OnRefusal::Report`]): a name hides no holder.
+    pub(crate) fn comm(&self, pid: u32) -> Result<String, ScanError> {
+        match self.proc.read(&format!("{pid}/comm"), COMM_MAX) {
+            Ok(b) => Ok(b.map(|b| comm_text(&b)).unwrap_or_default()),
+            Err(e) if e.errno() == Some(Errno::ACCESS) && self.on_refusal == OnRefusal::Report => {
+                Ok(String::new())
+            }
+            Err(source) => Err(ScanError::Process {
+                pid,
+                comm: None,
+                what: "comm",
+                source,
+            }),
+        }
+    }
+
+    fn comm_if_readable(&self, pid: u32) -> Option<String> {
+        self.proc
+            .read(&format!("{pid}/comm"), COMM_MAX)
+            .ok()
+            .flatten()
+            .map(|b| comm_text(&b))
+    }
+
+    /// The processes it was refused, in pid order, and whether there were
+    /// more than the list holds.
+    pub(crate) fn finish(self) -> (Vec<UninspectedProcess>, bool) {
+        (self.refused, self.more)
+    }
+}
+
+/// The most bytes of a `comm` read (the kernel's own bound is 16).
+const COMM_MAX: usize = 64;
+
+fn comm_text(b: &[u8]) -> String {
+    String::from_utf8_lossy(crate::line::strip_line_ending_bytes(b)).into_owned()
 }
 
 /// The devices of every mount of `dataset` (or within it) in `table`.
@@ -184,8 +357,19 @@ pub fn scan(
     dataset: &DatasetName,
     anchors: &[String],
     containers: Option<&[ContainerInit]>,
+    on_refusal: OnRefusal,
 ) -> Result<MountHoldersResult, ScanError> {
-    scan_bounded(proc, dataset, anchors, containers, MAX_PIDS)
+    scan_bounded(proc, dataset, anchors, containers, on_refusal, MAX_PIDS)
+}
+
+/// The namespace of a process whose `ns/mnt` is refused. No real one has it:
+/// it is an inode number, and those start at 1.
+pub(crate) const UNKNOWN_NS: u64 = 0;
+
+/// Whether two tables list the same mount: they are then one namespace's.
+fn shares_a_mount(a: &[MountEntry], b: &[MountEntry]) -> bool {
+    let ids: BTreeSet<_> = b.iter().map(|m| m.mount_id).collect();
+    a.iter().any(|m| ids.contains(&m.mount_id))
 }
 
 /// What one mount namespace knows about the dataset.
@@ -304,13 +488,17 @@ struct FoundOverlay {
 /// # Errors
 ///
 /// [`ScanError`] for a `/proc` read that failed for a reason other than the
-/// process being gone, or a table that does not parse: an unreadable
-/// namespace is never read as "no mount".
+/// process being gone (one process's entry: [`ScanError::Process`]), or a
+/// table that does not parse: an unreadable namespace is never read as "no
+/// mount". With [`OnRefusal::Report`] a refused process is in `uninspected`
+/// instead, and a caller deciding whether the dataset is free must treat it
+/// as a possible holder.
 pub fn scan_bounded(
     proc: &ProcRoot,
     dataset: &DatasetName,
     anchors: &[String],
     containers: Option<&[ContainerInit]>,
+    on_refusal: OnRefusal,
     max_pids: usize,
 ) -> Result<MountHoldersResult, ScanError> {
     let ds = dataset.to_string();
@@ -369,10 +557,13 @@ pub fn scan_bounded(
     }
 
     let mut by_ns: BTreeMap<u64, ContainerId> = BTreeMap::new();
+    // Read on its own: the walk reports a process it is refused itself, and
+    // only while it still runs.
+    let mut inits = Inspector::new(proc, on_refusal);
     for c in containers.unwrap_or_default() {
-        if let Some(st) = proc.stat(&format!("{}/ns/mnt", c.pid))? {
+        if let Entry::Read(ns) = inits.mnt_ns(c.pid)? {
             by_ns.insert(
-                st.st_ino,
+                ns,
                 ContainerId {
                     id: c.id.clone(),
                     name: c.name.clone(),
@@ -384,19 +575,28 @@ pub fn scan_bounded(
     let (pids, truncated) = pids(proc, max_pids)?;
     let mut views: BTreeMap<u64, NsView> = BTreeMap::new();
     let mut holders = Vec::new();
+    let mut inspect = Inspector::new(proc, on_refusal);
     for pid in pids {
-        let Some(ns) = proc.stat(&format!("{pid}/ns/mnt"))? else {
-            continue;
+        let ns = match inspect.mnt_ns(pid)? {
+            Entry::Read(ns) => ns,
+            Entry::Gone => continue,
+            Entry::Refused => UNKNOWN_NS,
         };
-        let ns = ns.st_ino;
+        // An unknown namespace is one process's own: its view is not kept.
+        if ns == UNKNOWN_NS {
+            views.remove(&ns);
+        }
         if ns != host_ns && !views.contains_key(&ns) {
-            // A process that exits here yields no table; the namespace's
-            // next process is read instead.
-            if let Some(table) = read_table(proc, &format!("{pid}/mountinfo"))? {
+            // A process that exits here, or whose table is refused, yields
+            // none; the namespace's next process is read instead.
+            if let Entry::Read(table) = inspect.table(pid)? {
                 let devs = devices_within(&table, &ds);
+                // The host's own mounts go with its unmount: they make no
+                // holder of a process that turns out to share its namespace.
+                let host = ns == UNKNOWN_NS && shares_a_mount(&table, &host_table);
                 let mounts = table
                     .iter()
-                    .filter(|m| m.is_zfs_within(&ds))
+                    .filter(|m| !host && m.is_zfs_within(&ds))
                     .map(|m| propagation(&table, m))
                     .collect();
                 let mut ns_anchors = host_anchors.clone();
@@ -437,8 +637,8 @@ pub fn scan_bounded(
             ("root", HolderRef::Root),
             ("exe", HolderRef::Exe),
         ] {
-            if let Some(st) = proc.stat(&format!("{pid}/{name}"))? {
-                let dev = DevId::from_dev_t(st.st_dev);
+            if let Entry::Read(dev) = inspect.device(pid, name)? {
+                let dev = DevId::from_dev_t(dev);
                 if host_devs.contains(&dev) || view.is_some_and(|v| v.devs.contains(&dev)) {
                     refs.push(r);
                 }
@@ -455,10 +655,7 @@ pub fn scan_bounded(
         if refs.is_empty() {
             continue;
         }
-        let comm = proc
-            .read(&format!("{pid}/comm"), 64)?
-            .map(|b| String::from_utf8_lossy(crate::line::strip_line_ending_bytes(&b)).into_owned())
-            .unwrap_or_default();
+        let comm = inspect.comm(pid)?;
         let container = by_ns.get(&ns).cloned();
         let class = if container.is_some() {
             HolderClass::Container
@@ -477,6 +674,8 @@ pub fn scan_bounded(
             mounts,
         });
     }
+
+    let (uninspected, more_refused) = inspect.finish();
 
     // Name the containers each overlay is mounted in: those whose namespace
     // has a mount of its device, and the one it was found in.
@@ -499,8 +698,9 @@ pub fn scan_bounded(
     Ok(MountHoldersResult {
         holders,
         containers_known: containers.is_some(),
-        truncated,
+        truncated: truncated || more_refused,
         overlays,
         host_peers: Some(host_peers),
+        uninspected,
     })
 }

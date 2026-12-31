@@ -174,7 +174,7 @@ async fn a_teardown_runs_every_step_in_order_and_leaves_the_rest_listed() {
     assert_eq!(
         t.compose_runs(),
         vec![
-            ("media".into(), ComposeVerb::Down, vec![]),
+            ("media".into(), ComposeVerb::Rmi, vec![]),
             ("traefik".into(), ComposeVerb::Up, vec!["proxy".into()]),
         ]
     );
@@ -248,6 +248,148 @@ async fn a_hold_on_the_dataset_refuses_the_teardown_for_the_admin_until_released
     }];
     let j = super::teardown::preflight(&t.ctx(), req).await.unwrap();
     assert_eq!(j.outcome, super::Outcome::Planned);
+}
+
+/// What an earlier `down` of media leaves: no container, no network of its
+/// own and nothing of it attached to another's.
+fn taken_down(t: &T) {
+    let mut st = t.lab.st();
+    st.containers.retain(|c| c.project != "media");
+    st.networks.retain(|n| n.compose_project() != Some("media"));
+    for n in &mut st.networks {
+        n.members.retain(|m| !m.container.starts_with("media-"));
+    }
+}
+
+/// The approval says the images go, and a teardown repeated after its
+/// containers are gone still runs the image removal; a project compose
+/// cannot render, with nothing running, has no image it could name.
+#[tokio::test]
+async fn a_teardown_removes_images_even_with_nothing_running() {
+    let Some(t) = T::new() else { return };
+    taken_down(&t);
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.steps[0].id, "compose_down");
+    assert_eq!(j.steps[0].status, Done, "{}", j.render());
+    assert_eq!(t.compose_runs()[0].1, ComposeVerb::Rmi);
+    let step = &t.judge.asked()[0].steps[0];
+    assert!(step.contains("--rmi all"), "{step}");
+    assert!(step.contains("another project uses is kept"), "{step}");
+
+    let Some(t) = T::new() else { return };
+    taken_down(&t);
+    t.lab.unrenderable("media");
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.steps[0].status, Skipped, "{}", j.render());
+    assert!(!t.compose_runs().iter().any(|r| r.1 == ComposeVerb::Rmi));
+}
+
+/// A process no scan can inspect refuses the teardown, named, before
+/// anything is asked; `accept_uninspected` clears it for the source and the
+/// replica, and the approval names it on both steps.
+#[tokio::test]
+async fn an_uninspected_process_refuses_the_teardown_until_accepted() {
+    let Some(t) = T::new() else { return };
+    t.lab.uninspected(4242, "fuse-overlayfs");
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:destroy_blocked"));
+    let env = crate::error::envelope(&e);
+    assert_eq!(env["data"]["blockers"][0]["kind"], "uninspected_process");
+    assert_eq!(env["data"]["blockers"][0]["pid"], 4242);
+    assert!(t.judge.asked().is_empty());
+    assert!(t.compose_runs().is_empty());
+
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let j = super::teardown::preflight(&t.ctx(), req.clone())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Planned);
+    let j = super::teardown::teardown(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let ds = t.datasets();
+    assert!(!ds.contains(&"tank/apps/media".to_string()), "{ds:?}");
+    assert!(
+        !ds.contains(&format!("{REPLICA_PREFIX}/tank/apps/media")),
+        "{ds:?}"
+    );
+    let asked = t.judge.asked();
+    let of = |what: &str| {
+        asked[0]
+            .steps
+            .iter()
+            .find(|s| s.starts_with(what))
+            .unwrap()
+            .clone()
+    };
+    let source = of("destroy dataset");
+    assert!(source.contains("process 4242 (fuse-overlayfs)"), "{source}");
+    let replica = of("destroy replica");
+    assert!(replica.contains("cannot be inspected"), "{replica}");
+}
+
+/// Accepting is the owner's alone, at every point: a tenant's teardown with
+/// it is `denied` before anything is read.
+#[tokio::test]
+async fn a_tenant_teardown_cannot_accept_an_uninspected_process() {
+    let Some(t) = T::new() else { return };
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let before = t.lab.h.methods().len();
+    let e = super::teardown::preflight(&t.ctx_as(tenant()), req)
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("admin_only"), "{e:?}");
+    assert_eq!(t.lab.h.methods().len(), before);
+}
+
+/// On btrfs the acceptance clears the plan, and a process still there after
+/// the project is down stops the destroy step with nothing removed: the
+/// node would refuse the delete after the compose files were gone. Once it
+/// is gone the same call finishes.
+#[tokio::test]
+async fn accepting_on_btrfs_covers_the_plan_and_never_strands_the_subvolume() {
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    t.lab.uninspected(4242, "fuse-overlayfs");
+    let e = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    assert_eq!(rule(&e).as_deref(), Some("lifecycle:destroy_blocked"));
+    let mut req = teardown_req();
+    req.accept_uninspected = true;
+    let e = super::teardown::teardown(&t.ctx(), req.clone())
+        .await
+        .unwrap_err();
+    let (j, cause) = partial(e);
+    let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+    assert_eq!(destroy.status, Failed, "{}", j.render());
+    // The rule whose hint is to stop the process, not to accept it, and no
+    // claim that nothing changed: the project is down by now.
+    assert_eq!(
+        rule(&cause).as_deref(),
+        Some(crate::fs::btrfs_mutate::UNINSPECTED_RULE)
+    );
+    let env = crate::error::envelope(&cause);
+    assert_eq!(env["data"]["blockers"][0]["pid"], 4242, "{env}");
+    let text = cause.to_string();
+    assert!(!text.contains("nothing was changed"), "{text}");
+    assert!(
+        text.contains("nothing of its storage was removed")
+            && text.contains("steps before this one stand"),
+        "{text}"
+    );
+    assert!(t.lab.apps().join("media/compose.yaml").is_file());
+    t.lab.st().uninspected.clear();
+    let j = super::teardown::teardown(&t.ctx(), req).await.unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
 }
 
 #[tokio::test]
@@ -940,6 +1082,191 @@ async fn a_route_add_edits_traefik_brings_it_up_and_confirms_the_network() {
     );
 }
 
+/// The step `id` of a journal: its text and its detail's note.
+fn said<'a>(j: &'a super::Journal, id: &str) -> (&'a str, &'a str) {
+    let s = j.steps.iter().find(|s| s.id == id).unwrap();
+    (&s.action, s.detail["note"].as_str().unwrap_or_default())
+}
+
+/// A reverse-proxy network goes whatever stopped container needs it: the
+/// approval and the step's detail name the container. Traefik's own, which
+/// the removal's `up` recreates, is not named.
+#[tokio::test]
+async fn a_route_remove_names_the_stopped_container_that_needs_the_network() {
+    use super::route::RouteAction;
+    let Some(t) = T::new() else { return };
+    super::route::route(&t.ctx(), route_req("books", RouteAction::Add))
+        .await
+        .unwrap();
+    t.lab.stopped_user("other-idle", "other", "net-rp-books");
+    t.lab.stopped_user("traefik-old", "traefik", "net-rp-books");
+    for c in &mut t.lab.st().containers {
+        if c.name == "traefik-old" {
+            c.service = "proxy".into();
+        }
+    }
+    let j = super::route::route(&t.ctx(), route_req("books", RouteAction::Remove))
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    assert!(!t.lab.st().networks.iter().any(|n| n.name == "net-rp-books"));
+    let (action, note) = said(&j, "network_remove");
+    assert!(
+        action.contains("other-idle") && !action.contains("traefik-old"),
+        "{action}"
+    );
+    assert!(note.contains("other-idle"), "{note}");
+    let asked = t.judge.asked();
+    assert!(asked.last().unwrap().steps.iter().any(|s| s == action));
+}
+
+/// A stopped container of another project that needs one of the project's
+/// networks, or its reverse-proxy one, keeps neither: the approval and the
+/// journal name it, and it is a dependent. The project's own stopped
+/// containers and jobs are not named.
+#[tokio::test]
+async fn a_teardown_names_another_projects_stopped_container() {
+    let Some(t) = T::new() else { return };
+    t.lab.stopped_user("media-old", "media", "net-media");
+    t.lab.stopped_user("other-run", "other", "net-media");
+    t.lab.stopped_user("other-idle", "other", "net-media");
+    t.lab.stopped_user("other-web", "other", "net-rp-media");
+    {
+        let mut st = t.lab.st();
+        st.stopped_networks
+            .push(("media-old".into(), "net-rp-media".into()));
+        let run = st.containers.iter_mut().find(|c| c.name == "other-run");
+        run.unwrap()
+            .labels
+            .insert("com.docker.compose.oneoff".into(), "True".into());
+    }
+    let pre = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    let found: Vec<&str> = pre
+        .dependents
+        .iter()
+        .filter(|d| d.kind == "foreign_attachment")
+        .map(|d| d.text.as_str())
+        .collect();
+    assert_eq!(found, ["stopped container other-idle (project other)"]);
+
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let left = &t.lab.st().networks;
+    assert!(
+        !left
+            .iter()
+            .any(|n| n.name == "net-media" || n.name == "net-rp-media"),
+        "{left:?}"
+    );
+    let asked = t.judge.asked().pop().unwrap();
+    for (id, name) in [
+        ("compose_down", "other-idle"),
+        ("network_remove", "other-web"),
+    ] {
+        let (action, note) = said(&j, id);
+        assert!(action.contains(name) && note.contains(name), "{id}");
+        assert!(asked.steps.iter().any(|s| s == action), "{asked:?}");
+        for own in ["media-old", "other-run"] {
+            assert!(!action.contains(own) && !note.contains(own), "{action}");
+        }
+    }
+}
+
+/// What the down was about to take a network from is said when it fails too.
+#[tokio::test]
+async fn a_teardown_whose_down_fails_keeps_the_note_as_a_warning() {
+    let Some(t) = T::new() else { return };
+    t.lab.stopped_user("other-idle", "other", "net-media");
+    t.lab.st().fail_compose.push(ComposeVerb::Rmi);
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    let (j, _) = partial(e);
+    assert!(
+        j.warnings.iter().any(|w| w.contains("other-idle")),
+        "{:?}",
+        j.warnings
+    );
+}
+
+/// A container that is not running but still attached (paused, restarting) is
+/// one dependent, not two.
+#[tokio::test]
+async fn an_attached_container_that_is_not_running_is_listed_once() {
+    let Some(t) = T::new() else { return };
+    t.lab.stopped_user("other-paused", "other", "net-media");
+    {
+        let mut st = t.lab.st();
+        let net = st.networks.iter_mut().find(|n| n.name == "net-media");
+        net.unwrap()
+            .members
+            .push(hlctrl_priv::proto::docker_ops::NetworkMember {
+                container: "other-paused".into(),
+                ipv4: None,
+            });
+    }
+    let pre = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    let found: Vec<&str> = pre
+        .dependents
+        .iter()
+        .filter(|d| d.text.contains("other-paused"))
+        .map(|d| d.text.as_str())
+        .collect();
+    assert_eq!(found, ["container other-paused (project other)"]);
+    // Nor does the approval call it stopped: docker refuses its network.
+    assert!(!pre.steps.iter().any(|s| s.action.contains("other-paused")));
+}
+
+/// A stopped container that cannot be read is said in the approval and the
+/// journal, and stops neither a teardown nor a route removal.
+#[tokio::test]
+async fn an_unreadable_stopped_container_is_said_and_stops_no_removal() {
+    use super::route::RouteAction;
+    let Some(t) = T::new() else { return };
+    super::route::route(&t.ctx(), route_req("books", RouteAction::Add))
+        .await
+        .unwrap();
+    t.lab.stopped_user("not a name", "other", "elsewhere");
+    let j = super::route::route(&t.ctx(), route_req("books", RouteAction::Remove))
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let (action, note) = said(&j, "network_remove");
+    assert!(action.contains("not a name") && note.contains("not a name"));
+
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    let (action, note) = said(&j, "compose_down");
+    assert!(action.contains("not a name") && note.contains("not a name"));
+}
+
+/// `own_networks` says what it finds too: a network the down left goes, and
+/// the detail names the stopped container that needed it.
+#[tokio::test]
+async fn own_networks_names_a_stopped_container_that_needs_one() {
+    let Some(t) = T::new() else { return };
+    t.lab
+        .st()
+        .networks
+        .push(super::lab::network("media_left", "media", false, &[]));
+    t.lab.st().down_keeps.push("media_left".into());
+    t.lab.stopped_user("other-idle", "other", "media_left");
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert_eq!(j.outcome, super::Outcome::Complete, "{}", j.render());
+    assert!(!t.lab.st().networks.iter().any(|n| n.name == "media_left"));
+    assert!(said(&j, "own_networks").1.contains("other-idle"));
+}
+
 #[tokio::test]
 async fn a_route_whose_up_fails_stops_before_the_confirm() {
     use super::route::RouteAction;
@@ -1417,6 +1744,10 @@ async fn a_blocker_that_appears_after_the_plan_removes_nothing_on_btrfs() {
             Some("lifecycle:destroy_blocked"),
             "{late}: {cause:?}"
         );
+        assert!(
+            !cause.to_string().contains("nothing was changed"),
+            "{late}: {cause}"
+        );
         {
             let st = t.lab.st();
             let under = format!("{}/.snapshots/pre-", media.display());
@@ -1508,7 +1839,7 @@ async fn a_btrfs_destroy_that_stops_part_way_names_what_is_gone() {
 async fn a_failed_down_stops_the_teardown_on_every_backend() {
     for fs in [Filesystem::Zfs, Filesystem::Btrfs, Filesystem::Directory] {
         let Some(t) = T::on(fs) else { return };
-        t.lab.st().fail_compose.push(ComposeVerb::Down);
+        t.lab.st().fail_compose.push(ComposeVerb::Rmi);
         let e = super::teardown::teardown(&t.ctx(), teardown_req())
             .await
             .unwrap_err();

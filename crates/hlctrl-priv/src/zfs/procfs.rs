@@ -8,8 +8,9 @@
 //! client id) — never a caller string.
 
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use rustix::fs::{AtFlags, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, Dev, Mode, OFlags, Stat, StatxFlags};
 use rustix::io::Errno;
 
 use crate::fsops::FsOpError;
@@ -23,6 +24,8 @@ pub const PROC: &str = "/proc";
 #[derive(Debug)]
 pub struct ProcRoot {
     fd: OwnedFd,
+    /// How many calls were refused (`EACCES`) past every try.
+    lasting: AtomicU32,
 }
 
 /// The buffers [`ProcRoot::read_lines`] reads through, kept by the caller so
@@ -68,6 +71,11 @@ fn gone(e: Errno) -> bool {
 /// (`EACCES`): about a quarter of a second in all.
 const ACCESS_PAUSES_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
+/// How many lasting refusals one [`ProcRoot`] waits out. Past it a refused
+/// call is not tried again, so a walk over many processes root is refused
+/// waits about four seconds in all, not a quarter of a second for each.
+const LASTING_MAX: u32 = 16;
+
 /// `op`, tried again after each of [`ACCESS_PAUSES_MS`] while it fails
 /// `EACCES` and `root` holds.
 ///
@@ -98,12 +106,22 @@ fn retry_access<T>(
     r
 }
 
-/// [`retry_access`] as root when the helper is, sleeping between tries.
-fn with_access_retry<T>(op: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
-    retry_access(rustix::process::geteuid().is_root(), std::thread::sleep, op)
-}
-
 impl ProcRoot {
+    /// [`retry_access`] as root when the helper is, sleeping between tries,
+    /// until [`LASTING_MAX`] calls were refused past every try.
+    fn with_access_retry<T>(
+        &self,
+        op: impl FnMut() -> rustix::io::Result<T>,
+    ) -> rustix::io::Result<T> {
+        let wait = rustix::process::geteuid().is_root()
+            && self.lasting.load(Ordering::Relaxed) < LASTING_MAX;
+        let r = retry_access(wait, std::thread::sleep, op);
+        if matches!(r, Err(Errno::ACCESS)) {
+            self.lasting.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    }
+
     /// Open `base` (`/proc`, or a test's stand-in).
     ///
     /// # Errors
@@ -111,12 +129,15 @@ impl ProcRoot {
     /// [`FsOpError::Syscall`].
     pub fn open(base: &str) -> Result<Self, FsOpError> {
         fixed::open_nofollow(base, OFlags::PATH | OFlags::DIRECTORY)
-            .map(|fd| Self { fd })
+            .map(|fd| Self {
+                fd,
+                lasting: AtomicU32::new(0),
+            })
             .map_err(|e| FsOpError::syscall("open(/proc)", e))
     }
 
     fn open_at(&self, rel: &str, flags: OFlags) -> Result<Option<OwnedFd>, FsOpError> {
-        match with_access_retry(|| {
+        match self.with_access_retry(|| {
             rustix::fs::openat(
                 self.fd.as_fd(),
                 rel,
@@ -247,10 +268,39 @@ impl ProcRoot {
     ///
     /// [`FsOpError::Syscall`] (`EACCES` included).
     pub fn stat(&self, rel: &str) -> Result<Option<Stat>, FsOpError> {
-        match with_access_retry(|| rustix::fs::statat(self.fd.as_fd(), rel, AtFlags::empty())) {
+        match self.with_access_retry(|| rustix::fs::statat(self.fd.as_fd(), rel, AtFlags::empty()))
+        {
             Ok(st) => Ok(Some(st)),
             Err(e) if gone(e) => Ok(None),
             Err(e) => Err(FsOpError::syscall("stat(/proc)", e)),
+        }
+    }
+
+    /// The device of what `rel` leads to, a final (magic) link followed, and
+    /// nothing else of it: the same value as [`stat`](Self::stat)'s `st_dev`.
+    /// `None` when gone.
+    ///
+    /// It is `statx` with an empty mask. The kernel always fills the device
+    /// in, and a filesystem asked for no attribute need not read the inode:
+    /// FUSE refuses (`EACCES`) every caller outside the user namespace a
+    /// mount was made in, host root included, unless the mask is empty. So a
+    /// process whose cwd is on such a mount can still be told from one on
+    /// the filesystem a scan looks for.
+    ///
+    /// # Errors
+    ///
+    /// [`FsOpError::Syscall`] (`EACCES` included: following the link is
+    /// still subject to the ptrace check).
+    pub fn device(&self, rel: &str) -> Result<Option<Dev>, FsOpError> {
+        match self.with_access_retry(|| {
+            rustix::fs::statx(self.fd.as_fd(), rel, AtFlags::empty(), StatxFlags::empty())
+        }) {
+            Ok(st) => Ok(Some(rustix::fs::makedev(
+                st.stx_dev_major,
+                st.stx_dev_minor,
+            ))),
+            Err(e) if gone(e) => Ok(None),
+            Err(e) => Err(FsOpError::syscall("statx(/proc)", e)),
         }
     }
 
@@ -261,7 +311,7 @@ impl ProcRoot {
     ///
     /// [`FsOpError::Syscall`] (`EACCES` included).
     pub fn read_link(&self, rel: &str) -> Result<Option<Vec<u8>>, FsOpError> {
-        match with_access_retry(|| rustix::fs::readlinkat(self.fd.as_fd(), rel, Vec::new())) {
+        match self.with_access_retry(|| rustix::fs::readlinkat(self.fd.as_fd(), rel, Vec::new())) {
             Ok(s) => Ok(Some(s.into_bytes())),
             Err(e) if gone(e) => Ok(None),
             Err(e) => Err(FsOpError::syscall("readlink(/proc)", e)),
@@ -364,6 +414,53 @@ mod tests {
             (Err(Errno::PERM), 1, 0)
         );
         assert_eq!(retried(true, &[Ok(())]), (Ok(()), 1, 0));
+    }
+
+    /// The device lookup answers what `stat` does, across filesystems and
+    /// through a link; a missing entry is `None`, a refusal an error of its
+    /// own call.
+    #[test]
+    fn the_device_is_the_one_stat_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProcRoot::open(dir.path().to_str().unwrap()).unwrap();
+        let targets = ["/", "/proc", "/dev", "/dev/shm", "/sys", "/tmp"];
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, t) in targets.iter().enumerate() {
+            let link = format!("l{i}");
+            std::os::unix::fs::symlink(t, dir.path().join(&link)).unwrap();
+            let stat = root.stat(&link).unwrap().map(|s| s.st_dev);
+            assert_eq!(root.device(&link).unwrap(), stat, "{t}");
+            seen.extend(stat);
+        }
+        assert!(seen.len() > 1, "more than one filesystem was compared");
+        assert_eq!(root.device("nope").unwrap(), None);
+        // The kernel's own magic links.
+        let proc = ProcRoot::open(PROC).unwrap();
+        for l in ["self/cwd", "self/root", "self/exe"] {
+            assert_eq!(
+                proc.device(l).unwrap(),
+                proc.stat(l).unwrap().map(|s| s.st_dev),
+                "{l}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_device_lookup_names_its_syscall_and_is_counted() {
+        if rustix::process::geteuid().is_root() {
+            return crate::test_require::skip("an unprivileged uid (root is refused nothing)");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::zfs::test_support::refuse(dir.path(), "x");
+        let root = ProcRoot::open(dir.path().to_str().unwrap()).unwrap();
+        match root.device("x").unwrap_err() {
+            FsOpError::Syscall { syscall, errno } => {
+                assert_eq!((syscall, errno), ("statx(/proc)", Errno::ACCESS));
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(root.stat("x").is_err());
+        assert_eq!(root.lasting.load(Ordering::Relaxed), 2);
     }
 
     fn lines_of(content: &[u8], max_line: usize) -> Lines {

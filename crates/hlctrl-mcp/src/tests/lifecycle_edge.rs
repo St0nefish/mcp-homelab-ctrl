@@ -63,6 +63,50 @@ fn assert_steps_listed(summary: &str, actions: &[&str]) {
     }
 }
 
+/// An uninspected process refuses the teardown before the prompt;
+/// `accept_uninspected` runs it, and the prompt names the process.
+#[tokio::test]
+async fn teardown_accepts_an_uninspected_process_only_when_told() {
+    let Some(lab) = Lab::new() else { return };
+    lab.uninspected(4242, "fuse-overlayfs");
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["rule"], "lifecycle:destroy_blocked", "{}", out.0);
+    assert_eq!(out.0["data"]["blockers"][0]["pid"], 4242, "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    let mut a = teardown_args();
+    a["accept_uninspected"] = json!(true);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(a)),
+    )
+    .await;
+    assert_eq!(out.0["outcome"], "complete", "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert_steps_listed(&asked[0], &["process 4242 (fuse-overlayfs)"]);
+    // A process names itself, and the journal's actions quote it.
+    assert!(
+        out.0["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["action"].as_str().unwrap().contains("fuse-overlayfs")),
+        "{}",
+        out.0
+    );
+    assert!(
+        crate::untrusted::paths("homelab_project_teardown").contains(&"/steps/*/action"),
+        "the actions are marked"
+    );
+}
+
 #[tokio::test]
 async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     let Some(lab) = Lab::new() else { return };
@@ -104,12 +148,12 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     assert_steps_listed(
         &asked[0],
         &[
-            "compose down media on box4",
+            "compose down --rmi all media on box4",
             "destroy dataset tank/apps/media",
             "remove sanoid sections at or under tank/apps/media",
         ],
     );
-    // Through the helper: compose.run down, then traefik's up.
+    // Through the helper: compose.run down --rmi all, then traefik's up.
     let runs: Vec<(String, ComposeVerb)> = lab
         .st()
         .compose
@@ -119,7 +163,7 @@ async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
     assert_eq!(
         runs,
         vec![
-            ("media".to_string(), ComposeVerb::Down),
+            ("media".to_string(), ComposeVerb::Rmi),
             ("traefik".to_string(), ComposeVerb::Up)
         ]
     );
@@ -351,6 +395,44 @@ async fn route_add_asks_with_the_rp_change_and_runs_its_steps() {
     assert_eq!(out["changelog"]["logged"], true, "{out}");
 }
 
+/// A route remove goes ahead whatever stopped container needs the network:
+/// the approval and the step's detail name it, both marked as others' text.
+/// It is asked about though traefik's file, which never declared the network,
+/// is not edited.
+#[tokio::test]
+async fn route_remove_names_the_stopped_container_that_needs_the_network() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().networks.push(hlctrl_core::lifecycle::lab::network(
+        "net-rp-books",
+        "traefik",
+        true,
+        &[],
+    ));
+    lab.stopped_user("other-idle", "other", "net-rp-books");
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_route",
+        &[Answer::Approved],
+        server.homelab_project_route(args(
+            json!({"node": "box4", "slug": "books", "action": "remove", "reason": "r"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert_eq!(out["outcome"], "complete", "{out}");
+    let step = out["steps"].as_array().unwrap().last().unwrap();
+    for said in [&step["action"], &step["detail"]["note"]] {
+        assert!(said.as_str().unwrap().contains("other-idle"), "{out}");
+    }
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("other-idle"), "{}", asked[0]);
+    let paths = crate::untrusted::paths("homelab_project_route");
+    for p in ["/steps/*/action", "/steps/*/detail"] {
+        assert!(paths.contains(&p), "{p}");
+    }
+}
+
 #[tokio::test]
 async fn create_runs_unasked_with_configured_props_and_asks_for_a_route() {
     let Some(lab) = Lab::new() else { return };
@@ -578,7 +660,7 @@ async fn teardown_refusal_and_partial_run_on_btrfs_and_directory() {
     };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
-    lab.st().fail_compose.push(ComposeVerb::Down);
+    lab.st().fail_compose.push(ComposeVerb::Rmi);
     let (Json(out), _) = in_asking_session(
         "homelab_project_teardown",
         &[Answer::Approved],

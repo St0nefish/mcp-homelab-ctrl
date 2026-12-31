@@ -57,6 +57,11 @@ pub struct ComposeResult {
     /// when nothing was dropped.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped_lines: u64,
+    /// An `rmi` ran without every profile, so it may have left containers and
+    /// images behind (the helper said `RMI_WITHOUT_PROFILES`). Kept whatever
+    /// the tail dropped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_profiles: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -262,6 +267,7 @@ mod tests {
             lock_failed: false,
             stage: None,
             dropped_lines: 0,
+            without_profiles: false,
             error: None,
         }
     }

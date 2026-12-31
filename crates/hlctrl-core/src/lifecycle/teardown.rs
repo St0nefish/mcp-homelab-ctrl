@@ -10,12 +10,24 @@
 //! on btrfs `btrfs.destroy_preflight` less what the teardown resolves (its
 //! `pre-` snapshots, its compose files, its own containers); on a directory
 //! node the tree walked ([`super::storage::walk`]: a mount, symlink or
-//! hard-linked file in it) and another project binding into it. Anything
+//! hard-linked file in it) and another project binding into it. A process
+//! the node cannot inspect may hold the dataset or subvolume: the admin's
+//! `accept_uninspected` clears it on ZFS for the whole call, the replica
+//! included, and on btrfs for the plan only, since the node refuses the
+//! delete while it still runs after `compose_down`. Anything
 //! else refuses the call for every caller, nothing done. The traefik project
 //! and the server's own project are refused too.
 //!
-//! Steps: `compose_down`; `own_networks` (each network labelled with the
-//! project still present, removed); the route remove steps for every
+//! Steps: `compose_down` (`docker compose down --rmi all`: the containers,
+//! the networks and the images of the services. Compose removes an image
+//! without force, so docker keeps one any other container uses, running or
+//! stopped, and compose counts neither that nor an image already gone as a
+//! failure: the step can run again, and does while compose renders the
+//! project, so images an earlier run left are still removed. A stopped
+//! container of another project that needs one of the networks does not keep
+//! it: the step's text, which the owner approves, and its detail name it);
+//! `own_networks` (each network labelled with the project still present,
+//! removed); the route remove steps for every
 //! `net-rp-*` network of the project no other project joins, in one edit of
 //! traefik's compose file ([`super::route::plan_remove_all`]; found in its
 //! compose files, read as written when compose does not render the project
@@ -46,6 +58,7 @@ use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
+use super::network_users::{add_note, stopped_note};
 use super::route::RoutePlan;
 use super::scan::{self, Subject};
 use super::storage::Storage;
@@ -67,12 +80,19 @@ pub fn baseline_forgotten(j: &Journal) -> bool {
         .is_some_and(|s| s.status == super::StepStatus::Done)
 }
 
+/// Whether the node has no container and no network of the project.
+fn nothing_running(at: &Located) -> bool {
+    at.containers.is_empty() && at.networks.is_empty()
+}
+
 /// A teardown call.
 #[derive(Debug, Clone, Default)]
 pub struct TeardownReq {
     pub node: String,
     pub project: String,
     pub release_holds: Vec<HoldRef>,
+    /// Go on although a process could not be inspected (admin only).
+    pub accept_uninspected: bool,
     pub keep_replica: bool,
 }
 
@@ -385,8 +405,10 @@ fn refuse(reason: &str, message: String) -> HlError {
 /// # Errors
 ///
 /// `denied` (`lifecycle:traefik_project`, `lifecycle:destroy_blocked`,
+/// `admin_only` for a tenant's `accept_uninspected`,
 /// `self_target` through the judge), `not_found`, and the reads'.
 pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPlan> {
+    crate::fs::holders::require_admin_to_accept(req.accept_uninspected, ctx.caller.kind())?;
     let node = req.node.clone();
     let at = locate(ctx, &node, &req.project).await?;
     if let Ok((tp, _)) = ctx.traefik(&node)
@@ -414,7 +436,10 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     .await?;
     let opts = DestroyOptions {
         release_holds: req.release_holds.clone(),
+        accept_uninspected: req.accept_uninspected,
     };
+    // The processes the caller accepts, for the step the owner approves.
+    let mut accepted: Vec<String> = Vec::new();
     let mut left = Vec::new();
     if let Some(ds) = &at.dataset {
         let zfs = ctx.zfs(&node, Lifecycle::Teardown.op()).await?;
@@ -422,6 +447,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             .dataset_destroy_preflight(ds)
             .await
             .map_err(HlError::from)?;
+        if opts.accept_uninspected {
+            accepted.extend(pre.holders.uninspected.iter().map(ToString::to_string));
+        }
         let binding: Vec<Blocker> = pre
             .unresolved(&opts)
             .into_iter()
@@ -437,8 +465,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             return Err(HlError::Denied {
                 message: format!(
                     "{ds} cannot be destroyed ({} blocker(s): holds, clones, mounts or holders \
-                     outside the project); nothing was changed. data.blockers lists them; \
-                     release_holds covers a hold",
+                     outside the project, or processes that could not be inspected); nothing was \
+                     changed. data.blockers lists them; release_holds covers a hold, \
+                     accept_uninspected (operator) an uninspected process",
                     binding.len()
                 ),
                 data,
@@ -448,8 +477,14 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     match at.storage {
         Storage::Zfs => {}
         Storage::Btrfs => {
-            let binding =
-                super::storage::btrfs_blockers(ctx, &node, &at.dir, &at.containers).await?;
+            let binding = super::storage::btrfs_blockers(
+                ctx,
+                &node,
+                &at.dir,
+                &at.containers,
+                req.accept_uninspected,
+            )
+            .await?;
             if !binding.is_empty() {
                 return Err(blocked(
                     &at.dir,
@@ -513,7 +548,8 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             ));
         }
     }
-    let route = super::route::plan_remove_all(ctx, &node, &at.project, &own_rp).await?;
+    let route =
+        super::route::plan_remove_all(ctx, &node, &at.project, &own_rp, &at.containers).await?;
     let replica = match (&at.dataset, ctx.node_standards(&node).replica) {
         (Some(ds), Some(r)) if !req.keep_replica => Some((
             r.node.clone(),
@@ -522,10 +558,18 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         )),
         _ => None,
     };
+    let own_nets = at.networks.iter().cloned().collect();
+    let needed = stopped_note(ctx, &node, &at.project, &own_nets, &at.containers)
+        .await
+        .map_or_else(String::new, |n| format!("; {n}"));
     let mut steps = vec![
         PlannedStep::new(
             "compose_down",
-            format!("compose down {} on {node}", at.project),
+            format!(
+                "compose down --rmi all {} on {node} (its containers and networks, and its \
+                 services' images; an image a container of another project uses is kept{needed})",
+                at.project
+            ),
         ),
         PlannedStep::new(
             "own_networks",
@@ -536,11 +580,24 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         steps.extend(r.steps.iter().cloned());
     }
     let gone = at.storage.after_teardown();
+    let accepting = match (req.accept_uninspected, at.storage) {
+        (false, _) | (true, Storage::Directory) => String::new(),
+        (true, Storage::Zfs) if accepted.is_empty() => {
+            "; accepting any process that cannot be inspected".to_string()
+        }
+        (true, Storage::Zfs) => format!(
+            "; accepting any process that cannot be inspected, now: {}",
+            accepted.join("; ")
+        ),
+        (true, Storage::Btrfs) => "; a process that still cannot be inspected then stops this \
+                                   step, nothing removed"
+            .to_string(),
+    };
     match (&at.dataset, at.storage) {
         (Some(ds), _) => {
             steps.push(PlannedStep::new(
                 "destroy",
-                format!("destroy dataset {ds} (zfs destroy -r; {gone})"),
+                format!("destroy dataset {ds} (zfs destroy -r; {gone}){accepting}"),
             ));
             steps.push(PlannedStep::new(
                 "sanoid",
@@ -550,7 +607,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         (None, Storage::Btrfs) => steps.push(PlannedStep::new(
             "destroy",
             format!(
-                "delete btrfs subvolume {} with its compose files and pre- snapshots ({gone})",
+                "delete btrfs subvolume {} with its compose files and pre- snapshots ({gone}){accepting}",
                 at.dir
             ),
         )),
@@ -566,7 +623,14 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     if let Some((rn, rd)) = &replica {
         steps.push(PlannedStep::new(
             "destroy_replica",
-            format!("destroy replica {rd} on {rn}"),
+            format!(
+                "destroy replica {rd} on {rn}{}",
+                if req.accept_uninspected {
+                    "; accepting any process that cannot be inspected"
+                } else {
+                    ""
+                }
+            ),
         ));
     }
     // The compose baseline record outlives the directory unless the teardown
@@ -665,38 +729,64 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     let mut j = Journal::planned(Lifecycle::Teardown, node, p.at.project.as_str(), &p.steps);
     j.dependents = p.dependents.clone();
     let mut run = Run::new(j);
+    // Who needed a network, kept outside the step: one that fails has no
+    // detail to say it in.
+    let mut needed = None;
     run.step("compose_down", async {
-        if p.at.containers.is_empty() && p.at.networks.is_empty() {
+        // With nothing running there may still be images to remove, which
+        // only a project compose renders can name.
+        if nothing_running(&p.at) && p.at.compose.render_error.is_some() {
             return Ok(StepEnd::Skipped(
-                "no container or network of the project".into(),
+                "no container or network of the project, and compose cannot render it to \
+                 name its images"
+                    .into(),
             ));
         }
         ctx.judge
             .self_network(node, p.at.project.as_str(), "compose.down")
             .await?;
-        let d = ctx
+        // The down removes the project's networks itself. Docker keeps one
+        // with a running container of another project on it (`own_networks`
+        // then fails), but not one only a stopped container needs: the detail
+        // names that one.
+        let networks = p.at.networks.iter().cloned().collect();
+        needed = stopped_note(ctx, node, &p.at.project, &networks, &p.at.containers).await;
+        let mut d = ctx
             .compose
-            .run(node, &p.at.project, ComposeVerb::Down, &[])
+            .run(node, &p.at.project, ComposeVerb::Rmi, &[])
             .await?;
+        add_note(&mut d, needed.take());
         Ok(StepEnd::Done(d))
     })
     .await;
+    if let Some(n) = needed.take() {
+        run.warn(n);
+    }
+    let mut notes: Vec<String> = Vec::new();
     run.step("own_networks", async {
         let mut removed = Vec::new();
         for n in &p.at.networks {
-            if let StepEnd::Done(_) =
-                super::route::remove_network(ctx, node, n, Some(&p.at.project)).await?
+            if let StepEnd::Done(d) =
+                super::route::remove_network(ctx, node, n, &p.at.project).await?
             {
                 removed.push(n.clone());
+                notes.extend(d["note"].as_str().map(str::to_string));
             }
         }
         Ok(if removed.is_empty() {
             StepEnd::Skipped("none left after the down".into())
         } else {
-            StepEnd::Done(json!({"removed": removed}))
+            let mut d = json!({"removed": removed});
+            for n in notes.drain(..) {
+                add_note(&mut d, Some(n));
+            }
+            StepEnd::Done(d)
         })
     })
     .await;
+    for n in notes {
+        run.warn(n);
+    }
     if let Some(r) = &p.route {
         super::route::run_steps(ctx, r, &mut run).await;
     }
@@ -759,7 +849,11 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
     if let Some((rn, rd)) = &p.replica {
         run.step("destroy_replica", async {
             let zfs = ctx.zfs(rn, Lifecycle::Teardown.op()).await?;
-            match zfs.destroy_dataset(rd, &DestroyOptions::default()).await {
+            let opts = DestroyOptions {
+                accept_uninspected: p.opts.accept_uninspected,
+                ..DestroyOptions::default()
+            };
+            match zfs.destroy_dataset(rd, &opts).await {
                 Ok(o) => Ok(StepEnd::Done(json!({"node": rn, "destroyed": o.destroyed}))),
                 Err(e) => {
                     let e = HlError::from(e);

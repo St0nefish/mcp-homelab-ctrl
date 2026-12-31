@@ -439,6 +439,17 @@ async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
         });
     };
     orphan("media", "media-old");
+    // A volume only that orphan mounts.
+    let volume = |project: &str| {
+        lab.st()
+            .volumes
+            .push(hlctrl_core::lifecycle::lab::LabVolume {
+                name: format!("{project}_old"),
+                project: project.into(),
+                users: vec![format!("{project}-old")],
+            });
+    };
+    volume("media");
     let landed = Lab::landed(tmp.path()).len();
     let before = compose_text(&lab);
     let Json(pre) = server
@@ -451,6 +462,7 @@ async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
         statuses(&pre.0),
         vec![
             ("orphan_rm:media-old".to_string(), "not_run".to_string()),
+            ("volume:media_old".to_string(), "not_run".to_string()),
             ("verify".to_string(), "not_run".to_string())
         ]
     );
@@ -495,6 +507,7 @@ async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
     assert!(out.0.get("error").is_none(), "{}", out.0);
     assert_eq!(asked.len(), 1);
     assert!(!lab.st().containers.iter().any(|c| c.name == "media-old"));
+    assert!(lab.st().volumes.is_empty());
     assert_eq!(compose_text(&lab), before);
     assert_eq!(out.0["post_state"]["ok"], true, "{}", out.0);
     assert_eq!(out.0["changelog"]["logged"], true, "{}", out.0);
@@ -510,6 +523,7 @@ async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
     assert!(out.0.get("error").is_none(), "{}", out.0);
     orphan("photos", "photos-old");
     orphan("media", "media-old");
+    volume("photos");
     let tenant = grant_with(
         json!({"allow": [{"ops": ["service.remove", "service.remove_preflight"],
         "target": {"type": "project", "node": "box4", "project": "photos"}}]}),
@@ -536,6 +550,17 @@ async fn an_orphan_is_removed_on_both_sides_of_the_grant_line() {
     assert!(asked.is_empty(), "{asked:?}");
     assert!(!lab.st().containers.iter().any(|c| c.name == "photos-old"));
     assert!(lab.st().containers.iter().any(|c| c.name == "media-old"));
+    // The volume is the operator's to remove.
+    assert!(lab.st().volumes.iter().any(|v| v.name == "photos_old"));
+    assert!(
+        out.0["left_for_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["what"].as_str().unwrap().contains("photos_old")),
+        "{}",
+        out.0
+    );
 }
 
 /// `fragment: true` at the tool edge: the service lands in its own fragment

@@ -8,7 +8,7 @@ Steps:
   4. check net-rp-media exists, internal
 Reasons:
   - project.route runs the steps listed above, in order; a failed step stops it, and re-running the same call finishes it
-  - it adds net-rp-media on charlie's traefik, which recreates traefik (about 2 s without any route)
+  - it adds net-rp-media on charlie's traefik; an edit of its file recreates traefik (about 2 s without any route)
 Target (as the server resolved it):
   node: charlie
   project: traefik

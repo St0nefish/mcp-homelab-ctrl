@@ -1317,18 +1317,20 @@ and disagree resolve to the stricter (`propose` over `required` over
       "data": { "violations": [ … ] }, "message": "the compose check refuses: …",
       "hints": [
         { "rule": "floor:secret_dir", "usage_section": "secrets",
-          "text": "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding `secrets/` needs `secret_mounts` in the grant, which the owner sets." },
+          "text": "No grant admits this: deliver secrets with `secrets:`, `configs:` or `env_file:`, and keep `secrets/` out of binds and build contexts." },
         { "rule": "not_allowed", "usage_section": "bind-mounts", "text": "…" } ],
       "hints_note": "This is a policy refusal, not a tool fault: apply each hint, then retry once; do not try another route to the same path." }
     ```
 
     `hints` is computed from the structured rule ids, never from `message`
     (`hlctrl_core::hints`): for `helper` with `kind` `bind_denied`, one entry
-    per distinct `data.violations[].rule`, in the order the rules first
-    appear; for `denied`, one entry for its `rule`. Each entry's `rule` is
-    the rule as sent, `text` one
-    imperative sentence and `usage_section` the `homelab_usage` section that
-    explains it. `hints_note` is said once per error. A rule without a known
+    per distinct `data.violations[].rule` and text, in the order they first
+    appear (`floor:secret_dir` has one text for `lift: floor`, one for
+    `allowance:secret_mounts` or `listed`, and one covering both for a
+    violation without `lift`, so one refusal can carry two); for `denied`,
+    one entry for its `rule`. Each entry's `rule` is the rule as sent, `text`
+    one imperative sentence and `usage_section` the `homelab_usage` section
+    that explains it. `hints_note` is said once per error. A rule without a known
     fix contributes no entry (`io` in a violation is the helper failing to
     inspect the path, not a policy refusal); with no entry at all, both
     fields are absent. The same fields travel wherever the envelope does: a
@@ -1395,7 +1397,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     carries `"trusted": true` (and `"trusted_until"`, the RFC 3339 end, when
     the entry has one) and `text` ends `; trusted mode: on` (` until <time>`);
     otherwise neither key is present. The message ends with
-    `text`, then the hint of each distinct rule that is a `floor:*` id or
+    `text`, then each distinct hint of a rule that is a `floor:*` id or
     that a violation marked `lift: floor` names (`<rule> (no grant or
     baseline lifts it): <hint>` for the latter, `<rule>: <hint>` otherwise),
     and a note when a violation is `listed`. `hints` ends with one entry, rule
@@ -3366,7 +3368,8 @@ just to *look* at whether an update is pending.
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
   `false` — when true, also queries the registry of each image not referenced
   by digest, costing
-  one manifest lookup per unique image, two for a multi-platform index).
+  one manifest request per unique image, and up to three for one whose tag
+  serves a multi-platform index the node does not already hold).
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
@@ -3392,7 +3395,8 @@ just to *look* at whether an update is pending.
   - `not_checked` — `registry` was false.
   - `pinned` — the container's image reference is a digest (a compose
     file `standards:image_digest` refuses); nothing is asked.
-  - `checked` — the registry answered; `registry_digest` is its config digest.
+  - `checked` — the registry answered; `registry_digest` is the digest it
+    serves for the tag.
   - `check_failed` — the registry could not tell. Carries `kind` and
     `message` (the error with its causes). `kind` is one of `auth`
     (credentials missing or refused: `401`/`403`, a challenge the auth file
@@ -3404,10 +3408,19 @@ just to *look* at whether an update is pending.
     token realm for a registry not listed in `HL_REGISTRY_INSECURE`),
     `no_platform` (the index has no manifest for the local image's
     platform), `invalid_reference`, or `node_local_registry` (see below).
-- **`update_available`** — `true`: the registry holds a newer image than the
-  local one, and `docker compose pull` would fetch it. `false`: the registry
-  answered with the local image. `null` whenever `registry.state` is not
-  `checked` — "could not tell" is never reported as "nothing newer".
+    `not_found` also covers a comparison that needs the local image's digest
+    when the registry does not serve it: replaced since, or built locally (see
+    below).
+- **`registry_digest`** — the digest the registry serves for the image's tag
+  (an index's or a manifest's); `null` unless `registry.state` is `checked`.
+  On Docker's containerd image store it can equal `local_digest`. On the
+  classic store `local_digest` is a config digest, so the two differ even when
+  the image is current: read `update_available`, do not compare them.
+- **`update_available`** — `true`: the registry's tag holds a newer image for
+  the local image's platform, and `docker compose pull` would fetch it.
+  `false`: the registry answered with the local image. `null` whenever
+  `registry.state` is not `checked` — "could not tell" is never reported as
+  "nothing newer".
 - **Note:** unlike the write path this does **not** reject an ambiguous service
   name — checking every location a service runs on is a sensible read, and each
   result carries its own `node`/`key`.
@@ -3418,8 +3431,9 @@ just to *look* at whether an update is pending.
   `401` with a `Bearer` challenge fetches a token from the challenge's realm
   and retries; a `Basic` challenge retries with credentials. A
   multi-platform index is resolved to the entry matching the local image's
-  os/architecture/variant (from `docker.image_inspect`). The answer is that
-  manifest's config digest, compared with the local image id. Credentials
+  os/architecture/variant (from `docker.image_inspect`). The served digest is
+  the `Docker-Content-Digest` header, or the sha256 of the body when the header
+  is missing or malformed. Credentials
   come from the docker `config.json`-shaped file named by
   `HL_REGISTRY_AUTH_FILE` (`{"auths": {"<registry>": {"auth":
   "<base64 user:password>"}}}`, or `username`/`password`); unset, every
@@ -3428,6 +3442,21 @@ just to *look* at whether an update is pending.
   `127.0.0.0/8`, `::1`) names the node's own registry, which the server
   cannot reach: it is `check_failed` / `node_local_registry` and nothing is
   asked.
+- **Comparison:** digests are only compared; nothing is pinned or run by
+  digest. With `D` the served digest, `P` the platform manifest's (`D` for a
+  single manifest), `C` its config digest, and `R` the digests of the local
+  image's `RepoDigests` for the same repository, the first that applies
+  decides `update_available`:
+  1. `D` is in `R` or is the local image id: `false`.
+  2. `C` is the local id, or `P` is the local id or in `R`: `false`.
+  3. The local id is no `RepoDigests` digest (the classic store, or none
+     recorded): `true`.
+  4. Otherwise (the containerd store): `true` for a single manifest. For an
+     index, the local image's is fetched by the local id: `false` when its entry
+     for this platform is `P` (only another platform or an attestation
+     changed), else `true`. When the registry answers `404` for it (it was
+     replaced since, or the image was built locally), the image is
+     `check_failed` / `not_found` and `update_available` is `null`.
 - **Errors:** each `errors[]` entry is one failed project (or container), its
   cause in `error`. A project whose node was never reached has `error.error`
   `unreachable`; a `compose.ps` the helper refused carries the helper's error
@@ -3834,7 +3863,12 @@ or state rows reach the caller.
     `containers_known` is `false` when the helper could not match namespaces to
     containers, so none is attributed to one; `truncated` is `true` when the
     helper's walk of `/proc` stopped at its bound and the list may be
-    incomplete. Open file descriptors and memory maps are not inspected.
+    incomplete. `uninspected` (absent when there is none) lists the processes
+    the kernel refused the helper to look into (`EACCES`), each
+    `{ pid, comm, what, errno }`: `comm` is absent when it could not be read,
+    `what` names the refused `/proc/<pid>` entries (`ns/mnt`, `mountinfo`,
+    `cwd`, `root`, `exe`). Whatever else of such a process could be read is
+    still judged. Open file descriptors and memory maps are not inspected.
     `overlays` lists every overlay mount, in the host's mount table or a
     namespace's, with a directory on the hierarchy (empty when none):
     `mount_point` is where it is mounted, in the namespace it was found in;
@@ -3872,6 +3906,7 @@ or state rows reach the caller.
   | `container_holder` | `container`, `container_id`, `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A running container holds the dataset. Stop it. |
   | `namespace_holder` | `class` (`open_proc` or `ns_only`), `pid`, `comm`, `mnt_ns`, `namespace_mount`, `independent_mount`, `open_reference`, `mounts`, `host_peers` | A process, or a mount namespace that is not a container's, holds the dataset. No tool clears it: identify the namespace's owner from `pid` and stop it or have it exit, or unmount the dataset inside the namespace. |
   | `overlay_mount` | `mount_point`, `mnt_ns`, `host_namespace`, `dirs`, `containers` | An overlay mount has a directory on the hierarchy (as in `holders.overlays`). overlayfs keeps its own reference to its directories, so the dataset stays busy after its own mounts are unmounted and `zfs destroy -r` would fail busy part-way. Never cleared by a remediation: stop the `containers` that use it and unmount the overlay. |
+  | `uninspected_process` | `pid`, `comm` (absent when unreadable), `what`, `errno` | The kernel refused the helper an entry of this process (`holders.uninspected`), so it may hold the dataset. Stop it, or, as the **admin** only, accept it with `accept_uninspected`. |
   | `holder_scan_truncated` | — | The node's scan of mount namespaces stopped at its bound (`holders.truncated`), so a holder may be missing: the destroy is refused. Never cleared by a remediation. |
   | `mount_covered` | `dataset`, `mount_point` | A filesystem NFS clients hold state on is mounted, and every one of its mounts has another mount stacked over it, so nfsd's `unlock_filesystem` (which takes a path), which the destroy uses to release NFS state, would act on the covering filesystem. Never cleared by a remediation: unmount what is stacked over it. |
   | `dry_run_failed` | `error` | The helper refused or failed the dry run; `error` is its message. |
@@ -3905,7 +3940,8 @@ or state rows reach the caller.
   false, a container's namespace is classified `ns_only` and is judged the
   same way.
 
-  The destroy call clears exactly one kind: `hold`, with `release_holds`.
+  The destroy call clears two kinds: `hold`, with `release_holds`, and, for
+  the **admin** only, `uninspected_process`, with `accept_uninspected`.
   Every other kind, `mount_covered` included, is cleared on the node, and the
   preflight run again.
 
@@ -5988,7 +6024,8 @@ digest.
   `routine` (a routine op without `changelog: true`), the first that applies
   (§Conventions, *The automatic changelog entry*).
 
-  The success body also carries `dropped_lines` (when non-zero),
+  The success body also carries `dropped_lines` (when non-zero), `note` (an
+  `rmi` that could not enable every profile),
   `image_status` (`pull`), `stage` (`up`, for a `rebuild` with build options),
   and the request's `services`, `signal`, `no_cache`, `pull` and
   `force_recreate` when given.
@@ -6470,9 +6507,19 @@ compose files and runs `docker compose`.
       file no longer defines.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
-      volumes are kept. It is a superset of `down`. The
+      volumes are kept. For both callers it runs with every profile the project
+      declares enabled, so the containers and images of a service behind
+      `profiles:` go too; `down` leaves the containers of one compose's default
+      does not enable. When compose cannot list the profiles, or refuses the
+      project with all of them on (two profiles' services sharing a
+      `container_name`), it runs with compose's default, as `down` does, and
+      the success body's `note` says so. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
+    For both callers, and for `hlctrl compose` too, `down` and `rmi` do not
+    check stopped containers of other projects: docker keeps a network a
+    running container is attached to, but removes one only a stopped container
+    needs, which then cannot start. `homelab_project_teardown` names those.
   - `services` (array of strings, optional, default empty) —
     valid for `rm` only, with the same checks as on `homelab_compose`
     (wildcards, malformed names and more than 64 names are `invalid_input`;
@@ -6593,6 +6640,14 @@ emitted.
     default empty) — user holds to release, exactly as the preflight's `holds`
     listed them; they are released just before the destroy, after the unmount.
     A hold the fresh preflight does not find refuses the call.
+  - `accept_uninspected` (boolean, default false) — go on although the kernel
+    refused the node to inspect a process (`uninspected_process`), whichever
+    it is, in the fresh preflight and in the re-check after the unmount. It
+    clears no other blocker. If such a process does hold the dataset,
+    `zfs destroy -r` still fails busy and the dataset stays, but its snapshots
+    may already be gone. **Admin** only: a **tenant**'s call with `true` is
+    `denied` (rule `admin_only`) before anything is read. On btrfs see
+    §btrfs subvolumes.
   - `reason` (string, optional unless the `dataset.destroy` policy requires
     it) — the changelog summary of a successful destroy (see
     **Auto-changelog**).
@@ -6667,8 +6722,8 @@ emitted.
      step runs inside the session.
   3. A fresh preflight. A dataset it lists that the session does not hold
      (created since step 2) is refused as stale, as is a requested hold it did
-     not find, and any blocker not covered by `release_holds` refuses the
-     call, returning those blockers.
+     not find, and any blocker not covered by `release_holds` or
+     `accept_uninspected` refuses the call, returning those blockers.
   4. Every request that changes anything is built, and every guard evaluation
      made, before the first of them is sent. Each value in them is one the
      preflight enumerated, never the request's own: the request only selects
@@ -6696,6 +6751,7 @@ emitted.
      host namespace or another (ZFS's own `.zfs/snapshot` automounts aside),
      or an overlay with a directory on it (placed by the `mountpoint`
      properties too, so it is still found once the hierarchy is unmounted),
+     or a process that cannot be inspected (unless `accept_uninspected`),
      aborts the run here with nothing destroyed, and the survivors are
      returned as `blockers`.
   9. Release the named holds (`zfs.release`, `released_hold`).
@@ -6805,15 +6861,16 @@ emitted.
     mounted: `host_mount` (`systemd_mount_unit` for a mount with a unit),
     `container_holder` and `namespace_holder` entries for
     every namespace that still mounts the hierarchy, whether or not the
-    preflight judged it blocking, and an `overlay_mount` entry for every
-    overlay with a directory on it. A surviving mount of a dataset the guard hides
+    preflight judged it blocking, an `overlay_mount` entry for every
+    overlay with a directory on it, and an `uninspected_process` entry for
+    every process that could not be inspected and was not accepted. A surviving mount of a dataset the guard hides
     reads `(hidden by the guard)` in both `source` and `mount_point`.
 
   | Code | When | Anything changed? |
   |---|---|---|
   | `reason_required` | the `dataset.destroy` policy requires a `reason` and none was given | no |
   | `invalid_input`, `unknown_node`, `not_found`, `ambiguous`, `unreachable`, `config`/`io` | the target cannot be resolved or read, as for the preflight tool (a missing dataset is `not_found`); `invalid_input` also for a pool's root dataset the guard would allow destroying | no |
-  | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it | no |
+  | `denied` | the guard will not let the dataset be named, or refuses `Destroy` on it; a tenant passed `accept_uninspected` (rule `admin_only`) | no |
   | `locked` | another operation holds a key of the lock set past the 10 s wait | no |
   | `helper` (`kind: schema`) | the hierarchy needs more lock keys than one session may declare (4096) | no |
   | `fs` | refused for unresolved blockers (`message` lists them, `blockers` carries them; a descendant the guard refuses or hides is one), a dataset created since the lock set was read, or a requested hold the fresh preflight did not find | no |
@@ -6838,7 +6895,7 @@ emitted.
 
   ```text
   hlctrl dataset-destroy <dataset> [--node <name>] [--dry-run] [--yes | -y]
-                         [--release-holds] [--reason <text>]
+                         [--release-holds] [--accept-uninspected] [--reason <text>]
                          [--changelog | --no-changelog]
   ```
 
@@ -6849,11 +6906,13 @@ emitted.
   always prints the preflight first. `--dry-run` stops there and exits 1 when
   blockers remain that the requested remediation flags do not cover, so its
   exit status says whether the same flags without `--dry-run` would proceed.
-  A dry run that reports blockers the flags do cover exits 0.
+  A dry run that reports blockers the flags do cover exits 0; on btrfs no flag
+  covers a blocker (§btrfs subvolumes).
   Otherwise the dataset name must be retyped to confirm, unless `--yes` (`-y`);
   a stdin that is not a terminal is refused without `--yes`. `--release-holds`
   releases every hold the preflight lists, and the destroy re-checks each
-  against its fresh preflight. NFS needs no flag, as above.
+  against its fresh preflight. `--accept-uninspected` is the tool's
+  `accept_uninspected`. NFS needs no flag, as above.
 
   Step narration always goes to stderr. With the global `-o json` flag the
   preflight printed ahead of the confirmation does too, so stdout stays a single
@@ -6957,14 +7016,20 @@ directory; anything else is `invalid_input` before any node is asked.
   (`mount_point`, `fs_type`; an overlay over it too), `namespace_mount`
   (`pid`, `comm`, `mnt_ns`, `container`), `open_reference` (`pid`, `comm`,
   `container`: a cwd, root or executable on it), `project_directory`
-  (`project`), `scan_truncated`.
+  (`project`), `scan_truncated`, and `uninspected_process` (`pid`, `comm`,
+  `what`, `errno`: a process the kernel refused the helper to look into).
 - **destroy** (`btrfs.destroy_preflight`, then `btrfs.subvolume_delete`):
   deletes that one subvolume once the id at the path is the one the preflight read
   (`btrfs subvolume delete --commit-after`), never recursive. The helper
   recomputes the blockers under its lock and refuses while any stands
   (`helper`, `kind: conflict`, reason `blocked`, `data.blockers`), and
-  refuses a different subvolume at the path (`changed`). Nothing is
-  remediated: destroy its snapshots first, stop what uses it. Returns
+  refuses a different subvolume at the path (`changed`). A process that
+  could not be inspected refuses the call (`denied`, rule
+  `uninspected_process`, `data.blockers`). The admin's `accept_uninspected`
+  sends the delete all the same, and the helper refuses it, for every
+  caller, while it still cannot inspect a process (`helper`, `kind: io`,
+  `data.pid`): stop the process. A tenant's `accept_uninspected` is
+  `denied` (rule `admin_only`). Nothing is remediated: destroy its snapshots first, stop what uses it. Returns
   `dataset`, `subvolume_id`, `destroyed: true`, `before`, `node`,
   `changelog`.
 - **snapshot_list** (`btrfs.snapshots`, read-only): the read-only snapshots
@@ -6989,7 +7054,9 @@ The changelog area of a btrfs change is `btrfs`. The `hlctrl` commands of the
 same names (`dataset-create`, `dataset-destroy`, `snapshot-list`,
 `snapshot-create`, `snapshot-destroy`) take the same paths with the same
 refusals; `hlctrl dataset-destroy --dry-run` prints the btrfs preflight and
-exits 1 when anything blocks.
+exits 1 when anything blocks, an uninspected process included: with
+`--accept-uninspected` too, because the helper refuses the delete while one
+runs.
 
 ### `homelab_dataset_create`
 
@@ -8961,7 +9028,9 @@ undone.
 ### `homelab_project_route`
 
 Give a project its own reverse-proxy network on a node's traefik, or take
-one away. Op `project.route`, mode `dynamic` (trigger `rp_change`).
+one away. Op `project.route`, mode `dynamic` (trigger `rp_change`: an edit of
+traefik's file, or a removal whose steps name a stopped container or say that
+one could not be checked).
 
 **Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
 `[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`
@@ -8997,9 +9066,15 @@ creates the network; traefik restarts, about 2 s for every route; on the
 server's own node the response may be lost, and the changelog entry's run
 id finds the outcome); then for `add` `confirm` (the network exists,
 internal, labelled with the traefik project), for `remove`
-`network_remove` (`docker.network_remove`, refused while a container is
-attached: `lifecycle_incomplete` with the cause `conflict`, reason
-`in_use`).
+`network_remove` (`docker.network_remove`, refused while a running container
+is attached: `lifecycle_incomplete` with the cause `conflict`, reason `in_use`,
+`data.target` and `data.containers`). A container that is not running and
+needs the network cannot start without it, and does not stop the removal: the
+step's text names it, so the approval does, and `detail.note` says what was
+found just before the removal. Both also say which containers could not be
+inspected. Docker's member list holds running containers only, so the others
+are read with `docker.ps` and `docker.container_detail`; a one-off (a job, a
+`docker compose run`) does not count.
 
 **CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
 [--reason R] [--changelog | --no-changelog]`; `-o json` prints the journal.
@@ -9393,8 +9468,13 @@ would), `kept` and `left_for_you`, each item `{kind, name, detail?,
 irreversible?, why?, shared_with?}`:
 
 - **removed:** its containers; each project network only it joins (not
-  external; kept when a container outside the service is attached to it,
-  or docker labels it with another project); each named volume only it
+  external; kept when a container outside the service is attached to it, when
+  one that is not running needs it (its `why` names the container; a one-off,
+  such as a job, does not count, since nothing starts it again), or when
+  docker labels it with another project; in `left_for_you` when a container
+  could not be inspected, which it names. For the **admin** that is every
+  container of the node, for a **tenant** its own project's: `warnings` says
+  that other projects' stopped containers were not checked); each named volume only it
   mounts (not external); each bind beneath the project directory only it
   uses (`bind_dir`, `bind_file`), and each `env_file` and config file
   beneath it only it reads; a bind directory that is a child dataset of the
@@ -9436,7 +9516,9 @@ it through `dir.remove_tree` for the admin, an empty directory or a file
 for a tenant; each removal takes the project lock and a `pre-` snapshot,
 none on a directory node: no undo); `volume:<name>` (`docker.volume_remove`,
 IRREVERSIBLE: no snapshot holds a volume); `network:<name>`
-(`docker.network_remove`, the project's own); `dataset:<name>` (`zfs
+(`docker.network_remove`, the project's own; a stopped container that came to
+need it since the plan is named as in `homelab_project_route`'s
+`network_remove`); `dataset:<name>` (`zfs
 destroy` of the child dataset with its snapshots, IRREVERSIBLE: the
 project's `pre-` snapshot does not hold a child dataset) and
 `sanoid:<name>` (its sections); `subvolume:<path>` (deleted with its `pre-`
@@ -9461,22 +9543,44 @@ step, so the removal is unverified, never `ok`.
 **An orphan service.** A name the project's render does not define, whose
 containers are still on the node carrying the project and service labels
 (what `homelab_drift` reports under `orphan_containers`), is removed by the
-same call. The plan is then the containers and nothing else: one step per
+same call, whatever the compose file's syntax: no file is edited, so
+`lifecycle:edit_by_hand` does not apply. The plan is one step per
 container, `orphan_rm:<container>` (`docker.container_remove`, kind
 `orphan`: docker stops a running container first — which is what removing
 the service asked for — then removes it with `docker rm` **without `-v`**,
-so its anonymous volumes stay), then `verify` (no container of the project
-carries that service label any more). `removed` lists each as
-`orphan_container` with its state, and a running one says it is stopped
-first. There is no definition left to trace from, so no data, volume,
-network, env key or file is classified: `remove_data` has no effect (said
-in `warnings`), `left_for_you` always names the anonymous volumes of the
-removed containers and the data that is not traced, and the compose files
-are not touched. The last-service rule and the dependents check do not
-apply: an orphan is not one of the project's services. Compose one-offs of
+so its anonymous volumes stay); then, for the admin, `volume:<name>`
+(IRREVERSIBLE) and `network:<name>` for what only the orphan used; then
+`verify` (no container of the project carries that service label any more,
+and `residual` lists a planned volume or network still there). `removed`
+lists each container as `orphan_container` with its state, and a running
+one says it is stopped first.
+
+A volume or network is removed only when all of these hold: it carries the
+project's compose label; no container outside the ones being removed uses
+it, stopped ones included (`docker.volume_ls` names a volume's users;
+`docker.networks` lists only running members, so every other container that
+is not running is read with `docker.container_detail`); no compose or
+included file of the project declares it (read from the files as written, merge keys
+applied, and the render); and no other project the helper lists declares
+that docker name, `external` or not, whether or not that project has a
+container (`compose.discover`, then `compose.config` of each, read only when
+something is left to remove). The volumes follow `remove_data`; the networks go
+either way. One that is shared, declared (by another project: its `why` names it), not
+labelled with the project or kept by `remove_data: false` is in `kept` or `left_for_you`; so is one that
+cannot be shown to be the orphan's alone (a compose file not read or
+parsed, a truncated list, a container that cannot be inspected, another project
+that does not render or whose files were not all read, which the item names). The volume
+and network lists are the admin's, so for a **tenant** nothing but the
+containers is removed: the volumes and networks they used are in
+`left_for_you` (`kept` when a compose file declares them).
+
+No definition is left to trace anything else from: `left_for_you` always
+names the anonymous volumes of the removed containers and the binds,
+datasets, env keys and files that are not traced, and the compose files are
+not touched. The last-service rule and the dependents check do not apply: an orphan is not one of the project's services. Compose one-offs of
 that label (`<project>-<service>-job-<hex>`) are left out of the plan and
 listed in `warnings` for the job tools. `plan_digest` covers the container
-set, so a container that appeared, went away or changed state since the
+set and the volumes and networks the plan removes, so a container that appeared, went away or changed state since the
 preflight is `lifecycle:plan_changed`; a run whose containers are already
 gone skips every step and is complete. A name the render lacks that no
 container of the project carries is `not_found`. Both callers: the admin is
@@ -9521,7 +9625,8 @@ Take a compose project off a node whole. Ops `project.teardown` and (with
 grantable.
 
 **Arguments:** `project`; `node`; `release_holds?: [{snapshot, tag}]` (as
-`homelab_dataset_destroy`); `keep_replica?` (default false); `preflight?`;
+`homelab_dataset_destroy`); `accept_uninspected?` (default false, below);
+`keep_replica?` (default false); `preflight?`;
 `reason?`; `changelog?`.
 
 **Preflight** (also the plan) reports `dependents`, each with an `id`:
@@ -9530,7 +9635,8 @@ grantable.
 and `authorized_keys.d` lines naming the project directory:
 `host.ref_scan`), `sanoid_section` (sections at or under the dataset:
 `sanoid.get`, ZFS), `foreign_attachment` (other projects' containers on its
-networks), `external_network_consumer` (other projects joining one of its
+networks, those that are not running and need one included, and one that could
+not be inspected), `external_network_consumer` (other projects joining one of its
 networks as `external`, with file and line), `bind_into_project` (other
 projects binding a path under its directory), `compose_reference` and
 `env_reference` (lines of other projects' compose and `.env` files naming
@@ -9542,7 +9648,15 @@ application allowlists are not checked (said in `warnings`).
 
 **Refused before anything runs, for every caller:** a destroy blocker the
 call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
-`data.blockers`). On ZFS: a hold not in `release_holds`, a clone, a mount
+`data.blockers`). On ZFS and btrfs a process the kernel refused the node to
+inspect (`uninspected_process`), unless `accept_uninspected`: on ZFS that
+covers the whole call, the replica's destroy included; on btrfs only the
+plan, and such a process still there after `compose_down` stops the
+`destroy` step (`denied`, rule `uninspected_process`) with nothing of the
+storage removed, because the helper would refuse the
+delete once the compose files were gone; the steps before it stand. The approval's steps say what is
+accepted and name the processes seen. On ZFS: a hold not in
+`release_holds`, a clone, a mount
 or a holder that is not one of the project's own containers (those the
 `compose_down` step resolves). On btrfs: `btrfs.destroy_preflight`'s
 blockers less those the teardown resolves itself (its `pre-` snapshots,
@@ -9556,8 +9670,25 @@ project
 (`lifecycle:traefik_project`); this server's own project (`self_target`:
 use the CLI).
 
-**Steps:** `compose_down`; `own_networks` (each network labelled with the
-project still present, `docker.network_remove`); the
+**Steps:** `compose_down` (`docker compose down --rmi all`: the containers, the
+networks and the images its compose files name or built, those of services
+behind `profiles:` included, as `homelab_compose_remove` `rmi`. The removal is
+not forced: docker refuses to remove an image that any container, running or
+stopped, still uses, and compose does not count that, or an image already
+gone, as a failure. An image with several tags loses only the tag the project
+names. An image another project names while it has no container is removed and
+pulled again on that project's next `up`. The step runs whenever compose can
+render the project, containers or not, so a repeated call removes images a
+first one left; with nothing running and no render it is `skipped`, and the
+images stay. When not every profile could be enabled, `detail.note` says so. A
+stopped container of another project that needs one of the project's networks,
+which the `down` removes, does not stop it: the step's text names it, so the
+approval does, and so does `detail.note`, as for `homelab_project_route`'s
+`network_remove` (a `warnings` entry when the step fails). A running one keeps
+its network: `own_networks` then fails. The project's own containers are not
+named);
+`own_networks` (each network labelled with the
+project still present, `docker.network_remove`, with the same `detail.note`); the
 `homelab_project_route` remove steps for every `net-rp-*` network of the
 project no other project joins, all taken out of traefik's compose file in
 one `edit` and one `up` (a traefik compose that never declared the network
@@ -9579,7 +9710,9 @@ destroy: a failed destroy leaves the data snapshotted) and
 `standards.nodes.<node>.replica` node, unless `keep_replica`); on btrfs
 the subvolume's delete preflight run again first (a holder, a mount or a
 snapshot that is not a `pre-` one that appeared since the plan fails the step
-with nothing removed), then its compose files removed (the helper refuses to
+with nothing of the storage removed: `lifecycle:destroy_blocked`, or
+`uninspected_process` when a process that could not be inspected is among
+them), then its compose files removed (the helper refuses to
 delete a subvolume that still holds one), each `pre-` snapshot deleted
 (oldest first; only `pre-` snapshots are the teardown's), then the
 subvolume deleted, the helper re-checking every blocker under its lock. A
@@ -9617,7 +9750,7 @@ repo, see `homelab_compose_baseline_set`) removed from git, best effort
 policy entries, kopia policies.
 
 **CLI:** `hlctrl project-teardown <project> --node N [--release-holds]
-[--keep-replica] [--preflight] [--yes] [--reason R]
+[--accept-uninspected] [--keep-replica] [--preflight] [--yes] [--reason R]
 [--changelog | --no-changelog]`:
 prints the preflight, then asks for `<node>/<project>` typed unless
 `--yes`. The journal's `history` is printed after it (`-o json`: a `history`
