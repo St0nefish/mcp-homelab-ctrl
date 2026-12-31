@@ -22,6 +22,11 @@
 //! of a file write (raw unified-diff lines), the agent's reason and the
 //! tool.
 //!
+//! A call can add a [`Notice`]: what it does beyond its target that the human
+//! should know and that is no reason to ask (the stopped containers that lose
+//! a network to an admin's compose `down` or `rmi`). Its gist takes line 3
+//! when the change has none, its lines follow the reasons.
+//!
 //! **Escaping.** The renderer's own newlines are the only line breaks: every
 //! value from a caller or a node goes through
 //! `hlctrl_core::display_escape::escape_line` (C0, C1, DEL, bidi and
@@ -42,6 +47,9 @@
 //!   rule changes) is shown whole, a long value wrapped onto continuation
 //!   lines; a request whose summary would pass [`SUMMARY_MAX`] refuses
 //!   ([`Unshowable::TooLarge`]);
+//! - a [`Notice`] is not covered (it is outside the digest) and never refuses
+//!   a request: past [`NOTICE_MAX`] bytes, or what the total leaves, it is
+//!   cut, and says so;
 //! - a file write's diff gets at most [`DIFF_LINES`] lines and [`DIFF_MAX`]
 //!   bytes (and what the total leaves). Past that it is cut, and the summary
 //!   says so plainly: how many lines are not shown, how large the change is
@@ -68,6 +76,8 @@ pub const ITEMS_MAX: usize = 2560;
 pub const DIFF_LINES: usize = 40;
 /// Most bytes of a diff shown.
 pub const DIFF_MAX: usize = 2560;
+/// Most bytes of a [`Notice`]'s lines.
+pub const NOTICE_MAX: usize = 2048;
 /// Most bytes of the whole summary.
 pub const SUMMARY_MAX: usize = 6144;
 
@@ -87,6 +97,53 @@ pub const ATTRS: &str = "attrs";
 /// bytes, from the helper's dry run. Shown in the gist.
 pub const TREE_ENTRIES: &str = "entries";
 pub const TREE_BYTES: &str = "bytes";
+
+/// What a prompt also says, that is no reason to ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// In a few words, for line 3.
+    gist: &'static str,
+    heading: &'static str,
+    lines: Vec<String>,
+}
+
+impl Notice {
+    /// The stopped containers that need a network the call removes; `None`
+    /// when there is nothing to say.
+    pub fn of_network_needs(
+        n: &hlctrl_core::lifecycle::network_users::NetworkNeeds,
+    ) -> Option<Self> {
+        let lines = n.lines();
+        (!lines.is_empty()).then_some(Self {
+            gist: if n.needs.is_empty() {
+                "whether stopped containers need a network it removes was not fully checked"
+            } else {
+                "stopped containers need a network it removes, and cannot start without it"
+            },
+            heading: "Networks it removes (not why it asks):",
+            lines,
+        })
+    }
+
+    /// The section within `room` bytes: cut past it, and said so.
+    fn render(&self, room: usize) -> Vec<String> {
+        const CUT_LINE: &str = "  … cut here; the call's `preflight` lists all of it";
+        let room = room.min(NOTICE_MAX);
+        let mut out = vec![self.heading.to_string()];
+        let lines = self.lines.iter();
+        out.extend(lines.flat_map(|l| wrapped("  - ", &shown_str(l, false))));
+        if section_len(&out) > room {
+            while !out.is_empty() && section_len(&out) + CUT_LINE.len() + 1 > room {
+                out.pop();
+            }
+            // No room even for the heading: line 3 still says it.
+            if !out.is_empty() {
+                out.push(CUT_LINE.to_string());
+            }
+        }
+        out
+    }
+}
 
 /// `bytes` for a reader: the exact count, with a binary-unit size beside it
 /// from 1 KiB up.
@@ -928,8 +985,13 @@ fn section_len(lines: &[String]) -> usize {
     lines.iter().map(|l| l.len() + 1).sum()
 }
 
-/// Every line of `req`'s summary, the diff within `diff_budget` bytes.
-fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
+/// Every line of `req`'s summary, the diff within `diff_budget` bytes, with
+/// `notice` (its gist and its rendered section).
+fn render(
+    req: &ApprovalRequest,
+    diff_budget: usize,
+    notice: Option<(&str, &[String])>,
+) -> Vec<String> {
     let t = &req.target;
     let mut out = vec![capped(&headline(req), ITEM_MAX)];
     let mut short: Vec<String> = Vec::new();
@@ -943,7 +1005,7 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
         &format!("Why it asks: {}", short.join("; ")),
         ITEM_MAX,
     ));
-    if let Some(g) = gist(req) {
+    if let Some(g) = gist(req).or_else(|| notice.map(|(g, _)| g.to_string())) {
         out.push(capped(&g, ITEM_MAX));
     }
     out.push(String::new());
@@ -959,6 +1021,9 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
     out.push("Reasons:".to_string());
     for r in &req.reasons {
         out.extend(wrapped("  - ", &reason_long(r)));
+    }
+    if let Some((_, lines)) = notice {
+        out.extend_from_slice(lines);
     }
     let grant_create = (req.tool == "homelab_grant_create")
         .then(|| t.get("spec").and_then(grant_create_lines))
@@ -1094,7 +1159,7 @@ fn tool_lines(tool: &str, op: &str) -> Vec<String> {
 /// The length of `req`'s summary with its diff at the smallest (its
 /// heading and the truncation note): everything [`fit`] must fit whole.
 fn rest_len(req: &ApprovalRequest) -> usize {
-    section_len(&render(req, 0))
+    section_len(&render(req, 0, None))
 }
 
 /// What a request's summary cannot show, so it is not asked.
@@ -1225,9 +1290,25 @@ pub fn fit(req: &mut ApprovalRequest) -> Result<(), Unshowable> {
 /// The summary of `req`: everything but the diff whole, the diff in what
 /// is left of [`SUMMARY_MAX`] (at most [`DIFF_MAX`]). Cut at
 /// [`SUMMARY_MAX`] only for a request [`fit`] did not pass.
+#[cfg(test)]
 pub fn build(req: &ApprovalRequest) -> String {
-    let budget = DIFF_MAX.min(SUMMARY_MAX.saturating_sub(rest_len(req)));
-    capped(&render(req, budget).join("\n"), SUMMARY_MAX)
+    build_with(req, None)
+}
+
+/// [`build`], with `notice` in what the request leaves of [`SUMMARY_MAX`].
+pub fn build_with(req: &ApprovalRequest, notice: Option<&Notice>) -> String {
+    let mut room = SUMMARY_MAX.saturating_sub(rest_len(req));
+    let section = notice.map(|n| {
+        room = room.saturating_sub(n.gist.len() + 1);
+        let lines = n.render(room);
+        room = room.saturating_sub(section_len(&lines));
+        (n.gist, lines)
+    });
+    let notice = section.as_ref().map(|(g, l)| (*g, l.as_slice()));
+    capped(
+        &render(req, DIFF_MAX.min(room), notice).join("\n"),
+        SUMMARY_MAX,
+    )
 }
 
 #[cfg(test)]

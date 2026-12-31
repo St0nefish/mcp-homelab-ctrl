@@ -422,6 +422,11 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/containers/*/state",
             "/images/*",
             "/networks/*",
+            // The networks and stopped containers of other projects, and the
+            // node's own words for what could not be read.
+            "/stopped_users/needs/*/network",
+            "/stopped_users/needs/*/containers/*",
+            "/stopped_users/not_checked/*",
             // A preflight's refusal quotes what the node named.
             "/would_refuse/message",
             "/would_refuse/data",
@@ -864,6 +869,13 @@ mod tests {
             }],
             "images": ["img:latest"],
             "networks": ["myapp_default"],
+            "stopped_users": hlctrl_core::lifecycle::network_users::NetworkNeeds {
+                needs: vec![hlctrl_core::lifecycle::network_users::NetworkNeed {
+                    network: s("myapp_default"),
+                    containers: vec![s("other-idle-1")],
+                }],
+                not_checked: vec![s("other-old-1 could not be inspected (x)")],
+            },
             "volumes": "kept",
         }));
         // A refusal: the envelope the real call would answer with, quoting

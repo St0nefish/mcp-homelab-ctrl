@@ -33,7 +33,7 @@ pub mod judge;
 pub mod lab;
 #[cfg(test)]
 mod lab_tests;
-mod network_users;
+pub mod network_users;
 mod orphan;
 pub mod rename;
 pub mod route;

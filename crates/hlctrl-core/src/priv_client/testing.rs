@@ -375,6 +375,63 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `docker.container_detail` for the stopped containers `of`: each
+    /// with its networks and whether it is a compose one-off. Any other
+    /// container is refused, as an inspect that fails is.
+    pub fn with_stopped_containers(&self, of: &[(&str, &[&str], bool)]) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{
+            ContainerDetail, DetailNetwork, DetailState, DockerContainerDetail,
+        };
+        let of: BTreeMap<String, (Vec<String>, bool)> = of
+            .iter()
+            .map(|(name, nets, oneoff)| {
+                let nets = nets.iter().map(ToString::to_string).collect();
+                (name.to_string(), (nets, *oneoff))
+            })
+            .collect();
+        self.on::<DockerContainerDetail, _>(move |p| {
+            let Some((nets, oneoff)) = of.get(p.container.as_str()) else {
+                return Err(HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::Internal,
+                    "no inspect",
+                ));
+            };
+            let oneoff = if *oneoff { "True" } else { "False" };
+            Ok(ContainerDetail {
+                id: "0".repeat(64),
+                name: p.container.as_str().into(),
+                image_ref: "img:latest".into(),
+                state: DetailState {
+                    status: "exited".into(),
+                    exit_code: 0,
+                    restart_count: 0,
+                    started_at: "t".into(),
+                    finished_at: "f".into(),
+                    error: String::new(),
+                    oom_killed: false,
+                },
+                health: None,
+                env: vec![],
+                env_withheld: 0,
+                mounts: vec![],
+                networks: nets
+                    .iter()
+                    .map(|n| DetailNetwork {
+                        name: n.clone(),
+                        ip: String::new(),
+                        aliases: vec![],
+                        gw_priority: None,
+                    })
+                    .collect(),
+                labels: BTreeMap::from([("com.docker.compose.oneoff".into(), oneoff.into())]),
+                restart_policy: "no".into(),
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        })
+    }
+
     /// Answer `docker.networks` with `networks` for the admin; a tenant
     /// `role` is `denied` (`tenant_scope`), as the helper answers.
     pub fn with_networks(
