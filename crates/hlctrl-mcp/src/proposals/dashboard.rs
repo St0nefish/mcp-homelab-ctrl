@@ -75,7 +75,7 @@ use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use hmac::{Hmac, KeyInit, Mac};
-use maud::{DOCTYPE, Markup, html};
+use maud::{DOCTYPE, html};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -448,7 +448,7 @@ fn cut(s: &str, max: usize) -> (&str, usize) {
 
 /// Untrusted multi-line text in a `<pre>`, cut with a marker past
 /// [`MAX_VALUE_BYTES`].
-fn pre_text(text: &str, class: &str) -> Markup {
+fn pre_text(text: &str, class: &str) -> maud::Html {
     let (head, omitted) = cut(text, MAX_VALUE_BYTES);
     html! {
         pre class=(class) {
@@ -463,7 +463,7 @@ fn pre_text(text: &str, class: &str) -> Markup {
 /// A JSON value in a `<pre>` ([`pre_text`]): pretty-printed when that
 /// fits [`MAX_VALUE_BYTES`], else compact, so a value propose bounded at
 /// that size (compact) is always shown whole; only a larger one is cut.
-fn pre_json(value: &Value, class: &str) -> Markup {
+fn pre_json(value: &Value, class: &str) -> maud::Html {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     if pretty.len() <= MAX_VALUE_BYTES {
         return pre_text(&pretty, class);
@@ -472,7 +472,7 @@ fn pre_json(value: &Value, class: &str) -> Markup {
 }
 
 /// A one-line untrusted value, cut at `max` bytes with a marker.
-fn line(text: &str, max: usize) -> Markup {
+fn line(text: &str, max: usize) -> maud::Html {
     let (head, omitted) = cut(text, max);
     html! {
         (visible_line(head))
@@ -505,7 +505,7 @@ fn state_class(state: ProposalState) -> &'static str {
 }
 
 /// A whole HTML page.
-fn page(status: StatusCode, prefix: &str, title: &str, body: Markup) -> Response {
+fn page(status: StatusCode, prefix: &str, title: &str, body: maud::Html) -> Response {
     let markup = html! {
         (DOCTYPE)
         html lang="en" {
@@ -581,7 +581,7 @@ async fn stylesheet() -> Response {
 }
 
 /// One row of the list.
-fn row(prefix: &str, now: i64, p: &Proposal) -> Markup {
+fn row(prefix: &str, now: i64, p: &Proposal) -> maud::Html {
     let tools: Vec<&str> = p.steps.iter().map(|s| s.tool.as_str()).collect();
     let first_line = p.rationale.lines().next().unwrap_or("");
     let more = first_line.len() < p.rationale.len();
@@ -602,7 +602,7 @@ fn row(prefix: &str, now: i64, p: &Proposal) -> Markup {
     }
 }
 
-fn table(prefix: &str, now: i64, rows: &[Proposal]) -> Markup {
+fn table(prefix: &str, now: i64, rows: &[Proposal]) -> maud::Html {
     html! {
         div.wrap {
             table {
@@ -716,7 +716,7 @@ fn detail_body(
     now: i64,
     p: &Proposal,
     history: &[Proposal],
-) -> Markup {
+) -> maud::Html {
     let rev = revision(p);
     let pending = p.state == ProposalState::Pending;
     html! {
@@ -1038,6 +1038,24 @@ mod tests {
         assert!(s.matches("k".repeat(40).as_bytes()));
         assert!(!s.matches("k".repeat(39).as_bytes()));
         assert!(!s.matches(b""));
+    }
+
+    /// Markup in an untrusted value is text on the page, in an element and in
+    /// a quoted attribute.
+    #[test]
+    fn markup_in_a_value_is_escaped() {
+        let evil = r#"</pre><script>x('&')</script>" onload="y"#;
+        let text = "&lt;/pre&gt;&lt;script&gt;x('&amp;')&lt;/script&gt;&quot; onload=&quot;y";
+        assert_eq!(line(evil, 1000).into_string(), text);
+        assert_eq!(
+            pre_text(evil, evil).into_string(),
+            format!("<pre class=\"{text}\">{text}</pre>")
+        );
+        assert!(
+            !pre_json(&Value::from(evil), "c")
+                .into_string()
+                .contains("<script")
+        );
     }
 
     #[test]

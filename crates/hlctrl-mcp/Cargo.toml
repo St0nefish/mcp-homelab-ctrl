@@ -60,7 +60,7 @@ tower = { version = "0.5", features = ["util"] }
 # server with compile-time escaping (rendered to a `String`, so no web
 # framework feature), and constant-time comparison of the proxy's shared
 # secret (`subtle` is already in the tree through the crypto crates).
-maud = "0.27"
+maud = "0.28"
 subtle = "2.6"
 
 [[test]]
