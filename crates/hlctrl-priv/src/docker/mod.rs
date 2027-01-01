@@ -673,7 +673,9 @@ pub fn built_image(
 ) -> Result<Option<BuiltImage>, HelperError> {
     let c = cmd(docker(programs)?)
         .lits(&["image", "inspect", "--format"])
-        .lit(r#"{{.Id}} {{index .Config.Labels "com.docker.compose.project"}}"#)
+        // `.ID`, the field: with the JSON's `.Id` docker falls back to the
+        // JSON, where an image without labels is an error.
+        .lit(r#"{{.ID}} {{index .Config.Labels "com.docker.compose.project"}}"#)
         .end_of_options()
         .arg(image)
         .map_err(argv_err)?;
