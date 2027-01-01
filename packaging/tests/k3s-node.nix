@@ -66,6 +66,7 @@ pkgs.testers.runNixOSTest {
       "d /srv/k3s/media/secrets 0700 root root -"
       "f /srv/k3s/media/secrets/known.env 0600 root root - KNOWN=a-value-the-files-hold"
     ];
+    services.dockerRegistry.enable = true;
     environment.systemPackages = [ controller pkgs.jq pkgs.git pkgs.sqlite pkgs.curl ];
     environment.variables = {
       HL_STATE_REPO = "${state}";
@@ -354,6 +355,76 @@ pkgs.testers.runNixOSTest {
         cli("k3s secret-delete media --name token.env --key T")
         assert "not_found" in refused("k3s secret-delete media --name token.env --key T")
 
+    with subtest("an image built by docker, and one from a registry"):
+        def workload(name, image, policy):
+            pod = {"terminationGracePeriodSeconds": 0, "containers": [{
+                "name": name, "image": image, "imagePullPolicy": policy,
+                "command": ["sh", "-c", "while :; do sleep 1; done"]}]}
+            labels = {"app": name}
+            v = {"apiVersion": "apps/v1", "kind": "Deployment",
+                 "metadata": {"name": name, "namespace": "media"},
+                 "spec": {"selector": {"matchLabels": labels},
+                          "template": {"metadata": {"labels": labels}, "spec": pod}}}
+            kube(f"apply -f - <<< {shlex.quote(json.dumps(v))}")
+
+        def runs(name, want):
+            assert cli(f"k3s restart media/{name} --wait-seconds 120")["settled"]
+            assert cli(f"k3s exec media/{name} -- cat /site")["stdout"] == want + "\n"
+            check = cli(f"k3s check media/{name}")
+            assert [c["is_stale"] for c in check["checks"]] == [False], check
+
+        def dockerfile(text):
+            box4.succeed(
+                "mkdir -p /srv/apps/site; cd /srv/apps/site;"
+                f" printf 'FROM test.local/busybox:latest\nRUN echo {text} > /site\n' > Dockerfile;"
+                " printf 'services:\n  web:\n    build: .\n    image: test.local/site:latest\n'"
+                " > compose.yaml"
+            )
+
+        workload("site", "test.local/site:latest", "Never")
+        for text in ["one", "two"]:
+            dockerfile(text)
+            built = cli("k3s build media/site --service site")
+            assert built["ok"] and built["images"][0]["changed"], built
+            if text == "two":
+                check = cli("k3s check media/site")
+                assert check["checks"][0]["is_stale"], check
+            runs("site", text)
+        assert "not_found" in refused("k3s build media/media --service site")
+        box4.succeed("test ! -e /var/lib/hlctrl-priv/kube/image.tar; test -z \"$(docker ps -aq -f name=site)\"")
+
+        box4.wait_for_open_port(5000)
+        for text in ["one", "two"]:
+            dockerfile(text)
+            box4.succeed(
+                "cd /srv/apps/site; docker build -qt localhost:5000/site:latest .;"
+                " docker push -q localhost:5000/site:latest"
+            )
+            if text == "one":
+                workload("pulled", "localhost:5000/site:latest", "IfNotPresent")
+                kube("-n media rollout status deploy/pulled --timeout=120s")
+            pulled = cli("k3s pull media/pulled")
+            assert pulled["images"][0]["changed"] == (text == "two"), pulled
+            assert ("next" in pulled) == (text == "two"), pulled
+            runs("pulled", text)
+
+    with subtest("a file is copied into a pod"):
+        box4.succeed("printf 'a\nb' > /tmp/f")
+        put = "k3s copy-in media/site --from /tmp/f --path"
+        assert "not_found" in refused(f"{put} /d/app.conf")
+        cli("k3s exec media/site -- mkdir /d")
+        done = cli(f"{put} /d/app.conf --mode 640 --owner 7:8")
+        assert done["verified"] and not done["replaced"], done
+        out = cli("k3s exec media/site -- stat -c '%a %u %g %s' /d/app.conf")
+        assert out["stdout"] == "640 7 8 3\n", out
+        assert "exists" in refused(f"{put} /d/app.conf")
+        assert cli(f"{put} /d/app.conf --overwrite")["replaced"]
+        out = cli("k3s exec media/site -- stat -c '%a %u %g' /d/app.conf")
+        assert out["stdout"] == "640 7 8\n", out
+        cli("k3s exec media/site -- ln -s app.conf /d/link")
+        assert "not_a_file" in refused(f"{put} /d/link --overwrite")
+        kube("-n media delete deploy site pulled")
+
     with subtest("the server, and a grant for one namespace and its manifests"):
         box4.succeed(
             "git init -q --bare -b master /var/lib/state.git;"
@@ -378,6 +449,9 @@ pkgs.testers.runNixOSTest {
                      "secret.generate", "secret.copy", "secret.delete"], "target": on_k3s},
             {"ops": ["file.read", "file.list", "file.edit"],
              "target": {"type": "path", "node": "box4", "path": "/srv/k3s/media"}},
+            {"ops": ["kube.build"], "target": on_k3s},
+            {"ops": ["compose.rebuild"],
+             "target": {"type": "project", "node": "box4", "project": "site"}},
         ]}
         digest = hashlib.sha256(token.encode()).hexdigest()
         sql = (
@@ -434,6 +508,28 @@ pkgs.testers.runNixOSTest {
         out = tool("homelab_k3s_apply", apply)
         assert out["data"]["rule"] == "kube:host_path", out
         assert cli("k3s apply media --wait-seconds 120")["settled"]
+
+    with subtest("the grant builds its project's own image, and no other"):
+        def build():
+            return tool("homelab_k3s_build", {
+                "workload": "media/site", "service": "site", "reason": "test"})
+
+        dockerfile("three")
+        workload("site", "test.local/site:latest", "Never")
+        out = build()
+        assert out["data"]["rule"] == "kube:image_name", out
+        box4.succeed("sed -i s,test.local/site,localhost/site/web, /srv/apps/site/compose.yaml")
+        workload("site", "localhost/site/web", "Never")
+        out = build()
+        assert out["ok"] and out["images"][0]["changed"], out
+        runs("site", "three")
+        kube("""-n media patch deploy site -p '{"spec":{"template":{"spec":{"hostPID":true}}}}'""")
+        out = build()
+        assert out["data"]["rule"] == "kube:image_privileged", out
+        out = tool("homelab_k3s_build", {
+            "workload": "media/site", "service": "site", "reason": "test"}, grant=False)
+        assert out.get("ok") or out["error"].startswith("approval"), out
+        kube("-n media delete deploy site")
 
     with subtest("and nothing else: no new reach, no other application, no other path"):
         edit("echo from a grant", "echo from the host")

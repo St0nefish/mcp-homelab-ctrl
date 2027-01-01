@@ -3820,6 +3820,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
                 &tokio::sync::RwLock::new(()),
+                "docker",
                 reason.as_deref(),
                 EntryMode::request(ChangelogRequest::from_flags(changelog, no_changelog)),
                 node_ops::docker_copy_in(
@@ -4211,7 +4212,7 @@ fn text_arg(name: &str, inline: Option<String>, file: Option<String>) -> Result<
 /// says 0 for whatever it likes (`/proc` does, and a fifo always), and a file
 /// can grow between the stat and the open — so the same bounded reader
 /// `--stdin` uses carries the limit here too.
-fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
     if let Ok(size) = std::fs::metadata(path).map(|m| m.len())
         && size > node_ops::COPY_IN_MAX_BYTES
     {
@@ -4227,7 +4228,7 @@ fn read_bounded_file(path: &str) -> Result<Vec<u8>> {
 /// At most [`node_ops::COPY_IN_MAX_BYTES`] of `r`, plus one byte to notice
 /// there was more: the limit is enforced by reading no further, so an endless
 /// or enormous source never fills memory.
-fn read_bounded<R: std::io::Read>(r: R) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded<R: std::io::Read>(r: R) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let limit = node_ops::COPY_IN_MAX_BYTES as usize;
     let mut buf = Vec::with_capacity(limit.min(64 * 1024));

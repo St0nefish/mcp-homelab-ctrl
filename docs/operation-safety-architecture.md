@@ -474,6 +474,9 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_k3s_scale` | `kube.list` (resolution), `kube.scale`, `kube.list` | recoverable by hand; approval for a start beside a running compose project and when a StatefulSet's claims would be deleted |
 | `homelab_k3s_remove` | `kube.remove` as a dry run, then with its digest | irreversible; approval |
 | `homelab_k3s_exec` | `kube.list` (resolution), `kube.exec` | not undoable; output scrubbed |
+| `homelab_k3s_copy_in` | `kube.list` (resolution), `kube.copy_in` | not undoable; gone with the pod unless on a volume |
+| `homelab_k3s_pull` | `kube.list` (resolution), `kube.pull` | the tag's old image stays until k3s collects it; nothing restarts |
+| `homelab_k3s_build` | `kube.list` (resolution), `compose.build`, `kube.image_load` | as a pull, after the gates of a compose `rebuild` (the render becomes the project's baseline); the compose project is not started. A tenant builds only `localhost/<project>/` tags, and none that a pod reaching out runs without `exec_privileged` |
 | `homelab_k3s_job_start` | `kube.list` (resolution), `kube.job_start` | not undoable; the job is left behind |
 | `homelab_k3s_job_status` | `kube.job_list` | read |
 | `homelab_k3s_job_remove` | `kube.job_list` (resolution), `kube.job_remove` | irreversible; approval |

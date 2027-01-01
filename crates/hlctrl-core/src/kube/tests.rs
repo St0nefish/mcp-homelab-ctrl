@@ -51,6 +51,7 @@ fn pod(ns: &str, name: &str, owner: Option<(&str, &str)>, containers: &[&str]) -
                 reason: String::new(),
                 ready: true,
                 restarts: 0,
+                image_id: "web@sha256:d0".into(),
             })
             .collect(),
     }

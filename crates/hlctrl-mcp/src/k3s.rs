@@ -567,6 +567,202 @@ impl HomelabServer {
         Ok(write::exec_body(k, &out, changelog))
     }
 
+    /// `homelab_check` of a workload, `<namespace>/<name>`.
+    pub(crate) async fn k3s_check(
+        &self,
+        principal: &Principal,
+        workload: &str,
+        node: Option<&str>,
+        registry: bool,
+    ) -> Result<hlctrl_compose::checker::ProjectCheck, HlError> {
+        const OP: &str = "compose.check";
+        let registry = registry
+            .then(hlctrl_compose::registry::RegistryClient::from_env)
+            .transpose()
+            .map_err(|e| HlError::Config(hlctrl_core::error::error_chain(&e)))?;
+        let (inv, w, _auth) = self
+            .k3s_workload(principal, OP, workload, None, node)
+            .await?;
+        let scope = scope(principal, OP);
+        let cluster = self.cluster(&inv, &scope);
+        hlctrl_compose::k3s::check_workload(&cluster, &w, registry.as_ref()).await
+    }
+
+    pub(crate) async fn k3s_pull(
+        &self,
+        principal: &Principal,
+        workload: &str,
+        kind: Option<write::WorkloadKind>,
+        call: Call<'_>,
+    ) -> Result<Value, HlError> {
+        const OP: &str = "kube.pull";
+        self.enforce_policy(OP, None, call.reason)?;
+        let (inv, w, _auth) = self
+            .k3s_workload(principal, OP, workload, kind, call.node)
+            .await?;
+        let target = json!({"node": w.node, "workload": w.label()});
+        self.approve_k3s(principal, "homelab_k3s_pull", OP, target, Vec::new())
+            .await?;
+        let scope = scope(principal, OP);
+        let done = self.cluster(&inv, &scope).pull(&w).await?;
+        let changelog = self.k3s_images_entry(OP, "pull", &w, &done, &call).await?;
+        Ok(write::pull_body(&w, &done, changelog))
+    }
+
+    /// The entry of images that reached k3s.
+    async fn k3s_images_entry(
+        &self,
+        key: &'static str,
+        op: &'static str,
+        w: &Workload,
+        done: &write::KubeImagesResult,
+        call: &Call<'_>,
+    ) -> Result<Value, HlError> {
+        let (git, subject) = (self.state_git(), write::images_subject(w, done));
+        let change = write::Change {
+            op,
+            node: &w.node,
+            subject: &subject,
+        };
+        let ((), changelog) = self
+            .k3s_recorder(key, &git, call)
+            .run(change, async { Ok(()) })
+            .await?;
+        Ok(changelog)
+    }
+
+    /// Build a workload's images as the compose project `service` says. A
+    /// grant needs `compose.rebuild` on the project beside `kube.build` on
+    /// the namespace.
+    pub(crate) async fn k3s_build(
+        &self,
+        principal: &Principal,
+        workload: &str,
+        kind: Option<write::WorkloadKind>,
+        service: &str,
+        opts: hlctrl_compose::model::BuildOpts,
+        call: Call<'_>,
+    ) -> Result<Value, HlError> {
+        const OP: &str = "kube.build";
+        self.enforce_policy(OP, None, call.reason)?;
+        let (inv, w, _auth) = self
+            .k3s_workload(principal, OP, workload, kind, call.node)
+            .await?;
+        let (_, built_as) = self
+            .compose_target(principal, "compose.rebuild", service, Some(&w.node), &[])
+            .await?;
+        let project = built_as.project.project.clone();
+        // The build runs what the compose project says, and the helper records
+        // its render as the project's baseline: the gates of a rebuild.
+        let at = &built_as.project;
+        let (standards, check) = self
+            .run_standards(principal, &inv, at, &built_as.caller())
+            .await?
+            .unzip();
+        let mut shown = json!({"node": w.node, "workload": w.label(), "project": project});
+        crate::approval::content::with_standards(&mut shown, standards.as_ref());
+        let approved = if matches!(principal, Principal::Operator { .. }) {
+            const TOOL: &str = "homelab_k3s_build";
+            let why = Vec::new();
+            let all = &[];
+            let asked = self.approve_compose_render(
+                principal, &inv, at, TOOL, OP, shown, None, all, why, check,
+            );
+            let approved = asked.await?;
+            self.settle_approval(principal).await?;
+            approved
+        } else {
+            self.approve_k3s(principal, "homelab_k3s_build", OP, shown, Vec::new())
+                .await?;
+            None
+        };
+        let entry = inv.get(&w.node).ok_or_else(|| HlError::UnknownNode {
+            node: w.node.clone(),
+        })?;
+        let target = hlctrl_compose::model::ComposeTarget::new(
+            &w.node,
+            &project,
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            "",
+            principal.caller_role(),
+        );
+        let scope = scope_at(principal, OP, &w.node, &w.workload.namespace);
+        let cluster = self.cluster(&inv, &scope);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        // The result keeps the tail of the output; the events are not shown.
+        let drain = async { while rx.recv().await.is_some() {} };
+        let run = hlctrl_compose::k3s::build(self.runner.as_ref(), &cluster, &w, &target, opts, tx);
+        let (built, ()) = tokio::join!(run, drain);
+        let built = built?;
+        let changelog = match &built.loaded {
+            Some(done) => self.k3s_images_entry(OP, "build", &w, done, &call).await?,
+            None => json!({"logged": false, "reason": "not_run"}),
+        };
+        let mut body = hlctrl_compose::k3s::build_body(&w, &built, changelog);
+        if let Some(r) = &standards {
+            body["standards"] = r.to_value();
+        }
+        if !built.build.success {
+            return Ok(body);
+        }
+        // The helper has recorded the render it built, as of a rebuild.
+        match self.record_approved(approved, call.reason).await {
+            Some(r) => r.attach(&mut body),
+            None if matches!(principal, Principal::Operator { .. }) => {
+                if let Ok(project) = hlctrl_priv::proto::types::ProjectName::parse(&project) {
+                    let host = &entry.ssh_host;
+                    let tool = "homelab_k3s_build";
+                    body["history"] = self
+                        .baseline_history(&w.node, host, &project, tool, call.reason)
+                        .await;
+                }
+            }
+            None => {}
+        }
+        Ok(body)
+    }
+
+    pub(crate) async fn k3s_copy_in(
+        &self,
+        principal: &Principal,
+        pod: &str,
+        req: hlctrl_core::node_ops::CopyInRequest,
+        bytes: &[u8],
+        call: Call<'_>,
+    ) -> Result<Value, HlError> {
+        const OP: &str = "kube.copy_in";
+        let named = json!({"type": "k3s_pod", "pod": pod, "node": call.node});
+        let (inv, all) = self.k3s_scope(principal, OP, named, call.node).await?;
+        let k: KubeContainer = self.cluster(&inv, &all).container(pod, call.node).await?;
+        let auth = self.authorize(principal, OP, Pod(k))?;
+        self.enforce_policy(OP, None, call.reason)?;
+        let k = &auth.0;
+        let target = json!({"node": k.node, "pod": k.qualified(), "path": req.path.as_str(),
+                            "size": req.size.get(), "sha256": req.sha256.as_str(),
+                            "overwrite": req.overwrite});
+        let reasons = self.privileged_reason(k.privileged, k.qualified());
+        self.approve_k3s(principal, "homelab_k3s_copy_in", OP, target, reasons)
+            .await?;
+        let scope = scope_at(principal, OP, &k.node, &k.namespace);
+        hlctrl_core::node_ops::run_recorded_copy_in(
+            &self.cfg,
+            &self.state_git(),
+            &self.state_guard,
+            "k3s",
+            call.reason,
+            self.entry_mode(
+                PolicyKey {
+                    op: OP,
+                    project: None,
+                },
+                call.changelog,
+            ),
+            self.cluster(&inv, &scope).copy_in(k, req, bytes),
+        )
+        .await
+    }
+
     /// The command a call runs, in its audit row.
     fn note_argv(&self, op: &'static str, targets: Value, argv: &[String]) {
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();

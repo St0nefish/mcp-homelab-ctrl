@@ -27,6 +27,9 @@ const OFF_CHKSUM: usize = 148;
 const OFF_TYPEFLAG: usize = 156;
 const OFF_MAGIC: usize = 257;
 const MAGIC: &[u8] = b"ustar\0";
+/// Magic and version in one, as GNU and busybox `tar` write them. Such a
+/// header has no name prefix.
+const GNU_MAGIC: &[u8] = b"ustar  \0";
 const OFF_VERSION: usize = 263;
 const VERSION: &[u8] = b"00";
 const OFF_PREFIX: usize = 345;
@@ -209,8 +212,10 @@ pub fn read_header(bytes: &[u8]) -> Result<TarHeader, TarError> {
     if header.iter().all(|b| *b == 0) {
         return Err(TarError::Empty);
     }
-    if &header[OFF_MAGIC..OFF_MAGIC + MAGIC.len()] != MAGIC
-        || &header[OFF_VERSION..OFF_VERSION + VERSION.len()] != VERSION
+    let gnu = &header[OFF_MAGIC..OFF_MAGIC + GNU_MAGIC.len()] == GNU_MAGIC;
+    if !gnu
+        && (&header[OFF_MAGIC..OFF_MAGIC + MAGIC.len()] != MAGIC
+            || &header[OFF_VERSION..OFF_VERSION + VERSION.len()] != VERSION)
     {
         return Err(TarError::BadMagic(
             String::from_utf8_lossy(&header[OFF_MAGIC..OFF_VERSION + VERSION.len()]).into_owned(),
@@ -222,7 +227,7 @@ pub fn read_header(bytes: &[u8]) -> Result<TarHeader, TarError> {
         return Err(TarError::ExtensionHeader { typeflag });
     }
     Ok(TarHeader {
-        name: entry_name(header)?,
+        name: entry_name(header, gnu)?,
         typeflag,
         mode: narrow("mode", octal("mode", &header[OFF_MODE..OFF_MODE + 8])?)?,
         uid: narrow("uid", octal("uid", &header[OFF_UID..OFF_UID + 8])?)?,
@@ -303,9 +308,12 @@ fn narrow(field: &'static str, value: u64) -> Result<u32, TarError> {
 }
 
 /// The name of the entry: `prefix` + `/` + `name` when the archive split it.
-fn entry_name(header: &[u8]) -> Result<String, TarError> {
+fn entry_name(header: &[u8], gnu: bool) -> Result<String, TarError> {
     let name = field_text(&header[OFF_NAME..OFF_NAME + OFF_NAME_LEN])?
         .ok_or(TarError::Name("must not be empty"))?;
+    if gnu {
+        return Ok(name.to_string());
+    }
     let Some(prefix) = field_text(&header[OFF_PREFIX..OFF_PREFIX + OFF_PREFIX_LEN])? else {
         return Ok(name.to_string());
     };
@@ -715,6 +723,17 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// As GNU and busybox `tar` write it; what stands where ustar has the
+    /// prefix is not part of the name.
+    #[test]
+    fn a_gnu_header_is_read() {
+        let mut archive = sample();
+        archive[OFF_MAGIC..OFF_MAGIC + GNU_MAGIC.len()].copy_from_slice(GNU_MAGIC);
+        archive[OFF_PREFIX] = b'1';
+        let want = read_one(&sample()).unwrap();
+        assert_eq!(read_one(&fixed(archive)).unwrap(), want);
     }
 
     #[test]

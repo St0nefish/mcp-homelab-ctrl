@@ -180,6 +180,67 @@ pub enum K3sCmd {
         #[arg(last = true, required = true, value_name = "ARGV")]
         argv: Vec<String>,
     },
+    /// Whether a workload's containers are behind the image k3s holds.
+    Check {
+        #[command(flatten)]
+        target: WorkloadArgs,
+        /// Ask the registry too whether it has a newer one.
+        #[arg(long)]
+        registry: bool,
+    },
+    /// Pull a workload's images; `restart` then runs them.
+    Pull {
+        #[command(flatten)]
+        target: WorkloadArgs,
+        #[command(flatten)]
+        record: Record,
+    },
+    /// Build a workload's images with the node's docker, as a compose project
+    /// says, and give them to k3s; `restart` then runs them.
+    Build {
+        #[command(flatten)]
+        target: WorkloadArgs,
+        /// The compose project whose `build` sections make the images.
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        no_cache: bool,
+        /// Pull the base images first.
+        #[arg(long)]
+        pull: bool,
+        #[command(flatten)]
+        record: Record,
+    },
+    /// Write one file into a pod, with the `tar` of its image.
+    CopyIn {
+        /// `<namespace>/<pod or workload>[/<container>]`, exactly.
+        pod: String,
+        /// The path inside the container (absolute, in an existing directory).
+        #[arg(long)]
+        path: String,
+        /// Read the file from this file. Not with --stdin.
+        #[arg(long, value_name = "FILE", conflicts_with = "stdin")]
+        from: Option<String>,
+        /// Read the file from stdin.
+        #[arg(long, required_unless_present = "from")]
+        stdin: bool,
+        /// Octal [default: the replaced file's, else 0644].
+        #[arg(long)]
+        mode: Option<String>,
+        /// `uid:gid` [default: the replaced file's, else the container's user].
+        #[arg(long)]
+        owner: Option<String>,
+        /// Replace a file that is already there.
+        #[arg(long)]
+        overwrite: bool,
+        /// The sha256 the file must have.
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[command(flatten)]
+        record: Record,
+    },
     /// Run a command in a new pod made like a workload's, and leave it.
     JobStart {
         #[command(flatten)]
@@ -610,6 +671,158 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             );
             Ok(write::exec_body(&k, &out, changelog))
         }
+        K3sCmd::Check { target, registry } => {
+            let registry = registry
+                .then(hlctrl_compose::registry::RegistryClient::from_env)
+                .transpose()
+                .map_err(|e| HlError::Config(hlctrl_core::error::error_chain(&e)))?;
+            let w = c
+                .workload(
+                    &target.workload,
+                    target.kind.map(Into::into),
+                    target.node.as_deref(),
+                )
+                .await?;
+            let got = hlctrl_compose::k3s::check_workload(&c, &w, registry.as_ref()).await?;
+            let errors: Vec<Value> = got
+                .errors
+                .iter()
+                .map(hlctrl_compose::checker::container_error)
+                .collect();
+            Ok(json!({"checks": got.checks, "errors": errors}))
+        }
+        K3sCmd::Pull { target, record } => {
+            let w = c
+                .workload(
+                    &target.workload,
+                    target.kind.map(Into::into),
+                    target.node.as_deref(),
+                )
+                .await?;
+            let done = c.pull(&w).await?;
+            let subject = write::images_subject(&w, &done);
+            let ((), changelog) = record!(record, "pull", &w.node, subject, async { Ok(()) });
+            Ok(write::pull_body(&w, &done, changelog))
+        }
+        K3sCmd::Build {
+            target,
+            service,
+            no_cache,
+            pull,
+            record,
+        } => {
+            let w = c
+                .workload(
+                    &target.workload,
+                    target.kind.map(Into::into),
+                    target.node.as_deref(),
+                )
+                .await?;
+            let entry = env.inv.get(&w.node).ok_or_else(|| HlError::UnknownNode {
+                node: w.node.clone(),
+            })?;
+            let project = hlctrl_compose::model::ComposeTarget::new(
+                &w.node,
+                &service,
+                &entry.ssh_host,
+                &env.cfg.deploy_user,
+                "",
+                crate::CLI_CALLER,
+            );
+            // As `hlctrl compose rebuild`: the findings warn, and the record
+            // the build leaves is copied to the history.
+            let standards =
+                hlctrl_core::standards::StandardsConfig::load(&env.cfg.server_config_path())
+                    .map_err(|e| HlError::InvalidInput {
+                        message: format!("the compose standards of server.yaml: {e}"),
+                    })?;
+            if standards.as_ref().is_some_and(|c| c.enabled) {
+                let said = crate::compose_ops::standards_of(
+                    env.runner.as_ref(),
+                    standards.as_ref(),
+                    &project,
+                    entry.lan_ip,
+                );
+                crate::warn_standards(&project.key, &said.await);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let show = async {
+                while let Some(e) = rx.recv().await {
+                    if let hlctrl_compose::event::RunEvent::Output { line, .. } = e {
+                        eprintln!("{}", hlctrl_core::display_escape::escape_line(&line));
+                    }
+                }
+            };
+            let opts = hlctrl_compose::model::BuildOpts { no_cache, pull };
+            let run = hlctrl_compose::k3s::build(env.runner.as_ref(), &c, &w, &project, opts, tx);
+            let (built, ()) = tokio::join!(run, show);
+            let built = built?;
+            let reason = record.reason.clone();
+            let changelog = match &built.loaded {
+                Some(done) => {
+                    let subject = write::images_subject(&w, done);
+                    record!(record, "build", &w.node, subject, async { Ok(()) }).1
+                }
+                None => json!({"logged": false, "reason": "not_run"}),
+            };
+            let mut body = hlctrl_compose::k3s::build_body(&w, &built, changelog);
+            if built.build.success
+                && let Ok(name) = hlctrl_priv::proto::types::ProjectName::parse(&service)
+            {
+                body["history"] = crate::baseline_history::history_of(
+                    env.cfg,
+                    env.runner.as_ref(),
+                    &w.node,
+                    &entry.ssh_host,
+                    &name,
+                    "hlctrl k3s build",
+                    reason.as_deref(),
+                )
+                .await;
+            }
+            Ok(body)
+        }
+        K3sCmd::CopyIn {
+            pod,
+            path,
+            from,
+            stdin: _,
+            mode,
+            owner,
+            overwrite,
+            sha256,
+            node,
+            record,
+        } => {
+            let bytes = match &from {
+                Some(f) => crate::node_cmds::read_bounded_file(f),
+                None => crate::node_cmds::read_bounded(std::io::stdin()),
+            }
+            .map_err(|e| HlError::InvalidInput {
+                message: format!("{e:#}"),
+            })?;
+            let req = hlctrl_core::node_ops::copy_in_request(
+                &path,
+                mode.as_deref(),
+                owner.as_deref(),
+                overwrite,
+                &bytes,
+                sha256.as_deref(),
+            )?;
+            let k = c.container(&pod, node.as_deref()).await?;
+            let (reason, mode) = recorder(record);
+            let run = c.copy_in(&k, req, &bytes);
+            Ok(hlctrl_core::node_ops::run_recorded_copy_in(
+                env.cfg,
+                &git,
+                &guard,
+                "k3s",
+                reason.as_deref(),
+                mode,
+                run,
+            )
+            .await?)
+        }
         K3sCmd::JobStart {
             target,
             beside_compose: go_on,
@@ -801,13 +1014,15 @@ mod tests {
     use clap::Parser;
     use hlctrl_core::config::Config;
     use hlctrl_core::inventory::Inventory;
+    use hlctrl_core::priv_client::proto::docker_ops::{ComposeBuild, CopyInResult, ExitResult};
     use hlctrl_core::priv_client::proto::kube_ops::{KubeList, KubeListResult, WorkloadRow};
     use hlctrl_core::priv_client::proto::kube_write::{
-        KubeApplied, KubeApply, KubeDiff, KubeJob, KubeJobList, KubeJobListResult, KubeJobRemove,
-        KubePlan, KubeRemove, KubeRemoved, KubeRole, KubeScale, KubeScaled,
+        KubeApplied, KubeApply, KubeCopyIn, KubeDiff, KubeImage, KubeImageLoad, KubeJob,
+        KubeJobList, KubeJobListResult, KubeJobRemove, KubePlan, KubePull, KubeRemove, KubeRemoved,
+        KubeRole, KubeScale, KubeScaled,
     };
     use hlctrl_core::priv_client::proto::method::Method;
-    use hlctrl_core::priv_client::proto::stream::Sha256Hex;
+    use hlctrl_core::priv_client::proto::stream::{Sha256Hex, StreamIn};
     use hlctrl_core::priv_client::testing::FakeHelper;
 
     use super::*;
@@ -862,7 +1077,16 @@ mod tests {
                     privileged: false,
                     host_paths: vec![],
                 }],
-                pods: vec![],
+                pods: vec![
+                    serde_json::from_value(json!({
+                    "namespace": "media", "name": "web-1", "uid": "p-1",
+                    "workload": {"kind": "Deployment", "name": "web"}, "phase": "Running",
+                    "status": "Running", "ready": true, "created_at": "",
+                    "containers": [{"name": "web", "image": "web:latest",
+                                    "image_id": "web@sha256:d1", "state": "running",
+                                    "ready": true, "restarts": 0}]}))
+                    .unwrap(),
+                ],
                 truncated: false,
             })
         });
@@ -1011,6 +1235,76 @@ mod tests {
     }
 
     /// The secret commands send the application's slot, and say what is next.
+    #[tokio::test]
+    async fn images_of_a_workload() {
+        let h = lab();
+        h.on::<KubeImage, _>(|_| {
+            let image = json!({"id": "sha256:c1", "repo_digests": ["web@sha256:d1"],
+                               "os": "linux", "arch": "amd64"});
+            Ok(serde_json::from_value(image).unwrap())
+        });
+        let out = run(&h, &["check", "media/web"]).await.unwrap();
+        assert_eq!(out["checks"][0]["is_stale"], false, "{out}");
+
+        let images = || {
+            let state = json!({"images": [{"image": "web:latest", "id": "sha256:c1",
+                                           "changed": true}]});
+            Ok(serde_json::from_value(state).unwrap())
+        };
+        h.on::<KubePull, _>(move |_| images());
+        h.on::<KubeImageLoad, _>(move |p| {
+            assert_eq!(p.project.as_str(), "site");
+            images()
+        });
+        h.on::<ComposeBuild, _>(|p| {
+            assert!(p.pull && !p.no_cache);
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
+        let out = run(&h, &["pull", "media/web"]).await.unwrap();
+        assert_eq!(out["next"][0]["args"]["action"], "restart", "{out}");
+        let args = ["build", "media/web", "--service", "site", "--pull"];
+        let out = run(&h, &args).await.unwrap();
+        assert_eq!(out["images"][0]["changed"], true, "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_file_into_a_pod() {
+        let h = lab();
+        h.on_ctx::<KubeCopyIn, _>(|ctx, p| {
+            ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+            Ok(CopyInResult {
+                path: p.file.path,
+                size: p.file.size.get(),
+                sha256: p.file.sha256,
+                verified: true,
+                replaced: p.file.overwrite,
+            })
+        });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "hello").unwrap();
+        let from = file.path().to_str().unwrap();
+        let args = [
+            "copy-in",
+            "media/web",
+            "--path",
+            "/etc/app.conf",
+            "--from",
+            from,
+            "--overwrite",
+            "--mode",
+            "640",
+        ];
+        let out = run(&h, &args).await.unwrap();
+        assert_eq!(out["verified"], true, "{out}");
+        assert_eq!(out["replaced"], true, "{out}");
+        let sent = &h.calls_of(Method::KubeCopyIn)[0].params;
+        assert_eq!(sent["role"], "admin", "{sent}");
+        assert_eq!(sent["file"]["mode"], 0o640, "{sent}");
+    }
+
     #[tokio::test]
     async fn secrets_of_an_application() {
         use hlctrl_core::priv_client::proto::fs_ops::SecretPutResult;

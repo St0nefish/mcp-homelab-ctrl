@@ -6,19 +6,21 @@ use std::sync::Mutex;
 use hlctrl_core::priv_client::testing::FakeHelper;
 use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeLocate, ContainerRow, DockerPs, ExecResult, ItemStatus, RenderItem,
+    ComposeBuild, ComposeConfig, ComposeLocate, ConfigReport, ContainerRow, CopyInResult, DockerPs,
+    ExecResult, ExitResult, ImageInspect, ImageRef, ItemStatus, RenderItem,
 };
 use hlctrl_priv::proto::error::{ErrorKind, HelperError};
 use hlctrl_priv::proto::kube_ops::{
     KubeList, KubeListResult, PodContainer, PodRow, WorkloadRef, WorkloadRow,
 };
 use hlctrl_priv::proto::kube_write::{
-    KubeApplied, KubeApply, KubeDiff, KubeExec, KubeJob, KubeJobList, KubeJobListResult,
-    KubeJobRemove, KubeJobStart, KubePlan, KubeRemove, KubeRemoved, KubeRole, KubeScale,
-    KubeScaled, ObjectRef,
+    KubeApplied, KubeApply, KubeCopyIn, KubeDiff, KubeExec, KubeImage, KubeImageLoad,
+    KubeImageState, KubeImagesResult, KubeJob, KubeJobList, KubeJobListResult, KubeJobRemove,
+    KubeJobStart, KubePlan, KubePull, KubeRemove, KubeRemoved, KubeRole, KubeScale, KubeScaled,
+    ObjectRef,
 };
 use hlctrl_priv::proto::method::Method;
-use hlctrl_priv::proto::stream::Sha256Hex;
+use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
 
 use hlctrl_priv::proto::fs_ops::{SecretInfo, SecretKeyLen, SecretKind, SecretPutResult};
 use hlctrl_priv::proto::kube_write::{
@@ -102,6 +104,7 @@ fn listing(privileged: bool) -> KubeListResult {
             reason: String::new(),
             ready: true,
             restarts: 0,
+            image_id: "web@sha256:d0".into(),
         }],
     };
     KubeListResult {
@@ -119,6 +122,18 @@ fn job() -> KubeJob {
         state: "running".into(),
         started_at: String::new(),
         finished_at: String::new(),
+    }
+}
+
+fn pulled() -> KubeImagesResult {
+    KubeImagesResult {
+        images: vec![KubeImageState {
+            image: ImageRef::parse("web:latest").unwrap(),
+            before: Some("sha256:c0".into()),
+            id: "sha256:c1".into(),
+            changed: true,
+        }],
+        left: vec![],
     }
 }
 
@@ -195,6 +210,36 @@ pub(super) fn cluster(h: &FakeHelper, plan: KubePlan, privileged: bool) -> Roles
             })
         });
     }
+    on!(KubePull, |p| pulled());
+    on!(KubeImageLoad, |p| {
+        assert_eq!(p.project.as_str(), "web");
+        pulled()
+    });
+    h.on::<KubeImage, _>(|p| {
+        assert_eq!(p.image.as_str(), "web:latest");
+        Ok(ImageInspect {
+            id: "sha256:c1".into(),
+            repo_digests: vec!["web@sha256:d1".into()],
+            os: "linux".into(),
+            arch: "amd64".into(),
+            variant: None,
+            healthcheck: None,
+        })
+    });
+    {
+        let roles = Arc::clone(&roles);
+        h.on_ctx::<KubeCopyIn, _>(move |ctx, p| {
+            roles.lock().unwrap().push((Method::KubeCopyIn, p.role));
+            ctx.read_input(&StreamIn::for_bytes(b"hello"))?;
+            Ok(CopyInResult {
+                path: p.file.path,
+                size: p.file.size.get(),
+                sha256: p.file.sha256,
+                verified: true,
+                replaced: false,
+            })
+        });
+    }
     roles
 }
 
@@ -216,6 +261,9 @@ const WRITES: &[&str] = &[
     "kube.scale",
     "kube.remove",
     "kube.exec",
+    "kube.copy_in",
+    "kube.pull",
+    "kube.build",
     "kube.job",
     "kube.job_read",
     "kube.job_remove",
@@ -340,6 +388,148 @@ async fn other_rules_and_denied_namespaces_reach_nothing() {
         assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
     }
     assert!(h.methods().is_empty(), "{:?}", h.methods());
+}
+
+/// A workload's images are checked, pulled, and built as a compose project
+/// says. A grant needs that project for the build as well.
+#[tokio::test]
+async fn images_of_a_workload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, roles) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| {
+        Ok(vec![ContainerRow {
+            state: "exited".into(),
+            ..compose_row("web", "web")
+        }])
+    });
+    let adds: Arc<Mutex<Vec<RenderItem>>> = Arc::default();
+    let items = Arc::clone(&adds);
+    h.on::<ComposeConfig, _>(move |_| {
+        Ok(ConfigReport {
+            ok: true,
+            items: items.lock().unwrap().clone(),
+            ..ConfigReport::default()
+        })
+    });
+    let exit = Arc::new(Mutex::new(0));
+    let code = Arc::clone(&exit);
+    h.on_ctx::<ComposeBuild, _>(move |ctx, p| {
+        assert!(p.no_cache);
+        ctx.write_output(1, b"step 1\n")?;
+        Ok(ExitResult {
+            exit_code: *code.lock().unwrap(),
+            redactions: 0,
+        })
+    });
+    macro_rules! call {
+        ($who:expr, $tool:ident, $a:expr) => {{
+            let Json(out) = principal::scope($who, server.$tool(args($a))).await;
+            out.0
+        }};
+    }
+    let check = json!({"service": "media/web"});
+    let reads = |ns: &str| {
+        grant_with(json!({"allow": [{"ops": ["compose.check"],
+            "target": {"type": "namespace", "node": "box4", "namespace": ns}}]}))
+    };
+    for who in [owner(), reads("media")] {
+        let out = call!(who, homelab_check, check.clone());
+        assert_eq!(out["checks"][0]["is_stale"], true, "{out}");
+        assert_eq!(out["checks"][0]["container_digest"], "sha256:d0", "{out}");
+        assert_eq!(
+            out["checks"][0]["registry"]["state"], "not_checked",
+            "{out}"
+        );
+    }
+    let out = call!(reads("other"), homelab_check, check);
+    assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+
+    let pull = json!({"workload": "media/web", "reason": "new"});
+    let out = call!(of_namespace("media"), homelab_k3s_pull, pull);
+    assert_eq!(out["images"][0]["changed"], true, "{out}");
+    assert_eq!(out["next"][0]["args"]["action"], "restart", "{out}");
+    assert!(matches!(
+        sent(&roles, Method::KubePull).pop(),
+        Some(KubeRole::Tenant(_))
+    ));
+
+    let build = json!({"workload": "media/web", "service": "web", "no_cache": true,
+                       "reason": "new"});
+    let out = call!(of_namespace("media"), homelab_k3s_build, build.clone());
+    assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+    assert!(h.calls_of(Method::ComposeBuild).is_empty());
+    let both = grant_with(json!({"allow": [
+        {"ops": ["kube.build"], "exec_privileged": true,
+         "target": {"type": "namespace", "node": "box4", "namespace": "media"}},
+        {"ops": ["compose.rebuild"],
+         "target": {"type": "project", "node": "box4", "project": "web"}}]}));
+    for who in [owner(), both] {
+        let out = call!(who, homelab_k3s_build, build.clone());
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["build"]["stdout"], "step 1", "{out}");
+        assert_eq!(out["images"][0]["id"], "sha256:c1", "{out}");
+    }
+    let Some(KubeRole::Tenant(t)) = sent(&roles, Method::KubeImageLoad).pop() else {
+        panic!("a grant loads as a tenant");
+    };
+    assert!(t.exec_privileged);
+    assert!(h.calls_of(Method::ComposeRun).is_empty());
+    let loads = h.calls_of(Method::KubeImageLoad).len();
+    // What the compose project newly reaches is asked about, as a rebuild does.
+    *adds.lock().unwrap() = vec![RenderItem {
+        service: Some("web".into()),
+        item: Item::Privileged,
+        elevated: true,
+        rule: "capability:privileged".into(),
+        status: ItemStatus::New,
+    }];
+    let builds = h.calls_of(Method::ComposeBuild).len();
+    let out = call!(owner(), homelab_k3s_build, build.clone());
+    assert!(asked(&out), "{out}");
+    assert_eq!(h.calls_of(Method::ComposeBuild).len(), builds);
+    adds.lock().unwrap().clear();
+
+    *exit.lock().unwrap() = 1;
+    let out = call!(owner(), homelab_k3s_build, build);
+    assert_eq!(out["error"], "build_failed", "{out}");
+    assert_eq!(h.calls_of(Method::KubeImageLoad).len(), loads);
+}
+
+/// A file in a pod is asked about and allowed as a command is.
+#[tokio::test]
+async fn copy_in_as_exec() {
+    let a = || {
+        json!({"pod": "media/web", "path": "/etc/app.conf", "content": "hello",
+               "mode": "0600", "reason": "try"})
+    };
+    for asks in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, h, roles) = lab(tmp.path(), plan(), asks);
+        let Json(out) = principal::scope(owner(), server.homelab_k3s_copy_in(args(a()))).await;
+        assert_eq!(asked(&out.0), asks, "{}", out.0);
+        if asks {
+            assert!(h.calls_of(Method::KubeCopyIn).is_empty());
+            continue;
+        }
+        assert_eq!(out.0["verified"], true, "{}", out.0);
+        assert_eq!(out.0["size"], 5, "{}", out.0);
+        let file = h.calls_of(Method::KubeCopyIn)[0].params["file"].clone();
+        assert_eq!(file["mode"], 0o600, "{file}");
+        assert!(file.get("uid").is_none(), "{file}");
+        let rule = json!({"ops": ["kube.copy_in"],
+                          "target": {"type": "namespace", "node": "box4", "namespace": "media"}});
+        let me = grant_with(json!({"allow": [rule]}));
+        let Json(out) = principal::scope(me, server.homelab_k3s_copy_in(args(a()))).await;
+        assert_eq!(out.0["verified"], true, "{}", out.0);
+        assert!(matches!(
+            sent(&roles, Method::KubeCopyIn).pop(),
+            Some(KubeRole::Tenant(_))
+        ));
+        let mut both = a();
+        both["content_base64"] = json!("aGVsbG8=");
+        let Json(out) = principal::scope(owner(), server.homelab_k3s_copy_in(args(both))).await;
+        assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    }
 }
 
 /// A command in a pod that reaches the host is asked about, and is a

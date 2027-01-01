@@ -434,6 +434,20 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "A pod that reaches the host reads this ConfigMap or Secret: ask the owner to \
              change it.",
         ),
+        "kube:image_name" => h(
+            "k3s",
+            "Name the image `localhost/<project>/<service>:latest` in the compose file and the \
+             manifest, or ask the owner to build it.",
+        ),
+        "kube:image_privileged" => h(
+            "k3s",
+            "A pod that reaches the host runs this image: ask the owner to build it, or for \
+             `exec_privileged` on the `kube.build` rule.",
+        ),
+        "kube:image_shared" => h(
+            "k3s",
+            "Give the image a name of this project's own: the build would replace what others run.",
+        ),
         "kube:writable_contains_mount" => h(
             "k3s",
             "Ask the owner to apply it: the pod can write above a host path that some pod mounts.",
@@ -820,6 +834,9 @@ mod tests {
         "floor:host_path_link",
         "kube:read_by_privileged",
         "kube:claim_deletion",
+        "kube:image_shared",
+        "kube:image_name",
+        "kube:image_privileged",
         "kube:writable_contains_mount",
         "floor:host_path",
         "kube:host_network",

@@ -1498,7 +1498,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   container the helper judges privileged, `docker.container_inspect`;
   `homelab_compose_run` of a service
   whose rendered items hold `privileged`, and likewise `homelab_job_start`; and
-  `homelab_k3s_exec` and `homelab_k3s_job_start` of a pod that reaches out of its
+  `homelab_k3s_exec`, `homelab_k3s_copy_in` and `homelab_k3s_job_start` of a pod that reaches out of its
   namespace), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root

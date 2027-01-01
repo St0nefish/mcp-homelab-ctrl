@@ -380,7 +380,10 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Namespace,
     ),
     entry("homelab_nodes", &["node.list"], Node, true),
-    entry("homelab_check", &["compose.check"], Project, true),
+    also(
+        entry("homelab_check", &["compose.check"], Project, true),
+        Namespace,
+    ),
     // A service's container logs (docker.logs or Loki), or (`node` and an
     // optional `unit`, no `service`) a node's host journal from Loki.
     per_op(
@@ -787,6 +790,9 @@ pub const TOOL_OPS: &[ToolOps] = &[
         &["kube.remove", "kube.remove_preflight"],
     ),
     k3s("homelab_k3s_exec", &["kube.exec"]),
+    k3s("homelab_k3s_copy_in", &["kube.copy_in"]),
+    k3s("homelab_k3s_pull", &["kube.pull"]),
+    k3s("homelab_k3s_build", &["kube.build"]),
     k3s("homelab_k3s_job_start", &["kube.job"]),
     k3s("homelab_k3s_job_status", &["kube.job_read"]),
     k3s("homelab_k3s_job_remove", &["kube.job_remove"]),
@@ -1536,6 +1542,9 @@ mod tests {
                 "homelab_k3s_scale",
                 "homelab_k3s_remove",
                 "homelab_k3s_exec",
+                "homelab_k3s_copy_in",
+                "homelab_k3s_pull",
+                "homelab_k3s_build",
                 "homelab_k3s_job_start",
                 "homelab_k3s_job_status",
                 "homelab_k3s_job_remove"
@@ -1835,6 +1844,9 @@ mod tests {
             "kube.remove",
             "kube.remove_preflight",
             "kube.exec",
+            "kube.copy_in",
+            "kube.pull",
+            "kube.build",
             "kube.job",
             "kube.job_read",
             "kube.job_remove",
