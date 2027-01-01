@@ -21,6 +21,7 @@
 //! - [`storage_ops`] — `storage.identify`, the policy-free storage identity
 //!   read.
 //! - [`system_ops`] — `system.stats`, live CPU, memory and GPU use.
+//! - [`kube_ops`] — the `kube.*` reads of a k3s node.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -31,6 +32,7 @@ pub mod error;
 pub mod frame;
 pub mod fs_ops;
 pub mod host_ops;
+pub mod kube_ops;
 pub mod method;
 pub mod ops;
 pub mod role;

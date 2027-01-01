@@ -944,6 +944,14 @@ struct LogsParams {
     /// `invalid_input`); `loki` forces Loki.
     #[serde(default)]
     source: hlctrl_core::logs::SourceArg,
+    /// k3s only: the log of the container's previous run, which says why it restarted. Read from
+    /// the node, so refused with a value only Loki serves.
+    #[serde(default)]
+    previous: bool,
+    /// Which engine to read on a node that runs both: `docker` or
+    /// `kubernetes` (k3s). Needed only when both have the name.
+    #[serde(default)]
+    engine: Option<hlctrl_core::kube::Engine>,
 }
 
 fn default_true() -> bool {
@@ -961,6 +969,10 @@ struct InspectParams {
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
+    /// Which engine to read on a node that runs both: `docker` or
+    /// `kubernetes` (k3s). Needed only when both have the name.
+    #[serde(default)]
+    engine: Option<hlctrl_core::kube::Engine>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3407,7 +3419,11 @@ impl HomelabServer {
                        the project and service binds that own or use it, and its dataset; \
                        call this before any destructive operation on a path. Unreachable \
                        nodes do not fail a search over several nodes: they are listed in \
-                       `skipped`. Start here before any other tool that takes a service."
+                       `skipped`. For an operator, `kubernetes` holds what matches on the \
+                       nodes that run k3s (a namespace, workload, pod or container name, or \
+                       `<namespace>/<workload or pod>`): each workload with its pods. Those \
+                       are read-only here: homelab_logs, homelab_inspect, homelab_status. \
+                       Start here before any other tool that takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
@@ -3469,7 +3485,9 @@ impl HomelabServer {
         description = "Query container status across nodes: running containers per node, or \
                        stopped ones too with `all`. Use it for \"what is down?\" sweeps; \
                        `match` filters by container-name substring (a grant matches whole \
-                       names only). To locate one named service use homelab_which; for why a \
+                       names only). On a node that runs k3s an operator also gets \
+                       `kubernetes`: its workloads (`desired` and `ready` pods) and pods. \
+                       To locate one named service use homelab_which; for why a \
                        container is down read homelab_logs."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
@@ -3910,7 +3928,9 @@ impl HomelabServer {
                        needs it is `loki_unavailable`. A Loki failure (`loki`, or \
                        `unreachable`) is returned as it is, never replaced by docker.logs: \
                        pass `source=docker` to read a container's current logs while Loki \
-                       is down."
+                       is down. An operator reads a k3s container the same way, by its \
+                       workload, pod or `<namespace>/<pod>/<container>`: from the node only, \
+                       with `tail` and `since` and no Loki value (`source` is `kubernetes`)."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
         let result = async {
@@ -3926,6 +3946,7 @@ impl HomelabServer {
                 level: p.level,
                 stream: p.stream,
                 source: p.source,
+                previous: p.previous,
             };
             // One snapshot of the Loki client for the whole call: the plan
             // and the read see the same one, whatever a reload does meanwhile.
@@ -3958,11 +3979,30 @@ impl HomelabServer {
                             ));
                         }
                     };
+                    let target = self
+                        .pod_target(
+                            &principal,
+                            authz::LOGS_OP,
+                            plan.service(),
+                            plan.node(),
+                            p.engine,
+                        )
+                        .await?;
+                    if let Some((inv, pod)) = target.pod {
+                        let mut r = self
+                            .read_pod_logs(&inv, pod, &plan, loki.as_deref())
+                            .await?;
+                        r.notes.extend(target.notes);
+                        return Ok(r);
+                    }
                     let (inv, container) = self
                         .container_target(&principal, authz::LOGS_OP, plan.service(), plan.node())
                         .await?;
-                    self.read_logs(&inv, container, &plan, loki.as_deref())
-                        .await
+                    let mut r = self
+                        .read_logs(&inv, container, &plan, loki.as_deref())
+                        .await?;
+                    r.notes.extend(target.notes);
+                    Ok(r)
                 }
             }
         }
@@ -3978,16 +4018,27 @@ impl HomelabServer {
                        shape looks secret are shown as `<redacted>` (the masking is a \
                        heuristic). `service` is resolved as in homelab_logs: a project with \
                        several containers picks the one whose service name equals it, otherwise \
-                       the call is `ambiguous`."
+                       the call is `ambiguous`. For an operator it may name a k3s container: \
+                       the answer is then its pod (`engine` kubernetes), with every container's \
+                       spec, last exit, references to secrets (never values), volumes, \
+                       conditions and newest events."
     )]
     async fn homelab_inspect(&self, Parameters(p): Parameters<InspectParams>) -> Json<ToolOutput> {
         const OP: &str = "container.inspect";
         let result = async {
             let principal = Self::caller()?;
+            let target = self
+                .pod_target(&principal, OP, &p.service, p.node.as_deref(), p.engine)
+                .await?;
+            if let Some((inv, pod)) = target.pod {
+                let r = self.inspect_pod(&inv, pod).await?;
+                return Ok(hlctrl_core::kube::with_notes(&r, target.notes));
+            }
             let (inv, container) = self
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
-            self.inspect_container(&inv, container).await
+            let r = self.inspect_container(&inv, container).await?;
+            Ok(hlctrl_core::kube::with_notes(&r, target.notes))
         }
         .await;
         reply(result)
@@ -6135,7 +6186,8 @@ impl HomelabServer {
                        of VRAM on a discrete card, where models live on an APU. memory.zfs_arc \
                        counts as used but is reclaimable. `processes` lists the top holders of \
                        RAM and of GPU memory with their container; a grant gets none \
-                       (`processes_withheld`). null means not readable, never 0; `unavailable` \
+                       (`processes_withheld`). On a node that runs k3s an operator also gets \
+                       `kubernetes`: each container's CPU and memory. null means not readable, never 0; `unavailable` \
                        says why. Read-only."
     )]
     async fn homelab_node_stats(
@@ -6144,9 +6196,12 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "node.stats";
         let result = async {
-            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            let principal = Self::caller()?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
             self.enforce_policy(OP, None, None)?;
-            let stats = self.node_stats_on(&auth, p.window_seconds, p.top).await?;
+            let stats = self
+                .node_stats_on(&principal, &auth, p.window_seconds, p.top)
+                .await?;
             Ok(node_body(&p.node, &stats, None))
         }
         .await;
@@ -28365,6 +28420,7 @@ nodes:
                 server.homelab_inspect(Parameters(InspectParams {
                     service: "authelia-session-redis".into(),
                     node: None,
+                    engine: None,
                 })),
             )
             .await;
@@ -29184,6 +29240,7 @@ nodes:
             Parameters(InspectParams {
                 service: service.into(),
                 node: None,
+                engine: None,
             })
         }
 
@@ -29274,6 +29331,7 @@ nodes:
                 .homelab_inspect(Parameters(InspectParams {
                     service: "authelia".into(),
                     node: Some("nowhere".into()),
+                    engine: None,
                 }))
                 .await;
             assert_eq!(out.0["error"], "unknown_node", "{}", out.0);
@@ -40188,6 +40246,7 @@ nodes:
     mod baseline_edge;
     mod explore_edge;
     mod file_write_edge;
+    mod kube_edge;
     mod lifecycle_edge;
     mod proposals_edge;
     mod service_edge;

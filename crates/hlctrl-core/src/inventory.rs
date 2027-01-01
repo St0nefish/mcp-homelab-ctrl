@@ -88,6 +88,11 @@ pub struct NodeEntry {
     /// IPv6 address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_ip: Option<std::net::IpAddr>,
+    /// The node runs k3s, and its helper may read it (the node policy's
+    /// `kubernetes` section). Defaults to `false`. Docker is asked all the
+    /// same: a node may run both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kubernetes: bool,
 }
 
 /// The `fs_rules` key with its separators stripped — what [`normalize_key`]
@@ -180,6 +185,8 @@ struct NodeEntryDe {
     helper: bool,
     #[serde(default)]
     lan_ip: Option<String>,
+    #[serde(default)]
+    kubernetes: bool,
     /// Every key above that is not one of the above. Tolerated, except for
     /// `fs_rules` and a near-miss of it (see [`is_fs_rules_typo`]) and the
     /// legacy `zfs` boolean.
@@ -249,6 +256,7 @@ impl<'de> Deserialize<'de> for NodeEntry {
             enabled: de.enabled,
             helper: de.helper,
             lan_ip,
+            kubernetes: de.kubernetes,
         })
     }
 }
@@ -422,6 +430,7 @@ impl Inventory {
                 capabilities: e.filesystem.capabilities(),
                 roles: e.roles.clone(),
                 enabled: e.enabled,
+                kubernetes: e.kubernetes,
             })
             .collect();
         NodesResult { nodes }

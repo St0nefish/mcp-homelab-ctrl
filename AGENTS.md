@@ -164,6 +164,8 @@ An image-based safety check is never the answer to a security finding. Contain t
   `proposal_index` renders a finished proposal as a wiki document under `proposals/` and
   writes it the same best-effort way (`committed`, `unchanged`, `pending`); the server's
   indexer queue retries it.
+  `kube` is the k3s side of the read tools (admin only; its results are never a Docker
+  `ServiceMatch`, so nothing that changes a service can resolve to a pod).
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
   reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
   changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check

@@ -725,6 +725,14 @@ Gated only by base server auth (§6.1). No approval prompt.
   absolute path (project, service bind, dataset, directory, file or none).
   Its storage answers come from the helper's `storage.identify` and consult
   no node policy (§6.3, *What a call may touch*).
+- **k3s nodes.** A node whose inventory entry says `kubernetes: true` is asked for its k3s
+  workloads too (the helper's `kube.*` ops, `hlctrl_core::kube`), beside Docker or alone.
+  `homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect` and
+  `homelab_node_stats` show them to an operator, in fields of their own. They are never
+  `matches`, so no tool that changes, runs or writes something can resolve to a pod. A name
+  both engines have is `ambiguous` for a log read or an inspection until `engine` picks one.
+  A grant sees none of it, nor does an OAuth client restricted to rules: no rule covers a
+  pod, a `node` rule included.
 - `homelab_describe` — the full definition of a project, service, network,
   volume or dataset, with no environment or `.env` value and every secret
   redacted.

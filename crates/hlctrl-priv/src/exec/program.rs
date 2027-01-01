@@ -66,6 +66,12 @@ pub enum Program {
     /// request. No `meta.hello` feature: a node without it reports no NVIDIA
     /// figures.
     NvidiaSmi,
+    /// `k3s`, for the `kube.*` reads: only `k3s kubectl get --raw <path>`,
+    /// with the helper's own read-only kubeconfig passed as
+    /// `/proc/self/fd/N`. `k3s` and not `kubectl`, which k3s installs as a
+    /// symlink to itself and tells apart by `argv[0]`: the helper runs a
+    /// program by its canonical path. No `meta.hello` feature.
+    K3s,
     /// A downloaded helper release staged next to the installed binary, run
     /// by `helper.update` (`--version`, `check-policy`) after its signature
     /// verified and before it is installed. It has no candidates, so
@@ -76,7 +82,7 @@ pub enum Program {
 }
 
 impl Program {
-    pub const ALL: [Program; 11] = [
+    pub const ALL: [Program; 12] = [
         Program::Zfs,
         Program::Zpool,
         Program::Btrfs,
@@ -87,6 +93,7 @@ impl Program {
         Program::Sanoid,
         Program::SshKeygen,
         Program::NvidiaSmi,
+        Program::K3s,
         Program::StagedHelper,
     ];
 
@@ -103,6 +110,7 @@ impl Program {
             Program::Sanoid => "sanoid",
             Program::SshKeygen => "ssh-keygen",
             Program::NvidiaSmi => "nvidia-smi",
+            Program::K3s => "k3s",
             Program::StagedHelper => "hlctrl-priv (staged)",
         }
     }
@@ -121,6 +129,7 @@ impl Program {
             Program::Sanoid => "sanoid",
             Program::SshKeygen => "ssh-keygen",
             Program::NvidiaSmi => "nvidia-smi",
+            Program::K3s => "kubernetes",
             Program::StagedHelper => "update",
         }
     }
@@ -154,6 +163,8 @@ impl Program {
             (Program::SshKeygen, Platform::Nixos) => &["/run/current-system/sw/bin/ssh-keygen"],
             (Program::NvidiaSmi, Platform::Debian) => &["/usr/bin/nvidia-smi"],
             (Program::NvidiaSmi, Platform::Nixos) => &["/run/current-system/sw/bin/nvidia-smi"],
+            (Program::K3s, Platform::Debian) => &["/usr/local/bin/k3s", "/usr/bin/k3s"],
+            (Program::K3s, Platform::Nixos) => &["/run/current-system/sw/bin/k3s"],
             (Program::StagedHelper, _) => &[],
         }
     }
@@ -170,7 +181,8 @@ impl Program {
             Program::Sanoid => 7,
             Program::SshKeygen => 8,
             Program::NvidiaSmi => 9,
-            Program::StagedHelper => 10,
+            Program::K3s => 10,
+            Program::StagedHelper => 11,
         }
     }
 }

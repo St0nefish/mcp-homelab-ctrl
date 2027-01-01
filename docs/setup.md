@@ -150,6 +150,7 @@ nodes:
     ssh_user: hlctrl            # required, but not used to connect: the login is HL_SSH_USER
     filesystem: directory       # directory (default) | zfs | btrfs
     lan_ip: 192.168.1.20        # optional: the LAN address published ports should bind
+    # kubernetes: true          # optional: the node runs k3s, beside Docker or alone
     # context, ssh_aliases, docker_root, roles: optional
     # enabled: false            # skip the node
     # helper: false             # node without the helper (e.g. a firewall)
@@ -173,6 +174,11 @@ override the configured ones. A login additionally may not contain `:`.
 It must parse as an IPv4 or IPv6 address, or the inventory does not load. Absent, a port's
 address is not compared with anything; a port on every interface is still a finding. A
 `homelab_project_create` scaffold publishes its ports on it, and refuses `publish` without it.
+
+`kubernetes` (default `false`) makes the read tools ask the node's k3s as well as its Docker,
+for the admin. Set it last: the helper needs the read-only credential and the policy's
+`kubernetes` section first ([`../packaging/README.md`](../packaging/README.md), *k3s nodes*).
+Until then the k3s part of each answer is an error beside the Docker part, which stands.
 
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in

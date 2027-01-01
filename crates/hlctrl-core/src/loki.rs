@@ -350,6 +350,16 @@ impl Direction {
 pub enum Selector {
     /// A container's logs: `{job="docker",node=…,container=…}`.
     Container { node: String, container: String },
+    /// The logs of a k3s container, over every pod that had it:
+    /// `{job="k3s",node=…,project=<namespace>,container=…[,workload=…]}`.
+    Pod {
+        node: String,
+        namespace: String,
+        /// The Deployment, when one owns the pod; the collector labels no
+        /// other workload.
+        workload: Option<String>,
+        container: String,
+    },
     /// A node's host journal, or one unit's: `{job="journald",node=…[,unit=…]}`.
     Host { node: String, unit: Option<Unit> },
 }
@@ -589,14 +599,25 @@ fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> 
             q.push_str(&quote("node", node, MAX_LABEL_VALUE_BYTES)?);
             q.push_str(",container=");
             q.push_str(&quote("container", container, MAX_LABEL_VALUE_BYTES)?);
-            if let Some(s) = stream {
-                q.push(',');
-                q.push_str(s.matcher());
+            push_matchers(&mut q, level, stream);
+        }
+        Selector::Pod {
+            node,
+            namespace,
+            workload,
+            container,
+        } => {
+            q.push_str(r#"job="k3s",node="#);
+            q.push_str(&quote("node", node, MAX_LABEL_VALUE_BYTES)?);
+            q.push_str(",project=");
+            q.push_str(&quote("namespace", namespace, MAX_LABEL_VALUE_BYTES)?);
+            q.push_str(",container=");
+            q.push_str(&quote("container", container, MAX_LABEL_VALUE_BYTES)?);
+            if let Some(w) = workload {
+                q.push_str(",workload=");
+                q.push_str(&quote("workload", w, MAX_LABEL_VALUE_BYTES)?);
             }
-            if let Some(l) = level {
-                q.push(',');
-                q.push_str(l.matcher());
-            }
+            push_matchers(&mut q, level, stream);
         }
         Selector::Host { node, unit } => {
             if level.is_some() || stream.is_some() {
@@ -614,6 +635,15 @@ fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> 
     }
     q.push('}');
     Ok(q)
+}
+
+/// The matchers a container read may add.
+fn push_matchers(q: &mut String, level: Option<Level>, stream: Option<Stream>) {
+    let matchers = [stream.map(Stream::matcher), level.map(Level::matcher)];
+    for m in matchers.into_iter().flatten() {
+        q.push(',');
+        q.push_str(m);
+    }
 }
 
 /// An instant as RFC 3339 UTC with nanoseconds

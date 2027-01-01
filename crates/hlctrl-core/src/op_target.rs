@@ -40,6 +40,15 @@ pub enum OpTarget {
         #[serde(skip_serializing_if = "Option::is_none")]
         root: Option<String>,
     },
+    /// One container of a pod of a node's k3s. No allow rule of a grant or a
+    /// client covers one: a namespace is not a compose project, whatever its
+    /// name.
+    Pod {
+        node: String,
+        namespace: String,
+        pod: String,
+        container: String,
+    },
     /// A file or directory on a node: inside a compose project's directory,
     /// or (`project` `None`, reached through a policy root) in none.
     Path {
@@ -77,6 +86,7 @@ impl OpTarget {
         match self {
             OpTarget::Project { node, .. }
             | OpTarget::Container { node, .. }
+            | OpTarget::Pod { node, .. }
             | OpTarget::Path { node, .. }
             | OpTarget::Dataset { node, .. }
             | OpTarget::Mountpoint { node, .. }
@@ -110,6 +120,15 @@ impl fmt::Display for OpTarget {
                 f,
                 "container {container} (project {project}{}) on {node}",
                 in_root(root)
+            ),
+            OpTarget::Pod {
+                node,
+                namespace,
+                pod,
+                container,
+            } => write!(
+                f,
+                "container {container} of pod {namespace}/{pod} (k3s) on {node}"
             ),
             OpTarget::Path {
                 node,

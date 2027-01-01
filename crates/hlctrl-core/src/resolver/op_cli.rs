@@ -461,8 +461,9 @@ mod tests {
         // A server secret in *this* process; the child must not inherit it.
         unsafe {
             std::env::set_var("HL_TEST_OP_CLI_PLANTED", "leak-me");
-            // A network setting, not a secret: forwarded.
-            std::env::set_var("SSL_CERT_DIR", "/etc/test-ca");
+            // A network setting, not a secret: forwarded. Not a CA one: another
+            // test building a client meanwhile would find no certificates.
+            std::env::set_var("NO_PROXY", "op-test.invalid");
         }
         let r = OpResolver::new("tok123".to_string())
             .with_program(&stub_path)
@@ -470,7 +471,7 @@ mod tests {
         let value = r.fetch(&op_ref("op://v/i/f")).await.expect("stub succeeds");
         unsafe {
             std::env::remove_var("HL_TEST_OP_CLI_PLANTED");
-            std::env::remove_var("SSL_CERT_DIR");
+            std::env::remove_var("NO_PROXY");
         }
 
         let names: Vec<&str> = value
@@ -487,7 +488,7 @@ mod tests {
         }
         assert!(value.expose().contains("HOME=/the/child/home\n"));
         assert!(
-            value.expose().contains("SSL_CERT_DIR=/etc/test-ca\n"),
+            value.expose().contains("NO_PROXY=op-test.invalid\n"),
             "a network setting was not forwarded: {names:?}"
         );
     }

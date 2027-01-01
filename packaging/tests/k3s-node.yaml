@@ -1,0 +1,87 @@
+# The workloads of k3s-node.nix.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: media
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: media
+    spec:
+      selector:
+        matchLabels: {app: media}
+      template:
+        metadata:
+          labels: {app: media}
+        spec:
+          terminationGracePeriodSeconds: 1
+          containers:
+            - name: media
+              image: test.local/busybox:latest
+              imagePullPolicy: Never
+              # A shell that ends on a signal, so a restart can be forced.
+              args: ["trap 'exit 3' TERM; echo key=$KNOWN; while :; do sleep 1; done"]
+              envFrom:
+                - secretRef: {name: known}
+              volumeMounts:
+                - {name: data, mountPath: /data}
+          volumes:
+            - name: data
+              hostPath: {path: /srv/data/media, type: DirectoryOrCreate}
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: "off"
+    spec:
+      replicas: 0
+      selector:
+        matchLabels: {app: "off"}
+      template:
+        metadata:
+          labels: {app: "off"}
+        spec:
+          containers:
+            - name: "off"
+              image: test.local/busybox:latest
+              volumeMounts:
+                - {name: data, mountPath: /data}
+          volumes:
+            - name: data
+              hostPath: {path: /srv/data/media/in}
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: both
+    spec:
+      selector:
+        matchLabels: {app: both}
+      template:
+        metadata:
+          labels: {app: both}
+        spec:
+          containers:
+            - name: both
+              image: test.local/busybox:latest
+              imagePullPolicy: Never
+              args: ["echo from k3s; exec sleep 1000000"]
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: unknown
+    spec:
+      selector:
+        matchLabels: {app: unknown}
+      template:
+        metadata:
+          labels: {app: unknown}
+        spec:
+          containers:
+            - name: unknown
+              image: test.local/busybox:latest
+              imagePullPolicy: Never
+              args: ["echo up; exec sleep 1000000"]
+              envFrom:
+                - secretRef: {name: unknown}

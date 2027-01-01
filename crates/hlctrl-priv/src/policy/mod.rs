@@ -100,6 +100,9 @@ pub enum PolicyError {
     /// `sanoid.conf`.
     #[error("sanoid.config {value:?} {rule}")]
     Sanoid { value: String, rule: &'static str },
+    /// `kubernetes.manifests` is not an absolute, normalized path.
+    #[error("kubernetes.manifests {value:?} {rule}")]
+    Kubernetes { value: String, rule: &'static str },
     /// A `btrfs.subvolumes` entry that is not in the allow grammar.
     #[error("btrfs.subvolumes: {source}")]
     BtrfsPattern {
@@ -145,6 +148,34 @@ impl Sanoid {
     /// `--configdir` sanoid reads.
     pub fn dir(&self) -> &NormPath {
         &self.dir
+    }
+}
+
+/// The validated `kubernetes` section (§11.15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kubernetes {
+    manifests: NormPath,
+}
+
+impl Kubernetes {
+    /// # Errors
+    ///
+    /// [`PolicyError::Kubernetes`] naming the rule `manifests` broke.
+    pub fn from_section(s: &schema::KubernetesSection) -> Result<Self, PolicyError> {
+        let refuse = |rule: &'static str| PolicyError::Kubernetes {
+            value: s.manifests.clone(),
+            rule,
+        };
+        let manifests = normalized_abs(&s.manifests).map_err(refuse)?;
+        if manifests.depth() == 0 {
+            return Err(refuse("must be a directory other than /"));
+        }
+        Ok(Self { manifests })
+    }
+
+    /// The directory that holds one kustomize directory per application.
+    pub fn manifests(&self) -> &NormPath {
+        &self.manifests
     }
 }
 
@@ -365,6 +396,7 @@ pub struct Policy {
     redact: Vec<(Pattern, RedactRule)>,
     update: Option<Update>,
     sanoid: Option<Sanoid>,
+    kubernetes: Option<Kubernetes>,
     btrfs_subvolumes: Option<RuleSet>,
     pre_snapshot_ttl: SnapshotTtl,
     ttl_property: TtlProperty,
@@ -431,6 +463,11 @@ impl Policy {
 
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
         let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
+        let kubernetes = file
+            .kubernetes
+            .as_ref()
+            .map(Kubernetes::from_section)
+            .transpose()?;
         let btrfs_subvolumes = file
             .btrfs
             .as_ref()
@@ -464,6 +501,7 @@ impl Policy {
             redact,
             update,
             sanoid,
+            kubernetes,
             btrfs_subvolumes,
             pre_snapshot_ttl,
             ttl_property,
@@ -494,6 +532,12 @@ impl Policy {
     /// refused without it.
     pub fn sanoid(&self) -> Option<&Sanoid> {
         self.sanoid.as_ref()
+    }
+
+    /// The `kubernetes` section, when the policy has one: every `kube.*` op
+    /// is `unavailable` without it.
+    pub fn kubernetes(&self) -> Option<&Kubernetes> {
+        self.kubernetes.as_ref()
     }
 
     /// The compiled `btrfs.subvolumes` allow-list, when the policy has a
@@ -1202,6 +1246,22 @@ pub(crate) mod tests {
         let mut v = base();
         v["sanoid"] = serde_json::json!({"config": "/etc/sanoid/sanoid.conf", "extra": 1});
         assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+    }
+
+    #[test]
+    fn the_kubernetes_section_is_optional_and_names_a_directory() {
+        assert!(policy(base()).unwrap().kubernetes().is_none());
+        let mut v = base();
+        v["kubernetes"] = serde_json::json!({"manifests": "/pool1/k3s/manifests"});
+        let p = policy(v.clone()).unwrap();
+        assert_eq!(
+            p.kubernetes().unwrap().manifests().to_string(),
+            "/pool1/k3s/manifests"
+        );
+        for bad in ["manifests", "/", "/a/../b", "/a/"] {
+            v["kubernetes"] = serde_json::json!({"manifests": bad});
+            assert!(policy(v.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

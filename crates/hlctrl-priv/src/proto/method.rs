@@ -154,6 +154,11 @@ methods! {
     StorageIdentify => "storage.identify",
     // Live CPU, memory and GPU use.
     SystemStats => "system.stats",
+    // §11.15
+    KubeList => "kube.list",
+    KubePod => "kube.pod",
+    KubeLogs => "kube.logs",
+    KubeStats => "kube.stats",
 }
 
 impl Method {
@@ -218,6 +223,10 @@ impl Method {
             | Method::HostRefScan
             | Method::StorageIdentify
             | Method::SystemStats
+            | Method::KubeList
+            | Method::KubePod
+            | Method::KubeLogs
+            | Method::KubeStats
             | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -359,6 +368,10 @@ impl Method {
             | Method::SecretDirEnsure
             | Method::HostRefScan
             | Method::SystemStats
+            | Method::KubeList
+            | Method::KubePod
+            | Method::KubeLogs
+            | Method::KubeStats
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet

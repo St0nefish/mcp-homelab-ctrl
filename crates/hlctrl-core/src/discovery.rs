@@ -409,6 +409,7 @@ impl Skips {
             _ => Ok(WhichResult {
                 query: service.to_string(),
                 matches,
+                kubernetes: Vec::new(),
                 skipped: self.skipped,
                 notes: self.notes,
             }),
@@ -717,6 +718,8 @@ pub async fn status_with(
                             reachable: true,
                             containers: Some(containers),
                             error: None,
+                            kubernetes: None,
+                            kubernetes_error: None,
                         }
                     }
                     Err(e) => NodeStatus {
@@ -727,6 +730,8 @@ pub async fn status_with(
                         // `Display` alone omits why (resolution, refusal, key
                         // rejection).
                         error: Some(error_chain(&e)),
+                        kubernetes: None,
+                        kubernetes_error: None,
                     },
                 }
             }
@@ -3258,6 +3263,7 @@ nodes:
             matches: vec![m1, m2],
             skipped: Vec::new(),
             notes: Vec::new(),
+            kubernetes: vec![],
         };
         assert_eq!(wr.matches.len(), 2);
     }

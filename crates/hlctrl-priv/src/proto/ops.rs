@@ -192,6 +192,7 @@ impl PolicyGetResult {
                 }
             }),
             sanoid: None,
+            kubernetes: None,
             btrfs: None,
         }
     }

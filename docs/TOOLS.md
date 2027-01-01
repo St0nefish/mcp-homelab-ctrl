@@ -1432,7 +1432,7 @@ and disagree resolve to the stricter (`propose` over `required` over
   `/projects/*/render_error`, `/projects/*/services`,
   `/projects/*/networks`, `/projects/*/volumes`, `/projects/*/next/*/args`,
   `/detail_errors`, `/paths/*/path`, `/paths/*/project`, `/paths/*/project_dir`,
-  `/paths/*/relative_path`, `/paths/*/bindings`, `/paths/*/dataset`,
+  `/paths/*/relative_path`, `/paths/*/bindings`, `/paths/*/kubernetes`, `/paths/*/dataset`,
   `/paths/*/notes`, `/paths/*/next/*/args`; `homelab_describe` `/name`,
   `/project`, `/service`, `/project_dir`, `/compose_files`,
   `/project_dir_error`, `/env_file`,
@@ -1764,6 +1764,28 @@ make before any destructive operation on a path.
   whose projects a grant's call cannot enumerate fails the call
   (`unreachable` skips it, as above); it is never answered `none`.
 
+- **k3s (operator only).** `kubernetes` lists what matched on the nodes whose
+  inventory entry says `kubernetes: true`: `[{node, namespace, kind, name,
+  desired?, ready?, pods: [{namespace, name, workload?, phase, status, ready,
+  created_at, containers: [{name, image, init, state, reason, ready,
+  restarts}]}]}]`, omitted when empty. `kind` is `Deployment`, `StatefulSet`,
+  `DaemonSet`, `Pod` (one nothing controls) or the pod's controller, without
+  counts. A workload or a pod that mounts from the host also has `host_paths`
+  (pods: `[{path, read_only}]`). `service` is tried as a namespace or a
+  workload, then a pod, then a container name, exactly; `<namespace>/<workload or pod>[/<container>]` names
+  one and is never a Docker name. An exact match on either engine suppresses the
+  substring match on both. These rows are never in `matches`: a tool that
+  changes something cannot act on them. A k3s that cannot be read is a line in
+  `notes`, and the call's error when nothing else matched. A grant gets no such
+  field, and no node is asked.
+  A path in `paths` has `kubernetes: [{namespace, kind, workload, source,
+  read_only, relation}]` (omitted when empty): the workloads whose `hostPath`
+  volumes touch the path as written or as its symlinks resolve, a workload
+  scaled to zero included; `relation` is as in `bindings`. Persistent volumes
+  and the template of a CronJob that is not running are not looked at. When k3s
+  could not be asked, or the caller may not look at it, `notes` says that its
+  pods may use the path: read that as unknown, not as unused.
+
 - **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
   same core functions, default rule, argument rules and `-o json` body. The
   table form prints the container rows (none for a path), then each project
@@ -1878,6 +1900,13 @@ whose helper reports docker absent lists no containers.
   }
   ```
 
+- **k3s (operator only).** A node that runs k3s also has `kubernetes`, its
+  workloads and pods as in `homelab_which`. Without `all`, a workload scaled to
+  zero and a pod that succeeded are left out; one that should run and does not
+  is always shown. `match` is a substring of a workload's or a pod's name.
+  `kubernetes_error` says why the list is missing or incomplete; `reachable`
+  and `containers` are about Docker alone.
+
 - **CLI.** `hlctrl status [--node N] [--match TEXT] [--all]`: the same
   function and `-o json` body.
 
@@ -1903,6 +1932,9 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
     ]
   }
   ```
+
+- `kubernetes: true` marks a node that runs k3s (omitted otherwise). It may run
+  Docker as well.
 
 - `filesystem` is the node's declared `filesystem: zfs | btrfs | directory`
   (`directory` when the inventory names none; any other value, or a `zfs`
@@ -1971,8 +2003,14 @@ Loki (container history across recreation, and the nodes' host journals).
   - `stream` (optional; Loki only; container logs only) — `stdout` or
     `stderr`.
   - `source` (optional, default `auto`) — `auto`, `docker` or `loki`.
-- **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki",
-  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"?, "scrub_incomplete"? }`. `service` is present for
+  - `previous` (optional, default false; k3s only) — the log of the container's
+    previous run, which says why it restarted. Read from the node:
+    `invalid_input` with a value only Loki serves, for a Docker container (whose
+    log spans its restarts) and for host logs.
+  - `engine` (optional) — `docker` or `kubernetes`: which one to read when a
+    node runs both and both have the name.
+- **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki" | "kubernetes",
+  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"?, "scrub_incomplete"?, "notes"? }`. `service` is present for
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
@@ -2042,6 +2080,32 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Authorization.** Container logs are the op `logs.read` on the resolved
   container; host logs are `logs.host_read` on the node (§Routes and
   principals). A grant with `logs.read` therefore cannot read a host journal.
+- **k3s (operator only).** `service` may name a k3s container: a namespace,
+  workload, pod or container name, or `<namespace>/<workload or
+  pod>[/<container>]`. The workload `x` of the namespace `x` comes before
+  anything else in that namespace; a name that leaves several workloads is
+  `ambiguous` even when only one of them has a pod, and a workload without a pod
+  is `not_found` (it says when it is scaled to zero), never another one's log.
+  Of the workload's pods, one that failed, finished or is terminating is passed
+  over while another runs. Of the pod's containers it is the only one, or the one
+  called as the query or the workload. `ambiguous` names its `candidates` as
+  `{engine, node, service}` with a `service` to pass
+  back. An init container counts only when named. A name that Docker and k3s
+  both have is `ambiguous` until `engine` is given. When Docker has the name and a k3s
+  node could not be asked, or listed only part of what it runs, the answer is
+  Docker's and `notes` says so. The read is from the node
+  (`source` `"kubernetes"`, `service` the full `<namespace>/<pod>/<container>`,
+  no `timestamps`) with `tail`, `since` and `previous`; a value that needs Loki
+  reads Loki, by the labels `job="k3s"`, `node`, `project` (the namespace),
+  `container` and, for a Deployment, `workload`: the lines of every pod the
+  workload had, which `notes` says. A failed read's error carries what kubectl
+  printed. A read from the node is scrubbed with the node-wide set and the
+  manifests' `secrets/` directories; the helper cannot read a Kubernetes Secret, so
+  a value that is only in the cluster is **not** scrubbed, and
+  `scrub_incomplete` is true for a pod that uses a Secret no `secretGenerator`
+  makes from those directories alone. A grant asking for
+  `engine=kubernetes` is `forbidden_by_grant`; otherwise its name is looked up in
+  Docker alone.
 - **Secret scrub.** No `docker` line carries a known secret value, for any caller: the
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
@@ -2075,7 +2139,7 @@ Loki (container history across recreation, and the nodes' host journals).
   not a boundary. `tail` is hard-capped to bound transcript size.
 - **CLI.** `hlctrl logs [SERVICE] [--node N] [--tail N] [--since S] [--unit U]
   [--until T] [--grep TEXT] [--level L] [--stream S] [--source
-  auto|docker|loki] [--timestamps]`: the same core function and the same
+  auto|docker|loki] [--previous] [--engine docker|kubernetes] [--timestamps]`: the same core function and the same
   argument rules and refusals as the tool. The text output is the lines, one
   per row; `--timestamps` prefixes each with its RFC 3339 timestamp and is
   refused for a `docker` result (it carries none); `-o json` prints the
@@ -2093,7 +2157,8 @@ One container's runtime state, through the helper's `docker.container_detail`:
 what diagnosing a container needs beyond its logs. Read-only, tier: base.
 Never `docker exec`.
 
-- **Args:** `service` (required), `node` (optional). `service` resolves to one
+- **Args:** `service` (required), `node` (optional), `engine` (optional,
+  `docker` or `kubernetes`, as for `homelab_logs`). `service` resolves to one
   container exactly as for `homelab_logs` (the container whose service name
   equals the query, else `ambiguous` with `{node, service, container}`
   candidates); the helper is sent the container name discovery enumerated,
@@ -2116,6 +2181,17 @@ Never `docker exec`.
   entry or probe output is marked `truncated: true`, and any other cut sets
   the top-level `truncated: true` (each omitted when false). Times are
   docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
+- **k3s (operator only).** `service` may name a k3s container as for
+  `homelab_logs`. The answer is then its pod, in another shape: `{ "service",
+  "node", "engine": "kubernetes", "pod", "service_account", "restart_policy",
+  "host_network", "pod_ip", "conditions", "containers": [{ "name", "privileged",
+  "added_capabilities", "env", "env_refs", "mounts", "requests", "limits",
+  "last_exit"? }], "volumes", "events", "events_error"?, "env_masked",
+  "redactions"?, "scrub_incomplete"?, "notes"? }`. `scrub_incomplete` and `notes` (on a Docker
+  answer too, when k3s could not be asked) are as for `homelab_logs`. `env` holds the values written in the
+  manifest, withheld, scrubbed and masked as below (with the built-in rules:
+  no `fs.redact` rule covers a manifest); `env_refs` names the Secrets and
+  ConfigMaps others come from, never their values.
 - **Secret env values are withheld by the helper.** The helper scans the
   regular files anywhere under the `secrets` directory (any letter case, any
   depth) of the container's compose project, each parsed as
@@ -2184,8 +2260,8 @@ Never `docker exec`.
   (`op` `container.inspect`), `unreachable`, `denied`, `helper`, and
   `unsupported_operation` from a node whose helper does not serve
   `docker.container_detail` (update the helper with `homelab_helper_update`).
-- **CLI.** `hlctrl inspect <service> [--node N]`: the same core function as
-  the tool (`inspect::inspect`, i.e. `logs::resolve_logs_container` then
+- **CLI.** `hlctrl inspect <service> [--node N] [--engine docker|kubernetes]`: the
+  same core function as the tool (`inspect::inspect`, i.e. `logs::resolve_logs_container` then
   `inspect_of`), so the same resolution, masking and JSON body (`-o json`).
 
 ## File tools — tier: base (reads) / write (edits)
@@ -7854,6 +7930,10 @@ process list.
   - `unavailable`: `[{ "what", "reason" }]`, what could not be read
     (`sysfs`, `gpus`, `nvidia`, `processes`, `process_gpu_memory`,
     `containers`). Each costs only its own figures.
+  - `kubernetes` (operator, on a node that runs k3s): `[{ "namespace", "pod",
+    "container", "cpu_millicores", "memory_bytes" }]`, largest memory first,
+    from the cluster's metrics API. `kubernetes_error` instead when it cannot be
+    read; the rest of the answer stands.
 - **Errors:** `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
   `unreachable`, `forbidden_by_grant`, `denied`, `helper`.
 - **`untrusted`:** the GPU, process and container names, and each
@@ -11222,7 +11302,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `job.read`, `job.remove`, `secret.copy`, `secret.delete`, `secret.wire`, `project.create`, `service.create`, `service.update` or `service.remove` (or a preflight of one; refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included, but no k3s pod (no allow rule covers one; a `node` **deny** refuses them); a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `job.read`, `job.remove`, `secret.copy`, `secret.delete`, `secret.wire`, `project.create`, `service.create`, `service.update` or `service.remove` (or a preflight of one; refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |

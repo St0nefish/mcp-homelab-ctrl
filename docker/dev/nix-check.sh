@@ -115,6 +115,13 @@ args=(
   -v "${ROOT}:/repo:ro"
   -v "${NIX_VOLUME}:/nix"
 )
+# The VM check (k3s-node) boots one.
+if [[ -e /dev/kvm ]]; then
+  args+=(--device /dev/kvm)
+  script="export NIX_CONFIG=\"\${NIX_CONFIG}
+system-features = nixos-test benchmark big-parallel kvm\"
+${script}"
+fi
 
 # In a git worktree `.git` is a pointer file into the main repository's .git
 # directory; mount that directory (and the worktree) at their host paths so
