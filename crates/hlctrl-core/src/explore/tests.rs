@@ -90,7 +90,7 @@ impl T {
             inv: &self.inv,
             cfg: &self.cfg,
             caller,
-            kubernetes: true,
+            kubernetes: crate::kube::Scope::Admin,
         }
     }
 

@@ -347,6 +347,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         ));
     }
     let ask = ApprovalAsk {
+        starts: false,
         op: Lifecycle::Create.op().to_string(),
         node: req.node.clone(),
         project: project.to_string(),

@@ -632,6 +632,14 @@ impl HomelabServer {
                     .await?;
                 projects_root(&policy, node.as_str(), root, "a root rule")?;
             }
+            // Not that the namespace exists: the first apply may make it.
+            Target::Namespace { node, .. } => {
+                if !known_node(inv, node.as_str())?.kubernetes {
+                    return Err(HlError::InvalidInput {
+                        message: format!("node {node} runs no k3s; a namespace rule needs it"),
+                    });
+                }
+            }
             Target::Container { node, container } => {
                 let entry = helper_node(inv, node.as_str(), "container")?;
                 let name = ContainerName::parse(container.as_str()).map_err(|e| {

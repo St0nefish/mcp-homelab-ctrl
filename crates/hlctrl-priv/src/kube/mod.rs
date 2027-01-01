@@ -8,8 +8,13 @@
 //!   does no discovery, writes no cache and takes no verb, so the verb is
 //!   fixed in the argv as well as by the credential's role.
 
+pub mod diff;
 pub mod generated;
+pub mod judge;
+pub mod kinds;
 pub mod parse;
+pub mod record;
+pub mod render;
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -24,7 +29,8 @@ use crate::exec::{ArgValue, CaptureLimits, Cmd, Program, Programs, ResolvedProgr
 use crate::ops::policy::{SecretFileError, check_secret_file};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
-use crate::proto::kube_ops::{KUBE_LIST_MAX, KubeLogsParams, Namespace, PodName};
+use crate::proto::kube_ops::{KUBE_LIST_MAX, KubeLogsParams, Namespace, PodName, WorkloadKind};
+use crate::proto::kube_write::ObjectRef;
 
 /// The credential the helper reads the API with: the kubeconfig of the
 /// `hlctrl-read` service account (`packaging/k3s/hlctrl-read.yaml`).
@@ -34,32 +40,16 @@ pub const READ_KUBECONFIG_PATH: &str = "/root/.config/hlctrl/k3s-read.kubeconfig
 
 /// How long one read may take before its child is killed.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one change may take: kubectl sends an application's objects one
+/// after the other.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// A workload kind the helper lists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkloadKind {
-    Deployment,
-    StatefulSet,
-    DaemonSet,
-}
-
-impl WorkloadKind {
-    pub const ALL: [WorkloadKind; 3] = [Self::Deployment, Self::StatefulSet, Self::DaemonSet];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Deployment => "Deployment",
-            Self::StatefulSet => "StatefulSet",
-            Self::DaemonSet => "DaemonSet",
-        }
-    }
-
-    const fn plural(self) -> &'static str {
-        match self {
-            Self::Deployment => "deployments",
-            Self::StatefulSet => "statefulsets",
-            Self::DaemonSet => "daemonsets",
-        }
+/// The plural an API path names `kind` by.
+const fn plural(kind: WorkloadKind) -> &'static str {
+    match kind {
+        WorkloadKind::Deployment => "deployments",
+        WorkloadKind::StatefulSet => "statefulsets",
+        WorkloadKind::DaemonSet => "daemonsets",
     }
 }
 
@@ -73,14 +63,24 @@ pub enum ApiPath<'a> {
     PodEvents(&'a Namespace, &'a PodName),
     Log(&'a KubeLogsParams),
     PodMetrics,
+    /// The jobs [`JOB_LABEL`] marks, of every namespace.
+    Jobs,
+    CronJobs,
+    RoleBindings,
+    ClusterRoleBindings,
+    /// One object, by a path [`kinds::api_path`] made.
+    Object(&'a str),
 }
+
+/// The label of a job the helper made.
+pub const JOB_LABEL: &str = "hlctrl.io/job";
 
 impl ApiPath<'_> {
     fn path(&self) -> String {
         match self {
             Self::Pods => format!("/api/v1/pods?limit={KUBE_LIST_MAX}"),
             Self::Workloads(k) => {
-                format!("/apis/apps/v1/{}?limit={KUBE_LIST_MAX}", k.plural())
+                format!("/apis/apps/v1/{}?limit={KUBE_LIST_MAX}", plural(*k))
             }
             Self::Pod(ns, pod) => format!("/api/v1/namespaces/{ns}/pods/{pod}"),
             Self::PodEvents(ns, pod) => format!(
@@ -104,6 +104,18 @@ impl ApiPath<'_> {
                 s
             }
             Self::PodMetrics => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
+            Self::Jobs => format!(
+                "/apis/batch/v1/jobs?limit={KUBE_LIST_MAX}&labelSelector={}",
+                JOB_LABEL.replace('/', "%2F")
+            ),
+            Self::CronJobs => format!("/apis/batch/v1/cronjobs?limit={KUBE_LIST_MAX}"),
+            Self::RoleBindings => {
+                format!("/apis/rbac.authorization.k8s.io/v1/rolebindings?limit={KUBE_LIST_MAX}")
+            }
+            Self::ClusterRoleBindings => format!(
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit={KUBE_LIST_MAX}"
+            ),
+            Self::Object(path) => (*path).to_string(),
         }
     }
 }
@@ -115,21 +127,39 @@ impl ArgValue for ApiPath<'_> {
     }
 }
 
-/// Where the credential is, and who must own it: [`Access::system`] in
-/// production, a fixture in tests.
+/// The credential the helper changes the cluster with: the kubeconfig of the
+/// `hlctrl-deploy` service account (`packaging/k3s/hlctrl-deploy.yaml`), which
+/// may act only in the namespaces a cluster admin bound it to. As
+/// [`READ_KUBECONFIG_PATH`] otherwise. Without it the node's k3s is read-only
+/// here.
+pub const DEPLOY_KUBECONFIG_PATH: &str = "/root/.config/hlctrl/k3s-deploy.kubeconfig";
+
+/// Where a credential is, and who must own it.
 #[derive(Debug, Clone)]
 pub struct Access {
     pub kubeconfig: String,
     pub owner: u32,
     pub anchor: String,
+    /// What to do when the API refuses it.
+    pub hint: &'static str,
 }
 
 impl Access {
-    pub fn system() -> Self {
+    pub fn read() -> Self {
         Self {
             kubeconfig: READ_KUBECONFIG_PATH.to_string(),
             owner: 0,
             anchor: "/".to_string(),
+            hint: "the k3s read credential may not do this (packaging/k3s/hlctrl-read.yaml)",
+        }
+    }
+
+    pub fn deploy() -> Self {
+        Self {
+            kubeconfig: DEPLOY_KUBECONFIG_PATH.to_string(),
+            hint: "the k3s deploy credential may not do this: a cluster admin opens a namespace \
+                   to it with packaging/k3s/allow-namespace.sh",
+            ..Self::read()
         }
     }
 }
@@ -138,6 +168,7 @@ impl Access {
 pub struct Api<'p> {
     k3s: &'p ResolvedProgram,
     kubeconfig: OwnedFd,
+    hint: &'static str,
 }
 
 impl<'p> Api<'p> {
@@ -147,10 +178,17 @@ impl<'p> Api<'p> {
     /// credential is missing or not root's alone.
     pub fn open(programs: &'p Programs, access: &Access) -> Result<Self, HelperError> {
         let k3s = programs.get(Program::K3s).map_err(HelperError::from)?;
-        let (_, kubeconfig) =
-            check_secret_file(&access.kubeconfig, access.owner, &access.anchor)
-                .map_err(|e: SecretFileError| unavailable(format!("the k3s credential: {e}")))?;
-        Ok(Self { k3s, kubeconfig })
+        let (_, kubeconfig) = check_secret_file(&access.kubeconfig, access.owner, &access.anchor)
+            .map_err(|e: SecretFileError| {
+            unavailable(format!(
+                "the k3s credential: {e} (packaging/README.md, \"k3s nodes\", sets it up)"
+            ))
+        })?;
+        Ok(Self {
+            k3s,
+            kubeconfig,
+            hint: access.hint,
+        })
     }
 
     /// `k3s kubectl --kubeconfig <fd> --request-timeout=0 get --raw <path>`.
@@ -185,12 +223,106 @@ impl<'p> Api<'p> {
             })
             .map_err(HelperError::from)?;
         if !out.status().success()
-            && let Some(e) = api_error(&out.stderr().text)
+            && let Some(e) = api_error(&out.stderr().text, self.hint)
         {
             return Err(e);
         }
         let out = out.success().map_err(HelperError::from)?;
         serde_json::from_slice(out.stdout_bytes()).map_err(|e| bad_output(&e))
+    }
+
+    /// Send `body` with one request: `k3s kubectl <verb> --raw <path> -f -`.
+    /// Like [`get`](Self::get) it does no discovery.
+    fn send(&self, verb: &'static str, path: &str, body: &Value) -> Result<Value, HelperError> {
+        let c = self
+            .kubectl()?
+            .lits(&[verb, "--raw"])
+            .arg(&ApiPath::Object(path))
+            .map_err(argv_err)?
+            .lits(&["-f", "-"]);
+        let out = self.run(&c, body.to_string().as_bytes())?;
+        serde_json::from_slice(&out).map_err(|e| bad_output(&e))
+    }
+
+    /// Create `body` in the collection at `path`.
+    ///
+    /// # Errors
+    ///
+    /// As [`run`](Self::run).
+    pub fn create(&self, path: &str, body: &Value) -> Result<Value, HelperError> {
+        self.send("create", path, body)
+    }
+
+    /// Replace the object at `path` with `body`, whose `resourceVersion` and
+    /// `uid` the API compares with what it has.
+    ///
+    /// # Errors
+    ///
+    /// `conflict` (`changed`) when it is another object, or was changed; as
+    /// [`run`](Self::run).
+    pub fn replace(&self, path: &str, body: &Value) -> Result<Value, HelperError> {
+        self.send("replace", path, body)
+    }
+
+    /// Delete one object, and then what it owns; `uid` refuses another object
+    /// of its name. Returns whether it was there.
+    ///
+    /// # Errors
+    ///
+    /// As [`replace`](Self::replace).
+    pub fn delete(&self, o: &ObjectRef, uid: Option<&str>) -> Result<bool, HelperError> {
+        let path = kinds::api_path(o)
+            .ok_or_else(|| HelperError::internal(format!("{o} is of no managed kind")))?;
+        let mut body = serde_json::json!({
+            "apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background"});
+        if let Some(uid) = uid {
+            body["preconditions"] = serde_json::json!({"uid": uid});
+        }
+        match self.send("delete", &path, &body) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `k3s kubectl --kubeconfig <fd> --cache-dir=/dev/null/cache`, for a verb
+    /// that needs discovery: nothing can be written there, so nothing is
+    /// cached.
+    ///
+    /// # Errors
+    ///
+    /// The argv's.
+    pub fn kubectl(&self) -> Result<Cmd<'_>, HelperError> {
+        Ok(Cmd::new(self.k3s)
+            .lits(&["kubectl", "--kubeconfig"])
+            .fd_path(self.kubeconfig.as_fd())
+            .map_err(argv_err)?
+            .lit("--cache-dir=/dev/null/cache"))
+    }
+
+    /// Run a command of [`kubectl`](Self::kubectl) on `stdin`, for its stdout.
+    ///
+    /// # Errors
+    ///
+    /// The API's answer ([`api_error`]); else the child's, with its stderr.
+    pub fn run(&self, c: &Cmd<'_>, stdin: &[u8]) -> Result<Vec<u8>, HelperError> {
+        let out = c
+            .capture_stdin(
+                &CaptureLimits {
+                    stdout_max: limits::RESPONSE_LINE,
+                    timeout: WRITE_TIMEOUT,
+                    ..CaptureLimits::default()
+                },
+                stdin,
+            )
+            .map_err(HelperError::from)?;
+        if !out.status().success()
+            && let Some(e) = api_error(&out.stderr().text, self.hint)
+        {
+            return Err(e);
+        }
+        let out = out.success().map_err(HelperError::from)?;
+        Ok(out.stdout_bytes().to_vec())
     }
 }
 
@@ -212,7 +344,7 @@ const NOT_LOGGED_IN: &str = "error: You must be logged in to the server";
 /// What kubectl's stderr says the API answered: `Error from server
 /// (<Reason>): <message>`, that it took no such token, or that it did not
 /// answer. `None` for anything else, which stays the child's failure.
-pub fn api_error(stderr: &str) -> Option<HelperError> {
+pub fn api_error(stderr: &str, hint: &str) -> Option<HelperError> {
     // kubectl and k3s may print warnings first.
     let line = stderr.lines().find(|l| {
         l.starts_with("Error from server")
@@ -231,9 +363,11 @@ pub fn api_error(stderr: &str) -> Option<HelperError> {
         .map(|(reason, _)| reason);
     match reason {
         Some("NotFound") => Some(HelperError::new(ErrorKind::NotFound, line)),
-        Some("Forbidden" | "Unauthorized") => Some(unavailable(format!(
-            "the k3s credential may not read this (packaging/k3s/hlctrl-read.yaml): {line}"
-        ))),
+        Some("Forbidden" | "Unauthorized") => Some(unavailable(format!("{hint}: {line}"))),
+        // The object is another one now, or changed while it was read.
+        Some("Conflict") => {
+            Some(HelperError::new(ErrorKind::Conflict, line).with("reason", "changed"))
+        }
         Some("ServiceUnavailable") => Some(unavailable(line)),
         None if NO_ANSWER.iter().any(|p| line.starts_with(p)) => Some(unavailable(line)),
         _ => None,
@@ -278,7 +412,7 @@ mod tests {
 
     #[test]
     fn api_errors_are_told_apart() {
-        let kind = |s: &str| api_error(s).map(|e| e.kind);
+        let kind = |s: &str| api_error(s, "hint").map(|e| e.kind);
         assert_eq!(
             kind("W0101 warning\nError from server (NotFound): pods \"x\" not found"),
             Some(ErrorKind::NotFound)

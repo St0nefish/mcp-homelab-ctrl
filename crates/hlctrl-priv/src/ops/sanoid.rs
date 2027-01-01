@@ -55,7 +55,7 @@ use crate::proto::sanoid_ops::{
 use crate::proto::stream::Sha256Hex;
 use crate::proto::types::LockName;
 use crate::proto::zfs_ops::Dataset;
-use crate::sanoid::check::{self, DEFAULTS, Scratch};
+use crate::sanoid::check::{self, DEFAULTS};
 use crate::sanoid::conf::{Conf, EditError, Spec};
 use crate::server::{CallContext, Dispatcher};
 
@@ -340,7 +340,7 @@ fn change(
         .to_path_buf();
     check::require_version(&rt.programs, &env.limits)?;
     {
-        let scratch = Scratch::create(&base, new_text.as_bytes(), &defaults(&dir, s)?)?;
+        let scratch = check::scratch(&base, new_text.as_bytes(), &defaults(&dir, s)?)?;
         check::run(&rt.programs, &scratch, &env.limits)?;
     }
 

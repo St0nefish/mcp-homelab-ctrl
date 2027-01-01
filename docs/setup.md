@@ -176,7 +176,8 @@ address is not compared with anything; a port on every interface is still a find
 `homelab_project_create` scaffold publishes its ports on it, and refuses `publish` without it.
 
 `kubernetes` (default `false`) makes the read tools ask the node's k3s as well as its Docker,
-for the admin. Set it last: the helper needs the read-only credential and the policy's
+and the `homelab_k3s_*` tools act on it, for the admin and for a grant with a `namespace` rule.
+Set it last: the helper needs its credentials and the policy's
 `kubernetes` section first ([`../packaging/README.md`](../packaging/README.md), *k3s nodes*).
 Until then the k3s part of each answer is an error beside the Docker part, which stands.
 

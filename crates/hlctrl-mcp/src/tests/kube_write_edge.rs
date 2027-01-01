@@ -1,0 +1,580 @@
+//! The k3s tools at the MCP edge: who is asked, who is refused, and what the
+//! helper is told of the caller.
+
+use std::sync::Mutex;
+
+use hlctrl_core::priv_client::testing::FakeHelper;
+use hlctrl_priv::baseline::item::Item;
+use hlctrl_priv::proto::docker_ops::{
+    ComposeLocate, ContainerRow, DockerPs, ExecResult, ItemStatus, RenderItem,
+};
+use hlctrl_priv::proto::error::{ErrorKind, HelperError};
+use hlctrl_priv::proto::kube_ops::{
+    KubeList, KubeListResult, PodContainer, PodRow, WorkloadRef, WorkloadRow,
+};
+use hlctrl_priv::proto::kube_write::{
+    KubeApplied, KubeApply, KubeDiff, KubeExec, KubeJob, KubeJobList, KubeJobListResult,
+    KubeJobRemove, KubeJobStart, KubePlan, KubeRemove, KubeRemoved, KubeRole, KubeScale,
+    KubeScaled, ObjectRef,
+};
+use hlctrl_priv::proto::method::Method;
+use hlctrl_priv::proto::stream::Sha256Hex;
+
+use super::*;
+
+fn digest() -> Sha256Hex {
+    Sha256Hex::parse(&"a".repeat(64)).unwrap()
+}
+
+fn object(kind: &str, namespace: &str) -> ObjectRef {
+    ObjectRef {
+        kind: kind.into(),
+        namespace: namespace.into(),
+        name: "web".into(),
+    }
+}
+
+pub(super) fn plan() -> KubePlan {
+    KubePlan {
+        digest: digest(),
+        changes: vec![],
+        unchanged: 1,
+        items: vec![],
+        unmanaged: vec![],
+        orphans: vec![],
+        claims: vec![],
+        namespaces: vec!["media".into()],
+        workloads: vec![object("Deployment", "media")],
+    }
+}
+
+fn host_path() -> RenderItem {
+    RenderItem {
+        service: Some("Deployment media/web".into()),
+        item: Item::UnknownKey {
+            path: "hostNetwork".into(),
+            value: "true".into(),
+        },
+        elevated: true,
+        rule: "kube:host_network".into(),
+        status: ItemStatus::New,
+    }
+}
+
+fn listing(privileged: bool) -> KubeListResult {
+    let row = |namespace: &str| WorkloadRow {
+        namespace: namespace.into(),
+        kind: "Deployment".into(),
+        name: "web".into(),
+        uid: "u-1".into(),
+        desired: 1,
+        ready: 1,
+        settled: true,
+        privileged,
+        host_paths: vec![],
+    };
+    let pod = |namespace: &str| PodRow {
+        namespace: namespace.into(),
+        name: "web-5-x".into(),
+        uid: "u-2".into(),
+        privileged,
+        workload: Some(WorkloadRef {
+            kind: "Deployment".into(),
+            name: "web".into(),
+        }),
+        phase: "Running".into(),
+        status: "Running".into(),
+        ready: true,
+        created_at: String::new(),
+        host_paths: vec![],
+        containers: vec![PodContainer {
+            name: "web".into(),
+            image: "web:latest".into(),
+            init: false,
+            state: "running".into(),
+            reason: String::new(),
+            ready: true,
+            restarts: 0,
+        }],
+    };
+    KubeListResult {
+        workloads: vec![row("media")],
+        pods: vec![pod("media")],
+        truncated: false,
+    }
+}
+
+fn job() -> KubeJob {
+    KubeJob {
+        namespace: "media".into(),
+        name: "web-job-1".into(),
+        workload: "Deployment web".into(),
+        state: "running".into(),
+        started_at: String::new(),
+        finished_at: String::new(),
+    }
+}
+
+/// Every role the helper was given, with the op.
+type Roles = Arc<Mutex<Vec<(Method, KubeRole)>>>;
+
+/// box4 with k3s, whose application `web` comes out as `plan`.
+fn lab(
+    tmp: &std::path::Path,
+    plan: KubePlan,
+    privileged: bool,
+) -> (HomelabServer, FakeHelper, Roles) {
+    std::fs::create_dir_all(tmp.join("inventory")).unwrap();
+    std::fs::write(
+        tmp.join("inventory/nodes.yaml"),
+        "nodes:\n  box4:\n    ssh_host: box4\n    ssh_user: admin\n    kubernetes: true\n",
+    )
+    .unwrap();
+    let h = FakeHelper::new();
+    h.on::<DockerPs, _>(|_| Ok(vec![]));
+    h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "none")));
+    let roles = cluster(&h, plan, privileged);
+    (test_server(tmp, Arc::new(h.clone())), h, roles)
+}
+
+/// Have `h` answer every `kube.*` op the tools send.
+pub(super) fn cluster(h: &FakeHelper, plan: KubePlan, privileged: bool) -> Roles {
+    let roles: Roles = Arc::default();
+    macro_rules! on {
+        ($op:ident, |$p:ident| $out:expr) => {{
+            let roles = Arc::clone(&roles);
+            h.on::<$op, _>(move |$p| {
+                roles.lock().unwrap().push((Method::$op, $p.role.clone()));
+                Ok($out)
+            });
+        }};
+    }
+    on!(KubeList, |p| listing(privileged));
+    let diffed = plan.clone();
+    on!(KubeDiff, |p| diffed.clone());
+    on!(KubeApply, |p| {
+        assert_eq!(p.expected_digest, Some(digest()));
+        KubeApplied {
+            plan: plan.clone(),
+            pruned: vec![],
+        }
+    });
+    on!(KubeRemove, |p| KubeRemoved {
+        digest: digest(),
+        namespaces: vec!["media".into()],
+        objects: vec![object("Deployment", "media")],
+        claims: vec![],
+        kept: vec![],
+        unmanaged: vec![],
+    });
+    on!(KubeScale, |p| KubeScaled {
+        changed: true,
+        replicas: Some(0),
+    });
+    on!(KubeJobStart, |p| job());
+    on!(KubeJobList, |p| KubeJobListResult { jobs: vec![job()] });
+    on!(KubeJobRemove, |p| job());
+    {
+        let roles = Arc::clone(&roles);
+        h.on_ctx::<KubeExec, _>(move |ctx, p| {
+            roles.lock().unwrap().push((Method::KubeExec, p.role));
+            ctx.write_output(1, b"uid=0\n")?;
+            Ok(ExecResult {
+                exit_code: 0,
+                timed_out: false,
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        });
+    }
+    roles
+}
+
+fn args<T: serde::de::DeserializeOwned>(v: Value) -> Parameters<T> {
+    Parameters(serde_json::from_value(v).expect("tool arguments"))
+}
+
+fn owner() -> Principal {
+    Principal::Operator {
+        credential: principal::OperatorCredential::OAuth,
+        sub: Some("me".into()),
+        client_id: Some("cc".into()),
+    }
+}
+
+const WRITES: &[&str] = &[
+    "kube.diff",
+    "kube.apply",
+    "kube.scale",
+    "kube.remove",
+    "kube.exec",
+    "kube.job",
+    "kube.job_read",
+    "kube.job_remove",
+];
+
+fn of_namespace(namespace: &str) -> Principal {
+    grant_with(json!({"allow": [{"ops": WRITES,
+        "target": {"type": "namespace", "node": "box4", "namespace": namespace}}]}))
+}
+
+fn sent(roles: &Roles, m: Method) -> Vec<KubeRole> {
+    let roles = roles.lock().unwrap();
+    roles
+        .iter()
+        .filter(|(x, _)| *x == m)
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
+fn asked(v: &Value) -> bool {
+    v["error"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("approval"))
+}
+
+fn apply() -> Value {
+    json!({"app": "web", "wait_seconds": 0, "reason": "update"})
+}
+
+/// An apply that adds nothing risky runs; one that newly reaches the host, or
+/// prunes, is asked about and nothing is applied.
+#[tokio::test]
+async fn the_owner_is_asked_about_what_an_apply_adds() {
+    let reaching = KubePlan {
+        items: vec![host_path()],
+        ..plan()
+    };
+    let pruning = KubePlan {
+        orphans: vec![object("Service", "media")],
+        ..plan()
+    };
+    for (plan, prune, asks) in [
+        (plan(), false, false),
+        (reaching, false, true),
+        (pruning.clone(), false, false),
+        (pruning, true, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, h, roles) = lab(tmp.path(), plan, false);
+        let mut a = apply();
+        a["prune"] = json!(prune);
+        let Json(out) = principal::scope(owner(), server.homelab_k3s_apply(args(a))).await;
+        assert_eq!(asked(&out.0), asks, "{}", out.0);
+        assert_eq!(h.calls_of(Method::KubeApply).len(), usize::from(!asks));
+        if !asks {
+            assert_eq!(out.0["settled"], true, "{}", out.0);
+            assert_eq!(sent(&roles, Method::KubeApply), [KubeRole::Admin]);
+        }
+    }
+}
+
+/// A grant applies what is all in its namespaces, as a tenant of them, and is
+/// asked nothing.
+#[tokio::test]
+async fn a_grant_applies_within_its_namespaces_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, roles) = lab(tmp.path(), plan(), false);
+    let Json(out) = principal::scope(
+        of_namespace("media"),
+        server.homelab_k3s_apply(args(apply())),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    for r in sent(&roles, Method::KubeApply) {
+        let KubeRole::Tenant(t) = r else {
+            panic!("the helper was told admin")
+        };
+        let names: Vec<&str> = t.namespaces.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["media"]);
+    }
+    assert_eq!(h.calls_of(Method::KubeApply).len(), 1);
+
+    // An object in a second namespace, and an application with none at all.
+    for namespaces in [vec!["media".to_string(), "other".into()], vec![]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let wide = KubePlan {
+            namespaces,
+            ..plan()
+        };
+        let (server, h, _) = lab(tmp.path(), wide, false);
+        let Json(out) = principal::scope(
+            of_namespace("media"),
+            server.homelab_k3s_apply(args(apply())),
+        )
+        .await;
+        assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        assert!(h.calls_of(Method::KubeApply).is_empty());
+    }
+}
+
+/// Rules written for Docker, and a namespace taken away by a deny, reach no
+/// k3s tool; the node is not asked.
+#[tokio::test]
+async fn other_rules_and_denied_namespaces_reach_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    let ns = json!({"type": "namespace", "node": "box4", "namespace": "media"});
+    for me in [
+        grant_with(json!({"allow": [{"ops": ["compose.up"],
+            "target": {"type": "project", "node": "box4", "project": "media"}}]})),
+        grant_with(json!({"allow": [{"ops": WRITES, "target": ns}],
+            "deny": [{"ops": WRITES, "target": ns}]})),
+        grant_with(json!({"allow": [{"ops": WRITES, "target": ns}],
+            "deny": [{"ops": WRITES, "target": {"type": "node", "node": "box4"}}]})),
+    ] {
+        let Json(out) = principal::scope(me.clone(), server.homelab_k3s_apply(args(apply()))).await;
+        assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        let a = json!({"pod": "media/web", "argv": ["id"], "reason": "look"});
+        let Json(out) = principal::scope(me.clone(), server.homelab_k3s_exec(args(a))).await;
+        assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        let Json(out) = principal::scope(me, server.homelab_k3s_job_status(args(json!({})))).await;
+        assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    }
+    assert!(h.methods().is_empty(), "{:?}", h.methods());
+}
+
+/// A command in a pod that reaches the host is asked about, and is a
+/// tenant's only with the allowance of a rule for that namespace.
+#[tokio::test]
+async fn exec_in_a_privileged_pod() {
+    let a = || json!({"pod": "media/web", "argv": ["id"], "reason": "look"});
+    for (privileged, asks) in [(false, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, h, _) = lab(tmp.path(), plan(), privileged);
+        let Json(out) = principal::scope(owner(), server.homelab_k3s_exec(args(a()))).await;
+        assert_eq!(asked(&out.0), asks, "{}", out.0);
+        assert_eq!(h.calls_of(Method::KubeExec).len(), usize::from(!asks));
+        if !asks {
+            assert_eq!(out.0["stdout"], "uid=0\n", "{}", out.0);
+        }
+    }
+    for (elsewhere, allowed) in [("other", false), ("media", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _h, roles) = lab(tmp.path(), plan(), true);
+        let rule = |ns: &str, privileged: bool| {
+            json!({"ops": ["kube.exec"], "exec_privileged": privileged,
+                   "target": {"type": "namespace", "node": "box4", "namespace": ns}})
+        };
+        let me = grant_with(json!({"allow": [rule("media", false), rule(elsewhere, true)]}));
+        let _ = principal::scope(me, server.homelab_k3s_exec(args(a()))).await;
+        let role = sent(&roles, Method::KubeExec).remove(0);
+        let KubeRole::Tenant(t) = role else {
+            panic!("the helper was told admin")
+        };
+        assert_eq!(t.exec_privileged, allowed, "{elsewhere}");
+        assert_eq!(t.namespaces.len(), 1);
+    }
+}
+
+/// Removals ask the owner every time; a preflight does not, and deletes
+/// nothing.
+#[tokio::test]
+async fn a_removal_is_asked_about() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    let a = json!({"app": "web", "reason": "gone"});
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_remove(args(a))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    let a = json!({"app": "web", "preflight": true});
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_remove(args(a))).await;
+    assert_eq!(out.0["objects"][0]["kind"], "Deployment", "{}", out.0);
+    for c in h.calls_of(Method::KubeRemove) {
+        assert_eq!(c.params["dry_run"], true);
+    }
+    let a = json!({"job": "media/web-job-1", "reason": "done"});
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_job_remove(args(a))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    assert!(h.calls_of(Method::KubeJobRemove).is_empty());
+}
+
+#[tokio::test]
+async fn scale_and_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    let scale = |v: Value| server.homelab_k3s_scale(args(v));
+    for bad in [
+        json!({"workload": "media/web", "action": "scale"}),
+        json!({"workload": "media/web", "action": "stop", "replicas": 2}),
+        json!({"workload": "web", "action": "stop"}),
+    ] {
+        let Json(out) = principal::scope(owner(), scale(bad)).await;
+        assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    }
+    assert!(h.calls_of(Method::KubeScale).is_empty());
+    let a = json!({"workload": "media/web", "action": "stop", "wait_seconds": 0});
+    let Json(out) = principal::scope(owner(), scale(a)).await;
+    assert_eq!(out.0["action"], "stop", "{}", out.0);
+    assert_eq!(h.calls_of(Method::KubeScale)[0].params["uid"], "u-1");
+
+    let a = json!({"workload": "media/web", "argv": ["sh", "-c", "true"], "reason": "once"});
+    let Json(out) =
+        principal::scope(of_namespace("media"), server.homelab_k3s_job_start(args(a))).await;
+    assert_eq!(out.0["name"], "media/web-job-1", "{}", out.0);
+    let Json(out) = principal::scope(
+        of_namespace("media"),
+        server.homelab_k3s_job_status(args(json!({}))),
+    )
+    .await;
+    assert_eq!(out.0["jobs"][0]["state"], "running", "{}", out.0);
+    let a = json!({"job": "media/web-job-1", "reason": "done"});
+    let Json(out) = principal::scope(
+        of_namespace("media"),
+        server.homelab_k3s_job_remove(args(a)),
+    )
+    .await;
+    assert_eq!(out.0["removed"]["name"], "web-job-1", "{}", out.0);
+}
+
+/// A namespace rule serves the reads too, by the plain name, and the helper
+/// is asked as its tenant.
+#[tokio::test]
+async fn a_namespace_rule_reads_its_pods() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, _h, roles) = lab(tmp.path(), plan(), false);
+    let me = grant_with(json!({"allow": [{"ops": ["service.which", "service.status",
+        "container.inspect"],
+        "target": {"type": "namespace", "node": "box4", "namespace": "media"}}]}));
+    let Json(out) = principal::scope(
+        me.clone(),
+        server.homelab_which(args(json!({"service": "web"}))),
+    )
+    .await;
+    assert_eq!(out.0["kubernetes"][0]["namespace"], "media", "{}", out.0);
+    let Json(out) = principal::scope(me, server.homelab_status(args(json!({})))).await;
+    assert_eq!(
+        out.0["nodes"][0]["kubernetes"][0]["name"], "web",
+        "{}",
+        out.0
+    );
+    for r in sent(&roles, Method::KubeList) {
+        assert!(matches!(r, KubeRole::Tenant(_)));
+    }
+}
+
+/// Compose does not start what k3s runs already: the owner is asked, a grant
+/// is refused, and either way no compose command ran.
+#[tokio::test]
+async fn compose_up_beside_k3s() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| {
+        Ok(vec![ContainerRow {
+            state: "exited".into(),
+            ..compose_row("web", "web")
+        }])
+    });
+    let verb = |op: &str| json!({"service": "web", "operation": op, "reason": "go"});
+    let up = || verb("start");
+    // A restart starts a stopped container too.
+    let Json(out) = principal::scope(owner(), server.homelab_compose(args(verb("restart")))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    let Json(out) = principal::scope(owner(), server.homelab_compose(args(up()))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    let me = grant_with(json!({"allow": [{"ops": ["compose.start"],
+        "target": {"type": "project", "node": "box4", "project": "web"}}]}));
+    let Json(out) = principal::scope(me, server.homelab_compose(args(up()))).await;
+    assert_eq!(out.0["data"]["rule"], "runs_on_k3s", "{}", out.0);
+    assert!(h.calls_of(Method::ComposeRun).is_empty());
+}
+
+/// k3s does not start what compose runs already: the owner is asked, a grant
+/// is refused. Docker that cannot be asked is said, and stops nothing.
+#[tokio::test]
+async fn k3s_beside_compose() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| Ok(vec![compose_row("web", "web")]));
+    macro_rules! call {
+        ($who:expr, $tool:ident, $a:expr) => {{
+            let Json(out) = principal::scope($who, server.$tool(args($a))).await;
+            out.0
+        }};
+    }
+    let start = json!({"workload": "media/web", "action": "start", "wait_seconds": 0});
+    let job = json!({"workload": "media/web", "argv": ["id"]});
+    for grant in [false, true] {
+        let who = || {
+            if grant {
+                of_namespace("media")
+            } else {
+                owner()
+            }
+        };
+        for out in [
+            call!(who(), homelab_k3s_apply, apply()),
+            call!(who(), homelab_k3s_scale, start.clone()),
+            call!(who(), homelab_k3s_job_start, job.clone()),
+        ] {
+            if grant {
+                assert_eq!(out["data"]["rule"], "runs_in_compose", "{out}");
+            } else {
+                assert!(asked(&out), "{out}");
+            }
+        }
+    }
+    for m in [Method::KubeApply, Method::KubeScale, Method::KubeJobStart] {
+        assert!(h.calls_of(m).is_empty());
+    }
+    let stop = json!({"workload": "media/web", "action": "stop", "wait_seconds": 0});
+    let out = call!(owner(), homelab_k3s_scale, stop);
+    assert_eq!(out["action"], "stop", "{out}");
+    h.on::<DockerPs, _>(|_| Err(HelperError::new(ErrorKind::Internal, "docker broke")));
+    let out = call!(owner(), homelab_k3s_apply, apply());
+    assert!(
+        out["compose_note"]
+            .as_str()
+            .unwrap()
+            .contains("docker broke"),
+        "{out}"
+    );
+    h.on::<DockerPs, _>(|_| {
+        Err(HelperError::new(ErrorKind::Unavailable, "no docker").with("feature", "docker"))
+    });
+    let out = call!(owner(), homelab_k3s_apply, apply());
+    assert!(
+        out["compose_note"].is_null() && out["changelog"].is_object(),
+        "{out}"
+    );
+}
+
+/// Claims that go with a StatefulSet's pods are the owner's to lose.
+#[tokio::test]
+async fn a_stop_that_deletes_claims_is_asked_about() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<KubeScale, _>(|p| {
+        assert!(!p.delete_claims);
+        Err(HelperError::new(ErrorKind::Conflict, "claims go")
+            .with("reason", "deletes_claims")
+            .with("claims", json!([object("PersistentVolumeClaim", "media")])))
+    });
+    let a = json!({"workload": "media/web", "action": "stop", "wait_seconds": 0});
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_scale(args(a))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    let mut p = plan();
+    p.claims = vec![object("PersistentVolumeClaim", "media")];
+    cluster(&h, p, false);
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_apply(args(apply()))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    assert!(h.calls_of(Method::KubeApply).is_empty());
+}
+
+/// A grant that covers a project and a namespace reads its containers while
+/// k3s is down, and is told that k3s was not asked.
+#[tokio::test]
+async fn docker_reads_do_not_need_k3s() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| Ok(vec![compose_row("db", "db")]));
+    h.on::<KubeList, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "k3s is down")));
+    let rule = |target: Value| json!({"ops": ["container.inspect"], "target": target});
+    let me = grant_with(json!({"allow": [
+        rule(json!({"type": "project", "node": "box4", "project": "db"})),
+        rule(json!({"type": "namespace", "node": "box4", "namespace": "media"}))]}));
+    let a = json!({"service": "db"});
+    let Json(out) = principal::scope(me, server.homelab_inspect(args(a))).await;
+    // This node has no such op: the read got as far as Docker.
+    assert_eq!(out.0["op"], "docker.container_detail", "{}", out.0);
+}

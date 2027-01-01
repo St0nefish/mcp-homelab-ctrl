@@ -1,0 +1,443 @@
+//! The `kube.*` ops that change what a k3s node runs, and the role every
+//! `kube.*` op carries.
+//!
+//! An application is a directory of the policy's manifests directory that
+//! holds a kustomization. The helper renders it, judges it against what
+//! runs, and applies it with a credential that may act only in the
+//! namespaces a cluster admin bound it to
+//! (`packaging/k3s/hlctrl-deploy.yaml`).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::docker_ops::{
+    ExecArg, ExecOutputMax, ExecResult, ExecTimeoutSecs, RenderItem, exec_output_max, exec_timeout,
+};
+use super::frame::limits;
+use super::kube_ops::{
+    KubeContainerName, KubeNameError, Namespace, PodName, WorkloadKind, WorkloadName, op,
+};
+use super::method::Method;
+use super::ops::Op;
+use super::stream::Sha256Hex;
+
+/// The most fields of one object a diff lists.
+pub const KUBE_FIELDS_MAX: usize = 40;
+/// The longest value a diff shows, in characters.
+pub const KUBE_VALUE_MAX: usize = 200;
+/// The most jobs one namespace holds at once.
+pub const KUBE_JOBS_MAX: usize = 16;
+/// The most pods a workload is scaled to.
+pub const KUBE_REPLICAS_MAX: u32 = 100;
+
+/// Who a `kube.*` request is made for. Its own type rather than the Docker
+/// ops' [`Role`](super::role::Role): a namespace is no compose project, and
+/// nothing granted for one says anything of the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum KubeRole {
+    /// The owner, as sysadmin.
+    Admin,
+    /// A grant token, confined to its namespaces.
+    Tenant(KubeTenant),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeTenant {
+    pub namespaces: BTreeSet<Namespace>,
+    /// Whether it may run a command in a pod that reaches the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exec_privileged: bool,
+}
+
+/// An application: the name of a directory in the manifests directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "String", into = "String")]
+pub struct KubeApp(String);
+
+impl KubeApp {
+    /// # Errors
+    ///
+    /// [`KubeNameError`] for a name outside the grammar.
+    pub fn parse(s: &str) -> Result<Self, KubeNameError> {
+        let ok = (1..=63).contains(&s.len())
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if ok {
+            Ok(Self(s.to_string()))
+        } else {
+            Err(KubeNameError {
+                what: "application",
+                got: s.to_string(),
+                rule: "1 to 63 letters, digits, `-`, `_` and `.`, starting with a letter or digit",
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for KubeApp {
+    type Error = KubeNameError;
+    fn try_from(s: String) -> Result<Self, KubeNameError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<KubeApp> for String {
+    fn from(v: KubeApp) -> String {
+        v.0
+    }
+}
+
+/// One object of the cluster.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ObjectRef {
+    pub kind: String,
+    /// Empty for an object of no namespace.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for ObjectRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.namespace.is_empty() {
+            write!(f, "{} {}", self.kind, self.name)
+        } else {
+            write!(f, "{} {}/{}", self.kind, self.namespace, self.name)
+        }
+    }
+}
+
+op!(
+    /// `kube.diff`: what applying an application would change.
+    KubeDiff,
+    KubeDiffParams,
+    KubePlan
+);
+op!(
+    /// `kube.apply`: apply an application.
+    KubeApply,
+    KubeApplyParams,
+    KubeApplied
+);
+op!(
+    /// `kube.remove`: delete an application's objects, or say which they are.
+    KubeRemove,
+    KubeRemoveParams,
+    KubeRemoved
+);
+op!(
+    /// `kube.scale`: restart, stop, start or scale one workload.
+    KubeScale,
+    KubeScaleParams,
+    KubeScaled
+);
+op!(
+    /// `kube.job_start`: run a command in a new pod made as a workload's are.
+    KubeJobStart,
+    KubeJobStartParams,
+    KubeJob
+);
+op!(
+    /// `kube.job_list`: the jobs `kube.job_start` made.
+    KubeJobList,
+    KubeJobListParams,
+    KubeJobListResult
+);
+op!(
+    /// `kube.job_remove`: delete one job `kube.job_start` made, with its pod.
+    KubeJobRemove,
+    KubeJobRemoveParams,
+    KubeJob
+);
+
+/// `kube.exec`: run a command in a container, as `docker.exec` does.
+pub struct KubeExec;
+
+impl Op for KubeExec {
+    const METHOD: Method = Method::KubeExec;
+    type Params = KubeExecParams;
+    type Result = ExecResult;
+    const INPUT_MAX: u64 = limits::STREAM_IN_EXEC;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeDiffParams {
+    pub role: KubeRole,
+    pub app: KubeApp,
+    /// Also delete what an earlier apply made and the manifests no longer
+    /// hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prune: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeApplyParams {
+    pub role: KubeRole,
+    pub app: KubeApp,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prune: bool,
+    /// The [`KubePlan::digest`] this apply was decided on: anything else is
+    /// `conflict` (`reason` `changed`) and nothing is applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<Sha256Hex>,
+}
+
+/// What an application's manifests hold against what runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubePlan {
+    /// Of the rendered objects, what runs in their place, the new items and
+    /// what would be deleted. Keyed, so that it tells nothing of a Secret.
+    pub digest: Sha256Hex,
+    /// The objects an apply creates or changes. One it leaves alone is not
+    /// listed.
+    pub changes: Vec<ObjectChange>,
+    /// How many objects it leaves as they are.
+    pub unchanged: u32,
+    /// What a workload would newly reach outside its namespace: an item that
+    /// what runs has already is not listed.
+    pub items: Vec<RenderItem>,
+    /// Objects of the manifests that no helper op applies: a namespace, a
+    /// role, a custom resource. A cluster admin applies them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged: Vec<ObjectRef>,
+    /// What an earlier apply made and the manifests no longer hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphans: Vec<ObjectRef>,
+    /// Claims on storage that go with a StatefulSet, data included, because
+    /// its `persistentVolumeClaimRetentionPolicy` says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<ObjectRef>,
+    /// Every namespace the application has objects in.
+    pub namespaces: Vec<String>,
+    /// The workloads the apply touches, for what becomes of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<ObjectRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ObjectChange {
+    #[serde(flatten)]
+    pub object: ObjectRef,
+    pub action: ChangeAction,
+    /// What changes, up to [`KUBE_FIELDS_MAX`]. Empty for a new object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldChange>,
+    /// More fields change than are listed. Omitted when 0.
+    #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
+    pub more: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeAction {
+    Create,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct FieldChange {
+    /// `spec.template.spec.containers[web].image`.
+    pub path: String,
+    /// JSON, cut at [`KUBE_VALUE_MAX`]; absent for a field that is added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// Absent for a field that is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeApplied {
+    /// What was applied, as it was decided on.
+    pub plan: KubePlan,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<ObjectRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeRemoveParams {
+    pub role: KubeRole,
+    pub app: KubeApp,
+    /// Say what would be deleted, and delete nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    /// As [`KubeApplyParams::expected_digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<Sha256Hex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeRemoved {
+    pub digest: Sha256Hex,
+    /// Every namespace the application has objects in.
+    pub namespaces: Vec<String>,
+    /// What was deleted, or would be.
+    pub objects: Vec<ObjectRef>,
+    /// As [`KubePlan::claims`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<ObjectRef>,
+    /// Claims on storage: never deleted here, since their data goes with
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<ObjectRef>,
+    /// As [`KubePlan::unmanaged`]: left alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged: Vec<ObjectRef>,
+}
+
+/// What `kube.scale` does to a workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleAction {
+    /// Replace its pods, as the workload's own update strategy does.
+    Restart,
+    /// No pods, remembering how many there were.
+    Stop,
+    /// As many pods as before the stop, or one.
+    Start,
+    To(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeScaleParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub kind: WorkloadKind,
+    pub name: WorkloadName,
+    /// The object the caller resolved: another of the same name is
+    /// `conflict` (`reason` `changed`).
+    pub uid: String,
+    pub action: ScaleAction,
+    /// Go on although the StatefulSet deletes claims as it shrinks. Without
+    /// it that is `conflict` (`reason` `deletes_claims`, `claims`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_claims: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeScaled {
+    /// It already was as asked.
+    pub changed: bool,
+    /// Absent for a DaemonSet, which has one pod a node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeExecParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub pod: PodName,
+    /// As [`KubeScaleParams::uid`].
+    pub uid: String,
+    pub container: KubeContainerName,
+    /// 1..=64 elements (checked by the handler).
+    pub argv: Vec<ExecArg>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<ExecTimeoutSecs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<ExecOutputMax>,
+}
+
+impl KubeExecParams {
+    pub fn timeout(&self) -> std::time::Duration {
+        exec_timeout(self.timeout_secs)
+    }
+
+    pub fn output_max(&self) -> usize {
+        exec_output_max(self.max_output_bytes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeJobStartParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    /// The workload whose pods the job's is made like.
+    pub kind: WorkloadKind,
+    pub name: WorkloadName,
+    pub uid: String,
+    /// The container to run as; absent for the workload's only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<KubeContainerName>,
+    /// Run in place of the image's entrypoint and the container's command.
+    pub argv: Vec<ExecArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeJobListParams {
+    pub role: KubeRole,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeJobListResult {
+    pub jobs: Vec<KubeJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeJobRemoveParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub name: WorkloadName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeJob {
+    pub namespace: String,
+    pub name: String,
+    /// The workload it was made from.
+    pub workload: String,
+    /// `running`, `succeeded` or `failed`.
+    pub state: String,
+    /// RFC 3339; empty before the API says.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finished_at: String,
+}
+
+/// The canonical form of a value, as an item and a diff show it.
+pub fn canonical(v: &Value) -> String {
+    super::digest::canonical_json(v)
+}

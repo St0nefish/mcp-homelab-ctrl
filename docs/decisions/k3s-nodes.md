@@ -11,13 +11,14 @@ Those marked **settled** have the answer the owner let stand, and may be reopene
 
 1. Read state: which, status, logs, inspect, node stats. Built.
 2. Deploy, lifecycle and manifest edits, with the approval, changelog and grant behaviour of
-   the Docker path. Sketched below.
-3. Exec and jobs. Sketched below.
+   the Docker path. Built, as sketched below.
+3. Exec and jobs. Built, as sketched below.
 
 ## The helper's access to the API
 
 The helper runs `k3s kubectl get --raw <fixed path>` with a credential of its own: a service
-account that may get and list pods, pod logs, events, workloads and pod metrics.
+account that may get and list pods, pod logs, events, workloads, jobs, role bindings and pod
+metrics.
 
 **Settled: which credential.** (a).
 
@@ -81,10 +82,13 @@ starts a second copy. **Settled:** phase 2 makes it ask first when a k3s workloa
   namespace: none of those beyond the baseline, and no cluster-scoped object, RBAC or object
   in another namespace.
 - **Credential.** A second one, used by the write ops only. **Settled:** an account with a
-  role per managed namespace, not cluster admin. Each new namespace needs a role first.
+  role per managed namespace, not cluster admin. Each new namespace needs a role first. The API
+  answers a write with the object, so this account can see the Secrets of its namespaces though it
+  may not `get` one.
 - **Floor.** hostPath must meet the host-path floor that binds do. **Settled:** admission
   policy in the cluster enforces it as well, since an apply outside the controller skips the
-  helper.
+  helper. It judges who writes a workload, not the controllers that make its pods, so that a
+  monitoring agent installed before it still comes back after a reboot.
 - **Changelog.** The same entries, with the engine and namespace.
 
 ## Phase 3: exec and jobs (sketch)

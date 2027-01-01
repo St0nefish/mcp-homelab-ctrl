@@ -414,6 +414,7 @@ pub async fn plan_remove_all(
 /// What the approval prompt is asked for a route plan.
 pub fn ask(plan: &RoutePlan) -> ApprovalAsk {
     ApprovalAsk {
+        starts: false,
         op: Lifecycle::Route.op().to_string(),
         node: plan.req.node.clone(),
         project: plan.traefik.to_string(),

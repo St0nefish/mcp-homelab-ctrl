@@ -20,6 +20,8 @@ fn inventory(kubernetes: bool) -> Inventory {
     .unwrap()
 }
 
+const ADMIN: Scope = Scope::Admin;
+
 fn cfg() -> Config {
     Config::with_state_root("/data/homelab-state")
 }
@@ -36,6 +38,8 @@ fn pod(ns: &str, name: &str, owner: Option<(&str, &str)>, containers: &[&str]) -
         status: "Running".into(),
         ready: true,
         created_at: String::new(),
+        uid: format!("uid-{name}"),
+        privileged: false,
         host_paths: vec![],
         containers: containers
             .iter()
@@ -59,6 +63,9 @@ fn workload(ns: &str, name: &str, desired: u32) -> WorkloadRow {
         name: name.into(),
         desired,
         ready: desired,
+        uid: format!("uid-{name}"),
+        settled: true,
+        privileged: false,
         host_paths: vec![],
     }
 }
@@ -95,7 +102,7 @@ fn lab() -> FakeHelper {
         Err(HelperError::new(ErrorKind::NotFound, "no such project"))
     });
     h.on::<KubeList, _>(|p| {
-        assert_eq!(p.role, Role::Admin);
+        assert_eq!(p.role, KubeRole::Admin);
         let d = |n| Some(("Deployment", n));
         Ok(KubeListResult {
             workloads: vec![
@@ -158,7 +165,7 @@ async fn which_finds_each_kind_of_name_apart_from_docker() {
         ),
         ("nothing", 0, vec![]),
     ] {
-        let w = which(&h, &inv, &cfg, query, None).await.unwrap();
+        let w = which(&h, &inv, &cfg, &ADMIN, query, None).await.unwrap();
         assert_eq!(w.matches.len(), docker, "{query}");
         assert_eq!(labels(&w), k3s, "{query}");
     }
@@ -169,22 +176,31 @@ async fn which_finds_each_kind_of_name_apart_from_docker() {
 #[tokio::test]
 async fn a_docker_node_is_as_before() {
     let (h, inv, cfg) = (lab(), inventory(false), cfg());
-    let w = which(&h, &inv, &cfg, "web", None).await.unwrap();
+    let w = which(&h, &inv, &cfg, &ADMIN, "web", None).await.unwrap();
     assert_eq!(serde_json::to_value(&w).unwrap().get("kubernetes"), None);
     let mut s = crate::discovery::status(&h, &inv, &cfg, None, None, false)
         .await
         .unwrap();
-    add_status(&h, &inv, &cfg, None, None, false, &mut s).await;
+    add_status(&h, &inv, &cfg, &ADMIN, None, None, false, &mut s).await;
     assert_eq!(s.nodes[0].kubernetes, None);
     assert_eq!(
-        read_target(&h, &inv, &cfg, "arm", None, None)
+        read_target(&h, &inv, &cfg, &ADMIN, "arm", None, None)
             .await
             .unwrap(),
         ReadTarget::default()
     );
-    let e = read_target(&h, &inv, &cfg, "arm", None, Some(Engine::Kubernetes)).await;
+    let e = read_target(
+        &h,
+        &inv,
+        &cfg,
+        &ADMIN,
+        "arm",
+        None,
+        Some(Engine::Kubernetes),
+    )
+    .await;
     assert!(matches!(e, Err(HlError::InvalidInput { .. })));
-    with_stats(&h, &inv, &cfg, "box4", SystemStatsResult::default()).await;
+    with_stats(&h, &inv, &cfg, &ADMIN, "box4", SystemStatsResult::default()).await;
     assert!(h.methods().iter().all(|m| !m.as_str().starts_with("kube.")));
 }
 
@@ -193,7 +209,7 @@ async fn status(h: &FakeHelper, match_name: Option<&str>, all: bool) -> NodeStat
     let mut s = crate::discovery::status(h, &inv, &cfg, None, match_name, all)
         .await
         .unwrap();
-    add_status(h, &inv, &cfg, None, match_name, all, &mut s).await;
+    add_status(h, &inv, &cfg, &ADMIN, None, match_name, all, &mut s).await;
     s.nodes.remove(0)
 }
 
@@ -231,24 +247,24 @@ async fn a_k3s_failure_does_not_hide_docker() {
     assert!(n.kubernetes_error.unwrap().contains("no credential"));
 
     let (inv, cfg) = (inventory(true), cfg());
-    let w = which(&h, &inv, &cfg, "web", None).await.unwrap();
+    let w = which(&h, &inv, &cfg, &ADMIN, "web", None).await.unwrap();
     assert_eq!(w.matches.len(), 1);
     assert!(w.notes[0].contains("no credential"), "{:?}", w.notes);
     // Nothing found while k3s was not searched is not "not found".
-    assert!(which(&h, &inv, &cfg, "arm", None).await.is_err());
+    assert!(which(&h, &inv, &cfg, &ADMIN, "arm", None).await.is_err());
     assert!(
-        read_target(&h, &inv, &cfg, "arm", None, None)
+        read_target(&h, &inv, &cfg, &ADMIN, "arm", None, None)
             .await
             .is_err()
     );
     // Docker's answer stands, and says what it may hide.
-    let t = read_target(&h, &inv, &cfg, "web", None, None)
+    let t = read_target(&h, &inv, &cfg, &ADMIN, "web", None, None)
         .await
         .unwrap();
     assert_eq!(t.pod, None);
     assert!(t.notes[0].contains("no credential"), "{:?}", t.notes);
     // `engine` says which one is meant, so nothing is left to say.
-    let t = read_target(&h, &inv, &cfg, "web", None, Some(Engine::Docker)).await;
+    let t = read_target(&h, &inv, &cfg, &ADMIN, "web", None, Some(Engine::Docker)).await;
     assert_eq!(t.unwrap(), ReadTarget::default());
 }
 
@@ -256,7 +272,7 @@ async fn a_k3s_failure_does_not_hide_docker() {
 async fn a_read_resolves_to_one_container_or_says_why_not() {
     let (h, inv, cfg) = (lab(), inventory(true), cfg());
     let get = async |q: &str, e: Option<Engine>| {
-        read_target(&h, &inv, &cfg, q, None, e)
+        read_target(&h, &inv, &cfg, &ADMIN, q, None, e)
             .await
             .map(|t| t.pod.map(|k| k.qualified()))
     };
@@ -324,6 +340,7 @@ async fn logs_come_from_the_node() {
         &h,
         &inv,
         &cfg,
+        &ADMIN,
         CallerRole::Admin,
         None,
         &request(Some("10m"), None),
@@ -356,7 +373,7 @@ async fn a_failed_log_read_carries_what_kubectl_said() {
         previous: true,
         ..request(None, None)
     };
-    let e = logs(&h, &inv, &cfg, CallerRole::Admin, None, &req, None)
+    let e = logs(&h, &inv, &cfg, &ADMIN, CallerRole::Admin, None, &req, None)
         .await
         .unwrap_err()
         .to_string();
@@ -376,7 +393,7 @@ async fn a_failed_log_read_carries_what_kubectl_said() {
             ..req
         },
     ] {
-        let e = logs(&h, &inv, &cfg, CallerRole::Admin, None, &req, None).await;
+        let e = logs(&h, &inv, &cfg, &ADMIN, CallerRole::Admin, None, &req, None).await;
         assert!(matches!(e, Err(HlError::InvalidInput { .. })), "{e:?}");
     }
 }
@@ -390,6 +407,7 @@ async fn a_loki_value_reads_the_pods_lines_from_loki() {
         &h,
         &inv,
         &cfg,
+        &ADMIN,
         CallerRole::Admin,
         None,
         &request(None, Some("x")),
@@ -406,6 +424,7 @@ async fn a_loki_value_reads_the_pods_lines_from_loki() {
         &h,
         &inv,
         &cfg,
+        &ADMIN,
         CallerRole::Admin,
         Some(&fake.loki()),
         &request(None, Some("x")),
@@ -437,7 +456,7 @@ fn listing(workloads: Vec<WorkloadRow>, pods: Vec<PodRow>, truncated: bool) -> F
 }
 
 async fn target(h: &FakeHelper, q: &str) -> Result<String> {
-    read_target(h, &inventory(true), &cfg(), q, None, None)
+    read_target(h, &inventory(true), &cfg(), &ADMIN, q, None, None)
         .await
         .map(|t| t.pod.expect("a pod").qualified())
 }
@@ -539,7 +558,7 @@ async fn an_evicted_pod_does_not_stand_in_the_way() {
 #[tokio::test]
 async fn a_listing_cut_short_is_said() {
     let h = listing(vec![], vec![], true);
-    let t = read_target(&h, &inventory(true), &cfg(), "web", None, None)
+    let t = read_target(&h, &inventory(true), &cfg(), &ADMIN, "web", None, None)
         .await
         .unwrap();
     assert_eq!(t.pod, None);
@@ -576,7 +595,7 @@ async fn a_path_names_the_workloads_that_mount_it() {
     );
     let (inv, cfg) = (inventory(true), cfg());
     let get = async |paths: &[&str]| {
-        path_users(&h, &inv, &cfg, "box4", paths)
+        path_users(&h, &inv, &cfg, &ADMIN, "box4", paths)
             .await
             .unwrap()
             .0
@@ -657,7 +676,7 @@ async fn inspect_masks_what_looks_secret() {
             scrub_incomplete: false,
         })
     });
-    let v = inspect(&h, &inv, &cfg, CallerRole::Admin, "arm", None, None)
+    let v = inspect(&h, &inv, &cfg, &ADMIN, CallerRole::Admin, "arm", None, None)
         .await
         .unwrap();
     assert_eq!(v["engine"], "kubernetes");
@@ -682,7 +701,7 @@ async fn stats_are_added_largest_first_and_their_failure_is_a_field() {
             containers: vec![c("small", Some(1)), c("none", None), c("big", Some(9))],
         })
     });
-    let s = with_stats(&h, &inv, &cfg, "box4", SystemStatsResult::default()).await;
+    let s = with_stats(&h, &inv, &cfg, &ADMIN, "box4", SystemStatsResult::default()).await;
     let order: Vec<_> = s
         .kubernetes
         .iter()
@@ -691,7 +710,7 @@ async fn stats_are_added_largest_first_and_their_failure_is_a_field() {
         .collect();
     assert_eq!(order, ["big", "small", "none"]);
     h.on::<KubeStats, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "no metrics")));
-    let s = with_stats(&h, &inv, &cfg, "box4", SystemStatsResult::default()).await;
+    let s = with_stats(&h, &inv, &cfg, &ADMIN, "box4", SystemStatsResult::default()).await;
     assert!(s.kubernetes_error.unwrap().contains("no metrics"));
 }
 
@@ -706,9 +725,201 @@ async fn an_older_helper_is_said() {
     let n = status(&h, None, false).await;
     assert_eq!(n.containers.unwrap().len(), 2);
     assert!(n.kubernetes_error.unwrap().contains("kube.list"));
-    let t = read_target(&h, &inventory(true), &cfg(), "web", None, None)
+    let t = read_target(&h, &inventory(true), &cfg(), &ADMIN, "web", None, None)
         .await
         .unwrap();
     assert!(t.pod.is_none() && t.notes[0].contains("kube.list"), "{t:?}");
     assert!(h.calls_of(Method::KubeList).is_empty());
+}
+
+mod writes {
+    use super::*;
+    use crate::kube::write::{Cluster, ObjectRef, WorkloadKind, wait};
+
+    fn listing(rows: Vec<WorkloadRow>) -> FakeHelper {
+        let h = FakeHelper::new();
+        h.on::<KubeList, _>(move |_| {
+            Ok(KubeListResult {
+                workloads: rows.clone(),
+                pods: vec![],
+                truncated: false,
+            })
+        });
+        h
+    }
+
+    /// A change takes a full name, and one object or none.
+    #[tokio::test]
+    async fn a_change_names_one_workload() {
+        let set = WorkloadRow {
+            kind: "StatefulSet".into(),
+            ..workload("media", "db", 1)
+        };
+        let h = listing(vec![
+            workload("media", "web", 1),
+            workload("media", "db", 1),
+            set,
+            workload("other", "only", 1),
+        ]);
+        let (inv, cfg) = (inventory(true), cfg());
+        let c = Cluster {
+            runner: &h,
+            inv: &inv,
+            cfg: &cfg,
+            scope: &ADMIN,
+        };
+        let w = c.workload("media/web", None, None).await.unwrap();
+        assert_eq!(w.label(), "Deployment media/web");
+        for bad in ["web", "only", "media/", "media/web/web"] {
+            let e = c.workload(bad, None, None).await.unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{bad}: {e}");
+        }
+        let e = c.workload("media/only", None, None).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e}");
+        let e = c.workload("media/db", None, None).await.unwrap_err();
+        assert!(matches!(e, HlError::Ambiguous { .. }), "{e}");
+        let kind = Some(WorkloadKind::StatefulSet);
+        let w = c.workload("media/db", kind, None).await.unwrap();
+        assert_eq!(w.label(), "StatefulSet media/db");
+    }
+
+    /// One workload that is not there yet keeps the whole from being settled,
+    /// and a node that cannot be asked is said, not taken for a failure.
+    #[tokio::test]
+    async fn an_outcome_is_of_every_workload() {
+        let h = listing(vec![workload("media", "web", 1)]);
+        let (inv, cfg) = (inventory(true), cfg());
+        let c = Cluster {
+            runner: &h,
+            inv: &inv,
+            cfg: &cfg,
+            scope: &ADMIN,
+        };
+        let o = |name: &str| ObjectRef {
+            kind: "Deployment".into(),
+            namespace: "media".into(),
+            name: name.into(),
+        };
+        let now = wait(Some(0)).unwrap();
+        assert!(c.outcome("box4", &[o("web")], now).await.settled);
+        let out = c.outcome("box4", &[o("web"), o("late")], now).await;
+        assert!(!out.settled);
+        assert_eq!(out.workloads.len(), 1);
+        h.on::<KubeList, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "k3s is down")));
+        let out = c.outcome("box4", &[o("web")], now).await;
+        assert!(out.error.is_some_and(|e| e.contains("k3s is down")));
+        assert!(wait(Some(301)).is_err());
+    }
+
+    /// A stopped workload is settled when its last pod is gone.
+    #[tokio::test]
+    async fn a_stop_waits_for_the_pods_to_go() {
+        let h = FakeHelper::new();
+        let list = |pods: Vec<PodRow>| {
+            move |_| {
+                Ok(KubeListResult {
+                    workloads: vec![workload("media", "web", 0)],
+                    pods: pods.clone(),
+                    truncated: false,
+                })
+            }
+        };
+        let (inv, cfg) = (inventory(true), cfg());
+        let c = Cluster {
+            runner: &h,
+            inv: &inv,
+            cfg: &cfg,
+            scope: &ADMIN,
+        };
+        let web = [ObjectRef {
+            kind: "Deployment".into(),
+            namespace: "media".into(),
+            name: "web".into(),
+        }];
+        let now = wait(Some(0)).unwrap();
+        let last = pod("media", "web-1", Some(("Deployment", "web")), &["web"]);
+        h.on::<KubeList, _>(list(vec![last]));
+        assert!(!c.outcome("box4", &web, now).await.settled);
+        h.on::<KubeList, _>(list(vec![]));
+        assert!(c.outcome("box4", &web, now).await.settled);
+    }
+
+    /// Only what has pods runs: a workload scaled to none is no conflict.
+    #[tokio::test]
+    async fn what_runs_as_a_project() {
+        let h = listing(vec![
+            workload("media", "web", 1),
+            workload("media", "off", 0),
+        ]);
+        let (inv, cfg) = (inventory(true), cfg());
+        let c = Cluster {
+            runner: &h,
+            inv: &inv,
+            cfg: &cfg,
+            scope: &ADMIN,
+        };
+        let on = c.running_as("box4", "web").await.unwrap();
+        assert_eq!(on, ["Deployment media/web"]);
+        assert!(c.running_as("box4", "off").await.unwrap().is_empty());
+        assert!(c.running_as("box4", "none").await.unwrap().is_empty());
+    }
+}
+
+/// A removal's preflight names the workloads that mount the path, one scaled
+/// to zero too, says when k3s could not be asked, and asks no other node.
+#[tokio::test]
+async fn a_preflight_names_who_mounts_the_path() {
+    let (inv, cfg) = (inventory(true), cfg());
+    let h = FakeHelper::new();
+    h.on::<KubeList, _>(|_| {
+        Ok(KubeListResult {
+            workloads: vec![WorkloadRow {
+                host_paths: vec![KubeHostPath {
+                    path: "/srv/data/media".into(),
+                    read_only: false,
+                }],
+                ..workload("media", "off", 0)
+            }],
+            pods: vec![],
+            truncated: false,
+        })
+    });
+    let note = async |inv: &Inventory, path: &str| {
+        let mut body = json!({});
+        note_path_users(&h, inv, &cfg, &ADMIN, "box4", &[path], &mut body).await;
+        body
+    };
+    let body = note(&inv, "/srv/data").await;
+    assert_eq!(
+        path_users_lines(&body),
+        ["k3s Deployment media/off mounts /srv/data/media"]
+    );
+    // Of a dataset, its mountpoint; what cannot be listed is said.
+    use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsList};
+    let of_dataset = async || {
+        let (ds, mut body) = (
+            serde_json::from_value::<Dataset>(json!("tank/data")),
+            json!({}),
+        );
+        note_dataset_users(&h, &inv, &cfg, &ADMIN, "box4", &ds.unwrap(), &mut body).await;
+        body
+    };
+    h.on::<ZfsList, _>(|p| {
+        let row = json!({"name": p.root, "mountpoint": "/srv/data"});
+        Ok(serde_json::from_value(json!({"rows": [row], "hidden": 0})).unwrap())
+    });
+    assert_eq!(of_dataset().await, body);
+    h.on::<ZfsList, _>(|_| Err(HelperError::new(ErrorKind::Internal, "zfs died")));
+    let unread = of_dataset().await;
+    assert!(
+        unread["kubernetes_note"]
+            .as_str()
+            .unwrap()
+            .contains("zfs died")
+    );
+    assert_eq!(note(&inv, "/srv/other").await, json!({}));
+    assert_eq!(note(&inventory(false), "/srv/data").await, json!({}));
+    h.on::<KubeList, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "k3s is down")));
+    let body = note(&inv, "/srv/data").await;
+    assert!(path_users_lines(&body)[0].contains("k3s is down"), "{body}");
 }

@@ -38,7 +38,7 @@ impl Fx {
     }
 
     fn scratch(&self, conf: &str) -> Scratch {
-        Scratch::create(&self.base(), conf.as_bytes(), b"[template_default]\n").unwrap()
+        scratch(&self.base(), conf.as_bytes(), b"[template_default]\n").unwrap()
     }
 
     fn leftovers(&self) -> usize {
@@ -208,7 +208,7 @@ fn without_sanoid_the_check_is_unavailable() {
 fn a_scratch_directory_is_refused_in_a_shared_base() {
     let fx = Fx::new("exit 0");
     std::fs::set_permissions(fx.base(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let e = Scratch::create(&fx.base(), b"", b"").err().unwrap();
+    let e = scratch(&fx.base(), b"", b"").err().unwrap();
     assert_eq!(e.kind, ErrorKind::Internal);
     assert_eq!(e.data_str("reason"), Some("runtime_dir"));
 }

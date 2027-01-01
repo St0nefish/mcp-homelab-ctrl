@@ -366,7 +366,7 @@
               unitConfig.StartLimitIntervalSec = 0;
               serviceConfig = {
                 Type = "oneshot";
-                ExecStart = "${pkgs.runtimeShell} ${./packaging/k3s/renew-kubeconfig.sh} read";
+                ExecStart = "${pkgs.runtimeShell} ${./packaging/k3s/renew-kubeconfig.sh} read deploy";
                 Restart = "on-failure";
                 RestartSec = 15;
               };

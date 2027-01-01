@@ -1,0 +1,30 @@
+# A StatefulSet that deletes its claims as it shrinks.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: media
+spec:
+  replicas: 1
+  serviceName: db
+  selector:
+    matchLabels: {app: db}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
+    whenScaled: Delete
+  template:
+    metadata:
+      labels: {app: db}
+    spec:
+      containers:
+        - name: db
+          image: test.local/busybox:latest
+          imagePullPolicy: Never
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Mi

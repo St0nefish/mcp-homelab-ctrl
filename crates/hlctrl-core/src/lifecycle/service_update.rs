@@ -1213,6 +1213,7 @@ pub async fn plan_update(
     }
     steps.push(file_steps[2].clone());
     let ask = ApprovalAsk {
+        starts: req.apply,
         op: UPDATE_OP.to_string(),
         node: node.clone(),
         project: p.project.to_string(),

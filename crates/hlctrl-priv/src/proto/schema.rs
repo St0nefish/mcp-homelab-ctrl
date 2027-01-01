@@ -27,8 +27,8 @@ use super::stream::{STREAM_DATA, STREAM_END, STREAM_ERR, STREAM_IN, STREAM_OUT};
 use super::version::PROTOCOL;
 use super::wire::JSONRPC_VERSION;
 use super::{
-    btrfs_ops, docker_ops, fs_ops, host_ops, kube_ops, ops, sanoid_ops, storage_ops, system_ops,
-    zfs_ops,
+    btrfs_ops, docker_ops, fs_ops, host_ops, kube_ops, kube_write, ops, sanoid_ops, storage_ops,
+    system_ops, zfs_ops,
 };
 
 /// The snapshot, relative to the crate root.
@@ -122,6 +122,8 @@ fn op_schema(m: Method) -> Value {
         storage_ops::StorageIdentify,
         system_ops::SystemStats,
         kube_ops::KubeList, kube_ops::KubePod, kube_ops::KubeLogs, kube_ops::KubeStats,
+        kube_write::KubeDiff, kube_write::KubeApply, kube_write::KubeRemove, kube_write::KubeScale,
+        kube_write::KubeExec, kube_write::KubeJobStart, kube_write::KubeJobList, kube_write::KubeJobRemove,
     }
 }
 

@@ -516,9 +516,9 @@ pub struct Explore<'a> {
     pub inv: &'a Inventory,
     pub cfg: &'a Config,
     pub caller: CallerRole,
-    /// Whether the caller may look at what k3s runs. One that may not is told
-    /// that a path's k3s users were not looked for.
-    pub kubernetes: bool,
+    /// What of k3s the caller may look at. On a node outside it, or in other
+    /// namespaces, a path's users are not listed, and the result says so.
+    pub kubernetes: crate::kube::Scope,
 }
 
 /// Everything read about one project.
@@ -1452,13 +1452,22 @@ impl Explore<'_> {
         // failure is a note: what is known of the path still stands.
         let mut kubernetes = Vec::new();
         if self.entry(node)?.kubernetes {
-            if self.kubernetes && !tenant {
+            let scope = &self.kubernetes;
+            if scope.role(node).is_some() {
                 let resolved = identity.as_ref().and_then(|id| id.resolved_path.as_deref());
                 let paths: Vec<&str> = std::iter::once(path.as_str()).chain(resolved).collect();
                 let runner = self.runner.as_ref();
-                match crate::kube::path_users(runner, self.inv, self.cfg, node, &paths).await {
+                match crate::kube::path_users(runner, self.inv, self.cfg, scope, node, &paths).await
+                {
                     Ok((users, truncated)) => {
                         kubernetes = users;
+                        if *scope != crate::kube::Scope::Admin {
+                            notes.push(
+                                "only this caller's k3s namespaces were checked: others may \
+                                 use the path"
+                                    .to_string(),
+                            );
+                        }
                         if truncated {
                             notes.push(crate::kube::TRUNCATED.to_string());
                         }

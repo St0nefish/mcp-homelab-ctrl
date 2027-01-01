@@ -1501,10 +1501,9 @@ than by hand: each is one call that plans every step first and then runs them in
 - **k3s.** On a node that runs k3s, `homelab_which` and `homelab_status` list its workloads
   under `kubernetes`, and `homelab_logs` and `homelab_inspect` read a pod, by workload name or
   `<namespace>/<pod>/<container>` (`previous` is the log of the run before its last restart).
-  A path query names the pods that mount the path, or says k3s was not checked. Admin: these are reads only; no tool here deploys, edits,
-  restarts or runs anything on k3s, and a compose project left over from a service that moved
-  there still starts a second copy if it is brought up. Tenant: k3s is in no grant's scope
-  and is not shown.
+  A path query names the pods that mount the path, or says k3s was not checked. Changing
+  them is **k3s**. Tenant: the namespaces of the grant's `namespace` rules, and nothing else
+  of k3s.
 - **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
   path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
   `dataset` (a dataset's mountpoint), `subvolume` (a btrfs subvolume), `directory`,
@@ -1555,6 +1554,41 @@ than by hand: each is one call that plans every step first and then runs them in
 - Service-name arguments are `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64 bytes, no wildcards.
   Project names are `[a-z0-9][a-z0-9_-]*`, at most 64 bytes.
 
+## k3s
+
+On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do for Docker.
+
+- **The unit is an application**: a directory of the node's manifests directory with a
+  `kustomization.yaml`. `homelab_which` tells the workloads, not the directory. Keep everything
+  in that directory: a base outside it, a remote resource, a helm chart or a symlink is
+  refused. Values go in its `secrets/`, through a `secretGenerator`; the file and secret tools do
+  not write there, so the owner does.
+- **Change loop:** read and edit the manifests (`homelab_file_read`, `homelab_file_edit`), look at
+  `homelab_k3s_diff`, then `homelab_k3s_apply`. Apply waits for the pods; `settled: false` means
+  they did not come up: read `homelab_logs` (`previous` after a crash) and `homelab_inspect`.
+  Nothing is rolled back by itself.
+- **Images run `:latest`** here too, with `imagePullPolicy: Always`: `homelab_k3s_scale`
+  `restart` is how a workload gets the newer image.
+- **What is left to a cluster admin:** namespaces, roles and bindings, custom resources, helm
+  charts. They come back as `unmanaged`. A namespace the controller may not deploy to yet is
+  opened on the node, with `packaging/k3s/allow-namespace.sh`.
+- **New reach.** A host path, an added capability, `privileged`, a host namespace, a service
+  account, a port of the node, or a claim that names its volume or storage class, that the running
+  workload does not have: an **admin** is asked about it and can approve it;
+  a **tenant** is refused it, and no grant field admits it. What runs already stays usable.
+- **Never, for anyone:** a host path at, in or above the node's own directories (`/proc`, `/sys`,
+  `/root`, `/boot`, k3s's and docker's state, the helper's files), or `/dev` itself; nor one
+  through a symlink that others than root can change. Mount a directory of the service's data.
+- **Data that goes with a StatefulSet.** One whose `persistentVolumeClaimRetentionPolicy` says
+  `Delete` loses its claims when it is stopped or removed: an **admin** is asked, a **tenant**
+  refused. A tenant also leaves alone a ConfigMap or Secret that a privileged pod reads.
+- **Stop and start:** `homelab_k3s_scale`; an apply afterwards sets the replicas the manifests
+  name. To run a command, `homelab_k3s_exec` in the pod, or `homelab_k3s_job_start` for one that
+  lasts longer than the call (then `homelab_k3s_job_status`, `homelab_logs`, `homelab_k3s_job_remove`).
+- **Not on both.** Starting a compose project whose name k3s runs on that node asks an admin first
+  and refuses a tenant (`runs_on_k3s`); so does starting in k3s what compose runs
+  (`runs_in_compose`).
+
 ## refusals
 
 Errors are `{"error": "<code>", "message": "..."}` plus per-code fields.
@@ -1596,6 +1630,12 @@ for a `network_mode: service:` chain that names no service or loops.
 | `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`; a btrfs teardown can also stop with it at its `destroy` step, where nothing of the storage was removed but the steps before it stand), `no_common_snapshot`, `exists` (a rename's `to` exists), `tree_blocked` (a directory teardown met what the file tools do not remove), `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`); for a service create `service_exists`, `data_exists` (a data directory holding other files, or of another kind), `unknown_network` (a joined network declared nowhere) and `edit_by_hand` (a compose file the textual edit does not handle: use the file tools); for a service remove `last_service` (use `homelab_project_teardown`), `service_has_dependents` (with `data.dependents`), `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand`; for a service update `plan_changed` (the plan differs from the `plan_digest` passed: preflight again) and `edit_by_hand` (a compose file the textual edit does not handle, a service two of the project's files define, or a section it cannot read back entry by entry: use the file tools). Otherwise nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | blocker, or `denied` rule, `uninspected_process` (dataset destroy, project teardown) | The kernel refused the node to look into the process the blocker names, so it may hold the storage. | Stop the process, or pass `accept_uninspected: true` to the destroy or teardown. On ZFS a dataset it does hold is still refused as busy, with snapshots possibly gone; on btrfs the node refuses the delete until the process is gone. | `accept_uninspected` is refused (`denied`, rule `admin_only`): ask the owner. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
+| `denied`, rule `runs_on_k3s` | k3s on the node runs a workload or a namespace of the compose project's name, so starting it would run the service twice. | Asked for approval instead; `hlctrl compose` refuses without `--beside-k3s`. | Use the `homelab_k3s_*` tools if the grant covers the namespace; else ask the owner. |
+| `denied`, rule `kube:*` | A change to k3s newly reaches out of its namespace (the rule says how), or deletes a NetworkPolicy (**k3s**). | Asked for approval instead. | Leave it out, or ask the owner to apply it once: what runs then stays usable. |
+| `denied`, rule `kube:writable_contains_mount` | The workload has a writable host path above one that a pod mounts, so a command in it could swap what that pod gets (**k3s**). | Never refused this. | Ask the owner to apply it, or to mount sibling directories. A command in such a pod needs `exec_privileged`. |
+| `denied`, rule `runs_in_compose` | A compose project of the workload's or application's name runs on the node, so k3s would run the service twice. | Asked for approval instead; `hlctrl k3s` refuses without `--beside-compose`. | Have the compose project stopped first; else ask the owner. |
+| `denied`, rule `floor:host_path_link` | A pod would mount a path through a symlink that others than root can change (**k3s**). | Refused too: nothing lifts it. | Write the directory the link leads to into the manifest. |
+| `denied`, rule `floor:host_path` | A pod would mount one of the node's own directories (**k3s**). | Refused too: nothing lifts it. | Mount a directory of the service's data. |
 | `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |

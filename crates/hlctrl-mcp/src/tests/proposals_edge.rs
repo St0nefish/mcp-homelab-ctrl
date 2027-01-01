@@ -43,9 +43,23 @@ fn propose_spec() -> Value {
         .iter()
         .map(|o| (o.to_string(), json!("propose")))
         .collect();
+    let k3s = [
+        "kube.apply",
+        "kube.scale",
+        "kube.remove",
+        "kube.exec",
+        "kube.job",
+        "kube.job_remove",
+    ];
+    let k3s_approval: serde_json::Map<String, Value> = k3s
+        .iter()
+        .map(|o| (o.to_string(), json!("propose")))
+        .collect();
     json!({"allow": [
         {"ops": ops, "target": {"type": "project", "node": NODE, "project": PROJECT},
          "approval": approval},
+        {"ops": k3s, "target": {"type": "namespace", "node": NODE, "namespace": "media"},
+         "approval": k3s_approval},
         {"ops": ["compose.start"], "target": {"type": "project", "node": NODE, "project": PROJECT}},
         {"ops": ["proposal.create", "proposal.list", "proposal.read", "proposal.sync",
                  "proposal.resolve", "proposal.search"],
@@ -97,7 +111,10 @@ async fn fixture_with(yaml: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     write_inventory(
         dir.path(),
-        &format!("nodes:\n{}", zfs_node_yaml(NODE, "nodea-host")),
+        &format!(
+            "nodes:\n{}    kubernetes: true\n",
+            zfs_node_yaml(NODE, "nodea-host")
+        ),
     );
     let rows = Arc::new(std::sync::Mutex::new(vec![
         compose_row(PROJECT, PROJECT),
@@ -125,6 +142,7 @@ async fn fixture_with(yaml: &str) -> Fixture {
     h.on::<ComposeOneshot, _>(move |_| Err(refuse()));
     h.on::<ComposeJobStart, _>(move |_| Err(refuse()));
     h.on::<DockerContainerRemove, _>(move |_| Err(refuse()));
+    kube_write_edge::cluster(&h, kube_write_edge::plan(), false);
     let mut server = test_server(dir.path(), Arc::new(h.clone()));
     let state = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(store::Store::open(state.path()).await.expect("open store"));
@@ -180,11 +198,13 @@ impl Fixture {
         out.0
     }
 
-    /// The mutating ops the helper was sent.
+    /// The mutating ops the helper was sent; one asked to say what it would
+    /// do is none.
     fn mutations(&self) -> Vec<hlctrl_priv::proto::method::Method> {
         self.h
             .calls()
             .into_iter()
+            .filter(|c| c.params["dry_run"] != true)
             .map(|c| c.method)
             .filter(|m| m.is_mutating())
             .collect()
@@ -291,6 +311,27 @@ async fn a_capture_of_every_proposable_tool_never_runs_it() {
         (
             "homelab_docker_copy_in",
             json!({"service": PROJECT, "path": "/tmp/x", "content": "hi", "reason": reason}),
+        ),
+        ("homelab_k3s_apply", json!({"app": "web", "reason": reason})),
+        (
+            "homelab_k3s_scale",
+            json!({"workload": "media/web", "action": "restart", "reason": reason}),
+        ),
+        (
+            "homelab_k3s_remove",
+            json!({"app": "web", "reason": reason}),
+        ),
+        (
+            "homelab_k3s_exec",
+            json!({"pod": "media/web", "argv": ["true"], "reason": reason}),
+        ),
+        (
+            "homelab_k3s_job_start",
+            json!({"workload": "media/web", "argv": ["true"], "reason": reason}),
+        ),
+        (
+            "homelab_k3s_job_remove",
+            json!({"job": "media/web-job-1", "reason": reason}),
         ),
     ];
     let covered: std::collections::BTreeSet<&str> = cases.iter().map(|(t, _)| *t).collect();

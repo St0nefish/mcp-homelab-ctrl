@@ -32,6 +32,9 @@ fn lab(tmp: &std::path::Path) -> (HomelabServer, FakeHelper) {
     h.on::<KubeList, _>(|_| {
         Ok(KubeListResult {
             workloads: vec![WorkloadRow {
+                uid: "u-1".into(),
+                settled: true,
+                privileged: false,
                 namespace: "arm".into(),
                 kind: "Deployment".into(),
                 name: "arm".into(),
@@ -40,6 +43,8 @@ fn lab(tmp: &std::path::Path) -> (HomelabServer, FakeHelper) {
                 ready: 1,
             }],
             pods: vec![PodRow {
+                uid: "u-2".into(),
+                privileged: false,
                 namespace: "arm".into(),
                 name: "arm-5-x".into(),
                 workload: Some(WorkloadRef {
