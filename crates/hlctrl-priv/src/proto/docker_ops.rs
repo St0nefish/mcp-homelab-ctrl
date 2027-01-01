@@ -1154,14 +1154,14 @@ impl ExecParams {
 }
 
 /// A command run's timeout: `t`, or [`limits::EXEC_TIMEOUT_DEFAULT_SECS`].
-fn exec_timeout(t: Option<ExecTimeoutSecs>) -> std::time::Duration {
+pub(crate) fn exec_timeout(t: Option<ExecTimeoutSecs>) -> std::time::Duration {
     std::time::Duration::from_secs(u64::from(
         t.map_or(limits::EXEC_TIMEOUT_DEFAULT_SECS, ExecTimeoutSecs::get),
     ))
 }
 
 /// A command run's output cap: `m`, or [`limits::EXEC_OUTPUT_DEFAULT`].
-fn exec_output_max(m: Option<ExecOutputMax>) -> usize {
+pub(crate) fn exec_output_max(m: Option<ExecOutputMax>) -> usize {
     m.map_or(limits::EXEC_OUTPUT_DEFAULT, ExecOutputMax::get) as usize
 }
 

@@ -387,8 +387,9 @@ impl Secrets {
 
     /// The `secrets/` trees of the manifests directory `dir` (an absolute
     /// path of the node's policy) and of each directory in it, leniently:
-    /// what kustomize's secret generators read from.
-    pub fn manifests(rt: &Runtime, dir: &NormPath) -> Self {
+    /// what kustomize's secret generators read from. With `only`, those of
+    /// the directories it names alone.
+    pub fn manifests(rt: &Runtime, dir: &NormPath, only: Option<&BTreeSet<String>>) -> Self {
         let what = format!("the secrets beneath {dir}");
         let found = (|| {
             let host = rt.roots.host().map_err(|e| helper_error(e, &what))?;
@@ -401,8 +402,14 @@ impl Secrets {
             Ok(f) => f,
             Err(e) => return Self::skipped(&what, e),
         };
-        let mut parts = vec![(what.clone(), Self::dir_lenient(host, &rel, &what))];
+        let mut parts = Vec::new();
+        if only.is_none() {
+            parts.push((what.clone(), Self::dir_lenient(host, &rel, &what)));
+        }
         for name in names {
+            if only.is_some_and(|o| !o.contains(&name)) {
+                continue;
+            }
             let what = format!("{dir}/{name}/secrets");
             let part = match rel.join(&name) {
                 Ok(app) if is_dir(host, &app) => Self::dir_lenient(host, &app, &what),

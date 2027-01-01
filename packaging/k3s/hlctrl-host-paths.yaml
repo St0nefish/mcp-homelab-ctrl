@@ -1,0 +1,95 @@
+# The host paths no pod may mount, enforced by the cluster: the floor the node helper keeps for
+# what it applies (HOST_PATH_FLOOR of the kube module), for whoever else applies something. A
+# mount of one, of something in it, or of a directory above it is refused; of /dev only the
+# directory itself, since GPU and USB workloads mount devices in it. kube-system is exempt: it
+# holds the cluster's own pods.
+#
+# What it cannot see: a symlink on the node that leads into one of them (nor does the helper,
+# since the kubelet resolves the path), and a privileged container, which
+# reaches the host without a mount. An object that is there already stays, and may change, as
+# long as its host paths do not.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicy
+    metadata:
+      name: hlctrl-host-paths
+    spec:
+      failurePolicy: Fail
+      matchConstraints:
+        resourceRules:
+          - apiGroups: [""]
+            apiVersions: [v1]
+            operations: [CREATE]
+            resources: [pods]
+          - apiGroups: [""]
+            apiVersions: [v1]
+            operations: [CREATE, UPDATE]
+            resources: [persistentvolumes]
+          - apiGroups: [apps]
+            apiVersions: [v1]
+            operations: [CREATE, UPDATE]
+            resources: [deployments, statefulsets, daemonsets]
+          - apiGroups: [batch]
+            apiVersions: [v1]
+            operations: [CREATE, UPDATE]
+            resources: [jobs, cronjobs]
+      variables:
+        - name: floor
+          expression: >-
+            ['/proc/', '/sys/', '/boot/', '/root/', '/etc/hlctrl/', '/etc/rancher/',
+            '/etc/ssh/', '/etc/shadow/', '/etc/sudoers/', '/etc/sudoers.d/',
+            '/run/hlctrl-priv/', '/run/k3s/', '/run/secrets/', '/var/lib/docker/',
+            '/var/lib/hlctrl-config/', '/var/lib/hlctrl-priv/', '/var/lib/kubelet/',
+            '/var/lib/rancher/', '/dev/']
+        # Every host path of the object, and of what it replaces. The volumes k3s's own
+        # provisioner makes are under its state directory.
+        - name: paths
+          expression: >-
+            object.kind == 'PersistentVolume'
+            ? [object.spec.?hostPath.?path.orValue(''), object.spec.?local.?path.orValue('')]
+              .filter(p, p != '' && !p.startsWith('/var/lib/rancher/k3s/storage/'))
+            : (object.kind == 'Pod' ? object.spec
+              : object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec
+              : object.spec.template.spec)
+              .?volumes.orValue([]).filter(v, has(v.hostPath)).map(v, v.hostPath.path)
+        - name: before
+          expression: >-
+            oldObject == null ? []
+            : object.kind == 'PersistentVolume'
+            ? [oldObject.spec.?hostPath.?path.orValue(''), oldObject.spec.?local.?path.orValue('')]
+            : (object.kind == 'CronJob' ? oldObject.spec.jobTemplate.spec.template.spec
+              : oldObject.spec.template.spec)
+              .?volumes.orValue([]).filter(v, has(v.hostPath)).map(v, v.hostPath.path)
+        - name: added
+          expression: "variables.paths.filter(p, !(p in variables.before))"
+        # With a closing slash, and /var/run as the /run it is.
+        - name: spelled
+          expression: >-
+            variables.added.map(p, p.endsWith('/') ? p : p + '/')
+            .map(p, p.startsWith('/var/run/') ? '/run/' + p.substring(9) : p)
+      validations:
+        - expression: >-
+            variables.added.all(p, p.startsWith('/') && !p.contains('//')
+            && !p.contains('/./') && !p.endsWith('/.'))
+          message: "a hostPath must be absolute and spelled without // and /./"
+        - expression: >-
+            variables.spelled.all(p, variables.floor.all(f,
+            !f.startsWith(p) && (f == '/dev/' || !p.startsWith(f))))
+          messageExpression: >-
+            'hostPath ' + variables.added.join(', ') + ': no pod may mount the kernel\'s, the '
+            + 'container runtimes\' or the node helper\'s own directories, or one above them'
+  - apiVersion: admissionregistration.k8s.io/v1
+    kind: ValidatingAdmissionPolicyBinding
+    metadata:
+      name: hlctrl-host-paths
+    spec:
+      policyName: hlctrl-host-paths
+      validationActions: [Deny]
+      matchResources:
+        namespaceSelector:
+          matchExpressions:
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values: [kube-system]

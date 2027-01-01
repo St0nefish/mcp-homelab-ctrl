@@ -53,6 +53,10 @@ str_arg!(
     crate::proto::types::ProjectName,
     crate::proto::types::ServiceName,
     crate::proto::types::LockName,
+    crate::proto::kube_ops::Namespace,
+    crate::proto::kube_ops::PodName,
+    crate::proto::kube_ops::WorkloadName,
+    crate::proto::kube_ops::KubeContainerName,
 );
 
 impl sealed::Sealed for crate::path::DatasetName {}

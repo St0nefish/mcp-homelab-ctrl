@@ -1,21 +1,20 @@
-//! The `kube.*` ops: what a k3s node runs, read from its Kubernetes API.
-//!
-//! Every op here is a read. The helper asks the API with a credential of its
+//! The `kube.*` reads: what a k3s node runs, from its Kubernetes API.
+//! The helper asks the API with a credential of its
 //! own that may only get and list (`packaging/k3s/hlctrl-read.yaml`), never
 //! with the cluster-admin one k3s keeps, and the credential cannot read a
 //! Kubernetes Secret or a ConfigMap.
 //!
-//! No grant maps to a namespace, so every op is the admin's: a tenant's
-//! request is `denied` (`tenant_scope`).
+//! A tenant is shown its namespaces alone: what it lists leaves out the
+//! others, and a pod outside them is `denied` (`tenant_scope`).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use super::docker_ops::{EnvVar, LogTail, LogsResult};
+use super::kube_write::KubeRole;
 use super::method::Method;
 use super::ops::Op;
-use super::role::Role;
 
 /// The most pods or workloads of one kind a listing holds; more is reported
 /// as `truncated`.
@@ -123,6 +122,41 @@ kube_name!(
         })
 );
 
+kube_name!(
+    /// A Deployment, StatefulSet, DaemonSet or Job: an RFC 1123 subdomain, as
+    /// [`PodName`] is.
+    WorkloadName,
+    "workload",
+    "up to 253 characters: labels of lowercase letters, digits and inner `-`, joined by `.`",
+    |s| PodName::parse(s).is_ok()
+);
+
+/// A workload kind the helper lists and acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub enum WorkloadKind {
+    Deployment,
+    StatefulSet,
+    DaemonSet,
+}
+
+impl WorkloadKind {
+    pub const ALL: [WorkloadKind; 3] = [Self::Deployment, Self::StatefulSet, Self::DaemonSet];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deployment => "Deployment",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+        }
+    }
+
+    /// The kind a listing names, `None` for one no op acts on.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
 /// How far back a log read goes: 1 to [`KUBE_SINCE_MAX`] seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -159,7 +193,7 @@ impl From<SinceSeconds> for u64 {
     }
 }
 
-macro_rules! op {
+macro_rules! kube_op {
     ($(#[$meta:meta])* $name:ident, $params:ty, $result:ty) => {
         $(#[$meta])*
         pub struct $name;
@@ -170,6 +204,8 @@ macro_rules! op {
         }
     };
 }
+
+pub(super) use kube_op as op;
 
 op!(
     /// `kube.list`: the workloads and pods of every namespace.
@@ -202,14 +238,14 @@ op!(
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KubeParams {
-    pub role: Role,
+    pub role: KubeRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KubePodParams {
-    pub role: Role,
+    pub role: KubeRole,
     pub namespace: Namespace,
     pub pod: PodName,
 }
@@ -218,7 +254,7 @@ pub struct KubePodParams {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KubeLogsParams {
-    pub role: Role,
+    pub role: KubeRole,
     pub namespace: Namespace,
     pub pod: PodName,
     pub container: KubeContainerName,
@@ -251,6 +287,15 @@ pub struct WorkloadRow {
     /// How many pods it asks for; 0 is scaled down.
     pub desired: u32,
     pub ready: u32,
+    /// The object's own id: another workload made under the name has another.
+    pub uid: String,
+    /// Every pod it asks for is ready and made from its current template.
+    pub settled: bool,
+    /// A command run in its pods reaches past the namespace: a privileged container,
+    /// a host path outside the policy roots, a host namespace, or an identity
+    /// of its own in the cluster.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
     /// What its pods mount from the host, so a path's users are known while
     /// none runs. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -281,6 +326,13 @@ pub struct WorkloadRef {
 pub struct PodRow {
     pub namespace: String,
     pub name: String,
+    /// The object's own id.
+    pub uid: String,
+    /// A command run in the pod reaches past the namespace: a privileged container,
+    /// a host path outside the policy roots, a host namespace, or an identity
+    /// of its own in the cluster.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
     /// Absent for a pod nothing controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<WorkloadRef>,

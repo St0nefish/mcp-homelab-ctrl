@@ -20,6 +20,7 @@ pub mod edit;
 pub mod fixed;
 pub mod layers;
 pub mod resolve;
+pub mod scratch;
 pub mod stat;
 
 use rustix::io::Errno;

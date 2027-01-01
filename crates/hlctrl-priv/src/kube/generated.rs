@@ -28,6 +28,10 @@ pub struct Generated {
 }
 
 impl Generated {
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// Whether the Secret `name` of `namespace` is this one, with or without
     /// kustomize's content hash.
     pub fn produces(&self, namespace: &str, name: &str) -> bool {

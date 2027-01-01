@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::WorkloadKind;
 use crate::proto::docker_ops::{DETAIL_VALUE_MAX, EnvVar};
 use crate::proto::error::HelperError;
 use crate::proto::kube_ops::{
     ContainerSpec, KUBE_EVENTS_MAX, KubeContainerStats, KubeHostPath, LastExit, PodCondition,
-    PodContainer, PodDetail, PodEvent, PodRow, PodVolume, WorkloadRef, WorkloadRow,
+    PodContainer, PodDetail, PodEvent, PodRow, PodVolume, WorkloadKind, WorkloadRef, WorkloadRow,
 };
+use crate::proto::kube_write::KubeJob;
 
 /// The label a Deployment puts on its ReplicaSets and their pods.
 const TEMPLATE_HASH: &str = "/metadata/labels/pod-template-hash";
@@ -66,7 +66,25 @@ pub fn workload(kind: WorkloadKind, v: &Value) -> Result<WorkloadRow, HelperErro
         }
         WorkloadKind::DaemonSet => ("/status/desiredNumberScheduled", "/status/numberReady"),
     };
+    // A template the controller has not looked at yet, or has not rolled out.
+    let observed = number(v, "/status/observedGeneration") >= number(v, "/metadata/generation");
+    let (updated, total) = match kind {
+        WorkloadKind::DaemonSet => (
+            "/status/updatedNumberScheduled",
+            "/status/currentNumberScheduled",
+        ),
+        _ => ("/status/updatedReplicas", "/status/replicas"),
+    };
+    // Every pod is ready and of the current template, and no other is left.
+    let wanted = number(v, desired);
+    let settled = observed
+        && [updated, total, ready]
+            .into_iter()
+            .all(|p| number(v, p) == wanted);
     Ok(WorkloadRow {
+        uid: text(v, "/metadata/uid"),
+        settled,
+        privileged: false,
         namespace: text(v, "/metadata/namespace"),
         kind: kind.as_str().to_string(),
         name: name(v)?,
@@ -124,6 +142,43 @@ pub fn secret_refs(pod: &Value) -> BTreeSet<String> {
         std::iter::once(text(v, "/secret/secretName")).chain(projected)
     });
     env.chain(volumes).filter(|n| !n.is_empty()).collect()
+}
+
+/// A job the helper made.
+pub fn job(v: &Value) -> KubeJob {
+    let done = |t: &str| {
+        list(v, "/status/conditions")
+            .iter()
+            .any(|c| text(c, "/type") == t && text(c, "/status") == "True")
+    };
+    let state = if done("Complete") {
+        "succeeded"
+    } else if done("Failed") {
+        "failed"
+    } else {
+        "running"
+    };
+    let workload = v
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get("hlctrl.io/workload"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let finished = match text(v, "/status/completionTime") {
+        t if t.is_empty() => list(v, "/status/conditions")
+            .iter()
+            .find(|c| text(c, "/type") == "Failed")
+            .map(|c| text(c, "/lastTransitionTime"))
+            .unwrap_or_default(),
+        t => t,
+    };
+    KubeJob {
+        namespace: text(v, "/metadata/namespace"),
+        name: text(v, "/metadata/name"),
+        workload: workload.to_string(),
+        state: state.to_string(),
+        started_at: text(v, "/status/startTime"),
+        finished_at: finished,
+    }
 }
 
 fn owner(v: &Value) -> Option<WorkloadRef> {
@@ -198,6 +253,8 @@ pub fn pod(v: &Value) -> Result<PodRow, HelperError> {
     };
     let mut app = all.iter().filter(|c| !c.init).peekable();
     Ok(PodRow {
+        uid: text(v, "/metadata/uid"),
+        privileged: false,
         namespace: text(v, "/metadata/namespace"),
         name: name(v)?,
         workload: owner(v),

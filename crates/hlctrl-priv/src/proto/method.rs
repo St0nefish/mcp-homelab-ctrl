@@ -159,6 +159,14 @@ methods! {
     KubePod => "kube.pod",
     KubeLogs => "kube.logs",
     KubeStats => "kube.stats",
+    KubeDiff => "kube.diff",
+    KubeApply => "kube.apply",
+    KubeRemove => "kube.remove",
+    KubeScale => "kube.scale",
+    KubeExec => "kube.exec",
+    KubeJobStart => "kube.job_start",
+    KubeJobList => "kube.job_list",
+    KubeJobRemove => "kube.job_remove",
 }
 
 impl Method {
@@ -227,8 +235,16 @@ impl Method {
             | Method::KubePod
             | Method::KubeLogs
             | Method::KubeStats
+            | Method::KubeDiff
+            | Method::KubeJobList
             | Method::ComposeNetworks => false,
-            Method::PolicySync
+            Method::KubeApply
+            | Method::KubeRemove
+            | Method::KubeScale
+            | Method::KubeExec
+            | Method::KubeJobStart
+            | Method::KubeJobRemove
+            | Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
@@ -372,6 +388,14 @@ impl Method {
             | Method::KubePod
             | Method::KubeLogs
             | Method::KubeStats
+            | Method::KubeDiff
+            | Method::KubeApply
+            | Method::KubeRemove
+            | Method::KubeScale
+            | Method::KubeExec
+            | Method::KubeJobStart
+            | Method::KubeJobList
+            | Method::KubeJobRemove
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet
