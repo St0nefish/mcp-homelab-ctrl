@@ -42,6 +42,7 @@ pub(super) fn plan() -> KubePlan {
         items: vec![],
         unmanaged: vec![],
         orphans: vec![],
+        claims: vec![],
         namespaces: vec!["media".into()],
         workloads: vec![object("Deployment", "media")],
     }
@@ -162,6 +163,7 @@ pub(super) fn cluster(h: &FakeHelper, plan: KubePlan, privileged: bool) -> Roles
         digest: digest(),
         namespaces: vec!["media".into()],
         objects: vec![object("Deployment", "media")],
+        claims: vec![],
         kept: vec![],
         unmanaged: vec![],
     });
@@ -463,7 +465,11 @@ async fn compose_up_beside_k3s() {
             ..compose_row("web", "web")
         }])
     });
-    let up = || json!({"service": "web", "operation": "start", "reason": "go"});
+    let verb = |op: &str| json!({"service": "web", "operation": op, "reason": "go"});
+    let up = || verb("start");
+    // A restart starts a stopped container too.
+    let Json(out) = principal::scope(owner(), server.homelab_compose(args(verb("restart")))).await;
+    assert!(asked(&out.0), "{}", out.0);
     let Json(out) = principal::scope(owner(), server.homelab_compose(args(up()))).await;
     assert!(asked(&out.0), "{}", out.0);
     let me = grant_with(json!({"allow": [{"ops": ["compose.start"],
@@ -471,4 +477,104 @@ async fn compose_up_beside_k3s() {
     let Json(out) = principal::scope(me, server.homelab_compose(args(up()))).await;
     assert_eq!(out.0["data"]["rule"], "runs_on_k3s", "{}", out.0);
     assert!(h.calls_of(Method::ComposeRun).is_empty());
+}
+
+/// k3s does not start what compose runs already: the owner is asked, a grant
+/// is refused. Docker that cannot be asked is said, and stops nothing.
+#[tokio::test]
+async fn k3s_beside_compose() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| Ok(vec![compose_row("web", "web")]));
+    macro_rules! call {
+        ($who:expr, $tool:ident, $a:expr) => {{
+            let Json(out) = principal::scope($who, server.$tool(args($a))).await;
+            out.0
+        }};
+    }
+    let start = json!({"workload": "media/web", "action": "start", "wait_seconds": 0});
+    let job = json!({"workload": "media/web", "argv": ["id"]});
+    for grant in [false, true] {
+        let who = || {
+            if grant {
+                of_namespace("media")
+            } else {
+                owner()
+            }
+        };
+        for out in [
+            call!(who(), homelab_k3s_apply, apply()),
+            call!(who(), homelab_k3s_scale, start.clone()),
+            call!(who(), homelab_k3s_job_start, job.clone()),
+        ] {
+            if grant {
+                assert_eq!(out["data"]["rule"], "runs_in_compose", "{out}");
+            } else {
+                assert!(asked(&out), "{out}");
+            }
+        }
+    }
+    for m in [Method::KubeApply, Method::KubeScale, Method::KubeJobStart] {
+        assert!(h.calls_of(m).is_empty());
+    }
+    let stop = json!({"workload": "media/web", "action": "stop", "wait_seconds": 0});
+    let out = call!(owner(), homelab_k3s_scale, stop);
+    assert_eq!(out["action"], "stop", "{out}");
+    h.on::<DockerPs, _>(|_| Err(HelperError::new(ErrorKind::Internal, "docker broke")));
+    let out = call!(owner(), homelab_k3s_apply, apply());
+    assert!(
+        out["compose_note"]
+            .as_str()
+            .unwrap()
+            .contains("docker broke"),
+        "{out}"
+    );
+    h.on::<DockerPs, _>(|_| {
+        Err(HelperError::new(ErrorKind::Unavailable, "no docker").with("feature", "docker"))
+    });
+    let out = call!(owner(), homelab_k3s_apply, apply());
+    assert!(
+        out["compose_note"].is_null() && out["changelog"].is_object(),
+        "{out}"
+    );
+}
+
+/// Claims that go with a StatefulSet's pods are the owner's to lose.
+#[tokio::test]
+async fn a_stop_that_deletes_claims_is_asked_about() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<KubeScale, _>(|p| {
+        assert!(!p.delete_claims);
+        Err(HelperError::new(ErrorKind::Conflict, "claims go")
+            .with("reason", "deletes_claims")
+            .with("claims", json!([object("PersistentVolumeClaim", "media")])))
+    });
+    let a = json!({"workload": "media/web", "action": "stop", "wait_seconds": 0});
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_scale(args(a))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    let mut p = plan();
+    p.claims = vec![object("PersistentVolumeClaim", "media")];
+    cluster(&h, p, false);
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_apply(args(apply()))).await;
+    assert!(asked(&out.0), "{}", out.0);
+    assert!(h.calls_of(Method::KubeApply).is_empty());
+}
+
+/// A grant that covers a project and a namespace reads its containers while
+/// k3s is down, and is told that k3s was not asked.
+#[tokio::test]
+async fn docker_reads_do_not_need_k3s() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    h.on::<DockerPs, _>(|_| Ok(vec![compose_row("db", "db")]));
+    h.on::<KubeList, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "k3s is down")));
+    let rule = |target: Value| json!({"ops": ["container.inspect"], "target": target});
+    let me = grant_with(json!({"allow": [
+        rule(json!({"type": "project", "node": "box4", "project": "db"})),
+        rule(json!({"type": "namespace", "node": "box4", "namespace": "media"}))]}));
+    let a = json!({"service": "db"});
+    let Json(out) = principal::scope(me, server.homelab_inspect(args(a))).await;
+    // This node has no such op: the read got as far as Docker.
+    assert_eq!(out.0["op"], "docker.container_detail", "{}", out.0);
 }

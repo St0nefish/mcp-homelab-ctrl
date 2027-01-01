@@ -894,6 +894,29 @@ async fn a_preflight_names_who_mounts_the_path() {
         path_users_lines(&body),
         ["k3s Deployment media/off mounts /srv/data/media"]
     );
+    // Of a dataset, its mountpoint; what cannot be listed is said.
+    use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsList};
+    let of_dataset = async || {
+        let (ds, mut body) = (
+            serde_json::from_value::<Dataset>(json!("tank/data")),
+            json!({}),
+        );
+        note_dataset_users(&h, &inv, &cfg, &ADMIN, "box4", &ds.unwrap(), &mut body).await;
+        body
+    };
+    h.on::<ZfsList, _>(|p| {
+        let row = json!({"name": p.root, "mountpoint": "/srv/data"});
+        Ok(serde_json::from_value(json!({"rows": [row], "hidden": 0})).unwrap())
+    });
+    assert_eq!(of_dataset().await, body);
+    h.on::<ZfsList, _>(|_| Err(HelperError::new(ErrorKind::Internal, "zfs died")));
+    let unread = of_dataset().await;
+    assert!(
+        unread["kubernetes_note"]
+            .as_str()
+            .unwrap()
+            .contains("zfs died")
+    );
     assert_eq!(note(&inv, "/srv/other").await, json!({}));
     assert_eq!(note(&inventory(false), "/srv/data").await, json!({}));
     h.on::<KubeList, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "k3s is down")));

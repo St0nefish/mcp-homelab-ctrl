@@ -3,9 +3,10 @@
 //!
 //! The copy is what makes the render safe. It is taken without following a
 //! symlink, so nothing outside the directory is read, and it cannot change
-//! between the check and the run. kustomize can fetch over the network; a
+//! between the check and the run. kustomize can fetch over the network: a
 //! kustomization that names something remote, or that uses a feature that
-//! runs a program, is refused before kustomize starts ([`check`]).
+//! runs a program, is refused before kustomize starts ([`check`]), and
+//! kustomize runs without a network.
 
 use std::os::fd::{AsFd, BorrowedFd};
 
@@ -32,7 +33,7 @@ fn refused(reason: &'static str, message: impl Into<String>) -> HelperError {
 
 /// What a copy has taken so far, and the kustomizations in it.
 #[derive(Default)]
-struct Copy {
+pub struct Copy {
     files: usize,
     bytes: u64,
     /// Each kustomization: its directory in the copy (empty at the top) and
@@ -42,29 +43,55 @@ struct Copy {
     paths: std::collections::BTreeSet<String>,
 }
 
-/// Copy the directory `from` into `to`, regular files and directories only,
-/// and check each kustomization in it ([`check`]).
+/// Copy the directory `from` into `to`, regular files and directories only.
+/// It is to be [`check`](Copy::check)ed before it is rendered.
 ///
 /// # Errors
 ///
-/// `conflict` with reason `symlink`, `not_a_file`, `no_kustomization`,
-/// `remote` or `unsupported`; `limit_exceeded`; the syscalls'.
-pub fn copy(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> Result<(), HelperError> {
+/// `conflict` with reason `symlink` or `not_a_file`; `limit_exceeded`; the
+/// syscalls'.
+pub fn copy(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> Result<Copy, HelperError> {
     let mut c = Copy::default();
     c.dir(from, to, "", 0)?;
-    if !c.kustomizations.iter().any(|(dir, _)| dir.is_empty()) {
-        return Err(refused(
-            "no_kustomization",
-            "the directory holds no kustomization.yaml",
-        ));
-    }
-    for (dir, text) in &c.kustomizations {
-        check(text, dir, &c.paths)?;
-    }
-    Ok(())
+    Ok(c)
+}
+
+/// The namespace a kustomization puts every object in, when it names one.
+pub fn namespace(kustomization: &str) -> Option<String> {
+    let v: Value = yaml::from_str(kustomization, Profile::Document).ok()?;
+    let ns = v.get("namespace")?.as_str()?;
+    (!ns.is_empty()).then(|| ns.to_string())
 }
 
 impl Copy {
+    /// [`namespace`] of the application's own kustomization, which wins over
+    /// those of the directories it takes in.
+    pub fn namespace(&self) -> Option<String> {
+        let mut own = self.kustomizations.iter().filter(|(d, _)| d.is_empty());
+        match (own.next(), own.next()) {
+            (Some((_, text)), None) => namespace(text),
+            _ => None,
+        }
+    }
+
+    /// Whether every kustomization of it stays in it ([`check`]).
+    ///
+    /// # Errors
+    ///
+    /// `conflict` with reason `no_kustomization`, `remote` or `unsupported`.
+    pub fn check(&self) -> Result<(), HelperError> {
+        if !self.kustomizations.iter().any(|(dir, _)| dir.is_empty()) {
+            return Err(refused(
+                "no_kustomization",
+                "the directory holds no kustomization.yaml",
+            ));
+        }
+        for (dir, text) in &self.kustomizations {
+            check(text, dir, &self.paths)?;
+        }
+        Ok(())
+    }
+
     fn dir(
         &mut self,
         from: BorrowedFd<'_>,
@@ -183,8 +210,9 @@ const CONTENT: &[&str] = &[
 /// Refuse a kustomization (of the directory `dir` of the copy) that would
 /// make kustomize reach out of the copy: a field outside [`FIELDS`], a URL
 /// anywhere a path may stand, or a resource, component or base that is not in
-/// `paths`. The last matters most: kustomize takes a resource it does not
-/// find (`github.com/o/r`, `git@host:r`) for a repository to clone.
+/// `paths` or reads as a repository ([`repository_like`]). kustomize takes a
+/// resource that is no file (`github.com/o/r`, `git@host:r`) for a repository
+/// to clone, even when a directory of that name is there.
 ///
 /// # Errors
 ///
@@ -221,7 +249,9 @@ fn check(
     for k in ["resources", "components", "bases"] {
         for r in v.get(k).and_then(Value::as_array).into_iter().flatten() {
             let r = r.as_str().unwrap_or_default();
-            if !beneath(dir, r).is_some_and(|p| p.is_empty() || paths.contains(&p)) {
+            if repository_like(r)
+                || !beneath(dir, r).is_some_and(|p| p.is_empty() || paths.contains(&p))
+            {
                 return Err(refused(
                     "remote",
                     format!("{at} names the resource {r:?}, which is not in the application"),
@@ -230,6 +260,16 @@ fn check(
         }
     }
     Ok(())
+}
+
+/// Whether kustomize could take the path for a repository: a host (a first
+/// component with a dot in it, and more after it), a user, a port or a scheme.
+/// `./x.y/z` says it is a path.
+fn repository_like(path: &str) -> bool {
+    path.contains(['@', ':', '?'])
+        || path
+            .split_once('/')
+            .is_some_and(|(first, _)| !matches!(first, "" | "." | "..") && first.contains('.'))
 }
 
 /// The first string beneath the field `key` that holds a URL.
@@ -305,9 +345,18 @@ mod tests {
     use super::*;
 
     fn reason(text: &str) -> String {
-        let paths = ["a.yaml", "base", "base/b.yaml", "patch.yaml"]
-            .map(str::to_string)
-            .into();
+        let paths = [
+            "a.yaml",
+            "base",
+            "base/b.yaml",
+            "patch.yaml",
+            "github.com/o/r",
+            "git::x/y",
+            "git@example.org:o/r",
+            "x.y/z",
+        ]
+        .map(str::to_string)
+        .into();
         match check(text, "", &paths) {
             Ok(()) => "ok".to_string(),
             Err(e) => e.data["reason"].as_str().unwrap().to_string(),
@@ -317,7 +366,7 @@ mod tests {
     #[test]
     fn a_kustomization_reads_only_what_is_in_the_copy() {
         for ok in [
-            "resources: [a.yaml, ./base, base/b.yaml]",
+            "resources: [a.yaml, ./base, base/b.yaml, ./x.y/z]",
             "namespace: media\nconfigMapGenerator:\n- {name: c, files: [x=conf/x], \
              literals: ['URL=https://example.org/']}",
             "images: [{name: a, newName: registry.example.org/a}]",
@@ -332,6 +381,8 @@ mod tests {
             "resources: ['HTTPS://example.org/a.yaml']",
             "resources: [github.com/o/r]",
             "resources: ['git@example.org:o/r']",
+            "components: [github.com/o/r]",
+            "resources: ['git::x/y', a.yaml]",
             "components: [../other]",
             "bases: [/etc]",
             "resources: [missing.yaml]",

@@ -42,6 +42,7 @@ case "$4 $5" in
 --cache-dir=*" get") cat > /dev/null; cat "$T/live.json"; exit ;;
 --cache-dir=*" apply")
     case "$*" in
+    *hlctrl-look*) cat > /dev/null; cat "$T/secrets.json" 2>/dev/null || printf '{"items":[]}' ;;
     *--dry-run=server*) cat ;;
     *) [ -e "$T/apply-fails" ] && { echo 'error: it broke: hunter22' >&2; exit 1; }
        cat > "$T/applied.json"; cat "$T/applied.json" ;;
@@ -52,7 +53,10 @@ esac
 case "$7" in
 */jobs\?*) cat "$T/jobs.json" ;;
 */deployments/arm) cat "$T/deployment.json" ;;
-*/services/old) printf '{"metadata":{"uid":"s1"}}' ;;
+*/services/old) cat "$T/old.json" 2>/dev/null || printf '{"metadata":{"uid":"s1","managedFields":[{"manager":"hlctrl","operation":"Apply"}]}}' ;;
+*/persistentvolumeclaims/data) printf '{"metadata":{"uid":"c1","managedFields":[{"manager":"hlctrl","operation":"Apply"}]}}' ;;
+*/statefulsets/db) cat "$T/statefulset.json" ;;
+*/cronjobs\?*|/apis/rbac*) printf '{"items":[]}' ;;
 */jobs/arm-job-1) cat "$T/job.json" ;;
 */log\?*) cat "$T/log.out" ;;
 /api/v1/pods\?*) cat "$T/pods.json" ;;
@@ -257,7 +261,7 @@ fn a_listing_holds_workloads_and_pods() {
     assert_eq!(r["truncated"], true);
     // Every run is a plain GET with the helper's own credential.
     let argv = fx.argv();
-    assert_eq!(argv.lines().count(), 4, "{argv}");
+    assert_eq!(argv.lines().count(), 6, "{argv}");
     for l in argv.lines() {
         assert!(l.starts_with("kubectl --kubeconfig /proc/self/fd/"), "{l}");
         assert!(l.contains(" --request-timeout=0 get --raw /api"), "{l}");
@@ -550,6 +554,10 @@ fn a_diff_says_what_changes_and_an_apply_does_what_was_decided() {
         &[deployment(plain("arm:2")), map, secret, role],
         &[deployment(plain("arm:1")), old],
     );
+    let held = json!({"kind": "Secret", "metadata": {"name": "s", "namespace": "arm",
+        "managedFields": [{"manager": "kubectl", "operation": "Update"}]},
+        "data": {"k": "b2xk"}});
+    fx.put("secrets.json", &held.to_string());
     let (admin, t) = (json!(ADMIN), tenant());
     let d = fx.kube("kube.diff", &admin, arm(json!({})));
     let plan = &d["result"];
@@ -559,7 +567,8 @@ fn a_diff_says_what_changes_and_an_apply_does_what_was_decided() {
             {"kind": "ConfigMap", "namespace": "arm", "name": "c", "action": "update",
              "fields": [{"path": "data.k", "before": "\"old\"",
                          "after": "\"has <redacted> in it\""}]},
-            {"kind": "Secret", "namespace": "arm", "name": "s", "action": "write"},
+            {"kind": "Secret", "namespace": "arm", "name": "s", "action": "update",
+             "fields": [{"path": "data.k"}]},
             {"kind": "Deployment", "namespace": "arm", "name": "arm", "action": "update",
              "fields": [{"path": "spec.template.spec.containers[arm].image",
                          "before": "\"arm:1\"", "after": "\"arm:2\""}]},
@@ -571,7 +580,9 @@ fn a_diff_says_what_changes_and_an_apply_does_what_was_decided() {
         json!([{"kind": "ClusterRole", "name": "all"}])
     );
     assert_eq!(plan["items"], json!([]));
-    assert!(!d.to_string().contains("aHVudGVyMjI"), "{d}");
+    for value in ["aHVudGVyMjI", "b2xk"] {
+        assert!(!d.to_string().contains(value), "{d}");
+    }
     assert_eq!(fx.applied(), None);
 
     // What was decided on is what is applied, or nothing is.
@@ -588,9 +599,12 @@ fn a_diff_says_what_changes_and_an_apply_does_what_was_decided() {
         fx.applied().unwrap()["items"][0]["spec"]["template"]["spec"],
         plain("arm:3")
     );
-    // Secrets are written and never asked for.
+    // A Secret is looked at by a write that is never carried out.
     let argv = fx.argv();
     assert!(!argv.contains("secrets"), "{argv}");
+    for l in argv.lines().filter(|l| l.contains("hlctrl-look")) {
+        assert!(l.contains("--dry-run=server"), "{l}");
+    }
     assert!(argv.contains("--server-side --field-manager=hlctrl --force-conflicts"));
 }
 
@@ -641,7 +655,20 @@ fn a_tenants_application_lies_in_its_namespaces() {
         let r = fx.kube(m, &tenant(), arm(json!({})));
         assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{m}: {r}");
     }
+    // What is wrong with another's files is not for a tenant to hear, nor
+    // whether there are any; of its own it is told.
+    let broken = "resources: [render.yaml]\ngenerators: [x]\n";
+    for (more, want) in [("", "denied"), ("namespace: arm\n", "conflict")] {
+        fx.put(
+            "manifests/arm/kustomization.yaml",
+            &format!("{broken}{more}"),
+        );
+        let r = fx.kube("kube.diff", &tenant(), arm(json!({})));
+        assert_eq!(kind(&r), want, "{r}");
+    }
     let r = fx.kube("kube.diff", &tenant(), json!({"app": "gone"}));
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    let r = fx.kube("kube.diff", &json!(ADMIN), json!({"app": "gone"}));
     assert_eq!(kind(&r), "not_found", "{r}");
     let r = fx.kube("kube.diff", &tenant(), json!({"app": "../arm"}));
     assert_eq!(kind(&r), "schema", "{r}");
@@ -687,6 +714,127 @@ fn what_left_the_manifests_is_deleted_when_asked() {
     let d = fx.kube("kube.diff", &admin, arm(json!({})));
     assert_eq!(d["result"]["orphans"][0]["name"], "data", "{d}");
     assert_eq!(d["result"]["orphans"].as_array().unwrap().len(), 1);
+}
+
+/// A failed apply records what it was about to make: an object of that name
+/// that the helper never applied is another's.
+#[test]
+fn what_the_helper_never_applied_is_no_orphan() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.app(&[service("old")], &[]);
+    fx.put("apply-fails", "");
+    fx.kube("kube.apply", &json!(ADMIN), arm(json!({})));
+    fx.put(
+        "old.json",
+        r#"{"metadata":{"uid":"s1","managedFields":[{"manager":"kubectl","operation":"Update"}]}}"#,
+    );
+    fx.app(&[deployment(plain("arm"))], &[]);
+    let d = fx.kube("kube.diff", &json!(ADMIN), arm(json!({"prune": true})));
+    assert!(d["result"]["orphans"].is_null(), "{d}");
+}
+
+/// Whoever writes what a privileged pod reads runs as that pod.
+#[test]
+fn a_tenant_leaves_alone_what_a_privileged_pod_reads() {
+    let Some(fx) = Fx::new(true) else { return };
+    let map = |v: &str| {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "run", "namespace": "arm"}, "data": {"k": v}})
+    };
+    let reader = |spec: Value| {
+        let mut p = pod();
+        p["spec"] = json!({"volumes": [{"name": "c", "configMap": {"name": "run"}}]});
+        p["spec"]
+            .as_object_mut()
+            .unwrap()
+            .extend(spec.as_object().unwrap().clone());
+        fx.put("pods.json", &json!({"items": [p]}).to_string());
+    };
+    fx.put("deployments.json", r#"{"items":[]}"#);
+    fx.app(&[map("new")], &[map("old")]);
+    reader(json!({"hostPID": true}));
+    let r = fx.kube("kube.apply", &tenant(), arm(json!({})));
+    assert_eq!(r["error"]["data"]["rule"], "kube:read_by_privileged", "{r}");
+    assert_eq!(fx.applied(), None);
+    fx.app(&[map("old")], &[map("old")]);
+    let r = fx.kube("kube.apply", &tenant(), arm(json!({})));
+    assert!(r.get("result").is_some(), "unchanged: {r}");
+    fx.app(&[map("new")], &[map("old")]);
+    let r = fx.kube("kube.apply", &json!(ADMIN), arm(json!({})));
+    assert!(r.get("result").is_some(), "{r}");
+    reader(json!({}));
+    let r = fx.kube("kube.apply", &tenant(), arm(json!({})));
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+/// Claims that a StatefulSet deletes with its pods are said first, and are
+/// not a tenant's to lose.
+#[test]
+fn claims_are_not_lost_unsaid() {
+    let Some(fx) = Fx::new(true) else { return };
+    let set = json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+        "metadata": {"name": "db", "namespace": "arm", "uid": "d1"},
+        "spec": {"replicas": 2, "template": {"spec": plain("db")},
+            "persistentVolumeClaimRetentionPolicy":
+                {"whenDeleted": "Delete", "whenScaled": "Delete"},
+            "volumeClaimTemplates": [{"metadata": {"name": "data"}}]}});
+    fx.put("statefulset.json", &set.to_string());
+    let p = |more: Value| {
+        let mut p = json!({"namespace": "arm", "kind": "StatefulSet", "name": "db", "uid": "d1",
+                           "action": "stop"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        p
+    };
+    let admin = json!(ADMIN);
+    let r = fx.kube("kube.scale", &admin, p(json!({})));
+    assert_eq!(r["error"]["data"]["reason"], "deletes_claims", "{r}");
+    assert_eq!(r["error"]["data"]["claims"][1]["name"], "data-db-1");
+    let yes = json!({"delete_claims": true});
+    let r = fx.kube("kube.scale", &tenant(), p(yes.clone()));
+    assert_eq!(r["error"]["data"]["rule"], "kube:claim_deletion", "{r}");
+    assert!(!fx.root.join("replace.json").exists());
+    let r = fx.kube("kube.scale", &admin, p(json!({"action": "restart"})));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.kube("kube.scale", &admin, p(yes));
+    assert_eq!(r["result"]["replicas"], 0, "{r}");
+
+    fx.app(&[set], &[]);
+    let r = fx.kube("kube.remove", &admin, arm(json!({"dry_run": true})));
+    assert_eq!(r["result"]["claims"][0]["name"], "data-db-0", "{r}");
+    let r = fx.kube("kube.remove", &tenant(), arm(json!({"dry_run": true})));
+    assert_eq!(r["error"]["data"]["rule"], "kube:claim_deletion", "{r}");
+}
+
+/// A link somebody else can change is not followed for a new pod.
+#[test]
+fn a_mount_through_a_strangers_link_is_refused() {
+    let Some(fx) = Fx::new(true) else { return };
+    let link = fx.root.join("apps/link");
+    std::os::unix::fs::symlink("/etc", &link).unwrap();
+    let mut spec = plain("arm");
+    spec["volumes"] = json!([{"name": "v", "hostPath": {"path": link.display().to_string()}}]);
+    let d = deployment(spec);
+    fx.put("deployment.json", &d.to_string());
+    fx.app(std::slice::from_ref(&d), std::slice::from_ref(&d));
+    fx.put("jobs.json", r#"{"items":[]}"#);
+    let at = json!({"namespace": "arm", "kind": "Deployment", "name": "arm", "uid": "d1"});
+    let with = |k: &str, v: Value| {
+        let mut p = at.clone();
+        p[k] = v;
+        p
+    };
+    let admin = json!(ADMIN);
+    for r in [
+        fx.kube("kube.apply", &admin, arm(json!({}))),
+        fx.kube("kube.scale", &admin, with("action", json!("restart"))),
+        fx.kube("kube.job_start", &admin, with("argv", json!(["id"]))),
+    ] {
+        assert_eq!(r["error"]["data"]["rule"], "floor:host_path_link", "{r}");
+    }
+    let r = fx.kube("kube.scale", &admin, with("action", json!("stop")));
+    assert!(r.get("result").is_some(), "{r}");
 }
 
 #[test]

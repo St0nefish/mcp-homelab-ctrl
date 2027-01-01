@@ -348,6 +348,9 @@ pub enum Reason {
         project: String,
         workloads: Vec<String>,
     },
+    /// `runs_in_compose`: the call starts in k3s on `node` what compose
+    /// already runs, as `projects`.
+    RunsInCompose { node: String, projects: Vec<String> },
 }
 
 impl Reason {
@@ -368,6 +371,7 @@ impl Reason {
             Reason::BaselineChange { .. } => "baseline_change",
             Reason::K3sDelete { .. } => "k3s_delete",
             Reason::RunsOnK3s { .. } => "runs_on_k3s",
+            Reason::RunsInCompose { .. } => "runs_in_compose",
         }
     }
 
@@ -415,6 +419,9 @@ impl Reason {
                 workloads,
             } => json!({"kind": self.kind(), "node": node, "project": project,
                         "workloads": workloads}),
+            Reason::RunsInCompose { node, projects } => {
+                json!({"kind": self.kind(), "node": node, "projects": projects})
+            }
         }
     }
 }

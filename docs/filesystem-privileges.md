@@ -366,12 +366,14 @@ NixOS.
 - **k3s.** The `kube.*` ops are off until the node's policy has `kubernetes: {manifests: <absolute
   directory>}`. The helper then needs the `k3s` binary, the API on the node, and its own
   kubeconfig `/root/.config/hlctrl/k3s-read.kubeconfig` (root-owned, mode 0600, or a symlink to
-  such a file): a service account that may get and list pods, pod logs, events, workloads and pod
-  metrics, and nothing else (`packaging/k3s/hlctrl-read.yaml`). The ops that change something
+  such a file): a service account that may get and list pods, pod logs, events, workloads, jobs,
+  role bindings and pod metrics, and nothing else (`packaging/k3s/hlctrl-read.yaml`). The ops that change something
   (`kube.diff`, `.apply`, `.remove`, `.scale`, `.exec`, `.job_start`, `.job_remove`) use a second one,
   `k3s-deploy.kubeconfig`: the account `hlctrl-deploy`, which may act only in the namespaces that
-  `packaging/k3s/allow-namespace.sh` bound it in, reads no Secret and makes no role, binding or
-  namespace. Without it those ops are `unavailable` and the reads go on. They also write
+  `packaging/k3s/allow-namespace.sh` bound it in and makes no role, binding or
+  namespace. It may not `get` a Secret, yet the answer to a write shows one, so count the Secrets
+  of those namespaces as known to it. kustomize runs in a network namespace of its own, which
+  takes `CAP_SYS_ADMIN`. Without it those ops are `unavailable` and the reads go on. They also write
   `/var/lib/hlctrl-priv/kube/`, the record of what each application's applies made. Each token lasts two hours:
   `hlctrl-k3s-kubeconfig.timer` mints the next one as root, with k3s's own credential. The helper is never given, and never
   uses, k3s's cluster-admin kubeconfig. As root it reads the `secrets/` directories beneath

@@ -3,9 +3,10 @@
 # is the ClusterRole below, and only in a namespace that a RoleBinding of its own gives it:
 # packaging/k3s/allow-namespace.sh writes that one.
 #
-# It makes no namespace, role, binding, custom resource or cluster-wide object, and it cannot
-# read a Secret, only replace one. Whoever may run pods in a namespace can use its Secrets and
-# service accounts, so bind it only where the controller is to deploy.
+# It makes no namespace, role, binding, custom resource or cluster-wide object. It may not get a
+# Secret, but the API answers a write with the object, and whoever may run pods in a namespace can
+# use its Secrets and service accounts: count both as the controller's, and bind it only where it
+# is to deploy.
 #
 # Apply it once per k3s node, for the tools that change k3s; reading needs hlctrl-read.yaml
 # alone. hlctrl-k3s-kubeconfig.timer mints its token too.

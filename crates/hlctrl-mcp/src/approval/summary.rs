@@ -561,6 +561,7 @@ fn reason_short(r: &Reason) -> String {
         Reason::BaselineChange { .. } => "changes what tenants may run".to_string(),
         Reason::K3sDelete { objects, .. } => format!("deletes {} k3s object(s)", objects.len()),
         Reason::RunsOnK3s { .. } => "k3s already runs it".to_string(),
+        Reason::RunsInCompose { .. } => "compose already runs it".to_string(),
     }
 }
 
@@ -587,6 +588,15 @@ fn reason_long(r: &Reason) -> String {
             objects
                 .iter()
                 .map(|o| shown_str(o, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Reason::RunsInCompose { node, projects } => format!(
+            "compose on {} already runs {}; k3s runs it twice",
+            shown_str(node, false),
+            projects
+                .iter()
+                .map(|p| shown_str(p, false))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

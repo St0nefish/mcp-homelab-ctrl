@@ -294,7 +294,14 @@ impl<'a> Cluster<'a> {
     /// # Errors
     ///
     /// The helper's: `conflict` when the workload changed or was replaced.
-    pub async fn scale(&self, w: &Workload, action: ScaleAction) -> Result<KubeScaled> {
+    /// `conflict` (`deletes_claims`) when claims go with the pods and not
+    /// `delete_claims`; see [`claims_of`].
+    pub async fn scale(
+        &self,
+        w: &Workload,
+        action: ScaleAction,
+        delete_claims: bool,
+    ) -> Result<KubeScaled> {
         self.client(&w.node)?
             .call::<KubeScale>(&KubeScaleParams {
                 role: role_on(self.scope, &w.node)?,
@@ -304,6 +311,7 @@ impl<'a> Cluster<'a> {
                 name: WorkloadName::parse(&w.workload.name).map_err(bad_name)?,
                 uid: w.workload.uid.clone(),
                 action,
+                delete_claims,
             })
             .await
     }
@@ -483,6 +491,57 @@ impl<'a> Cluster<'a> {
         }
     }
 
+    /// The compose projects on `node` that run under one of `names`: what a
+    /// workload of that name would run beside. A node without docker has none.
+    ///
+    /// # Errors
+    ///
+    /// Docker's, when it could not be asked.
+    pub async fn compose_running(
+        &self,
+        node: &str,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>> {
+        use crate::discovery::{NameMatch, which_with};
+        let mut out = Vec::new();
+        for name in names {
+            let found = which_with(
+                self.runner,
+                self.inv,
+                self.cfg,
+                name,
+                Some(node),
+                NameMatch::Exact,
+            )
+            .await;
+            let found = match found {
+                Ok(f) => f,
+                Err(HlError::NotFound { .. } | HlError::InvalidInput { .. }) => continue,
+                Err(HlError::Helper { error, .. })
+                    if error.data_str("feature") == Some("docker") =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(s) = found.skipped.first() {
+                return Err(HlError::Unreachable {
+                    node: s.node.clone(),
+                    message: s.error.clone(),
+                    outcome_unknown: false,
+                });
+            }
+            if found
+                .matches
+                .iter()
+                .any(|m| m.project == *name && m.state == "running")
+            {
+                out.push(name.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// What of k3s on `node` a compose project named `project` would run
     /// beside: the workloads with pods that are of its name, or in a
     /// namespace of its name, as `<Kind> <namespace>/<name>`.
@@ -501,6 +560,18 @@ impl<'a> Cluster<'a> {
             .map(|m| format!("{} {}", m.workload.kind, m.workload.qualified()))
             .collect())
     }
+}
+
+/// What a plan or a removal deletes of the workloads' data: [`KubePlan::claims`]
+/// of a scale that was refused for it (`conflict`, `deletes_claims`).
+pub fn claims_of(e: &HlError) -> Option<Vec<ObjectRef>> {
+    let HlError::Helper { error, .. } = e else {
+        return None;
+    };
+    if error.data_str("reason") != Some("deletes_claims") {
+        return None;
+    }
+    serde_json::from_value(error.data.get("claims")?.clone()).ok()
 }
 
 /// Whether a workload is as its template says. One scaled to zero has its pods
@@ -686,6 +757,36 @@ pub fn action_word(action: ScaleAction) -> String {
         ScaleAction::Start => "start".to_string(),
         ScaleAction::To(n) => format!("scale to {n}"),
     }
+}
+
+/// The names a compose project would have that is what `app` is, with the
+/// workloads an apply starts: none when it starts none.
+pub fn compose_names(app: &KubeApp, plan: &KubePlan) -> std::collections::BTreeSet<String> {
+    let mut out: std::collections::BTreeSet<String> =
+        plan.workloads.iter().map(|o| o.name.clone()).collect();
+    if !out.is_empty() {
+        out.insert(app.as_str().to_string());
+    }
+    out
+}
+
+/// Whether the action starts pods where there may be none.
+pub fn starts(action: ScaleAction) -> bool {
+    matches!(action, ScaleAction::Start | ScaleAction::To(1..))
+}
+
+/// The refusal to start in k3s what compose runs already.
+pub fn runs_in_compose(node: &str, projects: &[String]) -> HlError {
+    let what = projects.join(", ");
+    let mut e = HlError::denied_by(
+        "runs_in_compose",
+        format!("compose on {node} already runs {what}: k3s would run it twice"),
+    );
+    if let HlError::Denied { data, .. } = &mut e {
+        data.insert("target".into(), json!(what));
+        data.insert("node".into(), json!(node));
+    }
+    e
 }
 
 /// The refusal of a compose start of what k3s runs already.

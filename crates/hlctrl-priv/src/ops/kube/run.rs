@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{KubeEnv, in_scope, require_namespace, scrub_for};
+use super::{KubeEnv, apply, bound, in_scope, require_namespace, scrub_for};
 use crate::compose::hostfs::RealHostFs;
 use crate::docker::argv_err;
 use crate::exec::RunOptions;
@@ -119,12 +119,27 @@ fn scale(api: &Api<'_>, p: &KubeScaleParams) -> Result<KubeScaled, HelperError> 
         name: p.name.to_string(),
     };
     let (path, v) = fetch(api, &o, &p.uid)?;
+    let now = replicas_of(p.kind, &v);
     let Some((next, replicas)) = scaled(p.kind, &v, p.action, &now_rfc3339())? else {
         return Ok(KubeScaled {
             changed: false,
             replicas: replicas_of(p.kind, &v),
         });
     };
+    // A pod that is made anew mounts what its links lead to by now.
+    if replicas != Some(0) {
+        apply::require_links(&o, &judge::judge(&v, &RealHostFs))?;
+    }
+    let claims = judge::claims_lost(&v, replicas.or(now).map(u64::from));
+    apply::require_claims(&p.role, &claims)?;
+    if !claims.is_empty() && !p.delete_claims {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("{o} deletes the claims of the pods it loses, with their data"),
+        )
+        .with("reason", "deletes_claims")
+        .with("claims", serde_json::to_value(&claims).unwrap_or_default()));
+    }
     api.replace(&path, &next)?;
     Ok(KubeScaled {
         changed: true,
@@ -217,6 +232,7 @@ fn scaled(
 fn require_contained(
     env: &KubeEnv,
     role: &KubeRole,
+    namespace: &str,
     spec: &Value,
     what: &str,
 ) -> Result<(), HelperError> {
@@ -224,7 +240,11 @@ fn require_contained(
         return Ok(());
     };
     let roots = crate::ops::compose::host_roots(&env.rt);
-    if t.exec_privileged || !judge::reaches_out(spec, &RealHostFs, &roots) {
+    if t.exec_privileged {
+        return Ok(());
+    }
+    let bound = bound(&env.open(&env.read)?);
+    if !judge::reaches_out(spec, namespace, &bound, &RealHostFs, &roots) {
         return Ok(());
     }
     Err(denied(
@@ -269,7 +289,7 @@ fn exec(
         )
         .with("target", p.container.as_str()));
     }
-    require_contained(env, &p.role, &v["spec"], &what)?;
+    require_contained(env, &p.role, p.namespace.as_str(), &v["spec"], &what)?;
     let scrub = scrub_for(&env.rt, &p.role, &v)?;
     let mut c = api.kubectl()?.lit("exec");
     if p.stdin {
@@ -325,10 +345,12 @@ fn job_start(env: &KubeEnv, p: &KubeJobStartParams) -> Result<KubeJob, HelperErr
     let id: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
     let container = p.container.as_ref().map(|c| c.as_str());
     let argv: Vec<&str> = p.argv.iter().map(ExecArg::as_str).collect();
+    apply::require_links(&o, &judge::judge(&v, &RealHostFs))?;
     let body = job(&o, &v, container, &argv, &id)?;
     require_contained(
         env,
         &p.role,
+        p.namespace.as_str(),
         &body["spec"]["template"]["spec"],
         &o.to_string(),
     )?;

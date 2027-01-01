@@ -41,6 +41,17 @@ pub struct Record {
     log: ChangelogFlags,
 }
 
+/// What the CLI is told in place of the question the MCP tool asks.
+#[derive(Debug, Clone, Copy, clap::Args)]
+pub struct GoOn {
+    /// Go on although a compose project of the name runs on the node.
+    #[arg(long)]
+    beside_compose: bool,
+    /// Go on although a StatefulSet deletes claims, with their data.
+    #[arg(long)]
+    delete_claims: bool,
+}
+
 #[derive(Debug, clap::Args)]
 pub struct WorkloadArgs {
     /// The workload: `<namespace>/<name>`, exactly.
@@ -72,6 +83,8 @@ pub enum K3sCmd {
     /// Apply an application and wait for its pods.
     Apply {
         app: String,
+        #[command(flatten)]
+        go_on: GoOn,
         #[arg(long)]
         node: Option<String>,
         /// Also delete what an earlier apply made and the manifests no longer
@@ -109,6 +122,8 @@ pub enum K3sCmd {
     Stop {
         #[command(flatten)]
         target: WorkloadArgs,
+        #[command(flatten)]
+        go_on: GoOn,
         #[arg(long)]
         wait_seconds: Option<u32>,
         #[command(flatten)]
@@ -118,6 +133,8 @@ pub enum K3sCmd {
     Start {
         #[command(flatten)]
         target: WorkloadArgs,
+        #[command(flatten)]
+        go_on: GoOn,
         #[arg(long)]
         wait_seconds: Option<u32>,
         #[command(flatten)]
@@ -127,6 +144,8 @@ pub enum K3sCmd {
     Scale {
         #[command(flatten)]
         target: WorkloadArgs,
+        #[command(flatten)]
+        go_on: GoOn,
         /// 0 to 100.
         #[arg(long)]
         replicas: u32,
@@ -157,6 +176,9 @@ pub enum K3sCmd {
     JobStart {
         #[command(flatten)]
         target: WorkloadArgs,
+        /// Go on although a compose project of the name runs on the node.
+        #[arg(long)]
+        beside_compose: bool,
         /// The container to run as; needed only when there are several.
         #[arg(long)]
         container: Option<String>,
@@ -228,6 +250,7 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
         }
         K3sCmd::Apply {
             app,
+            go_on,
             node,
             prune,
             wait_seconds,
@@ -237,6 +260,14 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             let wait = write::wait(wait_seconds)?;
             let node = c.node(node.as_deref())?;
             let plan = c.diff(&node, &app, prune).await?;
+            refuse_claims(go_on, &plan.claims)?;
+            beside_compose(
+                &c,
+                &node,
+                &write::compose_names(&app, &plan),
+                go_on.beside_compose,
+            )
+            .await?;
             let (done, changelog) = record!(
                 record,
                 "apply",
@@ -279,25 +310,42 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             target,
             wait_seconds,
             record,
-        } => scale(&c, env, target, ScaleAction::Restart, wait_seconds, record).await,
+        } => {
+            // It neither starts a stopped workload nor deletes a claim.
+            let go_on = GoOn {
+                beside_compose: false,
+                delete_claims: false,
+            };
+            let action = ScaleAction::Restart;
+            scale(&c, env, target, action, go_on, wait_seconds, record).await
+        }
         K3sCmd::Stop {
             target,
+            go_on,
             wait_seconds,
             record,
-        } => scale(&c, env, target, ScaleAction::Stop, wait_seconds, record).await,
+        } => {
+            let action = ScaleAction::Stop;
+            scale(&c, env, target, action, go_on, wait_seconds, record).await
+        }
         K3sCmd::Start {
             target,
+            go_on,
             wait_seconds,
             record,
-        } => scale(&c, env, target, ScaleAction::Start, wait_seconds, record).await,
+        } => {
+            let action = ScaleAction::Start;
+            scale(&c, env, target, action, go_on, wait_seconds, record).await
+        }
         K3sCmd::Scale {
             target,
+            go_on,
             replicas,
             wait_seconds,
             record,
         } => {
             let to = ScaleAction::To(replicas);
-            scale(&c, env, target, to, wait_seconds, record).await
+            scale(&c, env, target, to, go_on, wait_seconds, record).await
         }
         K3sCmd::Exec {
             pod,
@@ -326,12 +374,15 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
         }
         K3sCmd::JobStart {
             target,
+            beside_compose: go_on,
             container,
             record,
             argv,
         } => {
             let args = write::job_argv(&argv)?;
             let w = resolve(&c, &target).await?;
+            let called = [w.workload.name.clone()].into();
+            beside_compose(&c, &w.node, &called, go_on).await?;
             let (job, changelog) = record!(
                 record,
                 "job",
@@ -364,6 +415,61 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
     }
 }
 
+/// # Errors
+///
+/// [`HlError::InvalidInput`] when claims go and the caller did not say so.
+fn refuse_claims(go_on: GoOn, claims: &[ObjectRef]) -> Result<()> {
+    if go_on.delete_claims || claims.is_empty() {
+        return Ok(());
+    }
+    Err(claims_error(claims))
+}
+
+fn claims_error(claims: &[ObjectRef]) -> HlError {
+    let what: Vec<String> = claims.iter().map(ToString::to_string).collect();
+    HlError::InvalidInput {
+        message: format!(
+            "this deletes {} with their data: pass --delete-claims to go on",
+            what.join(", ")
+        ),
+    }
+}
+
+/// Before k3s starts what is called one of `names`: refuse when compose on
+/// the node runs it, unless the caller said to go on. Docker that cannot be
+/// asked is a warning on stderr.
+///
+/// # Errors
+///
+/// [`HlError::Denied`], rule `runs_in_compose`.
+async fn beside_compose(
+    c: &Cluster<'_>,
+    node: &str,
+    names: &std::collections::BTreeSet<String>,
+    go_on: bool,
+) -> Result<()> {
+    if go_on {
+        return Ok(());
+    }
+    match c.compose_running(node, names).await {
+        Ok(p) if p.is_empty() => Ok(()),
+        Ok(p) => {
+            let mut e = write::runs_in_compose(node, &p);
+            if let HlError::Denied { message, .. } = &mut e {
+                message.push_str(" (--beside-compose goes on)");
+            }
+            Err(e)
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: docker on {node} could not be asked whether compose runs it too: {}",
+                hlctrl_core::display_escape::escape_line(&hlctrl_core::error::error_chain(&e))
+            );
+            Ok(())
+        }
+    }
+}
+
 async fn resolve(c: &Cluster<'_>, t: &WorkloadArgs) -> Result<write::Workload> {
     c.workload(&t.workload, t.kind.map(Into::into), t.node.as_deref())
         .await
@@ -374,11 +480,16 @@ async fn scale(
     env: &Env<'_>,
     target: WorkloadArgs,
     action: ScaleAction,
+    go_on: GoOn,
     wait_seconds: Option<u32>,
     record: Record,
 ) -> Result<Value> {
     let wait = write::wait(wait_seconds)?;
     let w = resolve(c, &target).await?;
+    if write::starts(action) {
+        let called = [w.workload.name.clone()].into();
+        beside_compose(c, &w.node, &called, go_on.beside_compose).await?;
+    }
     let git = GitRepo::new(&env.cfg.state_root);
     let guard = tokio::sync::RwLock::new(());
     let mode = record.log.mode();
@@ -395,7 +506,13 @@ async fn scale(
         node: &w.node,
         subject: &subject,
     };
-    let (done, changelog) = rec.run(change, c.scale(&w, action)).await?;
+    let (done, changelog) = rec
+        .run(change, c.scale(&w, action, go_on.delete_claims))
+        .await
+        .map_err(|e| match write::claims_of(&e) {
+            Some(c) => claims_error(&c),
+            None => e,
+        })?;
     let mut body = write::scale_body(&w, action, &done, changelog);
     let objects: [ObjectRef; 1] = [w.object()];
     c.outcome(&w.node, &objects, wait).await.attach(&mut body);
@@ -480,6 +597,7 @@ mod tests {
             items: vec![],
             unmanaged: vec![],
             orphans: vec![],
+            claims: vec![],
             namespaces: vec!["media".into()],
             workloads: vec![],
         };
@@ -524,6 +642,7 @@ mod tests {
                 digest: digest(),
                 namespaces: vec!["media".into()],
                 objects: vec![],
+                claims: vec![],
                 kept: vec![],
                 unmanaged: vec![],
             })
@@ -601,6 +720,56 @@ mod tests {
         ));
         run(&h, &["job-remove", "media/web-job-1"]).await.unwrap();
         assert_eq!(h.calls_of(Method::KubeJobRemove).len(), 1);
+    }
+
+    /// What compose runs already is not started in k3s, nor a claim lost,
+    /// unless the flag says so.
+    #[tokio::test]
+    async fn what_the_owner_is_to_say() {
+        use hlctrl_core::priv_client::proto::docker_ops::DockerPs;
+        use hlctrl_core::priv_client::proto::{ErrorKind, HelperError};
+        let h = lab();
+        h.on::<DockerPs, _>(|_| {
+            Ok(vec![
+                serde_json::from_value(json!({"id": "0".repeat(64), "name": "web",
+                    "state": "running", "status": "Up", "image": "web:latest",
+                    "project": "web", "service": "web", "working_dir": "/srv/web",
+                    "config_files": ["/srv/web/compose.yaml"], "ports": []}))
+                .unwrap(),
+            ])
+        });
+        for args in [
+            &["start", "media/web"][..],
+            &["scale", "media/web", "--replicas", "1"],
+            &["job-start", "media/web", "--", "id"],
+        ] {
+            let e = run(&h, args).await.unwrap_err();
+            assert!(e.to_string().contains("--beside-compose"), "{e}");
+        }
+        assert!(h.calls_of(Method::KubeScale).is_empty());
+        run(&h, &["start", "media/web", "--beside-compose"])
+            .await
+            .unwrap();
+        h.on::<KubeScale, _>(|p| {
+            if p.delete_claims {
+                return Ok(KubeScaled {
+                    changed: true,
+                    replicas: Some(0),
+                });
+            }
+            Err(HelperError::new(ErrorKind::Conflict, "claims go")
+                .with("reason", "deletes_claims")
+                .with(
+                    "claims",
+                    json!([{"kind": "PersistentVolumeClaim", "namespace": "media",
+                            "name": "d-web-0"}]),
+                ))
+        });
+        let e = run(&h, &["stop", "media/web"]).await.unwrap_err();
+        assert!(e.to_string().contains("media/d-web-0"), "{e}");
+        run(&h, &["stop", "media/web", "--delete-claims"])
+            .await
+            .unwrap();
     }
 
     /// A project k3s runs is refused, one it does not or a node without k3s

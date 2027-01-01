@@ -144,11 +144,28 @@ impl KubeEnv {
     }
 }
 
+/// Which service accounts have rights in the cluster. When the API does not
+/// say, each is taken to have some.
+fn bound(api: &Api<'_>) -> judge::Bound {
+    let all = [ApiPath::RoleBindings, ApiPath::ClusterRoleBindings]
+        .map(|p| api.get(&p).ok().filter(|v| !parse::items(v).1));
+    match all {
+        [Some(a), Some(b)] => judge::Bound::of(parse::items(&a).0.iter().chain(parse::items(&b).0)),
+        _ => judge::Bound::unknown(),
+    }
+}
+
 fn list(env: &KubeEnv, role: &KubeRole) -> Result<KubeListResult, HelperError> {
     let api = &env.open(&env.read)?;
     let roots = super::compose::host_roots(&env.rt);
-    let reaches =
-        |spec: Option<&Value>| spec.is_some_and(|s| judge::reaches_out(s, &RealHostFs, &roots));
+    let bound = &bound(api);
+    let reaches = |v: &Value, spec: Option<&Value>| {
+        let ns = v
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        spec.is_some_and(|s| judge::reaches_out(s, ns, bound, &RealHostFs, &roots))
+    };
     // Each read starts a kubectl, so they run side by side.
     let (pods, workloads) = std::thread::scope(|s| {
         let workloads =
@@ -169,7 +186,7 @@ fn list(env: &KubeEnv, role: &KubeRole) -> Result<KubeListResult, HelperError> {
         out.truncated |= more;
         for w in items {
             out.workloads.push(WorkloadRow {
-                privileged: reaches(w.pointer("/spec/template/spec")),
+                privileged: reaches(w, w.pointer("/spec/template/spec")),
                 ..parse::workload(kind, w)?
             });
         }
@@ -179,7 +196,7 @@ fn list(env: &KubeEnv, role: &KubeRole) -> Result<KubeListResult, HelperError> {
     out.truncated |= more;
     for p in items {
         out.pods.push(PodRow {
-            privileged: reaches(p.get("spec")),
+            privileged: reaches(p, p.get("spec")),
             ..parse::pod(p)?
         });
     }

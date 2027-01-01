@@ -469,8 +469,8 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_job_status` | `docker.ps` (resolution, then the project's job containers), `docker.container_detail` per job | read |
 | `homelab_job_remove` | `docker.ps` (resolution, then the project's job containers, which is where the container name comes from), `docker.container_remove` kind `job` under the project's lock, `docker.ps` again to read the container back | irreversible (the container's logs and exit status go with it; its volumes stay); approval |
 | `homelab_k3s_diff` | `kube.diff` | read |
-| `homelab_k3s_apply` | `kube.diff` (the plan the approval shows), `kube.apply` with its digest, `kube.list` until the pods settle | recoverable by hand; approval for new items and for pruning |
-| `homelab_k3s_scale` | `kube.list` (resolution), `kube.scale`, `kube.list` | recoverable by hand |
+| `homelab_k3s_apply` | `kube.diff` (the plan the approval shows), `kube.apply` with its digest, `kube.list` until the pods settle | recoverable by hand, but for the claims a StatefulSet deletes; approval for new items, for pruning, for lost claims and beside a running compose project |
+| `homelab_k3s_scale` | `kube.list` (resolution), `kube.scale`, `kube.list` | recoverable by hand; approval for a start beside a running compose project and when a StatefulSet's claims would be deleted |
 | `homelab_k3s_remove` | `kube.remove` as a dry run, then with its digest | irreversible; approval |
 | `homelab_k3s_exec` | `kube.list` (resolution), `kube.exec` | not undoable; output scrubbed |
 | `homelab_k3s_job_start` | `kube.list` (resolution), `kube.job_start` | not undoable; the job is left behind |
@@ -929,7 +929,7 @@ that nothing established yet, read from the helper's dry run (§8.8):
 | `homelab_project_rename` | renames a project's directory or dataset and rewrites references to it |
 | `homelab_service_remove` | irreversible for volumes, child datasets and directory-node paths; removes a service and what only it used (an orphan: its containers, and for the admin the volumes and networks only they used) |
 | `homelab_job_remove` | irreversible: the job container's logs and exit status go with it; its volumes stay |
-| `homelab_k3s_remove` | deletes an application's objects from k3s; its PersistentVolumeClaims and manifests stay |
+| `homelab_k3s_remove` | deletes an application's objects from k3s; its manifests stay, and its PersistentVolumeClaims but for those a StatefulSet's retention policy deletes |
 | `homelab_k3s_job_remove` | irreversible: the job's log and exit status go with its pod |
 
 **Gates.** The server holds no MCP session and serves only the revisions without an

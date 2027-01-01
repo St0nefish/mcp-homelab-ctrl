@@ -203,8 +203,8 @@ pub struct KubeApplyParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct KubePlan {
-    /// Of the rendered objects, the new items and what would be pruned. A
-    /// Secret counts by its name, which kustomize derives from its content.
+    /// Of the rendered objects, what runs in their place, the new items and
+    /// what would be deleted. Keyed, so that it tells nothing of a Secret.
     pub digest: Sha256Hex,
     /// The objects an apply creates or changes. One it leaves alone is not
     /// listed.
@@ -221,6 +221,10 @@ pub struct KubePlan {
     /// What an earlier apply made and the manifests no longer hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphans: Vec<ObjectRef>,
+    /// Claims on storage that go with a StatefulSet, data included, because
+    /// its `persistentVolumeClaimRetentionPolicy` says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<ObjectRef>,
     /// Every namespace the application has objects in.
     pub namespaces: Vec<String>,
     /// The workloads the apply touches, for what becomes of them.
@@ -248,8 +252,6 @@ pub struct ObjectChange {
 pub enum ChangeAction {
     Create,
     Update,
-    /// A Secret: the helper cannot read whether it exists or what it holds.
-    Write,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +298,9 @@ pub struct KubeRemoved {
     pub namespaces: Vec<String>,
     /// What was deleted, or would be.
     pub objects: Vec<ObjectRef>,
+    /// As [`KubePlan::claims`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<ObjectRef>,
     /// Claims on storage: never deleted here, since their data goes with
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -331,6 +336,10 @@ pub struct KubeScaleParams {
     /// `conflict` (`reason` `changed`).
     pub uid: String,
     pub action: ScaleAction,
+    /// Go on although the StatefulSet deletes claims as it shrinks. Without
+    /// it that is `conflict` (`reason` `deletes_claims`, `claims`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_claims: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

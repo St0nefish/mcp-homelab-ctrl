@@ -201,16 +201,58 @@ pkgs.testers.runNixOSTest {
         assert "only-in-the-cluster" not in json.dumps(plan), plan
         assert [u["kind"] for u in plan["unmanaged"]] == ["Namespace"], plan
         assert plan["items"] == [], plan
-        done = cli("k3s apply media --wait-seconds 120")
+        # Docker runs a project of that name: the owner says so, or nothing starts.
+        assert "--beside-compose" in refused("k3s apply media")
+        done = cli("k3s apply media --wait-seconds 120 --beside-compose")
         assert done["settled"], done
         assert "anew from k3s" in cli("logs media/both")["lines"]
         again = cli("k3s diff media")
-        assert [c for c in again["changes"] if c["kind"] != "Secret"] == [], again
+        # A Secret's content is compared too, and never shown.
+        assert again["changes"] == [], again
+        kube("-n media create secret generic plain --from-literal=a=one-value")
+        box4.succeed("cp /srv/k3s/media/app.yaml /tmp/app.yaml")
+        box4.succeed(
+            "printf -- '---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: plain\n"
+            "stringData:\n  a: another-value\n  b: more\n' >> /srv/k3s/media/app.yaml"
+        )
+        plan = cli("k3s diff media")
+        assert [(c["name"], c["action"]) for c in plan["changes"]] == [("plain", "update")], plan
+        assert [f["path"] for f in plan["changes"][0]["fields"]] == ["data.a", "data.b"], plan
+        assert "value" not in json.dumps(plan), plan
+        box4.succeed("cp /tmp/app.yaml /srv/k3s/media/app.yaml")
+
+    with subtest("a render reaches nothing outside the application"):
+        box4.succeed(
+            "mkdir -p /srv/k3s/evil/github.com/o/r;"
+            "printf 'resources: [github.com/o/r]\n' > /srv/k3s/evil/kustomization.yaml;"
+            "printf 'resources: []\n' > /srv/k3s/evil/github.com/o/r/kustomization.yaml"
+        )
+        assert "not in the application" in refused("k3s diff evil")
+
+    with subtest("a link others can change is not mounted"):
+        box4.succeed(
+            "mkdir -m 777 /srv/data/loose; ln -s /etc /srv/data/loose/in;"
+            "sed -i 's,/srv/data/media/in,/srv/data/loose/in,' /srv/k3s/media/app.yaml"
+        )
+        assert "floor:host_path_link" in refused("k3s apply media --beside-compose")
+        box4.succeed("cp /tmp/app.yaml /srv/k3s/media/app.yaml")
+
+    with subtest("claims that go with a StatefulSet's pods are said first"):
+        box4.succeed("k3s kubectl apply -f ${./k3s-node-claims.yaml}")
+        box4.wait_until_succeeds("k3s kubectl -n media get pvc data-db-0")
+        assert "media/data-db-0" in refused("k3s stop media/db")
+        kube("-n media get pvc data-db-0")
+        cli("k3s stop media/db --delete-claims --wait-seconds 0")
+        box4.wait_until_fails("k3s kubectl -n media get pvc data-db-0")
+        kube("-n media delete statefulset db")
 
     with subtest("the floor: no pod mounts it, by the helper or by kubectl"):
         box4.succeed("cp /srv/k3s/media/app.yaml /tmp/good.yaml")
         box4.succeed("sed -i 's,/srv/data/media/in,/var/lib/rancher/k3s,' /srv/k3s/media/app.yaml")
         assert "host_path" in refused("k3s apply media")
+        # One that ran before the cluster refused it.
+        box4.succeed("k3s kubectl apply -f ${./k3s-node-floor.yaml}")
+        kube("-n media rollout status deploy/monitor --timeout=120s")
         box4.succeed("k3s kubectl apply -f ${../k3s/hlctrl-host-paths.yaml}")
         box4.wait_until_succeeds(
             "(k3s kubectl apply -k /srv/k3s/media --dry-run=server 2>&1 || true)"
@@ -230,13 +272,25 @@ pkgs.testers.runNixOSTest {
         for good in ("/srv/data", "/var/run/docker.sock", "/dev/dri", "/procure", "/etc/hosts"):
             box4.succeed(f"echo '{pod(good)}' | k3s kubectl create --dry-run=server -f -")
         box4.succeed("cp /tmp/good.yaml /srv/k3s/media/app.yaml")
-        # What is there already may still change.
+        # What is there already may still change, and makes its pods again.
         kube("-n media scale deploy/off --replicas=0")
+        for again in ("delete pod -l app=monitor", "rollout restart deploy/monitor"):
+            kube(f"-n media {again}")
+            kube("-n media rollout status deploy/monitor --timeout=120s")
+        rs = json.loads(kube("-n media get rs -l app=monitor -o json"))["items"][0]
+        rs = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "spec": rs["spec"],
+              "metadata": {"name": "probe", "namespace": "media"}}
+        out = box4.fail(
+            f"echo '{json.dumps(rs)}' | k3s kubectl create --dry-run=server -f - 2>&1"
+        )
+        assert "hlctrl-host-paths" in out, out
+        kube("-n media delete deploy monitor")
 
     with subtest("stop, start and restart"):
         assert cli("k3s stop media/both")["replicas"] == 0
         assert "scaled to zero" in refused("logs media/both")
-        out = cli("k3s start media/both --wait-seconds 120")
+        assert "--beside-compose" in refused("k3s start media/both")
+        out = cli("k3s start media/both --wait-seconds 120 --beside-compose")
         assert out["replicas"] == 1 and out["settled"], out
         before = kube("-n media get pod -l app=both -o name")
         assert cli("k3s restart media/both --wait-seconds 120")["settled"]
@@ -278,12 +332,12 @@ pkgs.testers.runNixOSTest {
             "spec:\n  ports: [{port: 80}]\n  selector: {app: media}\n'"
             " > /srv/k3s/media/extra.yaml"
         )
-        cli("k3s apply media")
+        cli("k3s apply media --beside-compose")
         box4.succeed("sed -i /extra/d /srv/k3s/media/kustomization.yaml")
-        plan = cli("k3s apply media")
+        plan = cli("k3s apply media --beside-compose")
         assert [o["name"] for o in plan["orphans"]] == ["extra"], plan
         kube("-n media get service extra")
-        cli("k3s apply media --prune")
+        cli("k3s apply media --prune --beside-compose")
         box4.fail("k3s kubectl -n media get service extra")
 
     with subtest("compose does not start what k3s runs"):

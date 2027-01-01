@@ -3385,6 +3385,21 @@ async fn execute_datasets(
                 Capability::Rollback,
             )
             .await?;
+            // Said before the question: pods go on over the older data.
+            let mut k3s = json!({});
+            hlctrl_core::kube::note_dataset_users(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &hlctrl_core::kube::Scope::Admin,
+                &node,
+                &snapshot.dataset().clone().into(),
+                &mut k3s,
+            )
+            .await;
+            for l in hlctrl_core::kube::path_users_lines(&k3s) {
+                eprintln!("{}", hlctrl_core::display_escape::escape_line(&l));
+            }
             confirmed(yes, &snapshot.to_string(), confirm)?;
             let out = mgr.rollback_to(&snapshot, destroy_later).await?;
             let changelog = env
@@ -3400,6 +3415,9 @@ async fn execute_datasets(
                 )
                 .await;
             let mut body = with_node(&node, &out);
+            if let (Some(b), Some(k)) = (body.as_object_mut(), k3s.as_object()) {
+                b.extend(k.clone());
+            }
             body["changelog"] = changelog;
             Ok(body)
         }

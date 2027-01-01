@@ -65,6 +65,9 @@ pub enum ApiPath<'a> {
     PodMetrics,
     /// The jobs [`JOB_LABEL`] marks, of every namespace.
     Jobs,
+    CronJobs,
+    RoleBindings,
+    ClusterRoleBindings,
     /// One object, by a path [`kinds::api_path`] made.
     Object(&'a str),
 }
@@ -104,6 +107,13 @@ impl ApiPath<'_> {
             Self::Jobs => format!(
                 "/apis/batch/v1/jobs?limit={KUBE_LIST_MAX}&labelSelector={}",
                 JOB_LABEL.replace('/', "%2F")
+            ),
+            Self::CronJobs => format!("/apis/batch/v1/cronjobs?limit={KUBE_LIST_MAX}"),
+            Self::RoleBindings => {
+                format!("/apis/rbac.authorization.k8s.io/v1/rolebindings?limit={KUBE_LIST_MAX}")
+            }
+            Self::ClusterRoleBindings => format!(
+                "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings?limit={KUBE_LIST_MAX}"
             ),
             Self::Object(path) => (*path).to_string(),
         }

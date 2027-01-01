@@ -7570,7 +7570,9 @@ stopped or restarted; that is the caller's decision.
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `dataset.rollback`.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
-  "changelog" }`.
+  "changelog" }`, and on a k3s node `kubernetes` and `kubernetes_note` (§The k3s
+  tools): the workloads that mount the dataset, which go on with the old data
+  in their caches.
 - **CLI.** `hlctrl dataset-rollback SNAPSHOT [--node N] [--destroy-later]
   [--reason R] [--changelog | --no-changelog] [--yes]`; the snapshot name is
   retyped unless `--yes`.
@@ -8775,13 +8777,16 @@ cluster admin opened to it: elsewhere the API refuses, and the error names
 
 **`homelab_k3s_diff`** (`kube.diff`, mode `never`): `app`, `prune?`. Returns
 `{ "node", "app", "digest", "changes": [{ "kind", "namespace", "name",
-"action": "create" | "update" | "write", "fields"?: [{ "path", "before"?,
+"action": "create" | "update", "fields"?: [{ "path", "before"?,
 "after"? }], "more"? }], "unchanged", "items", "unmanaged"?, "orphans"?,
-"namespaces", "workloads"? }`, from the API's own dry run of a server-side
-apply. A Secret is always `write`, by name: the helper cannot read one.
+"claims"?, "namespaces", "workloads"? }`, from the API's own dry run of a server-side
+apply. Of a Secret that changes, `fields` names the entries and no value.
+`orphans` are objects that an earlier apply made and the manifests no longer hold.
+`claims` are PersistentVolumeClaims that a StatefulSet deletes with its pods, because its
+`persistentVolumeClaimRetentionPolicy` says `Delete`.
 `items` is what a workload would newly reach outside its namespace (a host
-path, a capability, `privileged`, host namespaces, a service account, a field
-the helper does not know), each with its `rule` (`kube:...`) and whether it is
+path, a capability, `privileged`, host namespaces, a service account with rights, a
+port of the node, a claim on a certain volume, a field the helper does not know), each with its `rule` (`kube:...`) and whether it is
 `elevated`. What the running workload has already is not listed: what runs is
 the baseline. Over objects first applied by `kubectl apply` without
 server-side apply, a field *removed* from the manifests can be missing from
@@ -8789,18 +8794,23 @@ server-side apply, a field *removed* from the manifests can be missing from
 
 **`homelab_k3s_apply`** (`kube.apply`, mode `dynamic`): `app`, `prune?`,
 `wait_seconds?` (0 to 300, default 60). Renders and compares again, applies
-exactly the plan that was decided on (else `conflict`, `changed`) and waits
+exactly the plan that was decided on (else `conflict`, `changed`: the manifests or what runs
+are others by now) and waits
 for the pods. Returns the diff's fields with `pruned`, `settled`, `workloads`
 (as in `homelab_which`), `workloads_error?` and `changelog`.
 
 - An **admin** is asked about `items` (reason `new_items`, by the same triggers
-  as compose content) and, with `prune`, about `orphans` (`k3s_delete`).
+  as compose content), about `claims` and, with `prune`, `orphans` (`k3s_delete`), and
+  about a compose project of the same name that runs (`runs_in_compose`, below).
 - A **tenant** is refused any new item (`denied`, the item's rule), a change to
   a workload that runs with a root-equivalent item, a deleted NetworkPolicy
-  (`kube:network_policy`), and an object outside its namespaces. There is no
+  (`kube:network_policy`), a claim that would go (`kube:claim_deletion`), a change to a
+  ConfigMap or Secret that a pod reaching out of the namespace reads
+  (`kube:read_by_privileged`), and an object outside its namespaces. There is no
   grant allowance for these: the owner applies them once, and then they are
   what runs.
-- **Everyone** is refused a host path of the floor (`floor:host_path`).
+- **Everyone** is refused a host path of the floor (`floor:host_path`), and one through a
+  symlink that others than root can change (`floor:host_path_link`).
 - Nothing is rolled back: a failure can leave part applied, and pods that do
   not start leave `settled: false`. Diff again, or apply the earlier manifests.
 - `prune` deletes `orphans`, never a PersistentVolumeClaim.
@@ -8808,15 +8818,17 @@ for the pods. Returns the diff's fields with `pruned`, `settled`, `workloads`
 **`homelab_k3s_scale`** (`kube.scale`, mode `dynamic`, no trigger of its own):
 `workload`, `action` (`restart`, `stop`, `start`, `scale`), `replicas?` (with
 `scale`, 0 to 100), `kind?`, `wait_seconds?`. `stop` remembers the count that
-`start` brings back. A DaemonSet can only be restarted. Returns `{ "node",
+`start` brings back. A DaemonSet can only be restarted. When claims go with the pods an
+admin is asked (`k3s_delete`) and a tenant refused (`kube:claim_deletion`). Returns `{ "node",
 "workload", "kind", "action", "changed", "replicas"?, "settled", "workloads",
 "changelog" }`. A later apply sets the replicas the manifests name.
 
 **`homelab_k3s_remove`** (`kube.remove`, mode `always`; `preflight: true` is
 `kube.remove_preflight`, never asked): `app`, `preflight?`. Deletes what the
 manifests render to and what earlier applies recorded. Returns `{ "node",
-"app", "digest", "namespaces", "objects", "kept"?, "unmanaged"?, "changelog"? }`:
-`kept` are PersistentVolumeClaims. **Not undoable** but by applying again; the
+"app", "digest", "namespaces", "objects", "claims"?, "kept"?, "unmanaged"?,
+"changelog"? }`: `kept` are PersistentVolumeClaims, `claims` those that go with a
+StatefulSet all the same. **Not undoable** but by applying again; the
 manifests stay. A tenant is refused when a NetworkPolicy is among the objects.
 
 **`homelab_k3s_exec`** (`kube.exec`, mode `dynamic`): `pod`, `argv`,
@@ -8856,19 +8868,26 @@ job with its pod and log, running or not. Returns `{ "node", "removed",
   with `--node`, `--prune`, `--preflight`, `--wait-seconds`, `--replicas`,
   `--kind`, `--container`, `--reason`, `--changelog` and `--no-changelog`: the
   same core functions and results. The CLI is asked nothing; `k3s diff` and
-  `k3s remove --preflight` show what would happen.
+  `k3s remove --preflight` show what would happen. What the tool asks about a running
+  compose project or a lost claim, the CLI refuses without `--beside-compose` or
+  `--delete-claims`.
 
-**Compose beside k3s.** `homelab_compose` `up`, `start` and `rebuild` look first
+**Not on both.** `homelab_compose` `up`, `start`, `restart` and `rebuild`,
+`homelab_service_create` with `start` and `homelab_service_update` with `apply` look first
 whether k3s on the node runs a workload, or a namespace with running workloads,
 of the project's name. An admin is then asked (`runs_on_k3s`), a tenant refused
-(`denied`, rule `runs_on_k3s`), and `hlctrl compose` refuses without
-`--beside-k3s`. When k3s cannot be asked the call goes on and says so in
+(`denied`, rule `runs_on_k3s`), and their CLI commands refuse without
+`--beside-k3s`. The other way round, `homelab_k3s_apply`, `homelab_k3s_scale` (`start`, or to one
+pod or more) and `homelab_k3s_job_start` look whether a compose project of the
+workload's or the application's name runs (`runs_in_compose`, `--beside-compose`), and say in
+`compose_note` when docker could not be asked. When k3s cannot be asked the call goes on and says so in
 `k3s_warning`.
 
 **What a removal would take from k3s.** `homelab_dataset_destroy_preflight`, the
 `preflight` of `homelab_file_remove` and their CLI twins name in `kubernetes` the
 workloads whose `hostPath` is at, in or above the path, one scaled to zero
-included, and say in `kubernetes_note` when they could not. It blocks nothing:
+included, and say in `kubernetes_note` when they could not. So does the answer of
+`homelab_dataset_rollback`, for the dataset's mountpoint. It blocks nothing:
 a running pod's mount is a holder already.
 
 ### `homelab_lock_status`

@@ -131,7 +131,6 @@ fn plan_text(plan: &KubePlan) -> String {
         let action = match c.action {
             ChangeAction::Create => "create",
             ChangeAction::Update => "update",
-            ChangeAction::Write => "write",
         };
         out.push_str(&format!("@@ {action} {} @@\n", c.object));
         for f in &c.fields {
@@ -308,12 +307,21 @@ impl HomelabServer {
         if !items.is_empty() {
             reasons.push(Reason::NewItems { items, omitted: 0 });
         }
-        if prune && !plan.orphans.is_empty() {
+        let mut gone = names(&plan.claims);
+        if prune {
+            gone.extend(names(&plan.orphans));
+        }
+        if !gone.is_empty() {
             reasons.push(Reason::K3sDelete {
                 node: node.clone(),
-                objects: names(&plan.orphans),
+                objects: gone,
             });
         }
+        let called = write::compose_names(&name, &plan);
+        let (beside, compose_note) = self
+            .beside_compose(principal, cluster, &node, &called)
+            .await?;
+        reasons.extend(beside);
         let target = json!({
             "node": node, "app": name, "namespaces": plan.namespaces, "prune": prune,
             "plan": plan.digest, "diff": plan_text(&plan),
@@ -336,6 +344,9 @@ impl HomelabServer {
             .await?;
         let mut body = write::plan_body(&node, &name, &done.plan);
         body["pruned"] = json!(done.pruned);
+        if let Some(n) = compose_note {
+            body["compose_note"] = json!(n);
+        }
         body["changelog"] = changelog;
         self.k3s_after(principal, &inv, &node, &done.plan.workloads, wait)
             .await
@@ -399,7 +410,7 @@ impl HomelabServer {
                             "plan": found.digest});
         let reasons = vec![Reason::K3sDelete {
             node: node.clone(),
-            objects: names(&found.objects),
+            objects: names(&[found.objects.clone(), found.claims.clone()].concat()),
         }];
         self.approve_k3s(principal, "homelab_k3s_remove", op, target, reasons)
             .await?;
@@ -462,9 +473,19 @@ impl HomelabServer {
             .k3s_workload(principal, OP, workload, kind, call.node)
             .await?;
         let target = json!({"node": w.node, "workload": w.label(), "action": action});
-        self.approve_k3s(principal, "homelab_k3s_scale", OP, target, Vec::new())
-            .await?;
         let scope = scope(principal, OP);
+        let (mut reasons, mut note) = (Vec::new(), None);
+        if write::starts(action) {
+            let called = BTreeSet::from([w.workload.name.clone()]);
+            let cluster = self.cluster(&inv, &scope);
+            let (beside, n) = self
+                .beside_compose(principal, cluster, &w.node, &called)
+                .await?;
+            reasons.extend(beside);
+            note = n;
+        }
+        self.approve_k3s(principal, "homelab_k3s_scale", OP, target.clone(), reasons)
+            .await?;
         let git = self.state_git();
         let verb = write::action_word(action);
         let subject = format!("{}: {verb}", w.label());
@@ -475,9 +496,30 @@ impl HomelabServer {
         };
         let (done, changelog) = self
             .k3s_recorder(OP, &git, &call)
-            .run(change, self.cluster(&inv, &scope).scale(&w, action))
+            .run(change, async {
+                let cluster = self.cluster(&inv, &scope);
+                match cluster.scale(&w, action, false).await {
+                    Err(e) => {
+                        // The claims go with the pods: the owner says so.
+                        let Some(claims) = write::claims_of(&e) else {
+                            return Err(e);
+                        };
+                        let reasons = vec![Reason::K3sDelete {
+                            node: w.node.clone(),
+                            objects: names(&claims),
+                        }];
+                        self.approve_k3s(principal, "homelab_k3s_scale", OP, target, reasons)
+                            .await?;
+                        cluster.scale(&w, action, true).await
+                    }
+                    done => done,
+                }
+            })
             .await?;
         let mut body = write::scale_body(&w, action, &done, changelog);
+        if let Some(n) = note {
+            body["compose_note"] = json!(n);
+        }
         let object = w.object();
         self.k3s_after(principal, &inv, &w.node, &[object], wait)
             .await
@@ -552,10 +594,15 @@ impl HomelabServer {
         self.note_argv(OP, json!(auth.targets()), argv);
         let target = json!({"node": w.node, "workload": w.label(), "container": container,
                             "argv": argv});
-        let reasons = self.privileged_reason(w.workload.privileged, w.label());
+        let mut reasons = self.privileged_reason(w.workload.privileged, w.label());
+        let scope = scope_at(principal, OP, &w.node, &w.workload.namespace);
+        let called = BTreeSet::from([w.workload.name.clone()]);
+        let (beside, note) = self
+            .beside_compose(principal, self.cluster(&inv, &scope), &w.node, &called)
+            .await?;
+        reasons.extend(beside);
         self.approve_k3s(principal, "homelab_k3s_job_start", OP, target, reasons)
             .await?;
-        let scope = scope_at(principal, OP, &w.node, &w.workload.namespace);
         let git = self.state_git();
         let subject = write::command_subject(&format!("job of {}", w.label()), argv);
         let change = write::Change {
@@ -570,7 +617,11 @@ impl HomelabServer {
                 self.cluster(&inv, &scope).job_start(&w, container, args),
             )
             .await?;
-        Ok(write::job_body(&w.node, &job, changelog))
+        let mut body = write::job_body(&w.node, &job, changelog);
+        if let Some(n) = note {
+            body["compose_note"] = json!(n);
+        }
+        Ok(body)
     }
 
     fn of_job(&self, node: &str, job: &KubeJob) -> InNamespaces {
@@ -652,6 +703,55 @@ impl HomelabServer {
         let inv = self.load_inventory().await?;
         let runner = self.runner.as_ref();
         hlctrl_core::kube::note_path_users(runner, &inv, &self.cfg, &scope, node, paths, body)
+            .await;
+        Ok(())
+    }
+
+    /// Before k3s starts what is called one of `names` on `node`: what to ask
+    /// the owner when a compose project of that name runs there. A tenant,
+    /// who cannot answer for it, is refused. When docker cannot be looked at
+    /// the call goes on, with the warning this returns.
+    async fn beside_compose(
+        &self,
+        principal: &Principal,
+        cluster: Cluster<'_>,
+        node: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<(Option<Reason>, Option<String>), HlError> {
+        let projects = match cluster.compose_running(node, names).await {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok((
+                    None,
+                    Some(format!(
+                        "docker on {node} could not be asked whether compose runs it too: {}",
+                        hlctrl_core::error::error_chain(&e)
+                    )),
+                ));
+            }
+        };
+        if projects.is_empty() {
+            return Ok((None, None));
+        }
+        if matches!(principal, Principal::Grant(_)) {
+            return Err(write::runs_in_compose(node, &projects));
+        }
+        let node = node.to_string();
+        Ok((Some(Reason::RunsInCompose { node, projects }), None))
+    }
+
+    /// Add to a rollback's answer the k3s workloads that mount the dataset.
+    pub(crate) async fn note_k3s_dataset_users(
+        &self,
+        principal: &Principal,
+        node: &str,
+        dataset: &hlctrl_priv::proto::zfs_ops::Dataset,
+        body: &mut Value,
+    ) -> Result<(), HlError> {
+        let scope = scope(principal, "service.which");
+        let inv = self.load_inventory().await?;
+        let runner = self.runner.as_ref();
+        hlctrl_core::kube::note_dataset_users(runner, &inv, &self.cfg, &scope, node, dataset, body)
             .await;
         Ok(())
     }

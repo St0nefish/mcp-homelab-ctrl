@@ -1,0 +1,23 @@
+# A monitoring agent as its chart has it: it mounts what no new pod may.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monitor
+  namespace: media
+spec:
+  selector:
+    matchLabels: {app: monitor}
+  template:
+    metadata:
+      labels: {app: monitor}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: monitor
+          image: test.local/busybox:latest
+          imagePullPolicy: Never
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+      volumes:
+        - name: proc
+          hostPath: {path: /proc}

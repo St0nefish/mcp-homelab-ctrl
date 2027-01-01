@@ -4,10 +4,12 @@
 # directory itself, since GPU and USB workloads mount devices in it. kube-system is exempt: it
 # holds the cluster's own pods.
 #
-# What it cannot see: a symlink on the node that leads into one of them (nor does the helper,
-# since the kubelet resolves the path), and a privileged container, which
-# reaches the host without a mount. An object that is there already stays, and may change, as
-# long as its host paths do not.
+# What it cannot see: a symlink on the node that leads into one of them (the helper looks at that
+# when it makes pods), and a privileged container, which reaches the host without a mount.
+#
+# A workload is judged when somebody writes it, not when the cluster's controllers make its pods:
+# what is there already stays, makes its pods again after a reboot, and may change, as long as
+# its host paths do not.
 apiVersion: v1
 kind: List
 items:
@@ -17,6 +19,17 @@ items:
       name: hlctrl-host-paths
     spec:
       failurePolicy: Fail
+      matchConditions:
+        - name: not-the-clusters-own-controllers
+          expression: >-
+            !(request.userInfo.username in [
+            'system:serviceaccount:kube-system:cronjob-controller',
+            'system:serviceaccount:kube-system:daemon-set-controller',
+            'system:serviceaccount:kube-system:deployment-controller',
+            'system:serviceaccount:kube-system:job-controller',
+            'system:serviceaccount:kube-system:replicaset-controller',
+            'system:serviceaccount:kube-system:replication-controller',
+            'system:serviceaccount:kube-system:statefulset-controller'])
       matchConstraints:
         resourceRules:
           - apiGroups: [""]
@@ -26,11 +39,11 @@ items:
           - apiGroups: [""]
             apiVersions: [v1]
             operations: [CREATE, UPDATE]
-            resources: [persistentvolumes]
+            resources: [persistentvolumes, replicationcontrollers]
           - apiGroups: [apps]
             apiVersions: [v1]
             operations: [CREATE, UPDATE]
-            resources: [deployments, statefulsets, daemonsets]
+            resources: [deployments, statefulsets, daemonsets, replicasets]
           - apiGroups: [batch]
             apiVersions: [v1]
             operations: [CREATE, UPDATE]

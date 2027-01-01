@@ -35,6 +35,7 @@
 //!   ([`cmd::base_env`] plus op-chosen [`EnvExtra`]s);
 //! - has stdin `/dev/null` unless a run mode feeds it a pipe;
 //! - has cwd `/`, or a resolved directory via `fchdir` ([`Cmd::cwd`]);
+//! - has the host's network, or none at all ([`Cmd::no_network`]);
 //! - leads a new process group, which is what a timeout, an output cap or
 //!   a vanished peer kills (`SIGTERM`, then `SIGKILL` after
 //!   [`RunOptions::kill_grace`]);

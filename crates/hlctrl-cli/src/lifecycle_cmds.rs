@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use hlctrl_compose::lifecycle::DispatchCompose;
+use hlctrl_core::approval_gate::WriteGate;
 use hlctrl_core::caller::CallerRole;
 use hlctrl_core::changelog::{ChangelogRequest, EntryMode};
 use hlctrl_core::config::Config;
@@ -17,7 +18,7 @@ use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::lifecycle::Journal;
 use hlctrl_core::lifecycle::ctx::LifecycleCtx;
-use hlctrl_core::lifecycle::judge::AdminCli;
+use hlctrl_core::lifecycle::judge::{ApprovalAsk, LifecycleJudge};
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::standards::StandardsConfig;
 use hlctrl_priv::proto::ops::HolderTool;
@@ -514,6 +515,30 @@ pub struct Env<'a> {
     /// Where the tests read what was printed: each journal (its `-o json`
     /// body) or drift report. `None` outside them.
     pub capture: Option<&'a std::sync::Mutex<Vec<serde_json::Value>>>,
+    /// `--beside-k3s`.
+    pub beside_k3s: bool,
+}
+
+/// The CLI: the owner at a terminal, asked nothing (teardown's typed
+/// confirmation is the command's own), writing as the admin. What k3s runs
+/// already is not started in compose too unless `--beside-k3s` says so.
+#[async_trait::async_trait]
+impl LifecycleJudge for Env<'_> {
+    async fn approve(&self, ask: &ApprovalAsk) -> hlctrl_core::error::Result<()> {
+        if self.beside_k3s || !ask.starts {
+            return Ok(());
+        }
+        let of = [(ask.node.clone(), ask.project.clone())];
+        let runner = self.runner.as_ref();
+        for w in crate::k3s_cmds::refuse_beside_k3s(runner, self.inv, self.cfg, &of).await? {
+            eprintln!("warning: {}", hlctrl_core::display_escape::escape_line(&w));
+        }
+        Ok(())
+    }
+
+    fn write_gate(&self) -> WriteGate<'_> {
+        hlctrl_core::approval_gate::ADMIN
+    }
 }
 
 fn invalid(e: impl std::fmt::Display) -> HlError {
@@ -645,7 +670,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         tool: HolderTool::Cli,
         reason: reason.clone(),
         compose: &compose,
-        judge: &AdminCli,
+        judge: env,
     };
     match cmd {
         LifecycleCmd::Drift { node, checks } => {
@@ -1657,6 +1682,7 @@ mod tests {
                     standards: Some(&self.standards),
                     json: true,
                     capture: Some(&capture),
+                    beside_k3s: false,
                 };
                 let r = run(&env, cmd).await;
                 (r, capture.into_inner().unwrap())

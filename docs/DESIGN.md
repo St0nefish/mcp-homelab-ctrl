@@ -735,7 +735,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   application, one kustomize directory, is rendered and judged by the helper, diffed by the
   API's dry run and applied as decided; a workload is restarted or scaled; a command runs in a
   pod or a job. What runs is the baseline: an admin is asked about what a change newly
-  reaches, a tenant is refused it. A grant, or an OAuth client restricted to rules, reaches
+  reaches, a tenant is refused it. Neither engine starts what the other runs under the same name
+  unless the admin says so. A grant, or an OAuth client restricted to rules, reaches
   the namespaces its `namespace` rules name (`k3s::scope`) and no other; a `node` or `project`
   rule covers none. The helper reads with one credential and writes with another, which holds
   only in the namespaces a cluster admin opened.

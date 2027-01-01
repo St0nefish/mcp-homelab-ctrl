@@ -124,6 +124,45 @@ impl Records {
         Ok(out)
     }
 
+    /// The key of this node's plan digests, made at the first use: a digest
+    /// leaves the helper, and one of a Secret's content alone could be
+    /// guessed at.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub fn key(&self) -> Result<[u8; 32], HelperError> {
+        // No application's record: a name does not start with a `.`.
+        const FILE: &str = ".digest-key";
+        let dir = self
+            .dir(true)?
+            .ok_or_else(|| HelperError::internal("the record directory was not created"))?;
+        let read = || -> Result<Option<[u8; 32]>, HelperError> {
+            match rustix::fs::openat(
+                &dir,
+                FILE,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => Ok(read_bounded(fd.as_fd(), FILE, 32)
+                    .map_err(|e| helper_error(e, FILE))?
+                    .try_into()
+                    .ok()),
+                Err(Errno::NOENT) => Ok(None),
+                Err(e) => Err(helper_error(FsOpError::syscall("openat", e), FILE)),
+            }
+        };
+        if let Some(k) = read()? {
+            return Ok(k);
+        }
+        let mut k = [0u8; 32];
+        getrandom::fill(&mut k).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
+        // One cut short by a crash: the caller holds the lock.
+        let _ = rustix::fs::unlinkat(&dir, FILE, AtFlags::empty());
+        write_file(dir.as_fd(), FILE, &k)?;
+        Ok(k)
+    }
+
     /// Replace the record of `app`, whole or not at all.
     ///
     /// # Errors

@@ -3816,28 +3816,42 @@ The rest act with the deploy credential:
 |---|---|---|---|
 | `kube.diff` | `role`; `app`; `prune?` | `KubePlan` | Renders the application, judges it, and asks the API for a dry run of the apply. Changes nothing. |
 | `kube.apply` | as `kube.diff`, and `expected_digest?` | `{plan, pruned?}` | The same again; `conflict` (`changed`) when the digest is another; then the server-side apply, and the deletion of orphans with `prune`. |
-| `kube.remove` | `role`; `app`; `dry_run?`; `expected_digest?` | `{digest, namespaces, objects, kept?, unmanaged?}` | Deletes the rendered and the recorded objects, never a PersistentVolumeClaim. |
-| `kube.scale` | `role`; `namespace`; `kind`; `name`; `uid`; `action` | `{changed, replicas?}` | Reads the workload and puts it back with the restart annotation or other replicas, at the `resourceVersion` it read. |
+| `kube.remove` | `role`; `app`; `dry_run?`; `expected_digest?` | `{digest, namespaces, objects, claims?, kept?, unmanaged?}` | Deletes the rendered and the recorded objects, never a PersistentVolumeClaim; `claims` go with a StatefulSet that says so. |
+| `kube.scale` | `role`; `namespace`; `kind`; `name`; `uid`; `action`; `delete_claims?` | `{changed, replicas?}` | Reads the workload and puts it back with the restart annotation or other replicas, at the `resourceVersion` it read. `conflict` (`deletes_claims`, `claims`) when claims would go and `delete_claims` is not set. |
 | `kube.exec` | `role`; `namespace`; `pod`; `uid`; `container`; `argv`; `stdin?`; `timeout_secs?`; `max_output_bytes?` | as `docker.exec`, streamed | `kubectl exec` with a static argv and the command after `--`. |
 | `kube.job_start`, `kube.job_list`, `kube.job_remove` | the workload and `argv`; none; the job | `KubeJob`, or a list | A Job labelled `hlctrl.io/job` whose pod is the workload's template, narrowed to one container. At most `KUBE_JOBS_MAX` in a namespace; only such a job is listed or removed. |
 
 - **Render.** `kube::render` copies the application's directory, without following a link, to a
-  private directory and runs `kubectl kustomize` there with no network to reach: a remote or
-  outside resource, a plugin, a helm chart and every kustomization field the helper does not
-  know are refused before it runs.
+  private directory and runs `kubectl kustomize` there, in a network namespace with no
+  interface: a remote or outside resource, a directory whose path kustomize could take for a
+  repository, a plugin, a helm chart and every kustomization field the helper does not
+  know are refused before it runs. What is wrong with an application is told to a tenant only
+  when its kustomization names one of the tenant's namespaces as its `namespace`, or what was
+  applied of it lies in them; else it is `tenant_scope`.
 - **Kinds.** `kube::kinds::MANAGED`. Any other object is reported as `unmanaged` and never
   applied: a namespace, role or binding would let the helper widen its own reach.
 - **Judging** (`kube::judge`). Each pod spec gives items, in the baseline's vocabulary: host
-  paths, capabilities, devices, privileged, host namespaces, a service account, and any field
-  the helper does not know. An item that the live object has is not new. New ones are reported
+  paths, capabilities, devices, privileged, host namespaces, a service account (the
+  namespace's own too, when a role binding gives it rights), and any field the helper does not
+  know. So do a claim, or a StatefulSet's claim template, that picks its volume or class, each
+  port of a Service that is exposed, and a claim retention policy of `Delete`. An item that the live object has is not new. New ones are reported
   to an admin, and refused to a tenant with the item's rule (`kube:...`). A tenant may also not
-  change the pods of a workload that runs with a root-equivalent item, nor delete a
-  NetworkPolicy. `HOST_PATH_FLOOR` (rule `floor:host_path`) binds every caller;
+  change the pods of a workload that runs with a root-equivalent item, nor a ConfigMap or
+  Secret such a pod reads (`kube:read_by_privileged`), nor delete a NetworkPolicy or lose a
+  claim (`kube:claim_deletion`). `HOST_PATH_FLOOR` (rule `floor:host_path`) binds every caller,
+  and so does `floor:host_path_link`: a host path through a symlink that others than root can
+  change is refused on apply, restart, start and job start. It cannot see a link made after
+  that, which a pod that restarts by itself mounts: give no pod a writable directory above
+  another pod's host path.
   `packaging/k3s/hlctrl-host-paths.yaml` makes the cluster refuse the same list from anyone,
   and a test holds the two equal.
 - **Record.** `/var/lib/hlctrl-priv/kube/<app>.json` names what the applies of an application
   made, written before each apply. It is how an orphan is known; an object another
-  application's record claims is not this one's to delete.
+  application's record claims is not this one's to delete, nor is one whose `managedFields`
+  do not name the helper's apply. A deletion names the uid that was looked at.
+- **Digest.** Of the rendered objects, what runs in their place (without its status), the new
+  items and what would be deleted, keyed with a key of the node's own in the record directory,
+  so that it is no oracle for a Secret.
 - **Lock.** Diff, apply and remove hold one node-wide k3s lock: an application is no dataset, and two
   can share a namespace. Scale relies on the API's `resourceVersion`.
 - **Exec.** The pod's uid is checked and then the pod named, since kubectl takes no uid: a pod
@@ -3851,13 +3865,15 @@ The rest act with the deploy credential:
 - **Credential.** `/root/.config/hlctrl/k3s-read.kubeconfig`, compiled in: owned by root, no
   group or other permission; a symlink to such a file is accepted. It is the kubeconfig of the
   service account `hlctrl-read` (`packaging/k3s/hlctrl-read.yaml`), whose role may `get` and
-  `list` pods, pod logs, events, workloads and pod metrics. It may read **no Secret and no
+  `list` pods, pod logs, events, workloads, jobs, role bindings and pod metrics. It may read **no Secret and no
   ConfigMap** and may change nothing. Its token lasts two hours and is renewed by
   `hlctrl-k3s-kubeconfig.timer`, which replaces the file. Without it the ops are `unavailable`; the helper never
   falls back to k3s's own cluster-admin kubeconfig. `/root/.config/hlctrl/k3s-deploy.kubeconfig`
   is the same for the account `hlctrl-deploy` (`packaging/k3s/hlctrl-deploy.yaml`), whose role
-  counts only in the namespaces where `packaging/k3s/allow-namespace.sh` bound it; it may write
-  a Secret and read none. Each file is one of the helper's own: no op
+  counts only in the namespaces where `packaging/k3s/allow-namespace.sh` bound it. It may not
+  `get` a Secret, but the API answers a write with the whole object, so whoever holds the
+  credential can see the Secrets of those namespaces. The helper uses that, as a dry run that
+  writes nothing, to compare a Secret with its manifest, and returns no value. Each file is one of the helper's own: no op
   reads, writes or lists it for any role (`ops::integrity`).
 - **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, an expired or
   revoked token) and an API that does not answer are `unavailable`, carrying what kubectl

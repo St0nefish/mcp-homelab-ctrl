@@ -338,8 +338,8 @@ them as they are; a grant needs a `namespace` rule. In this order:
 
 1. Update the helper: one that predates the `kubernetes` section refuses a policy that has it.
 2. As a cluster admin, `kubectl apply -f packaging/k3s/hlctrl-read.yaml`: a service account
-   that may get and list pods, pod logs, events, workloads and pod metrics, and no Secret, no
-   ConfigMap and no write.
+   that may get and list pods, pod logs, events, workloads, jobs, role bindings and pod
+   metrics, and no Secret, no ConfigMap and no write.
 3. Have the node mint and renew that account's kubeconfig,
    `/root/.config/hlctrl/k3s-read.kubeconfig` (mode 0600). The token lasts two hours and a
    timer replaces it every 30 minutes, so no long-lived credential exists.
@@ -365,8 +365,16 @@ them as they are; a grant needs a `namespace` rule. In this order:
    decides what the controller reaches. `kube-system` is refused.
 8. `kubectl apply -f packaging/k3s/hlctrl-host-paths.yaml`: the cluster then refuses a pod that
    mounts the node's own directories (`/proc`, `/root`, k3s's and docker's state, ...), whoever
-   applies it. What runs already stays. A monitoring agent that mounts `/proc` or `/sys` from
-   the host cannot be created any more: leave this step out on a node that needs one.
+   writes the workload. What is there already keeps running, makes its pods again after a
+   reboot and may change, as long as its host paths do not. A monitoring agent that mounts
+   `/proc` or `/sys` from the host can stay but not be installed anew: install it first, or
+   leave this step out on a node that needs one.
+
+Before step 8, this shows which host paths the pods have now:
+
+```bash
+k3s kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{range .spec.volumes[*]} {.hostPath.path}{end}{"\n"}{end}'
+```
 
 To revoke, delete the service account `hlctrl-read` or `hlctrl-deploy` in the namespace `hlctrl`:
 its tokens stop working at once, and the timer has nothing to mint the next one from. To close

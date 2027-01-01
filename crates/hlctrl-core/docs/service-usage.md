@@ -1572,17 +1572,22 @@ On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do f
 - **What is left to a cluster admin:** namespaces, roles and bindings, custom resources, helm
   charts. They come back as `unmanaged`. A namespace the controller may not deploy to yet is
   opened on the node, with `packaging/k3s/allow-namespace.sh`.
-- **New reach.** A host path, an added capability, `privileged`, a host namespace or a service
-  account that the running workload does not have: an **admin** is asked about it and can approve it;
+- **New reach.** A host path, an added capability, `privileged`, a host namespace, a service
+  account, a port of the node, or a claim that names its volume or storage class, that the running
+  workload does not have: an **admin** is asked about it and can approve it;
   a **tenant** is refused it, and no grant field admits it. What runs already stays usable.
 - **Never, for anyone:** a host path at, in or above the node's own directories (`/proc`, `/sys`,
-  `/root`, `/boot`, k3s's and docker's state, the helper's files), or `/dev` itself. Mount a
-  directory of the service's data.
+  `/root`, `/boot`, k3s's and docker's state, the helper's files), or `/dev` itself; nor one
+  through a symlink that others than root can change. Mount a directory of the service's data.
+- **Data that goes with a StatefulSet.** One whose `persistentVolumeClaimRetentionPolicy` says
+  `Delete` loses its claims when it is stopped or removed: an **admin** is asked, a **tenant**
+  refused. A tenant also leaves alone a ConfigMap or Secret that a privileged pod reads.
 - **Stop and start:** `homelab_k3s_scale`; an apply afterwards sets the replicas the manifests
   name. To run a command, `homelab_k3s_exec` in the pod, or `homelab_k3s_job_start` for one that
   lasts longer than the call (then `homelab_k3s_job_status`, `homelab_logs`, `homelab_k3s_job_remove`).
-- **Not on both.** `up`, `start` and `rebuild` of a compose project whose name k3s runs on that node
-  ask an admin first and refuse a tenant (`runs_on_k3s`).
+- **Not on both.** Starting a compose project whose name k3s runs on that node asks an admin first
+  and refuses a tenant (`runs_on_k3s`); so does starting in k3s what compose runs
+  (`runs_in_compose`).
 
 ## refusals
 
@@ -1627,6 +1632,8 @@ for a `network_mode: service:` chain that names no service or loops.
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `runs_on_k3s` | k3s on the node runs a workload or a namespace of the compose project's name, so starting it would run the service twice. | Asked for approval instead; `hlctrl compose` refuses without `--beside-k3s`. | Use the `homelab_k3s_*` tools if the grant covers the namespace; else ask the owner. |
 | `denied`, rule `kube:*` | A change to k3s newly reaches out of its namespace (the rule says how), or deletes a NetworkPolicy (**k3s**). | Asked for approval instead. | Leave it out, or ask the owner to apply it once: what runs then stays usable. |
+| `denied`, rule `runs_in_compose` | A compose project of the workload's or application's name runs on the node, so k3s would run the service twice. | Asked for approval instead; `hlctrl k3s` refuses without `--beside-compose`. | Have the compose project stopped first; else ask the owner. |
+| `denied`, rule `floor:host_path_link` | A pod would mount a path through a symlink that others than root can change (**k3s**). | Refused too: nothing lifts it. | Write the directory the link leads to into the manifest. |
 | `denied`, rule `floor:host_path` | A pod would mount one of the node's own directories (**k3s**). | Refused too: nothing lifts it. | Mount a directory of the service's data. |
 | `denied`, rule `exec_into_privileged` | Exec, a copy-in or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |

@@ -22,6 +22,7 @@ tokio         = { workspace = true, features = ["full"] }
 serde         = { workspace = true }
 serde_json    = { workspace = true }
 futures       = { workspace = true }
+async-trait   = { workspace = true }
 
 [dev-dependencies]
 hlctrl-test-harness = { workspace = true }
@@ -30,7 +31,6 @@ hlctrl-core = { workspace = true, features = ["test-support"] }
 # The helper's protocol types, for canned helper answers.
 hlctrl-priv  = { workspace = true, features = ["server"] }
 tokio        = { workspace = true, features = ["rt-multi-thread", "macros"] }
-async-trait  = { workspace = true }
 serial_test  = "4"
 futures      = { workspace = true }
 base64       = "0.23"

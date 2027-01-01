@@ -1660,6 +1660,21 @@ impl HomelabServer {
         let found =
             match kube::read_target(runner, &inv, &self.cfg, &scope, service, node, engine).await {
                 Err(HlError::NotFound { .. }) if or_docker => return Ok(PodTarget::default()),
+                // A k3s that cannot be asked takes nothing from what the
+                // grant may do in Docker. An answer that holds, holds.
+                Err(
+                    e @ (HlError::Helper { .. }
+                    | HlError::Unreachable { .. }
+                    | HlError::NodePolicy { .. }),
+                ) if or_docker => {
+                    return Ok(PodTarget {
+                        pod: None,
+                        notes: vec![format!(
+                            "k3s could not be asked for {service}: {}",
+                            hlctrl_core::error::error_chain(&e)
+                        )],
+                    });
+                }
                 other => other?,
             };
         Ok(PodTarget {

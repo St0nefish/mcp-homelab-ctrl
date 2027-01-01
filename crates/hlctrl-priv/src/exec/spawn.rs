@@ -86,7 +86,14 @@ fn child_setup(
     keep: &[RawFd],
     cwd: Option<RawFd>,
     file_size_max: Option<u64>,
+    no_network: bool,
 ) -> std::io::Result<()> {
+    if no_network {
+        // SAFETY: a plain syscall on an integer, in a child of one thread.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     if let Some(max) = file_size_max {
         let limit = |v: libc::rlim_t| libc::rlimit {
             rlim_cur: v,
@@ -168,6 +175,8 @@ pub(super) fn spawn(cmd: &Cmd<'_>, stdin: StdinMode) -> Result<Running, ExecErro
     c.process_group(0);
     let cwd = cmd.cwd.map(|d| d.as_raw_fd());
     let file_size_max = cmd.file_size_max;
+    // Only root may: a test that runs as somebody else has the network.
+    let no_network = cmd.no_network && rustix::process::geteuid().is_root();
     if cwd.is_none() {
         c.current_dir("/");
     }
@@ -175,7 +184,7 @@ pub(super) fn spawn(cmd: &Cmd<'_>, stdin: StdinMode) -> Result<Running, ExecErro
     keep.push(exe.as_raw_fd());
     // SAFETY: `child_setup` is async-signal-safe (see there).
     unsafe {
-        c.pre_exec(move || child_setup(&keep, cwd, file_size_max));
+        c.pre_exec(move || child_setup(&keep, cwd, file_size_max, no_network));
     }
     let mut child = c.spawn().map_err(|e| ExecError::Spawn {
         program,

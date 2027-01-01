@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
-use super::{KubeEnv, TENANT_SCOPE, in_scope, secrets};
+use super::{KubeEnv, TENANT_SCOPE, bound, in_scope, secrets};
 use crate::compose::hostfs::RealHostFs;
 use crate::exec::scrub::SecretSet;
 use crate::exec::{CaptureLimits, Cmd, Program};
@@ -25,16 +25,17 @@ use crate::fsops::fixed::reopen;
 use crate::fsops::resolve::open_path;
 use crate::fsops::scratch::Scratch;
 use crate::fsops::stat::kind_of;
-use crate::kube::{Api, ApiPath, bad_output, diff, judge, kinds, render};
+use crate::kube::{Api, ApiPath, bad_output, diff, judge, kinds, parse, render};
 use crate::lock::{KeySet, LockScope, LockTarget};
 use crate::ops::{denied, helper_error};
 use crate::proto::digest::canonical_json;
 use crate::proto::docker_ops::ItemStatus;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
+use crate::proto::kube_ops::WorkloadKind;
 use crate::proto::kube_write::{
-    ChangeAction, KubeApp, KubeApplied, KubeApply, KubeApplyParams, KubeDiff, KubePlan, KubeRemove,
-    KubeRemoveParams, KubeRemoved, KubeRole, ObjectChange, ObjectRef,
+    ChangeAction, FieldChange, KubeApp, KubeApplied, KubeApply, KubeApplyParams, KubeDiff,
+    KubePlan, KubeRemove, KubeRemoveParams, KubeRemoved, KubeRole, ObjectChange, ObjectRef,
 };
 use crate::proto::ops::LockMode;
 use crate::proto::stream::Sha256Hex;
@@ -83,8 +84,45 @@ struct Rendered {
 ///
 /// # Errors
 ///
-/// `not_found` for no such directory; [`render::copy`]'s; kustomize's own.
-fn rendered(env: &KubeEnv, app: &KubeApp, set: &Arc<SecretSet>) -> Result<Rendered, HelperError> {
+/// `not_found` for no such directory; [`render::copy`]'s; kustomize's own. A
+/// tenant is told of them only when the application is known to be its own:
+/// when what was applied of it (`recorded`), or the namespace its
+/// kustomization puts everything in, is. Else it is `denied`
+/// (`tenant_scope`), so that nothing is said of another's files.
+fn rendered(
+    env: &KubeEnv,
+    role: &KubeRole,
+    app: &KubeApp,
+    recorded: &BTreeSet<ObjectRef>,
+    set: &Arc<SecretSet>,
+) -> Result<Rendered, HelperError> {
+    let mut own = *role == KubeRole::Admin
+        || (!recorded.is_empty() && recorded.iter().all(|o| in_scope(role, &o.namespace)));
+    let got = render_copy(env, role, app, set, &mut own);
+    got.map_err(|e| {
+        if own {
+            return e;
+        }
+        denied(
+            TENANT_SCOPE,
+            app.as_str(),
+            format!(
+                "application {} is not there, or is not known to lie in this caller's \
+                 namespaces: its kustomization must name one as its `namespace`",
+                app.as_str()
+            ),
+        )
+    })
+}
+
+/// [`rendered`], which sets `own` once the kustomization shows it.
+fn render_copy(
+    env: &KubeEnv,
+    role: &KubeRole,
+    app: &KubeApp,
+    set: &Arc<SecretSet>,
+    own: &mut bool,
+) -> Result<Rendered, HelperError> {
     let dir = env.manifests()?;
     let target = format!("{dir}/{}", app.as_str());
     let host = env.rt.roots.host().map_err(|e| helper_error(e, &target))?;
@@ -107,7 +145,9 @@ fn rendered(env: &KubeEnv, app: &KubeApp, set: &Arc<SecretSet>) -> Result<Render
         .parent()
         .ok_or_else(|| HelperError::internal("the lock directory has no parent"))?;
     let scratch = Scratch::create(base, "kube")?;
-    render::copy(from.as_fd(), scratch.dir.as_fd())?;
+    let copied = render::copy(from.as_fd(), scratch.dir.as_fd())?;
+    *own |= copied.namespace().is_some_and(|ns| in_scope(role, &ns));
+    copied.check()?;
     let k3s = env
         .rt
         .programs
@@ -116,6 +156,7 @@ fn rendered(env: &KubeEnv, app: &KubeApp, set: &Arc<SecretSet>) -> Result<Render
     let out = Cmd::new(k3s)
         .lits(&["kubectl", "kustomize", "."])
         .cwd(scratch.dir.as_fd())
+        .no_network()
         .capture(&CaptureLimits {
             stdout_max: limits::RESPONSE_LINE,
             ..CaptureLimits::default()
@@ -249,7 +290,221 @@ struct Planned {
     managed: Vec<(ObjectRef, Value)>,
     /// What earlier applies made.
     recorded: BTreeSet<ObjectRef>,
+    /// The id of each orphan as it was looked at.
+    uids: BTreeMap<ObjectRef, String>,
     set: Arc<SecretSet>,
+}
+
+/// Who applies what the helper does, in an object's `managedFields`.
+const MANAGER: &str = "hlctrl";
+/// Who looks at a Secret ([`secrets_live`]).
+const LOOKER: &str = "hlctrl-look";
+
+/// The Secrets `wanted` as they are in the cluster. The credential may not
+/// read one, but the API answers a write with the object it leaves, and this
+/// is a dry run that writes nothing into it: what it returns never leaves the
+/// helper. One that is not there is not in the answer.
+fn secrets_live<'o>(
+    api: &Api<'_>,
+    wanted: impl Iterator<Item = &'o ObjectRef>,
+) -> Result<BTreeMap<ObjectRef, Value>, HelperError> {
+    let bare: Vec<Value> = wanted
+        .map(|o| {
+            json!({"apiVersion": "v1", "kind": "Secret",
+                   "metadata": {"name": o.name, "namespace": o.namespace}})
+        })
+        .collect();
+    if bare.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let c = api.kubectl()?.lits(&[
+        "apply",
+        "--server-side",
+        "--field-manager=hlctrl-look",
+        "--dry-run=server",
+        "--show-managed-fields",
+        "-o",
+        "json",
+        "-f",
+        "-",
+    ]);
+    let mut all = by_ref(&api.run(&c, &list_of(bare.iter()))?)?;
+    all.retain(|_, v| managers(v).any(|(m, _)| m != LOOKER));
+    Ok(all)
+}
+
+/// Who wrote into an object, and how (`Apply`, `Update`).
+fn managers(v: &Value) -> impl Iterator<Item = (&str, &str)> {
+    v.pointer("/metadata/managedFields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            (
+                m["manager"].as_str().unwrap_or_default(),
+                m["operation"].as_str().unwrap_or_default(),
+            )
+        })
+}
+
+/// The objects `wanted` that are in the cluster.
+fn live_of<'o>(
+    api: &Api<'_>,
+    wanted: impl Iterator<Item = &'o ObjectRef> + Clone,
+) -> Result<BTreeMap<ObjectRef, Value>, HelperError> {
+    let mut out = secrets_live(api, wanted.clone().filter(|o| o.kind == "Secret"))?;
+    for o in wanted.filter(|o| o.kind != "Secret") {
+        let path = kinds::api_path(o).unwrap_or_default();
+        match api.get(&ApiPath::Object(&path)) {
+            Ok(v) => {
+                out.insert(o.clone(), v);
+            }
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+fn uid(v: &Value) -> String {
+    v.pointer("/metadata/uid")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// An object as it was decided on: without what the cluster itself keeps
+/// writing into it.
+fn steady(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("status");
+    }
+    if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+        for k in ["managedFields", "resourceVersion", "generation"] {
+            m.remove(k);
+        }
+        if let Some(a) = m.get_mut("annotations").and_then(Value::as_object_mut) {
+            a.remove("deployment.kubernetes.io/revision");
+        }
+    }
+    v
+}
+
+/// The digest a decision is held to, keyed with the node's own key: some of
+/// `v` is what a Secret holds.
+fn digest(env: &KubeEnv, v: &Value) -> Result<Sha256Hex, HelperError> {
+    let mut keyed = env.records.key()?.to_vec();
+    keyed.extend(canonical_json(v).into_bytes());
+    Ok(Sha256Hex::of(&keyed))
+}
+
+/// Refuse an object whose pods would mount what no pod may.
+///
+/// # Errors
+///
+/// `denied`: `floor:host_path`, or `floor:host_path_link`.
+fn require_host_paths(o: &ObjectRef, judged: &judge::Judged) -> Result<(), HelperError> {
+    if let Some((path, floor)) = judged.floor.first() {
+        return Err(denied(
+            "floor:host_path",
+            path,
+            format!("{o} mounts {path}, which reaches {floor}: no pod may, for any caller"),
+        ));
+    }
+    require_links(o, judged)
+}
+
+/// # Errors
+///
+/// `denied` (`floor:host_path_link`) for a host path that goes through a link
+/// others than root can change.
+pub(super) fn require_links(o: &ObjectRef, judged: &judge::Judged) -> Result<(), HelperError> {
+    match judged.links.first() {
+        Some((path, at)) => Err(denied(
+            "floor:host_path_link",
+            path,
+            format!(
+                "{o} mounts {path}, and {at} on the way is a symlink that others than root can \
+                 point anywhere: mount what it leads to, or remove the link"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The ConfigMaps and Secrets that pods which reach out of their namespace
+/// read, in `namespaces`: whoever changes one decides what those pods do.
+fn read_by_privileged(
+    env: &KubeEnv,
+    bound: &judge::Bound,
+    namespaces: &[String],
+) -> Result<BTreeMap<ObjectRef, String>, HelperError> {
+    let api = env.open(&env.read)?;
+    let roots = crate::ops::compose::host_roots(&env.rt);
+    let mut out = BTreeMap::new();
+    let sources = WorkloadKind::ALL
+        .map(|k| (ApiPath::Workloads(k), "/spec/template/spec"))
+        .into_iter()
+        .chain([
+            (ApiPath::Pods, "/spec"),
+            (ApiPath::CronJobs, "/spec/jobTemplate/spec/template/spec"),
+        ]);
+    for (path, spec) in sources {
+        let got = api.get(&path)?;
+        let (items, more) = parse::items(&got);
+        if more {
+            return Err(HelperError::limit_exceeded(
+                "objects of the cluster",
+                crate::proto::kube_ops::KUBE_LIST_MAX as u64,
+                crate::proto::kube_ops::KUBE_LIST_MAX as u64 + 1,
+            ));
+        }
+        for v in items {
+            let o = kinds::object_ref(v);
+            let Some(s) = v.pointer(spec) else { continue };
+            if !namespaces.contains(&o.namespace)
+                || !judge::reaches_out(s, &o.namespace, bound, &RealHostFs, &roots)
+            {
+                continue;
+            }
+            for (kind, name) in judge::reads(s) {
+                out.insert(
+                    ObjectRef {
+                        kind: kind.to_string(),
+                        namespace: o.namespace.clone(),
+                        name,
+                    },
+                    o.name.clone(),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The names of a Secret's entries that differ, without a value.
+fn secret_fields(was: &Value, then: &Value) -> Vec<FieldChange> {
+    let keys = |v: &Value| -> BTreeMap<String, Value> {
+        v["data"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let (was, then) = (keys(was), keys(then));
+    was.keys()
+        .chain(then.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|k| was.get(*k) != then.get(*k))
+        .map(|k| FieldChange {
+            path: format!("data.{k}"),
+            before: None,
+            after: None,
+        })
+        .collect()
 }
 
 fn planned(
@@ -260,18 +515,22 @@ fn planned(
     prune: bool,
 ) -> Result<Planned, HelperError> {
     let set = secrets(&env.rt, role, &[app.as_str().to_string()].into()).set()?;
-    let Rendered { managed, unmanaged } = rendered(env, app, &set)?;
+    let fail = |e| scrubbed(&set, e);
     let recorded = env.records.read(app)?;
+    let Rendered { managed, unmanaged } = rendered(env, role, app, &recorded, &set)?;
     let orphans = orphans(env, app, &recorded, &managed)?;
     require_scope(role, app, managed.iter().map(|(o, _)| o).chain(&orphans))?;
+    // Only what the helper applied is this application's to delete: a record
+    // also holds what an apply that failed was about to make.
+    let mut doomed = live_of(api, orphans.iter()).map_err(fail)?;
+    doomed.retain(|_, v| managers(v).any(|m| m == (MANAGER, "Apply")));
 
-    let fail = |e| scrubbed(&set, e);
     let readable: Vec<&Value> = managed
         .iter()
         .filter(|(o, _)| o.kind != "Secret")
         .map(|(_, v)| v)
         .collect();
-    let live = if readable.is_empty() {
+    let mut live = if readable.is_empty() {
         BTreeMap::new()
     } else {
         let c = api
@@ -279,6 +538,11 @@ fn planned(
             .lits(&["get", "--ignore-not-found", "-o", "json", "-f", "-"]);
         by_ref(&api.run(&c, &list_of(readable.into_iter())).map_err(fail)?)?
     };
+    let secret = managed
+        .iter()
+        .map(|(o, _)| o)
+        .filter(|o| o.kind == "Secret");
+    live.extend(secrets_live(api, secret).map_err(fail)?);
     let next = if managed.is_empty() {
         BTreeMap::new()
     } else {
@@ -287,14 +551,16 @@ fn planned(
     };
 
     let roots = crate::ops::compose::host_roots(&env.rt);
+    let bound = bound(&env.open(&env.read)?);
     let mut plan = KubePlan {
         digest: Sha256Hex::of(b""),
         changes: Vec::new(),
         unchanged: 0,
         items: Vec::new(),
         unmanaged,
-        namespaces: namespaces(managed.iter().map(|(o, _)| o).chain(&orphans)),
-        orphans: orphans.into_iter().collect(),
+        claims: Vec::new(),
+        namespaces: namespaces(managed.iter().map(|(o, _)| o).chain(doomed.keys())),
+        orphans: doomed.keys().cloned().collect(),
         workloads: Vec::new(),
     };
     for (o, v) in &managed {
@@ -304,14 +570,8 @@ fn planned(
         let then = next.get(o).ok_or_else(|| {
             HelperError::internal(format!("the API's dry run says nothing of {o}"))
         })?;
-        let judged = judge::judge(then, &RealHostFs);
-        if let Some((path, floor)) = judged.floor.first() {
-            return Err(denied(
-                "floor:host_path",
-                path,
-                format!("{o} mounts {path}, which reaches {floor}: no pod may, for any caller"),
-            ));
-        }
+        let judged = judge::judge_bound(&judge::chosen(v, then), &RealHostFs, &bound);
+        require_host_paths(o, &judged)?;
         let pod_spec = |v: &Value| {
             kinds::of(v)
                 .and_then(|k| k.pod_spec)
@@ -323,23 +583,35 @@ fn planned(
             judge::items(
                 &o.to_string(),
                 &judged,
-                was.map(|w| judge::judge(w, &RealHostFs)).as_ref(),
+                was.map(|w| judge::judge_bound(w, &RealHostFs, &bound))
+                    .as_ref(),
                 &roots,
                 pinned,
             )
             .into_iter()
             .filter(|i| i.status == ItemStatus::New),
         );
+        if let Some(w) = was {
+            let pods = then.pointer("/spec/replicas").and_then(Value::as_u64);
+            plan.claims
+                .extend(judge::claims_lost(w, Some(pods.unwrap_or(1))));
+        }
         let mut change = ObjectChange {
             object: o.clone(),
             action: ChangeAction::Create,
             fields: Vec::new(),
             more: 0,
         };
-        if o.kind == "Secret" {
-            change.action = ChangeAction::Write;
-        } else if let Some(w) = was {
-            (change.fields, change.more) = diff::fields(w, then, &|s| set.scrub_in_place(s));
+        if let Some(w) = was {
+            if o.kind == "Secret" {
+                change.fields = secret_fields(w, then);
+                if change.fields.is_empty() {
+                    plan.unchanged += 1;
+                    continue;
+                }
+            } else {
+                (change.fields, change.more) = diff::fields(w, then, &|s| set.scrub_in_place(s));
+            }
             if change.fields.is_empty() {
                 plan.unchanged += 1;
                 continue;
@@ -351,24 +623,62 @@ fn planned(
         }
         plan.changes.push(change);
     }
+    if prune {
+        for v in doomed.values() {
+            plan.claims.extend(judge::claims_lost(v, None));
+        }
+    }
     for i in &mut plan.items {
         i.item.for_each_text(|s| set.scrub_in_place(s));
     }
     let decided = json!({
-        "objects": managed
-            .iter()
-            .map(|(o, v)| if o.kind == "Secret" { json!(o) } else { v.clone() })
-            .collect::<Vec<_>>(),
+        "objects": managed.iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "live": live.values().map(steady).collect::<Vec<_>>(),
         "items": plan.items,
-        "prune": prune.then_some(&plan.orphans),
+        "claims": plan.claims,
+        "prune": prune.then(|| doomed.iter().map(|(o, v)| (o, uid(v))).collect::<Vec<_>>()),
     });
-    plan.digest = Sha256Hex::of(canonical_json(&decided).as_bytes());
+    plan.digest = digest(env, &decided)?;
+    if matches!(role, KubeRole::Tenant(_)) {
+        require_not_read_by_privileged(env, &bound, &plan)?;
+    }
     Ok(Planned {
         plan,
         managed,
         recorded,
+        uids: doomed.iter().map(|(o, v)| (o.clone(), uid(v))).collect(),
         set,
     })
+}
+
+/// # Errors
+///
+/// `denied` (`kube:read_by_privileged`) when the plan changes what a pod that
+/// reaches out of its namespace reads.
+fn require_not_read_by_privileged(
+    env: &KubeEnv,
+    bound: &judge::Bound,
+    plan: &KubePlan,
+) -> Result<(), HelperError> {
+    let read = |o: &ObjectRef| matches!(o.kind.as_str(), "ConfigMap" | "Secret");
+    if !plan.changes.iter().any(|c| read(&c.object)) {
+        return Ok(());
+    }
+    let held = read_by_privileged(env, bound, &plan.namespaces)?;
+    for c in &plan.changes {
+        if let Some(by) = held.get(&c.object) {
+            return Err(denied(
+                "kube:read_by_privileged",
+                &c.object.to_string(),
+                format!(
+                    "{} is read by {by}, which reaches the host or has an identity in the \
+                     cluster: the admin changes it",
+                    c.object
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What earlier applies of `app` made and neither its manifests nor another
@@ -426,7 +736,23 @@ fn require_contained(
             serde_json::to_value(&plan.items).unwrap_or_default(),
         ));
     }
+    require_claims(role, &plan.claims)?;
     require_guards(role, deleted)
+}
+
+/// # Errors
+///
+/// `denied` (`kube:claim_deletion`) for a tenant, when claims go with what it
+/// changes.
+pub(super) fn require_claims(role: &KubeRole, claims: &[ObjectRef]) -> Result<(), HelperError> {
+    match (role, claims.first()) {
+        (KubeRole::Tenant(_), Some(o)) => Err(denied(
+            "kube:claim_deletion",
+            &o.to_string(),
+            format!("{o} would be deleted with its data: the admin does that"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn require_guards(role: &KubeRole, deleted: &[ObjectRef]) -> Result<(), HelperError> {
@@ -446,6 +772,7 @@ fn apply(env: &KubeEnv, p: &KubeApplyParams) -> Result<KubeApplied, HelperError>
         plan,
         managed,
         recorded,
+        uids,
         set,
     } = planned(env, &api, &p.role, &p.app, p.prune)?;
     if p.expected_digest
@@ -471,7 +798,7 @@ fn apply(env: &KubeEnv, p: &KubeApplyParams) -> Result<KubeApplied, HelperError>
         api.run(&apply_cmd(&api, false)?, &input)
             .map_err(|e| scrubbed(&set, e))?;
     }
-    let pruned = delete(&api, doomed)?;
+    let pruned = delete(&api, doomed, &uids)?;
     env.records
         .write(&p.app, &objects.into_iter().chain(kept).collect())?;
     Ok(KubeApplied { plan, pruned })
@@ -482,12 +809,17 @@ const CLAIM: &str = "PersistentVolumeClaim";
 
 /// Delete `objects`, what exposes the pods first and what they read last.
 /// Returns those that were there.
-fn delete(api: &Api<'_>, mut objects: Vec<ObjectRef>) -> Result<Vec<ObjectRef>, HelperError> {
+/// Each is the one that was looked at (`uids`), or it is a `conflict`.
+fn delete(
+    api: &Api<'_>,
+    mut objects: Vec<ObjectRef>,
+    uids: &BTreeMap<ObjectRef, String>,
+) -> Result<Vec<ObjectRef>, HelperError> {
     objects
         .sort_by_key(|o| std::cmp::Reverse(kinds::MANAGED.iter().position(|m| m.kind == o.kind)));
     let mut gone = Vec::new();
     for o in objects {
-        if api.delete(&o, None)? {
+        if api.delete(&o, uids.get(&o).map(String::as_str))? {
             gone.push(o);
         }
     }
@@ -498,48 +830,49 @@ fn remove(env: &KubeEnv, p: &KubeRemoveParams) -> Result<KubeRemoved, HelperErro
     let api = env.open(&env.deploy)?;
     let set = secrets(&env.rt, &p.role, &[p.app.as_str().to_string()].into()).set()?;
     let recorded = env.records.read(&p.app)?;
-    let Rendered { managed, unmanaged } = match rendered(env, &p.app, &set) {
+    let Rendered { managed, unmanaged } = match rendered(env, &p.role, &p.app, &recorded, &set) {
         // The manifests went first: what was applied is still known.
         Err(e) if e.kind == ErrorKind::NotFound && !recorded.is_empty() => Rendered::default(),
         r => r?,
     };
-    let mut all: BTreeSet<ObjectRef> = managed.into_iter().map(|(o, _)| o).collect();
+    let held: BTreeSet<ObjectRef> = managed.into_iter().map(|(o, _)| o).collect();
+    let mut all = held.clone();
     all.extend(recorded);
     for o in env.records.of_others(&p.app)? {
         all.remove(&o);
     }
     require_scope(&p.role, &p.app, all.iter())?;
     let namespaces = namespaces(all.iter());
-    let (kept, mut objects): (Vec<ObjectRef>, Vec<ObjectRef>) =
+    let (kept, objects): (Vec<ObjectRef>, Vec<ObjectRef>) =
         all.into_iter().partition(|o| o.kind == CLAIM);
-    // What is not there is not listed. A Secret cannot be looked at.
-    let mut there = Vec::new();
-    for o in objects.drain(..) {
-        let found = o.kind == "Secret" || {
-            let path = kinds::api_path(&o).unwrap_or_default();
-            match api.get(&ApiPath::Object(&path)) {
-                Ok(_) => true,
-                Err(e) if e.kind == ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            }
-        };
-        if found {
-            there.push(o);
-        }
-    }
+    // What is not there is not listed; nor is what the manifests do not hold
+    // and the helper never applied ([`planned`]).
+    let mut live = live_of(&api, objects.iter()).map_err(|e| scrubbed(&set, e))?;
+    live.retain(|o, v| held.contains(o) || managers(v).any(|m| m == (MANAGER, "Apply")));
+    let mut there: Vec<ObjectRef> = live.keys().cloned().collect();
+    let claims: Vec<ObjectRef> = live
+        .values()
+        .flat_map(|v| judge::claims_lost(v, None))
+        .collect();
     require_guards(&p.role, &there)?;
-    let digest = Sha256Hex::of(canonical_json(&json!(there)).as_bytes());
+    require_claims(&p.role, &claims)?;
+    let uids: BTreeMap<ObjectRef, String> = live.iter().map(|(o, v)| (o.clone(), uid(v))).collect();
+    let digest = digest(
+        env,
+        &json!({"objects": uids.iter().collect::<Vec<_>>(), "claims": claims}),
+    )?;
     if p.expected_digest.as_ref().is_some_and(|d| *d != digest) {
         return Err(changed("what the application has in the cluster"));
     }
     if !p.dry_run {
-        there = delete(&api, there)?;
+        there = delete(&api, there, &uids)?;
         env.records.write(&p.app, &kept.iter().cloned().collect())?;
     }
     Ok(KubeRemoved {
         digest,
         namespaces,
         objects: there,
+        claims,
         kept,
         unmanaged,
     })

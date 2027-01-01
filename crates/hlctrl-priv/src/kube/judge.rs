@@ -13,11 +13,11 @@ use serde_json::Value;
 
 use super::kinds;
 use crate::baseline::item::{HostRoots, Item, elevated};
-use crate::compose::hostfs::HostFs;
+use crate::compose::hostfs::{HostFs, HostFsError};
 use crate::path::NormPath;
 use crate::policy::is_at_or_beneath;
 use crate::proto::docker_ops::{ItemStatus, RenderItem};
-use crate::proto::kube_write::canonical;
+use crate::proto::kube_write::{ObjectRef, canonical};
 use crate::proto::role::NamespaceKind;
 
 /// Host paths no pod may mount, for any caller: the kernel's interfaces, the
@@ -78,6 +78,9 @@ pub struct Judged {
     pub items: BTreeSet<(Item, String)>,
     /// A host path under [`HOST_PATH_FLOOR`], as written, and the entry.
     pub floor: Vec<(String, &'static str)>,
+    /// A host path through a symlink that others than root can change, and
+    /// where the link is: what the path reaches is theirs to choose.
+    pub links: Vec<(String, String)>,
 }
 
 impl Judged {
@@ -268,13 +271,15 @@ fn writable(spec: &Value, name: &str) -> bool {
 
 fn host_path(j: &mut Judged, written: &str, rw: bool, host: &dyn HostFs) {
     let lexical = NormPath::parse(written).ok();
-    // What the kubelet mounts is where the links lead. One the helper does
-    // not trust enough to follow is judged as written, and is an item of its
-    // own whatever it is compared with.
-    let real = lexical
-        .as_ref()
-        .and_then(|p| host.canonicalize(p).ok())
-        .map(|c| c.real);
+    // What the kubelet mounts is where the links lead.
+    let real = match lexical.as_ref().map(|p| host.canonicalize(p)) {
+        Some(Ok(c)) => Some(c.real),
+        Some(Err(HostFsError::Symlink { at })) => {
+            j.links.push((written.to_string(), at));
+            None
+        }
+        _ => None,
+    };
     for p in [&lexical, &real].into_iter().flatten() {
         if let Some(floor) = host_path_floor(p) {
             j.floor.push((written.to_string(), floor));
@@ -398,6 +403,134 @@ fn pod(j: &mut Judged, spec: &Value, host: &dyn HostFs) {
     }
 }
 
+/// What a claim's spec says of which volume it takes. Without any of it the
+/// claim gets a new volume of the cluster's default class; with it, a volume
+/// that is there already, the host directory another one is made of included.
+fn claim(j: &mut Judged, spec: &Value) {
+    for k in [
+        "volumeName",
+        "selector",
+        "storageClassName",
+        "dataSource",
+        "dataSourceRef",
+        "volumeAttributesClassName",
+    ] {
+        if let Some(x) = spec.get(k).filter(|x| !x.is_null()) {
+            j.other("volume", format!("claim.{k}"), x);
+        }
+    }
+}
+
+/// `then`, what the API would leave of the manifest `v`, without what the API
+/// chose by itself: a claim's default class, and a port of the node it drew,
+/// which is another one each time it is asked.
+pub fn chosen(v: &Value, then: &Value) -> Value {
+    let mut out = then.clone();
+    let kind = kinds::of(v).map(|k| k.kind);
+    if kind == Some("PersistentVolumeClaim")
+        && v.pointer("/spec/storageClassName").is_none()
+        && let Some(s) = out.pointer_mut("/spec").and_then(Value::as_object_mut)
+    {
+        s.remove("storageClassName");
+    }
+    if kind == Some("Service") {
+        let same = |a: &Value, b: &Value| {
+            let proto = |p: &Value| match text(p, "/protocol") {
+                "" => "TCP".to_string(),
+                t => t.to_string(),
+            };
+            a["port"] == b["port"] && proto(a) == proto(b)
+        };
+        let written = list(v, "/spec/ports");
+        for p in out
+            .pointer_mut("/spec/ports")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let named = written
+                .iter()
+                .any(|w| same(w, p) && w.get("nodePort").is_some());
+            if let Some(p) = p.as_object_mut().filter(|_| !named) {
+                p.remove("nodePort");
+            }
+        }
+    }
+    out
+}
+
+/// The claims a StatefulSet's controller deletes when `v`, as it runs, goes
+/// to `to` pods, or away (`None`).
+pub fn claims_lost(v: &Value, to: Option<u64>) -> Vec<ObjectRef> {
+    let when = if to.is_some() {
+        "whenScaled"
+    } else {
+        "whenDeleted"
+    };
+    if kinds::of(v).map(|k| k.kind) != Some("StatefulSet")
+        || text(
+            v,
+            &format!("/spec/persistentVolumeClaimRetentionPolicy/{when}"),
+        ) != "Delete"
+    {
+        return Vec::new();
+    }
+    let o = kinds::object_ref(v);
+    let first = v
+        .pointer("/spec/ordinals/start")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let pods = v
+        .pointer("/spec/replicas")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    (to.unwrap_or(0)..pods)
+        .flat_map(|i| {
+            list(v, "/spec/volumeClaimTemplates").iter().map({
+                let o = &o;
+                move |c| ObjectRef {
+                    kind: "PersistentVolumeClaim".to_string(),
+                    namespace: o.namespace.clone(),
+                    name: format!("{}-{}-{}", text(c, "/metadata/name"), o.name, first + i),
+                }
+            })
+        })
+        .collect()
+}
+
+/// The ConfigMaps and Secrets the pods of `spec` read, as (kind, name).
+pub fn reads(spec: &Value) -> BTreeSet<(&'static str, String)> {
+    fn add(out: &mut BTreeSet<(&'static str, String)>, kind: &'static str, name: &Value) {
+        if let Some(n) = name.as_str() {
+            out.insert((kind, n.to_string()));
+        }
+    }
+    let (map, secret) = ("ConfigMap", "Secret");
+    let mut out = BTreeSet::new();
+    for v in list(spec, "/volumes") {
+        add(&mut out, map, &v["configMap"]["name"]);
+        add(&mut out, secret, &v["secret"]["secretName"]);
+        for s in list(v, "/projected/sources") {
+            add(&mut out, map, &s["configMap"]["name"]);
+            add(&mut out, secret, &s["secret"]["name"]);
+        }
+    }
+    for c in ["/initContainers", "/containers", "/ephemeralContainers"]
+        .into_iter()
+        .flat_map(|p| list(spec, p))
+    {
+        for e in list(c, "/envFrom") {
+            add(&mut out, map, &e["configMapRef"]["name"]);
+            add(&mut out, secret, &e["secretRef"]["name"]);
+        }
+        for e in list(c, "/env") {
+            add(&mut out, map, &e["valueFrom"]["configMapKeyRef"]["name"]);
+            add(&mut out, secret, &e["valueFrom"]["secretKeyRef"]["name"]);
+        }
+    }
+    out
+}
+
 /// What `v`, an object of a managed kind, reaches outside its namespace.
 pub fn judge(v: &Value, host: &dyn HostFs) -> Judged {
     let mut j = Judged::default();
@@ -434,6 +567,24 @@ pub fn judge(v: &Value, host: &dyn HostFs) -> Judged {
             let t = text(v, "/spec/type");
             if !t.is_empty() && t != "ClusterIP" {
                 j.other("service_exposed", "service.type", &v["spec"]["type"]);
+                // Each port is one of the node's.
+                for p in list(v, "/spec/ports") {
+                    let proto = match text(p, "/protocol") {
+                        "" => "TCP",
+                        t => t,
+                    };
+                    let port = Value::String(format!("{}/{proto}", canonical(&p["port"])));
+                    j.other("service_exposed", "service.port", &port);
+                    if let Some(n) = p.get("nodePort").filter(|n| n.as_u64() != Some(0)) {
+                        j.other("service_exposed", "service.nodePort", n);
+                    }
+                }
+                // Taking a limit away is an item too.
+                let from = match v.pointer("/spec/loadBalancerSourceRanges") {
+                    Some(r) if !list(v, "/spec/loadBalancerSourceRanges").is_empty() => r.clone(),
+                    _ => Value::String("any".to_string()),
+                };
+                j.other("service_exposed", "service.from", &from);
             }
             for (k, p) in [
                 ("externalIPs", "/spec/externalIPs"),
@@ -470,9 +621,21 @@ pub fn judge(v: &Value, host: &dyn HostFs) -> Judged {
         }
         // What may reach the pods, whole: any change of it is a new item.
         "NetworkPolicy" => j.other("network_policy", "networkPolicy", &v["spec"]),
-        "PersistentVolumeClaim" => {
-            if let Some(n) = v.pointer("/spec/volumeName") {
-                j.other("volume", "claim.volumeName", n);
+        "PersistentVolumeClaim" => claim(&mut j, &v["spec"]),
+        "StatefulSet" => {
+            for c in list(v, "/spec/volumeClaimTemplates") {
+                claim(&mut j, &c["spec"]);
+            }
+            // The claims, and the data in them, go with the pods.
+            for when in ["whenDeleted", "whenScaled"] {
+                let p = format!("/spec/persistentVolumeClaimRetentionPolicy/{when}");
+                if text(v, &p) == "Delete" {
+                    j.other(
+                        "claim_deletion",
+                        format!("claims.{when}"),
+                        &Value::String("Delete".to_string()),
+                    );
+                }
             }
         }
         _ => {}
@@ -524,14 +687,122 @@ pub fn items(
         .collect()
 }
 
-/// Whether a command run in a pod of this spec reaches past its namespace: a
-/// root-equivalent item, a path of the floor or an identity of its own in the
-/// cluster.
-pub fn reaches_out(spec: &Value, host: &dyn HostFs, roots: &HostRoots) -> bool {
+/// Who the cluster's role bindings give rights to, of the service accounts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// (namespace, account).
+    accounts: BTreeSet<(String, String)>,
+    /// Every account of these namespaces.
+    namespaces: BTreeSet<String>,
+    /// Every account there is, or it is not known which.
+    all: bool,
+}
+
+/// The cluster roles that Kubernetes gives every account, which tell it about
+/// itself and the API alone.
+const EVERYBODYS_ROLES: &[&str] = &[
+    "system:basic-user",
+    "system:discovery",
+    "system:public-info-viewer",
+    "system:service-account-issuer-discovery",
+];
+
+impl Bound {
+    /// When the bindings could not be read: nobody is known to have no rights.
+    pub fn unknown() -> Self {
+        Self {
+            all: true,
+            ..Self::default()
+        }
+    }
+
+    /// From the items of the RoleBindings and ClusterRoleBindings.
+    pub fn of<'v>(bindings: impl Iterator<Item = &'v Value>) -> Self {
+        let mut out = Self::default();
+        for b in bindings {
+            if EVERYBODYS_ROLES.contains(&text(b, "/roleRef/name")) {
+                continue;
+            }
+            for s in list(b, "/subjects") {
+                let name = text(s, "/name");
+                match text(s, "/kind") {
+                    "ServiceAccount" => {
+                        out.accounts
+                            .insert((text(s, "/namespace").to_string(), name.to_string()));
+                    }
+                    "Group"
+                        if matches!(name, "system:serviceaccounts" | "system:authenticated") =>
+                    {
+                        out.all = true;
+                    }
+                    "Group" => {
+                        if let Some(ns) = name.strip_prefix("system:serviceaccounts:") {
+                            out.namespaces.insert(ns.to_string());
+                        }
+                    }
+                    "User" => {
+                        if let Some((ns, a)) = name
+                            .strip_prefix("system:serviceaccount:")
+                            .and_then(|r| r.split_once(':'))
+                        {
+                            out.accounts.insert((ns.to_string(), a.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the pods of `spec` get the token of their namespace's
+    /// `default` account, and it has rights. Another account is an item
+    /// whatever it may do.
+    fn default_account(&self, namespace: &str, spec: &Value) -> bool {
+        let none = spec.pointer("/automountServiceAccountToken") == Some(&Value::Bool(false));
+        let account = text(spec, "/serviceAccountName");
+        !none
+            && matches!(account, "" | "default")
+            && (self.all
+                || self.namespaces.contains(namespace)
+                || self
+                    .accounts
+                    .contains(&(namespace.to_string(), "default".to_string())))
+    }
+}
+
+/// [`judge`], with the identity the pods of `v` get without naming one.
+pub fn judge_bound(v: &Value, host: &dyn HostFs, bound: &Bound) -> Judged {
+    let mut j = judge(v, host);
+    let spec = kinds::of(v)
+        .and_then(|k| k.pod_spec)
+        .and_then(|p| v.pointer(p));
+    if spec.is_some_and(|s| bound.default_account(&kinds::object_ref(v).namespace, s)) {
+        j.other(
+            "service_account",
+            "serviceAccountName",
+            &Value::String("default".to_string()),
+        );
+    }
+    j
+}
+
+/// Whether a command run in a pod of this spec, in `namespace`, reaches past
+/// it: a root-equivalent item, a path of the floor, one through a link others
+/// can change, or an identity in the cluster.
+pub fn reaches_out(
+    spec: &Value,
+    namespace: &str,
+    bound: &Bound,
+    host: &dyn HostFs,
+    roots: &HostRoots,
+) -> bool {
     let mut j = Judged::default();
     pod(&mut j, spec, host);
     let all: BTreeSet<Item> = j.items.iter().map(|(i, _)| i.clone()).collect();
     !j.floor.is_empty()
+        || !j.links.is_empty()
+        || bound.default_account(namespace, spec)
         || j.items
             .iter()
             .any(|(i, rule)| rule == SERVICE_ACCOUNT || elevated(i, &all, roots))
@@ -669,10 +940,6 @@ mod tests {
         let net = "networking.k8s.io/v1";
         for (v, rule) in [
             (
-                o("Service", "v1", json!({"spec": {"type": "NodePort"}})),
-                "kube:service_exposed",
-            ),
-            (
                 o(
                     "Service",
                     "v1",
@@ -750,6 +1017,158 @@ mod tests {
         ] {
             assert_eq!(hit(p), None, "{p}");
         }
+    }
+
+    /// Which volume a claim takes is an item, in a StatefulSet's template too,
+    /// unless the API chose it.
+    #[test]
+    fn a_claim_on_a_certain_volume_is_an_item() {
+        let claim = |spec: Value| {
+            json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                                         "metadata": {"name": "a"}, "spec": spec})
+        };
+        let set = |spec: Value| {
+            json!({"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"name": "a"},
+                   "spec": {"volumeClaimTemplates": [{"metadata": {"name": "d"}, "spec": spec}]}})
+        };
+        for spec in [
+            json!({"volumeName": "pv1"}),
+            json!({"selector": {"matchLabels": {"a": "b"}}}),
+            json!({"storageClassName": ""}),
+            json!({"dataSource": {"kind": "PersistentVolumeClaim", "name": "b"}}),
+            json!({"dataSourceRef": {"kind": "X", "name": "b"}}),
+        ] {
+            assert_eq!(rules(&claim(spec.clone())), ["kube:volume"], "{spec}");
+            assert_eq!(rules(&set(spec.clone())), ["kube:volume"], "{spec}");
+        }
+        let plain = json!({"accessModes": ["ReadWriteOnce"]});
+        assert!(rules(&claim(plain.clone())).is_empty());
+        let then = claim(json!({"accessModes": ["ReadWriteOnce"], "storageClassName": "local"}));
+        assert!(rules(&chosen(&claim(plain), &then)).is_empty());
+        assert_eq!(rules(&chosen(&then, &then)), ["kube:volume"]);
+    }
+
+    #[test]
+    fn a_new_port_of_the_node_is_an_item_and_a_drawn_one_is_not() {
+        let svc = |ports: Value| {
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "a"},
+                   "spec": {"type": "LoadBalancer", "ports": ports}})
+        };
+        let roots = HostRoots::new([]);
+        let new = |v: &Value, live: &Value| -> Vec<String> {
+            let j = |v| judge(v, &RealHostFs);
+            items("x", &j(v), Some(&j(live)), &roots, false)
+                .into_iter()
+                .filter(|i| i.status == ItemStatus::New)
+                .map(|i| format!("{:?}", i.item))
+                .collect()
+        };
+        let one = svc(json!([{"port": 80}]));
+        assert!(new(&one, &one).is_empty());
+        let two = svc(json!([{"port": 80}, {"port": 443}]));
+        assert_eq!(new(&two, &one).len(), 1);
+        let drawn = svc(json!([{"port": 80, "protocol": "TCP", "nodePort": 30123}]));
+        assert!(new(&chosen(&one, &drawn), &one).is_empty());
+        assert_eq!(new(&chosen(&drawn, &drawn), &one).len(), 1);
+        let mut limited = one.clone();
+        limited["spec"]["loadBalancerSourceRanges"] = json!(["192.0.2.0/24"]);
+        assert_eq!(new(&one, &limited).len(), 1);
+    }
+
+    #[test]
+    fn claims_go_with_a_statefulset_that_says_so() {
+        let mut v = json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {"name": "db", "namespace": "media"},
+            "spec": {"replicas": 3, "volumeClaimTemplates": [{"metadata": {"name": "d"}}]}});
+        assert!(claims_lost(&v, Some(0)).is_empty() && claims_lost(&v, None).is_empty());
+        v["spec"]["persistentVolumeClaimRetentionPolicy"] =
+            json!({"whenScaled": "Delete", "whenDeleted": "Retain"});
+        assert_eq!(rules(&v), ["kube:claim_deletion"]);
+        let lost: Vec<String> = claims_lost(&v, Some(1))
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(lost, ["d-db-1", "d-db-2"]);
+        assert!(claims_lost(&v, None).is_empty() && claims_lost(&v, Some(3)).is_empty());
+    }
+
+    /// A link somebody else can change is not followed, and is said.
+    #[test]
+    fn a_link_that_others_can_change_is_told() {
+        struct Linked;
+        impl HostFs for Linked {
+            fn canonicalize(
+                &self,
+                _: &NormPath,
+            ) -> Result<crate::compose::hostfs::Canonical, HostFsError> {
+                Err(HostFsError::Symlink {
+                    at: "/srv/x".to_string(),
+                })
+            }
+            fn has_secrets_dir(&self, _: &NormPath) -> Result<bool, HostFsError> {
+                Ok(false)
+            }
+            fn scan_secrets_dirs(
+                &self,
+                _: &NormPath,
+                _: &[NormPath],
+            ) -> Result<crate::compose::hostfs::Scan, HostFsError> {
+                Ok(crate::compose::hostfs::Scan::Clean)
+            }
+        }
+        let v = deployment(json!({"volumes": [{"name": "v", "hostPath": {"path": "/srv/x/y"}}]}));
+        assert_eq!(
+            judge(&v, &Linked).links,
+            [("/srv/x/y".to_string(), "/srv/x".to_string())]
+        );
+    }
+
+    /// The namespace's own account counts when something gives it rights.
+    #[test]
+    fn a_default_account_with_rights_is_an_identity() {
+        let roots = HostRoots::new([]);
+        let to = |role: &str, s: Value| json!({"roleRef": {"name": role}, "subjects": [s]});
+        let out = |b: &Bound, spec: Value| reaches_out(&spec, "media", b, &RealHostFs, &roots);
+        let group = |n: &str| json!({"kind": "Group", "name": n});
+        for s in [
+            json!({"kind": "ServiceAccount", "namespace": "media", "name": "default"}),
+            json!({"kind": "User", "name": "system:serviceaccount:media:default"}),
+            group("system:serviceaccounts:media"),
+            group("system:serviceaccounts"),
+            group("system:authenticated"),
+        ] {
+            let b = Bound::of([to("edit", s.clone())].iter());
+            assert!(out(&b, json!({})), "{s}");
+            assert!(!out(&b, json!({"automountServiceAccountToken": false})));
+            let v = deployment(json!({}));
+            assert_eq!(judge_bound(&v, &RealHostFs, &b).items.len(), 1);
+        }
+        for b in [
+            to("system:discovery", group("system:authenticated")),
+            to("edit", group("system:serviceaccounts:other")),
+            to(
+                "edit",
+                json!({"kind": "ServiceAccount", "namespace": "media", "name": "ops"}),
+            ),
+        ] {
+            assert!(!out(&Bound::of([b.clone()].iter()), json!({})), "{b}");
+        }
+        assert!(out(&Bound::unknown(), json!({})));
+    }
+
+    #[test]
+    fn what_a_pod_reads_is_found_wherever_it_is_named() {
+        let got = reads(&json!({
+            "volumes": [{"configMap": {"name": "a"}}, {"secret": {"secretName": "b"}},
+                {"projected": {"sources": [{"configMap": {"name": "c"}},
+                                           {"secret": {"name": "d"}}]}}],
+            "initContainers": [{"envFrom": [{"configMapRef": {"name": "e"}},
+                                            {"secretRef": {"name": "f"}}]}],
+            "containers": [{"env": [{"name": "X", "value": "1"},
+                {"name": "Y", "valueFrom": {"configMapKeyRef": {"name": "g"}}},
+                {"name": "Z", "valueFrom": {"secretKeyRef": {"name": "h"}}}]}]}));
+        let names: Vec<&str> = got.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["a", "c", "e", "g", "b", "d", "f", "h"]);
     }
 
     /// What runs already is the status quo, for a tenant too, unless it

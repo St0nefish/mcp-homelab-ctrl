@@ -66,6 +66,18 @@ impl<'a> McpJudge<'a> {
 #[async_trait]
 impl LifecycleJudge for McpJudge<'_> {
     async fn approve(&self, ask: &ApprovalAsk) -> Result<(), HlError> {
+        if ask.starts {
+            self.server
+                .compose_beside_k3s(
+                    self.principal,
+                    self.tool,
+                    &ask.op,
+                    self.inv,
+                    &ask.node,
+                    &ask.project,
+                )
+                .await?;
+        }
         let items = self
             .server
             .approve_lifecycle(self.principal, self.tool, ask)

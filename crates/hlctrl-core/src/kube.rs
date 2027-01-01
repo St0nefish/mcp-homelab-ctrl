@@ -1168,6 +1168,45 @@ pub async fn note_path_users(
     }
 }
 
+/// [`note_path_users`] of a ZFS dataset's mountpoint, where the node runs k3s.
+pub async fn note_dataset_users(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    scope: &Scope,
+    node: &str,
+    dataset: &hlctrl_priv::proto::zfs_ops::Dataset,
+    body: &mut Value,
+) {
+    use hlctrl_priv::proto::zfs_ops::{ListDepth, ListView, ZfsDepthN, ZfsList, ZfsListParams};
+    if nodes(inv, scope, Some(node)).is_empty() {
+        return;
+    }
+    let listed = async {
+        client_of(runner, inv, cfg, node)?
+            .call::<ZfsList>(&ZfsListParams {
+                root: dataset.clone(),
+                depth: ListDepth::Exact(ZfsDepthN::ZERO),
+                view: ListView::Mountpoints,
+            })
+            .await
+    };
+    match listed.await {
+        Ok(l) => {
+            let at: Vec<&str> = l
+                .rows
+                .iter()
+                .filter_map(|r| r.mountpoint.as_deref())
+                .filter(|m| m.starts_with('/'))
+                .collect();
+            note_path_users(runner, inv, cfg, scope, node, &at, body).await;
+        }
+        Err(e) => {
+            body["kubernetes_note"] = json!(format!("k3s was not checked: {}", error_chain(&e)));
+        }
+    }
+}
+
 /// [`note_path_users`]' answer in lines, for a terminal.
 pub fn path_users_lines(body: &Value) -> Vec<String> {
     let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();

@@ -22582,19 +22582,11 @@
                 "items": {
                   "properties": {
                     "action": {
-                      "oneOf": [
-                        {
-                          "enum": [
-                            "create",
-                            "update"
-                          ],
-                          "type": "string"
-                        },
-                        {
-                          "const": "write",
-                          "type": "string"
-                        }
-                      ]
+                      "enum": [
+                        "create",
+                        "update"
+                      ],
+                      "type": "string"
                     },
                     "fields": {
                       "items": {
@@ -22639,6 +22631,27 @@
                   },
                   "required": [
                     "action",
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "claims": {
+                "items": {
+                  "properties": {
+                    "kind": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "namespace": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
                     "kind",
                     "name"
                   ],
@@ -23322,19 +23335,11 @@
             "items": {
               "properties": {
                 "action": {
-                  "oneOf": [
-                    {
-                      "enum": [
-                        "create",
-                        "update"
-                      ],
-                      "type": "string"
-                    },
-                    {
-                      "const": "write",
-                      "type": "string"
-                    }
-                  ]
+                  "enum": [
+                    "create",
+                    "update"
+                  ],
+                  "type": "string"
                 },
                 "fields": {
                   "items": {
@@ -23379,6 +23384,27 @@
               },
               "required": [
                 "action",
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "claims": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "type": "string"
+                }
+              },
+              "required": [
                 "kind",
                 "name"
               ],
@@ -25155,6 +25181,27 @@
       },
       "result": {
         "properties": {
+          "claims": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "digest": {
             "type": "string"
           },
@@ -25269,6 +25316,9 @@
                 "type": "object"
               }
             ]
+          },
+          "delete_claims": {
+            "type": "boolean"
           },
           "kind": {
             "enum": [

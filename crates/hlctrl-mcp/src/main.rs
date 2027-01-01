@@ -6068,7 +6068,8 @@ impl HomelabServer {
                        they must all be unheld and uncloned (for a grant, `pre-*` too). A \
                        dataset mounted where the helper's own files are is `denied` (rule \
                        `helper_integrity`). Containers using the \
-                       dataset are not stopped or restarted — that is the caller's decision. \
+                       dataset are not stopped or restarted — that is the caller's decision; \
+                       on a k3s node `kubernetes` lists the workloads that mount it. \
                        A successful rollback with a `reason` is recorded in the changelog."
     )]
     async fn homelab_dataset_rollback(
@@ -6088,6 +6089,10 @@ impl HomelabServer {
             info!(snapshot = %auth.snapshot, node = %auth.node, reason = ?p.reason,
                 destroy_later = p.destroy_later, "homelab_dataset_rollback: rolling back");
             let out = self.dataset_rollback_of(&auth, p.destroy_later).await?;
+            let mut k3s = json!({});
+            let dataset = auth.snapshot.dataset().clone().into();
+            self.note_k3s_dataset_users(&principal, &auth.node, &dataset, &mut k3s)
+                .await?;
             let changelog = self
                 .log_change(
                     PolicyKey::global(OP),
@@ -6099,7 +6104,11 @@ impl HomelabServer {
                     p.changelog,
                 )
                 .await;
-            Ok(node_body(&auth.node, &out, Some(changelog)))
+            let mut body = node_body(&auth.node, &out, Some(changelog));
+            if let (Value::Object(b), Value::Object(k)) = (&mut body, k3s) {
+                b.extend(k);
+            }
+            Ok(body)
         }
         .await;
         reply(result)
@@ -8884,7 +8893,11 @@ impl HomelabServer {
             self.enforce_policy(op, Some(&auth.project.project), p.reason.as_deref())?;
             let starts = matches!(
                 p.operation,
-                ComposeOperation::Up | ComposeOperation::Start | ComposeOperation::Rebuild
+                // A restart starts what was stopped too.
+                ComposeOperation::Up
+                    | ComposeOperation::Start
+                    | ComposeOperation::Restart
+                    | ComposeOperation::Rebuild
             );
             let beside_k3s = if starts {
                 let (node, project) = (&auth.project.node, &auth.project.project);

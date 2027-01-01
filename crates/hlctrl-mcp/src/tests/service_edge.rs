@@ -1145,3 +1145,51 @@ fn update_params_refuse_unknown_fields() {
         assert!(e.to_string().contains("unknown field"), "{k}: {e}");
     }
 }
+
+/// A create or update that starts the project looks first whether k3s runs
+/// it: the owner is asked, a grant is refused, and nothing is written. One
+/// that only edits the file is not held up.
+#[tokio::test]
+async fn a_service_change_does_not_start_what_k3s_runs() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let state = lab.state_repo(tmp.path());
+    let nodes = state.join("inventory/nodes.yaml");
+    let yaml = std::fs::read_to_string(&nodes).unwrap();
+    let k3s = yaml.replacen("    box4:\n", "    box4:\n        kubernetes: true\n", 1);
+    assert_ne!(yaml, k3s, "{yaml}");
+    std::fs::write(&nodes, k3s).unwrap();
+    super::kube_write_edge::cluster(&lab.h, super::kube_write_edge::plan(), false);
+    let server = test_server(&state, Arc::new(lab.h.clone()));
+    let before = compose_text(&lab);
+    let grant = || {
+        grant_with(
+            json!({"allow": [{"ops": ["service.create", "service.update"],
+            "target": {"type": "project", "node": "box4", "project": "media"}}]}),
+        )
+    };
+    for (start, held) in [(true, true), (false, false)] {
+        let Json(out) = principal::scope(
+            grant(),
+            server.homelab_service_create(args(create_args(json!({"start": start})))),
+        )
+        .await;
+        assert_eq!(out.0["data"]["rule"] == "runs_on_k3s", held, "{}", out.0);
+        assert_eq!(compose_text(&lab) == before, held);
+    }
+    let after = compose_text(&lab);
+    let Json(out) = principal::scope(
+        grant(),
+        server.homelab_service_update(args(update_args(json!({})))),
+    )
+    .await;
+    assert_eq!(out.0["data"]["rule"], "runs_on_k3s", "{}", out.0);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_service_update",
+        &[Answer::Declined],
+        server.homelab_service_update(args(update_args(json!({})))),
+    )
+    .await;
+    assert_eq!(asked.len(), 1, "{}", out.0);
+    assert_eq!(compose_text(&lab), after);
+}

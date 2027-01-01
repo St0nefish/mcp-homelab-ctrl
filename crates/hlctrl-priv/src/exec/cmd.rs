@@ -183,6 +183,7 @@ pub struct Cmd<'a> {
     elements: Vec<Element>,
     end_of_options: bool,
     pub(super) keep_fds: Vec<BorrowedFd<'a>>,
+    pub(super) no_network: bool,
     pub(super) cwd: Option<BorrowedFd<'a>>,
     pub(super) file_size_max: Option<u64>,
     extras: Vec<EnvExtra>,
@@ -209,6 +210,7 @@ impl<'a> Cmd<'a> {
             end_of_options: false,
             keep_fds: Vec::new(),
             cwd: None,
+            no_network: false,
             file_size_max: None,
             extras: Vec::new(),
         }
@@ -398,6 +400,14 @@ impl<'a> Cmd<'a> {
     #[must_use]
     pub fn cwd(mut self, dir: BorrowedFd<'a>) -> Self {
         self.cwd = Some(dir);
+        self
+    }
+
+    /// Run the child in a network namespace of its own, with no interface up:
+    /// it can reach nothing.
+    #[must_use]
+    pub fn no_network(mut self) -> Self {
+        self.no_network = true;
         self
     }
 

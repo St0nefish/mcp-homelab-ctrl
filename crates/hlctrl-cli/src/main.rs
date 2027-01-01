@@ -177,6 +177,13 @@ struct Cli {
     #[arg(long, short = 'o', global = true, value_enum, default_value = "table")]
     output: OutputFormat,
 
+    /// For what starts compose containers (`compose up`, `start`, `restart`,
+    /// `rebuild`, `service-create`, `service-update`): go on although k3s
+    /// on the node already runs a workload of the project's name. Without it
+    /// the command is refused, and nothing starts.
+    #[arg(long, global = true)]
+    beside_k3s: bool,
+
     #[command(subcommand)]
     command: Cmd,
 }
@@ -609,12 +616,6 @@ enum Cmd {
         #[arg(long)]
         force_recreate: bool,
 
-        /// `up`, `start` and `rebuild`: go on although k3s on the node already
-        /// runs a workload of the project's name. Without it the run is
-        /// refused, and nothing starts.
-        #[arg(long)]
-        beside_k3s: bool,
-
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node);
         /// for a routine operation (`pull`, `start`, `stop`, `restart`, `rm`,
@@ -884,6 +885,7 @@ fn render_failure(f: &Failure) -> String {
 
 async fn run_cli(cli: Cli) -> Result<(), Failure> {
     let out = cli.output;
+    let beside_k3s = cli.beside_k3s;
 
     // Compiled-in text: needs no configuration, clone or inventory.
     if let Cmd::Usage { section } = &cli.command {
@@ -1210,6 +1212,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     standards: standards.as_ref(),
                     json: matches!(out, OutputFormat::Json),
                     capture: None,
+                    beside_k3s,
                 },
                 cmd,
             )
@@ -1548,7 +1551,6 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             no_cache,
             pull,
             force_recreate,
-            beside_k3s,
             reason,
             preflight,
             changelog,
@@ -1900,7 +1902,12 @@ async fn run_compose_cmd(
     // ------------------------------------------------------------------
     // Step 2a: what k3s runs already is not started a second time.
     // ------------------------------------------------------------------
-    if !beside_k3s && matches!(op, ComposeOp::Up | ComposeOp::Start | ComposeOp::Rebuild) {
+    if !beside_k3s
+        && matches!(
+            op,
+            ComposeOp::Up | ComposeOp::Start | ComposeOp::Restart | ComposeOp::Rebuild
+        )
+    {
         let projects: std::collections::BTreeSet<(String, String)> = targets
             .iter()
             .map(|t| (t.node.clone(), t.project.clone()))
