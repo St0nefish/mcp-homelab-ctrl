@@ -120,3 +120,9 @@ opt-level     = 3
 lto           = "thin"
 codegen-units = 1
 strip         = true
+
+# One crate is most of an image build: with one codegen unit it compiled for about
+# 25 minutes in CI on every code change. Eight halve that for a binary about a quarter
+# larger. The static hlctrl-priv helper keeps one.
+[profile.release.package.hlctrl-mcp]
+codegen-units = 8
