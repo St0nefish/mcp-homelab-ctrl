@@ -482,7 +482,9 @@ pkgs.testers.runNixOSTest {
         cli("k3s apply media --beside-compose")
         box4.succeed("sed -i /extra/d /srv/k3s/media/kustomization.yaml")
         plan = cli("k3s apply media --beside-compose")
-        assert [o["name"] for o in plan["orphans"]] == ["extra"], plan
+        # The Secrets of the values that were changed are left over too.
+        left = [o["name"] for o in plan["orphans"]]
+        assert "extra" in left and all(x == "extra" or x.startswith("known-") for x in left), plan
         kube("-n media get service extra")
         cli("k3s apply media --prune --beside-compose")
         box4.fail("k3s kubectl -n media get service extra")
