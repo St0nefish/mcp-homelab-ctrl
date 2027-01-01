@@ -138,7 +138,8 @@ impl Fx {
         };
         let policy = parse_policy(&format!(
             "version: 1\npeer_uid: {uid}\nroots:\n  apps:\n    path: \"{r}/apps\"\n    \
-             projects: true\n{section}"
+             projects: true\n  k3s:\n    path: \"{r}/manifests\"\nfs:\n  allow_paths: \
+             [\"{r}/manifests/**\"]\n{section}"
         ))
         .unwrap();
         let roots = match Roots::open(&policy) {
@@ -1118,6 +1119,35 @@ fn an_applications_secrets() {
 
 /// A tenant reaches the secrets of an application that lies in its
 /// namespaces, and is told nothing of any other.
+/// A tenant that may read an application's manifests is shown them without
+/// the values of that application's `secrets/`.
+#[test]
+fn an_applications_files_are_scrubbed_with_its_own_secrets() {
+    use crate::ops::caller::Caller;
+    use crate::ops::scrub::Secrets;
+    use crate::proto::error::HelperError;
+    use crate::proto::role::Role;
+
+    let Some(fx) = Fx::new(true) else { return };
+    fx.put("manifests/arm/app.yaml", "x: hunter22\n");
+    std::fs::create_dir_all(fx.root.join("manifests/other/secrets")).unwrap();
+    fx.put("manifests/other/secrets/b.env", "K=correct-horse\n");
+    let role: Role = serde_json::from_value(json!({"tenant": {"projects": []}})).unwrap();
+    let scrubbed = |path: &str| {
+        let path = serde_json::from_value(json!({"root": "k3s", "rel": path})).unwrap();
+        let caller = Caller::of(&role);
+        let c = crate::ops::check_fs(&fx.rt, &path, crate::guard::Operation::Read, &caller)?;
+        let set = Secrets::path(&fx.rt, &caller, &c)?.set()?;
+        Ok::<_, HelperError>(set.scrub_str("hunter22 correct-horse"))
+    };
+    assert_eq!(
+        scrubbed("arm/app.yaml").unwrap(),
+        "<redacted> correct-horse"
+    );
+    // In no application there is no set of its own.
+    assert_eq!(scrubbed("README").unwrap_err().data["rule"], "tenant_scope");
+}
+
 #[test]
 fn a_tenant_reaches_the_secrets_of_its_applications_alone() {
     let Some(fx) = Fx::new(true) else { return };

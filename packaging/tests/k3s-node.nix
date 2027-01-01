@@ -4,7 +4,7 @@
 # server runs beside it, for what a grant may do.
 #
 # Needs /dev/kvm. Run it with: docker/dev/nix-check.sh k3s-node
-{ pkgs, hlctrl, hlctrl-mcp, module }:
+{ pkgs, controller, module }:
 
 let
   # One image under two names, so nothing is pulled: the sandbox has no network.
@@ -57,6 +57,7 @@ pkgs.testers.runNixOSTest {
         version = 1;
         roots.apps = { path = "/srv/apps"; projects = true; };
         roots.k3s = { path = "/srv/k3s"; };
+        fs.allow_paths = [ "/srv/k3s/**" ];
         kubernetes.manifests = "/srv/k3s";
       };
     };
@@ -65,7 +66,7 @@ pkgs.testers.runNixOSTest {
       "d /srv/k3s/media/secrets 0700 root root -"
       "f /srv/k3s/media/secrets/known.env 0600 root root - KNOWN=a-value-the-files-hold"
     ];
-    environment.systemPackages = [ hlctrl hlctrl-mcp pkgs.jq pkgs.git pkgs.sqlite pkgs.curl ];
+    environment.systemPackages = [ controller pkgs.jq pkgs.git pkgs.sqlite pkgs.curl ];
     environment.variables = {
       HL_STATE_REPO = "${state}";
       HL_STATE_SYNC = "off";

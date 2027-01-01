@@ -94,6 +94,18 @@ pub(super) struct Secrets {
     pub incomplete: Option<HelperError>,
 }
 
+/// The k3s application a file at `abs` belongs to: the manifests directory
+/// and the directory in it.
+fn application<'a>(rt: &'a Runtime, abs: &NormPath) -> Option<(&'a NormPath, String)> {
+    let dir = rt.policy.kubernetes()?.manifests();
+    let abs = abs.to_string();
+    let (app, _) = abs
+        .strip_prefix(&dir.to_string())?
+        .strip_prefix('/')?
+        .split_once('/')?;
+    Some((dir, app.to_string()))
+}
+
 /// Whether `rel` is a directory, or cannot be looked at (the scan then says
 /// why).
 fn is_dir(root: &RootFd, rel: &RelPath) -> bool {
@@ -338,14 +350,26 @@ impl Secrets {
 
     /// The set for a path a file op checked: in a projects root, the
     /// `secrets/` trees of every directory from the top-level one down to the
-    /// file's own (a nested project's among them); elsewhere the node-wide
-    /// set, which is the admin's ([`Self::node_for`]).
+    /// file's own (a nested project's among them); in a k3s application the
+    /// application's own, with the node-wide set for the admin; elsewhere the
+    /// node-wide set, which is the admin's ([`Self::node_for`]).
     ///
     /// # Errors
     ///
     /// A directory on the way whose set cannot be established; the refusal.
     pub fn path(rt: &Runtime, caller: &Caller, c: &Checked<'_>) -> Result<Self, HelperError> {
         if !c.root.projects || c.project.is_none() {
+            if let Some((dir, app)) = application(rt, &c.abs) {
+                let own = Self::manifests(rt, dir, Some(&BTreeSet::from([app])));
+                return match caller {
+                    Caller::Admin => {
+                        let mut all = Self::node(rt);
+                        all.merge_lenient(own);
+                        Ok(all)
+                    }
+                    Caller::Tenant(_) => own.strict(),
+                };
+            }
             return Self::node_for(rt, caller, &c.abs.to_string());
         }
         let mut all = Self::empty();
