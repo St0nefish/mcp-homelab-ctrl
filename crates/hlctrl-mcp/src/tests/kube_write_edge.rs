@@ -20,6 +20,13 @@ use hlctrl_priv::proto::kube_write::{
 use hlctrl_priv::proto::method::Method;
 use hlctrl_priv::proto::stream::Sha256Hex;
 
+use hlctrl_priv::proto::fs_ops::{SecretInfo, SecretKeyLen, SecretKind, SecretPutResult};
+use hlctrl_priv::proto::kube_write::{
+    KubeSecretCopy, KubeSecretDelete, KubeSecretFrom, KubeSecretGenerate, KubeSecretList,
+    KubeSecretListResult,
+};
+use hlctrl_priv::proto::types::Mutated;
+
 use super::*;
 
 fn digest() -> Sha256Hex {
@@ -577,4 +584,200 @@ async fn docker_reads_do_not_need_k3s() {
     let Json(out) = principal::scope(me, server.homelab_inspect(args(a))).await;
     // This node has no such op: the read got as far as Docker.
     assert_eq!(out.0["op"], "docker.container_detail", "{}", out.0);
+}
+
+/// A node whose ZFS dataset `tank/k3s` holds the manifests, and
+/// the secrets of the application `web`, whose kustomization names `media`.
+fn with_secrets(h: &FakeHelper) {
+    use hlctrl_priv::proto::zfs_ops::{
+        ZfsResolvePath, ZfsResolvePathResult, ZfsSnapshot, ZfsSnapshotResult,
+    };
+    let mut policy = hlctrl_core::priv_client::testing::policy(
+        &[("k3s", "/srv/k3s", false)],
+        Default::default(),
+    );
+    policy.fs.allow_datasets = vec!["tank/*".into()];
+    h.with_policy(policy);
+    h.on::<ZfsResolvePath, _>(|_| {
+        Ok(ZfsResolvePathResult {
+            dataset: Some(serde_json::from_value(json!("tank/k3s")).unwrap()),
+            snapshot: None,
+            mountpoint: None,
+        })
+    });
+    h.on::<ZfsSnapshot, _>(|p| {
+        let name = format!("{}@pre-{}-20260101T000000", p.dataset, p.slug);
+        Ok(ZfsSnapshotResult {
+            snapshot: serde_json::from_value(json!(name)).unwrap(),
+        })
+    });
+    h.on::<KubeSecretList, _>(|p| {
+        let namespace = "media".to_string();
+        if let KubeRole::Tenant(t) = &p.role
+            && !t.namespaces.iter().any(|n| n.as_str() == namespace)
+        {
+            return Err(
+                HelperError::new(ErrorKind::Denied, "not yours").with("rule", "tenant_scope")
+            );
+        }
+        Ok(KubeSecretListResult {
+            dir: format!("/srv/k3s/{}", p.app.as_str()),
+            namespace: Some(namespace),
+            entries: vec![SecretInfo {
+                name: "web.env".into(),
+                kind: SecretKind::Env,
+                size: 8,
+                mtime_ns: 0,
+                uid: 0,
+                gid: 0,
+                owner: None,
+                group: None,
+                mode: 0o600,
+                value_len: None,
+                keys: Some(vec![SecretKeyLen {
+                    key: "PW".into(),
+                    value_len: Some(4),
+                }]),
+                keys_error: None,
+            }],
+        })
+    });
+    let put = || SecretPutResult {
+        created: false,
+        replaced: true,
+        before: None,
+        after: None,
+    };
+    h.on::<KubeSecretGenerate, _>(move |_| Ok(put()));
+    h.on::<KubeSecretCopy, _>(move |_| Ok(put()));
+    h.on::<KubeSecretDelete, _>(|_| {
+        Ok(Mutated {
+            before: None,
+            after: None,
+        })
+    });
+}
+
+fn secrets_grant(namespace: &str) -> Principal {
+    let ops = [
+        "secret.list",
+        "secret.generate",
+        "secret.copy",
+        "secret.delete",
+        "secret.delete_preflight",
+    ];
+    grant_with(json!({"allow": [{"ops": ops,
+        "target": {"type": "namespace", "node": "box4", "namespace": namespace}}]}))
+}
+
+/// The secret tools on a k3s application: a grant by its namespace alone, the
+/// admin anywhere and asked about a delete.
+#[tokio::test]
+async fn secrets_of_an_application() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, _) = lab(tmp.path(), plan(), false);
+    with_secrets(&h);
+    let nodes = tmp.path().join("inventory/nodes.yaml");
+    let yaml = std::fs::read_to_string(&nodes).unwrap() + "    filesystem: zfs\n";
+    std::fs::write(&nodes, yaml).unwrap();
+    h.on::<DockerPs, _>(|_| Ok(vec![compose_row("old", "old")]));
+    macro_rules! call {
+        ($who:expr, $tool:ident, $a:expr) => {{
+            let Json(out) = principal::scope($who, server.$tool(args($a))).await;
+            out.0
+        }};
+    }
+    let key = |extra: Value| {
+        let mut v = json!({"app": "web", "name": "web.env", "key": "PW", "reason": "rotate"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let copy = |from: Value| {
+        let mut v = json!({"to_app": "web", "to_name": "web.env", "to_key": "PW",
+                           "from_name": "old.env", "from_key": "PW", "reason": "move"});
+        for (k, x) in from.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    for who in [owner, || secrets_grant("media")] {
+        let out = call!(who(), homelab_secret_list, json!({"app": "web"}));
+        assert_eq!(out["secrets"][0]["keys"], json!(["PW"]), "{out}");
+        let out = call!(
+            who(),
+            homelab_secret_generate,
+            key(json!({"replace": true}))
+        );
+        assert_eq!(out["path"], "/srv/k3s/web/secrets/web.env", "{out}");
+        assert_eq!(out["next"][0]["tool"], "homelab_k3s_apply");
+        assert_eq!(out["snapshot"], json!(["tank/k3s@pre-web-20260101T000000"]));
+        assert!(out["changelog"].is_object(), "{out}");
+        let out = call!(
+            who(),
+            homelab_secret_copy,
+            copy(json!({"from_app": "other"}))
+        );
+        assert_eq!(out["from"]["app"], "other", "{out}");
+        let out = call!(
+            who(),
+            homelab_secret_delete,
+            key(json!({"preflight": true}))
+        );
+        assert_eq!(out["would"], "remove", "{out}");
+    }
+    let all =
+        h.calls_of(Method::KubeSecretGenerate).len() + h.calls_of(Method::KubeSecretCopy).len();
+    assert_eq!(all, 4);
+
+    // A delete asks the owner, and is the grant's to make.
+    let out = call!(owner(), homelab_secret_delete, key(json!({})));
+    assert!(asked(&out), "{out}");
+    assert!(h.calls_of(Method::KubeSecretDelete).is_empty());
+    let out = call!(
+        secrets_grant("media"),
+        homelab_secret_delete,
+        key(json!({}))
+    );
+    assert!(out["error"].is_null(), "{out}");
+
+    // Out of a compose project: the owner's alone.
+    let out = call!(
+        owner(),
+        homelab_secret_copy,
+        copy(json!({"from_service": "old"}))
+    );
+    assert_eq!(out["from"]["service"], "old", "{out}");
+    let sent = h.calls_of(Method::KubeSecretCopy);
+    let last: KubeSecretFrom = serde_json::from_value(sent[2].params["from"].clone()).unwrap();
+    assert!(matches!(last, KubeSecretFrom::Project(_)), "{last:?}");
+    let out = call!(
+        secrets_grant("media"),
+        homelab_secret_copy,
+        copy(json!({"from_service": "old"}))
+    );
+    assert_eq!(out["error"], "forbidden_by_grant", "{out}");
+
+    // Another namespace, and a rule for a compose project of the same name.
+    let project = grant_with(json!({"allow": [{"ops": ["secret.list", "secret.generate"],
+        "target": {"type": "project", "node": "box4", "project": "web"}}]}));
+    for who in [secrets_grant("other"), project] {
+        for out in [
+            call!(who.clone(), homelab_secret_list, json!({"app": "web"})),
+            call!(who.clone(), homelab_secret_generate, key(json!({}))),
+        ] {
+            assert!(!out["error"].is_null(), "{out}");
+        }
+    }
+    assert_eq!(h.calls_of(Method::KubeSecretGenerate).len(), 2);
+
+    // One place, and only one.
+    for a in [json!({}), json!({"app": "web", "service": "web"})] {
+        let out = call!(owner(), homelab_secret_list, a);
+        assert_eq!(out["error"], "invalid_input", "{out}");
+    }
+    let back = json!({"from_app": "web", "from_name": "a", "to_service": "old", "to_name": "a"});
+    let out = call!(owner(), homelab_secret_copy, back);
+    assert_eq!(out["error"], "invalid_input", "{out}");
 }

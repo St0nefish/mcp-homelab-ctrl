@@ -3820,6 +3820,16 @@ The rest act with the deploy credential:
 | `kube.scale` | `role`; `namespace`; `kind`; `name`; `uid`; `action`; `delete_claims?` | `{changed, replicas?}` | Reads the workload and puts it back with the restart annotation or other replicas, at the `resourceVersion` it read. `conflict` (`deletes_claims`, `claims`) when claims would go and `delete_claims` is not set. |
 | `kube.exec` | `role`; `namespace`; `pod`; `uid`; `container`; `argv`; `stdin?`; `timeout_secs?`; `max_output_bytes?` | as `docker.exec`, streamed | `kubectl exec` with a static argv and the command after `--`. |
 | `kube.job_start`, `kube.job_list`, `kube.job_remove` | the workload and `argv`; none; the job | `KubeJob`, or a list | A Job labelled `hlctrl.io/job` whose pod is the workload's template, narrowed to one container. At most `KUBE_JOBS_MAX` in a namespace; only such a job is listed or removed. |
+| `kube.secret_list` | `role`; `app` | `{dir, namespace?, entries}` | What the application's `secrets/` holds, as `secret.list` says it. |
+| `kube.secret_set` | `role`; `to` (`app`, `name`, `key?`); `value` (streamed) | as `secret.generate` | Writes a secret, whole or one env key. |
+| `kube.secret_generate` | `role`; `to`; `bytes?`; `alphabet?`; `replace?` | as `secret.generate` | The same, with a value drawn on the node. |
+| `kube.secret_copy` | `role`; `from` (`app` or `project`, each a slot); `to`; `replace?` | as `secret.copy` | The same, with the value of another secret. `project` is the admin's alone. |
+| `kube.secret_delete` | `role`; `app`; `name`; `key?` | as `secret.delete` | Removes a secret, or one env key. |
+
+The last five need no credential and ask the API nothing. An application is a tenant's when its
+kustomization names one of the tenant's namespaces as its `namespace` and its record holds
+nothing outside them. An env file is read and written in kustomize's form (`EnvForm::Literal`),
+and they hold the k3s lock.
 
 - **Render.** `kube::render` copies the application's directory, without following a link, to a
   private directory and runs `kubectl kustomize` there, in a network namespace with no

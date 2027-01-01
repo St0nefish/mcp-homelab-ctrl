@@ -368,6 +368,11 @@ pub enum EnvEditError {
          single-quoted env value cannot hold"
     )]
     UnquotableValue { key: String },
+    #[error(
+        "the value for {key} starts or ends with whitespace, or contains NUL, CR or LF, which a \
+         line of an env file cannot hold: make it a secret file of its own"
+    )]
+    UnliteralValue { key: String },
     /// A value [`env_value`] does not read: its meaning would depend on how
     /// a consumer treats quotes, escapes, `$` or a trailing comment.
     #[error(
@@ -607,8 +612,13 @@ pub fn env_value_lens(content: &str) -> Result<Vec<EnvValueLen>, EnvParseError> 
 /// once, or sets `key` with a value spanning several lines. Each is a refusal
 /// rather than a guess at which line to drop.
 pub fn remove_env_key(content: &str, key: &EnvKey) -> Result<Option<String>, EnvEditError> {
-    let EnvSlot::Replace(range) = locate_env_key(content, key)? else {
-        return Ok(None);
+    Ok(remove_at(content, locate_env_key(content, key)?))
+}
+
+/// `content` without the line of `slot`.
+fn remove_at(content: &str, slot: EnvSlot) -> Option<String> {
+    let EnvSlot::Replace(range) = slot else {
+        return None;
     };
     let start = content[..range.start].rfind('\n').map_or(0, |i| i + 1);
     let rest = &content[range.end..];
@@ -620,12 +630,148 @@ pub fn remove_env_key(content: &str, key: &EnvKey) -> Result<Option<String>, Env
     let mut out = String::with_capacity(content.len());
     out.push_str(&content[..start]);
     out.push_str(&content[range.end + eol..]);
-    Ok(Some(out))
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// kustomize's form
+// ---------------------------------------------------------------------------
+
+/// How the reader of an env file takes its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvForm {
+    /// compose: quotes, escapes, `$` and comments mean something, so a value
+    /// is written in single quotes.
+    Dotenv,
+    /// A kustomize generator: what follows the first `=` is the value as it
+    /// is, quotes included, so a value is written bare.
+    Literal,
+}
+
+impl EnvForm {
+    /// Refuse a value this form does not hold, before a file is looked at.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_env_value`]; [`EnvEditError::UnliteralValue`].
+    pub fn check(self, key: &EnvKey, value: &str) -> Result<(), EnvEditError> {
+        if self == EnvForm::Dotenv || value.is_empty() {
+            return check_env_value(key, value);
+        }
+        if value.contains(['\0', '\r', '\n']) || value.trim() != value {
+            return Err(EnvEditError::UnliteralValue {
+                key: key.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `content` with `key` set to `value`, and whether it was set before.
+    ///
+    /// # Errors
+    ///
+    /// As [`locate_env_key`].
+    pub fn set(
+        self,
+        content: &str,
+        key: &EnvKey,
+        value: &str,
+    ) -> Result<(String, bool), EnvEditError> {
+        let slot = self.locate(content, key)?;
+        let replaced = matches!(slot, EnvSlot::Replace(_));
+        let out = match self {
+            EnvForm::Dotenv => splice_env_value(content, &slot, key, value),
+            EnvForm::Literal => splice(content, &slot, key, value.len(), |out| {
+                out.push_str(value);
+            }),
+        };
+        Ok((out, replaced))
+    }
+
+    /// The value of `key`, verbatim.
+    ///
+    /// # Errors
+    ///
+    /// As [`env_value`].
+    pub fn get<'a>(self, content: &'a str, key: &EnvKey) -> Result<Option<&'a str>, EnvEditError> {
+        match self {
+            EnvForm::Dotenv => env_value(content, key),
+            EnvForm::Literal => Ok(match self.locate(content, key)? {
+                EnvSlot::Replace(range) => content.get(range),
+                EnvSlot::Append => None,
+            }),
+        }
+    }
+
+    /// `content` without `key`'s line; `None` when it has none.
+    ///
+    /// # Errors
+    ///
+    /// As [`remove_env_key`].
+    pub fn remove(self, content: &str, key: &EnvKey) -> Result<Option<String>, EnvEditError> {
+        Ok(remove_at(content, self.locate(content, key)?))
+    }
+
+    fn locate(self, content: &str, key: &EnvKey) -> Result<EnvSlot, EnvEditError> {
+        if self == EnvForm::Dotenv {
+            return locate_env_key(content, key);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut repeated = Vec::new();
+        let mut slot = EnvSlot::Append;
+        let mut at = 0;
+        for raw in content.split_inclusive('\n') {
+            let start = at;
+            at += raw.len();
+            let line = crate::line::strip_line_ending(raw);
+            let body = line.trim_start();
+            if body.is_empty() || body.starts_with('#') {
+                continue;
+            }
+            let Some((name, value)) = body.split_once('=') else {
+                continue;
+            };
+            if !seen.insert(name) {
+                repeated.push(name.to_string());
+            }
+            if name == key.as_str() {
+                let end = start + line.len();
+                slot = EnvSlot::Replace(end - value.len()..end);
+            }
+        }
+        if repeated.is_empty() {
+            Ok(slot)
+        } else {
+            Err(EnvEditError::Repeated { keys: repeated })
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_literal_form_is_what_kustomize_reads() {
+        let l = EnvForm::Literal;
+        let text = "# K=no\nA='q'\n  B=x=y #z\n";
+        assert_eq!(l.get(text, &key("A")).unwrap(), Some("'q'"));
+        assert_eq!(l.get(text, &key("B")).unwrap(), Some("x=y #z"));
+        assert_eq!(l.get(text, &key("K")).unwrap(), None);
+        let (set, replaced) = l.set(text, &key("A"), "a'b\"c\\d$e #f").unwrap();
+        assert!(replaced);
+        assert_eq!(set, "# K=no\nA=a'b\"c\\d$e #f\n  B=x=y #z\n");
+        assert_eq!(l.get(&set, &key("A")).unwrap(), Some("a'b\"c\\d$e #f"));
+        assert_eq!(l.set("A=1", &key("K"), "v").unwrap().0, "A=1\nK=v\n");
+        let gone = l.remove(text, &key("A")).unwrap().unwrap();
+        assert_eq!(gone, "# K=no\n  B=x=y #z\n");
+        assert_eq!(l.remove(text, &key("K")).unwrap(), None);
+        assert!(l.get("A=1\nA=2\n", &key("K")).is_err());
+        for bad in ["", "a\nb", " a", "a\t", "a\0"] {
+            assert!(l.check(&key("A"), bad).is_err(), "{bad:?}");
+        }
+        l.check(&key("A"), "it's #1 $x").unwrap();
+    }
 
     fn key(s: &str) -> EnvKey {
         EnvKey::parse(s).expect("valid key")

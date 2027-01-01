@@ -472,7 +472,7 @@ pub struct SecretDeleteArgs {
 
 /// An optional `--key` / `--from-key` / `--to-key`, parsed as the MCP tools
 /// parse theirs.
-fn env_key_arg(key: Option<&str>) -> std::result::Result<Option<EnvKey>, HlError> {
+pub(crate) fn env_key_arg(key: Option<&str>) -> std::result::Result<Option<EnvKey>, HlError> {
     key.map(|k| EnvKey::parse(k).map_err(HlError::from))
         .transpose()
 }

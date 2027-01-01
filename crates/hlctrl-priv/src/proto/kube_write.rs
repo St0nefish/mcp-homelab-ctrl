@@ -16,12 +16,15 @@ use super::docker_ops::{
     ExecArg, ExecOutputMax, ExecResult, ExecTimeoutSecs, RenderItem, exec_output_max, exec_timeout,
 };
 use super::frame::limits;
+use super::fs_ops::{SecretAlphabet, SecretBytes, SecretInfo, SecretPutResult, SecretSlot};
 use super::kube_ops::{
     KubeContainerName, KubeNameError, Namespace, PodName, WorkloadKind, WorkloadName, op,
 };
 use super::method::Method;
 use super::ops::Op;
-use super::stream::Sha256Hex;
+use super::stream::{Sha256Hex, StreamIn};
+use super::types::{Mutated, SecretName};
+use crate::env::EnvKey;
 
 /// The most fields of one object a diff lists.
 pub const KUBE_FIELDS_MAX: usize = 40;
@@ -127,6 +130,34 @@ op!(
     KubePlan
 );
 op!(
+    /// `kube.secret_list`: what an application's `secrets/` directory holds, as
+    /// metadata ([`SecretList`](super::fs_ops::SecretList)).
+    KubeSecretList,
+    KubeSecretListParams,
+    KubeSecretListResult
+);
+op!(
+    /// `kube.secret_generate`: a random value, drawn on the node, as a secret of an
+    /// application.
+    KubeSecretGenerate,
+    KubeSecretGenerateParams,
+    SecretPutResult
+);
+op!(
+    /// `kube.secret_copy`: a secret's value to a secret of an application on
+    /// the same node. It never leaves the helper.
+    KubeSecretCopy,
+    KubeSecretCopyParams,
+    SecretPutResult
+);
+op!(
+    /// `kube.secret_delete`: remove a secret of an application, or one key of
+    /// an env file.
+    KubeSecretDelete,
+    KubeSecretDeleteParams,
+    Mutated
+);
+op!(
     /// `kube.apply`: apply an application.
     KubeApply,
     KubeApplyParams,
@@ -171,6 +202,114 @@ impl Op for KubeExec {
     type Params = KubeExecParams;
     type Result = ExecResult;
     const INPUT_MAX: u64 = limits::STREAM_IN_EXEC;
+}
+
+/// `kube.secret_set`: write a secret of an application, whole or one key of
+/// an env file. An existing value is replaced.
+pub struct KubeSecretSet;
+
+impl Op for KubeSecretSet {
+    const METHOD: Method = Method::KubeSecretSet;
+    type Params = KubeSecretSetParams;
+    type Result = SecretPutResult;
+    const INPUT_MAX: u64 = limits::STREAM_IN_CONTENT;
+    fn input_stream(p: &KubeSecretSetParams) -> Option<&StreamIn> {
+        Some(&p.value)
+    }
+}
+
+/// A secret of an application: the file `name` in its `secrets/`, or with
+/// `key` that key of an env file (`name` then ends `.env`, and a name that
+/// does needs a key). kustomize reads such a file literally, so a value is
+/// written as it is, without quotes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretSlot {
+    pub app: KubeApp,
+    pub name: SecretName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
+}
+
+/// Where a copied value is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum KubeSecretFrom {
+    App(KubeSecretSlot),
+    /// A compose project's secret, for a service that moves to k3s. An admin
+    /// only: a namespace says nothing of a project.
+    Project(SecretSlot),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretListParams {
+    pub role: KubeRole,
+    pub app: KubeApp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeSecretListResult {
+    /// The application's directory.
+    pub dir: String,
+    /// The namespace its kustomization names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub entries: Vec<SecretInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretSetParams {
+    pub role: KubeRole,
+    pub to: KubeSecretSlot,
+    pub value: StreamIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretGenerateParams {
+    pub role: KubeRole,
+    pub to: KubeSecretSlot,
+    #[serde(default)]
+    pub bytes: SecretBytes,
+    #[serde(default)]
+    pub alphabet: SecretAlphabet,
+    /// Overwrite an existing value; otherwise one is `conflict`, reason
+    /// `exists`.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretCopyParams {
+    pub role: KubeRole,
+    /// Of the same shape as `to`: both whole files, or both env keys.
+    pub from: KubeSecretFrom,
+    pub to: KubeSecretSlot,
+    /// As for `kube.secret_generate`.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeSecretDeleteParams {
+    pub role: KubeRole,
+    pub app: KubeApp,
+    pub name: SecretName,
+    /// Only this key's line of the env file `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

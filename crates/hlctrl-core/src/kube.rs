@@ -19,6 +19,7 @@
 //!
 //! [`ServiceMatch`]: crate::types::ServiceMatch
 
+pub mod secrets;
 pub mod write;
 
 use std::collections::BTreeMap;

@@ -3007,7 +3007,7 @@ of a policy root a single lock covers. Never replaces.
 What a service's `secrets/` directory holds, as metadata: enough to administer
 the secrets without ever seeing a value. Every caller, each in its scope.
 
-- **Args:** `service`, `node?`.
+- **Args:** `service` or `app` (*Secrets of a k3s application*), `node?`.
 - **Returns:** `{ "node", "service", "path", "secrets": [{ "name", "exists":
   true, "kind", "size", "mtime", "owner", "group", "mode", "value_len"?,
   "keys"?, "key_lengths"?, "keys_error"? }] }`, sorted by name. One
@@ -3050,7 +3050,7 @@ Write a docker secret **by reference**, so the plaintext never enters agent
 context. An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
 Conventions section and DESIGN.md.
 
-- **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
+- **Args:** `service` or `app` (*Secrets of a k3s application*), `node?`, `name` (one file name — separators, traversal,
   a leading `-` and control characters are refused), `key?` (see below),
   `op_ref` (`op://vault/item/field`), `transform?` (`none` | `argon2id`),
   `owner?`, `group?` (in the forms given in the File tools section),
@@ -3176,7 +3176,7 @@ bytes from the kernel (`getrandom`) and writes them (`secret.generate`), so
 the value never enters agent context, the server, a response, a log, an audit
 row or the changelog.
 
-- **Args:** `service`, `node?`, `name` (one file name, as for
+- **Args:** `service` or `app` (*Secrets of a k3s application*), `node?`, `name` (one file name, as for
   `homelab_secret_set`), `key?` (one key of the env file `name`, as for
   `homelab_secret_set`: a `name` ending `.env` requires it, any other name
   refuses it), `bytes?` (16 to 64, default 32), `alphabet?` (`hex`, the
@@ -3184,7 +3184,8 @@ row or the changelog.
   URL-safe base64, `A-Z a-z 0-9 - _`), `replace?` (default `false`),
   `reason?`, `changelog?` (as for `homelab_file_edit`). An unknown argument is
   refused.
-- **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule.
+- **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule; for an `app`, on a
+  `namespace` rule.
   A grant's call needs a `reason` (§Conventions); an operator's only where
   `server.yaml` sets `require_reason` for the op or project.
 - A new whole secret is created `0400` in the project's `secrets/` (created
@@ -3221,7 +3222,7 @@ context, the server, a response, a log, an audit row or the changelog. For
 example, giving a test instance of one service the API key another service
 already holds.
 
-- **Args:** `from_service`, `from_name`, `from_key?`, `to_service`,
+- **Args:** `from_service` (or `from_app`), `from_name`, `from_key?`, `to_service` (or `to_app`),
   `to_name`, `to_key?`, `node?` (the node both run on, needed only when
   either exists on more than one), `replace?` (default `false`), `reason?`,
   `changelog?`. An unknown argument is refused.
@@ -3276,7 +3277,7 @@ returned, logged or recorded. With `homelab_secret_list`, `homelab_secret_set`
 (or `_generate`, `_copy`) and `homelab_secret_check`, the admin does every
 secret change without seeing a value.
 
-- **Args:** `service`, `node?`, `name` (one file name in the service's
+- **Args:** `service` or `app` (*Secrets of a k3s application*), `node?`, `name` (one file name in the service's
   `secrets/`, as for `homelab_secret_set`), `key?` (delete only this key's
   line of the env file `name`, which must then end `.env`; without `key` the
   whole file is deleted, an env file included), `preflight?`, `reason?`,
@@ -3362,6 +3363,34 @@ secret change without seeing a value.
   `secret_delete_preflight` the tool calls: no lock, no snapshot, no
   changelog) and prints the file, its kind and size, the env file's keys and
   which one would go.
+
+### Secrets of a k3s application
+
+With `app` in place of `service`, `homelab_secret_list`, `_set`, `_generate`, `_copy` and
+`_delete` act on the files in `<manifests>/<app>/secrets/`, which the application's
+`secretGenerator` reads (`kube.secret_*`, *The k3s tools*). What is said above holds, but:
+
+- **Scope.** An admin reaches every application. A tenant needs the same op key on a
+  `namespace` rule, and reaches an application whose kustomization names that namespace as its
+  `namespace` and whose applies made nothing elsewhere; any other is `denied` (`tenant_scope`),
+  there or not. `secret.set` stays ungrantable.
+- **Env files** are written and read as kustomize does: `KEY=value`, the value as it is,
+  quotes included. A value with a line break, or whitespace at its ends, is refused: make it a
+  file of its own.
+- **Copy.** `to_app` takes `from_app`, or `from_service` for a service that moves to k3s: the
+  admin only, as a namespace says nothing of a project. An application's secret is not copied
+  to a project.
+- `owner` and `group` are refused, and a replaced file keeps its mode: only the node's helper
+  reads these files.
+- **Snapshot.** A `pre-` snapshot of the dataset that holds the application, when a root of the
+  node's policy holds the manifests; else `snapshot` is `null`. The write waits for an apply
+  that is running, and the other way round.
+- **Returns** `app`, and `namespace` when the kustomization names one, in place of `service`.
+  A change adds `next`: nothing reaches the cluster before `homelab_k3s_apply`. A preflight's
+  `would_refuse` holds a `message`.
+- There is no `homelab_secret_wire` for it: name the file in the kustomization with
+  `homelab_file_edit`.
+- **CLI.** `hlctrl k3s secret-list|secret-set|secret-generate|secret-copy|secret-delete`.
 
 ### `homelab_secret_wire`
 
@@ -11457,7 +11486,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
-  | `namespace` | that namespace of the node's k3s: its workloads, pods and jobs. An application (a directory of the node's manifests) is covered when **every** namespace it has objects in is, by rules listing the op. Never a compose project of the same name, and never the manifests themselves: give a `path` rule for those |
+  | `namespace` | that namespace of the node's k3s: its workloads, pods and jobs. An application (a directory of the node's manifests) is covered when **every** namespace it has objects in is, by rules listing the op. Never a compose project of the same name, and never the manifests themselves: give a `path` rule for those (`secrets/` is the secret tools', on this rule) |
 
   Which rule types each tool's operations may be listed on, and what they
   allow (a `root` rule allows, for each project of its root, what a `project`

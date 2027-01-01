@@ -40,11 +40,16 @@
         meta.mainProgram = "hlctrl-priv";
       };
 
-      # The CLI, for the VM test: it is not installed from here.
+      # The CLI and the server, for the VM test: they are not installed from here.
       hlctrl = hlctrl-priv.overrideAttrs (_: {
         pname = "hlctrl";
         cargoBuildFlags = [ "-p" "hlctrl-cli" ];
         meta.mainProgram = "hlctrl";
+      });
+      hlctrl-mcp = hlctrl-priv.overrideAttrs (_: {
+        pname = "hlctrl-mcp";
+        cargoBuildFlags = [ "-p" "hlctrl-mcp" ];
+        meta.mainProgram = "hlctrl-mcp";
       });
     in
     {
@@ -393,7 +398,7 @@
         '';
         # A node with a real k3s, read through ssh and the helper. Boots a VM: needs /dev/kvm.
         k3s-node = import ./packaging/tests/k3s-node.nix {
-          inherit pkgs hlctrl;
+          inherit pkgs hlctrl hlctrl-mcp;
           module = self.nixosModules.hlctrl-priv;
         };
         # Eval only: the module's two policy modes and their exclusivity. Nothing is built.

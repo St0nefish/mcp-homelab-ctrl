@@ -2,7 +2,8 @@
 //!
 //! - this module: the reads, and what every `kube.*` op shares;
 //! - [`apply`]: an application's manifests, diffed, applied and removed;
-//! - [`run`]: one workload or pod: scale, exec, and one-off jobs.
+//! - [`run`]: one workload or pod: scale, exec, and one-off jobs;
+//! - [`secrets`]: the files in an application's `secrets/`.
 //!
 //! The node opts in with the policy's `kubernetes` section; without it every
 //! op is `unavailable`. A tenant reaches its own namespaces alone: a listing
@@ -32,7 +33,7 @@ use crate::exec::scrub::SecretSet;
 use crate::exec::{ExecError, RunOptions};
 use crate::fsops::edit::read_bounded;
 use crate::fsops::fixed::reopen;
-use crate::fsops::resolve::open_path;
+use crate::fsops::resolve::{RootFd, open_path};
 use crate::fsops::stat::kind_of;
 use crate::kube::generated::{self, Generated};
 use crate::kube::record::Records;
@@ -50,6 +51,7 @@ use crate::server::{CallContext, Dispatcher};
 
 mod apply;
 mod run;
+mod secrets;
 
 #[cfg(test)]
 mod tests;
@@ -97,6 +99,7 @@ fn register_with(d: &mut Dispatcher, env: KubeEnv) {
     });
     apply::register(d, &env);
     run::register(d, &env);
+    secrets::register(d, &env);
 }
 
 /// Whether `role` may see or touch the namespace.
@@ -258,6 +261,17 @@ fn secrets(rt: &Runtime, role: &KubeRole, apps: &BTreeSet<String>) -> Secrets {
 /// The largest kustomization read.
 const KUSTOMIZATION_MAX: u64 = 1024 * 1024;
 
+/// The kustomization `file`; `None` for one that is not there or not readable.
+fn kustomization(host: &RootFd, file: &RelPath) -> Option<String> {
+    let (fd, st) = open_path(host, file).ok()?;
+    if kind_of(st.st_mode) != Kind::File {
+        return None;
+    }
+    let fd = reopen(&fd, OFlags::RDONLY).ok()?;
+    let text = read_bounded(fd.as_fd(), "kustomization", KUSTOMIZATION_MAX).ok()?;
+    String::from_utf8(text).ok()
+}
+
 /// The Secrets that the kustomizations in the manifests directory `dir`, and
 /// in each directory in it, produce from their own `secrets/`, each with the
 /// name of its directory (empty for the manifests directory itself). A file that
@@ -280,15 +294,7 @@ fn generated(rt: &Runtime, dir: &NormPath) -> Vec<(String, Generated)> {
                 .iter()
                 .filter_map(move |f| Some((app.clone(), d.join(f).ok()?)))
         })
-        .filter_map(|(app, file)| {
-            let (fd, st) = open_path(host, &file).ok()?;
-            if kind_of(st.st_mode) != Kind::File {
-                return None;
-            }
-            let fd = reopen(&fd, OFlags::RDONLY).ok()?;
-            let text = read_bounded(fd.as_fd(), "kustomization", KUSTOMIZATION_MAX).ok()?;
-            Some((app, String::from_utf8(text).ok()?))
-        })
+        .filter_map(|(app, file)| Some((app, kustomization(host, &file)?)))
         .flat_map(|(app, text)| {
             generated::parse(&text)
                 .into_iter()
