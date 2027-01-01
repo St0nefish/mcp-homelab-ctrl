@@ -698,6 +698,9 @@ pub enum NodeCmd {
     /// one-shots, infra issues and locks.
     #[command(flatten)]
     Runtime(RuntimeCmd),
+
+    #[command(name = "k3s", subcommand)]
+    K3s(crate::k3s_cmds::K3sCmd),
 }
 
 /// The sanoid, file-edit, file-write and file-attrs commands of [`NodeCmd`].
@@ -2092,6 +2095,7 @@ pub async fn execute(
         NodeCmd::Storage(cmd) => execute_storage(cmd, env).await,
         NodeCmd::Datasets(cmd) => execute_datasets(cmd, env, confirm).await,
         NodeCmd::Runtime(cmd) => execute_runtime(cmd, env).await,
+        NodeCmd::K3s(cmd) => Ok(Box::pin(crate::k3s_cmds::execute(cmd, env)).await?),
     }
 }
 
@@ -2262,7 +2266,16 @@ async fn remove_preflight(
             _ => return Err(e),
         },
     };
-    Ok(serde_json::to_value(pre)?)
+    let mut body = serde_json::to_value(&pre)?;
+    if let Some(node) = pre.node.as_deref().filter(|_| pre.exists) {
+        let admin = hlctrl_core::kube::Scope::Admin;
+        let (runner, paths) = (env.runner.as_ref(), [pre.path.as_str()]);
+        hlctrl_core::kube::note_path_users(
+            runner, env.inv, env.cfg, &admin, node, &paths, &mut body,
+        )
+        .await;
+    }
+    Ok(body)
 }
 
 /// [`execute`] for the file removal, rename, directory and compose-baseline commands.
@@ -3548,9 +3561,15 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 crate::CLI_CALLER,
             )
             .await?;
-            let stats =
-                hlctrl_core::kube::with_stats(env.runner.as_ref(), env.inv, env.cfg, &node, stats)
-                    .await;
+            let stats = hlctrl_core::kube::with_stats(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                &hlctrl_core::kube::Scope::Admin,
+                &node,
+                stats,
+            )
+            .await;
             Ok(with_node(&node, &stats))
         }
 
@@ -4064,6 +4083,7 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             env.runner.as_ref(),
             env.inv,
             env.cfg,
+            &hlctrl_core::kube::Scope::Admin,
             crate::CLI_CALLER,
             &service,
             node.as_deref(),

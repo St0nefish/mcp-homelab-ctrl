@@ -991,6 +991,12 @@ pub enum Target {
     },
     /// An inventory node.
     Node { node: NodeName },
+    /// A namespace of a node's k3s: its workloads, pods and jobs, and the
+    /// applications whose objects are all in namespaces the grant names.
+    Namespace {
+        node: NodeName,
+        namespace: hlctrl_priv::proto::kube_ops::Namespace,
+    },
     /// Not tied to any node (changelog reads, infra issues). A struct variant
     /// rather than a unit one so that `deny_unknown_fields` applies to it and
     /// a stray field (`{"type": "global", "node": ...}`) is refused.
@@ -1081,6 +1087,8 @@ pub const EXEC_OPS: &[&str] = &[
     "docker.copy_in",
     "compose.oneshot",
     "compose.job",
+    "kube.exec",
+    "kube.job",
 ];
 
 /// An allow rule as written, its target not yet read: a target that names
@@ -1801,6 +1809,11 @@ impl GrantSpec {
     // is asked. Each answers from the spec alone; a call none of them admits
     // is refused without resolving anything.
 
+    /// The rules that list `op` and take effect for it.
+    pub fn rules_listing<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
+        self.rules_for(op)
+    }
+
     /// The nodes some rule lists `op` on.
     pub fn nodes_for(&self, op: &str) -> std::collections::BTreeSet<&str> {
         self.rules_for(op).filter_map(|r| r.target.node()).collect()
@@ -2035,18 +2048,21 @@ impl Target {
             | Target::Container { node, .. }
             | Target::Path { node, .. }
             | Target::Dataset { node, .. }
+            | Target::Namespace { node, .. }
             | Target::Node { node } => Some(node.as_str()),
             Target::Global {} => None,
         }
     }
 
     /// Whether a deny rule on this target refuses a resolved one: what it
-    /// [`covers`](Self::covers), and for a `node` every k3s pod of that node
-    /// too. An allow rule must name what it opens; a deny that left
+    /// [`covers`](Self::covers), and for a `node` everything in its k3s too. An allow rule must name what it opens; a deny that left
     /// something of its node out would be a hole.
     pub fn refuses(&self, target: &OpTarget) -> bool {
         match (self, target) {
-            (Target::Node { node }, OpTarget::Pod { node: n, .. }) => node.as_str() == n,
+            (
+                Target::Node { node },
+                OpTarget::Pod { node: n, .. } | OpTarget::Namespace { node: n, .. },
+            ) => node.as_str() == n,
             _ => self.covers(target),
         }
     }
@@ -2057,12 +2073,13 @@ impl Target {
     ///
     /// | rule        | covers                                                        |
     /// |-------------|---------------------------------------------------------------|
-    /// | `node`      | every target on that node, every dataset included, but no k3s pod ([`refuses`](Self::refuses) one in a deny rule) |
+    /// | `node`      | every target on that node, every dataset included, but nothing of its k3s ([`refuses`](Self::refuses) it in a deny rule) |
     /// | `project`   | the project, its containers, and paths inside its directory; with a `root`, only in that root, and also the root's paths under the project's directory name |
     /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
     /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
     /// | `dataset`   | that dataset and its descendants on that node                 |
+    /// | `namespace` | the pods, workloads and jobs of that k3s namespace, and what an application has there |
     /// | `global`    | the global target only                                        |
     pub fn covers(&self, target: &OpTarget) -> bool {
         match (self, target) {
@@ -2071,7 +2088,21 @@ impl Target {
             // Not even a node rule: one written for a node's Docker projects
             // must not come to allow its k3s too. A deny does reach them
             // ([`Self::refuses`]).
-            (_, OpTarget::Pod { .. }) => false,
+            (
+                Target::Namespace { node, namespace },
+                OpTarget::Pod {
+                    node: n,
+                    namespace: ns,
+                    ..
+                }
+                | OpTarget::Namespace {
+                    node: n,
+                    namespace: ns,
+                    ..
+                },
+            ) => node.as_str() == n && namespace.as_str() == ns,
+            (_, OpTarget::Pod { .. } | OpTarget::Namespace { .. })
+            | (Target::Namespace { .. }, _) => false,
             (Target::Node { node }, t) => t.node() == Some(node.as_str()),
             (
                 Target::Project {
@@ -3151,8 +3182,12 @@ fn describe_target(target: &Target) -> String {
             format!("ZFS dataset `{prefix}` on node `{node}` and its descendants")
         }
         Target::Node { node } => {
-            format!("everything on node `{node}`, every dataset included")
+            format!("everything on node `{node}`, every dataset included (nothing of its k3s)")
         }
+        Target::Namespace { node, namespace } => format!(
+            "k3s namespace `{namespace}` on node `{node}`: its pods, workloads and jobs, and the \
+             applications with objects in this grant's namespaces alone"
+        ),
         Target::Global {} => {
             "what is tied to no node (changelog, infra issues, its own status report)".to_string()
         }
@@ -3168,6 +3203,7 @@ fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
         K::Dataset => "a ZFS dataset",
         K::Mountpoint => "a mountpoint",
         K::Node => "a node",
+        K::Namespace => "a k3s namespace",
         K::Global => "nothing node-side",
     }
 }
@@ -3180,6 +3216,7 @@ fn rule_kind_name(target: &Target) -> &'static str {
         Target::Path { .. } => "path",
         Target::Dataset { .. } => "dataset",
         Target::Node { .. } => "node",
+        Target::Namespace { .. } => "namespace",
         Target::Global {} => "global",
     }
 }
@@ -3190,7 +3227,8 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
     use crate::ops::TargetKind as K;
     match target {
         Target::Global {} => kind == K::Global,
-        Target::Node { .. } => kind != K::Global,
+        Target::Node { .. } => !matches!(kind, K::Global | K::Namespace),
+        Target::Namespace { .. } => kind == K::Namespace,
         Target::Project { .. } | Target::Root { .. } => {
             matches!(kind, K::Project | K::Container | K::Path)
         }
@@ -3669,6 +3707,11 @@ fn every_target_type() -> Vec<Target> {
             prefix: DatasetPrefix("pool/d".into()),
         },
         Target::Node { node: node() },
+        Target::Namespace {
+            node: node(),
+            namespace: hlctrl_priv::proto::kube_ops::Namespace::parse("n")
+                .expect("a valid namespace"),
+        },
         Target::Global {},
     ]
 }
@@ -3717,9 +3760,16 @@ fn target_type_schema(target: &Target) -> serde_json::Value {
         }),
         Target::Node { .. } => json!({
             "fields": {"node": node},
-            "covers": "every target on the node, every dataset included",
+            "covers": "every target on the node, every dataset included; nothing of its k3s",
             "must_exist": "the node is in the inventory",
             "allowance": true,
+        }),
+        Target::Namespace { .. } => json!({
+            "fields": {"node": node, "namespace": {"type": "name", "required": true}},
+            "covers": "the pods, workloads and jobs of that k3s namespace; an application \
+                       (a directory of the node's manifests) when every namespace it has \
+                       objects in is named by a rule listing the op",
+            "must_exist": "the node runs k3s (kubernetes: true in the inventory)",
         }),
         Target::Global {} => json!({
             "fields": {},
@@ -3739,6 +3789,7 @@ fn kind_name(kind: crate::ops::TargetKind) -> &'static str {
         K::Dataset => "dataset",
         K::Mountpoint => "mountpoint",
         K::Node => "node",
+        K::Namespace => "namespace",
         K::Global => "global",
     }
 }
@@ -5125,7 +5176,7 @@ mod tests {
             described(json!({"allow": [{"ops": ["docker.df"],
                 "target": {"type": "node", "node": "box4"}}]})),
             "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
-             `box4`, every dataset included."
+             `box4`, every dataset included (nothing of its k3s)."
         );
     }
 
@@ -5861,7 +5912,7 @@ mod patch_tests {
         got.sort_unstable();
         want.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(want.len(), 7);
+        assert_eq!(want.len(), 8);
 
         let ops = doc["ops"].as_array().unwrap();
         let listed: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();

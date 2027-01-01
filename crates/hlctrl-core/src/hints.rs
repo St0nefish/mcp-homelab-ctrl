@@ -412,6 +412,22 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Work only in the projects your grant names; another project needs a grant that \
              covers it, which only the owner issues.",
         ),
+        // Only a tenant: an admin is asked instead.
+        "runs_on_k3s" => h(
+            "k3s",
+            "k3s runs this service already: change it with the `homelab_k3s_*` tools if the \
+             grant covers its namespace, or ask the owner.",
+        ),
+        "floor:host_path" => h(
+            "k3s",
+            "No caller may mount this path in a pod: mount a directory of the service's data.",
+        ),
+        // Only a tenant: an admin is asked about what a change newly reaches.
+        r if r.starts_with("kube:") => h(
+            "k3s",
+            "Leave this out of the manifests, or ask the owner to apply it once: what runs \
+             already stays usable.",
+        ),
         "lifecycle:healthcheck_required" => h(
             "standards",
             "Give each scaffold service a `healthcheck` (a command or an argv array), or \
@@ -774,6 +790,9 @@ mod tests {
         "block_paths",
         "allow_paths",
         "tenant_scope",
+        "runs_on_k3s",
+        "floor:host_path",
+        "kube:host_network",
         "lifecycle:slug_taken",
         "lifecycle:project_exists",
         "lifecycle:dataset_not_empty",

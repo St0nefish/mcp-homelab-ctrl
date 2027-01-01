@@ -559,6 +559,8 @@ fn reason_short(r: &Reason) -> String {
         Reason::RpChange { add: true, .. } => "adds a reverse-proxy network".to_string(),
         Reason::RpChange { add: false, .. } => "removes a reverse-proxy network".to_string(),
         Reason::BaselineChange { .. } => "changes what tenants may run".to_string(),
+        Reason::K3sDelete { objects, .. } => format!("deletes {} k3s object(s)", objects.len()),
+        Reason::RunsOnK3s { .. } => "k3s already runs it".to_string(),
     }
 }
 
@@ -573,6 +575,34 @@ fn reason_long(r: &Reason) -> String {
         Reason::SelfTarget { what } => format!(
             "it acts on this server's own compose project: {}",
             escape_line(what)
+        ),
+        Reason::NewItems { items, .. } if items.iter().any(|i| i.rule.starts_with("kube:")) => {
+            "its pods would newly reach out of their namespace (listed below); once applied it \
+             is what runs, and is not asked about again"
+                .to_string()
+        }
+        Reason::K3sDelete { node, objects } => format!(
+            "it deletes from k3s on {}: {}",
+            shown_str(node, false),
+            objects
+                .iter()
+                .map(|o| shown_str(o, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Reason::RunsOnK3s {
+            node,
+            project,
+            workloads,
+        } => format!(
+            "k3s on {} already runs {}: {}; starting the compose project runs it twice",
+            shown_str(node, false),
+            shown_str(project, false),
+            workloads
+                .iter()
+                .map(|w| shown_str(w, false))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Reason::NewItems { .. } => "it adds compose content nothing established yet (listed \
                                     below); once approved it joins the project's baseline and \
@@ -769,6 +799,12 @@ fn headline(req: &ApprovalRequest) -> String {
             of()
         )),
         "homelab_job_remove" => at(format!("Remove job {}{}", gs("job_id"), of())),
+        "homelab_k3s_apply" => at(format!("Apply k3s application {}", gs("app"))),
+        "homelab_k3s_remove" => at(format!("Remove k3s application {}", gs("app"))),
+        "homelab_k3s_scale" => at(format!("Scale k3s {} ({})", gs("workload"), gs("action"))),
+        "homelab_k3s_exec" => at(format!("Run a command in k3s pod {}", gs("pod"))),
+        "homelab_k3s_job_start" => at(format!("Start a k3s job as {}", gs("workload"))),
+        "homelab_k3s_job_remove" => at(format!("Remove k3s job {}", gs("job"))),
         "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),
         "homelab_docker_copy_in" => at(format!(
             "Write {} into container {}{}",

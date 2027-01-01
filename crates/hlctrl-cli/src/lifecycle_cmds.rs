@@ -1120,7 +1120,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 inv: env.inv,
                 cfg: env.cfg,
                 caller: CallerRole::Admin,
-                kubernetes: true,
+                kubernetes: hlctrl_core::kube::Scope::Admin,
             };
             let list = ex.service_list(&node, &project).await?;
             let v = serde_json::to_value(&list)?;

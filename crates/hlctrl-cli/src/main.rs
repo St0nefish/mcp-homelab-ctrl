@@ -18,6 +18,7 @@ mod changelog_search;
 mod compose_ops;
 mod dataset_destroy;
 mod explore_cmds;
+mod k3s_cmds;
 mod lifecycle_cmds;
 mod node_cmds;
 mod node_stats;
@@ -608,6 +609,12 @@ enum Cmd {
         #[arg(long)]
         force_recreate: bool,
 
+        /// `up`, `start` and `rebuild`: go on although k3s on the node already
+        /// runs a workload of the project's name. Without it the run is
+        /// refused, and nothing starts.
+        #[arg(long)]
+        beside_k3s: bool,
+
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node);
         /// for a routine operation (`pull`, `start`, `stop`, `restart`, `rm`,
@@ -983,6 +990,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                &hlctrl_core::kube::Scope::Admin,
                 node.as_deref(),
                 match_name.as_deref(),
                 all,
@@ -1023,6 +1031,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                &hlctrl_core::kube::Scope::Admin,
                 crate::CLI_CALLER,
                 loki.as_ref(),
                 &LogsRequest {
@@ -1539,6 +1548,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             no_cache,
             pull,
             force_recreate,
+            beside_k3s,
             reason,
             preflight,
             changelog,
@@ -1572,6 +1582,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 signal,
                 build,
                 force_recreate,
+                beside_k3s,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1787,6 +1798,7 @@ async fn run_compose_cmd(
     signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     build: hlctrl_compose::model::BuildOpts,
     force_recreate: bool,
+    beside_k3s: bool,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1883,6 +1895,23 @@ async fn run_compose_cmd(
             process::exit(1);
         }
         return Ok(());
+    }
+
+    // ------------------------------------------------------------------
+    // Step 2a: what k3s runs already is not started a second time.
+    // ------------------------------------------------------------------
+    if !beside_k3s && matches!(op, ComposeOp::Up | ComposeOp::Start | ComposeOp::Rebuild) {
+        let projects: std::collections::BTreeSet<(String, String)> = targets
+            .iter()
+            .map(|t| (t.node.clone(), t.project.clone()))
+            .collect();
+        let projects: Vec<_> = projects.into_iter().collect();
+        let warnings = k3s_cmds::refuse_beside_k3s(runner.as_ref(), inv, cfg, &projects)
+            .await
+            .context("pass --beside-k3s to start it all the same")?;
+        for w in warnings {
+            eprintln!("warning: {}", escape_line(&w));
+        }
     }
 
     // ------------------------------------------------------------------

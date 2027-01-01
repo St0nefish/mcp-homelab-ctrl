@@ -159,6 +159,12 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_compose_baseline_set",
     "homelab_compose_baseline_add",
     "homelab_compose_baseline_remove",
+    "homelab_k3s_apply",
+    "homelab_k3s_scale",
+    "homelab_k3s_remove",
+    "homelab_k3s_exec",
+    "homelab_k3s_job_start",
+    "homelab_k3s_job_remove",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -222,6 +228,14 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_job_start", Dynamic),
         ("homelab_job_status", Never),
         ("homelab_job_remove", Always),
+        ("homelab_k3s_diff", Never),
+        ("homelab_k3s_apply", Dynamic),
+        ("homelab_k3s_scale", Dynamic),
+        ("homelab_k3s_remove", Always),
+        ("homelab_k3s_exec", Dynamic),
+        ("homelab_k3s_job_start", Dynamic),
+        ("homelab_k3s_job_status", Never),
+        ("homelab_k3s_job_remove", Always),
         ("homelab_lock_status", Never),
         ("homelab_changelog_list", Never),
         ("homelab_changelog_search", Never),
@@ -324,6 +338,16 @@ pub enum Reason {
         removed: Vec<hlctrl_priv::proto::docker_ops::BaselineItemView>,
         repinned: bool,
     },
+    /// `k3s_delete`: the call deletes these objects from `node`'s k3s (as
+    /// `<Kind> <namespace>/<name>`).
+    K3sDelete { node: String, objects: Vec<String> },
+    /// `runs_on_k3s`: the call starts compose project `project` on `node`,
+    /// where k3s already runs `workloads` under that name.
+    RunsOnK3s {
+        node: String,
+        project: String,
+        workloads: Vec<String>,
+    },
 }
 
 impl Reason {
@@ -342,6 +366,8 @@ impl Reason {
             Reason::LifecycleSteps { .. } => "lifecycle_steps",
             Reason::RpChange { .. } => "rp_change",
             Reason::BaselineChange { .. } => "baseline_change",
+            Reason::K3sDelete { .. } => "k3s_delete",
+            Reason::RunsOnK3s { .. } => "runs_on_k3s",
         }
     }
 
@@ -380,6 +406,15 @@ impl Reason {
                 repinned,
             } => json!({"kind": self.kind(), "project": project, "service": service,
                         "removed": removed, "repinned": repinned}),
+            Reason::K3sDelete { node, objects } => {
+                json!({"kind": self.kind(), "node": node, "objects": objects})
+            }
+            Reason::RunsOnK3s {
+                node,
+                project,
+                workloads,
+            } => json!({"kind": self.kind(), "node": node, "project": project,
+                        "workloads": workloads}),
         }
     }
 }
@@ -539,6 +574,12 @@ pub const PROPOSABLE: &[&str] = &[
     "homelab_job_remove",
     "homelab_docker_exec",
     "homelab_docker_copy_in",
+    "homelab_k3s_apply",
+    "homelab_k3s_scale",
+    "homelab_k3s_remove",
+    "homelab_k3s_exec",
+    "homelab_k3s_job_start",
+    "homelab_k3s_job_remove",
 ];
 
 /// Whether a grant may name `tool` as a proposal step ([`PROPOSABLE`]).
@@ -550,7 +591,7 @@ pub fn proposable(tool: &str) -> bool {
 /// changes nothing, so it is never propose-only: a grant whose tool is
 /// `approval: propose` still calls its preflight directly
 /// ([`crate::grants::GrantSpec::proposes_only`]).
-pub const PROPOSAL_PREFLIGHT_OPS: &[&str] = &["compose.remove_preflight"];
+pub const PROPOSAL_PREFLIGHT_OPS: &[&str] = &["compose.remove_preflight", "kube.remove_preflight"];
 
 /// Whether `key`, an approval key (a tool, or an op), may be set to
 /// `approval: propose`: a [`PROPOSABLE`] tool, or an op that tool performs
@@ -2669,6 +2710,8 @@ mod tests {
                 "homelab_docker_volume_remove",
                 "homelab_helper_update",
                 "homelab_job_remove",
+                "homelab_k3s_remove",
+                "homelab_k3s_job_remove",
                 "homelab_grant_create",
                 "homelab_grant_revoke",
                 "homelab_grant_extend",

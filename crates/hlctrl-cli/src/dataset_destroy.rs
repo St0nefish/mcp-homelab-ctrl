@@ -218,6 +218,34 @@ fn preflight_json(pre: &DestroyPreflight, node: &str, unresolved: &[Blocker]) ->
     v
 }
 
+/// The k3s workloads that mount `paths` ([`hlctrl_core::kube::note_path_users`]).
+async fn k3s_users(
+    inv: &Inventory,
+    cfg: &Config,
+    runner: &dyn SshRunner,
+    node: &str,
+    paths: &[&str],
+) -> Value {
+    let mut out = json!({});
+    let admin = hlctrl_core::kube::Scope::Admin;
+    hlctrl_core::kube::note_path_users(runner, inv, cfg, &admin, node, paths, &mut out).await;
+    out
+}
+
+fn with_k3s(mut body: Value, k3s: &Value) -> Value {
+    if let (Value::Object(b), Value::Object(k)) = (&mut body, k3s) {
+        b.extend(k.clone());
+    }
+    body
+}
+
+fn render_k3s(k3s: &Value) -> String {
+    hlctrl_core::kube::path_users_lines(k3s)
+        .iter()
+        .map(|l| format!("{}\n", escape_line(l)))
+        .collect()
+}
+
 /// The `--json` rendering of a failed destroy: the text of the error, the
 /// steps completed before it, and — for a refusal over blockers — the blockers.
 pub fn error_json(e: &DestroyError) -> Value {
@@ -281,16 +309,16 @@ pub async fn run(
         .await
         .map_err(HlError::from)?;
     let opts = options_from_preflight(&pre, req.remediations);
+    let paths: Vec<&str> = pre.mounts.iter().map(|m| m.mount_point.as_str()).collect();
+    let k3s = k3s_users(inv, cfg, runner.as_ref(), &node, &paths).await;
 
     if req.dry_run {
         let unresolved = pre.unresolved(&opts);
         if req.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&preflight_json(&pre, &node, &unresolved))?
-            );
+            let body = with_k3s(preflight_json(&pre, &node, &unresolved), &k3s);
+            println!("{}", serde_json::to_string_pretty(&body)?);
         } else {
-            print!("{}", render_preflight(&pre, &node));
+            print!("{}{}", render_preflight(&pre, &node), render_k3s(&k3s));
             if unresolved.len() != pre.blockers.len() {
                 println!(
                     "\nWith the requested remediations, {} of {} blocker(s) would remain.",
@@ -305,9 +333,9 @@ pub async fn run(
     // The report is context for the confirmation, so it goes to stderr in
     // `--json` mode and keeps stdout a single JSON document.
     if req.json {
-        eprint!("{}", render_preflight(&pre, &node));
+        eprint!("{}{}", render_preflight(&pre, &node), render_k3s(&k3s));
     } else {
-        print!("{}", render_preflight(&pre, &node));
+        print!("{}{}", render_preflight(&pre, &node), render_k3s(&k3s));
     }
 
     if !req.yes {
@@ -495,22 +523,35 @@ async fn run_btrfs(
     )
     .await?;
     let pre = mgr.destroy_preflight(&path).await?;
+    let k3s = k3s_users(inv, cfg, runner.as_ref(), &node, &[&pre.dataset]).await;
     if req.dry_run {
         if req.json {
             let mut v = serde_json::to_value(&pre)?;
             v["node"] = json!(node);
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            println!("{}", serde_json::to_string_pretty(&with_k3s(v, &k3s))?);
         } else {
-            print!("{}", render_btrfs_preflight(&pre, &node));
+            print!(
+                "{}{}",
+                render_btrfs_preflight(&pre, &node),
+                render_k3s(&k3s)
+            );
         }
         // Whatever is accepted: the helper refuses the delete while a process
         // it cannot inspect runs.
         return Ok(pre.blockers.is_empty());
     }
     if req.json {
-        eprint!("{}", render_btrfs_preflight(&pre, &node));
+        eprint!(
+            "{}{}",
+            render_btrfs_preflight(&pre, &node),
+            render_k3s(&k3s)
+        );
     } else {
-        print!("{}", render_btrfs_preflight(&pre, &node));
+        print!(
+            "{}{}",
+            render_btrfs_preflight(&pre, &node),
+            render_k3s(&k3s)
+        );
     }
     if !req.yes {
         if !std::io::stdin().is_terminal() {

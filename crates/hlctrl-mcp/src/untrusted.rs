@@ -354,6 +354,38 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     // The container and service removed are the node's names for them.
     ("homelab_job_remove", &["/container", "/service"]),
+    // k3s: names, namespaces and values of objects are the cluster's and the
+    // manifests' text.
+    (
+        "homelab_k3s_diff",
+        &[
+            "/changes/*/name",
+            "/changes/*/fields",
+            "/items",
+            "/unmanaged",
+            "/orphans",
+            "/workloads",
+        ],
+    ),
+    (
+        "homelab_k3s_apply",
+        &[
+            "/changes/*/name",
+            "/changes/*/fields",
+            "/items",
+            "/unmanaged",
+            "/orphans",
+            "/pruned",
+            "/workloads",
+            "/workloads_error",
+        ],
+    ),
+    ("homelab_k3s_scale", &["/workloads", "/workloads_error"]),
+    ("homelab_k3s_remove", &["/objects", "/kept", "/unmanaged"]),
+    ("homelab_k3s_exec", &["/stdout", "/stderr"]),
+    ("homelab_k3s_job_start", &["/job/workload"]),
+    ("homelab_k3s_job_status", &["/jobs"]),
+    ("homelab_k3s_job_remove", &["/removed"]),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
@@ -1036,7 +1068,12 @@ mod tests {
             name: s("arm-1"),
             desired: None,
             ready: None,
+            uid: s("u-1"),
+            settled: Some(true),
+            privileged: false,
             pods: vec![hlctrl_priv::proto::kube_ops::PodRow {
+                uid: s("u-2"),
+                privileged: false,
                 namespace: s("arm"),
                 name: s("arm-1"),
                 workload: None,

@@ -11,15 +11,22 @@
 //! of the same name. `<namespace>/<workload or pod>[/<container>]` names one
 //! exactly, and is never a Docker name.
 //!
-//! Every function here runs as the admin: no grant maps to a namespace, and
-//! the edges do not call them for one.
+//! Who a read is for is its [`Scope`]: the admin, or a tenant with the
+//! namespaces its grant names on each node. A node outside the scope is not
+//! asked, and the helper answers for the tenant's namespaces alone.
+//!
+//! [`write`] holds the operations that change a cluster.
 //!
 //! [`ServiceMatch`]: crate::types::ServiceMatch
 
+pub mod write;
+
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::LogTail;
@@ -28,7 +35,7 @@ use hlctrl_priv::proto::kube_ops::{
     KubeNameError, KubeParams, KubePod, KubePodParams, KubeStats, Namespace, PodDetail, PodName,
     PodRow, SinceSeconds,
 };
-use hlctrl_priv::proto::role::Role;
+use hlctrl_priv::proto::kube_write::{KubeRole, KubeTenant};
 use hlctrl_priv::proto::system_ops::SystemStatsResult;
 
 use crate::caller::CallerRole;
@@ -65,6 +72,15 @@ pub struct KubeWorkload {
     pub desired: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<u32>,
+    /// Its own id; empty for what the helper does not list itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
+    /// Every pod it asks for is ready and made from its current template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+    /// As [`PodRow::privileged`], of the pods it would make.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
     pub pods: Vec<PodRow>,
 }
 
@@ -93,6 +109,10 @@ pub struct KubeContainer {
     pub workload: String,
     pub pod: String,
     pub container: String,
+    /// The pod's own id.
+    pub uid: String,
+    /// A command in it reaches past its namespace.
+    pub privileged: bool,
 }
 
 impl KubeContainer {
@@ -149,14 +169,39 @@ fn bad_name(e: KubeNameError) -> HlError {
     invalid(e.to_string())
 }
 
-fn admin() -> KubeParams {
-    KubeParams { role: Role::Admin }
+/// Who a k3s operation runs for, on each node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    Admin,
+    /// What a grant names: a node it leaves out is not looked at.
+    Tenant(BTreeMap<String, KubeTenant>),
 }
 
-/// The enabled k3s nodes, or `node` alone when it is one.
-fn nodes<'i>(inv: &'i Inventory, node: Option<&str>) -> Vec<(&'i str, &'i NodeEntry)> {
+impl Scope {
+    /// The role on `node`, `None` when it is out of scope.
+    pub fn role(&self, node: &str) -> Option<KubeRole> {
+        match self {
+            Scope::Admin => Some(KubeRole::Admin),
+            Scope::Tenant(nodes) => nodes.get(node).cloned().map(KubeRole::Tenant),
+        }
+    }
+
+    /// Whether it reaches no node at all.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Scope::Tenant(nodes) if nodes.is_empty())
+    }
+}
+
+/// The enabled k3s nodes in `scope`, or `node` alone when it is one, each with
+/// the role on it.
+fn nodes<'i>(
+    inv: &'i Inventory,
+    scope: &Scope,
+    node: Option<&str>,
+) -> Vec<(&'i str, &'i NodeEntry, KubeRole)> {
     inv.helper_nodes()
         .filter(|(name, e)| e.kubernetes && node.is_none_or(|n| n == *name))
+        .filter_map(|(name, e)| Some((name, e, scope.role(name)?)))
         .collect()
 }
 
@@ -179,6 +224,9 @@ fn grouped(list: KubeListResult) -> Vec<KubeWorkload> {
             name: w.name,
             desired: Some(w.desired),
             ready: Some(w.ready),
+            uid: w.uid,
+            settled: Some(w.settled),
+            privileged: w.privileged,
             pods: Vec::new(),
         })
         .collect();
@@ -195,6 +243,9 @@ fn grouped(list: KubeListResult) -> Vec<KubeWorkload> {
                 name,
                 desired: None,
                 ready: None,
+                uid: String::new(),
+                settled: None,
+                privileged: pod.privileged,
                 pods: vec![pod],
             }),
         }
@@ -210,12 +261,12 @@ pub(crate) const TRUNCATED: &str = "the Kubernetes API held more objects than on
 async fn list_all<'i>(
     runner: &dyn SshRunner,
     cfg: &Config,
-    targets: Vec<(&'i str, &'i NodeEntry)>,
+    targets: Vec<(&'i str, &'i NodeEntry, KubeRole)>,
 ) -> Vec<(&'i str, Result<(Vec<KubeWorkload>, bool)>)> {
-    join_all(targets.into_iter().map(|(name, entry)| {
+    join_all(targets.into_iter().map(|(name, entry, role)| {
         let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
         async move {
-            let got = client.call::<KubeList>(&admin()).await;
+            let got = client.call::<KubeList>(&KubeParams { role }).await;
             (
                 name,
                 got.map(|l| {
@@ -247,10 +298,11 @@ async fn search(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     node: Option<&str>,
 ) -> Found {
     let mut out = Found::default();
-    for (node, got) in list_all(runner, cfg, nodes(inv, node)).await {
+    for (node, got) in list_all(runner, cfg, nodes(inv, scope, node)).await {
         match got {
             Ok((workloads, truncated)) => {
                 out.all
@@ -348,7 +400,7 @@ fn fuzzy(all: &[KubeMatch], query: &str) -> Vec<KubeMatch> {
         .collect()
 }
 
-/// `homelab_which` over both engines, for the admin: an exact name on either
+/// `homelab_which` over both engines: an exact name on either
 /// one wins over a substring match on the other. Without a k3s node in the
 /// search it is [`which_with`] with [`NameMatch::Fuzzy`].
 ///
@@ -359,20 +411,21 @@ pub async fn which(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     query: &str,
     node: Option<&str>,
 ) -> Result<WhichResult> {
-    if nodes(inv, node).is_empty() {
+    if nodes(inv, scope, node).is_empty() {
         return which_with(runner, inv, cfg, query, node, NameMatch::Fuzzy).await;
     }
     if query.contains('/') {
-        let found = search(runner, inv, cfg, node).await;
+        let found = search(runner, inv, cfg, scope, node).await;
         let kubernetes = exact(&found.all, query);
         return finish(query, None, kubernetes, found);
     }
     let (docker, found) = futures::join!(
         which_with(runner, inv, cfg, query, node, NameMatch::Exact),
-        search(runner, inv, cfg, node)
+        search(runner, inv, cfg, scope, node)
     );
     let kubernetes = exact(&found.all, query);
     if !kubernetes.is_empty() || docker.as_ref().is_ok_and(|d| !d.matches.is_empty()) {
@@ -387,6 +440,32 @@ pub async fn which(
     let docker = which_with(runner, inv, cfg, query, node, NameMatch::Fuzzy).await;
     let kubernetes = fuzzy(&found.all, query);
     finish(query, Some(docker), kubernetes, found)
+}
+
+/// Add what `scope` may see of k3s to a `which` that searched Docker alone.
+pub async fn add_which(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    scope: &Scope,
+    query: &str,
+    node: Option<&str>,
+    out: &mut WhichResult,
+) {
+    if nodes(inv, scope, node).is_empty() {
+        return;
+    }
+    let found = search(runner, inv, cfg, scope, node).await;
+    out.kubernetes = exact(&found.all, query);
+    if out.kubernetes.is_empty() && out.matches.is_empty() {
+        out.kubernetes = fuzzy(&found.all, query);
+    }
+    for s in found.skipped {
+        if !out.skipped.iter().any(|x| x.node == s.node) {
+            out.skipped.push(s);
+        }
+    }
+    out.notes.extend(found.notes);
 }
 
 fn finish(
@@ -438,16 +517,18 @@ fn finish(
 /// substring of a pod's or a workload's name, and without `all` what is not
 /// meant to run is left out: a workload scaled to zero, a pod that
 /// succeeded. A pod that should run and does not is always shown.
+#[allow(clippy::too_many_arguments)] // the context of every read here, and the query
 pub async fn add_status(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     node: Option<&str>,
     match_name: Option<&str>,
     all: bool,
     status: &mut StatusResult,
 ) {
-    for (name, got) in list_all(runner, cfg, nodes(inv, node)).await {
+    for (name, got) in list_all(runner, cfg, nodes(inv, scope, node)).await {
         let Some(entry) = status.nodes.iter_mut().find(|n| n.node == name) else {
             continue;
         };
@@ -581,6 +662,8 @@ fn resolve(matches: &[KubeMatch], query: &str) -> Result<KubeContainer> {
             workload: w.name.clone(),
             pod: p.name.clone(),
             container: c.name.clone(),
+            uid: p.uid.clone(),
+            privileged: p.privileged,
         }));
     }
     match found.len() {
@@ -631,6 +714,7 @@ pub async fn read_target(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     service: &str,
     node: Option<&str>,
     engine: Option<Engine>,
@@ -639,7 +723,7 @@ pub async fn read_target(
     if engine == Some(Engine::Docker) {
         return Ok(ReadTarget::default());
     }
-    if nodes(inv, node).is_empty() {
+    if nodes(inv, scope, node).is_empty() {
         return if only_kube {
             Err(invalid(format!(
                 "'{service}' asks for a k3s container, and {} (`kubernetes: true` in the inventory)",
@@ -652,7 +736,7 @@ pub async fn read_target(
             Ok(ReadTarget::default())
         };
     }
-    let mut found = search(runner, inv, cfg, node).await;
+    let mut found = search(runner, inv, cfg, scope, node).await;
     let matches = candidates(&found.all, service);
     let mut notes = std::mem::take(&mut found.notes);
     notes.extend(
@@ -720,15 +804,17 @@ pub async fn read_target(
     }
 }
 
-/// [`crate::logs::logs`] over both engines, for the admin.
+/// [`crate::logs::logs`] over both engines.
 ///
 /// # Errors
 ///
 /// As [`crate::logs::logs`], [`read_target`] and [`logs_of`].
+#[allow(clippy::too_many_arguments)] // the context of every read here, and the query
 pub async fn logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     caller: CallerRole,
     loki: Option<&Loki>,
     req: &LogsRequest<'_>,
@@ -736,10 +822,10 @@ pub async fn logs(
 ) -> Result<LogsResult> {
     let mut notes = Vec::new();
     if let LogsPlan::Container(plan) = LogsPlan::parse(cfg, inv, req, loki.is_some())? {
-        let t = read_target(runner, inv, cfg, plan.service(), plan.node(), engine).await?;
+        let t = read_target(runner, inv, cfg, scope, plan.service(), plan.node(), engine).await?;
         notes = t.notes;
         if let Some(k) = t.pod {
-            let mut r = logs_of(runner, inv, cfg, loki, &k, &plan).await?;
+            let mut r = logs_of(runner, inv, cfg, scope, loki, &k, &plan).await?;
             r.notes.extend(notes);
             return Ok(r);
         }
@@ -749,25 +835,27 @@ pub async fn logs(
     Ok(r)
 }
 
-/// [`crate::inspect::inspect`] over both engines, for the admin: an
+/// [`crate::inspect::inspect`] over both engines: an
 /// `InspectResult` or a [`KubeInspectResult`], as JSON ([`with_notes`]).
 ///
 /// # Errors
 ///
 /// As [`crate::inspect::inspect`], [`read_target`] and [`inspect_of`].
+#[allow(clippy::too_many_arguments)] // the context of every read here, and the query
 pub async fn inspect(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     caller: CallerRole,
     service: &str,
     node: Option<&str>,
     engine: Option<Engine>,
 ) -> Result<serde_json::Value> {
-    let t = read_target(runner, inv, cfg, service, node, engine).await?;
+    let t = read_target(runner, inv, cfg, scope, service, node, engine).await?;
     if let Some(k) = t.pod {
         return Ok(with_notes(
-            &inspect_of(runner, inv, cfg, &k).await?,
+            &inspect_of(runner, inv, cfg, scope, &k).await?,
             t.notes,
         ));
     }
@@ -791,6 +879,14 @@ fn names(k: &KubeContainer) -> Result<(Namespace, PodName, KubeContainerName)> {
         PodName::parse(&k.pod).map_err(bad_name)?,
         KubeContainerName::parse(&k.container).map_err(bad_name)?,
     ))
+}
+
+/// The role on a node that is in scope: what resolved a target there.
+fn role_on(scope: &Scope, node: &str) -> Result<KubeRole> {
+    scope.role(node).ok_or_else(|| HlError::NotFound {
+        data: Default::default(),
+        message: format!("node {node} is not in this caller's k3s scope"),
+    })
 }
 
 fn client_of(
@@ -830,6 +926,7 @@ pub async fn logs_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     loki: Option<&Loki>,
     k: &KubeContainer,
     plan: &ContainerLogs,
@@ -860,7 +957,7 @@ pub async fn logs_of(
         .transpose()?;
     let (namespace, pod, container) = names(k)?;
     let params = KubeLogsParams {
-        role: Role::Admin,
+        role: role_on(scope, &k.node)?,
         namespace,
         pod,
         container,
@@ -927,12 +1024,13 @@ pub async fn inspect_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     k: &KubeContainer,
 ) -> Result<KubeInspectResult> {
     let (namespace, pod, _) = names(k)?;
     let mut detail = client_of(runner, inv, cfg, &k.node)?
         .call::<KubePod>(&KubePodParams {
-            role: Role::Admin,
+            role: role_on(scope, &k.node)?,
             namespace,
             pod,
         })
@@ -1000,11 +1098,14 @@ pub async fn path_users(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     node: &str,
     paths: &[&str],
 ) -> Result<(Vec<KubeBinding>, bool)> {
     let list = client_of(runner, inv, cfg, node)?
-        .call::<KubeList>(&admin())
+        .call::<KubeList>(&KubeParams {
+            role: role_on(scope, node)?,
+        })
         .await?;
     let truncated = list.truncated;
     let of_workloads = list
@@ -1036,6 +1137,60 @@ pub async fn path_users(
     Ok((out.into_iter().collect(), truncated))
 }
 
+/// What a removal's preflight adds on a node that runs k3s: `kubernetes`,
+/// the workloads that mount what would go ([`path_users`]), one without a pod
+/// included, which no mount on the node shows; and `kubernetes_note` when
+/// they could not be looked at, or not all of them. Information, never a
+/// blocker.
+pub async fn note_path_users(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    scope: &Scope,
+    node: &str,
+    paths: &[&str],
+    body: &mut Value,
+) {
+    if paths.is_empty() || nodes(inv, scope, Some(node)).is_empty() {
+        return;
+    }
+    let note = match path_users(runner, inv, cfg, scope, node, paths).await {
+        Ok((users, truncated)) => {
+            if !users.is_empty() {
+                body["kubernetes"] = json!(users);
+            }
+            truncated.then(|| "k3s lists more workloads than were looked at".to_string())
+        }
+        Err(e) => Some(format!("k3s was not checked: {}", error_chain(&e))),
+    };
+    if let Some(note) = note {
+        body["kubernetes_note"] = json!(note);
+    }
+}
+
+/// [`note_path_users`]' answer in lines, for a terminal.
+pub fn path_users_lines(body: &Value) -> Vec<String> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let mut out: Vec<String> = body["kubernetes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|u| {
+            format!(
+                "k3s {} {}/{} mounts {}",
+                text(u, "kind"),
+                text(u, "namespace"),
+                text(u, "workload"),
+                text(u, "source")
+            )
+        })
+        .collect();
+    if let Some(n) = body["kubernetes_note"].as_str() {
+        out.push(n.to_string());
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // node stats
 // ---------------------------------------------------------------------------
@@ -1046,14 +1201,15 @@ pub async fn with_stats(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    scope: &Scope,
     node: &str,
     system: SystemStatsResult,
 ) -> NodeStats {
     let mut out = NodeStats::docker_only(system);
-    for (_, entry) in nodes(inv, Some(node)) {
+    for (_, entry, role) in nodes(inv, scope, Some(node)) {
         match runner
             .priv_client(&entry.ssh_host, &cfg.deploy_user)
-            .call::<KubeStats>(&admin())
+            .call::<KubeStats>(&KubeParams { role })
             .await
         {
             Ok(mut s) => {
