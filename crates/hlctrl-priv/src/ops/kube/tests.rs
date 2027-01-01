@@ -1119,6 +1119,42 @@ fn an_applications_secrets() {
 
 /// A tenant reaches the secrets of an application that lies in its
 /// namespaces, and is told nothing of any other.
+/// The `secrets/` of an application are floored as a project's are: no file op
+/// reads, hashes or writes one, for the admin either, by any form of its path.
+#[test]
+fn an_applications_secrets_are_no_files() {
+    use crate::floor::FloorRule;
+    use crate::guard::Operation;
+    use crate::ops::caller::Caller;
+
+    let Some(fx) = Fx::new(true) else { return };
+    let role = serde_json::from_value(json!({"tenant": {"projects": []}})).unwrap();
+    let floor = |path: Value, caller: &Caller, op| {
+        let path = serde_json::from_value(path).unwrap();
+        crate::ops::check_fs(&fx.rt, &path, op, caller)
+            .unwrap()
+            .floor
+    };
+    for caller in [Caller::Admin, Caller::of(&role)] {
+        for op in [Operation::Read, Operation::Mutate] {
+            for (rel, want) in [
+                ("arm/secrets/a.env", Some(FloorRule::SecretDir)),
+                ("arm/base/SECRETS/a", Some(FloorRule::SecretDir)),
+                ("secrets/a.env", Some(FloorRule::SecretDir)),
+                ("arm/app.yaml", None),
+            ] {
+                let got = floor(json!({"root": "k3s", "rel": rel}), &caller, op);
+                assert_eq!(got, want, "{rel} {op}");
+            }
+        }
+    }
+    let abs = fx.root.join("manifests/arm/secrets/a.env");
+    let abs = crate::proto::types::FsAbsPath::parse(abs.to_str().unwrap()).unwrap();
+    let abs = crate::proto::types::FsPathRef::Abs(abs);
+    let got = crate::ops::check_fs(&fx.rt, &abs, Operation::Read, &Caller::Admin);
+    assert_eq!(got.unwrap().floor, Some(FloorRule::SecretDir));
+}
+
 /// A tenant that may read an application's manifests is shown them without
 /// the values of that application's `secrets/`.
 #[test]

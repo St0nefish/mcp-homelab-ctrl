@@ -3374,6 +3374,8 @@ With `app` in place of `service`, `homelab_secret_list`, `_set`, `_generate`, `_
   `namespace` rule, and reaches an application whose kustomization names that namespace as its
   `namespace` and whose applies made nothing elsewhere; any other is `denied` (`tenant_scope`),
   there or not. `secret.set` stays ungrantable.
+- **Only these tools** reach the files: to the `homelab_file_*` tools they are `secret_dir`,
+  as a project's are, whoever calls and whichever root names them.
 - **Env files** are written and read as kustomize does: `KEY=value`, the value as it is,
   quotes included. A value with a line break, or whitespace at its ends, is refused: make it a
   file of its own.
