@@ -3840,9 +3840,14 @@ The rest act with the deploy credential:
   Secret such a pod reads (`kube:read_by_privileged`), nor delete a NetworkPolicy or lose a
   claim (`kube:claim_deletion`). `HOST_PATH_FLOOR` (rule `floor:host_path`) binds every caller,
   and so does `floor:host_path_link`: a host path through a symlink that others than root can
-  change is refused on apply, restart, start and job start. It cannot see a link made after
-  that, which a pod that restarts by itself mounts: give no pod a writable directory above
-  another pod's host path.
+  change is refused on apply, restart, start and job start.
+  The kubelet looks a host path up again whenever it starts a container, one of a pod that is
+  there already included, and nothing judges it then. So whoever has a command in a pod with a
+  writable host path above one that any pod mounts could put a link there and choose what is
+  mounted. Such a pod reaches out: a tenant without `exec_privileged` has no exec, copy-in or
+  job in it, and no tenant may change what it runs (`kube:writable_contains_mount`, compose's
+  rule). The host path of a PersistentVolume is not looked at, and the software of a pod the
+  admin made so is trusted with it: mount sibling directories.
   `packaging/k3s/hlctrl-host-paths.yaml` makes the cluster refuse the same list from anyone,
   and a test holds the two equal.
 - **Record.** `/var/lib/hlctrl-priv/kube/<app>.json` names what the applies of an application

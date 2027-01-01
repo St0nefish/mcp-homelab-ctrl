@@ -17,7 +17,8 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
-use super::{KubeEnv, TENANT_SCOPE, bound, in_scope, secrets};
+use super::{KubeEnv, TENANT_SCOPE, bound, in_scope, pod_specs, secrets};
+use crate::baseline::item::Item;
 use crate::compose::hostfs::RealHostFs;
 use crate::exec::scrub::SecretSet;
 use crate::exec::{CaptureLimits, Cmd, Program};
@@ -25,14 +26,13 @@ use crate::fsops::fixed::reopen;
 use crate::fsops::resolve::open_path;
 use crate::fsops::scratch::Scratch;
 use crate::fsops::stat::kind_of;
-use crate::kube::{Api, ApiPath, bad_output, diff, judge, kinds, parse, render};
+use crate::kube::{Api, ApiPath, bad_output, diff, judge, kinds, render};
 use crate::lock::{KeySet, LockScope, LockTarget};
 use crate::ops::{denied, helper_error};
 use crate::proto::digest::canonical_json;
-use crate::proto::docker_ops::ItemStatus;
+use crate::proto::docker_ops::{ItemStatus, RenderItem};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
-use crate::proto::kube_ops::WorkloadKind;
 use crate::proto::kube_write::{
     ChangeAction, FieldChange, KubeApp, KubeApplied, KubeApply, KubeApplyParams, KubeDiff,
     KubePlan, KubeRemove, KubeRemoveParams, KubeRemoved, KubeRole, ObjectChange, ObjectRef,
@@ -440,44 +440,24 @@ fn read_by_privileged(
     bound: &judge::Bound,
     namespaces: &[String],
 ) -> Result<BTreeMap<ObjectRef, String>, HelperError> {
-    let api = env.open(&env.read)?;
     let roots = crate::ops::compose::host_roots(&env.rt);
+    let specs = pod_specs(&env.open(&env.read)?)?;
+    let mounted = judge::Mounted::of(specs.iter().map(|(_, s)| s), &RealHostFs);
     let mut out = BTreeMap::new();
-    let sources = WorkloadKind::ALL
-        .map(|k| (ApiPath::Workloads(k), "/spec/template/spec"))
-        .into_iter()
-        .chain([
-            (ApiPath::Pods, "/spec"),
-            (ApiPath::CronJobs, "/spec/jobTemplate/spec/template/spec"),
-        ]);
-    for (path, spec) in sources {
-        let got = api.get(&path)?;
-        let (items, more) = parse::items(&got);
-        if more {
-            return Err(HelperError::limit_exceeded(
-                "objects of the cluster",
-                crate::proto::kube_ops::KUBE_LIST_MAX as u64,
-                crate::proto::kube_ops::KUBE_LIST_MAX as u64 + 1,
-            ));
+    for (o, s) in &specs {
+        let (ns, m) = (&o.namespace, Some(&mounted));
+        if !namespaces.contains(ns) || !judge::reaches_out(s, ns, bound, &RealHostFs, &roots, m) {
+            continue;
         }
-        for v in items {
-            let o = kinds::object_ref(v);
-            let Some(s) = v.pointer(spec) else { continue };
-            if !namespaces.contains(&o.namespace)
-                || !judge::reaches_out(s, &o.namespace, bound, &RealHostFs, &roots)
-            {
-                continue;
-            }
-            for (kind, name) in judge::reads(s) {
-                out.insert(
-                    ObjectRef {
-                        kind: kind.to_string(),
-                        namespace: o.namespace.clone(),
-                        name,
-                    },
-                    o.name.clone(),
-                );
-            }
+        for (kind, name) in judge::reads(s) {
+            out.insert(
+                ObjectRef {
+                    kind: kind.to_string(),
+                    namespace: ns.clone(),
+                    name,
+                },
+                o.name.clone(),
+            );
         }
     }
     Ok(out)
@@ -563,6 +543,7 @@ fn planned(
         orphans: doomed.keys().cloned().collect(),
         workloads: Vec::new(),
     };
+    let mut mounted: Option<judge::Mounted> = None;
     for (o, v) in &managed {
         let was = live.get(o);
         // What the API would leave, its defaults and what others own of the
@@ -591,6 +572,29 @@ fn planned(
             .into_iter()
             .filter(|i| i.status == ItemStatus::New),
         );
+        // The pods run what the tenant says, and could swap what others mount.
+        if pinned && let Some(spec) = pod_spec(then).filter(|s| s["volumes"].is_array()) {
+            let all = match &mounted {
+                Some(m) => m,
+                None => {
+                    let specs = pod_specs(&env.open(&env.read)?)?;
+                    let specs = specs.iter().map(|(_, s)| s);
+                    mounted.insert(judge::Mounted::of(specs, &RealHostFs))
+                }
+            };
+            if let Some(path) = all.written_above(&spec, &RealHostFs) {
+                plan.items.push(RenderItem {
+                    service: Some(o.to_string()),
+                    item: Item::Bind {
+                        source: path.to_string(),
+                        rw: true,
+                    },
+                    elevated: true,
+                    rule: "kube:writable_contains_mount".to_string(),
+                    status: ItemStatus::New,
+                });
+            }
+        }
         if let Some(w) = was {
             let pods = then.pointer("/spec/replicas").and_then(Value::as_u64);
             plan.claims

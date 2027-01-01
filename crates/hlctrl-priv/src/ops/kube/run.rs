@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{KubeEnv, apply, bound, in_scope, require_namespace, scrub_for};
+use super::{KubeEnv, apply, bound, in_scope, pod_specs, require_namespace, scrub_for};
 use crate::compose::hostfs::RealHostFs;
 use crate::docker::argv_err;
 use crate::exec::RunOptions;
@@ -243,8 +243,11 @@ fn require_contained(
     if t.exec_privileged {
         return Ok(());
     }
-    let bound = bound(&env.open(&env.read)?);
-    if !judge::reaches_out(spec, namespace, &bound, &RealHostFs, &roots) {
+    let api = env.open(&env.read)?;
+    let bound = bound(&api);
+    let specs = pod_specs(&api)?;
+    let mounted = judge::Mounted::of(specs.iter().map(|(_, s)| s), &RealHostFs);
+    if !judge::reaches_out(spec, namespace, &bound, &RealHostFs, &roots, Some(&mounted)) {
         return Ok(());
     }
     Err(denied(
