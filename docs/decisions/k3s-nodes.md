@@ -11,8 +11,8 @@ Those marked **settled** have the answer the owner let stand, and may be reopene
 
 1. Read state: which, status, logs, inspect, node stats. Built.
 2. Deploy, lifecycle and manifest edits, with the approval, changelog and grant behaviour of
-   the Docker path. Sketched below.
-3. Exec and jobs. Sketched below.
+   the Docker path. Built, as sketched below.
+3. Exec and jobs. Built, as sketched below.
 
 ## The helper's access to the API
 

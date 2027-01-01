@@ -17,6 +17,8 @@ command of its own. The design is in `docs/node-privileged-helper.md`.
 | `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the Ubuntu nodes of an inventory: a playbook that takes the registry credentials as plain (or vaulted) inventory values, or reads them from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
 | `k3s/hlctrl-read.yaml`, `k3s/renew-kubeconfig.sh`, `systemd/hlctrl-k3s-kubeconfig.{service,timer}` | The read-only credential of the helper's `kube.*` ops, and its renewal (see k3s nodes). |
+| `k3s/hlctrl-deploy.yaml`, `k3s/allow-namespace.sh` | The credential of the ops that change k3s, and what opens a namespace to it. |
+| `k3s/hlctrl-host-paths.yaml` | The admission policy that keeps pods off the node's own directories. |
 | `tests/k3s-node.nix` | The NixOS VM test of a node with a real k3s (see k3s nodes). |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
@@ -329,9 +331,10 @@ process; the next session picks up the new one.
 
 ## k3s nodes
 
-On a node that runs k3s, beside Docker or alone, the helper can read its workloads for the
-admin (`homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect`,
-`homelab_node_stats`). No grant reaches them. In this order:
+On a node that runs k3s, beside Docker or alone, the helper can read its workloads
+(`homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect`,
+`homelab_node_stats`) and, with steps 6 to 8, deploy to it (`homelab_k3s_*`). The admin uses
+them as they are; a grant needs a `namespace` rule. In this order:
 
 1. Update the helper: one that predates the `kubernetes` section refuses a policy that has it.
 2. As a cluster admin, `kubectl apply -f packaging/k3s/hlctrl-read.yaml`: a service account
@@ -352,16 +355,29 @@ admin (`homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect`,
      ```
 
 4. Add the `kubernetes` section to the node's policy (`policy.example.yaml`).
-5. Set `kubernetes: true` on the node's entry in `inventory/nodes.yaml`.
+5. Set `kubernetes: true` on the node's entry in `inventory/nodes.yaml`. Reading works now.
+6. To deploy: `kubectl apply -f packaging/k3s/hlctrl-deploy.yaml`, a second account that by
+   itself may do nothing. The timer of step 3 mints its kubeconfig too, from its next run on
+   (`systemctl start hlctrl-k3s-kubeconfig.service` for now).
+7. As root on the node, `packaging/k3s/allow-namespace.sh <namespace>...` for each namespace
+   the controller may deploy to: it makes the namespace if it is missing and binds the role
+   there. Whoever may run a pod in a namespace can use its Secrets, so this is the step that
+   decides what the controller reaches. `kube-system` is refused.
+8. `kubectl apply -f packaging/k3s/hlctrl-host-paths.yaml`: the cluster then refuses a pod that
+   mounts the node's own directories (`/proc`, `/root`, k3s's and docker's state, ...), whoever
+   applies it. What runs already stays. A monitoring agent that mounts `/proc` or `/sys` from
+   the host cannot be created any more: leave this step out on a node that needs one.
 
-To revoke, delete the service account `hlctrl-read` in the namespace `hlctrl`: its tokens stop
-working at once, and the timer has nothing to mint the next one from.
+To revoke, delete the service account `hlctrl-read` or `hlctrl-deploy` in the namespace `hlctrl`:
+its tokens stop working at once, and the timer has nothing to mint the next one from. To close
+one namespace, delete its rolebinding `hlctrl-deploy`.
 `homelab_node_stats` needs the metrics server, which k3s ships; without it only the k3s
 figures are missing.
 
 `docker/dev/nix-check.sh k3s-node` boots a NixOS VM with Docker and a real k3s and reads it with
 `hlctrl` through ssh, the relay and the helper: names both engines have, a revoked token, what the
-credential may not do, a stopped k3s. It needs `/dev/kvm`; CI does not run it.
+credentials may not do, a diff, apply, prune and removal, the lifecycle, exec, a job, the admission
+policy, a stopped k3s. It needs `/dev/kvm`; CI does not run it.
 
 ## Binary
 

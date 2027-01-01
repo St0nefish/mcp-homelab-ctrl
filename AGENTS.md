@@ -164,8 +164,11 @@ An image-based safety check is never the answer to a security finding. Contain t
   `proposal_index` renders a finished proposal as a wiki document under `proposals/` and
   writes it the same best-effort way (`committed`, `unchanged`, `pending`); the server's
   indexer queue retries it.
-  `kube` is the k3s side of the read tools (admin only; its results are never a Docker
-  `ServiceMatch`, so nothing that changes a service can resolve to a pod).
+  `kube` is the k3s side of the read tools (its results are never a Docker `ServiceMatch`, so
+  no Docker tool can resolve to a pod), and `kube::write` the k3s operations that change
+  something (`hlctrl k3s`, `homelab_k3s_*`). Each takes a `kube::Scope`: admin, or the
+  namespaces a grant's `namespace` rules name (`hlctrl-mcp`'s `k3s::scope`, the one place they
+  are read).
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
   reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
   changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check
@@ -181,6 +184,7 @@ An image-based safety check is never the answer to a security finding. Contain t
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
+  k3s surface: `hlctrl k3s <diff|apply|remove|restart|stop|start|scale|exec|job-start|job-status|job-remove>`.
   Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check|standards>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror

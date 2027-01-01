@@ -54,8 +54,8 @@ which capability is `docs/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_node_stats`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_node_stats`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_k3s_diff`, `homelab_k3s_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_remove`\*, `homelab_k3s_exec`, `homelab_k3s_job_start`, `homelab_k3s_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -166,6 +166,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
     `homelab_docker_volume_remove`, `homelab_job_remove`,
+    `homelab_k3s_remove`, `homelab_k3s_job_remove`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
     `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
     `homelab_compose_baseline_set`, `_add` and `_remove`,
@@ -212,6 +213,7 @@ and disagree resolve to the stricter (`propose` over `required` over
     (the tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_docker_copy_in`, `homelab_job_start`,
+    `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_exec`, `homelab_k3s_job_start`,
     `homelab_project_route`, `homelab_project_create`,
     `homelab_service_create`, `homelab_service_update`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
@@ -1764,7 +1766,7 @@ make before any destructive operation on a path.
   whose projects a grant's call cannot enumerate fails the call
   (`unreachable` skips it, as above); it is never answered `none`.
 
-- **k3s (operator only).** `kubernetes` lists what matched on the nodes whose
+- **k3s.** `kubernetes` lists what matched on the nodes whose
   inventory entry says `kubernetes: true`: `[{node, namespace, kind, name,
   desired?, ready?, pods: [{namespace, name, workload?, phase, status, ready,
   created_at, containers: [{name, image, init, state, reason, ready,
@@ -1776,8 +1778,9 @@ make before any destructive operation on a path.
   one and is never a Docker name. An exact match on either engine suppresses the
   substring match on both. These rows are never in `matches`: a tool that
   changes something cannot act on them. A k3s that cannot be read is a line in
-  `notes`, and the call's error when nothing else matched. A grant gets no such
-  field, and no node is asked.
+  `notes`, and the call's error when nothing else matched. A grant sees the
+  namespaces its `namespace` rules for the op name; without one it gets no such
+  field, and k3s is not asked.
   A path in `paths` has `kubernetes: [{namespace, kind, workload, source,
   read_only, relation}]` (omitted when empty): the workloads whose `hostPath`
   volumes touch the path as written or as its symlinks resolve, a workload
@@ -1900,8 +1903,8 @@ whose helper reports docker absent lists no containers.
   }
   ```
 
-- **k3s (operator only).** A node that runs k3s also has `kubernetes`, its
-  workloads and pods as in `homelab_which`. Without `all`, a workload scaled to
+- **k3s.** A node that runs k3s also has `kubernetes`, its
+  workloads and pods as in `homelab_which` (a grant: of its namespaces). Without `all`, a workload scaled to
   zero and a pod that succeeded are left out; one that should run and does not
   is always shown. `match` is a substring of a workload's or a pod's name.
   `kubernetes_error` says why the list is missing or incomplete; `reachable`
@@ -2080,7 +2083,7 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Authorization.** Container logs are the op `logs.read` on the resolved
   container; host logs are `logs.host_read` on the node (§Routes and
   principals). A grant with `logs.read` therefore cannot read a host journal.
-- **k3s (operator only).** `service` may name a k3s container: a namespace,
+- **k3s.** `service` may name a k3s container: a namespace,
   workload, pod or container name, or `<namespace>/<workload or
   pod>[/<container>]`. The workload `x` of the namespace `x` comes before
   anything else in that namespace; a name that leaves several workloads is
@@ -2103,9 +2106,10 @@ Loki (container history across recreation, and the nodes' host journals).
   manifests' `secrets/` directories; the helper cannot read a Kubernetes Secret, so
   a value that is only in the cluster is **not** scrubbed, and
   `scrub_incomplete` is true for a pod that uses a Secret no `secretGenerator`
-  makes from those directories alone. A grant asking for
-  `engine=kubernetes` is `forbidden_by_grant`; otherwise its name is looked up in
-  Docker alone.
+  makes from those directories alone. A grant with a `namespace` rule for the op
+  reads the pods of those namespaces: a name is looked for there first, then in
+  Docker. Without one, `engine=kubernetes` is `forbidden_by_grant` and its name is
+  looked up in Docker alone.
 - **Secret scrub.** No `docker` line carries a known secret value, for any caller: the
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
@@ -2181,8 +2185,8 @@ Never `docker exec`.
   entry or probe output is marked `truncated: true`, and any other cut sets
   the top-level `truncated: true` (each omitted when false). Times are
   docker's RFC 3339 text (`0001-01-01T00:00:00Z` for never).
-- **k3s (operator only).** `service` may name a k3s container as for
-  `homelab_logs`. The answer is then its pod, in another shape: `{ "service",
+- **k3s.** `service` may name a k3s container as for
+  `homelab_logs`, for the same callers. The answer is then its pod, in another shape: `{ "service",
   "node", "engine": "kubernetes", "pod", "service_account", "restart_policy",
   "host_network", "pod_ip", "conditions", "containers": [{ "name", "privileged",
   "added_capabilities", "env", "env_refs", "mounts", "requests", "limits",
@@ -8727,6 +8731,134 @@ node whose helper does not serve it is `unsupported_operation` until it is updat
   is accepted and ignored). The self-target guard and the policy engine are
   the server's; the CLI has neither, and keeps no audit log.
 
+### The k3s tools
+
+`homelab_k3s_diff`, `_apply`, `_scale`, `_remove`, `_exec`, `_job_start`,
+`_job_status` and `_job_remove` change what the k3s of a node runs, or say what
+a change would do. They act on a node whose inventory entry says
+`kubernetes: true` and whose helper has the deploy credential
+(`packaging/README.md`, *k3s nodes*), which is good only for the namespaces a
+cluster admin opened to it: elsewhere the API refuses, and the error names
+`allow-namespace.sh`. Reading is `homelab_which`, `homelab_status`,
+`homelab_logs`, `homelab_inspect` and `homelab_node_stats`.
+
+- **An application** (`app`) is a directory of the node's manifests directory
+  (`kubernetes.manifests` of its policy) that holds a kustomization. The helper
+  renders a private copy of it, without network, so a remote base, a plugin, a
+  helm chart, a symlink or a resource outside the directory is refused. Edit
+  the files with the `homelab_file_*` tools (a policy root has to hold the
+  directory); there is no scaffold.
+- **What is applied**: ServiceAccount, ConfigMap, Secret,
+  PersistentVolumeClaim, NetworkPolicy, Deployment, StatefulSet, DaemonSet, Job,
+  CronJob, PodDisruptionBudget, Service and Ingress. Anything else (a
+  Namespace, a role or binding, a custom resource) is listed in `unmanaged` and
+  left to a cluster admin.
+- **Names are exact.** A workload is `<namespace>/<name>`, a pod
+  `<namespace>/<pod or workload>[/<container>]`, a job `<namespace>/<name>`.
+  The call carries the object's uid, so one replaced in between is `conflict`
+  (`changed`), not acted on.
+- **Common args:** `node?` (needed only when several nodes run k3s), and on
+  those that change something `reason?` and `changelog?`, as for the other
+  write tools. Entries have area `k3s`.
+
+**`homelab_k3s_diff`** (`kube.diff`, mode `never`): `app`, `prune?`. Returns
+`{ "node", "app", "digest", "changes": [{ "kind", "namespace", "name",
+"action": "create" | "update" | "write", "fields"?: [{ "path", "before"?,
+"after"? }], "more"? }], "unchanged", "items", "unmanaged"?, "orphans"?,
+"namespaces", "workloads"? }`, from the API's own dry run of a server-side
+apply. A Secret is always `write`, by name: the helper cannot read one.
+`items` is what a workload would newly reach outside its namespace (a host
+path, a capability, `privileged`, host namespaces, a service account, a field
+the helper does not know), each with its `rule` (`kube:...`) and whether it is
+`elevated`. What the running workload has already is not listed: what runs is
+the baseline. Over objects first applied by `kubectl apply` without
+server-side apply, a field *removed* from the manifests can be missing from
+`changes`.
+
+**`homelab_k3s_apply`** (`kube.apply`, mode `dynamic`): `app`, `prune?`,
+`wait_seconds?` (0 to 300, default 60). Renders and compares again, applies
+exactly the plan that was decided on (else `conflict`, `changed`) and waits
+for the pods. Returns the diff's fields with `pruned`, `settled`, `workloads`
+(as in `homelab_which`), `workloads_error?` and `changelog`.
+
+- An **admin** is asked about `items` (reason `new_items`, by the same triggers
+  as compose content) and, with `prune`, about `orphans` (`k3s_delete`).
+- A **tenant** is refused any new item (`denied`, the item's rule), a change to
+  a workload that runs with a root-equivalent item, a deleted NetworkPolicy
+  (`kube:network_policy`), and an object outside its namespaces. There is no
+  grant allowance for these: the owner applies them once, and then they are
+  what runs.
+- **Everyone** is refused a host path of the floor (`floor:host_path`).
+- Nothing is rolled back: a failure can leave part applied, and pods that do
+  not start leave `settled: false`. Diff again, or apply the earlier manifests.
+- `prune` deletes `orphans`, never a PersistentVolumeClaim.
+
+**`homelab_k3s_scale`** (`kube.scale`, mode `dynamic`, no trigger of its own):
+`workload`, `action` (`restart`, `stop`, `start`, `scale`), `replicas?` (with
+`scale`, 0 to 100), `kind?`, `wait_seconds?`. `stop` remembers the count that
+`start` brings back. A DaemonSet can only be restarted. Returns `{ "node",
+"workload", "kind", "action", "changed", "replicas"?, "settled", "workloads",
+"changelog" }`. A later apply sets the replicas the manifests name.
+
+**`homelab_k3s_remove`** (`kube.remove`, mode `always`; `preflight: true` is
+`kube.remove_preflight`, never asked): `app`, `preflight?`. Deletes what the
+manifests render to and what earlier applies recorded. Returns `{ "node",
+"app", "digest", "namespaces", "objects", "kept"?, "unmanaged"?, "changelog"? }`:
+`kept` are PersistentVolumeClaims. **Not undoable** but by applying again; the
+manifests stay. A tenant is refused when a NetworkPolicy is among the objects.
+
+**`homelab_k3s_exec`** (`kube.exec`, mode `dynamic`): `pod`, `argv`,
+`timeout_secs?`, `max_output_bytes?`. The command runs as the container's own
+user and in its directory (Kubernetes offers neither as an option), with no
+shell, TTY or stdin. Returns `homelab_docker_exec`'s fields, scrubbed as
+`homelab_logs` is, with `scrub_incomplete`. When `timed_out` or `truncated`, the
+helper stopped reading and the command may still run. An exit code of 1, 126
+or 127 can also be kubectl's own; `stderr` says. An admin is asked when the pod
+reaches the host or holds a service account token (`exec_privileged`); a tenant
+needs `exec_privileged` on a `kube.exec` rule for that namespace.
+
+**`homelab_k3s_job_start`** (`kube.job`, mode `dynamic`, asks as exec does):
+`workload`, `argv`, `container?`, `kind?`. Starts a Job whose pod is made like the
+workload's: image, environment, volumes, limits and init containers, one
+container, no probes and no ports; a Service that selects the same labels never
+sends it traffic. It also works for a workload scaled to zero. A
+namespace holds at most 16 (`limit_exceeded`). Returns `{ "node", "name", "job",
+"next", "changelog" }`.
+
+**`homelab_k3s_job_status`** (`kube.job_read`, mode `never`): `job?`. Returns
+`{ "node", "jobs": [{ "namespace", "name", "workload", "state": "running" |
+"succeeded" | "failed", "started_at"?, "finished_at"? }] }`. Read the output
+with `homelab_logs` on the job's name.
+
+**`homelab_k3s_job_remove`** (`kube.job_remove`, mode `always`): `job`. Deletes the
+job with its pod and log, running or not. Returns `{ "node", "removed",
+"changelog" }`.
+
+- **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
+  `unknown_node`, `unreachable`, `reason_required`, `forbidden_by_grant`,
+  `denied`, `helper` (kinds `conflict`, `locked`, `unavailable`,
+  `limit_exceeded`, `validation_failed`, `command_failed`).
+- **Grants.** A `namespace` rule only (*Which rule covers which target*). The
+  helper is told the grant's namespaces and refuses the rest by itself.
+- **CLI.** `hlctrl k3s diff|apply|remove|restart|stop|start|scale|exec|job-start|job-status|job-remove`,
+  with `--node`, `--prune`, `--preflight`, `--wait-seconds`, `--replicas`,
+  `--kind`, `--container`, `--reason`, `--changelog` and `--no-changelog`: the
+  same core functions and results. The CLI is asked nothing; `k3s diff` and
+  `k3s remove --preflight` show what would happen.
+
+**Compose beside k3s.** `homelab_compose` `up`, `start` and `rebuild` look first
+whether k3s on the node runs a workload, or a namespace with running workloads,
+of the project's name. An admin is then asked (`runs_on_k3s`), a tenant refused
+(`denied`, rule `runs_on_k3s`), and `hlctrl compose` refuses without
+`--beside-k3s`. When k3s cannot be asked the call goes on and says so in
+`k3s_warning`.
+
+**What a removal would take from k3s.** `homelab_dataset_destroy_preflight`, the
+`preflight` of `homelab_file_remove` and their CLI twins name in `kubernetes` the
+workloads whose `hostPath` is at, in or above the path, one scaled to zero
+included, and say in `kubernetes_note` when they could not. It blocks nothing:
+a running pod's mount is a holder already.
+
 ### `homelab_lock_status`
 
 Who holds the node helper's locks right now. Read-only, tier: base; takes no
@@ -11290,10 +11422,11 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included, but no k3s pod (no allow rule covers one; a `node` **deny** refuses them); a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `job.read`, `job.remove`, `secret.copy`, `secret.delete`, `secret.wire`, `project.create`, `service.create`, `service.update` or `service.remove` (or a preflight of one; refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included, but nothing of its k3s (a `node` **deny** refuses that too); a `node` rule may not list `docker.exec`, `docker.copy_in`, `compose.oneshot`, `compose.job`, `job.read`, `job.remove`, `secret.copy`, `secret.delete`, `secret.wire`, `project.create`, `service.create`, `service.update` or `service.remove` (or a preflight of one; refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
+  | `namespace` | that namespace of the node's k3s: its workloads, pods and jobs. An application (a directory of the node's manifests) is covered when **every** namespace it has objects in is, by rules listing the op. Never a compose project of the same name, and never the manifests themselves: give a `path` rule for those |
 
   Which rule types each tool's operations may be listed on, and what they
   allow (a `root` rule allows, for each project of its root, what a `project`
@@ -11689,6 +11822,14 @@ registered tool has no entry or an entry names no tool.
 | `homelab_job_start` | `compose.job` | project | yes |
 | `homelab_job_status` | `job.read` | project | yes |
 | `homelab_job_remove` | `job.remove` | project | yes |
+| `homelab_k3s_diff` | `kube.diff` | namespace | yes |
+| `homelab_k3s_apply` | `kube.apply` | namespace | yes |
+| `homelab_k3s_scale` | `kube.scale` | namespace | yes |
+| `homelab_k3s_remove` | `kube.remove` and its preflight (`kube.remove_preflight`) | namespace | yes |
+| `homelab_k3s_exec` | `kube.exec` | namespace | yes |
+| `homelab_k3s_job_start` | `kube.job` | namespace | yes |
+| `homelab_k3s_job_status` | `kube.job_read` | namespace | yes |
+| `homelab_k3s_job_remove` | `kube.job_remove` | namespace | yes |
 | `homelab_lock_status` | `lock.status` | node | yes |
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_search` | `changelog.search` | global | yes |

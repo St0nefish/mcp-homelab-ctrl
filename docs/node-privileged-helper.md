@@ -3795,10 +3795,13 @@ Live use of the node's CPU, memory and GPUs. The helper reads fixed paths under 
 
 ### 11.15 `kube.*`
 
-Reads of the k3s that runs on the node, beside Docker or alone. All four are the admin's: a
-tenant is `denied` (`tenant_scope`) before the credential is opened, since no grant names a
-namespace. They need the policy's `kubernetes` section (absent: `unavailable`, `feature`
-`kubernetes`) and the credential below. They take no lock and change nothing.
+The k3s that runs on the node, beside Docker or alone. Every op carries a `role` of its own
+type (`KubeRole`): `admin`, or `tenant` with its `namespaces` and `exec_privileged`. What a
+tenant names outside them is `denied` (`tenant_scope`) and what a listing holds of others is
+left out. The ops need the policy's `kubernetes` section (absent: `unavailable`, `feature`
+`kubernetes`) and a credential below.
+
+The reads take no lock and change nothing:
 
 | op | params | result | ctrl caller | API paths |
 |---|---|---|---|---|
@@ -3807,7 +3810,40 @@ namespace. They need the policy's `kubernetes` section (absent: `unavailable`, `
 | `kube.logs` | `namespace`; `pod`; `container`; `tail`; `since_seconds?`; `previous?`; `role` | as `docker.logs`, streamed | `homelab_logs` and `hlctrl logs` | the pod, then its log |
 | `kube.stats` | `role` | `{containers: [{namespace, pod, container, cpu_millicores?, memory_bytes?}]}` | `homelab_node_stats` and `hlctrl node-stats` | the pod metrics |
 
-- **Argv.** `$K3S kubectl --kubeconfig /proc/self/fd/N --request-timeout=0 get --raw <path>`
+The rest act with the deploy credential:
+
+| op | params | result | what it does |
+|---|---|---|---|
+| `kube.diff` | `role`; `app`; `prune?` | `KubePlan` | Renders the application, judges it, and asks the API for a dry run of the apply. Changes nothing. |
+| `kube.apply` | as `kube.diff`, and `expected_digest?` | `{plan, pruned?}` | The same again; `conflict` (`changed`) when the digest is another; then the server-side apply, and the deletion of orphans with `prune`. |
+| `kube.remove` | `role`; `app`; `dry_run?`; `expected_digest?` | `{digest, namespaces, objects, kept?, unmanaged?}` | Deletes the rendered and the recorded objects, never a PersistentVolumeClaim. |
+| `kube.scale` | `role`; `namespace`; `kind`; `name`; `uid`; `action` | `{changed, replicas?}` | Reads the workload and puts it back with the restart annotation or other replicas, at the `resourceVersion` it read. |
+| `kube.exec` | `role`; `namespace`; `pod`; `uid`; `container`; `argv`; `stdin?`; `timeout_secs?`; `max_output_bytes?` | as `docker.exec`, streamed | `kubectl exec` with a static argv and the command after `--`. |
+| `kube.job_start`, `kube.job_list`, `kube.job_remove` | the workload and `argv`; none; the job | `KubeJob`, or a list | A Job labelled `hlctrl.io/job` whose pod is the workload's template, narrowed to one container. At most `KUBE_JOBS_MAX` in a namespace; only such a job is listed or removed. |
+
+- **Render.** `kube::render` copies the application's directory, without following a link, to a
+  private directory and runs `kubectl kustomize` there with no network to reach: a remote or
+  outside resource, a plugin, a helm chart and every kustomization field the helper does not
+  know are refused before it runs.
+- **Kinds.** `kube::kinds::MANAGED`. Any other object is reported as `unmanaged` and never
+  applied: a namespace, role or binding would let the helper widen its own reach.
+- **Judging** (`kube::judge`). Each pod spec gives items, in the baseline's vocabulary: host
+  paths, capabilities, devices, privileged, host namespaces, a service account, and any field
+  the helper does not know. An item that the live object has is not new. New ones are reported
+  to an admin, and refused to a tenant with the item's rule (`kube:...`). A tenant may also not
+  change the pods of a workload that runs with a root-equivalent item, nor delete a
+  NetworkPolicy. `HOST_PATH_FLOOR` (rule `floor:host_path`) binds every caller;
+  `packaging/k3s/hlctrl-host-paths.yaml` makes the cluster refuse the same list from anyone,
+  and a test holds the two equal.
+- **Record.** `/var/lib/hlctrl-priv/kube/<app>.json` names what the applies of an application
+  made, written before each apply. It is how an orphan is known; an object another
+  application's record claims is not this one's to delete.
+- **Lock.** Diff, apply and remove hold one node-wide k3s lock: an application is no dataset, and two
+  can share a namespace. Scale relies on the API's `resourceVersion`.
+- **Exec.** The pod's uid is checked and then the pod named, since kubectl takes no uid: a pod
+  replaced between the two by one of the same name is the one reached. Stopping the client
+  does not stop the command in the container.
+- **Argv of a read.** `$K3S kubectl --kubeconfig /proc/self/fd/N --request-timeout=0 get --raw <path>`
   and nothing else. `get --raw` sends one GET: no discovery, no cache, no verb a request could
   choose. `<path>` is a `kube::ApiPath`, whose only free parts are the namespace, pod and
   container (validated newtypes none of whose characters means anything in a URL), two
@@ -3818,7 +3854,10 @@ namespace. They need the policy's `kubernetes` section (absent: `unavailable`, `
   `list` pods, pod logs, events, workloads and pod metrics. It may read **no Secret and no
   ConfigMap** and may change nothing. Its token lasts two hours and is renewed by
   `hlctrl-k3s-kubeconfig.timer`, which replaces the file. Without it the ops are `unavailable`; the helper never
-  falls back to k3s's own cluster-admin kubeconfig. The file is one of the helper's own: no op
+  falls back to k3s's own cluster-admin kubeconfig. `/root/.config/hlctrl/k3s-deploy.kubeconfig`
+  is the same for the account `hlctrl-deploy` (`packaging/k3s/hlctrl-deploy.yaml`), whose role
+  counts only in the namespaces where `packaging/k3s/allow-namespace.sh` bound it; it may write
+  a Secret and read none. Each file is one of the helper's own: no op
   reads, writes or lists it for any role (`ops::integrity`).
 - **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, an expired or
   revoked token) and an API that does not answer are `unavailable`, carrying what kubectl

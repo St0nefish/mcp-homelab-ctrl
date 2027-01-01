@@ -47,10 +47,11 @@ fs:
 #  # The only channel: released versions.
 #  channel: release
 
-# kubernetes: opts this node in to the kube.* ops, which read the k3s that runs on it
-# (workloads, pods, logs, usage). Absent, they are unavailable. manifests is the directory
+# kubernetes: opts this node in to the kube.* ops, which read and change the k3s that runs on
+# it. Absent, they are unavailable. manifests is the directory
 # with one kustomize directory per application; the values in its secrets/ directories are
-# scrubbed from what the ops return. The ops also need the read-only credential of
+# scrubbed from what the ops return. To edit the manifests with the file tools, a root above has
+# to hold the directory (without projects: true). The ops also need the credentials of
 # packaging/k3s (README.md, "k3s nodes"), and the controller needs `kubernetes: true` on
 # the node's inventory entry.
 #kubernetes:
