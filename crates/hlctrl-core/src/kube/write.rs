@@ -12,18 +12,23 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use hlctrl_priv::proto::docker_ops::ExecArg;
+use hlctrl_priv::proto::docker_ops::{ExecArg, ImageInspect, ImageInspectParams, ImageRef};
 pub use hlctrl_priv::proto::kube_ops::WorkloadKind;
-use hlctrl_priv::proto::kube_ops::WorkloadName;
+use hlctrl_priv::proto::kube_ops::{Namespace, WorkloadName};
 pub use hlctrl_priv::proto::kube_write::{
-    KubeApp, KubeApplied, KubeJob, KubePlan, KubeRemoved, KubeScaled, ObjectRef, ScaleAction,
+    KubeApp, KubeApplied, KubeImagesResult, KubeJob, KubePlan, KubeRemoved, KubeScaled, ObjectRef,
+    ScaleAction,
 };
 use hlctrl_priv::proto::kube_write::{
-    KubeApply, KubeApplyParams, KubeDiff, KubeDiffParams, KubeExec, KubeExecParams, KubeJobList,
-    KubeJobListParams, KubeJobRemove, KubeJobRemoveParams, KubeJobStart, KubeJobStartParams,
-    KubeRemove, KubeRemoveParams, KubeScale, KubeScaleParams,
+    KubeApply, KubeApplyParams, KubeCopyFile, KubeCopyIn, KubeCopyInParams, KubeDiff,
+    KubeDiffParams, KubeExec, KubeExecParams, KubeImage, KubeImageLoad, KubeImageLoadParams,
+    KubeJobList, KubeJobListParams, KubeJobRemove, KubeJobRemoveParams, KubeJobStart,
+    KubeJobStartParams, KubePull, KubePullParams, KubeRemove, KubeRemoveParams, KubeScale,
+    KubeScaleParams,
 };
+use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::stream::Sha256Hex;
+use hlctrl_priv::proto::types::ProjectName;
 
 use super::{
     Engine, KubeContainer, KubeMatch, KubeWorkload, Scope, bad_name, client_of, exact, grouped,
@@ -34,7 +39,9 @@ use crate::config::Config;
 use crate::error::{HlError, Result, error_chain};
 use crate::git::GitRepo;
 use crate::inventory::Inventory;
-use crate::node_ops::{CommandResult, ExecRequest, exec_may_have_run};
+use crate::node_ops::{
+    CommandResult, CopyInOutcome, CopyInRequest, ExecRequest, exec_may_have_run,
+};
 use crate::priv_client::StreamBuffers;
 use crate::ssh::SshRunner;
 
@@ -359,6 +366,98 @@ impl<'a> Cluster<'a> {
         })
     }
 
+    /// Write the file `req` declares, `bytes`, into a container.
+    ///
+    /// # Errors
+    ///
+    /// The helper's; [`HlError::VerifyFailed`] when the container did not
+    /// give the file back.
+    pub async fn copy_in(
+        &self,
+        k: &KubeContainer,
+        req: CopyInRequest,
+        bytes: &[u8],
+    ) -> Result<CopyInOutcome> {
+        let (namespace, pod, container) = names(k)?;
+        let (sha256, size) = (req.sha256.as_str().to_string(), req.size.get());
+        let params = KubeCopyInParams {
+            role: role_on(self.scope, &k.node)?,
+            namespace,
+            pod,
+            uid: k.uid.clone(),
+            container,
+            file: KubeCopyFile {
+                path: req.path,
+                size: req.size,
+                sha256: req.sha256,
+                mode: req.mode,
+                uid: req.uid,
+                gid: req.gid,
+                overwrite: req.overwrite,
+            },
+        };
+        let mut input = bytes;
+        let r = self
+            .client(&k.node)?
+            .call_streaming::<KubeCopyIn>(&params, Some(&mut input), &mut StreamBuffers::default())
+            .await?;
+        crate::node_ops::copied(&k.node, &k.qualified(), &sha256, size, r)
+    }
+
+    /// The image a tag names in k3s's store on `node`.
+    ///
+    /// # Errors
+    ///
+    /// The helper's: `not_found` when it has none.
+    pub async fn image(&self, node: &str, image: &ImageRef) -> Result<ImageInspect> {
+        let image = image.clone();
+        self.client(node)?
+            .call::<KubeImage>(&ImageInspectParams { image })
+            .await
+    }
+
+    /// Pull the images of `w`. Its pods keep running what they run.
+    ///
+    /// # Errors
+    ///
+    /// The helper's.
+    pub async fn pull(&self, w: &Workload) -> Result<KubeImagesResult> {
+        self.client(&w.node)?
+            .call::<KubePull>(&KubePullParams {
+                role: role_on(self.scope, &w.node)?,
+                namespace: Namespace::parse(&w.workload.namespace).map_err(bad_name)?,
+                kind: w.kind,
+                name: WorkloadName::parse(&w.workload.name).map_err(bad_name)?,
+                uid: w.workload.uid.clone(),
+            })
+            .await
+    }
+
+    /// Give k3s the images of `w` that docker built for `project`, where the
+    /// caller is `project_role`.
+    ///
+    /// # Errors
+    ///
+    /// The helper's: `not_found` when it built none of them.
+    pub async fn load_images(
+        &self,
+        w: &Workload,
+        project: ProjectName,
+        project_role: Role,
+    ) -> Result<KubeImagesResult> {
+        self.client(&w.node)?
+            .call::<KubeImageLoad>(&KubeImageLoadParams {
+                role: role_on(self.scope, &w.node)?,
+                namespace: Namespace::parse(&w.workload.namespace).map_err(bad_name)?,
+                kind: w.kind,
+                name: WorkloadName::parse(&w.workload.name).map_err(bad_name)?,
+                uid: w.workload.uid.clone(),
+                project,
+                project_role,
+            })
+            .await
+    }
+
     /// Run `argv` in a job made from `w` and leave it.
     ///
     /// # Errors
@@ -370,7 +469,7 @@ impl<'a> Cluster<'a> {
         container: Option<&str>,
         argv: Vec<ExecArg>,
     ) -> Result<KubeJob> {
-        use hlctrl_priv::proto::kube_ops::{KubeContainerName, Namespace};
+        use hlctrl_priv::proto::kube_ops::KubeContainerName;
         self.client(&w.node)?
             .call::<KubeJobStart>(&KubeJobStartParams {
                 role: role_on(self.scope, &w.node)?,
@@ -735,6 +834,35 @@ pub fn job_body(node: &str, job: &KubeJob, changelog: Value) -> Value {
             {"tool": "homelab_k3s_job_remove", "args": {"node": node, "job": name}},
         ],
     })
+}
+
+/// A pull as both edges give it.
+pub fn pull_body(w: &Workload, done: &KubeImagesResult, changelog: Value) -> Value {
+    let mut v = json!({"node": w.node, "workload": w.workload.qualified(), "changelog": changelog});
+    add_images(&mut v, w, done);
+    v
+}
+
+/// Add to `v` what k3s now holds for `w`, and the restart that runs it.
+pub fn add_images(v: &mut Value, w: &Workload, done: &KubeImagesResult) {
+    v["images"] = json!(done.images);
+    if !done.left.is_empty() {
+        v["left"] = json!(done.left);
+    }
+    if done.images.iter().any(|i| i.changed) {
+        v["next"] = json!([{
+            "tool": "homelab_k3s_scale",
+            "args": {"node": w.node, "workload": w.workload.qualified(),
+                     "kind": w.kind.as_str(), "action": "restart"},
+            "why": "the pods run the old image until they are made anew",
+        }]);
+    }
+}
+
+/// The subject of a pull's or a build's entry.
+pub fn images_subject(w: &Workload, done: &KubeImagesResult) -> String {
+    let names: Vec<&str> = done.images.iter().map(|i| i.image.as_str()).collect();
+    format!("{}: {}", w.label(), names.join(", "))
 }
 
 /// What a scale did, as both edges give it.

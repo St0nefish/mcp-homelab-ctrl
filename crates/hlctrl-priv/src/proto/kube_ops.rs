@@ -356,6 +356,10 @@ pub struct PodRow {
 pub struct PodContainer {
     pub name: String,
     pub image: String,
+    /// What the tag was when the container started: `<repository>@<digest>`,
+    /// or an image id. Omitted before it has.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_id: String,
     /// An init container. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init: bool,

@@ -2005,12 +2005,28 @@ pub async fn docker_copy_in(
         role,
     };
     let r = client.docker_copy_in(&params, bytes).await?;
+    copied(node, container.as_str(), &declared, declared_size, r)
+}
+
+/// What a copy-in of `size` bytes that hash to `sha256` came to, from the
+/// helper's answer `r`.
+///
+/// # Errors
+///
+/// [`HlError::VerifyFailed`] when the container did not give the file back.
+pub(crate) fn copied(
+    node: &str,
+    container: &str,
+    sha256: &str,
+    size: u64,
+    r: hlctrl_priv::proto::docker_ops::CopyInResult,
+) -> Result<CopyInOutcome> {
     let out = CopyInOutcome {
         node: node.to_string(),
-        container: container.as_str().to_string(),
+        container: container.to_string(),
         path: r.path.as_str().to_string(),
-        size: declared_size,
-        sha256: declared,
+        size,
+        sha256: sha256.to_string(),
         verified: r.verified,
         replaced: r.replaced,
         // What the container gave back. The helper answers with the declared
@@ -2072,8 +2088,8 @@ pub fn copy_in_changelog_subject(out: &CopyInOutcome) -> String {
     )
 }
 
-/// Write a file at `run`'s site and record it in the changelog (area
-/// `docker`, op `copy_in`, body [`copy_in_changelog_subject`]: never the
+/// Write a file at `run`'s site and record it in the changelog (`area`, op
+/// `copy_in`, body [`copy_in_changelog_subject`]: never the
 /// content), the one path both the CLI and the MCP server take for
 /// `docker.copy_in`.
 ///
@@ -2092,6 +2108,7 @@ pub async fn run_recorded_copy_in(
     cfg: &crate::config::Config,
     git: &crate::git::GitRepo,
     guard: &tokio::sync::RwLock<()>,
+    area: &'static str,
     reason: Option<&str>,
     mode: crate::changelog::EntryMode,
     run: impl std::future::Future<Output = Result<CopyInOutcome>>,
@@ -2108,7 +2125,7 @@ pub async fn run_recorded_copy_in(
                 git,
                 guard,
                 crate::changelog::ChangeRecord {
-                    area: "docker",
+                    area,
                     op: "copy_in",
                     node: &out.node,
                     subject: &subject,
@@ -2126,7 +2143,7 @@ pub async fn run_recorded_copy_in(
         git,
         guard,
         crate::changelog::ChangeRecord {
-            area: "docker",
+            area,
             op: "copy_in",
             node: &out.node,
             subject: &subject,
@@ -5104,6 +5121,7 @@ mod tests {
             &cfg,
             &git,
             &guard,
+            "docker",
             Some("rotate the token"),
             crate::changelog::EntryMode::DEFAULT,
             docker_copy_in(
@@ -5155,6 +5173,7 @@ mod tests {
             &cfg,
             &git,
             &guard,
+            "docker",
             Some("rotate the token"),
             crate::changelog::EntryMode::DEFAULT,
             docker_copy_in(

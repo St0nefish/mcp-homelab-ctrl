@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::docker_ops::{
-    ExecArg, ExecOutputMax, ExecResult, ExecTimeoutSecs, RenderItem, exec_output_max, exec_timeout,
+    ContainerPath, CopyInMode, CopyInResult, CopyInSize, ExecArg, ExecOutputMax, ExecResult,
+    ExecTimeoutSecs, ImageInspect, ImageInspectParams, ImageRef, RenderItem, exec_output_max,
+    exec_timeout,
 };
 use super::frame::limits;
 use super::fs_ops::{SecretAlphabet, SecretBytes, SecretInfo, SecretPutResult, SecretSlot};
@@ -22,8 +24,9 @@ use super::kube_ops::{
 };
 use super::method::Method;
 use super::ops::Op;
+use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
-use super::types::{Mutated, SecretName};
+use super::types::{Mutated, ProjectName, SecretName};
 use crate::env::EnvKey;
 
 /// The most fields of one object a diff lists.
@@ -202,6 +205,46 @@ impl Op for KubeExec {
     type Params = KubeExecParams;
     type Result = ExecResult;
     const INPUT_MAX: u64 = limits::STREAM_IN_EXEC;
+}
+
+/// `kube.copy_in`: put one file into a container from the input stream, as
+/// `docker.copy_in` does. The image must have `tar`.
+pub struct KubeCopyIn;
+
+impl Op for KubeCopyIn {
+    const METHOD: Method = Method::KubeCopyIn;
+    type Params = KubeCopyInParams;
+    type Result = CopyInResult;
+    const INPUT_MAX: u64 = limits::STREAM_IN_COPY;
+}
+
+/// `kube.image`: the image a tag names in k3s's store on the node.
+pub struct KubeImage;
+
+impl Op for KubeImage {
+    const METHOD: Method = Method::KubeImage;
+    type Params = ImageInspectParams;
+    type Result = ImageInspect;
+}
+
+/// `kube.pull`: pull the images of a workload. Its pods run what they ran
+/// until they are made anew.
+pub struct KubePull;
+
+impl Op for KubePull {
+    const METHOD: Method = Method::KubePull;
+    type Params = KubePullParams;
+    type Result = KubeImagesResult;
+}
+
+/// `kube.image_load`: give k3s the images of a workload that a compose
+/// project built with the node's docker.
+pub struct KubeImageLoad;
+
+impl Op for KubeImageLoad {
+    const METHOD: Method = Method::KubeImageLoad;
+    type Params = KubeImageLoadParams;
+    type Result = KubeImagesResult;
 }
 
 /// `kube.secret_set`: write a secret of an application, whole or one key of
@@ -519,6 +562,91 @@ impl KubeExecParams {
     pub fn output_max(&self) -> usize {
         exec_output_max(self.max_output_bytes)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubePullParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub kind: WorkloadKind,
+    pub name: WorkloadName,
+    /// As [`KubeScaleParams::uid`].
+    pub uid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeImageLoadParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub kind: WorkloadKind,
+    pub name: WorkloadName,
+    /// As [`KubeScaleParams::uid`].
+    pub uid: String,
+    /// The compose project that built them, and the caller's role there.
+    pub project: ProjectName,
+    pub project_role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeImagesResult {
+    pub images: Vec<KubeImageState>,
+    /// The workload's images the project did not build. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<ImageRef>,
+}
+
+/// An image of a workload, before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeImageState {
+    pub image: ImageRef,
+    /// Absent when k3s had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    pub id: String,
+    /// The tag names another image than before.
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeCopyInParams {
+    pub role: KubeRole,
+    pub namespace: Namespace,
+    pub pod: PodName,
+    /// As [`KubeScaleParams::uid`].
+    pub uid: String,
+    pub container: KubeContainerName,
+    pub file: KubeCopyFile,
+}
+
+/// The file of a `kube.copy_in`, as the input stream carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeCopyFile {
+    pub path: ContainerPath,
+    /// The exact number of bytes the input stream carries.
+    pub size: CopyInSize,
+    pub sha256: Sha256Hex,
+    /// Absent: the mode of the file that is replaced, else the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CopyInMode>,
+    /// Absent: the owner of the file that is replaced, else the container's
+    /// own user. Another owner than that takes a container that runs as root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    /// Whether a file already at `path` may be replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

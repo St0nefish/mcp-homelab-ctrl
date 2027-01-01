@@ -184,7 +184,7 @@ An image-based safety check is never the answer to a security finding. Contain t
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
-  k3s surface: `hlctrl k3s <diff|apply|remove|restart|stop|start|scale|exec|job-start|job-status|job-remove>`.
+  k3s surface: `hlctrl k3s <diff|apply|remove|restart|stop|start|scale|exec|copy-in|check|pull|build|job-start|job-status|job-remove|secret-list|secret-set|secret-generate|secret-copy|secret-delete>`.
   Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check|standards>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror

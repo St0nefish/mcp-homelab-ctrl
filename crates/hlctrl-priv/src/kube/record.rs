@@ -70,6 +70,17 @@ impl Records {
         Ok(Some(dir))
     }
 
+    /// The directory itself, made when missing: root's alone, and on disk,
+    /// for a file too large for memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub fn scratch(&self) -> Result<OwnedFd, HelperError> {
+        self.dir(true)?
+            .ok_or_else(|| HelperError::internal("the record directory was not created"))
+    }
+
     /// What was applied for `app`; nothing when no apply was recorded.
     ///
     /// # Errors

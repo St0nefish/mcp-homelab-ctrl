@@ -55,7 +55,7 @@ which capability is `docs/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_node_stats`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_changelog_search`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list`, `homelab_job_status`, `homelab_k3s_diff`, `homelab_k3s_job_status`, `homelab_proposal_list`, `homelab_proposal_get`, `homelab_proposal_search` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_remove`\*, `homelab_k3s_exec`, `homelab_k3s_job_start`, `homelab_k3s_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_docker_copy_in`, `homelab_compose_run`, `homelab_job_start`, `homelab_job_remove`\*, `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_remove`\*, `homelab_k3s_exec`, `homelab_k3s_copy_in`, `homelab_k3s_pull`, `homelab_k3s_build`, `homelab_k3s_job_start`, `homelab_k3s_job_remove`\*, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_propose`, `homelab_proposal_sync`, `homelab_proposal_resolve`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_update`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -213,7 +213,8 @@ and disagree resolve to the stricter (`propose` over `required` over
     (the tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_docker_copy_in`, `homelab_job_start`,
-    `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_exec`, `homelab_k3s_job_start`,
+    `homelab_k3s_apply`, `homelab_k3s_scale`, `homelab_k3s_exec`, `homelab_k3s_copy_in`,
+    `homelab_k3s_pull`, `homelab_k3s_build`, `homelab_k3s_job_start`,
     `homelab_project_route`, `homelab_project_create`,
     `homelab_service_create`, `homelab_service_update`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
@@ -3483,7 +3484,7 @@ Deliberately its own tool rather than a `homelab_compose` operation: that tool
 is on the write surface, and a read has no business being gated as a write
 just to *look* at whether an update is pending.
 
-- **Args:** `service` (required), `node` (optional), `registry` (bool, default
+- **Args:** `service` (required; a k3s workload as `<namespace>/<name>`), `node` (optional), `registry` (bool, default
   `false` — when true, also queries the registry of each image not referenced
   by digest, costing
   one manifest request per unique image, and up to three for one whose tag
@@ -3491,7 +3492,11 @@ just to *look* at whether an update is pending.
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
   `container_digest`, `local_digest`, `is_stale`, `registry_digest`,
-  `update_available`, `registry`.
+  `update_available`, `registry`. For a k3s workload `project` is its name,
+  `service` the container and `container_name` the pod; the image is stale when
+  k3s holds another for the tag than the container was started from. Only
+  running containers of its pods are checked. A tenant needs `compose.check` on
+  a `namespace` rule. CLI: `hlctrl k3s check`.
 - **`errors`** — objects, one per target (node/project) that failed as a
   whole (e.g. the node is unreachable, `compose.ps` refused) and one per
   running container that could not be checked. Every entry carries `node`,
@@ -8778,7 +8783,7 @@ node whose helper does not serve it is `unsupported_operation` until it is updat
 
 ### The k3s tools
 
-`homelab_k3s_diff`, `_apply`, `_scale`, `_remove`, `_exec`, `_job_start`,
+`homelab_k3s_diff`, `_apply`, `_scale`, `_remove`, `_exec`, `_copy_in`, `_pull`, `_build`, `_job_start`,
 `_job_status` and `_job_remove` change what the k3s of a node runs, or say what
 a change would do. They act on a node whose inventory entry says
 `kubernetes: true` and whose helper has the deploy credential
@@ -8872,6 +8877,41 @@ or 127 can also be kubectl's own; `stderr` says. An admin is asked when the pod
 reaches the host or holds a service account token (`exec_privileged`); a tenant
 needs `exec_privileged` on a `kube.exec` rule for that namespace.
 
+**`homelab_k3s_copy_in`** (`kube.copy_in`, mode `dynamic`, asks as exec does, with
+`exec_privileged` on its own rule): `pod`, and the rest as
+`homelab_docker_copy_in`, with its result, errors and changelog entry. The
+container's own `tar` writes the file as the container's user, so:
+
+- an image without `tar` is `conflict` (`no_tar`);
+- a directory that is not there is `not_found`;
+- a new file is that user's, unless `owner` names another, which takes a
+  container that runs as root;
+- the file is gone with the pod, unless `path` is on a volume.
+
+**`homelab_k3s_pull`** (`kube.pull`, mode `dynamic`, asks nothing of its own):
+`workload`, `kind?`. Pulls each image of the live workload with k3s's own
+containerd, whatever its `imagePullPolicy`, with the login of k3s's
+`registries.yaml`, not with the pods' `imagePullSecrets`. Returns `{ "node", "workload",
+"images": [{ "image", "before"?, "id", "changed" }], "next"?, "changelog" }`.
+The pods run the old image until the restart in `next`.
+
+**`homelab_k3s_build`** (`kube.build`, mode `dynamic`, asks nothing of its own):
+`workload`, `service`, `kind?`, `no_cache?`, `pull?`. Builds the compose project
+`service` of the same node with its docker, as `homelab_compose` `rebuild`
+does but starting nothing, and copies into k3s the images that the workload
+names and that project built. The project need not run: it is where the
+`build` is. Returns `homelab_k3s_pull`'s fields, `project`, `left?` (images of the
+workload the project did not build) and `build` (`exit_code`, the end of
+`stdout` and `stderr`); a build that failed is `ok: false`, `build_failed`.
+No registry has such an image, so the workload needs `imagePullPolicy`
+`IfNotPresent` or `Never`. A node without docker cannot build
+(`unavailable`). A tenant needs `compose.rebuild` on the project as well, and is
+`denied` (`kube:image_shared`) a tag that something outside its namespaces uses.
+
+Pull and build, and `homelab_check` with `<namespace>/<name>` as `service`, act on the
+images of the node that is asked, not on those of other machines of its
+cluster.
+
 **`homelab_k3s_job_start`** (`kube.job`, mode `dynamic`, asks as exec does):
 `workload`, `argv`, `container?`, `kind?`. Starts a Job whose pod is made like the
 workload's: image, environment, volumes, limits and init containers, one
@@ -8895,7 +8935,7 @@ job with its pod and log, running or not. Returns `{ "node", "removed",
   `limit_exceeded`, `validation_failed`, `command_failed`).
 - **Grants.** A `namespace` rule only (*Which rule covers which target*). The
   helper is told the grant's namespaces and refuses the rest by itself.
-- **CLI.** `hlctrl k3s diff|apply|remove|restart|stop|start|scale|exec|job-start|job-status|job-remove`,
+- **CLI.** `hlctrl k3s diff|apply|remove|restart|stop|start|scale|exec|copy-in|check|pull|build|job-start|job-status|job-remove`,
   with `--node`, `--prune`, `--preflight`, `--wait-seconds`, `--replicas`,
   `--kind`, `--container`, `--reason`, `--changelog` and `--no-changelog`: the
   same core functions and results. The CLI is asked nothing; `k3s diff` and
@@ -11829,7 +11869,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_describe` | `describe.read` (project, service, network, volume), `describe.dataset` (dataset) | project (also node, for a network or volume named without its project, and for a dataset) | yes (`describe.dataset`: **no**, operators) |
 | `homelab_status` | `service.status` | container | yes |
 | `homelab_nodes` | `node.list` | node | yes |
-| `homelab_check` | `compose.check` | project | yes |
+| `homelab_check` | `compose.check` | project, namespace (k3s) | yes |
 | `homelab_logs` | `logs.read` (container logs), `logs.host_read` (host journal) | container (`logs.read`), node (`logs.host_read`) | yes |
 | `homelab_inspect` | `container.inspect` | container | yes |
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
@@ -11889,6 +11929,9 @@ registered tool has no entry or an entry names no tool.
 | `homelab_k3s_scale` | `kube.scale` | namespace | yes |
 | `homelab_k3s_remove` | `kube.remove` and its preflight (`kube.remove_preflight`) | namespace | yes |
 | `homelab_k3s_exec` | `kube.exec` | namespace | yes |
+| `homelab_k3s_copy_in` | `kube.copy_in` | namespace | yes |
+| `homelab_k3s_pull` | `kube.pull` | namespace | yes |
+| `homelab_k3s_build` | `kube.build`, and `compose.rebuild` on the project | namespace | yes |
 | `homelab_k3s_job_start` | `kube.job` | namespace | yes |
 | `homelab_k3s_job_status` | `kube.job_read` | namespace | yes |
 | `homelab_k3s_job_remove` | `kube.job_remove` | namespace | yes |

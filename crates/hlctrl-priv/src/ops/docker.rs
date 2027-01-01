@@ -22,7 +22,8 @@ use crate::fsops::attrs::MAX_REQUESTED_MODE;
 use crate::lock::KeySet;
 use crate::proto::docker_ops::DockerCopyIn;
 use crate::proto::docker_ops::{
-    BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult, NetworkRow,
+    BUILTIN_NETWORKS, CopyInMode, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult,
+    NetworkRow,
 };
 use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerPath, ContainerRef, ContainerRow,
@@ -1286,7 +1287,7 @@ pub fn cp_write_cmd<'a>(
 
 /// What a probe found at a container path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Existing {
+pub(super) enum Existing {
     /// Nothing is there.
     Absent,
     /// A regular file is, with the mode and owner its own tar header carries:
@@ -1313,11 +1314,15 @@ fn checksum_mismatch() -> HelperError {
 ///
 /// As [`CallContext::read_input`], except that a stream that completed with a
 /// different length or digest is `conflict` (reason `checksum_mismatch`).
-fn copy_stream(ctx: &mut CallContext<'_>, p: &CopyInParams) -> Result<Vec<u8>, HelperError> {
+pub(super) fn copy_stream(
+    ctx: &mut CallContext<'_>,
+    size: u64,
+    sha256: &Sha256Hex,
+) -> Result<Vec<u8>, HelperError> {
     let declared = StreamIn {
         stream: STREAM_IN,
-        length: p.size.get(),
-        sha256: p.sha256.clone(),
+        length: size,
+        sha256: sha256.clone(),
     };
     let data = ctx.read_input(&declared).map_err(|e| {
         // The accumulator's refusal of a completed stream's length or digest
@@ -1329,10 +1334,30 @@ fn copy_stream(ctx: &mut CallContext<'_>, p: &CopyInParams) -> Result<Vec<u8>, H
             e
         }
     })?;
-    if data.len() as u64 != p.size.get() || Sha256Hex::of(&data) != p.sha256 {
+    if data.len() as u64 != size || Sha256Hex::of(&data) != *sha256 {
         return Err(checksum_mismatch());
     }
     Ok(data)
+}
+
+/// What the first tar header `head`, which `printer` printed, says is there.
+pub(super) fn existing_at(head: &[u8], printer: &str) -> Result<Existing, HelperError> {
+    match tar::read_header(head) {
+        Ok(header) if tar::is_regular(header.typeflag) => Ok(Existing::RegularFile {
+            mode: header.mode,
+            uid: header.uid,
+            gid: header.gid,
+        }),
+        // A directory, a link, a device — or an entry whose name only an
+        // extension header carries. None of them is a file this op may
+        // replace, and none is written over.
+        Ok(_) | Err(TarError::ExtensionHeader { .. }) => Ok(Existing::NotAFile),
+        Err(e) => Err(HelperError::internal(format!(
+            "{printer} printed something that is not a tar header: {e}"
+        ))
+        .with("reason", "unparsable_output")
+        .with("program", printer.split(' ').next().unwrap_or_default())),
+    }
 }
 
 /// Whether something is already at `path` in the container `id`, and whether
@@ -1379,22 +1404,7 @@ fn probe_target(
         )
         .with("reason", "probe_failed"));
     }
-    let verdict = match tar::read_header(head) {
-        Ok(header) if tar::is_regular(header.typeflag) => Ok(Existing::RegularFile {
-            mode: header.mode,
-            uid: header.uid,
-            gid: header.gid,
-        }),
-        // A directory, a link, a device — or an entry whose name only an
-        // extension header carries. None of them is a file this op may
-        // replace, and none is written over.
-        Ok(_) | Err(TarError::ExtensionHeader { .. }) => Ok(Existing::NotAFile),
-        Err(e) => Err(HelperError::internal(format!(
-            "docker cp printed something that is not a tar header: {e}"
-        ))
-        .with("reason", "unparsable_output")
-        .with("program", "docker")),
-    };
+    let verdict = existing_at(head, "docker cp");
     // A header arrived and then the child failed: the header is not an answer
     // to a read docker did not finish.
     out.success().map_err(HelperError::from)?;
@@ -1433,6 +1443,96 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// The name of the file at `path`, which one tar header holds.
+pub(super) fn copy_name(path: &ContainerPath) -> Result<&str, HelperError> {
+    let base = basename_of(path);
+    if base.len() > COPY_BASENAME_MAX {
+        return Err(HelperError::invalid_input(format!(
+            "the last component of {:?} is {} bytes; at most {COPY_BASENAME_MAX} fit one tar header",
+            path.as_str(),
+            base.len()
+        )));
+    }
+    Ok(base)
+}
+
+/// The file a copy-in writes, and what the request says of it.
+pub(super) struct CopyTarget<'a> {
+    pub path: &'a ContainerPath,
+    pub mode: Option<CopyInMode>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+impl CopyTarget<'_> {
+    /// Whether the write replaces a file.
+    ///
+    /// # Errors
+    ///
+    /// `conflict`: a file is there and `overwrite` is not set (`exists`), or
+    /// what is there is no regular file (`not_a_file`).
+    pub(super) fn replaces(
+        &self,
+        found: Existing,
+        overwrite: bool,
+        site: &str,
+    ) -> Result<bool, HelperError> {
+        match found {
+            Existing::Absent => Ok(false),
+            Existing::RegularFile { .. } if overwrite => Ok(true),
+            Existing::RegularFile { .. } => Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "a file is already at {} in {site}; pass overwrite to replace it",
+                    self.path.as_str()
+                ),
+            )
+            .with("reason", "exists")
+            .with("target", self.path.as_str())),
+            Existing::NotAFile => Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "{} in {site} is not a regular file; it is never replaced",
+                    self.path.as_str()
+                ),
+            )
+            .with("reason", "not_a_file")
+            .with("target", self.path.as_str())),
+        }
+    }
+
+    /// The one-entry archive that holds the file.
+    pub(super) fn archive(
+        &self,
+        base: &str,
+        data: &[u8],
+        found: Existing,
+    ) -> Result<Vec<u8>, HelperError> {
+        // What the tar header says the file's mode and owner are. A request that
+        // names them wins; a new file gets the defaults; a file that is already
+        // there keeps its own, because replacing an app's 0600 file with a
+        // root:root 0644 one is a change nobody asked for and the container would
+        // only have to undo.
+        let held = match found {
+            Existing::RegularFile { mode, uid, gid } => Some((mode, uid, gid)),
+            _ => None,
+        };
+        let mode = self.mode.map_or_else(
+            // The mode the container holds, capped to the same line the controller
+            // holds a requested mode to (`MAX_REQUESTED_MODE`): overwriting a
+            // setuid or sticky file with bytes this call chose must not leave a
+            // setuid or sticky file behind, for a tenant or for the admin. Setgid
+            // stays, because a request may ask for it.
+            || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m & MAX_REQUESTED_MODE),
+            |m| m.get(),
+        );
+        let uid = self.uid.or_else(|| held.map(|(_, u, _)| u)).unwrap_or(0);
+        let gid = self.gid.or_else(|| held.map(|(_, _, g)| g)).unwrap_or(0);
+        tar::write_one(base, data, mode, uid, gid, now_secs())
+            .map_err(|e| HelperError::internal(format!("the file could not be put in a tar: {e}")))
+    }
+}
+
 /// `docker.copy_in`: one file from the request's input stream into a running
 /// container, and the read-back that decides `verified`.
 ///
@@ -1455,15 +1555,8 @@ fn copy_in(
     caller: &Caller,
     p: &CopyInParams,
 ) -> Result<CopyInResult, HelperError> {
-    let data = copy_stream(ctx, p)?;
-    let base = basename_of(&p.path);
-    if base.len() > COPY_BASENAME_MAX {
-        return Err(HelperError::invalid_input(format!(
-            "the last component of {:?} is {} bytes; at most {COPY_BASENAME_MAX} fit one tar header",
-            p.path.as_str(),
-            base.len()
-        )));
-    }
+    let data = copy_stream(ctx, p.size.get(), &p.sha256)?;
+    let base = copy_name(&p.path)?;
     let found = resolve_for(rt, caller, &p.container)?;
     let project = found.row.project.clone();
     let keys = match project.as_deref().map(LockName::parse) {
@@ -1498,54 +1591,14 @@ fn copy_in(
     require_not_privileged_target(rt, caller, &found)?;
     let program = docker::docker(&rt.programs)?;
     let found_file = probe_target(program, &found.id, &p.path)?;
-    let replaced = match found_file {
-        Existing::Absent => false,
-        Existing::RegularFile { .. } if p.overwrite => true,
-        Existing::RegularFile { .. } => {
-            return Err(HelperError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "a file is already at {} in container {name}; pass overwrite to replace it",
-                    p.path.as_str()
-                ),
-            )
-            .with("reason", "exists")
-            .with("target", p.path.as_str()));
-        }
-        Existing::NotAFile => {
-            return Err(HelperError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "{} in container {name} is not a regular file; it is never replaced",
-                    p.path.as_str()
-                ),
-            )
-            .with("reason", "not_a_file")
-            .with("target", p.path.as_str()));
-        }
+    let target = CopyTarget {
+        path: &p.path,
+        mode: p.mode,
+        uid: p.uid,
+        gid: p.gid,
     };
-    // What the tar header says the file's mode and owner are. A request that
-    // names them wins; a new file gets the defaults; a file that is already
-    // there keeps its own, because replacing an app's 0600 file with a
-    // root:root 0644 one is a change nobody asked for and the container would
-    // only have to undo.
-    let held = match found_file {
-        Existing::RegularFile { mode, uid, gid } => Some((mode, uid, gid)),
-        _ => None,
-    };
-    let mode = p.mode.map_or_else(
-        // The mode the container holds, capped to the same line the controller
-        // holds a requested mode to (`MAX_REQUESTED_MODE`): overwriting a
-        // setuid or sticky file with bytes this call chose must not leave a
-        // setuid or sticky file behind, for a tenant or for the admin. Setgid
-        // stays, because a request may ask for it.
-        || held.map_or(COPY_MODE_DEFAULT, |(m, _, _)| m & MAX_REQUESTED_MODE),
-        |m| m.get(),
-    );
-    let uid = p.uid.or_else(|| held.map(|(_, u, _)| u)).unwrap_or(0);
-    let gid = p.gid.or_else(|| held.map(|(_, _, g)| g)).unwrap_or(0);
-    let archive = tar::write_one(base, &data, mode, uid, gid, now_secs())
-        .map_err(|e| HelperError::internal(format!("the file could not be put in a tar: {e}")))?;
+    let replaced = target.replaces(found_file, p.overwrite, &format!("container {name}"))?;
+    let archive = target.archive(base, &data, found_file)?;
     cp_write_cmd(program, &found.id, &p.path)?
         .capture_stdin(&CaptureLimits::default(), &archive)
         .map_err(HelperError::from)?

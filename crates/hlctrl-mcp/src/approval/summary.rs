@@ -813,6 +813,13 @@ fn headline(req: &ApprovalRequest) -> String {
         "homelab_k3s_remove" => at(format!("Remove k3s application {}", gs("app"))),
         "homelab_k3s_scale" => at(format!("Scale k3s {} ({})", gs("workload"), gs("action"))),
         "homelab_k3s_exec" => at(format!("Run a command in k3s pod {}", gs("pod"))),
+        "homelab_k3s_pull" => at(format!("Pull the images of k3s {}", gs("workload"))),
+        "homelab_k3s_build" => at(format!(
+            "Build the images of k3s {} from compose project {}",
+            gs("workload"),
+            gs("project")
+        )),
+        "homelab_k3s_copy_in" => at(format!("Write {} into k3s pod {}", gs("path"), gs("pod"))),
         "homelab_k3s_job_start" => at(format!("Start a k3s job as {}", gs("workload"))),
         "homelab_k3s_job_remove" => at(format!("Remove k3s job {}", gs("job"))),
         "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),

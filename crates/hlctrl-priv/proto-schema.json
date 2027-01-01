@@ -23276,6 +23276,148 @@
         "type": "object"
       }
     },
+    "kube.copy_in": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "container": {
+            "type": "string"
+          },
+          "file": {
+            "additionalProperties": false,
+            "properties": {
+              "gid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "mode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "overwrite": {
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uid": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "size"
+            ],
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "pod": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exec_privileged": {
+                        "type": "boolean"
+                      },
+                      "namespaces": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "namespaces"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "container",
+          "file",
+          "namespace",
+          "pod",
+          "role",
+          "uid"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "replaced": {
+            "type": "boolean"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "replaced",
+          "sha256",
+          "size",
+          "verified"
+        ],
+        "type": "object"
+      }
+    },
     "kube.diff": {
       "params": {
         "additionalProperties": false,
@@ -24117,6 +24259,416 @@
         "type": "object"
       }
     },
+    "kube.image": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "image": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "image"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "healthcheck": {
+            "properties": {
+              "interval": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "retries": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "start_period": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "test": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "timeout": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "test"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "os": {
+            "type": "string"
+          },
+          "repo_digests": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "variant": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "arch",
+          "id",
+          "os",
+          "repo_digests"
+        ],
+        "type": "object"
+      }
+    },
+    "kube.image_load": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "DaemonSet",
+              "Deployment",
+              "StatefulSet"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "project_role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allowance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "entries": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "fields": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "annotations": {
+                                      "type": "boolean"
+                                    },
+                                    "bind_classes": {
+                                      "items": {
+                                        "enum": [
+                                          "docker_state",
+                                          "gpu",
+                                          "host_logs",
+                                          "host_metrics"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "binds": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "mode": {
+                                            "enum": [
+                                              "ro",
+                                              "rw"
+                                            ],
+                                            "type": "string"
+                                          },
+                                          "source": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "mode",
+                                          "source"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "cap_add": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "device_cgroup_rules": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "devices": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "gpu": {
+                                      "type": "boolean"
+                                    },
+                                    "group_add": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "host_namespaces": {
+                                      "items": {
+                                        "enum": [
+                                          "cgroup",
+                                          "ipc",
+                                          "pid",
+                                          "userns",
+                                          "uts"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "host_network": {
+                                      "type": "boolean"
+                                    },
+                                    "log_drivers": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "network_drivers": {
+                                      "items": {
+                                        "enum": [
+                                          "ipvlan",
+                                          "macvlan"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "networks": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "oom": {
+                                      "type": "boolean"
+                                    },
+                                    "privileged": {
+                                      "type": "boolean"
+                                    },
+                                    "secret_mounts": {
+                                      "type": "boolean"
+                                    },
+                                    "security_opt": {
+                                      "items": {
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "volume_drivers": {
+                                      "items": {
+                                        "enum": [
+                                          "cifs",
+                                          "nfs"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "type": "array"
+                                    },
+                                    "volumes": {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "mode": {
+                                            "enum": [
+                                              "ro",
+                                              "rw"
+                                            ],
+                                            "type": "string"
+                                          },
+                                          "name": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "mode",
+                                          "name"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "type": "array"
+                                    }
+                                  },
+                                  "type": "object"
+                                },
+                                "services": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "array"
+                          },
+                          "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "trusted": {
+                            "type": "boolean"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "projects": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "projects"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exec_privileged": {
+                        "type": "boolean"
+                      },
+                      "namespaces": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "namespaces"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "namespace",
+          "project",
+          "project_role",
+          "role",
+          "uid"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "images": {
+            "items": {
+              "properties": {
+                "before": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "changed": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "image": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "changed",
+                "id",
+                "image"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "left": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "images"
+        ],
+        "type": "object"
+      }
+    },
     "kube.job_list": {
       "params": {
         "additionalProperties": false,
@@ -24453,6 +25005,9 @@
                   "items": {
                     "properties": {
                       "image": {
+                        "type": "string"
+                      },
+                      "image_id": {
                         "type": "string"
                       },
                       "init": {
@@ -24961,6 +25516,9 @@
                     "image": {
                       "type": "string"
                     },
+                    "image_id": {
+                      "type": "string"
+                    },
                     "init": {
                       "type": "boolean"
                     },
@@ -25116,6 +25674,116 @@
           "restart_policy",
           "service_account",
           "volumes"
+        ],
+        "type": "object"
+      }
+    },
+    "kube.pull": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "DaemonSet",
+              "Deployment",
+              "StatefulSet"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exec_privileged": {
+                        "type": "boolean"
+                      },
+                      "namespaces": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "namespaces"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "namespace",
+          "role",
+          "uid"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "images": {
+            "items": {
+              "properties": {
+                "before": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "changed": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "image": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "changed",
+                "id",
+                "image"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "left": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "images"
         ],
         "type": "object"
       }

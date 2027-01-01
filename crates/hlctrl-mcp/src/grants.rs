@@ -1088,6 +1088,7 @@ pub const EXEC_OPS: &[&str] = &[
     "compose.oneshot",
     "compose.job",
     "kube.exec",
+    "kube.copy_in",
     "kube.job",
 ];
 

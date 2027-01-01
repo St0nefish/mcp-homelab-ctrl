@@ -30,7 +30,7 @@ use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use crate::event::{
     ComposeResult, ComposeStage, ContainerOutcome, ImageStatus, OUTPUT_TAIL_LINES, RunEvent,
 };
-use crate::model::{ComposeCmd, ComposeTarget};
+use crate::model::{BuildOpts, ComposeCmd, ComposeTarget};
 use crate::outcome::{OutcomeFold, attach_state, image_status, require_matching_containers};
 use crate::scheduler::call_failure;
 
@@ -420,6 +420,47 @@ pub async fn run_compose_streaming(
         containers,
         image_status,
     ))
+}
+
+/// Build `target`'s images and start nothing (`compose.build` alone). The
+/// result is as [`run_compose_streaming`]'s, its `stage` `build`.
+///
+/// # Errors
+///
+/// As [`run_params`] for the names.
+pub async fn build_only(
+    runner: &dyn SshRunner,
+    target: &ComposeTarget,
+    opts: BuildOpts,
+    tx: mpsc::Sender<RunEvent>,
+) -> Result<ComposeResult> {
+    let run = run_params(target, ComposeCmd::Rebuild(opts))?;
+    let params = BuildParams {
+        project: run.project,
+        services: run.services,
+        no_cache: opts.no_cache,
+        pull: opts.pull,
+        role: run.role,
+    };
+    let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
+    let start = Instant::now();
+    let mut tails = Tails::default();
+    let mut conn = Conn::Client(&client);
+    let ran =
+        stream_op::<ComposeBuild>(&mut conn, &params, &target.key, &tx, None, &mut tails).await;
+    let stage = Some(ComposeStage::Build);
+    Ok(match ran {
+        Ok(exit) => finished(
+            target,
+            start,
+            exit.exit_code,
+            &tails,
+            stage,
+            Vec::new(),
+            None,
+        ),
+        Err(e) => failed(target, start, e, stage, &tails),
+    })
 }
 
 /// How long the session of a two-step run waits for the project lock: 30

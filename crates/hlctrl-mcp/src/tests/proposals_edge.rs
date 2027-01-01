@@ -48,6 +48,9 @@ fn propose_spec() -> Value {
         "kube.scale",
         "kube.remove",
         "kube.exec",
+        "kube.copy_in",
+        "kube.pull",
+        "kube.build",
         "kube.job",
         "kube.job_remove",
     ];
@@ -60,7 +63,7 @@ fn propose_spec() -> Value {
          "approval": approval},
         {"ops": k3s, "target": {"type": "namespace", "node": NODE, "namespace": "media"},
          "approval": k3s_approval},
-        {"ops": ["compose.start"], "target": {"type": "project", "node": NODE, "project": PROJECT}},
+        {"ops": ["compose.start", "compose.rebuild"], "target": {"type": "project", "node": NODE, "project": PROJECT}},
         {"ops": ["proposal.create", "proposal.list", "proposal.read", "proposal.sync",
                  "proposal.resolve", "proposal.search"],
          "target": {"type": "global"}},
@@ -324,6 +327,18 @@ async fn a_capture_of_every_proposable_tool_never_runs_it() {
         (
             "homelab_k3s_exec",
             json!({"pod": "media/web", "argv": ["true"], "reason": reason}),
+        ),
+        (
+            "homelab_k3s_pull",
+            json!({"workload": "media/web", "reason": reason}),
+        ),
+        (
+            "homelab_k3s_build",
+            json!({"workload": "media/web", "service": PROJECT, "reason": reason}),
+        ),
+        (
+            "homelab_k3s_copy_in",
+            json!({"pod": "media/web", "path": "/tmp/x", "content": "hi", "reason": reason}),
         ),
         (
             "homelab_k3s_job_start",

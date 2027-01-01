@@ -221,6 +221,7 @@ fn containers(v: &Value, init: bool) -> Vec<PodContainer> {
             PodContainer {
                 name,
                 image: text(c, "/image"),
+                image_id: text(status, "/imageID"),
                 init,
                 state: state.unwrap_or("unknown").to_string(),
                 reason: state

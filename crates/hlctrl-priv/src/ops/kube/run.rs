@@ -1,4 +1,4 @@
-//! `kube.scale`, `kube.exec` and the `kube.job_*` ops: one workload or pod.
+//! `kube.scale`, `kube.exec`, `kube.copy_in` and the `kube.job_*` ops: one workload or pod.
 //!
 //! Each names the object by namespace, kind and name together with the `uid`
 //! the caller resolved, so an object that was replaced meanwhile is a
@@ -11,20 +11,24 @@ use serde_json::{Value, json};
 
 use super::{KubeEnv, apply, bound, in_scope, require_namespace, scrub_for};
 use crate::compose::hostfs::RealHostFs;
+use crate::docker::args::tar_parts;
 use crate::docker::argv_err;
-use crate::exec::RunOptions;
+use crate::docker::tar;
+use crate::exec::{CaptureLimits, Cmd, RunOptions};
 use crate::kube::{Api, ApiPath, JOB_LABEL, judge, kinds, parse};
 use crate::lock::now_rfc3339;
 use crate::ops::denied;
-use crate::proto::docker_ops::{EXEC_ARGV_MAX, ExecArg, ExecResult};
+use crate::ops::docker::{CopyTarget, Existing, copy_name, copy_stream, existing_at};
+use crate::proto::docker_ops::{CopyInResult, EXEC_ARGV_MAX, ExecArg, ExecResult};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
-use crate::proto::kube_ops::WorkloadKind;
+use crate::proto::kube_ops::{KubeContainerName, Namespace, PodName, WorkloadKind};
 use crate::proto::kube_write::{
-    KUBE_JOBS_MAX, KUBE_REPLICAS_MAX, KubeExec, KubeExecParams, KubeJob, KubeJobList,
-    KubeJobListResult, KubeJobRemove, KubeJobRemoveParams, KubeJobStart, KubeJobStartParams,
-    KubeRole, KubeScale, KubeScaleParams, KubeScaled, ObjectRef, ScaleAction,
+    KUBE_JOBS_MAX, KUBE_REPLICAS_MAX, KubeCopyIn, KubeCopyInParams, KubeExec, KubeExecParams,
+    KubeJob, KubeJobList, KubeJobListResult, KubeJobRemove, KubeJobRemoveParams, KubeJobStart,
+    KubeJobStartParams, KubeRole, KubeScale, KubeScaleParams, KubeScaled, ObjectRef, ScaleAction,
 };
+use crate::proto::stream::Sha256Hex;
 use crate::server::{CallContext, Dispatcher};
 
 pub(super) fn register(d: &mut Dispatcher, env: &Arc<KubeEnv>) {
@@ -38,6 +42,8 @@ pub(super) fn register(d: &mut Dispatcher, env: &Arc<KubeEnv>) {
         require_namespace(&p.role, &p.namespace)?;
         exec(&e, ctx, &p)
     });
+    let e = env.clone();
+    d.register::<KubeCopyIn, _>(move |ctx, p| copy_in(&e, ctx, &p));
     let e = env.clone();
     d.register::<KubeJobStart, _>(move |_ctx, p| {
         require_namespace(&p.role, &p.namespace)?;
@@ -76,7 +82,11 @@ fn text<'v>(v: &'v Value, pointer: &str) -> &'v str {
 }
 
 /// The object `o` with the id `uid`, and its API path.
-fn fetch(api: &Api<'_>, o: &ObjectRef, uid: &str) -> Result<(String, Value), HelperError> {
+pub(super) fn fetch(
+    api: &Api<'_>,
+    o: &ObjectRef,
+    uid: &str,
+) -> Result<(String, Value), HelperError> {
     let path = kinds::api_path(o)
         .ok_or_else(|| HelperError::internal(format!("{o} is of no managed kind")))?;
     let v = api.get(&ApiPath::Object(&path))?;
@@ -267,6 +277,187 @@ fn require_argv(argv: &[ExecArg]) -> Result<(), HelperError> {
     Ok(())
 }
 
+/// The pod `at` (namespace, name, uid), which has `container` and may be
+/// reached into by `role`.
+fn site(
+    env: &KubeEnv,
+    api: &Api<'_>,
+    role: &KubeRole,
+    at: (&Namespace, &PodName, &str),
+    container: &KubeContainerName,
+) -> Result<Value, HelperError> {
+    let (namespace, pod, uid) = at;
+    let v = api.get(&ApiPath::Pod(namespace, pod))?;
+    let what = format!("pod {namespace}/{pod}");
+    same(&v, uid, &what)?;
+    let row = parse::pod(&v)?;
+    if !row.containers.iter().any(|c| c.name == container.as_str()) {
+        return Err(HelperError::new(
+            ErrorKind::NotFound,
+            format!("{what} has no container {container}"),
+        )
+        .with("target", container.as_str()));
+    }
+    require_contained(env, role, namespace.as_str(), &v["spec"], &what)?;
+    Ok(v)
+}
+
+/// `tar` in the container `p` names, on one file's directory.
+struct Tar<'a> {
+    api: &'a Api<'a>,
+    p: &'a KubeCopyInParams,
+}
+
+impl Tar<'_> {
+    fn cmd(&self, stdin: bool, flags: &'static str) -> Result<Cmd<'_>, HelperError> {
+        let (dir, _) = tar_parts(&self.p.file.path);
+        let mut c = self.api.kubectl()?.lit("exec");
+        if stdin {
+            c = c.lit("-i");
+        }
+        c.opt("-n", &self.p.namespace)
+            .and_then(|c| c.opt("-c", &self.p.container))
+            .and_then(|c| c.arg(&self.p.pod))
+            .and_then(|c| {
+                c.end_of_options()
+                    .lits(&["tar", flags, "-", "-C"])
+                    .arg(&dir)
+            })
+            .map_err(argv_err)
+    }
+
+    /// The file as a one-entry archive on stdout. A link is its own entry,
+    /// not what it leads to.
+    fn read(&self) -> Result<Cmd<'_>, HelperError> {
+        let (_, name) = tar_parts(&self.p.file.path);
+        self.cmd(false, "-cf")?
+            .lit("--")
+            .arg(&name)
+            .map_err(argv_err)
+    }
+
+    /// What is at the path now.
+    fn probe(&self) -> Result<Existing, HelperError> {
+        let limits = CaptureLimits {
+            stdout_max: limits::STREAM_CHUNK + tar::BLOCK,
+            ..CaptureLimits::default()
+        };
+        let out = self.read()?.capture_head(&limits, tar::BLOCK)?;
+        let head = out.stdout_bytes();
+        if head.iter().any(|b| *b != 0) {
+            return existing_at(head, "tar in the container");
+        }
+        // An archive of nothing: what tar said of it says why.
+        let out = self.read()?.capture(&CaptureLimits::default())?;
+        let said = &out.stderr().text;
+        let (_, name) = tar_parts(&self.p.file.path);
+        let absent = said.lines().any(|l| {
+            l.strip_prefix("tar: ")
+                .and_then(|l| l.strip_prefix(name.as_str()))
+                .is_some_and(|l| l.starts_with(':') && l.ends_with("No such file or directory"))
+        });
+        if absent {
+            return Ok(Existing::Absent);
+        }
+        let (dir, _) = tar_parts(&self.p.file.path);
+        let dir = dir.as_str();
+        if dir != "/"
+            && said
+                .lines()
+                .any(|l| l.contains(dir) && l.ends_with("No such file or directory"))
+        {
+            return Err(HelperError::new(
+                ErrorKind::NotFound,
+                format!("{} has no directory {dir}", self.p.container),
+            )
+            .with("target", dir));
+        }
+        if said.contains("executable file not found") || said.contains("\"tar\": stat tar") {
+            return Err(HelperError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "the image of {} has no tar, which writes the file",
+                    self.p.container
+                ),
+            )
+            .with("reason", "no_tar")
+            .with("target", self.p.container.as_str()));
+        }
+        out.success()?;
+        Err(
+            HelperError::internal("tar read nothing in the container and did not say why")
+                .with("reason", "probe_failed"),
+        )
+    }
+
+    /// The digest and size of the file as the container holds it now.
+    fn read_back(&self, size: usize) -> Option<(Sha256Hex, u64)> {
+        let limits = CaptureLimits {
+            stdout_max: tar::archive_len(size) + TAR_RECORD,
+            ..CaptureLimits::default()
+        };
+        let out = self.read().ok()?.capture(&limits).ok()?.success().ok()?;
+        let entry = tar::read_one(out.stdout_bytes()).ok()?;
+        Some((Sha256Hex::of(&entry.data), entry.size))
+    }
+}
+
+/// What GNU tar pads an archive to.
+const TAR_RECORD: usize = 20 * tar::BLOCK;
+
+/// The stream is taken before anything else: a refusal that answered first
+/// would leave the connection in the middle of it.
+fn copy_in(
+    env: &KubeEnv,
+    ctx: &mut CallContext<'_>,
+    p: &KubeCopyInParams,
+) -> Result<CopyInResult, HelperError> {
+    let f = &p.file;
+    let data = copy_stream(ctx, f.size.get(), &f.sha256)?;
+    require_namespace(&p.role, &p.namespace)?;
+    let base = copy_name(&f.path)?;
+    let api = env.open(&env.deploy)?;
+    site(
+        env,
+        &api,
+        &p.role,
+        (&p.namespace, &p.pod, &p.uid),
+        &p.container,
+    )?;
+    let t = Tar { api: &api, p };
+    let found = t.probe()?;
+    let target = CopyTarget {
+        path: &f.path,
+        mode: f.mode,
+        uid: f.uid,
+        gid: f.gid,
+    };
+    let place = format!("{}/{}/{}", p.namespace, p.pod, p.container);
+    let replaced = target.replaces(found, f.overwrite, &place)?;
+    let archive = target.archive(base, &data, found)?;
+    // A new file nobody named an owner for is the container's own user's.
+    let owned = replaced || f.uid.is_some() || f.gid.is_some();
+    t.cmd(true, if owned { "-xpf" } else { "-xopf" })?
+        .capture_stdin(&CaptureLimits::default(), &archive)?
+        .success()?;
+    // As `docker.copy_in`: without a read-back the result repeats what was
+    // declared, unverified.
+    let (sha256, size, verified) = match t.read_back(data.len()) {
+        Some((digest, size)) => {
+            let same = digest == f.sha256 && size == f.size.get();
+            (digest, size, same)
+        }
+        None => (f.sha256.clone(), f.size.get(), false),
+    };
+    Ok(CopyInResult {
+        path: f.path.clone(),
+        size,
+        sha256,
+        verified,
+        replaced,
+    })
+}
+
 fn exec(
     env: &KubeEnv,
     ctx: &mut CallContext<'_>,
@@ -274,22 +465,13 @@ fn exec(
 ) -> Result<ExecResult, HelperError> {
     require_argv(&p.argv)?;
     let api = env.open(&env.deploy)?;
-    let v = api.get(&ApiPath::Pod(&p.namespace, &p.pod))?;
-    let what = format!("pod {}/{}", p.namespace, p.pod);
-    same(&v, &p.uid, &what)?;
-    let row = parse::pod(&v)?;
-    if !row
-        .containers
-        .iter()
-        .any(|c| c.name == p.container.as_str())
-    {
-        return Err(HelperError::new(
-            ErrorKind::NotFound,
-            format!("{what} has no container {}", p.container),
-        )
-        .with("target", p.container.as_str()));
-    }
-    require_contained(env, &p.role, p.namespace.as_str(), &v["spec"], &what)?;
+    let v = site(
+        env,
+        &api,
+        &p.role,
+        (&p.namespace, &p.pod, &p.uid),
+        &p.container,
+    )?;
     let scrub = scrub_for(&env.rt, &p.role, &v)?;
     let mut c = api.kubectl()?.lit("exec");
     if p.stdin {

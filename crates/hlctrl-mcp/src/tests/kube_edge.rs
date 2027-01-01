@@ -64,6 +64,7 @@ fn lab(tmp: &std::path::Path) -> (HomelabServer, FakeHelper) {
                     reason: String::new(),
                     ready: true,
                     restarts: 0,
+                    image_id: "web@sha256:d0".into(),
                 }],
             }],
             truncated: false,

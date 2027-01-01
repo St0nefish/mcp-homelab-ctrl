@@ -164,6 +164,10 @@ methods! {
     KubeRemove => "kube.remove",
     KubeScale => "kube.scale",
     KubeExec => "kube.exec",
+    KubeCopyIn => "kube.copy_in",
+    KubeImage => "kube.image",
+    KubePull => "kube.pull",
+    KubeImageLoad => "kube.image_load",
     KubeJobStart => "kube.job_start",
     KubeJobList => "kube.job_list",
     KubeJobRemove => "kube.job_remove",
@@ -241,6 +245,7 @@ impl Method {
             | Method::KubeLogs
             | Method::KubeStats
             | Method::KubeDiff
+            | Method::KubeImage
             | Method::KubeJobList
             | Method::KubeSecretList
             | Method::ComposeNetworks => false,
@@ -248,6 +253,9 @@ impl Method {
             | Method::KubeRemove
             | Method::KubeScale
             | Method::KubeExec
+            | Method::KubeCopyIn
+            | Method::KubePull
+            | Method::KubeImageLoad
             | Method::KubeJobStart
             | Method::KubeJobRemove
             | Method::KubeSecretSet
@@ -403,6 +411,9 @@ impl Method {
             | Method::KubeRemove
             | Method::KubeScale
             | Method::KubeExec
+            | Method::KubeCopyIn
+            | Method::KubePull
+            | Method::KubeImageLoad
             | Method::KubeJobStart
             | Method::KubeJobList
             | Method::KubeJobRemove
@@ -428,6 +439,7 @@ impl Method {
             | Method::ProcMounts
             | Method::NfsdClients
             | Method::DockerPs
+            | Method::KubeImage
             | Method::DockerImageInspect
             | Method::DockerImagePrune
             | Method::DockerImageLs
@@ -525,6 +537,7 @@ mod tests {
             Method::DockerImagePrune,
             Method::DockerContainerRemove,
             Method::DockerCopyIn,
+            Method::KubeCopyIn,
             Method::ComposeRun,
             Method::ComposeBuild,
             Method::ComposeOneshot,

@@ -26,13 +26,20 @@ use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource};
 use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
-use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
+use crate::proto::stream::{STREAM_IN, Sha256Hex, StreamIn, data_notifications, end_notification};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 
 const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 printf '%s\n' "$*" >> "$T/argv.log"
+# crictl and ctr: one image, whose id is in the file
+have() { printf '{"status":{"id":"%s","repoDigests":["web@sha256:d"]},"info":{"imageSpec":{"os":"linux","architecture":"amd64"}}}' "$(cat "$T/image-id")"; }
+case "$1 $2" in
+"crictl inspecti") [ -e "$T/image-id" ] || { echo 'FATA[0000] no such image "x" present' >&2; exit 1; }; have; exit ;;
+"crictl pull") printf pulled > "$T/image-id"; exit ;;
+"ctr --namespace") cp "$6" "$T/image-id"; exit ;;
+esac
 # kubectl kustomize ., on the copy of an application
 [ "$2" = kustomize ] && { [ -f kustomization.yaml ] || exit 1; cat render.yaml; exit; }
 # kubectl --kubeconfig <fd> --request-timeout=0 get --raw <path>
@@ -48,7 +55,17 @@ case "$4 $5" in
     *) [ -e "$T/apply-fails" ] && { echo 'error: it broke: hunter22' >&2; exit 1; }
        cat > "$T/applied.json"; cat "$T/applied.json" ;;
     esac; exit ;;
---cache-dir=*" exec") echo "ran $*: hunter22"; exit 3 ;;
+--cache-dir=*" exec")
+    # exec ... -- tar <flags> - -C <dir> [-- <name>], in the container's files
+    case "$*" in
+    *" -- tar "*)
+        while [ "$1" != -- ]; do shift; done
+        [ -e "$T/no-tar" ] && { echo 'OCI runtime exec failed: exec: "tar": executable file not found in $PATH: unknown' >&2; exit 126; }
+        flags=$3; dir=$6; shift 6
+        [ -e "$T/lossy" ] && [ "$flags" != -cf ] && { cat > /dev/null; echo other > "$T/ctr$dir/app.conf"; exit; }
+        exec tar "$flags" - -C "$T/ctr$dir" "$@" ;;
+    esac
+    echo "ran $*: hunter22"; exit 3 ;;
 --cache-dir=*) cat > "$T/$5.json"; cat "$T/$5.json"; exit ;;
 esac
 case "$7" in
@@ -67,6 +84,15 @@ case "$7" in
 */pods/arm-1) cat "$T/pod.json" ;;
 /apis/metrics*) printf '{"items":[{"metadata":{"namespace":"arm","name":"arm-1"},"containers":[{"name":"arm","usage":{"cpu":"2m","memory":"1Ki"}}]}]}' ;;
 *) echo 'Error from server (NotFound): pods "x" not found' >&2; exit 1 ;;
+esac
+"#;
+
+/// docker, whose images the project `docker-project` names built.
+const DOCKER: &str = r#"#!/bin/sh
+case "$*" in
+*inspect*" web"*) cat '@T@/docker-project' ;;
+*inspect*) echo 'Error response from daemon: No such image: x' >&2; exit 1 ;;
+"image save --output "*) printf built > "$4" ;;
 esac
 "#;
 
@@ -131,6 +157,8 @@ impl Fx {
         put("log.out", "start\nkey=hunter22\n");
         let script = root.join("k3s");
         crate::exec::testing::write_script(&script, &SCRIPT.replace("@T@", &r));
+        let docker = root.join("docker");
+        crate::exec::testing::write_script(&docker, &DOCKER.replace("@T@", &r));
         let section = if opted_in {
             format!("kubernetes:\n  manifests: \"{r}/manifests\"\n")
         } else {
@@ -157,7 +185,10 @@ impl Fx {
         }
         let programs = Arc::new(Programs::for_tests(
             Platform::Debian,
-            &[(Program::K3s, script.to_str().unwrap())],
+            &[
+                (Program::K3s, script.to_str().unwrap()),
+                (Program::Docker, docker.to_str().unwrap()),
+            ],
         ));
         let rt = Arc::new(Runtime {
             policy,
@@ -968,6 +999,130 @@ fn an_exec_is_in_the_pod_that_was_resolved_and_scrubbed() {
         let (_, r) = run(&json!(ADMIN), "p1", spec);
         assert_eq!(r["result"]["exit_code"], 3, "{r}");
     }
+}
+
+#[test]
+fn a_file_is_copied_into_a_pod_and_read_back() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.root.join("ctr/etc")).unwrap();
+    let put_pod = |spec: Value| {
+        let mut v = pod();
+        v["metadata"]["uid"] = json!("p1");
+        v["spec"]
+            .as_object_mut()
+            .unwrap()
+            .extend(spec.as_object().unwrap().clone());
+        fx.put("pod.json", &v.to_string());
+    };
+    put_pod(json!({}));
+    let copy = |role: &Value, path: &str, more: Value, bytes: &[u8]| {
+        let mut file = json!({"path": path, "size": bytes.len(),
+                              "sha256": Sha256Hex::of(bytes).as_str()});
+        file.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let p = json!({"role": role, "namespace": "arm", "pod": "arm-1", "uid": "p1",
+                       "container": "arm", "file": file});
+        fx.call_with("kube.copy_in", p, Some(bytes)).1
+    };
+    let file = fx.root.join("ctr/etc/app.conf");
+    let mode = || std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&file).unwrap()) & 0o7777;
+    let r = copy(&tenant(), "/etc/app.conf", json!({"mode": 0o600}), b"one\n");
+    assert_eq!(r["result"]["verified"], true, "{r}");
+    assert_eq!(r["result"]["replaced"], false, "{r}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"one\n");
+    let r = copy(&tenant(), "/etc/app.conf", json!({}), b"two");
+    assert_eq!(r["error"]["data"]["reason"], "exists", "{r}");
+    let r = copy(
+        &tenant(),
+        "/etc/app.conf",
+        json!({"overwrite": true}),
+        b"two",
+    );
+    assert_eq!(r["result"]["replaced"], true, "{r}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"two");
+    assert_eq!(mode(), 0o600);
+    // A name that looks like a flag is a name.
+    let r = copy(&json!(ADMIN), "/etc/--checkpoint=1", json!({}), b"x");
+    assert_eq!(r["result"]["verified"], true, "{r}");
+
+    std::os::unix::fs::symlink("app.conf", fx.root.join("ctr/etc/link")).unwrap();
+    for path in ["/etc/link", "/etc"] {
+        let r = copy(&json!(ADMIN), path, json!({"overwrite": true}), b"x");
+        assert_eq!(r["error"]["data"]["reason"], "not_a_file", "{r}");
+    }
+    let r = copy(&json!(ADMIN), "/none/app.conf", json!({}), b"x");
+    assert_eq!(r["error"]["data"]["kind"], "not_found", "{r}");
+    put_pod(json!({"hostPID": true}));
+    let r = copy(&tenant(), "/etc/new", json!({}), b"x");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged", "{r}");
+    put_pod(json!({}));
+    fx.put("lossy", "");
+    let r = copy(
+        &json!(ADMIN),
+        "/etc/app.conf",
+        json!({"overwrite": true}),
+        b"x",
+    );
+    assert_eq!(r["result"]["verified"], false, "{r}");
+    fx.put("no-tar", "");
+    let r = copy(&json!(ADMIN), "/etc/new", json!({}), b"x");
+    assert_eq!(r["error"]["data"]["reason"], "no_tar", "{r}");
+}
+
+#[test]
+fn a_workloads_images_are_pulled_and_loaded() {
+    let Some(fx) = Fx::new(true) else { return };
+    let mut spec = plain("web:latest");
+    spec["initContainers"] = json!([{"name": "setup", "image": "web:latest"}]);
+    fx.put("deployment.json", &deployment(spec).to_string());
+    fx.put("docker-project", "web\n");
+    let at = |role: &Value, more: Value| {
+        let mut p = json!({"role": role, "namespace": "arm", "kind": "Deployment",
+                           "name": "arm", "uid": "d1"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        p
+    };
+    let (_, r) = fx.call("kube.image", json!({"image": "web:latest"}));
+    assert_eq!(r["error"]["data"]["kind"], "not_found", "{r}");
+    let (_, r) = fx.call("kube.pull", at(&tenant(), json!({})));
+    let image = &r["result"]["images"][0];
+    assert_eq!(image["changed"], true, "{r}");
+    assert!(image.get("before").is_none(), "{r}");
+    assert_eq!(r["result"]["images"].as_array().unwrap().len(), 1, "{r}");
+    let (_, r) = fx.call("kube.pull", at(&tenant(), json!({})));
+    assert_eq!(r["result"]["images"][0]["changed"], false, "{r}");
+    let (_, r) = fx.call("kube.image", json!({"image": "web:latest"}));
+    assert_eq!(r["result"]["id"], "pulled", "{r}");
+    assert_eq!(r["result"]["repo_digests"], json!(["web@sha256:d"]), "{r}");
+
+    let mine = json!({"tenant": {"projects": ["web"]}});
+    let load = |role: &Value, project: &str, as_: &Value| {
+        let more = json!({"project": project, "project_role": as_});
+        fx.call("kube.image_load", at(role, more)).1
+    };
+    let used = |namespace: &str| {
+        fx.put(
+            "deployments.json",
+            &json!({"items": [{"metadata": {"namespace": namespace, "name": "x"},
+                "spec": {"template": {"spec": plain("docker.io/library/web")}}}]})
+            .to_string(),
+        );
+    };
+    used("other");
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["error"]["data"]["rule"], "kube:image_shared", "{r}");
+    used("arm");
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["result"]["images"][0]["before"], "pulled", "{r}");
+    assert_eq!(r["result"]["images"][0]["id"], "built", "{r}");
+    assert!(!fx.root.join("state/kube/image.tar").exists());
+    let r = load(&json!(ADMIN), "other", &json!(ADMIN));
+    assert_eq!(r["error"]["data"]["kind"], "not_found", "{r}");
+    let r = load(&tenant(), "other", &mine);
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
 }
 
 #[test]

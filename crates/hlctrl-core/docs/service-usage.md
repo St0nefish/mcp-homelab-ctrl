@@ -1573,8 +1573,12 @@ On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do f
   `homelab_k3s_diff`, then `homelab_k3s_apply`. Apply waits for the pods; `settled: false` means
   they did not come up: read `homelab_logs` (`previous` after a crash) and `homelab_inspect`.
   Nothing is rolled back by itself.
-- **Images run `:latest`** here too, with `imagePullPolicy: Always`: `homelab_k3s_scale`
-  `restart` is how a workload gets the newer image.
+- **Images run `:latest`** here too. To update: `homelab_check` with `<namespace>/<name>` and
+  `registry`, `homelab_k3s_pull`, then `homelab_k3s_scale` `restart`. With `imagePullPolicy:
+  Always` the restart alone pulls.
+- **An image of ours** is built by docker on the node: a compose project there that holds the
+  `build` and the `image` the workload names, never started. `homelab_k3s_build` builds it and
+  gives it to k3s. The workload needs `imagePullPolicy: IfNotPresent`, as no registry has it.
 - **What is left to a cluster admin:** namespaces, roles and bindings, custom resources, helm
   charts. They come back as `unmanaged`. A namespace the controller may not deploy to yet is
   opened on the node, with `packaging/k3s/allow-namespace.sh`.
@@ -1590,7 +1594,9 @@ On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do f
   refused. A tenant also leaves alone a ConfigMap or Secret that a privileged pod reads.
 - **Stop and start:** `homelab_k3s_scale`; an apply afterwards sets the replicas the manifests
   name. To run a command, `homelab_k3s_exec` in the pod, or `homelab_k3s_job_start` for one that
-  lasts longer than the call (then `homelab_k3s_job_status`, `homelab_logs`, `homelab_k3s_job_remove`).
+  lasts longer than the call (then `homelab_k3s_job_status`, `homelab_logs`,
+  `homelab_k3s_job_remove`). `homelab_k3s_copy_in` puts a file in a pod; it is gone with the pod,
+  so what should last belongs in the manifests.
 - **Not on both.** Starting a compose project whose name k3s runs on that node asks an admin first
   and refuses a tenant (`runs_on_k3s`); so does starting in k3s what compose runs
   (`runs_in_compose`).

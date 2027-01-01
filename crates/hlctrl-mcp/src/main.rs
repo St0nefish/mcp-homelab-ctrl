@@ -979,7 +979,7 @@ struct InspectParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CheckParams {
-    /// Service name.
+    /// Service name; or a k3s workload, `<namespace>/<name>`.
     service: String,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
@@ -3234,6 +3234,105 @@ struct K3sExecParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct K3sPullParams {
+    /// The workload whose images to pull: `<namespace>/<name>`.
+    workload: String,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sBuildParams {
+    /// The workload the images are for: `<namespace>/<name>`.
+    workload: String,
+    /// The compose project, on the same node, whose `build` sections make
+    /// them. It need not run.
+    service: String,
+    /// Build without the cache.
+    #[serde(default)]
+    no_cache: bool,
+    /// Pull the base images first.
+    #[serde(default)]
+    pull: bool,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+/// The file one `homelab_k3s_copy_in` call writes: `content` or
+/// `content_base64`, never both.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sCopyInParams {
+    /// The pod: `<namespace>/<pod or workload>[/<container>]`.
+    pod: String,
+    /// The path inside the container the file lands at: absolute, in a
+    /// directory that exists.
+    path: String,
+    /// The file as text. At most 16777216 bytes.
+    #[serde(default)]
+    content: Option<String>,
+    /// The file as base64, for bytes that are not text.
+    #[serde(default)]
+    content_base64: Option<String>,
+    /// The sha256 the content must hash to, 64 lowercase hex (optional).
+    #[serde(default)]
+    sha256: Option<String>,
+    /// Three or four octal digits, at most 2777. Unnamed: the mode of the
+    /// file that is replaced, else 0644.
+    #[serde(default)]
+    mode: Option<String>,
+    /// `uid:gid`, both decimal numbers, for a container that runs as root.
+    /// Unnamed: the owner of the file that is replaced, else the container's
+    /// own user.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Replace a file that is already at `path`. A directory or a link is
+    /// never replaced.
+    #[serde(default)]
+    overwrite: bool,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct K3sJobStartParams {
     /// The workload the job's pod is made like: `<namespace>/<name>`.
     workload: String,
@@ -3808,11 +3907,25 @@ impl HomelabServer {
                        (is_stale), and optionally whether the registry has a newer image \
                        (update_available; null with registry.state check_failed when the \
                        registry could not tell). Read-only: no containers are started, stopped, \
-                       or pulled. `errors` lists each target or container that could not be checked, \
+                       or pulled. A k3s workload is named `<namespace>/<name>`. `errors` lists each target or container that could not be checked, \
                        each with its node, project and an `error` envelope."
     )]
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
         const OP: &str = "compose.check";
+        // No compose project's name holds a `/`; a workload's always does.
+        if p.service.contains('/') {
+            let checked = async {
+                let principal = Self::caller()?;
+                self.k3s_check(&principal, &p.service, p.node.as_deref(), p.registry)
+                    .await
+            };
+            return reply(checked.await.map(|c| {
+                json!({
+                    "checks": c.checks,
+                    "errors": c.errors.iter().map(hlctrl_compose::checker::container_error).collect::<Vec<_>>(),
+                })
+            }));
+        }
         let results = async {
             let principal = Self::caller()?;
             // A grant checks only the projects it may; when it may check
@@ -6975,6 +7088,7 @@ impl HomelabServer {
                 &self.cfg,
                 &self.state_git(),
                 &self.state_guard,
+                "docker",
                 p.reason.as_deref(),
                 self.entry_mode(
                     PolicyKey {
@@ -7372,6 +7486,84 @@ impl HomelabServer {
                 call,
             )
             .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_pull",
+        description = "Pull the images of a k3s workload on its node (op kube.pull), whatever its imagePullPolicy, as homelab_compose `pull` does for a project. Its pods keep running what they run: when an image changed, `next` holds the homelab_k3s_scale `restart` that runs it. The node's own registry login (k3s's registries.yaml) is used, not the pods' imagePullSecrets. Returns for each image the id before and after, and `changed`. homelab_check with the same name says whether a pull is worth it."
+    )]
+    async fn homelab_k3s_pull(&self, Parameters(p): Parameters<K3sPullParams>) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_pull(&principal, &p.workload, p.kind.map(Into::into), call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_build",
+        description = "Build the images of a k3s workload and give them to k3s (op kube.build). `service` is a compose project on the same node whose services have a `build` and an `image` the workload names: the node's docker builds it as homelab_compose `rebuild` would, starts nothing, and the images the workload uses are copied into k3s. They come from no registry, so the workload needs `imagePullPolicy: IfNotPresent` or `Never`. Then restart it (`next`). A node without docker cannot build. A tenant needs kube.build on the namespace and compose.rebuild on the project, and a tag nothing outside its namespaces uses. A failed build is `ok: false`, `build_failed`, with the end of its output."
+    )]
+    async fn homelab_k3s_build(
+        &self,
+        Parameters(p): Parameters<K3sBuildParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let opts = hlctrl_compose::model::BuildOpts {
+                no_cache: p.no_cache,
+                pull: p.pull,
+            };
+            let kind = p.kind.map(Into::into);
+            self.k3s_build(&principal, &p.workload, kind, &p.service, opts, call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_copy_in",
+        description = "Write one file into a running k3s pod (op kube.copy_in), as homelab_docker_copy_in does for a container: `content` (text) or `content_base64` (bytes), at most 16777216 bytes, to the absolute `path` in a directory that exists. The container's own `tar` writes it, as the container's user: an image without tar is a conflict (`no_tar`). A file already there needs `overwrite`; a directory or a link is never replaced. The file is read back and hashed; one that cannot be confirmed is an error (`verify_failed`). Lasts until the pod is replaced, unless `path` is on a volume: a lasting file belongs in the manifests. Asks the admin as homelab_k3s_exec does. The content is in no answer, log or changelog entry. NOT undoable."
+    )]
+    async fn homelab_k3s_copy_in(
+        &self,
+        Parameters(p): Parameters<K3sCopyInParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let bytes =
+                node_ops::copy_in_content(p.content.as_deref(), p.content_base64.as_deref())?;
+            let req = node_ops::copy_in_request(
+                &p.path,
+                p.mode.as_deref(),
+                p.owner.as_deref(),
+                p.overwrite,
+                &bytes,
+                p.sha256.as_deref(),
+            )?;
+            self.k3s_copy_in(&principal, &p.pod, req, &bytes, call)
+                .await
         }
         .await;
         reply(result)
@@ -9493,7 +9685,7 @@ impl HomelabServer {
                        whole proposal. Steps may use homelab_compose, homelab_compose_remove, \
                        homelab_compose_run, homelab_job_start, homelab_job_remove, \
                        homelab_docker_exec, homelab_docker_copy_in, homelab_k3s_apply, \
-                       homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, \
+                       homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_pull, homelab_k3s_build, \
                        homelab_k3s_job_start and homelab_k3s_job_remove. A dedupe_key (with \
                        source, the grant's label by default) that matches a pending proposal \
                        updates its rationale, evidence and priority instead (deduped; its \
@@ -34909,6 +35101,13 @@ nodes:
                     json!({"workload": "media/web", "action": "stop", "reason": "r"})
                 }
                 "homelab_k3s_exec" => json!({"pod": "media/web", "argv": ["id"], "reason": "r"}),
+                "homelab_k3s_pull" => json!({"workload": "media/web", "reason": "r"}),
+                "homelab_k3s_build" => {
+                    json!({"workload": "media/web", "service": "web", "reason": "r"})
+                }
+                "homelab_k3s_copy_in" => {
+                    json!({"pod": "media/web", "path": "/etc/app.conf", "content": "x", "reason": "r"})
+                }
                 "homelab_k3s_job_start" => {
                     json!({"workload": "media/web", "argv": ["id"], "reason": "r"})
                 }
@@ -35001,6 +35200,9 @@ nodes:
                 "homelab_k3s_scale" => server.homelab_k3s_scale(p(args)).await,
                 "homelab_k3s_remove" => server.homelab_k3s_remove(p(args)).await,
                 "homelab_k3s_exec" => server.homelab_k3s_exec(p(args)).await,
+                "homelab_k3s_pull" => server.homelab_k3s_pull(p(args)).await,
+                "homelab_k3s_build" => server.homelab_k3s_build(p(args)).await,
+                "homelab_k3s_copy_in" => server.homelab_k3s_copy_in(p(args)).await,
                 "homelab_k3s_job_start" => server.homelab_k3s_job_start(p(args)).await,
                 "homelab_k3s_job_status" => server.homelab_k3s_job_status(p(args)).await,
                 "homelab_k3s_job_remove" => server.homelab_k3s_job_remove(p(args)).await,

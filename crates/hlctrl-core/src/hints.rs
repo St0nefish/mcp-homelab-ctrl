@@ -434,6 +434,10 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "A pod that reaches the host reads this ConfigMap or Secret: ask the owner to \
              change it.",
         ),
+        "kube:image_shared" => h(
+            "k3s",
+            "Give the image a name of this project's own: the build would replace what others run.",
+        ),
         "kube:claim_deletion" => h(
             "k3s",
             "The StatefulSet deletes its claims with its pods: ask the owner, or set its \
@@ -816,6 +820,7 @@ mod tests {
         "floor:host_path_link",
         "kube:read_by_privileged",
         "kube:claim_deletion",
+        "kube:image_shared",
         "floor:host_path",
         "kube:host_network",
         "lifecycle:slug_taken",

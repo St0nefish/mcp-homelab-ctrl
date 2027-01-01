@@ -378,7 +378,8 @@ NixOS.
   `hlctrl-k3s-kubeconfig.timer` mints the next one as root, with k3s's own credential. The helper is never given, and never
   uses, k3s's cluster-admin kubeconfig. As root it reads the `secrets/` directories beneath
   `manifests` to scrub their values from what it returns, and writes them for the
-  `kube.secret_*` ops, which return no value.
+  `kube.secret_*` ops, which return no value. `kube.image`, `kube.pull` and
+  `kube.image_load` talk to k3s's containerd, whose socket is root's.
 - **sanoid.** `sanoid.get`, `sanoid.set` and `sanoid.remove` are off until the node's policy
   has `sanoid: {config: <absolute path of sanoid.conf>}`. The helper, as root, needs: the
   config directory owned by root and not group/other-writable (else `sanoid_dir_untrusted`);

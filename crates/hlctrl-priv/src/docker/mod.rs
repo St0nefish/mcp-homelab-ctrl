@@ -654,6 +654,28 @@ pub fn image_inspect(
         .map_err(|e| bad_output(&e))
 }
 
+/// The compose project that built `image`, which compose labels it with;
+/// `None` for an image docker does not have or that no project built.
+///
+/// # Errors
+///
+/// As [`image_inspect`].
+pub fn image_project(programs: &Programs, image: &ImageRef) -> Result<Option<String>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["image", "inspect", "--format"])
+        .lit(r#"{{index .Config.Labels "com.docker.compose.project"}}"#)
+        .end_of_options()
+        .arg(image)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    let text = String::from_utf8_lossy(out.stdout_bytes());
+    Ok(Some(crate::line::strip_line_ending(&text).to_string()).filter(|p| !p.is_empty()))
+}
+
 /// The overlay2 layer directories of `image`, top-most first; `None` when
 /// docker stores it another way, has no such image, or the read fails
 /// ([`parse::image_layers`]).

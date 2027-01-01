@@ -3,6 +3,7 @@
 //! - this module: the reads, and what every `kube.*` op shares;
 //! - [`apply`]: an application's manifests, diffed, applied and removed;
 //! - [`run`]: one workload or pod: scale, exec, and one-off jobs;
+//! - [`images`]: what k3s's containerd holds: looked at, pulled, loaded;
 //! - [`secrets`]: the files in an application's `secrets/`.
 //!
 //! The node opts in with the policy's `kubernetes` section; without it every
@@ -50,6 +51,7 @@ use crate::proto::types::{Kind, RelPath};
 use crate::server::{CallContext, Dispatcher};
 
 mod apply;
+mod images;
 mod run;
 mod secrets;
 
@@ -99,6 +101,7 @@ fn register_with(d: &mut Dispatcher, env: KubeEnv) {
     });
     apply::register(d, &env);
     run::register(d, &env);
+    images::register(d, &env);
     secrets::register(d, &env);
 }
 
