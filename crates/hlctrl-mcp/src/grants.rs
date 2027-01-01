@@ -247,8 +247,9 @@ pub enum InvalidGrant {
     #[error("allow rule {index} has a compose allowance that allows nothing")]
     AllowanceEmpty { index: usize },
     #[error(
-        "allow rule {index} sets exec_privileged but lists neither docker.exec, \
-         docker.copy_in, compose.oneshot nor compose.job"
+        "allow rule {index} sets exec_privileged but lists no op it governs: docker.exec, \
+         docker.copy_in, compose.oneshot, compose.job, kube.exec, kube.copy_in, kube.job or \
+         kube.build"
     )]
     ExecPrivilegedUnused { index: usize },
     #[error(
@@ -1090,6 +1091,7 @@ pub const EXEC_OPS: &[&str] = &[
     "kube.exec",
     "kube.copy_in",
     "kube.job",
+    "kube.build",
 ];
 
 /// An allow rule as written, its target not yet read: a target that names
@@ -2694,8 +2696,8 @@ impl GrantStore {
                 if rule.lists_exec() && !rule.exec_privileged {
                     tracing::warn!(
                         grant = %id, rule = index,
-                        "grant rule lists docker.exec, docker.copy_in, compose.oneshot or \
-                         compose.job without exec_privileged: it no longer reaches a \
+                        "grant rule lists an op that runs a command in a container \
+                         without exec_privileged: it no longer reaches a \
                          privileged container; set exec_privileged: true on the rule if it must"
                     );
                     n += 1;
@@ -3897,8 +3899,8 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                         server's shared set (server.yaml shared) is added to every tenant's \
                         allowance on its node",
             "exec_privileged": "optional bool on a rule listing docker.exec, docker.copy_in, \
-                                compose.oneshot or compose.job (exec_privileged_unused \
-                                otherwise): those ops may reach a privileged container. \
+                                compose.oneshot, compose.job, kube.exec, kube.copy_in, \
+                                kube.job or kube.build (exec_privileged_unused otherwise): those ops may reach a privileged container. \
                                 Default false",
         },
         "compose_fields": compose_fields,

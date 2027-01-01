@@ -1980,20 +1980,7 @@ async fn run_compose_cmd(
                 return Ok(());
             }
             for (t, r) in &results {
-                match r {
-                    Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
-                        for l in compose_ops::standards_lines(&t.key, r) {
-                            eprintln!("{l}");
-                        }
-                    }
-                    Ok(_) => {}
-                    // The run's own render reports a project that does not render.
-                    Err(e) => eprintln!(
-                        "warning: {}: compose standards not checked: {}",
-                        escape_line(&t.key),
-                        escape_line(&e.to_string())
-                    ),
-                }
+                warn_standards(&t.key, r);
             }
         }
     }
@@ -2353,6 +2340,28 @@ fn logs_loki(
             Ok(None)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Say what the standards found in the project `key`, before a run that
+/// deploys or builds it. They never stop the admin.
+fn warn_standards(
+    key: &str,
+    r: &hlctrl_core::error::Result<Option<hlctrl_core::standards::StandardsReport>>,
+) {
+    match r {
+        Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
+            for l in compose_ops::standards_lines(key, r) {
+                eprintln!("{l}");
+            }
+        }
+        Ok(_) => {}
+        // The run's own render reports a project that does not render.
+        Err(e) => eprintln!(
+            "warning: {}: compose standards not checked: {}",
+            escape_line(key),
+            escape_line(&e.to_string())
+        ),
     }
 }
 

@@ -654,16 +654,26 @@ pub fn image_inspect(
         .map_err(|e| bad_output(&e))
 }
 
-/// The compose project that built `image`, which compose labels it with;
-/// `None` for an image docker does not have or that no project built.
+/// What docker has under the tag `image`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltImage {
+    pub id: String,
+    /// The compose project that built it, which compose labels it with.
+    pub project: Option<String>,
+}
+
+/// `None` for an image docker does not have.
 ///
 /// # Errors
 ///
 /// As [`image_inspect`].
-pub fn image_project(programs: &Programs, image: &ImageRef) -> Result<Option<String>, HelperError> {
+pub fn built_image(
+    programs: &Programs,
+    image: &ImageRef,
+) -> Result<Option<BuiltImage>, HelperError> {
     let c = cmd(docker(programs)?)
         .lits(&["image", "inspect", "--format"])
-        .lit(r#"{{index .Config.Labels "com.docker.compose.project"}}"#)
+        .lit(r#"{{.Id}} {{index .Config.Labels "com.docker.compose.project"}}"#)
         .end_of_options()
         .arg(image)
         .map_err(argv_err)?;
@@ -673,7 +683,12 @@ pub fn image_project(programs: &Programs, image: &ImageRef) -> Result<Option<Str
     }
     let out = out.success()?;
     let text = String::from_utf8_lossy(out.stdout_bytes());
-    Ok(Some(crate::line::strip_line_ending(&text).to_string()).filter(|p| !p.is_empty()))
+    let line = crate::line::strip_line_ending(&text);
+    let (id, project) = line.split_once(' ').unwrap_or((line, ""));
+    Ok(Some(BuiltImage {
+        id: id.to_string(),
+        project: Some(project.to_string()).filter(|p| !p.is_empty()),
+    }))
 }
 
 /// The overlay2 layer directories of `image`, top-most first; `None` when

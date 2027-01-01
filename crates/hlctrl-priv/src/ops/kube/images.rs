@@ -16,17 +16,18 @@ use std::time::Duration;
 use rustix::fs::AtFlags;
 use serde_json::Value;
 
-use super::{KubeEnv, in_scope, require_namespace, run};
+use super::{KubeEnv, bound, in_scope, pod_specs, require_namespace, run};
+use crate::compose::hostfs::RealHostFs;
+use crate::compose::image::repository;
 use crate::docker::argv_err;
 use crate::exec::cmd::sealed;
 use crate::exec::{ArgValue, CaptureLimits, Captured, Cmd, Program};
-use crate::kube::{Api, ApiPath, parse};
+use crate::kube::{Api, judge};
 use crate::lock::{KeySet, LockTarget};
 use crate::ops::caller::Caller;
 use crate::ops::denied;
 use crate::proto::docker_ops::{ImageInspect, ImageRef};
 use crate::proto::error::{ErrorKind, HelperError};
-use crate::proto::kube_ops::WorkloadKind;
 use crate::proto::kube_write::{
     KubeImage, KubeImageLoad, KubeImageLoadParams, KubeImageState, KubeImagesResult, KubePull,
     KubePullParams, KubeRole, ObjectRef,
@@ -195,71 +196,102 @@ fn pull(env: &KubeEnv, p: &KubePullParams) -> Result<KubeImagesResult, HelperErr
     })
 }
 
-/// The name k3s files the image `image` under.
-fn full_name(image: &str) -> String {
-    let (host, rest) = match image.split_once('/') {
-        Some((h, rest)) if h.contains(['.', ':']) || h == "localhost" => (h, rest.to_string()),
-        Some(_) => ("docker.io", image.to_string()),
-        None => ("docker.io", format!("library/{image}")),
-    };
-    let tagged = rest.contains('@') || rest.rsplit('/').next().is_some_and(|n| n.contains(':'));
-    let tag = if tagged { "" } else { ":latest" };
-    format!("{host}/{rest}{tag}")
+/// The tag k3s files the image `image` under; `None` for one named by its
+/// digest alone, which no load can change.
+fn full_name(image: &str) -> Option<String> {
+    let repository = repository(image)?;
+    let (named, digest) = image
+        .split_once('@')
+        .map_or((image, false), |(n, _)| (n, true));
+    let last = named.rsplit('/').next().unwrap_or_default();
+    match last.split_once(':') {
+        Some((_, tag)) => Some(format!("{repository}:{tag}")),
+        None if digest => None,
+        None => Some(format!("{repository}:latest")),
+    }
 }
 
-/// A tenant's build becomes the tag's image for every pod of the node, so
-/// nothing outside its namespaces may use the tag.
-fn require_own_tag(api: &Api<'_>, role: &KubeRole, built: &[ImageRef]) -> Result<(), HelperError> {
-    if matches!(role, KubeRole::Admin) {
+/// Whether `image` is in the repository kept for what `project` builds. No
+/// registry serves `localhost/`, so nothing of the cluster (its pause and
+/// helper images, which no object names) and nobody's later manifest means
+/// another image by such a name.
+fn is_of_project(image: &str, project: &str) -> bool {
+    repository(image).is_some_and(|r| {
+        r.strip_prefix("localhost/")
+            .and_then(|r| r.split('/').next())
+            .is_some_and(|p| p == project)
+    })
+}
+
+/// The images the pod spec `spec` names.
+fn named(spec: &Value) -> impl Iterator<Item = &str> {
+    let list = |k: &str| spec.get(k).and_then(Value::as_array).into_iter().flatten();
+    ["initContainers", "containers", "ephemeralContainers"]
+        .into_iter()
+        .flat_map(list)
+        .filter_map(|c| c.get("image"))
+        .chain(list("volumes").filter_map(|v| v.pointer("/image/reference")))
+        .filter_map(Value::as_str)
+}
+
+/// A tenant's build becomes the tag's image for every pod of the node. So
+/// the tag has to be one of the project's own, nothing outside the tenant's
+/// namespaces may use it, and what reaches out of its namespace only where
+/// the tenant may run a command in such a pod.
+fn require_own_tag(
+    env: &KubeEnv,
+    api: &Api<'_>,
+    p: &KubeImageLoadParams,
+    built: &[ImageRef],
+) -> Result<(), HelperError> {
+    let KubeRole::Tenant(t) = &p.role else {
         return Ok(());
-    }
-    let mut used = BTreeSet::new();
-    let lists = [
-        (ApiPath::Pods, "/spec"),
-        (ApiPath::CronJobs, "/spec/jobTemplate/spec/template/spec"),
-    ]
-    .into_iter()
-    .chain(
-        WorkloadKind::ALL
-            .iter()
-            .map(|k| (ApiPath::Workloads(*k), "/spec/template/spec")),
-    );
-    for (path, spec) in lists {
-        let v = api.get(&path)?;
-        let (rows, truncated) = parse::items(&v);
-        if truncated {
-            return Err(HelperError::internal(
-                "the cluster holds more objects than one answer lists",
-            ));
-        }
-        for row in rows {
-            let namespace = row.pointer("/metadata/namespace").and_then(Value::as_str);
-            if namespace.is_some_and(|n| in_scope(role, n)) {
-                continue;
-            }
-            for list in ["initContainers", "containers"] {
-                let list = row
-                    .pointer(&format!("{spec}/{list}"))
-                    .and_then(Value::as_array);
-                let images = list
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c["image"].as_str());
-                used.extend(images.map(full_name));
-            }
-        }
-    }
-    match built.iter().find(|i| used.contains(&full_name(i.as_str()))) {
-        None => Ok(()),
-        Some(i) => Err(denied(
-            "kube:image_shared",
+    };
+    if let Some(i) = built
+        .iter()
+        .find(|i| !is_of_project(i.as_str(), p.project.as_str()))
+    {
+        return Err(denied(
+            "kube:image_name",
             i.as_str(),
             format!(
-                "{:?} is the image of something outside this caller's namespaces too",
-                i.as_str()
+                "{:?} is not in localhost/{}/, the images this caller may give to k3s",
+                i.as_str(),
+                p.project
             ),
-        )),
+        ));
     }
+    let tags: BTreeSet<String> = built.iter().filter_map(|i| full_name(i.as_str())).collect();
+    let specs = pod_specs(api)?;
+    let mounted = judge::Mounted::of(specs.iter().map(|(_, s)| s), &RealHostFs);
+    let roots = crate::ops::compose::host_roots(&env.rt);
+    let bound = bound(api);
+    for (o, spec) in &specs {
+        let Some(tag) = named(spec).filter_map(full_name).find(|i| tags.contains(i)) else {
+            continue;
+        };
+        if !in_scope(&p.role, &o.namespace) {
+            return Err(denied(
+                "kube:image_shared",
+                &tag,
+                format!("{tag:?} is the image of something outside this caller's namespaces too"),
+            ));
+        }
+        let m = Some(&mounted);
+        if !t.exec_privileged
+            && judge::reaches_out(spec, &o.namespace, &bound, &RealHostFs, &roots, m)
+        {
+            return Err(denied(
+                "kube:image_privileged",
+                &tag,
+                format!(
+                    "{o} runs {tag:?} and reaches the host or has an identity in the cluster, \
+                     and the grant has no exec_privileged"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn load(
@@ -272,14 +304,16 @@ fn load(
         namespace: p.namespace.to_string(),
         name: p.name.to_string(),
     };
+    // The tags are judged and moved under the one lock.
+    let name = LockName::parse(LOCK_NAME).map_err(|e| HelperError::internal(e.to_string()))?;
+    let keys = KeySet::new().with(LockTarget::project(&name), LockMode::Ex);
+    let _lock = env.rt.locker.scope(ctx, &keys)?;
     let api = env.open(&env.read)?;
     let (mut built, mut left) = (Vec::new(), Vec::new());
     for image in images(&api, &o, &p.uid)? {
-        let by = crate::docker::image_project(&env.rt.programs, &image)?;
-        if by.as_deref() == Some(p.project.as_str()) {
-            built.push(image);
-        } else {
-            left.push(image);
+        match crate::docker::built_image(&env.rt.programs, &image)? {
+            Some(b) if b.project.as_deref() == Some(p.project.as_str()) => built.push((image, b)),
+            _ => left.push(image),
         }
     }
     if built.is_empty() {
@@ -293,14 +327,12 @@ fn load(
         )
         .with("target", p.project.as_str()));
     }
-    require_own_tag(&api, &p.role, &built)?;
-    let name = LockName::parse(LOCK_NAME).map_err(|e| HelperError::internal(e.to_string()))?;
-    let keys = KeySet::new().with(LockTarget::project(&name), LockMode::Ex);
-    let _lock = env.rt.locker.scope(ctx, &keys)?;
+    let tags: Vec<ImageRef> = built.iter().map(|(i, _)| i.clone()).collect();
+    require_own_tag(env, &api, p, &tags)?;
     let dir = env.records.scratch()?;
     let images = built
         .into_iter()
-        .map(|image| {
+        .map(|(image, was)| {
             around(env, image, |i| {
                 let docker = crate::docker::docker(&env.rt.programs)?;
                 let save = crate::docker::cmd(docker)
@@ -309,6 +341,15 @@ fn load(
                     .and_then(|c| c.end_of_options().arg(i))
                     .map_err(argv_err)?;
                 let moved = moving(&save).and_then(|c| Ok(c.success()?)).and_then(|_| {
+                    // Docker has no lock of ours: another build may have
+                    // taken the tag since it was judged.
+                    if crate::docker::built_image(&env.rt.programs, i)?.as_ref() != Some(&was) {
+                        return Err(HelperError::new(
+                            ErrorKind::Conflict,
+                            format!("docker has another image as {:?} by now", i.as_str()),
+                        )
+                        .with("reason", "changed"));
+                    }
                     let c = k3s(env, &["ctr", "--namespace", "k8s.io", "images", "import"])?
                         .fd_child(dir.as_fd(), &Archive)
                         .map_err(argv_err)?;
@@ -326,18 +367,46 @@ fn load(
 
 #[cfg(test)]
 mod tests {
-    use super::full_name;
+    use super::*;
 
     #[test]
-    fn a_short_name_is_the_hubs() {
+    fn a_tag_has_one_name() {
         for (image, want) in [
-            ("web", "docker.io/library/web:latest"),
-            ("me/web:2", "docker.io/me/web:2"),
-            ("registry:5000/web", "registry:5000/web:latest"),
-            ("localhost/web:latest", "localhost/web:latest"),
-            ("docker.io/library/web", "docker.io/library/web:latest"),
+            ("web", Some("docker.io/library/web:latest")),
+            ("docker.io/web", Some("docker.io/library/web:latest")),
+            ("index.docker.io/web:2", Some("docker.io/library/web:2")),
+            ("me/web:2", Some("docker.io/me/web:2")),
+            ("registry:5000/web", Some("registry:5000/web:latest")),
+            ("localhost/web/a:V1", Some("localhost/web/a:V1")),
+            ("web:2@sha256:ab", Some("docker.io/library/web:2")),
+            ("web@sha256:ab", None),
         ] {
-            assert_eq!(full_name(image), want);
+            assert_eq!(full_name(image).as_deref(), want, "{image}");
         }
+    }
+
+    #[test]
+    fn a_projects_repository_is_its_own() {
+        for (image, want) in [
+            ("localhost/web/app:latest", true),
+            ("localhost/web", true),
+            ("localhost/web2/app", false),
+            ("localhost/other/web", false),
+            ("localhost:5000/web/app", false),
+            ("web/app", false),
+            ("docker.io/localhost/web", false),
+            ("rancher/mirrored-pause:3.6", false),
+        ] {
+            assert_eq!(is_of_project(image, "web"), want, "{image}");
+        }
+    }
+
+    #[test]
+    fn every_image_of_a_pod_is_named() {
+        let spec = serde_json::json!({
+            "initContainers": [{"image": "a"}], "containers": [{"image": "b"}, {}],
+            "ephemeralContainers": [{"image": "c"}],
+            "volumes": [{"name": "v", "image": {"reference": "d"}}, {"name": "w"}]});
+        assert_eq!(named(&spec).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
     }
 }

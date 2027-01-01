@@ -5481,8 +5481,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   project in `server.yaml` `trusted_projects` (§Configuration); a spec
   cannot set it.
   `exec_privileged: true` on a rule listing `docker.exec`, `docker.copy_in`,
-  `compose.oneshot` or `compose.job` lets those ops reach a privileged
-  container (default `false`); on any other rule it is
+  `compose.oneshot`, `compose.job`, `kube.exec`, `kube.copy_in`, `kube.job` or `kube.build`
+  lets those ops reach a privileged container or pod (default `false`); on any other rule it is
   `exec_privileged_unused`. Each of these
   is omitted from the stored spec when unset, so a spec written without them
   is stored, and hashed, without them. The server resolves the
@@ -8906,8 +8906,24 @@ workload the project did not build) and `build` (`exit_code`, the end of
 `stdout` and `stderr`); a build that failed is `ok: false`, `build_failed`.
 No registry has such an image, so the workload needs `imagePullPolicy`
 `IfNotPresent` or `Never`. A node without docker cannot build
-(`unavailable`). A tenant needs `compose.rebuild` on the project as well, and is
-`denied` (`kube:image_shared`) a tag that something outside its namespaces uses.
+(`unavailable`).
+
+The gates of a `homelab_compose` `rebuild` come first, since the helper records the
+render it builds as the project's baseline: the compose standards (`standards`), and for an
+**admin** the content approval, whose result is in `baseline` and `history`. An admin may
+build any tag.
+
+A **tenant** needs `compose.rebuild` on the project as well, and what it builds becomes the
+tag's image for every pod of the node, so it is `denied`:
+
+- a tag outside `localhost/<project>/` (`kube:image_name`). No registry serves that name, so
+  neither k3s's own images nor a manifest applied later means another image by it;
+- a tag that something outside its namespaces uses (`kube:image_shared`);
+- a tag that a pod, workload or CronJob that reaches out of its namespace runs
+  (`kube:image_privileged`), unless the `kube.build` rule has `exec_privileged`.
+
+When docker has another image under the tag once it is saved, the load is `conflict`
+(`changed`) and k3s keeps what it had.
 
 Pull and build, and `homelab_check` with `<namespace>/<name>` as `service`, act on the
 images of the node that is asked, not on those of other machines of its

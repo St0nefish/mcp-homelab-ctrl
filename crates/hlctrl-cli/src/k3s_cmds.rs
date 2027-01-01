@@ -729,6 +729,22 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
                 "",
                 crate::CLI_CALLER,
             );
+            // As `hlctrl compose rebuild`: the findings warn, and the record
+            // the build leaves is copied to the history.
+            let standards =
+                hlctrl_core::standards::StandardsConfig::load(&env.cfg.server_config_path())
+                    .map_err(|e| HlError::InvalidInput {
+                        message: format!("the compose standards of server.yaml: {e}"),
+                    })?;
+            if standards.as_ref().is_some_and(|c| c.enabled) {
+                let said = crate::compose_ops::standards_of(
+                    env.runner.as_ref(),
+                    standards.as_ref(),
+                    &project,
+                    entry.lan_ip,
+                );
+                crate::warn_standards(&project.key, &said.await);
+            }
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             let show = async {
                 while let Some(e) = rx.recv().await {
@@ -741,6 +757,7 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             let run = hlctrl_compose::k3s::build(env.runner.as_ref(), &c, &w, &project, opts, tx);
             let (built, ()) = tokio::join!(run, show);
             let built = built?;
+            let reason = record.reason.clone();
             let changelog = match &built.loaded {
                 Some(done) => {
                     let subject = write::images_subject(&w, done);
@@ -748,7 +765,22 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
                 }
                 None => json!({"logged": false, "reason": "not_run"}),
             };
-            Ok(hlctrl_compose::k3s::build_body(&w, &built, changelog))
+            let mut body = hlctrl_compose::k3s::build_body(&w, &built, changelog);
+            if built.build.success
+                && let Ok(name) = hlctrl_priv::proto::types::ProjectName::parse(&service)
+            {
+                body["history"] = crate::baseline_history::history_of(
+                    env.cfg,
+                    env.runner.as_ref(),
+                    &w.node,
+                    &entry.ssh_host,
+                    &name,
+                    "hlctrl k3s build",
+                    reason.as_deref(),
+                )
+                .await;
+            }
+            Ok(body)
         }
         K3sCmd::CopyIn {
             pod,

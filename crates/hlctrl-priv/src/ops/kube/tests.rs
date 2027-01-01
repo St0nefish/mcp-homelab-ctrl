@@ -87,12 +87,13 @@ case "$7" in
 esac
 "#;
 
-/// docker, whose images the project `docker-project` names built.
+/// docker, whose images `docker-project` gives the id and project of.
 const DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-*inspect*" web"*) cat '@T@/docker-project' ;;
+*inspect*web*) cat '@T@/docker-project' ;;
 *inspect*) echo 'Error response from daemon: No such image: x' >&2; exit 1 ;;
-"image save --output "*) printf built > "$4" ;;
+"image save --output "*) printf built > "$4"
+    [ ! -e '@T@/swapped' ] || echo 'sha256:x web' > '@T@/docker-project' ;;
 esac
 "#;
 
@@ -1043,6 +1044,7 @@ fn a_tenant_has_no_command_in_a_pod_that_writes_above_a_mount() {
 #[test]
 fn a_file_is_copied_into_a_pod_and_read_back() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     std::fs::create_dir_all(fx.root.join("ctr/etc")).unwrap();
     let put_pod = |spec: Value| {
         let mut v = pod();
@@ -1115,7 +1117,8 @@ fn a_workloads_images_are_pulled_and_loaded() {
     let mut spec = plain("web:latest");
     spec["initContainers"] = json!([{"name": "setup", "image": "web:latest"}]);
     fx.put("deployment.json", &deployment(spec).to_string());
-    fx.put("docker-project", "web\n");
+    fx.put("docker-project", "sha256:w web\n");
+    fx.put("deployments.json", r#"{"items":[]}"#);
     let at = |role: &Value, more: Value| {
         let mut p = json!({"role": role, "namespace": "arm", "kind": "Deployment",
                            "name": "arm", "uid": "d1"});
@@ -1142,21 +1145,43 @@ fn a_workloads_images_are_pulled_and_loaded() {
         let more = json!({"project": project, "project_role": as_});
         fx.call("kube.image_load", at(role, more)).1
     };
-    let used = |namespace: &str| {
+    let used = |namespace: &str, mut spec: Value, more: Value| {
+        spec.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
         fx.put(
             "deployments.json",
-            &json!({"items": [{"metadata": {"namespace": namespace, "name": "x"},
-                "spec": {"template": {"spec": plain("docker.io/library/web")}}}]})
+            &json!({"items": [{"kind": "Deployment", "metadata": {"namespace": namespace,
+                "name": "x"}, "spec": {"template": {"spec": spec}}}]})
             .to_string(),
         );
     };
-    used("other");
+    let rule = |r: &Value| r["error"]["data"]["rule"].clone();
+    // A name that somebody else may mean, now or later, is the owner's to load.
     let r = load(&tenant(), "web", &mine);
-    assert_eq!(r["error"]["data"]["rule"], "kube:image_shared", "{r}");
-    used("arm");
-    let r = load(&tenant(), "web", &mine);
-    assert_eq!(r["result"]["images"][0]["before"], "pulled", "{r}");
+    assert_eq!(rule(&r), "kube:image_name", "{r}");
+    let r = load(&json!(ADMIN), "web", &json!(ADMIN));
     assert_eq!(r["result"]["images"][0]["id"], "built", "{r}");
+
+    let own = || plain("localhost/web/app");
+    fx.put("deployment.json", &deployment(own()).to_string());
+    used("other", own(), json!({}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(rule(&r), "kube:image_shared", "{r}");
+    used("arm", own(), json!({"hostPID": true}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(rule(&r), "kube:image_privileged", "{r}");
+    let may = json!({"tenant": {"namespaces": ["arm"], "exec_privileged": true}});
+    let r = load(&may, "web", &mine);
+    assert!(r.get("result").is_some(), "{r}");
+    used("arm", own(), json!({}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["result"]["images"][0]["id"], "built", "{r}");
+    assert!(!fx.root.join("state/kube/image.tar").exists());
+    // Another build took the tag while it was saved.
+    fx.put("swapped", "");
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["error"]["data"]["reason"], "changed", "{r}");
     assert!(!fx.root.join("state/kube/image.tar").exists());
     let r = load(&json!(ADMIN), "other", &json!(ADMIN));
     assert_eq!(r["error"]["data"]["kind"], "not_found", "{r}");
