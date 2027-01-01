@@ -391,7 +391,7 @@ pub fn logs_cmd<'a>(
 
 /// The bounds of a `docker.logs` read: killed after [`limits::LOGS_TIMEOUT_SECS`]
 /// or [`limits::LOGS_OUTPUT_MAX`] bytes of output.
-fn logs_options() -> RunOptions {
+pub(super) fn logs_options() -> RunOptions {
     RunOptions {
         timeout: Some(std::time::Duration::from_secs(limits::LOGS_TIMEOUT_SECS)),
         output_max: Some(limits::LOGS_OUTPUT_MAX),
@@ -401,7 +401,7 @@ fn logs_options() -> RunOptions {
 
 /// A read that hit a bound is still a result: what was streamed stands, and
 /// the flags say why it stops short. Any other failure stays the error it was.
-fn logs_result(
+pub(super) fn logs_result(
     c: &Cmd<'_>,
     run: Result<ChildStatus, ExecError>,
 ) -> Result<LogsResult, HelperError> {

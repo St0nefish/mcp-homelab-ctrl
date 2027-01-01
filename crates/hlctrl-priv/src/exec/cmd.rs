@@ -138,6 +138,7 @@ pub fn base_env(program: Program, platform: Platform) -> Vec<(&'static str, &'st
         | Program::Sanoid
         | Program::SshKeygen
         | Program::NvidiaSmi
+        | Program::K3s
         | Program::StagedHelper => {}
     }
     env

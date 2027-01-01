@@ -750,7 +750,7 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
 }
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NonUtf8 {
+pub(super) enum NonUtf8 {
     /// Left out: the project directory is only searched for the name
     /// `secrets` in some case, which a non-UTF-8 name can never equal.
     Skip,
@@ -762,7 +762,7 @@ enum NonUtf8 {
 /// The UTF-8 entry names of the directory `rel` (`what` names it in an
 /// error), at most [`SECRET_SCAN_MAX`]. More entries is an error; so is a
 /// non-UTF-8 name unless `non_utf8` is [`NonUtf8::Skip`].
-fn read_dir_names(
+pub(super) fn read_dir_names(
     root: &RootFd,
     rel: &RelPath,
     target: &str,

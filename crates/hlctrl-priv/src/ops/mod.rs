@@ -1,6 +1,6 @@
 //! The op handlers of §11.2 (`meta.policy_get`, `policy.sync`), §11.4 (`path.*`, `dir.*`,
 //! `file.*`), §11.5 (`secret.*`), §11.6 (`zfs.*`), §11.7 (`btrfs.*`), §11.8
-//! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`) and §11.10 (`compose.*`).
+//! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`), §11.10 (`compose.*`) and §11.15 (`kube.*`).
 //!
 //! Every handler follows one shape: decode typed params (the dispatcher's
 //! job), look the root up, check the policy and the floor on the real path
@@ -16,6 +16,7 @@ pub mod docker;
 pub mod file;
 pub mod host;
 pub mod integrity;
+pub mod kube;
 pub mod meta;
 pub mod path;
 pub mod policy;
@@ -129,6 +130,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     host::register(d, rt);
     storage::register(d, rt);
     system::register(d, rt);
+    kube::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------
