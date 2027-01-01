@@ -7,9 +7,13 @@
 
 use std::sync::Arc;
 
+use rustix::fs::{AtFlags, OFlags};
+use serde_json::json;
+
 use super::{KubeEnv, TENANT_SCOPE, apply, in_scope, secrets::checked};
 use crate::fsops::attrs::{default_mode_for, new_object_attrs};
 use crate::fsops::create::create_dir;
+use crate::fsops::dir::remove_empty_dir;
 use crate::fsops::resolve::locate;
 use crate::guard::Operation;
 use crate::kube::render;
@@ -21,6 +25,7 @@ use crate::proto::kube_write::{
 };
 use crate::proto::types::Expect;
 use crate::server::{CallContext, Dispatcher};
+use crate::yaml;
 
 pub(super) fn register(d: &mut Dispatcher, env: &Arc<KubeEnv>) {
     let e = env.clone();
@@ -58,7 +63,9 @@ fn create(
     }
 
     let dir = format!("{}/{}", env.manifests()?, p.app.as_str());
-    let kustomization = format!("namespace: {ns}\nresources:\n  - app.yaml\n");
+    // Through the writer, which quotes a name such as `123` or `no`.
+    let kustomization = yaml::to_string(&json!({"namespace": ns, "resources": ["app.yaml"]}))
+        .map_err(|e| HelperError::internal(format!("the kustomization: {e}")))?;
     let files = [
         ("app.yaml", p.manifests.as_str()),
         // Last: without it the directory is no application yet.
@@ -88,6 +95,21 @@ fn create(
     )
     .map_err(|e| helper_error(e, &dir))?;
     create_dir(&made, attrs).map_err(|e| helper_error(e, &dir))?;
+    if let Err(e) = fill(env, &dir, &files) {
+        // What is left would be there already for the next try. The lock is
+        // held, so it holds this call's files alone; anything else keeps it.
+        if let Ok(fd) = made.open(OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW, "it") {
+            for (name, _) in files {
+                let _ = rustix::fs::unlinkat(&fd, name, AtFlags::empty());
+            }
+        }
+        let _ = remove_empty_dir(&made.parent, &made.name);
+        return Err(e);
+    }
+    Ok(KubeCreated { dir, kustomization })
+}
+
+fn fill(env: &KubeEnv, dir: &str, files: &[(&str, &str)]) -> Result<(), HelperError> {
     for (name, text) in files {
         let path = format!("{dir}/{name}");
         let at = checked(env, &path, Operation::Mutate)?;
@@ -103,5 +125,5 @@ fn create(
             Disclose::Never,
         )?;
     }
-    Ok(KubeCreated { dir, kustomization })
+    Ok(())
 }

@@ -168,7 +168,8 @@ impl Fx {
         let policy = parse_policy(&format!(
             "version: 1\npeer_uid: {uid}\nroots:\n  apps:\n    path: \"{r}/apps\"\n    \
              projects: true\n  k3s:\n    path: \"{r}/manifests\"\nfs:\n  allow_paths: \
-             [\"{r}/manifests/**\"]\n{section}"
+             [\"{r}/manifests/**\"]\n  block_paths: \
+             [\"{r}/manifests/halfway/kustomization.yaml\"]\n{section}"
         ))
         .unwrap();
         let roots = match Roots::open(&policy) {
@@ -1262,13 +1263,30 @@ fn an_application_is_made_once() {
     assert_eq!(read("app.yaml"), made);
     assert_eq!(
         read("kustomization.yaml"),
-        "namespace: arm\nresources:\n  - app.yaml\n"
+        "namespace: arm\nresources:\n- app.yaml\n"
     );
     // A tenant is not told whose the one that is there is.
     let r = create("blog", "arm", &tenant());
     assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
     let r = create("blog", "arm", &json!(ADMIN));
     assert_eq!(r["error"]["data"]["reason"], "exists", "{r}");
+
+    // A name that YAML reads as something else stays a name.
+    for ns in ["123", "null", "no", "1e3", "0x1f"] {
+        let r = create(&format!("app-{ns}"), ns, &json!(ADMIN));
+        let text = r["result"]["kustomization"].as_str().unwrap();
+        assert_eq!(
+            crate::kube::render::namespace(text).as_deref(),
+            Some(ns),
+            "{text}"
+        );
+        assert!(text.contains(&format!("namespace: \"{ns}\"")), "{text}");
+    }
+
+    // One that could not be finished is not in the way of the next try.
+    let r = create("halfway", "arm", &json!(ADMIN));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert!(!fx.root.join("manifests/halfway").exists());
 
     for bad in ["", "a: [", "# nothing"] {
         let p = json!({"app": "x", "namespace": "arm", "manifests": bad});

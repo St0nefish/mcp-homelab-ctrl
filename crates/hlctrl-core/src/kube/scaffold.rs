@@ -133,11 +133,16 @@ impl AppSpec {
             }
         }
 
+        // An image that is built here comes from no registry.
+        let pull = match self.image.starts_with("localhost/") {
+            true => "IfNotPresent",
+            false => "Always",
+        };
         let (name, labels) = (&self.app, json!({"app": self.app}));
         let mut container = json!({
             "name": name,
             "image": self.image,
-            "imagePullPolicy": "Always",
+            "imagePullPolicy": pull,
             "securityContext": {"allowPrivilegeEscalation": false},
         });
         if !self.argv.is_empty() {
@@ -378,6 +383,37 @@ mod tests {
         );
         assert_eq!(docs[1]["metadata"]["name"], "web-data-2");
         assert_eq!(docs[2]["spec"]["strategy"]["type"], "Recreate");
+    }
+
+    #[test]
+    fn an_image_of_ours_is_not_pulled() {
+        for (image, policy) in [
+            ("localhost/web/app", "IfNotPresent"),
+            ("localhost:5000/web", "Always"),
+            ("web", "Always"),
+        ] {
+            let s = AppSpec {
+                image: image.into(),
+                ..spec()
+            };
+            let text = s.manifests().unwrap();
+            assert!(
+                text.contains(&format!("imagePullPolicy: {policy}\n")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_stays_a_name() {
+        for app in ["no", "null", "y", "on", "true"] {
+            let s = AppSpec {
+                app: app.into(),
+                ..spec()
+            };
+            let text = s.manifests().unwrap();
+            assert!(!text.contains(&format!(": {app}\n")), "{text}");
+        }
     }
 
     #[test]

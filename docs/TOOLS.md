@@ -8826,6 +8826,9 @@ Nothing is applied. Returns `{ "node", "app", "namespace", "dir", "files", "next
 - A tenant needs the op on its `namespace` rule, and no `path` rule; to edit the files
   afterwards it needs one.
 - `env` is written as it is: a secret goes through the secret tools.
+- `imagePullPolicy` is `Always`, and `IfNotPresent` for an image in `localhost/`, the name of one
+  that `homelab_k3s_build` makes. For an image built under another name, edit it.
+- When a write fails, what the call made is removed.
 
 **`homelab_k3s_diff`** (`kube.diff`, mode `never`): `app`, `prune?`. Returns
 `{ "node", "app", "digest", "changes": [{ "kind", "namespace", "name",
