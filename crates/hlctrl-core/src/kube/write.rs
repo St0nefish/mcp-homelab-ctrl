@@ -44,6 +44,7 @@ use crate::node_ops::{
 };
 use crate::priv_client::StreamBuffers;
 use crate::ssh::SshRunner;
+use crate::standards::StandardsReport;
 
 /// What every operation here needs.
 #[derive(Clone, Copy)]
@@ -776,8 +777,20 @@ impl Recorder<'_> {
 // ---------------------------------------------------------------------------
 
 /// A plan as `homelab_k3s_diff` returns it.
-pub fn plan_body(node: &str, app: &KubeApp, plan: &KubePlan) -> Value {
+pub fn plan_body(
+    node: &str,
+    app: &KubeApp,
+    plan: &KubePlan,
+    standards: Option<&StandardsReport>,
+) -> Value {
     let mut v = json!(plan);
+    // What the check read is not for the caller; what it found is.
+    if let Some(m) = v.as_object_mut() {
+        m.remove("standards");
+    }
+    if let Some(r) = standards {
+        v["standards"] = r.to_value();
+    }
     v["node"] = json!(node);
     v["app"] = json!(app);
     v

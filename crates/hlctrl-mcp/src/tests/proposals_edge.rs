@@ -50,6 +50,7 @@ fn propose_spec() -> Value {
         "kube.exec",
         "kube.copy_in",
         "kube.pull",
+        "kube.create",
         "kube.build",
         "kube.job",
         "kube.job_remove",
@@ -327,6 +328,10 @@ async fn a_capture_of_every_proposable_tool_never_runs_it() {
         (
             "homelab_k3s_exec",
             json!({"pod": "media/web", "argv": ["true"], "reason": reason}),
+        ),
+        (
+            "homelab_k3s_create",
+            json!({"app": "blog", "namespace": "media", "image": "blog", "reason": reason}),
         ),
         (
             "homelab_k3s_pull",

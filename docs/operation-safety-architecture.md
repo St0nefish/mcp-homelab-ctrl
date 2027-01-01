@@ -474,6 +474,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_k3s_scale` | `kube.list` (resolution), `kube.scale`, `kube.list` | recoverable by hand; approval for a start beside a running compose project and when a StatefulSet's claims would be deleted |
 | `homelab_k3s_remove` | `kube.remove` as a dry run, then with its digest | irreversible; approval |
 | `homelab_k3s_exec` | `kube.list` (resolution), `kube.exec` | not undoable; output scrubbed |
+| `homelab_k3s_create` | `kube.create` | remove the directory; nothing is applied |
 | `homelab_k3s_copy_in` | `kube.list` (resolution), `kube.copy_in` | not undoable; gone with the pod unless on a volume |
 | `homelab_k3s_pull` | `kube.list` (resolution), `kube.pull` | the tag's old image stays until k3s collects it; nothing restarts |
 | `homelab_k3s_build` | `kube.list` (resolution), `compose.build`, `kube.image_load` | as a pull; the compose project is not started |
@@ -2317,6 +2318,12 @@ No node policy key exists for them, and the helper's floor and bind policy
 are unchanged. An exception (`standards.exceptions`) reports a finding
 `excepted` with its reason. `homelab_compose_standards` / `hlctrl compose
 standards` read the findings of existing projects and refuse no one.
+
+A k3s application's manifests are judged by the rules that say something of a pod
+(`hlctrl_core::standards::manifests`), on what `kube.diff` reports of the rendered
+containers and of the lines that name an image or an added capability. The roles and
+the exceptions are the same: `homelab_k3s_apply` refuses a tenant an error finding
+before anything is applied, and `homelab_k3s_diff` shows them.
 
 ---
 

@@ -14,10 +14,10 @@ use hlctrl_priv::proto::kube_ops::{
     KubeList, KubeListResult, PodContainer, PodRow, WorkloadRef, WorkloadRow,
 };
 use hlctrl_priv::proto::kube_write::{
-    KubeApplied, KubeApply, KubeCopyIn, KubeDiff, KubeExec, KubeImage, KubeImageLoad,
-    KubeImageState, KubeImagesResult, KubeJob, KubeJobList, KubeJobListResult, KubeJobRemove,
-    KubeJobStart, KubePlan, KubePull, KubeRemove, KubeRemoved, KubeRole, KubeScale, KubeScaled,
-    ObjectRef,
+    KubeApplied, KubeApply, KubeCopyIn, KubeCreate, KubeCreated, KubeDiff, KubeExec, KubeImage,
+    KubeImageLoad, KubeImageState, KubeImagesResult, KubeJob, KubeJobList, KubeJobListResult,
+    KubeJobRemove, KubeJobStart, KubePlan, KubePull, KubeRemove, KubeRemoved, KubeRole, KubeScale,
+    KubeScaled, KubeSources, ObjectRef, RenderedContainer,
 };
 use hlctrl_priv::proto::method::Method;
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
@@ -54,6 +54,7 @@ pub(super) fn plan() -> KubePlan {
         claims: vec![],
         namespaces: vec!["media".into()],
         workloads: vec![object("Deployment", "media")],
+        standards: None,
     }
 }
 
@@ -211,6 +212,13 @@ pub(super) fn cluster(h: &FakeHelper, plan: KubePlan, privileged: bool) -> Roles
         });
     }
     on!(KubePull, |p| pulled());
+    on!(KubeCreate, |p| {
+        assert!(p.manifests.contains("image: blog\n"), "{}", p.manifests);
+        KubeCreated {
+            dir: format!("/srv/k3s/{}", p.app.as_str()),
+            kustomization: format!("namespace: {}\n", p.namespace.as_str()),
+        }
+    });
     on!(KubeImageLoad, |p| {
         assert_eq!(p.project.as_str(), "web");
         pulled()
@@ -263,6 +271,7 @@ const WRITES: &[&str] = &[
     "kube.exec",
     "kube.copy_in",
     "kube.pull",
+    "kube.create",
     "kube.build",
     "kube.job",
     "kube.job_read",
@@ -388,6 +397,80 @@ async fn other_rules_and_denied_namespaces_reach_nothing() {
         assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
     }
     assert!(h.methods().is_empty(), "{:?}", h.methods());
+}
+
+/// A new application is written in a namespace of the caller's, and nothing
+/// is applied.
+#[tokio::test]
+async fn an_application_is_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (server, h, roles) = lab(tmp.path(), plan(), false);
+    let make = |ns: &str| json!({"app": "blog", "namespace": ns, "image": "blog", "reason": "new"});
+    for who in [owner(), of_namespace("media")] {
+        let tool = server.homelab_k3s_create(args(make("media")));
+        let Json(out) = principal::scope(who, tool).await;
+        assert_eq!(out.0["dir"], "/srv/k3s/blog", "{}", out.0);
+        assert_eq!(out.0["files"]["kustomization.yaml"], "namespace: media\n");
+        assert_eq!(out.0["next"][1]["tool"], "homelab_k3s_apply");
+    }
+    assert!(matches!(
+        sent(&roles, Method::KubeCreate)[..],
+        [KubeRole::Admin, KubeRole::Tenant(_)]
+    ));
+    let tool = server.homelab_k3s_create(args(make("other")));
+    let Json(out) = principal::scope(of_namespace("media"), tool).await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert_eq!(h.calls_of(Method::KubeCreate).len(), 2);
+    assert!(h.calls_of(Method::KubeApply).is_empty());
+}
+
+/// The manifest standards: shown by a diff, told the owner with the apply,
+/// and refused a tenant before anything is applied.
+#[tokio::test]
+async fn manifests_keep_the_standards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pinned = KubePlan {
+        standards: Some(KubeSources {
+            containers: vec![RenderedContainer {
+                workload: object("Deployment", "media"),
+                name: "web".into(),
+                image: "web:1".into(),
+                init: false,
+                probed: true,
+                privileged: false,
+                no_new_privileges: true,
+                cap_add: vec![],
+            }],
+            lines: vec![],
+        }),
+        ..plan()
+    };
+    let (mut server, h, _) = lab(tmp.path(), pinned, false);
+    let diff = || args(json!({"app": "web"}));
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_diff(diff())).await;
+    assert!(out.0.get("standards").is_none(), "off: {}", out.0);
+
+    server.policy = crate::policy::SharedPolicy::new(
+        crate::policy::PolicyConfig::from_yaml(
+            "standards: {enabled: true, traefik_project: traefik}",
+        )
+        .unwrap(),
+    );
+    for who in [owner(), of_namespace("media")] {
+        let Json(out) = principal::scope(who, server.homelab_k3s_diff(diff())).await;
+        let found = &out.0["standards"]["findings"][0]["rule"];
+        assert_eq!(found, "standards:image_pin", "{}", out.0);
+        assert!(out.0["standards"].get("containers").is_none());
+    }
+    let tenant = of_namespace("media");
+    let Json(out) = principal::scope(tenant, server.homelab_k3s_apply(args(apply()))).await;
+    assert_eq!(out.0["error"], "denied", "{}", out.0);
+    assert_eq!(out.0["data"]["rule"], "standards", "{}", out.0);
+    assert!(h.calls_of(Method::KubeApply).is_empty());
+    let Json(out) = principal::scope(owner(), server.homelab_k3s_apply(args(apply()))).await;
+    let found = &out.0["standards"]["findings"];
+    assert_eq!(found.as_array().map(Vec::len), Some(1), "{}", out.0);
+    assert_eq!(h.calls_of(Method::KubeApply).len(), 1);
 }
 
 /// A workload's images are checked, pulled, and built as a compose project

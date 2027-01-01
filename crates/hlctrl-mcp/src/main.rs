@@ -3234,6 +3234,61 @@ struct K3sExecParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct K3sStorage {
+    /// Where the container sees the volume, absolute.
+    path: String,
+    /// Its size: a whole number of Mi, Gi or Ti (`5Gi`).
+    size: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sCreateParams {
+    /// The application's name: its directory, and its objects' name (a-z, 0-9
+    /// and -).
+    app: String,
+    /// The namespace its objects go in. It must be there before an apply.
+    namespace: String,
+    /// The image. On `latest` unless `pin_reason` says why not; never a digest.
+    image: String,
+    /// Why the image is on another tag than `latest` (written beside it).
+    #[serde(default)]
+    pin_reason: Option<String>,
+    /// The port it listens on: makes a Service, and a readiness probe of it.
+    #[serde(default)]
+    port: Option<u16>,
+    /// The HTTP path the readiness probe asks, instead of only connecting.
+    #[serde(default)]
+    probe_path: Option<String>,
+    /// The DNS name an Ingress routes to the port.
+    #[serde(default)]
+    host: Option<String>,
+    /// Environment variables. Never a secret: those go through the
+    /// homelab_secret_* tools.
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    /// Volumes the cluster makes for it.
+    #[serde(default)]
+    storage: Vec<K3sStorage>,
+    /// The container's arguments, instead of the image's own.
+    #[serde(default)]
+    argv: Vec<String>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct K3sPullParams {
     /// The workload whose images to pull: `<namespace>/<name>`.
     workload: String,
@@ -7492,6 +7547,45 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_k3s_create",
+        description = "Make a new k3s application (op kube.create), as homelab_service_create does for a compose service: a directory of the node's manifests directory with `app.yaml` (a Deployment; with `port` a Service and a readiness probe, with `host` an Ingress, with `storage` PersistentVolumeClaims) and the kustomization that puts it in `namespace`, in the form the manifest standards ask for. The directory must be new. Nothing is applied: `files` shows what was written, `next` is homelab_k3s_diff and homelab_k3s_apply. Edit the files for anything else (homelab_file_edit); secrets go through homelab_secret_set with `app`. An Ingress is new reach: an admin is asked at the apply, a tenant refused."
+    )]
+    async fn homelab_k3s_create(
+        &self,
+        Parameters(p): Parameters<K3sCreateParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let storage = p.storage.into_iter();
+            let spec = hlctrl_core::kube::scaffold::AppSpec {
+                app: p.app,
+                namespace: p.namespace,
+                image: p.image,
+                pin_reason: p.pin_reason,
+                port: p.port,
+                probe_path: p.probe_path,
+                host: p.host,
+                env: p.env,
+                storage: storage
+                    .map(|s| hlctrl_core::kube::scaffold::Storage {
+                        path: s.path,
+                        size: s.size,
+                    })
+                    .collect(),
+                argv: p.argv,
+            };
+            self.k3s_create(&principal, &spec, call).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_k3s_pull",
         description = "Pull the images of a k3s workload on its node (op kube.pull), whatever its imagePullPolicy, as homelab_compose `pull` does for a project. Its pods keep running what they run: when an image changed, `next` holds the homelab_k3s_scale `restart` that runs it. The node's own registry login (k3s's registries.yaml) is used, not the pods' imagePullSecrets. Returns for each image the id before and after, and `changed`. homelab_check with the same name says whether a pull is worth it."
     )]
@@ -9685,7 +9779,7 @@ impl HomelabServer {
                        whole proposal. Steps may use homelab_compose, homelab_compose_remove, \
                        homelab_compose_run, homelab_job_start, homelab_job_remove, \
                        homelab_docker_exec, homelab_docker_copy_in, homelab_k3s_apply, \
-                       homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_pull, homelab_k3s_build, \
+                       homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_create, homelab_k3s_pull, homelab_k3s_build, \
                        homelab_k3s_job_start and homelab_k3s_job_remove. A dedupe_key (with \
                        source, the grant's label by default) that matches a pending proposal \
                        updates its rationale, evidence and priority instead (deduped; its \
@@ -35101,6 +35195,9 @@ nodes:
                     json!({"workload": "media/web", "action": "stop", "reason": "r"})
                 }
                 "homelab_k3s_exec" => json!({"pod": "media/web", "argv": ["id"], "reason": "r"}),
+                "homelab_k3s_create" => {
+                    json!({"app": "blog", "namespace": "media", "image": "blog", "reason": "r"})
+                }
                 "homelab_k3s_pull" => json!({"workload": "media/web", "reason": "r"}),
                 "homelab_k3s_build" => {
                     json!({"workload": "media/web", "service": "web", "reason": "r"})
@@ -35200,6 +35297,7 @@ nodes:
                 "homelab_k3s_scale" => server.homelab_k3s_scale(p(args)).await,
                 "homelab_k3s_remove" => server.homelab_k3s_remove(p(args)).await,
                 "homelab_k3s_exec" => server.homelab_k3s_exec(p(args)).await,
+                "homelab_k3s_create" => server.homelab_k3s_create(p(args)).await,
                 "homelab_k3s_pull" => server.homelab_k3s_pull(p(args)).await,
                 "homelab_k3s_build" => server.homelab_k3s_build(p(args)).await,
                 "homelab_k3s_copy_in" => server.homelab_k3s_copy_in(p(args)).await,

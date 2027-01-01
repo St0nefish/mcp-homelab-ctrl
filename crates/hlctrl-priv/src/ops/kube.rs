@@ -51,6 +51,7 @@ use crate::proto::types::{Kind, RelPath};
 use crate::server::{CallContext, Dispatcher};
 
 mod apply;
+mod create;
 mod images;
 mod run;
 mod secrets;
@@ -103,6 +104,7 @@ fn register_with(d: &mut Dispatcher, env: KubeEnv) {
     run::register(d, &env);
     images::register(d, &env);
     secrets::register(d, &env);
+    create::register(d, &env);
 }
 
 /// Whether `role` may see or touch the namespace.

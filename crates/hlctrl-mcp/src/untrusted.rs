@@ -385,6 +385,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_k3s_exec", &["/stdout", "/stderr"]),
     ("homelab_k3s_copy_in", &[]),
     ("homelab_k3s_pull", &[]),
+    ("homelab_k3s_create", &["/files"]),
     ("homelab_k3s_build", &["/build/stdout", "/build/stderr"]),
     ("homelab_k3s_job_start", &["/job/workload"]),
     ("homelab_k3s_job_status", &["/jobs"]),

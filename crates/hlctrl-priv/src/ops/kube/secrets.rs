@@ -101,7 +101,11 @@ fn open_app(env: &KubeEnv, role: &KubeRole, app: &KubeApp) -> Result<App, Helper
 
 /// `path` under the policy and the floor. The caller's scope was settled by
 /// [`open_app`], which a policy knows nothing of.
-fn checked<'a>(env: &'a KubeEnv, path: &str, op: Operation) -> Result<Checked<'a>, HelperError> {
+pub(super) fn checked<'a>(
+    env: &'a KubeEnv,
+    path: &str,
+    op: Operation,
+) -> Result<Checked<'a>, HelperError> {
     let path = FsAbsPath::parse(path).map_err(|e| HelperError::internal(e.to_string()))?;
     check_fs(&env.rt, &FsPathRef::Abs(path), op, &Caller::Admin)
 }

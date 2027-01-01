@@ -1174,6 +1174,71 @@ fn secret_call(fx: &Fx, method: &str, mut p: Value, tenant: Option<&str>) -> Val
     fx.call(method, p).1
 }
 
+/// A new directory with a kustomization of the namespace that was asked for,
+/// and only where nothing was.
+#[test]
+fn an_application_is_made_once() {
+    let Some(fx) = Fx::new(true) else { return };
+    let made = json!({"kind": "ConfigMap", "metadata": {"name": "c"}}).to_string();
+    let create = |app: &str, ns: &str, role: &Value| {
+        let p = json!({"app": app, "namespace": ns, "manifests": made});
+        fx.kube("kube.create", role, p)
+    };
+    let r = create("blog", "other", &tenant());
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    assert!(!fx.root.join("manifests/blog").exists());
+
+    let r = create("blog", "arm", &tenant());
+    assert!(
+        r["result"]["dir"].as_str().unwrap().ends_with("/blog"),
+        "{r}"
+    );
+    let read = |f: &str| std::fs::read_to_string(fx.root.join("manifests/blog").join(f)).unwrap();
+    assert_eq!(read("app.yaml"), made);
+    assert_eq!(
+        read("kustomization.yaml"),
+        "namespace: arm\nresources:\n  - app.yaml\n"
+    );
+    // A tenant is not told whose the one that is there is.
+    let r = create("blog", "arm", &tenant());
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    let r = create("blog", "arm", &json!(ADMIN));
+    assert_eq!(r["error"]["data"]["reason"], "exists", "{r}");
+
+    for bad in ["", "a: [", "# nothing"] {
+        let p = json!({"app": "x", "namespace": "arm", "manifests": bad});
+        let r = fx.kube("kube.create", &json!(ADMIN), p);
+        assert!(r["error"].is_object(), "{bad:?}: {r}");
+        assert!(!fx.root.join("manifests/x").exists());
+    }
+}
+
+/// What the standards look at: the containers as rendered, and the lines a
+/// comment may explain, none of them from `secrets/`.
+#[test]
+fn a_diff_says_what_the_standards_look_at() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.app(&[deployment(plain("arm:2"))], &[]);
+    fx.put(
+        "manifests/arm/more.yaml",
+        "# why hunter22\nimage: arm:2\nx: y\n- image: b # c\n",
+    );
+    fx.put("manifests/arm/secrets/x.yaml", "image: hidden\n");
+    let d = fx.kube("kube.diff", &json!(ADMIN), arm(json!({})));
+    let s = &d["result"]["standards"];
+    assert_eq!(s["containers"][0]["image"], "arm:2", "{d}");
+    let lines: Vec<&Value> = s["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["file"] == "more.yaml")
+        .collect();
+    assert_eq!(lines.len(), 2, "{d}");
+    assert_eq!(lines[0]["above"], "# why <redacted>", "{d}");
+    assert_eq!(lines[1]["line"], 4, "{d}");
+    assert!(!s.to_string().contains("hidden"), "{d}");
+}
+
 /// What the secret ops write is what kustomize reads, and no answer holds a
 /// value.
 #[test]

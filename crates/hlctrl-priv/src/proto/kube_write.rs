@@ -133,6 +133,12 @@ op!(
     KubePlan
 );
 op!(
+    /// `kube.create`: the directory of a new application. Nothing is applied.
+    KubeCreate,
+    KubeCreateParams,
+    KubeCreated
+);
+op!(
     /// `kube.secret_list`: what an application's `secrets/` directory holds, as
     /// metadata ([`SecretList`](super::fs_ops::SecretList)).
     KubeSecretList,
@@ -286,6 +292,31 @@ pub enum KubeSecretFrom {
     Project(SecretSlot),
 }
 
+/// The most bytes of manifests a [`KubeCreate`] takes.
+pub const KUBE_MANIFESTS_MAX: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubeCreateParams {
+    pub role: KubeRole,
+    /// The name of the directory, which must not be there.
+    pub app: KubeApp,
+    /// Where the kustomization puts every object.
+    pub namespace: Namespace,
+    /// The text of `app.yaml`.
+    pub manifests: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeCreated {
+    /// The application's directory.
+    pub dir: String,
+    /// The text of its `kustomization.yaml`.
+    pub kustomization: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -412,6 +443,54 @@ pub struct KubePlan {
     /// The workloads the apply touches, for what becomes of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<ObjectRef>,
+    /// What the homelab's standards look at. `kube.diff` alone says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standards: Option<KubeSources>,
+}
+
+/// What the standards check of an application reads: its rendered
+/// containers, and the lines of its files that a comment may explain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeSources {
+    pub containers: Vec<RenderedContainer>,
+    pub lines: Vec<SourceLine>,
+}
+
+/// A container of a workload as the manifests render it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct RenderedContainer {
+    pub workload: ObjectRef,
+    pub name: String,
+    pub image: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init: bool,
+    /// It has a readiness, liveness or startup probe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privileged: bool,
+    /// `allowPrivilegeEscalation: false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_new_privileges: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_add: Vec<String>,
+}
+
+/// A line of a manifest or a kustomization that names an image, a tag or an
+/// added capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SourceLine {
+    /// Relative to the application's directory.
+    pub file: String,
+    /// 1-based.
+    pub line: u32,
+    pub text: String,
+    /// The line above, when that is a comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

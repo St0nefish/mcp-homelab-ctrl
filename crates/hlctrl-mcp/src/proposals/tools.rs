@@ -226,7 +226,7 @@ pub struct ProposeStepParams {
     /// The tool to call: one of homelab_compose, homelab_compose_remove,
     /// homelab_compose_run, homelab_job_start, homelab_job_remove,
     /// homelab_docker_exec, homelab_docker_copy_in, homelab_k3s_apply,
-    /// homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_pull, homelab_k3s_build,
+    /// homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_pull, homelab_k3s_create, homelab_k3s_build,
     /// homelab_k3s_job_start, homelab_k3s_job_remove.
     pub tool: String,
     /// The tool's arguments, exactly as for a direct call (with its

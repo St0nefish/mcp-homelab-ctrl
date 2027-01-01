@@ -124,7 +124,7 @@ fn op_schema(m: Method) -> Value {
         kube_ops::KubeList, kube_ops::KubePod, kube_ops::KubeLogs, kube_ops::KubeStats,
         kube_write::KubeDiff, kube_write::KubeApply, kube_write::KubeRemove, kube_write::KubeScale,
         kube_write::KubeExec, kube_write::KubeCopyIn, kube_write::KubeImage, kube_write::KubePull, kube_write::KubeImageLoad, kube_write::KubeJobStart, kube_write::KubeJobList, kube_write::KubeJobRemove,
-        kube_write::KubeSecretList, kube_write::KubeSecretSet, kube_write::KubeSecretGenerate,
+        kube_write::KubeCreate, kube_write::KubeSecretList, kube_write::KubeSecretSet, kube_write::KubeSecretGenerate,
         kube_write::KubeSecretCopy, kube_write::KubeSecretDelete,
     }
 }

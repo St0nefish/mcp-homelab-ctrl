@@ -16,10 +16,12 @@ use hlctrl_core::kube::Scope;
 use hlctrl_core::kube::write::{
     Cluster, KubeApp, KubeJob, KubePlan, ObjectRef, Outcome, Recorder, Workload,
 };
-use hlctrl_core::kube::{KubeContainer, write};
+use hlctrl_core::kube::{KubeContainer, scaffold, write};
 use hlctrl_core::op_target::OpTarget;
+use hlctrl_core::standards::manifests;
 use hlctrl_priv::proto::kube_ops::Namespace;
 use hlctrl_priv::proto::kube_write::{ChangeAction, KubeTenant};
+use hlctrl_priv::proto::role::CallerKind;
 use serde_json::{Map, Value, json};
 
 use crate::approval::{ApprovalRequest, Reason, ToolMode, config::Ask, triggers};
@@ -278,7 +280,10 @@ impl HomelabServer {
         let (plan, _auth) = self
             .k3s_plan(principal, OP, cluster, &node, &name, prune)
             .await?;
-        Ok(write::plan_body(&node, &name, &plan))
+        let policy = self.policy.current();
+        let standards =
+            manifests::report(policy.standards(), &node, &name, plan.standards.as_ref());
+        Ok(write::plan_body(&node, &name, &plan, standards.as_ref()))
     }
 
     pub(crate) async fn k3s_apply(
@@ -300,6 +305,15 @@ impl HomelabServer {
         let (plan, _auth) = self
             .k3s_plan(principal, OP, cluster, &node, &name, prune)
             .await?;
+        let standards = {
+            let kind = match &scope {
+                Scope::Admin => CallerKind::Admin,
+                Scope::Tenant(_) => CallerKind::Tenant,
+            };
+            let policy = self.policy.current();
+            let sources = plan.standards.as_ref();
+            manifests::judge(policy.standards(), kind, &node, &name, sources)?
+        };
         let mut reasons = Vec::new();
         let items = triggers::evaluate(
             &plan.items,
@@ -344,7 +358,7 @@ impl HomelabServer {
                 cluster.apply(&node, &name, prune, plan.digest.clone()),
             )
             .await?;
-        let mut body = write::plan_body(&node, &name, &done.plan);
+        let mut body = write::plan_body(&node, &name, &done.plan, standards.as_ref());
         body["pruned"] = json!(done.pruned);
         if let Some(n) = compose_note {
             body["compose_note"] = json!(n);
@@ -586,6 +600,40 @@ impl HomelabServer {
         let scope = scope(principal, OP);
         let cluster = self.cluster(&inv, &scope);
         hlctrl_compose::k3s::check_workload(&cluster, &w, registry.as_ref()).await
+    }
+
+    pub(crate) async fn k3s_create(
+        &self,
+        principal: &Principal,
+        spec: &scaffold::AppSpec,
+        call: Call<'_>,
+    ) -> Result<Value, HlError> {
+        const OP: &str = "kube.create";
+        let name = write::app(&spec.app)?;
+        spec.manifests()?;
+        let named = json!({"type": "k3s_application", "app": name, "node": call.node});
+        let (inv, scope) = self.k3s_scope(principal, OP, named, call.node).await?;
+        self.enforce_policy(OP, None, call.reason)?;
+        let cluster = self.cluster(&inv, &scope);
+        let node = cluster.node(call.node)?;
+        let namespaces = [spec.namespace.clone()];
+        let _auth = self.authorize(principal, OP, self.of_app(&node, &name, &namespaces))?;
+        let target = json!({"node": node, "app": name, "namespace": spec.namespace,
+                            "manifests": spec.manifests()?});
+        self.approve_k3s(principal, "homelab_k3s_create", OP, target, Vec::new())
+            .await?;
+        let git = self.state_git();
+        let subject = scaffold::created_subject(&name);
+        let change = write::Change {
+            op: "create",
+            node: &node,
+            subject: &subject,
+        };
+        let (done, changelog) = self
+            .k3s_recorder(OP, &git, &call)
+            .run(change, cluster.create(&node, spec))
+            .await?;
+        scaffold::created_body(&node, spec, &done, changelog)
     }
 
     pub(crate) async fn k3s_pull(

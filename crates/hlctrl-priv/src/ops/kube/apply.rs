@@ -35,7 +35,8 @@ use crate::proto::frame::limits;
 use crate::proto::kube_ops::WorkloadKind;
 use crate::proto::kube_write::{
     ChangeAction, FieldChange, KubeApp, KubeApplied, KubeApply, KubeApplyParams, KubeDiff,
-    KubePlan, KubeRemove, KubeRemoveParams, KubeRemoved, KubeRole, ObjectChange, ObjectRef,
+    KubePlan, KubeRemove, KubeRemoveParams, KubeRemoved, KubeRole, KubeSources, ObjectChange,
+    ObjectRef, RenderedContainer,
 };
 use crate::proto::ops::LockMode;
 use crate::proto::stream::Sha256Hex;
@@ -80,6 +81,44 @@ struct Rendered {
     /// The objects of a managed kind, in the order they are applied.
     managed: Vec<(ObjectRef, Value)>,
     unmanaged: Vec<ObjectRef>,
+    standards: KubeSources,
+}
+
+/// The containers of `objects`, as the standards look at them.
+fn containers_of(objects: &[(ObjectRef, Value)]) -> Vec<RenderedContainer> {
+    let mut out = Vec::new();
+    for (o, v) in objects {
+        let Some(spec) = kinds::of(v)
+            .and_then(|k| k.pod_spec)
+            .and_then(|p| v.pointer(p))
+        else {
+            continue;
+        };
+        for (key, init) in [("initContainers", true), ("containers", false)] {
+            for c in spec[key].as_array().into_iter().flatten() {
+                let sec = &c["securityContext"];
+                let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                out.push(RenderedContainer {
+                    workload: o.clone(),
+                    name: text(&c["name"]),
+                    image: text(&c["image"]),
+                    init,
+                    probed: ["readinessProbe", "livenessProbe", "startupProbe"]
+                        .iter()
+                        .any(|p| c[*p].is_object()),
+                    privileged: sec["privileged"] == true,
+                    no_new_privileges: sec["allowPrivilegeEscalation"] == false,
+                    cap_add: sec["capabilities"]["add"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(text)
+                        .collect(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Render `app` from a private copy of its directory.
@@ -192,6 +231,16 @@ fn render_copy(
     }
     r.managed
         .sort_by_key(|(o, _)| kinds::MANAGED.iter().position(|m| m.kind == o.kind));
+    let containers = containers_of(&r.managed);
+    let caps = containers.iter().flat_map(|c| c.cap_add.clone()).collect();
+    let mut lines = copied.lines(&caps);
+    for l in &mut lines {
+        set.scrub_in_place(&mut l.text);
+        if let Some(a) = &mut l.above {
+            set.scrub_in_place(a);
+        }
+    }
+    r.standards = KubeSources { containers, lines };
     Ok(r)
 }
 
@@ -524,7 +573,11 @@ fn planned(
     let set = secrets(&env.rt, role, &[app.as_str().to_string()].into()).set()?;
     let fail = |e| scrubbed(&set, e);
     let recorded = env.records.read(app)?;
-    let Rendered { managed, unmanaged } = rendered(env, role, app, &recorded, &set)?;
+    let Rendered {
+        managed,
+        unmanaged,
+        standards,
+    } = rendered(env, role, app, &recorded, &set)?;
     let orphans = orphans(env, app, &recorded, &managed)?;
     require_scope(role, app, managed.iter().map(|(o, _)| o).chain(&orphans))?;
     // Only what the helper applied is this application's to delete: a record
@@ -569,6 +622,7 @@ fn planned(
         namespaces: namespaces(managed.iter().map(|(o, _)| o).chain(doomed.keys())),
         orphans: doomed.keys().cloned().collect(),
         workloads: Vec::new(),
+        standards: Some(standards),
     };
     for (o, v) in &managed {
         let was = live.get(o);
@@ -776,12 +830,13 @@ fn require_guards(role: &KubeRole, deleted: &[ObjectRef]) -> Result<(), HelperEr
 fn apply(env: &KubeEnv, p: &KubeApplyParams) -> Result<KubeApplied, HelperError> {
     let api = env.open(&env.deploy)?;
     let Planned {
-        plan,
+        mut plan,
         managed,
         recorded,
         uids,
         set,
     } = planned(env, &api, &p.role, &p.app, p.prune)?;
+    plan.standards = None;
     if p.expected_digest
         .as_ref()
         .is_some_and(|d| *d != plan.digest)
@@ -837,7 +892,9 @@ fn remove(env: &KubeEnv, p: &KubeRemoveParams) -> Result<KubeRemoved, HelperErro
     let api = env.open(&env.deploy)?;
     let set = secrets(&env.rt, &p.role, &[p.app.as_str().to_string()].into()).set()?;
     let recorded = env.records.read(&p.app)?;
-    let Rendered { managed, unmanaged } = match rendered(env, &p.role, &p.app, &recorded, &set) {
+    let Rendered {
+        managed, unmanaged, ..
+    } = match rendered(env, &p.role, &p.app, &recorded, &set) {
         // The manifests went first: what was applied is still known.
         Err(e) if e.kind == ErrorKind::NotFound && !recorded.is_empty() => Rendered::default(),
         r => r?,

@@ -20,12 +20,15 @@ use crate::fsops::resolve::{DIR_RDONLY, open_beneath};
 use crate::fsops::scratch::{make_dir, open_dir, write_file};
 use crate::ops::helper_error;
 use crate::proto::error::{ErrorKind, HelperError};
+use crate::proto::kube_write::SourceLine;
 use crate::yaml::{self, Profile};
 
 /// The most files, the most bytes and the deepest nesting of one application.
 const FILES_MAX: usize = 2000;
 const BYTES_MAX: u64 = 16 * 1024 * 1024;
 const DEPTH_MAX: usize = 16;
+/// The most lines [`Copy::lines`] gives.
+const LINES_MAX: usize = 2000;
 
 fn refused(reason: &'static str, message: impl Into<String>) -> HelperError {
     HelperError::new(ErrorKind::Conflict, message).with("reason", reason)
@@ -41,6 +44,8 @@ pub struct Copy {
     kustomizations: Vec<(String, String)>,
     /// Every path of the copy, relative to its top.
     paths: std::collections::BTreeSet<String>,
+    /// The YAML files outside `secrets/`, each with its path.
+    texts: Vec<(String, String)>,
 }
 
 /// Copy the directory `from` into `to`, regular files and directories only.
@@ -90,6 +95,35 @@ impl Copy {
             check(text, dir, &self.paths)?;
         }
         Ok(())
+    }
+
+    /// The lines that name an image or its tag, or one of `caps`, at most
+    /// [`LINES_MAX`].
+    pub fn lines(&self, caps: &std::collections::BTreeSet<String>) -> Vec<SourceLine> {
+        let named = |l: &str| {
+            let l = l.trim_start().trim_start_matches("- ").trim_start();
+            ["image:", "newTag:"].iter().any(|k| l.starts_with(k))
+                || l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| caps.contains(w))
+        };
+        let of = |(file, text): &(String, String)| {
+            let mut above: Option<&str> = None;
+            let mut out = Vec::new();
+            for (i, l) in text.lines().enumerate() {
+                let comment = l.trim_start().starts_with('#');
+                if !comment && named(l) {
+                    out.push(SourceLine {
+                        file: file.clone(),
+                        line: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                        text: l.to_string(),
+                        above: above.map(str::to_string),
+                    });
+                }
+                above = comment.then_some(l);
+            }
+            out
+        };
+        self.texts.iter().flat_map(of).take(LINES_MAX).collect()
     }
 
     fn dir(
@@ -144,6 +178,15 @@ impl Copy {
                         .map_err(|e| helper_error(e, &path))?;
                     self.bytes += bytes.len() as u64;
                     write_file(to, &name, &bytes)?;
+                    let yaml = name.ends_with(".yaml")
+                        || name.ends_with(".yml")
+                        || generated::FILES.contains(&name.as_str());
+                    if yaml
+                        && !path.split('/').any(|p| p == "secrets")
+                        && let Ok(text) = std::str::from_utf8(&bytes)
+                    {
+                        self.texts.push((path.clone(), text.to_string()));
+                    }
                     if generated::FILES.contains(&name.as_str()) {
                         let text = String::from_utf8(bytes)
                             .map_err(|_| refused("unsupported", format!("{path} is not UTF-8")))?;

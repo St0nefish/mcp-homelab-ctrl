@@ -63,6 +63,10 @@ fn proposable_cases() -> Vec<(&'static str, Value)> {
             json!({"pod": "media/web", "argv": ["true"], "reason": reason}),
         ),
         (
+            "homelab_k3s_create",
+            json!({"app": "blog", "namespace": "media", "image": "blog", "reason": reason}),
+        ),
+        (
             "homelab_k3s_pull",
             json!({"workload": "media/web", "reason": reason}),
         ),

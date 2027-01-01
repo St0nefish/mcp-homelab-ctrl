@@ -23191,6 +23191,103 @@
                 },
                 "type": "array"
               },
+              "standards": {
+                "properties": {
+                  "containers": {
+                    "items": {
+                      "properties": {
+                        "cap_add": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "image": {
+                          "type": "string"
+                        },
+                        "init": {
+                          "type": "boolean"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "no_new_privileges": {
+                          "type": "boolean"
+                        },
+                        "privileged": {
+                          "type": "boolean"
+                        },
+                        "probed": {
+                          "type": "boolean"
+                        },
+                        "workload": {
+                          "properties": {
+                            "kind": {
+                              "type": "string"
+                            },
+                            "name": {
+                              "type": "string"
+                            },
+                            "namespace": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "name"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "image",
+                        "name",
+                        "workload"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "lines": {
+                    "items": {
+                      "properties": {
+                        "above": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "file": {
+                          "type": "string"
+                        },
+                        "line": {
+                          "format": "uint32",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "text": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "file",
+                        "line",
+                        "text"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "containers",
+                  "lines"
+                ],
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
               "unchanged": {
                 "format": "uint32",
                 "minimum": 0,
@@ -23414,6 +23511,80 @@
           "sha256",
           "size",
           "verified"
+        ],
+        "type": "object"
+      }
+    },
+    "kube.create": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "manifests": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "exec_privileged": {
+                        "type": "boolean"
+                      },
+                      "namespaces": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "namespaces"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "app",
+          "manifests",
+          "namespace",
+          "role"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "dir": {
+            "type": "string"
+          },
+          "kustomization": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dir",
+          "kustomization"
         ],
         "type": "object"
       }
@@ -24085,6 +24256,103 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "standards": {
+            "properties": {
+              "containers": {
+                "items": {
+                  "properties": {
+                    "cap_add": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "image": {
+                      "type": "string"
+                    },
+                    "init": {
+                      "type": "boolean"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "no_new_privileges": {
+                      "type": "boolean"
+                    },
+                    "privileged": {
+                      "type": "boolean"
+                    },
+                    "probed": {
+                      "type": "boolean"
+                    },
+                    "workload": {
+                      "properties": {
+                        "kind": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "namespace": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "name"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "image",
+                    "name",
+                    "workload"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "lines": {
+                "items": {
+                  "properties": {
+                    "above": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "format": "uint32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "file",
+                    "line",
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "containers",
+              "lines"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "unchanged": {
             "format": "uint32",

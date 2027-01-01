@@ -21,12 +21,13 @@
 //! A finding an exception covers is reported `excepted` with the exception's
 //! reason: it never refuses and never disappears.
 //!
-//! Modules: [`config`] (the section), [`yaml`] (the raw files with line
+//! Modules: [`config`] (the section), [`manifests`] (the same for k3s), [`yaml`] (the raw files with line
 //! numbers), [`rules`] (the checks).
 
 pub mod config;
 pub mod drift;
 pub mod gw;
+pub mod manifests;
 pub mod rules;
 pub mod yaml;
 
@@ -360,7 +361,11 @@ pub struct StandardsReport {
 
 impl StandardsReport {
     fn new(findings: Vec<Finding>) -> Self {
-        let summary = summary(&findings);
+        Self::of(COMPOSE, findings)
+    }
+
+    fn of(what: &str, findings: Vec<Finding>) -> Self {
+        let summary = summary_of(what, &findings);
         Self {
             checked: true,
             findings,
@@ -386,10 +391,17 @@ impl StandardsReport {
     }
 }
 
+/// What the compose standards are called.
+const COMPOSE: &str = "compose";
+
 /// The one-line summary of `findings`.
 pub fn summary(findings: &[Finding]) -> String {
+    summary_of(COMPOSE, findings)
+}
+
+fn summary_of(what: &str, findings: &[Finding]) -> String {
     if findings.is_empty() {
-        return "compose standards: no findings".into();
+        return format!("{what} standards: no findings");
     }
     let drift = findings
         .iter()
@@ -402,7 +414,7 @@ pub fn summary(findings: &[Finding]) -> String {
     let errors = findings.iter().filter(|f| f.refuses_tenant()).count();
     let warnings = findings.len() - drift - excepted - errors;
     let mut out = format!(
-        "compose standards: {} finding(s): {errors} error(s) a tenant would be refused for, \
+        "{what} standards: {} finding(s): {errors} error(s) a tenant would be refused for, \
          {warnings} warning(s), {excepted} excepted",
         findings.len()
     );
@@ -571,6 +583,10 @@ pub fn prompt_lines(report: &StandardsReport) -> Vec<String> {
 /// [`REFUSAL_RULE`], every finding in `data.findings` (so the hints name
 /// each rule's fix) and the project in `data.project`.
 pub fn refusal(target: Target<'_>, findings: &[Finding]) -> HlError {
+    refusal_of("compose project", COMPOSE, target, findings)
+}
+
+fn refusal_of(unit: &str, what: &str, target: Target<'_>, findings: &[Finding]) -> HlError {
     let refusing: Vec<&Finding> = findings.iter().filter(|f| f.refuses_tenant()).collect();
     let mut data = ErrorData::new();
     data.insert("rule".into(), REFUSAL_RULE.into());
@@ -588,7 +604,7 @@ pub fn refusal(target: Target<'_>, findings: &[Finding]) -> HlError {
         .collect();
     HlError::Denied {
         message: format!(
-            "the compose project {} breaks the homelab compose standards ({}); nothing was \
+            "the {unit} {} breaks the homelab {what} standards ({}); nothing was \
              changed. Fix each finding (data.findings, with its line and fix) and retry",
             target.project,
             ids.join(", ")

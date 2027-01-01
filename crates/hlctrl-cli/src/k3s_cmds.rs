@@ -7,6 +7,7 @@ use clap::{Subcommand, ValueEnum};
 use hlctrl_core::error::{HlError, Result};
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::kube::Scope;
+use hlctrl_core::kube::scaffold::{self, AppSpec, Storage};
 use hlctrl_core::kube::write::{
     self, Change, Cluster, ObjectRef, Recorder, ScaleAction, WorkloadKind,
 };
@@ -19,6 +20,7 @@ use hlctrl_core::files::secrets::{
 use hlctrl_core::kube::secrets::{self, AppSecretSet, AppSecrets};
 use hlctrl_core::resolver::OpRef;
 use hlctrl_core::resolver::transform::SecretTransform;
+use hlctrl_core::standards::{StandardsConfig, manifests};
 
 use crate::node_cmds::{ChangelogFlags, Env, SecretAlphabetArg, SecretTransformArg};
 
@@ -187,6 +189,43 @@ pub enum K3sCmd {
         /// Ask the registry too whether it has a newer one.
         #[arg(long)]
         registry: bool,
+    },
+    /// Make the manifests of a new application; `apply` then runs it.
+    Create {
+        /// Its name: a new directory in the node's manifests directory.
+        app: String,
+        /// The namespace its objects go in.
+        #[arg(long)]
+        namespace: String,
+        /// The image, on `latest` unless --pin-reason says why not.
+        #[arg(long)]
+        image: String,
+        /// Why the image is on another tag.
+        #[arg(long)]
+        pin_reason: Option<String>,
+        /// The port it listens on: makes a Service and a readiness probe.
+        #[arg(long)]
+        port: Option<u16>,
+        /// The HTTP path the probe asks.
+        #[arg(long)]
+        probe_path: Option<String>,
+        /// The DNS name an Ingress routes to the port.
+        #[arg(long)]
+        host: Option<String>,
+        /// An environment variable, KEY=value. Never a secret. Repeatable.
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        envs: Vec<String>,
+        /// A volume, PATH=SIZE (`/data=5Gi`). Repeatable.
+        #[arg(long, value_name = "PATH=SIZE")]
+        storage: Vec<String>,
+        /// Needed only when several nodes run k3s.
+        #[arg(long)]
+        node: Option<String>,
+        #[command(flatten)]
+        record: Record,
+        /// The container's arguments, after `--`.
+        #[arg(last = true)]
+        argv: Vec<String>,
     },
     /// Pull a workload's images; `restart` then runs them.
     Pull {
@@ -414,7 +453,9 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             let app = write::app(&app)?;
             let node = c.node(node.as_deref())?;
             let plan = c.diff(&node, &app, prune).await?;
-            Ok(write::plan_body(&node, &app, &plan))
+            let sources = plan.standards.as_ref();
+            let standards = manifests::report(load_standards(env)?.as_ref(), &node, &app, sources);
+            Ok(write::plan_body(&node, &app, &plan, standards.as_ref()))
         }
         K3sCmd::Apply {
             app,
@@ -428,6 +469,8 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             let wait = write::wait(wait_seconds)?;
             let node = c.node(node.as_deref())?;
             let plan = c.diff(&node, &app, prune).await?;
+            let sources = plan.standards.as_ref();
+            let standards = manifests::report(load_standards(env)?.as_ref(), &node, &app, sources);
             refuse_claims(go_on, &plan.claims)?;
             beside_compose(
                 &c,
@@ -443,7 +486,7 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
                 format!("application {} applied", app.as_str()),
                 c.apply(&node, &app, prune, plan.digest.clone())
             );
-            let mut body = write::plan_body(&node, &app, &done.plan);
+            let mut body = write::plan_body(&node, &app, &done.plan, standards.as_ref());
             body["pruned"] = json!(done.pruned);
             body["changelog"] = changelog;
             c.outcome(&node, &done.plan.workloads, wait)
@@ -691,6 +734,46 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
                 .collect();
             Ok(json!({"checks": got.checks, "errors": errors}))
         }
+        K3sCmd::Create {
+            app,
+            namespace,
+            image,
+            pin_reason,
+            port,
+            probe_path,
+            host,
+            envs,
+            storage,
+            node,
+            record,
+            argv,
+        } => {
+            let spec = AppSpec {
+                app,
+                namespace,
+                image,
+                pin_reason,
+                port,
+                probe_path,
+                host,
+                env: pairs("--env", &envs)?.into_iter().collect(),
+                storage: pairs("--storage", &storage)?
+                    .into_iter()
+                    .map(|(path, size)| Storage { path, size })
+                    .collect(),
+                argv,
+            };
+            let name = write::app(&spec.app)?;
+            let node = c.node(node.as_deref())?;
+            let (done, changelog) = record!(
+                record,
+                "create",
+                &node,
+                scaffold::created_subject(&name),
+                c.create(&node, &spec)
+            );
+            scaffold::created_body(&node, &spec, &done, changelog)
+        }
         K3sCmd::Pull { target, record } => {
             let w = c
                 .workload(
@@ -837,6 +920,24 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] when claims go and the caller did not say so.
+/// The `standards` section of `server.yaml`, as the server reads it.
+fn load_standards(env: &Env<'_>) -> Result<Option<StandardsConfig>> {
+    StandardsConfig::load(&env.cfg.server_config_path())
+        .map_err(|e| HlError::Config(hlctrl_core::error::error_chain(&e)))
+}
+
+fn pairs(flag: &str, given: &[String]) -> Result<Vec<(String, String)>> {
+    given
+        .iter()
+        .map(|s| {
+            let (k, v) = s.split_once('=').ok_or_else(|| HlError::InvalidInput {
+                message: format!("{flag} {s:?} is not NAME=VALUE"),
+            })?;
+            Ok((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
 fn refuse_claims(go_on: GoOn, claims: &[ObjectRef]) -> Result<()> {
     if go_on.delete_claims || claims.is_empty() {
         return Ok(());
@@ -985,9 +1086,9 @@ mod tests {
     use hlctrl_core::priv_client::proto::docker_ops::{ComposeBuild, CopyInResult, ExitResult};
     use hlctrl_core::priv_client::proto::kube_ops::{KubeList, KubeListResult, WorkloadRow};
     use hlctrl_core::priv_client::proto::kube_write::{
-        KubeApplied, KubeApply, KubeCopyIn, KubeDiff, KubeImage, KubeImageLoad, KubeJob,
-        KubeJobList, KubeJobListResult, KubeJobRemove, KubePlan, KubePull, KubeRemove, KubeRemoved,
-        KubeRole, KubeScale, KubeScaled,
+        KubeApplied, KubeApply, KubeCopyIn, KubeCreate, KubeCreated, KubeDiff, KubeImage,
+        KubeImageLoad, KubeJob, KubeJobList, KubeJobListResult, KubeJobRemove, KubePlan, KubePull,
+        KubeRemove, KubeRemoved, KubeRole, KubeScale, KubeScaled,
     };
     use hlctrl_core::priv_client::proto::method::Method;
     use hlctrl_core::priv_client::proto::stream::{Sha256Hex, StreamIn};
@@ -1021,6 +1122,7 @@ mod tests {
             claims: vec![],
             namespaces: vec!["media".into()],
             workloads: vec![],
+            standards: None,
         };
         let job = || KubeJob {
             namespace: "media".into(),
@@ -1202,7 +1304,32 @@ mod tests {
             .unwrap();
     }
 
-    /// The secret commands send the application's slot, and say what is next.
+    #[tokio::test]
+    async fn a_new_application() {
+        let h = lab();
+        h.on::<KubeCreate, _>(|p| {
+            assert!(
+                p.manifests.contains("mountPath: /data\n"),
+                "{}",
+                p.manifests
+            );
+            assert!(p.manifests.contains("value: a=b\n"), "{}", p.manifests);
+            Ok(KubeCreated {
+                dir: "/srv/k3s/blog".into(),
+                kustomization: "namespace: media\n".into(),
+            })
+        });
+        let base = ["create", "blog", "--namespace", "media", "--image", "blog"];
+        let more = ["--env", "X=a=b", "--storage", "/data=5Gi", "--", "serve"];
+        let out = run(&h, &[&base[..], &more].concat()).await.unwrap();
+        assert_eq!(out["dir"], "/srv/k3s/blog", "{out}");
+        assert_eq!(out["next"][0]["tool"], "homelab_k3s_diff", "{out}");
+        let e = run(&h, &[&base[..], &["--env", "X"]].concat()).await;
+        assert!(matches!(e, Err(HlError::InvalidInput { .. })), "{e:?}");
+        assert_eq!(h.calls_of(Method::KubeCreate).len(), 1);
+    }
+
+    /// An image is compared, pulled, and built by a compose project.
     #[tokio::test]
     async fn images_of_a_workload() {
         let h = lab();

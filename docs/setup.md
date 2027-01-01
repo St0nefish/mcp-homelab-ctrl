@@ -479,7 +479,9 @@ no administration tool, so automation that mints grants needs an OAuth client.
 `standards` (both roles, judged per role) turns on the homelab compose standards checks
 (`hlctrl_core::standards`; the rules are `homelab_usage` section `standards`). They run on
 every compose-file write or edit, `homelab_secret_wire`, compose `up` and `rebuild`, and
-`homelab_compose_standards` / `hlctrl compose standards`. A **tenant** is refused an error
+`homelab_compose_standards` / `hlctrl compose standards`, and on a k3s application at
+`homelab_k3s_diff` and `homelab_k3s_apply` (an exception's `project` is then the application
+and its `service` the workload). A **tenant** is refused an error
 finding (`denied`, rule `standards`); the **admin** (operator sessions and the CLI) gets every
 finding as a warning and is never refused, so the section needs no entry for the admin to get
 past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same

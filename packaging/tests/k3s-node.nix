@@ -540,6 +540,22 @@ pkgs.testers.runNixOSTest {
         box4.succeed("test ! -e /srv/k3s/other/secrets/b")
         box4.succeed("docker start both-web-1; systemctl stop mcp.service; rm -r /srv/k3s/other")
 
+    with subtest("a new application, made and applied"):
+        made = cli(
+            "k3s create blog --namespace media --image test.local/busybox --port 8080"
+            " --env MODE=x=y -- 'echo $MODE > /i; exec httpd -f -p 8080'"
+        )
+        assert made["dir"] == "/srv/k3s/blog", made
+        assert "exists" in refused("k3s create blog --namespace media --image x")
+        # No registry has it.
+        box4.succeed("sed -i 's/PullPolicy: Always/PullPolicy: Never/' /srv/k3s/blog/app.yaml")
+        plan = cli("k3s diff blog")
+        assert [c["kind"] for c in plan["changes"]] == ["Deployment", "Service"], plan
+        assert plan["items"] == [] and "standards" not in plan, plan
+        assert cli("k3s apply blog --wait-seconds 120")["settled"]
+        assert cli("k3s exec media/blog -- cat /i")["stdout"] == "x=y\n"
+        cli("k3s remove blog")
+
     with subtest("prune deletes what left the manifests, and only when asked"):
         box4.succeed(
             "printf 'resources:\n  - app.yaml\n  - extra.yaml\nnamespace: media\n"

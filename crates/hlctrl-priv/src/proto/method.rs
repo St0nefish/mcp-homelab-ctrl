@@ -173,6 +173,7 @@ methods! {
     KubeJobRemove => "kube.job_remove",
     KubeSecretList => "kube.secret_list",
     KubeSecretSet => "kube.secret_set",
+    KubeCreate => "kube.create",
     KubeSecretGenerate => "kube.secret_generate",
     KubeSecretCopy => "kube.secret_copy",
     KubeSecretDelete => "kube.secret_delete",
@@ -259,6 +260,7 @@ impl Method {
             | Method::KubeJobStart
             | Method::KubeJobRemove
             | Method::KubeSecretSet
+            | Method::KubeCreate
             | Method::KubeSecretGenerate
             | Method::KubeSecretCopy
             | Method::KubeSecretDelete
@@ -419,6 +421,7 @@ impl Method {
             | Method::KubeJobRemove
             | Method::KubeSecretList
             | Method::KubeSecretSet
+            | Method::KubeCreate
             | Method::KubeSecretGenerate
             | Method::KubeSecretCopy
             | Method::KubeSecretDelete

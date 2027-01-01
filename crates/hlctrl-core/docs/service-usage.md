@@ -1118,6 +1118,12 @@ server on every compose-file write or edit (`homelab_file_write`, `homelab_file_
   What an anchor or a merge key (`<<: *base`) brings in is judged where the anchor's node is
   written: put the comment there. Comments are read from the raw file; everything else from
   what compose renders, so a value set through `.env`, `extends` or an anchor counts.
+- **k3s manifests** keep those of the rules that fit a pod, for the same callers, at
+  `homelab_k3s_diff` and `homelab_k3s_apply`: `image_digest`, `image_pin` (the comment is on
+  the `image:` line, or on `newTag:` in the kustomization), `no_new_privileges`
+  (`allowPrivilegeEscalation: false`), `cap_add_reason`, `cap_add_dangerous`, `privileged`, and
+  `healthcheck` (a probe; only a warning, as a manifest has no place to say why there is
+  none).
 
 Each rule, with the right form:
 
@@ -1558,6 +1564,8 @@ than by hand: each is one call that plans every step first and then runs them in
 
 On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do for Docker.
 
+- **A new one:** `homelab_k3s_create` writes the directory, with a Deployment and what it needs
+  to be reached and to keep data, as the standards want it. Then diff and apply.
 - **The unit is an application**: a directory of the node's manifests directory with a
   `kustomization.yaml`. `homelab_which` tells the workloads, not the directory. Keep everything
   in that directory: a base outside it, a remote resource, a helm chart or a symlink is

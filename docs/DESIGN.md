@@ -1871,7 +1871,8 @@ controller decides:
     `hlctrl compose-baseline`.
   - **Compose standards** (server side, per role; operation-safety §8.9).
     `compose.config` also reports the raw compose files and a cut of the
-    render; the controller's `hlctrl_core::standards::check` judges them
+    render (of a k3s application `kube.diff` does, for `standards::manifests`);
+    the controller's `hlctrl_core::standards::check` judges them
     against `server.yaml` `standards`. A tenant is refused an error finding
     on a compose write or `up`/`rebuild`; the admin gets every finding as a
     warning and is never refused. Node policy holds nothing for it.
