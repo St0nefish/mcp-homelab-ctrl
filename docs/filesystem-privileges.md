@@ -159,7 +159,7 @@ role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
 packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, `roots`,
 `fs` allow and block lists and redact rules, and the optional
-`update`, `snapshots`, `sanoid` and `btrfs` sections) and the rules each field must satisfy
+`update`, `snapshots`, `sanoid`, `kubernetes` and `btrfs` sections) and the rules each field must satisfy
 are in `node-privileged-helper.md`. It holds the node's facts and the floor every caller
 shares, nothing per caller: the compose content rules are compiled into the helper and
 judged by the caller's role (an admin is refused only the floor; a tenant is held to its
@@ -345,6 +345,7 @@ policy; the first candidate that passes the trust check is used.
 | `systemctl` (`helper.update`, `helper.update_status`) | `/usr/bin/systemctl`, `/bin/systemctl` | `/run/current-system/sw/bin/systemctl` |
 | `sanoid` (`sanoid.set`, `sanoid.remove`) | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` (the ops are refused on NixOS) |
 | `nvidia-smi` (`system.stats`) | `/usr/bin/nvidia-smi` | `/run/current-system/sw/bin/nvidia-smi` |
+| `k3s` (`kube.*`) | `/usr/local/bin/k3s`, `/usr/bin/k3s` | `/run/current-system/sw/bin/k3s` |
 
 The platform is `nixos` when `/etc/NIXOS` exists, otherwise `debian`. The trust check: a
 root-owned, non-group/other-writable regular executable whose every ancestor directory is
@@ -362,6 +363,13 @@ NixOS.
 
 ### 2.8 ZFS, btrfs, NFS
 
+- **k3s.** The `kube.*` ops are off until the node's policy has `kubernetes: {manifests: <absolute
+  directory>}`. The helper then needs the `k3s` binary, the API on the node, and its own
+  kubeconfig `/root/.config/hlctrl/k3s-read.kubeconfig` (root-owned, mode 0600, or a symlink to
+  such a file): a service account that may get and list pods, pod logs, events, workloads and pod
+  metrics, and nothing else (`packaging/k3s/hlctrl-read.yaml`). It is never given, and never
+  uses, k3s's cluster-admin kubeconfig. As root it reads the `secrets/` directories beneath
+  `manifests`, only to scrub their values from what it returns.
 - **sanoid.** `sanoid.get`, `sanoid.set` and `sanoid.remove` are off until the node's policy
   has `sanoid: {config: <absolute path of sanoid.conf>}`. The helper, as root, needs: the
   config directory owned by root and not group/other-writable (else `sanoid_dir_untrusted`);

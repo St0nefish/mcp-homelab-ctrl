@@ -47,6 +47,15 @@ fs:
 #  # The only channel: released versions.
 #  channel: release
 
+# kubernetes: opts this node in to the kube.* ops, which read the k3s that runs on it
+# (workloads, pods, logs, usage). Absent, they are unavailable. manifests is the directory
+# with one kustomize directory per application; the values in its secrets/ directories are
+# scrubbed from what the ops return. The ops also need the read-only credential of
+# packaging/k3s (README.md, "k3s nodes"), and the controller needs `kubernetes: true` on
+# the node's inventory entry.
+#kubernetes:
+#  manifests: /srv/k3s/manifests
+
 # btrfs: on a node declared `filesystem: btrfs`, where dataset.create,
 # dataset.destroy and snapshot.destroy may make and delete subvolumes and
 # snapshots. Each entry is an absolute path beneath a root and covers it and

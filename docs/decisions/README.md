@@ -41,6 +41,9 @@ a record are as of when it was written.
   read and edit of redacted files instead of denying them.
 - [`project-lifecycle-plan.md`](project-lifecycle-plan.md): the plan for the project
   lifecycle tools (create, teardown, rename, route, drift).
+- [`k3s-nodes.md`](k3s-nodes.md): k3s nodes: how the helper reads the API, grants and
+  namespaces, nodes with two engines, and the plan for deploys and exec. Holds open
+  questions.
 
 ## Migration plans
 

@@ -16,6 +16,7 @@ command of its own. The design is in `docs/node-privileged-helper.md`.
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
 | `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the Ubuntu nodes of an inventory: a playbook that takes the registry credentials as plain (or vaulted) inventory values, or reads them from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
+| `k3s/hlctrl-read.yaml`, `k3s/write-read-kubeconfig.sh` | The read-only credential of the helper's `kube.*` ops (see k3s nodes). |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
 The per-node policy, the controller key and the Ansible inventory (with its settings in
@@ -324,6 +325,27 @@ A running controller does not need a reconnect to pick up an updated helper: a c
 would refuse re-fetches `meta.hello` first (at most once per ten seconds per node). A lock
 session already open keeps the hello it opened with, as its connection keeps the old helper
 process; the next session picks up the new one.
+
+## k3s nodes
+
+On a node that runs k3s, beside Docker or alone, the helper can read its workloads for the
+admin (`homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect`,
+`homelab_node_stats`). No grant reaches them. In this order:
+
+1. Update the helper: one that predates the `kubernetes` section refuses a policy that has it.
+2. As a cluster admin, `kubectl apply -f packaging/k3s/hlctrl-read.yaml`: a service account
+   that may get and list pods, pod logs, events, workloads and pod metrics, and no Secret, no
+   ConfigMap and no write.
+3. As root on the node, `sh packaging/k3s/write-read-kubeconfig.sh`: it writes that account's
+   kubeconfig to `/root/.config/hlctrl/k3s-read.kubeconfig`, mode 0600. The token does not
+   expire. Where a secret manager owns root's files, give the script another path and make
+   this one a symlink to what the manager writes.
+4. Add the `kubernetes` section to the node's policy (`policy.example.yaml`).
+5. Set `kubernetes: true` on the node's entry in `inventory/nodes.yaml`.
+
+To revoke, delete the Secret `hlctrl-read-token` in the namespace `hlctrl`.
+`homelab_node_stats` needs the metrics server, which k3s ships; without it only the k3s
+figures are missing.
 
 ## Binary
 

@@ -937,6 +937,9 @@ snapshots:                       # optional
 sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
   config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
 
+kubernetes:                      # optional; absent, every kube.* op is unavailable (§11.15)
+  manifests: /srv/k3s/manifests  # absolute, normalized: one kustomize directory per application
+
 btrfs:                           # optional; absent, no btrfs subvolume is created or deleted (§11.7)
   subvolumes:                    # allow patterns beneath a root; each covers its subtree
     - /srv/volumes
@@ -973,6 +976,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `btrfs.subvolumes` entry | A `PathPattern` allow entry that lies beneath a policy root (`PolicyError::BtrfsOutsideRoots` otherwise, `PolicyError::BtrfsPattern` for a bad pattern). An entry covers its path and everything below it. Evaluated in addition to `allow_paths`/`block_paths`, never instead |
 | `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
 | `sanoid.config` | An absolute, normalized path (no `.`, `..`, empty or trailing component, at most 4096 bytes) to a file named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`), in a directory other than `/`; the load fails otherwise (`PolicyError::Sanoid`). The directory is opened at each call from `/` with no symlink in any component and must be owned by the helper's user and not group- or other-writable (`denied`, `sanoid_dir_untrusted`). It must also hold `sanoid.defaults.conf` (a regular file owned by the helper's user, not group- or other-writable, read through a symlink if it is one) for a mutation |
+| `kubernetes` | Optional (`KubernetesSection`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `kube.*` ops: absent, each is `unavailable`. A helper that predates the section refuses a policy that has it, so update the helper first |
+| `kubernetes.manifests` | An absolute, normalized path other than `/`; the load fails otherwise (`PolicyError::Kubernetes`). The directory that holds one kustomize directory per application. Its `secrets/` directories feed the scrub (§8.2); nothing is written there |
 
 ### 5.3 Defaults
 
@@ -1211,6 +1216,7 @@ Gaps the method ban cannot see are closed separately:
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
 | `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 | `nvidia-smi` | `/usr/bin/nvidia-smi` | `/run/current-system/sw/bin/nvidia-smi` |
+| `k3s` | `/usr/local/bin/k3s`, `/usr/bin/k3s` | `/run/current-system/sw/bin/k3s` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
 
@@ -1239,7 +1245,8 @@ Gaps the method ban cannot see are closed separately:
     `unavailable` with `data.feature` (`zfs` for `zfs` and `zpool`, `btrfs`, `docker`) and
     `data.program`. `meta.hello` reports `zfs` when both `zfs` and `zpool` resolved,
     `btrfs` and `docker` likewise; `nfsd_unlock` is not a program. `nvidia-smi` is no
-    `meta.hello` feature: without it `system.stats` answers with no NVIDIA figures.
+    `meta.hello` feature: without it `system.stats` answers with no NVIDIA figures. Nor is
+    `k3s`: without it the `kube.*` ops are `unavailable` (`feature` `kubernetes`).
 
 - **Child environment.** Cleared, then exactly: `PATH` (on `debian`,
   `/usr/sbin:/usr/bin:/sbin:/bin`; on `nixos`, `/run/current-system/sw/bin`),
@@ -1702,7 +1709,11 @@ No op returns a secret value, for either role. One set per op, built in
   add only what the project's containers hold of those files (`Secrets::compose_delivered`),
   since a tenant writes its own compose files and naming a file must not test a guess against
   it.
-- **Applied to:** the `docker.logs`, `docker.exec`, `compose.run`, `compose.build` and
+  A `kube.*` op's set is the node-wide set plus the `secrets/` trees of the policy's
+  `kubernetes.manifests` directory and of each directory in it, built leniently
+  (`Secrets::manifests`); a value that exists only as a Kubernetes Secret is not in it (§11.15).
+- **Applied to:** the `kube.logs` stream and `kube.pod`'s env values, condition and event
+  messages; the `docker.logs`, `docker.exec`, `compose.run`, `compose.build` and
   `compose.oneshot` streams (`exec::RunOptions::scrub`, after compose's stderr
   redaction); `secret.scrub`'s lines; `compose.config`'s `error`, host paths, refusals and
   items; the message and data of every error the compose ops return, identifier keys (`rule`,
@@ -3780,6 +3791,40 @@ Live use of the node's CPU, memory and GPUs. The helper reads fixed paths under 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `system.stats` | `window_seconds: 1..=30`; `top: 0..=50`; `role` | `{window_ms, samples, cpu, memory, gpus, processes?: {by_memory, by_gpu_memory}, processes_withheld, unavailable: [{what, reason}]}` (`proto::system_ops`; fields under `homelab_node_stats` in `docs/TOOLS.md`) | - | - | `homelab_node_stats` and `hlctrl node-stats` | native reads of `/proc` and `/sys`; on a node with an NVIDIA GPU `$NVIDIA_SMI --query-gpu=pci.bus_id,name,memory.total,memory.used,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.sm,clocks.mem --format=csv,noheader,nounits` and, for an admin's process list, `$NVIDIA_SMI --query-compute-apps=gpu_bus_id,pid,used_gpu_memory --format=csv,noheader,nounits`; for the process list's container names `$DOCKER ps --no-trunc --format <PS_FORMAT>` | Read. The process list is the admin's: a tenant's answer has `processes: null` and `processes_withheld: true`, and no process is looked at. Command lines are never read. `/proc` and sysfs are sampled every 250 ms and `nvidia-smi` about once a second, each run limited to 10 s. Only an unreadable or unparsable `/proc/stat` or `/proc/meminfo` fails the call; any other source that cannot be read gives `null` figures and a row in `unavailable` |
+
+### 11.15 `kube.*`
+
+Reads of the k3s that runs on the node, beside Docker or alone. All four are the admin's: a
+tenant is `denied` (`tenant_scope`) before the credential is opened, since no grant names a
+namespace. They need the policy's `kubernetes` section (absent: `unavailable`, `feature`
+`kubernetes`) and the credential below. They take no lock and change nothing.
+
+| op | params | result | ctrl caller | API paths |
+|---|---|---|---|---|
+| `kube.list` | `role` | `{workloads: [{namespace, kind, name, desired, ready}], pods: [{namespace, name, workload?, phase, status, ready, created_at, containers}], truncated?}` | `hlctrl_core::kube`, for `homelab_which`, `homelab_status` and the target of the two below | the pods, Deployments, StatefulSets and DaemonSets of every namespace, one page each |
+| `kube.pod` | `namespace`; `pod`; `role` | `{pod, service_account, restart_policy, host_network, pod_ip, conditions, containers, volumes, events, events_error?, redactions?, scrub_incomplete?}` | `homelab_inspect` and `hlctrl inspect` | the pod, and its events |
+| `kube.logs` | `namespace`; `pod`; `container`; `tail`; `since_seconds?`; `role` | as `docker.logs`, streamed | `homelab_logs` and `hlctrl logs` | the pod, then its log |
+| `kube.stats` | `role` | `{containers: [{namespace, pod, container, cpu_millicores?, memory_bytes?}]}` | `homelab_node_stats` and `hlctrl node-stats` | the pod metrics |
+
+- **Argv.** `$K3S kubectl --kubeconfig /proc/self/fd/N --request-timeout=0 get --raw <path>`
+  and nothing else. `get --raw` sends one GET: no discovery, no cache, no verb a request could
+  choose. `<path>` is a `kube::ApiPath`, whose only free parts are the namespace, pod and
+  container (validated newtypes none of whose characters means anything in a URL) and two
+  numbers.
+- **Credential.** `/root/.config/hlctrl/k3s-read.kubeconfig`, compiled in: owned by root, no
+  group or other permission; a symlink to such a file is accepted. It is the kubeconfig of the
+  service account `hlctrl-read` (`packaging/k3s/hlctrl-read.yaml`), whose role may `get` and
+  `list` pods, pod logs, events, workloads and pod metrics. It may read **no Secret and no
+  ConfigMap** and may change nothing. Without it the ops are `unavailable`; the helper never
+  falls back to k3s's own cluster-admin kubeconfig. The file is one of the helper's own: no op
+  reads, writes or lists it for any role (`ops::integrity`).
+- **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, `Unauthorized`)
+  and an API that does not answer are typed errors carrying what kubectl printed.
+- **Scrub.** §8.2. Because the credential cannot read a Secret, a value that is only in the
+  cluster (made by hand, or by a controller) is unknown to the helper and is not scrubbed from
+  a log. An env value that a manifest takes from a Secret or ConfigMap is reported as the
+  reference (`env_refs`), never as a value. A literal env value whose name a file under a
+  `secrets/` tree assigns is withheld.
 
 ## 12. Controller integration
 
