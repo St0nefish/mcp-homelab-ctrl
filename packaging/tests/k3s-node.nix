@@ -100,7 +100,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("without the service account nothing is readable, and the error says so"):
         out = cli("status")
-        assert "kubernetes" in out["nodes"][0]["kubernetes_error"], out
+        assert "k3s credential" in out["nodes"][0]["kubernetes_error"], out
 
     with subtest("the credential is minted, short-lived and renewed by a timer"):
         box4.wait_until_succeeds("k3s kubectl apply -f ${../k3s/hlctrl-read.yaml}")
@@ -125,7 +125,7 @@ pkgs.testers.runNixOSTest {
     with subtest("which, status and inspect"):
         found = cli("which media/media")
         assert [w["name"] for w in found["kubernetes"]] == ["media"], found
-        listed = cli("status")["nodes"][0]
+        listed = cli("status --all")["nodes"][0]
         assert "kubernetes_error" not in listed, listed
         names = [w["name"] for w in listed["kubernetes"]]
         assert {"media", "both", "off", "unknown"} <= set(names), names
@@ -174,8 +174,9 @@ pkgs.testers.runNixOSTest {
     with subtest("a revoked credential is said, and Docker still answers with a note"):
         kube("-n hlctrl delete serviceaccount hlctrl-read")
         box4.wait_until_succeeds(
-            "hlctrl -o json logs media/media </dev/null 2>&1"
-            " | grep -q 'does not accept the credential'"
+            # The driver runs with pipefail, and the read is meant to fail.
+            "(hlctrl -o json logs media/media </dev/null 2>&1 || true)"
+            " | grep 'does not accept the credential'"
         )
         log = cli("logs both")
         assert "from docker" in log["lines"], log
