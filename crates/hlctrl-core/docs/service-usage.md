@@ -860,9 +860,12 @@ name, judged here.
   wins over that. `down` and `rmi` are per project: they stop and
   remove the project's containers (and, for `rmi`, its images), whatever the name you
   gave matched. `rmi` covers services behind `profiles:` too; `down` leaves the
-  containers of one that compose's default does not enable. Neither checks stopped
-  containers of other projects: one that needs a network the project owns cannot start
-  once it is gone. Every answer carries `target` — the project, how your name matched
+  containers of one that compose's default does not enable. A stopped container of
+  another project that needs a network they take cannot start once it is gone: the
+  answer's `stopped_users` reports it and the removal goes ahead. An admin sees the
+  containers named (`needs`), in the approval prompt too, and what could not be read
+  (`not_checked`); a tenant is told only that other projects' were not checked.
+  Every answer carries `target` — the project, how your name matched
   (`project`, `service` or `container`) and what `rm` narrowed to — so the scope is
   never a guess. A service the compose file no longer defines (an orphan container that
   still carries its labels) is `not_found`: `homelab_service_remove` removes the
@@ -870,8 +873,8 @@ name, judged here.
 - **Preflight first, if you want to know before you act.** `preflight: true` on
   `homelab_compose_remove` (`hlctrl compose down|rm|rmi <service> --preflight`)
   answers `{node, project, operation, target, containers, images?, networks?,
-  networks_omitted?, volumes, would_refuse?}` from the same reads the removal
-  makes, and changes nothing: no lock, no snapshot, no changelog entry, no compose
+  networks_omitted?, stopped_users?, volumes, would_refuse?}` from the same reads the
+  removal makes, and changes nothing: no lock, no snapshot, no changelog entry, no compose
   command, and nothing is asked of the admin. Each container says what the verb
   would do to it — `remove`, `keep_running` (a running container an `rm` leaves
   alone) or `stop_and_remove` — `images` is what `rmi` would remove, `networks`

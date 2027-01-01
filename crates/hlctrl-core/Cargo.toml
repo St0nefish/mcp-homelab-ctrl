@@ -45,7 +45,7 @@ saphyr-parser = { workspace = true }
 colored       = "3"
 # `env::secret_from_env`: the `VAR` / `VAR_FILE` rules `OpResolver::from_env`
 # reads the service-account token by.
-oauth-resource-server = { version = "0.4", features = ["env"] }
+oauth-resource-server = { version = "0.5", features = ["env"] }
 argon2        = { version = "0.6", features = ["zeroize"] }
 # The Gitea client of `infra_issue` (rustls only, like the rest of the workspace)
 # and its parameter types' JSON schemas (the MCP tools publish them).

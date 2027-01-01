@@ -550,6 +550,87 @@ fn truncated_fixtures_never_panic_or_leak() {
     }
 }
 
+/// The parser counts characters and the engine cuts bytes: multibyte text
+/// before, inside and after a value moves neither end of a mask, in any
+/// scalar style, with either line ending.
+#[test]
+fn multibyte_text_does_not_move_a_mask() {
+    let doc = "\
+# é 日本 😀
+ключ: 日本語 # 😀
+é: &якорь !t%C3%A9 'ü'
+password: é日😀CANARYplain
+a:
+  - {名前: \"é\", password: \"日CANARY😀dq\", z: é} # é
+  - password: '😀CANARYé''sq' # 日
+  - password: | # é
+      日CANARY本
+        é😀CANARY
+
+      CANARY é
+  - password: >-
+      é CANARY
+      😀
+    后: 日本
+末: é
+";
+    let expected = |masks: [&str; 5]| {
+        let [plain, dq, sq, lit, fold] = masks;
+        format!(
+            "\
+# é 日本 😀
+ключ: 日本語 # 😀
+é: &якорь !t%C3%A9 'ü'
+password: {plain}
+a:
+  - {{名前: \"é\", password: {dq}, z: é}} # é
+  - password: {sq} # 日
+  - password: {lit} # é
+  - password: {fold}
+    后: 日本
+末: é
+"
+        )
+    };
+    for (doc, eol) in [(doc.to_string(), "\n"), (crlf(doc), "\r\n")] {
+        let a = analyze("c.yml", &doc, &spec()).expect("analyze");
+        let values: Vec<&str> = a
+            .nodes()
+            .iter()
+            .filter(|n| n.class == Class::Masked)
+            .map(|n| n.node.value.as_str())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "é日😀CANARYplain",
+                "日CANARY😀dq",
+                "😀CANARYé'sq",
+                "日CANARY本\n  é😀CANARY\n\nCANARY é\n",
+                "é CANARY 😀",
+            ]
+        );
+        let masked = mask(&doc, &a).expect("mask");
+        assert!(!masked.contains(CANARY), "{masked}");
+        // What each mask is does not matter here, only what is around it.
+        let shown = |key: &str| {
+            let out = analyze("c.yml", &masked, &spec()).expect("the masked text parses");
+            find(&out, &parse_path(key).unwrap())
+                .map(|n| masked[n.node.span.clone()].to_string())
+                .unwrap_or_else(|| panic!("{key} in {masked}"))
+        };
+        let masks = [
+            shown("password"),
+            shown("a[0].password"),
+            shown("a[1].password"),
+            shown("a[2].password"),
+            shown("a[3].password"),
+        ];
+        let want = expected(masks.each_ref().map(String::as_str)).replace('\n', eol);
+        assert_eq!(masked, want);
+    }
+}
+
 #[test]
 fn byte_order_mark_and_tabs() {
     for src in [

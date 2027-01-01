@@ -836,6 +836,8 @@ struct CallState {
     /// The replay's approval was spent on an ask of this call.
     pre_spent: bool,
     unasked: Option<Unasked>,
+    /// What the call's prompt also says ([`notice`]).
+    notice: Option<summary::Notice>,
     /// The ask a 2026-07-28 call returns in place of its result: its gate
     /// held the call and unwound the handler.
     input_required: Option<InputRequiredResult>,
@@ -990,6 +992,15 @@ pub async fn deferring<F: Future>(fut: F) -> F::Output {
         Gathering(c)
     });
     fut.await
+}
+
+/// Have the prompt of the call being served, if it asks at all, also show
+/// `notice` (`None`: nothing). It is no reason to ask, and the approval does
+/// not cover it: it stays out of the digest, so a notice that reads
+/// otherwise when the approved call replays (a container that came or went, a
+/// read that failed) makes nothing stale.
+pub fn notice(notice: Option<summary::Notice>) {
+    let _ = CALL.try_with(|c| c.state().notice = notice);
 }
 
 /// The result's `approval_warning` when the call ran unasked.
@@ -1514,7 +1525,8 @@ impl crate::HomelabServer {
                     return Ok(());
                 }
             };
-        let summary = summary::build(&req);
+        let notice = ctx.state().notice.clone();
+        let summary = summary::build_with(&req, notice.as_ref());
         // D20: a session that can use both gates asks a summary the
         // elicitation dialog cannot show whole through approve_tool.
         let gate_kind = selected.for_summary(gate_kind, &summary, cfg.gate.elicitation_max_lines);

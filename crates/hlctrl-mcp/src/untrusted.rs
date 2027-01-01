@@ -14,7 +14,7 @@
 //! present in one response: a tool with two shapes (ZFS and btrfs, images and
 //! disk usage) lists the paths of both. An error envelope is marked too, with [`ENVELOPE`]
 //! for every tool: its `message` embeds what the node, a command or a file
-//! said.
+//! said; and with the tool's own paths that reach something in it.
 
 use serde_json::{Value, json};
 
@@ -435,6 +435,11 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/containers/*/state",
             "/images/*",
             "/networks/*",
+            // The networks and stopped containers of other projects, and the
+            // node's own words for what could not be read.
+            "/stopped_users/needs/*/network",
+            "/stopped_users/needs/*/containers/*",
+            "/stopped_users/not_checked/*",
             // A preflight's refusal quotes what the node named.
             "/would_refuse/message",
             "/would_refuse/data",
@@ -654,24 +659,49 @@ pub fn paths(tool: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, p)| p)
 }
 
+/// The nodes of `v` a JSON Pointer path with `*` segments reaches.
+fn resolve<'a>(path: &str, v: &'a Value) -> Vec<&'a Value> {
+    let mut nodes = vec![v];
+    for seg in path.split('/').skip(1) {
+        let seg = seg.replace("~1", "/").replace("~0", "~");
+        nodes = nodes
+            .into_iter()
+            .flat_map(|n| match (seg.as_str(), n) {
+                ("*", Value::Array(a)) => a.iter().collect(),
+                ("*", Value::Object(m)) => m.values().collect(),
+                (s, Value::Object(m)) => m.get(s).into_iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    nodes
+}
+
 /// Add `"untrusted": [paths]` to an object result and return true. An object
 /// with a string `error` member is an error envelope and gets [`ENVELOPE`], for
-/// every tool; any other gets the tool's own paths. Nothing is added (false)
+/// every tool, and the tool's own paths that reach something in it (a failed
+/// call can carry what it read); any other gets the tool's own paths. Nothing is added (false)
 /// when `value` is not an object or the list is empty. The `untrusted` key is
 /// reserved for this marker: no result type has a member of that name.
 pub fn mark(tool: &str, value: &mut Value) -> bool {
-    let Value::Object(map) = value else {
+    let Value::Object(map) = &*value else {
         return false;
     };
     let p = if map.get("error").is_some_and(Value::is_string) {
-        ENVELOPE
+        let mut p = ENVELOPE.to_vec();
+        let own = paths(tool).iter().filter(|o| !ENVELOPE.contains(o));
+        p.extend(own.filter(|o| !resolve(o, value).is_empty()));
+        p
     } else {
-        paths(tool)
+        paths(tool).to_vec()
     };
     if p.is_empty() {
         return false;
     }
-    map.insert("untrusted".to_string(), json!(p));
+    value
+        .as_object_mut()
+        .expect("an object, as above")
+        .insert("untrusted".to_string(), json!(p));
     true
 }
 
@@ -877,6 +907,13 @@ mod tests {
             }],
             "images": ["img:latest"],
             "networks": ["myapp_default"],
+            "stopped_users": hlctrl_core::lifecycle::network_users::NetworkNeeds {
+                needs: vec![hlctrl_core::lifecycle::network_users::NetworkNeed {
+                    network: s("myapp_default"),
+                    containers: vec![s("other-idle-1")],
+                }],
+                not_checked: vec![s("other-old-1 could not be inspected (x)")],
+            },
             "volumes": "kept",
         }));
         // A refusal: the envelope the real call would answer with, quoting
@@ -974,24 +1011,6 @@ mod tests {
                 assert!(p.starts_with('/'), "{tool}: {p}");
             }
         }
-    }
-
-    /// The nodes of `v` a JSON Pointer path with `*` segments reaches.
-    fn resolve<'a>(path: &str, v: &'a Value) -> Vec<&'a Value> {
-        let mut nodes = vec![v];
-        for seg in path.split('/').skip(1) {
-            let seg = seg.replace("~1", "/").replace("~0", "~");
-            nodes = nodes
-                .into_iter()
-                .flat_map(|n| match (seg.as_str(), n) {
-                    ("*", Value::Array(a)) => a.iter().collect(),
-                    ("*", Value::Object(m)) => m.values().collect(),
-                    (s, Value::Object(m)) => m.get(s).into_iter().collect(),
-                    _ => Vec::new(),
-                })
-                .collect();
-        }
-        nodes
     }
 
     /// Every path of `tool` reaches a node of `v`, a real serialized result.
