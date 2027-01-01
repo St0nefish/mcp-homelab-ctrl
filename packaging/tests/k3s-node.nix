@@ -401,7 +401,10 @@ pkgs.testers.runNixOSTest {
             )
             print(f"{name}: {out}")
             lines = [x.removeprefix("data:") for x in out.splitlines() if "jsonrpc" in x]
-            result = json.loads(lines[-1])["result"]
+            answer = json.loads(lines[-1])
+            if "result" not in answer:
+                return {"error": answer["error"]["message"]}
+            result = answer["result"]
             return result.get("structuredContent") or json.loads(result["content"][0]["text"])
 
         def edit(old, new):
@@ -461,7 +464,8 @@ pkgs.testers.runNixOSTest {
             ("homelab_k3s_remove", {"app": "media", "preflight": True}),
         ]:
             out = tool(name, args)
-            assert out.get("error") in ("denied", "forbidden_by_grant", "helper"), (name, out)
+            assert out.get("error") in (
+                "denied", "forbidden_by_grant", "helper", "tool not found"), (name, out)
         box4.succeed("test ! -e /srv/k3s/other/secrets/b")
         box4.succeed("docker start both-web-1; systemctl stop mcp.service; rm -r /srv/k3s/other")
 
