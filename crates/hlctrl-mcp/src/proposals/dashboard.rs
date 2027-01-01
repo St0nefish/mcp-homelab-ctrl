@@ -62,8 +62,15 @@
 //! every response carries [`CSP`] and the other headers of
 //! [`security_headers`].
 //!
+//! While a proposal is pending, a step that takes a compose project `down` (or
+//! `rmi`) also shows which stopped containers of other projects need a network
+//! it removes ([`lost_networks`]), read from the node for the page. It is the
+//! owner's to see: it is not stored, so no proposal tool gives it to a grant,
+//! and it is no part of the revision a decision is made on.
+//!
 //! Nothing here logs the proxy secret, a form token or a request body.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -74,6 +81,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use hlctrl_core::caller::CallerRole;
+use hlctrl_core::lifecycle::network_users::{NetworkNeeds, removal_needs};
 use hmac::{Hmac, KeyInit, Mac};
 use maud::{DOCTYPE, html};
 use serde::Deserialize;
@@ -82,7 +91,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::executor::{DecideError, ProposalExecutor};
-use super::{Proposal, ProposalFilter, ProposalState, ProposalStore, revision};
+use super::{Proposal, ProposalFilter, ProposalState, ProposalStore, Step, revision};
 use crate::HomelabServer;
 use crate::policy::{PolicyConfig, ProposalsSection, SharedPolicy};
 
@@ -109,6 +118,9 @@ pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 /// from the dashboard's own stylesheet, forms only to itself, no framing.
 pub const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; \
                        frame-ancestors 'none'; base-uri 'none'";
+
+/// The longest a page waits for the inventory before it reads the nodes.
+const INVENTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const STYLESHEET: &str = include_str!("dashboard.css");
 
@@ -172,6 +184,7 @@ pub struct Dashboard {
 }
 
 struct Inner {
+    server: HomelabServer,
     executor: ProposalExecutor,
     store: ProposalStore,
     policy: SharedPolicy,
@@ -193,6 +206,7 @@ impl Dashboard {
         let csrf_key: [u8; 32] = mac.finalize().into_bytes().into();
         Some(Self {
             inner: Arc::new(Inner {
+                server: server.clone(),
                 executor,
                 store,
                 policy: server.policy.clone(),
@@ -704,9 +718,96 @@ async fn detail(
         },
         None => Vec::new(),
     };
+    let lost = match p.state {
+        ProposalState::Pending => lost_networks(&d.inner.server, &p).await,
+        _ => BTreeMap::new(),
+    };
     let now = d.inner.store.now().as_second();
-    let body = detail_body(&d, &owner.0, &prefix, now, &p, &history);
+    let body = detail_body(&d, &owner.0, &prefix, now, &p, &history, &lost);
     page(StatusCode::OK, &prefix, &format!("Proposal #{id}"), body)
+}
+
+/// The node and project a step takes down with its networks: a
+/// `homelab_compose_remove` `down` or `rmi`.
+fn taken_down(s: &Step) -> Option<(&str, &str)> {
+    let op = s.args.get("operation").and_then(Value::as_str);
+    if s.tool != "homelab_compose_remove" || !matches!(op, Some("down" | "rmi")) {
+        return None;
+    }
+    let at = |key: &str| s.resolved_target.get(key).and_then(Value::as_str);
+    Some((at("node")?, at("project")?))
+}
+
+/// For each step of `p`, by its index, that takes a project down: the stopped
+/// containers that need a network it removes, as the nodes are now. Read as
+/// the owner, the steps beside each other. A step is judged as the run
+/// reaches it: the projects of the earlier steps on its node are gone, those
+/// of the later ones are not (a run stops at the first step that fails). It
+/// never fails and is bounded in time ([`INVENTORY_WAIT`], then
+/// [`removal_needs`]'s own bound).
+async fn lost_networks(server: &HomelabServer, p: &Proposal) -> BTreeMap<i64, NetworkNeeds> {
+    let mut gone: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut steps = Vec::new();
+    for s in &p.steps {
+        if let Some((node, project)) = taken_down(s) {
+            let gone = gone.entry(node).or_default();
+            gone.insert(project.to_string());
+            steps.push((s.idx, node.to_string(), project.to_string(), gone.clone()));
+        }
+    }
+    if steps.is_empty() {
+        return BTreeMap::new();
+    }
+    // A writer of the state clone can hold its guard for a whole git push.
+    let inv = match tokio::time::timeout(INVENTORY_WAIT, server.load_inventory()).await {
+        Ok(Ok(inv)) => Ok(Arc::new(inv)),
+        Ok(Err(e)) => Err(format!("the inventory could not be read ({e})")),
+        Err(_) => Err("the inventory could not be read (no answer in time)".to_string()),
+    };
+    let mut out = BTreeMap::new();
+    let mut reads = tokio::task::JoinSet::new();
+    for (idx, node, project, gone) in steps {
+        // What stands if the read does not come back.
+        let why = match &inv {
+            Ok(_) => "the node could not be read".to_string(),
+            Err(why) => why.clone(),
+        };
+        let unknown = NetworkNeeds {
+            not_checked: vec![why],
+            ..NetworkNeeds::default()
+        };
+        out.insert(idx, unknown);
+        if let Ok(inv) = &inv {
+            let (server, inv) = (server.clone(), Arc::clone(inv));
+            reads.spawn(async move {
+                let (runner, cfg) = (server.runner.as_ref(), &server.cfg);
+                let mut found =
+                    removal_needs(runner, &inv, cfg, &CallerRole::Admin, &node, &gone).await;
+                (idx, found.remove(&project))
+            });
+        }
+    }
+    while let Some(read) = reads.join_next().await {
+        if let Ok((idx, Some(needs))) = read {
+            out.insert(idx, needs);
+        }
+    }
+    out
+}
+
+/// What a step's removal does to stopped containers of other projects.
+fn lost_networks_of(needs: &NetworkNeeds) -> maud::Html {
+    let lines = needs.lines();
+    html! {
+        p.label { "Networks it removes (read from the node for this page; not part of the approval)" }
+        @if lines.is_empty() {
+            p { "No stopped container that is there when this step runs needs one." }
+        } @else {
+            ul {
+                @for l in &lines { li { (line(l, MAX_VALUE_BYTES)) } }
+            }
+        }
+    }
 }
 
 fn detail_body(
@@ -716,6 +817,7 @@ fn detail_body(
     now: i64,
     p: &Proposal,
     history: &[Proposal],
+    lost: &BTreeMap<i64, NetworkNeeds>,
 ) -> maud::Html {
     let rev = revision(p);
     let pending = p.state == ProposalState::Pending;
@@ -773,6 +875,9 @@ fn detail_body(
                 (pre_json(&s.args, ""))
                 p.label { "Resolved target" }
                 (pre_json(&s.resolved_target, ""))
+                @if let Some(needs) = lost.get(&s.idx) {
+                    (lost_networks_of(needs))
+                }
                 p.label {
                     "Digest " code title=(visible_line(&s.digest)) {
                         (visible_line(s.digest.get(..12).unwrap_or(&s.digest)))
