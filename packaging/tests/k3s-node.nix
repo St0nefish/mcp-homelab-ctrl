@@ -425,11 +425,18 @@ pkgs.testers.runNixOSTest {
         out = tool("homelab_secret_generate", {
             "app": "media", "name": "known.env", "key": "KNOWN", "replace": True, "reason": "t"})
         assert out["replaced"], out
+        # The new value makes new pods of a workload that mounts a path outside the node's
+        # roots: that is the owner's to do.
         out = tool("homelab_k3s_apply", apply)
-        assert out["settled"] and out["changes"], out
+        assert out["data"]["rule"] == "kube:host_path", out
+        assert cli("k3s apply media --wait-seconds 120")["settled"]
 
     with subtest("and nothing else: no new reach, no other application, no other path"):
-        edit("          terminationGracePeriodSeconds: 1", "          terminationGracePeriodSeconds: 1\n          hostNetwork: true")
+        edit("echo from a grant", "echo from the host")
+        box4.succeed(
+            "sed -i '/^      name: both$/,$ s/^          containers:/          hostNetwork: true\\n&/'"
+            " /srv/k3s/media/app.yaml; grep -q hostNetwork /srv/k3s/media/app.yaml"
+        )
         out = tool("homelab_k3s_apply", apply)
         assert out["data"]["rule"] == "kube:host_network", out
         out = tool("homelab_k3s_apply", apply, grant=False)
