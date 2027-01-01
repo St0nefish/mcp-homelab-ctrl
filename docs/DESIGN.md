@@ -372,7 +372,9 @@ On every managed node:
   - **Notifier** (`proposals/notify.rs`): best-effort Matrix notices and signed
     callbacks to the agent system that proposed.
   - **Dashboard** (`proposals/dashboard.rs`): the HTML page on which the owner
-    decides, on a listener of its own (§6.1).
+    decides, on a listener of its own (§6.1). For a pending compose `down` or `rmi`
+    it reads the nodes, with the admin's role, for the stopped containers that
+    would lose a network, and shows that to the owner only.
   - **Wiki index** (`proposals/index.rs`, `hlctrl_core::proposal_index`): with a
     state clone, every change into a final state queues the proposal in its own
     transaction, and a background drain writes one document per proposal to the
