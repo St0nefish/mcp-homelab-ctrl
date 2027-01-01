@@ -4,8 +4,8 @@
 
 Tracking issue: #18. A node can run single-node k3s beside Docker, and services move from one
 to the other over time. This record covers how the controller sees k3s (built with this
-record) and how it should change it (a sketch). Questions marked **open** are the owner's;
-where the code needed an answer it has the narrowest one, and that is said.
+record) and how it should change it (a sketch). Questions marked **open** are the owner's.
+Those marked **settled** have the answer the owner let stand, and may be reopened.
 
 ## Phases
 
@@ -19,40 +19,40 @@ where the code needed an answer it has the narrowest one, and that is said.
 The helper runs `k3s kubectl get --raw <fixed path>` with a credential of its own: a service
 account that may get and list pods, pod logs, events, workloads and pod metrics.
 
-**Open: which credential.** Built: (a).
+**Settled: which credential.** (a).
 
 | | (a) own read-only account | (b) k3s's admin kubeconfig | (c) admin kubeconfig, impersonating a read-only account |
 |---|---|---|---|
 | Setup per node | apply a manifest, write a kubeconfig | none | apply a manifest |
 | If a read op has a bug | can read what the role lists | cluster admin | limited while every call passes the flag |
-| New long-lived secret on the node | a read-only token, root only | none | none |
+| New secret on the node | a read-only token, root only, renewed by a timer and short-lived | none | none |
 
 The helper is root on the node, so it can reach the admin kubeconfig whichever is chosen. What
 (a) buys is that a mistake in the code cannot become a write or a Secret read.
 
-**Open: Secrets and the log scrub.** Built: the account cannot read Secrets, so a value that
+**Settled: Secrets and the log scrub.** The account cannot read Secrets, so a value that
 exists only in the cluster is not scrubbed from a log. Values that kustomize generates from a
-`secrets/` directory beside the manifests are, because the helper reads those files. Allowing
+`secrets/` directory beside the manifests are, because the helper reads those files. An answer
+says so when the pod uses a Secret that no such directory makes. Allowing
 the account to read Secrets would close that gap, and put every Secret of the cluster within
 reach of the read credential.
 
 ## Grants and namespaces
 
-**Open.** Built: no grant reaches k3s. A `node` rule does not cover a pod, a `project` rule does
+**Settled: an explicit namespace target**, built with phase 2. In phase 1 no grant reaches k3s. A `node` rule does not cover a pod, a `project` rule does
 not cover a namespace of the same name, and the helper refuses a tenant by itself.
 
 Why not map a project to the namespace of its name: existing grants would widen without anyone
 deciding it, and the names do not line up (one manifests directory can hold several
 namespaces, and the reverse).
 
-Proposed: a new grant target `{type: namespace, node, namespace}`, which covers the workloads,
-pods and, in phase 2, the manifests of that namespace. Left to decide:
+A new grant target `{type: namespace, node, namespace}`, which covers the workloads,
+pods and applications of that namespace:
 
-- whether a `node` rule covers every namespace (proposed: no, since such grants were written for
-  Docker projects);
-- how the CI runners' read access is granted (proposed: a namespace rule with `@read`);
-- what ties a manifests directory to its namespaces (proposed: the rendered objects, each of
-  which must be in the granted namespace).
+- a `node` rule covers no namespace, since such grants were written for Docker projects;
+- CI runners get a namespace rule with `@read`;
+- the rendered objects tie a manifests directory to its namespaces: each must be in a granted
+  one.
 
 ## Nodes with two engines
 
@@ -65,7 +65,7 @@ pods and, in phase 2, the manifests of that namespace. Left to decide:
 - k3s failing never hides Docker's answer, and is never reported as "not found".
 
 Not handled: `homelab_compose up` on the leftover compose project of a service that moved still
-starts a second copy. **Open:** whether that should ask first when a k3s workload has the name.
+starts a second copy. **Settled:** phase 2 makes it ask first when a k3s workload has the name.
 
 ## Phase 2: deploys, lifecycle, manifests (sketch)
 
@@ -80,12 +80,11 @@ starts a second copy. **Open:** whether that should ask first when a k3s workloa
   privileged, host namespaces, hostPath, added capabilities, devices. A tenant is held to its
   namespace: none of those beyond the baseline, and no cluster-scoped object, RBAC or object
   in another namespace.
-- **Credential.** A second one, used by the write ops only. **Open:** cluster admin, or an
-  account with a role per managed namespace (safer, but each new namespace needs a role
-  first).
-- **Floor.** hostPath must meet the host-path floor that binds do. **Open:** whether admission
-  policy in the cluster should enforce it as well, since an apply outside the controller skips
-  it.
+- **Credential.** A second one, used by the write ops only. **Settled:** an account with a
+  role per managed namespace, not cluster admin. Each new namespace needs a role first.
+- **Floor.** hostPath must meet the host-path floor that binds do. **Settled:** admission
+  policy in the cluster enforces it as well, since an apply outside the controller skips the
+  helper.
 - **Changelog.** The same entries, with the engine and namespace.
 
 ## Phase 3: exec and jobs (sketch)
