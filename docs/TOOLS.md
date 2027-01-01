@@ -5481,8 +5481,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   project in `server.yaml` `trusted_projects` (§Configuration); a spec
   cannot set it.
   `exec_privileged: true` on a rule listing `docker.exec`, `docker.copy_in`,
-  `compose.oneshot` or `compose.job` lets those ops reach a privileged
-  container (default `false`); on any other rule it is
+  `compose.oneshot`, `compose.job`, `kube.exec`, `kube.copy_in`, `kube.job` or `kube.build`
+  lets those ops reach a privileged container or pod (default `false`); on any other rule it is
   `exec_privileged_unused`. Each of these
   is omitted from the stored spec when unset, so a spec written without them
   is stored, and hashed, without them. The server resolves the
@@ -8861,8 +8861,9 @@ for the pods. Returns the diff's fields with `pruned`, `settled`, `workloads`
   a workload that runs with a root-equivalent item, a deleted NetworkPolicy
   (`kube:network_policy`), a claim that would go (`kube:claim_deletion`), a change to a
   ConfigMap or Secret that a pod reaching out of the namespace reads
-  (`kube:read_by_privileged`), a standards finding of severity `error` (`standards`), and
-  an object outside its namespaces. There is no
+  (`kube:read_by_privileged`), a change to a workload that can write above a host
+  path some pod mounts (`kube:writable_contains_mount`), a standards finding of severity
+  `error` (`standards`), and an object outside its namespaces. There is no
   grant allowance for these: the owner applies them once, and then they are
   what runs. A standards finding is fixed in the manifest, or excepted in `server.yaml`.
 - **Everyone** is refused a host path of the floor (`floor:host_path`), and one through a
@@ -8895,7 +8896,7 @@ shell, TTY or stdin. Returns `homelab_docker_exec`'s fields, scrubbed as
 helper stopped reading and the command may still run. An exit code of 1, 126
 or 127 can also be kubectl's own; `stderr` says. An admin is asked when the pod
 reaches the host or holds a service account token (`exec_privileged`); a tenant
-needs `exec_privileged` on a `kube.exec` rule for that namespace.
+(for whom a pod that can write above a host path some pod mounts counts too) needs `exec_privileged` on a `kube.exec` rule for that namespace.
 
 **`homelab_k3s_copy_in`** (`kube.copy_in`, mode `dynamic`, asks as exec does, with
 `exec_privileged` on its own rule): `pod`, and the rest as
@@ -8925,8 +8926,24 @@ workload the project did not build) and `build` (`exit_code`, the end of
 `stdout` and `stderr`); a build that failed is `ok: false`, `build_failed`.
 No registry has such an image, so the workload needs `imagePullPolicy`
 `IfNotPresent` or `Never`. A node without docker cannot build
-(`unavailable`). A tenant needs `compose.rebuild` on the project as well, and is
-`denied` (`kube:image_shared`) a tag that something outside its namespaces uses.
+(`unavailable`).
+
+The gates of a `homelab_compose` `rebuild` come first, since the helper records the
+render it builds as the project's baseline: the compose standards (`standards`), and for an
+**admin** the content approval, whose result is in `baseline` and `history`. An admin may
+build any tag.
+
+A **tenant** needs `compose.rebuild` on the project as well, and what it builds becomes the
+tag's image for every pod of the node, so it is `denied`:
+
+- a tag outside `localhost/<project>/` (`kube:image_name`). No registry serves that name, so
+  neither k3s's own images nor a manifest applied later means another image by it;
+- a tag that something outside its namespaces uses (`kube:image_shared`);
+- a tag that a pod, workload or CronJob that reaches out of its namespace runs
+  (`kube:image_privileged`), unless the `kube.build` rule has `exec_privileged`.
+
+When docker has another image under the tag once it is saved, the load is `conflict`
+(`changed`) and k3s keeps what it had.
 
 Pull and build, and `homelab_check` with `<namespace>/<name>` as `service`, act on the
 images of the node that is asked, not on those of other machines of its

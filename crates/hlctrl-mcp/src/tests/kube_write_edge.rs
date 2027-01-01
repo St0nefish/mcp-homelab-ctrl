@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use hlctrl_core::priv_client::testing::FakeHelper;
 use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::{
-    ComposeBuild, ComposeLocate, ContainerRow, CopyInResult, DockerPs, ExecResult, ExitResult,
-    ImageInspect, ImageRef, ItemStatus, RenderItem,
+    ComposeBuild, ComposeConfig, ComposeLocate, ConfigReport, ContainerRow, CopyInResult, DockerPs,
+    ExecResult, ExitResult, ImageInspect, ImageRef, ItemStatus, RenderItem,
 };
 use hlctrl_priv::proto::error::{ErrorKind, HelperError};
 use hlctrl_priv::proto::kube_ops::{
@@ -485,6 +485,15 @@ async fn images_of_a_workload() {
             ..compose_row("web", "web")
         }])
     });
+    let adds: Arc<Mutex<Vec<RenderItem>>> = Arc::default();
+    let items = Arc::clone(&adds);
+    h.on::<ComposeConfig, _>(move |_| {
+        Ok(ConfigReport {
+            ok: true,
+            items: items.lock().unwrap().clone(),
+            ..ConfigReport::default()
+        })
+    });
     let exit = Arc::new(Mutex::new(0));
     let code = Arc::clone(&exit);
     h.on_ctx::<ComposeBuild, _>(move |ctx, p| {
@@ -533,7 +542,7 @@ async fn images_of_a_workload() {
     assert_eq!(out["error"], "forbidden_by_grant", "{out}");
     assert!(h.calls_of(Method::ComposeBuild).is_empty());
     let both = grant_with(json!({"allow": [
-        {"ops": ["kube.build"],
+        {"ops": ["kube.build"], "exec_privileged": true,
          "target": {"type": "namespace", "node": "box4", "namespace": "media"}},
         {"ops": ["compose.rebuild"],
          "target": {"type": "project", "node": "box4", "project": "web"}}]}));
@@ -543,8 +552,26 @@ async fn images_of_a_workload() {
         assert_eq!(out["build"]["stdout"], "step 1", "{out}");
         assert_eq!(out["images"][0]["id"], "sha256:c1", "{out}");
     }
+    let Some(KubeRole::Tenant(t)) = sent(&roles, Method::KubeImageLoad).pop() else {
+        panic!("a grant loads as a tenant");
+    };
+    assert!(t.exec_privileged);
     assert!(h.calls_of(Method::ComposeRun).is_empty());
     let loads = h.calls_of(Method::KubeImageLoad).len();
+    // What the compose project newly reaches is asked about, as a rebuild does.
+    *adds.lock().unwrap() = vec![RenderItem {
+        service: Some("web".into()),
+        item: Item::Privileged,
+        elevated: true,
+        rule: "capability:privileged".into(),
+        status: ItemStatus::New,
+    }];
+    let builds = h.calls_of(Method::ComposeBuild).len();
+    let out = call!(owner(), homelab_k3s_build, build.clone());
+    assert!(asked(&out), "{out}");
+    assert_eq!(h.calls_of(Method::ComposeBuild).len(), builds);
+    adds.lock().unwrap().clear();
+
     *exit.lock().unwrap() = 1;
     let out = call!(owner(), homelab_k3s_build, build);
     assert_eq!(out["error"], "build_failed", "{out}");

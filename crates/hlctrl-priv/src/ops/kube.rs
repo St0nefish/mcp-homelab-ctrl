@@ -38,15 +38,15 @@ use crate::fsops::resolve::{RootFd, open_path};
 use crate::fsops::stat::kind_of;
 use crate::kube::generated::{self, Generated};
 use crate::kube::record::Records;
-use crate::kube::{Access, Api, ApiPath, judge, parse};
+use crate::kube::{Access, Api, ApiPath, judge, kinds, parse};
 use crate::path::NormPath;
 use crate::proto::docker_ops::LogsResult;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::kube_ops::{
-    KubeList, KubeListResult, KubeLogs, KubeLogsParams, KubePod, KubePodParams, KubeStats,
-    KubeStatsResult, Namespace, PodDetail, PodRow, WorkloadKind, WorkloadRow,
+    KUBE_LIST_MAX, KubeList, KubeListResult, KubeLogs, KubeLogsParams, KubePod, KubePodParams,
+    KubeStats, KubeStatsResult, Namespace, PodDetail, PodRow, WorkloadKind, WorkloadRow,
 };
-use crate::proto::kube_write::KubeRole;
+use crate::proto::kube_write::{KubeRole, ObjectRef};
 use crate::proto::types::{Kind, RelPath};
 use crate::server::{CallContext, Dispatcher};
 
@@ -163,6 +163,58 @@ fn bound(api: &Api<'_>) -> judge::Bound {
     }
 }
 
+/// Where pods come from, with where each object keeps its pod spec.
+const POD_SOURCES: [(ApiPath<'_>, &str); 5] = [
+    (ApiPath::Pods, "/spec"),
+    (ApiPath::CronJobs, "/spec/jobTemplate/spec/template/spec"),
+    (
+        ApiPath::Workloads(WorkloadKind::Deployment),
+        "/spec/template/spec",
+    ),
+    (
+        ApiPath::Workloads(WorkloadKind::StatefulSet),
+        "/spec/template/spec",
+    ),
+    (
+        ApiPath::Workloads(WorkloadKind::DaemonSet),
+        "/spec/template/spec",
+    ),
+];
+
+/// Every pod spec of the cluster: of what runs, and of what makes pods. For
+/// a judgement, so a list that is cut short is an error.
+fn pod_specs(api: &Api<'_>) -> Result<Vec<(ObjectRef, Value)>, HelperError> {
+    // Each read starts a kubectl, so they run side by side.
+    let got = std::thread::scope(|s| {
+        POD_SOURCES
+            .map(|(path, spec)| (spec, s.spawn(move || api.get(&path))))
+            .map(|(spec, h)| {
+                let got = h
+                    .join()
+                    .unwrap_or_else(|_| Err(HelperError::internal("a Kubernetes read panicked")));
+                (spec, got)
+            })
+    });
+    let mut out = Vec::new();
+    for (spec, got) in got {
+        let got = got?;
+        let (items, more) = parse::items(&got);
+        if more {
+            return Err(HelperError::limit_exceeded(
+                "objects of the cluster",
+                KUBE_LIST_MAX as u64,
+                KUBE_LIST_MAX as u64 + 1,
+            ));
+        }
+        out.extend(
+            items
+                .iter()
+                .filter_map(|v| Some((kinds::object_ref(v), v.pointer(spec)?.clone()))),
+        );
+    }
+    Ok(out)
+}
+
 fn list(env: &KubeEnv, role: &KubeRole) -> Result<KubeListResult, HelperError> {
     let api = &env.open(&env.read)?;
     let roots = super::compose::host_roots(&env.rt);
@@ -172,7 +224,7 @@ fn list(env: &KubeEnv, role: &KubeRole) -> Result<KubeListResult, HelperError> {
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        spec.is_some_and(|s| judge::reaches_out(s, ns, bound, &RealHostFs, &roots))
+        spec.is_some_and(|s| judge::reaches_out(s, ns, bound, &RealHostFs, &roots, None))
     };
     // Each read starts a kubectl, so they run side by side.
     let (pods, workloads) = std::thread::scope(|s| {

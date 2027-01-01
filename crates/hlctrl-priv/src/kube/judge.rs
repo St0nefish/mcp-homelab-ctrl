@@ -787,15 +787,67 @@ pub fn judge_bound(v: &Value, host: &dyn HostFs, bound: &Bound) -> Judged {
     j
 }
 
+/// The host paths that pods mount, each as it is written and where it leads.
+#[derive(Debug, Default)]
+pub struct Mounted(Vec<NormPath>);
+
+/// The host paths of the pod spec `spec`, and whether each is mounted writable.
+fn host_paths(spec: &Value, host: &dyn HostFs) -> Vec<(NormPath, bool)> {
+    let mut out = Vec::new();
+    for v in list(spec, "/volumes") {
+        let Ok(written) = NormPath::parse(text(v, "/hostPath/path")) else {
+            continue;
+        };
+        let rw = writable(spec, text(v, "/name"));
+        if let Ok(c) = host.canonicalize(&written)
+            && c.real != written
+        {
+            out.push((c.real, rw));
+        }
+        out.push((written, rw));
+    }
+    out
+}
+
+impl Mounted {
+    /// Of the pod specs `specs`.
+    pub fn of<'v>(specs: impl Iterator<Item = &'v Value>, host: &dyn HostFs) -> Self {
+        Self(
+            specs
+                .flat_map(|s| host_paths(s, host))
+                .map(|(p, _)| p)
+                .collect(),
+        )
+    }
+
+    /// The writable host path of `spec` that a path of these lies strictly
+    /// beneath. The kubelet looks a path up again whenever it starts a
+    /// container, one of a pod that is there already included, so a command in
+    /// such a pod could put a link in its place and choose what is mounted.
+    pub fn written_above(&self, spec: &Value, host: &dyn HostFs) -> Option<NormPath> {
+        host_paths(spec, host)
+            .into_iter()
+            .filter(|(_, rw)| *rw)
+            .map(|(q, _)| q)
+            .find(|q| {
+                self.0
+                    .iter()
+                    .any(|p| p.depth() > q.depth() && p.components().starts_with(q.components()))
+            })
+    }
+}
+
 /// Whether a command run in a pod of this spec, in `namespace`, reaches past
 /// it: a root-equivalent item, a path of the floor, one through a link others
-/// can change, or an identity in the cluster.
+/// can change, a writable one above what a pod mounts (`mounted`, when it is
+/// known), or an identity in the cluster.
 pub fn reaches_out(
     spec: &Value,
     namespace: &str,
     bound: &Bound,
     host: &dyn HostFs,
     roots: &HostRoots,
+    mounted: Option<&Mounted>,
 ) -> bool {
     let mut j = Judged::default();
     pod(&mut j, spec, host);
@@ -803,6 +855,7 @@ pub fn reaches_out(
     !j.floor.is_empty()
         || !j.links.is_empty()
         || bound.default_account(namespace, spec)
+        || mounted.is_some_and(|m| m.written_above(spec, host).is_some())
         || j.items
             .iter()
             .any(|(i, rule)| rule == SERVICE_ACCOUNT || elevated(i, &all, roots))
@@ -1123,12 +1176,39 @@ mod tests {
         );
     }
 
+    /// A writable mount above another one, in whichever pod that is.
+    #[test]
+    fn a_mount_above_another_is_found() {
+        let at = |path: &str, read_only: bool| {
+            json!({"volumes": [{"name": "v", "hostPath": {"path": path}}],
+                   "containers": [{"volumeMounts": [{"name": "v", "readOnly": read_only}]}]})
+        };
+        let inner = at("/srv/none/a/b", true);
+        let mounted = Mounted::of([&inner].into_iter(), &RealHostFs);
+        for (spec, above) in [
+            (at("/srv/none/a", false), true),
+            (at("/srv/none/a", true), false),
+            (at("/srv/none/a/b", false), false),
+            (at("/srv/none/a/bc", false), false),
+            (at("/srv/none/a/b/c", false), false),
+            (json!({}), false),
+        ] {
+            let got = mounted.written_above(&spec, &RealHostFs);
+            assert_eq!(got.is_some(), above, "{spec}");
+            let roots = HostRoots::new([NormPath::parse("/srv").unwrap()]);
+            let b = Bound::default();
+            let out = |m| reaches_out(&spec, "media", &b, &RealHostFs, &roots, m);
+            assert_eq!((out(Some(&mounted)), out(None)), (above, false), "{spec}");
+        }
+    }
+
     /// The namespace's own account counts when something gives it rights.
     #[test]
     fn a_default_account_with_rights_is_an_identity() {
         let roots = HostRoots::new([]);
         let to = |role: &str, s: Value| json!({"roleRef": {"name": role}, "subjects": [s]});
-        let out = |b: &Bound, spec: Value| reaches_out(&spec, "media", b, &RealHostFs, &roots);
+        let out =
+            |b: &Bound, spec: Value| reaches_out(&spec, "media", b, &RealHostFs, &roots, None);
         let group = |n: &str| json!({"kind": "Group", "name": n});
         for s in [
             json!({"kind": "ServiceAccount", "namespace": "media", "name": "default"}),

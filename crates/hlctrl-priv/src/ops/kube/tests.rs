@@ -87,12 +87,13 @@ case "$7" in
 esac
 "#;
 
-/// docker, whose images the project `docker-project` names built.
+/// docker, whose images `docker-project` gives the id and project of.
 const DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-*inspect*" web"*) cat '@T@/docker-project' ;;
+*inspect*web*) cat '@T@/docker-project' ;;
 *inspect*) echo 'Error response from daemon: No such image: x' >&2; exit 1 ;;
-"image save --output "*) printf built > "$4" ;;
+"image save --output "*) printf built > "$4"
+    [ ! -e '@T@/swapped' ] || echo 'sha256:x web' > '@T@/docker-project' ;;
 esac
 "#;
 
@@ -963,6 +964,7 @@ fn a_scale_writes_the_object_that_was_resolved() {
 #[test]
 fn an_exec_is_in_the_pod_that_was_resolved_and_scrubbed() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     let run = |role: &Value, uid: &str, spec: Value| {
         let mut v = pod();
         v["metadata"]["uid"] = json!("p1");
@@ -1001,9 +1003,48 @@ fn an_exec_is_in_the_pod_that_was_resolved_and_scrubbed() {
     }
 }
 
+/// The kubelet looks a path up again when it restarts a container, so who can
+/// write above a mount could choose what is mounted there.
+#[test]
+fn a_tenant_has_no_command_in_a_pod_that_writes_above_a_mount() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
+    let apps = fx.root.join("apps").display().to_string();
+    let with = |path: &str, image: &str| {
+        let path = format!("{apps}/{path}");
+        let mut s = plain(image);
+        s["volumes"] = json!([{"name": "v", "hostPath": {"path": path}}]);
+        s["containers"][0]["volumeMounts"] = json!([{"name": "v", "mountPath": "/v"}]);
+        s
+    };
+    fx.app(
+        &[deployment(with("a", "arm:2"))],
+        &[deployment(with("a", "arm:1"))],
+    );
+    let exec = json!({"namespace": "arm", "pod": "arm-1", "uid": "p1", "container": "arm",
+                      "argv": ["id"]});
+    let mut v = pod();
+    v["metadata"]["uid"] = json!("p1");
+    v["spec"] = with("a", "arm:1");
+    fx.put("pod.json", &v.to_string());
+    for (other, above) in [("a/b", true), ("b", false)] {
+        v["spec"] = with(other, "arm:1");
+        fx.put("pods.json", &json!({"items": [v.clone()]}).to_string());
+        let rule = |r: &Value| r["error"]["data"]["rule"].clone();
+        let r = fx.kube("kube.exec", &tenant(), exec.clone());
+        let want = |rule: &str| if above { json!(rule) } else { json!(null) };
+        assert_eq!(rule(&r), want("exec_into_privileged"), "{r}");
+        let r = fx.kube("kube.apply", &tenant(), arm(json!({})));
+        assert_eq!(rule(&r), want("kube:writable_contains_mount"), "{r}");
+        let r = fx.kube("kube.exec", &json!(ADMIN), exec.clone());
+        assert!(r.get("result").is_some(), "{r}");
+    }
+}
+
 #[test]
 fn a_file_is_copied_into_a_pod_and_read_back() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     std::fs::create_dir_all(fx.root.join("ctr/etc")).unwrap();
     let put_pod = |spec: Value| {
         let mut v = pod();
@@ -1076,7 +1117,8 @@ fn a_workloads_images_are_pulled_and_loaded() {
     let mut spec = plain("web:latest");
     spec["initContainers"] = json!([{"name": "setup", "image": "web:latest"}]);
     fx.put("deployment.json", &deployment(spec).to_string());
-    fx.put("docker-project", "web\n");
+    fx.put("docker-project", "sha256:w web\n");
+    fx.put("deployments.json", r#"{"items":[]}"#);
     let at = |role: &Value, more: Value| {
         let mut p = json!({"role": role, "namespace": "arm", "kind": "Deployment",
                            "name": "arm", "uid": "d1"});
@@ -1103,21 +1145,43 @@ fn a_workloads_images_are_pulled_and_loaded() {
         let more = json!({"project": project, "project_role": as_});
         fx.call("kube.image_load", at(role, more)).1
     };
-    let used = |namespace: &str| {
+    let used = |namespace: &str, mut spec: Value, more: Value| {
+        spec.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
         fx.put(
             "deployments.json",
-            &json!({"items": [{"metadata": {"namespace": namespace, "name": "x"},
-                "spec": {"template": {"spec": plain("docker.io/library/web")}}}]})
+            &json!({"items": [{"kind": "Deployment", "metadata": {"namespace": namespace,
+                "name": "x"}, "spec": {"template": {"spec": spec}}}]})
             .to_string(),
         );
     };
-    used("other");
+    let rule = |r: &Value| r["error"]["data"]["rule"].clone();
+    // A name that somebody else may mean, now or later, is the owner's to load.
     let r = load(&tenant(), "web", &mine);
-    assert_eq!(r["error"]["data"]["rule"], "kube:image_shared", "{r}");
-    used("arm");
-    let r = load(&tenant(), "web", &mine);
-    assert_eq!(r["result"]["images"][0]["before"], "pulled", "{r}");
+    assert_eq!(rule(&r), "kube:image_name", "{r}");
+    let r = load(&json!(ADMIN), "web", &json!(ADMIN));
     assert_eq!(r["result"]["images"][0]["id"], "built", "{r}");
+
+    let own = || plain("localhost/web/app");
+    fx.put("deployment.json", &deployment(own()).to_string());
+    used("other", own(), json!({}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(rule(&r), "kube:image_shared", "{r}");
+    used("arm", own(), json!({"hostPID": true}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(rule(&r), "kube:image_privileged", "{r}");
+    let may = json!({"tenant": {"namespaces": ["arm"], "exec_privileged": true}});
+    let r = load(&may, "web", &mine);
+    assert!(r.get("result").is_some(), "{r}");
+    used("arm", own(), json!({}));
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["result"]["images"][0]["id"], "built", "{r}");
+    assert!(!fx.root.join("state/kube/image.tar").exists());
+    // Another build took the tag while it was saved.
+    fx.put("swapped", "");
+    let r = load(&tenant(), "web", &mine);
+    assert_eq!(r["error"]["data"]["reason"], "changed", "{r}");
     assert!(!fx.root.join("state/kube/image.tar").exists());
     let r = load(&json!(ADMIN), "other", &json!(ADMIN));
     assert_eq!(r["error"]["data"]["kind"], "not_found", "{r}");
@@ -1128,6 +1192,7 @@ fn a_workloads_images_are_pulled_and_loaded() {
 #[test]
 fn jobs_are_made_counted_and_removed() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     fx.put("deployment.json", &deployment(plain("arm")).to_string());
     let made = |name: &str, label: &str| {
         json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "arm",

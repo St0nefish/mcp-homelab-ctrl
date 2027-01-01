@@ -1587,6 +1587,8 @@ On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do f
 - **An image of ours** is built by docker on the node: a compose project there that holds the
   `build` and the `image` the workload names, never started. `homelab_k3s_build` builds it and
   gives it to k3s. The workload needs `imagePullPolicy: IfNotPresent`, as no registry has it.
+  Name it `localhost/<project>/<service>:latest`: a **tenant** may build no other name, as the
+  tag is the whole node's (an **admin** may).
 - **What is left to a cluster admin:** namespaces, roles and bindings, custom resources, helm
   charts. They come back as `unmanaged`. A namespace the controller may not deploy to yet is
   opened on the node, with `packaging/k3s/allow-namespace.sh`.
@@ -1652,6 +1654,8 @@ for a `network_mode: service:` chain that names no service or loops.
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `runs_on_k3s` | k3s on the node runs a workload or a namespace of the compose project's name, so starting it would run the service twice. | Asked for approval instead; `hlctrl compose` refuses without `--beside-k3s`. | Use the `homelab_k3s_*` tools if the grant covers the namespace; else ask the owner. |
 | `denied`, rule `kube:*` | A change to k3s newly reaches out of its namespace (the rule says how), or deletes a NetworkPolicy (**k3s**). | Asked for approval instead. | Leave it out, or ask the owner to apply it once: what runs then stays usable. |
+| `denied`, rule `kube:image_name`, `kube:image_shared`, `kube:image_privileged` | A build for k3s would replace an image that is not the project's own, that others run, or that a pod reaching the host runs (**k3s**). | Never refused this. | Name it `localhost/<project>/<service>:latest`; else ask the owner to build it, or for `exec_privileged` on the `kube.build` rule. |
+| `denied`, rule `kube:writable_contains_mount` | The workload has a writable host path above one that a pod mounts, so a command in it could swap what that pod gets (**k3s**). | Never refused this. | Ask the owner to apply it, or to mount sibling directories. A command in such a pod needs `exec_privileged`. |
 | `denied`, rule `runs_in_compose` | A compose project of the workload's or application's name runs on the node, so k3s would run the service twice. | Asked for approval instead; `hlctrl k3s` refuses without `--beside-compose`. | Have the compose project stopped first; else ask the owner. |
 | `denied`, rule `floor:host_path_link` | A pod would mount a path through a symlink that others than root can change (**k3s**). | Refused too: nothing lifts it. | Write the directory the link leads to into the manifest. |
 | `denied`, rule `floor:host_path` | A pod would mount one of the node's own directories (**k3s**). | Refused too: nothing lifts it. | Mount a directory of the service's data. |

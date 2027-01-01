@@ -700,9 +700,30 @@ impl HomelabServer {
             .compose_target(principal, "compose.rebuild", service, Some(&w.node), &[])
             .await?;
         let project = built_as.project.project.clone();
-        let shown = json!({"node": w.node, "workload": w.label(), "project": project});
-        self.approve_k3s(principal, "homelab_k3s_build", OP, shown, Vec::new())
-            .await?;
+        // The build runs what the compose project says, and the helper records
+        // its render as the project's baseline: the gates of a rebuild.
+        let at = &built_as.project;
+        let (standards, check) = self
+            .run_standards(principal, &inv, at, &built_as.caller())
+            .await?
+            .unzip();
+        let mut shown = json!({"node": w.node, "workload": w.label(), "project": project});
+        crate::approval::content::with_standards(&mut shown, standards.as_ref());
+        let approved = if matches!(principal, Principal::Operator { .. }) {
+            const TOOL: &str = "homelab_k3s_build";
+            let why = Vec::new();
+            let all = &[];
+            let asked = self.approve_compose_render(
+                principal, &inv, at, TOOL, OP, shown, None, all, why, check,
+            );
+            let approved = asked.await?;
+            self.settle_approval(principal).await?;
+            approved
+        } else {
+            self.approve_k3s(principal, "homelab_k3s_build", OP, shown, Vec::new())
+                .await?;
+            None
+        };
         let entry = inv.get(&w.node).ok_or_else(|| HlError::UnknownNode {
             node: w.node.clone(),
         })?;
@@ -714,7 +735,7 @@ impl HomelabServer {
             "",
             principal.caller_role(),
         );
-        let scope = scope(principal, OP);
+        let scope = scope_at(principal, OP, &w.node, &w.workload.namespace);
         let cluster = self.cluster(&inv, &scope);
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         // The result keeps the tail of the output; the events are not shown.
@@ -726,7 +747,28 @@ impl HomelabServer {
             Some(done) => self.k3s_images_entry(OP, "build", &w, done, &call).await?,
             None => json!({"logged": false, "reason": "not_run"}),
         };
-        Ok(hlctrl_compose::k3s::build_body(&w, &built, changelog))
+        let mut body = hlctrl_compose::k3s::build_body(&w, &built, changelog);
+        if let Some(r) = &standards {
+            body["standards"] = r.to_value();
+        }
+        if !built.build.success {
+            return Ok(body);
+        }
+        // The helper has recorded the render it built, as of a rebuild.
+        match self.record_approved(approved, call.reason).await {
+            Some(r) => r.attach(&mut body),
+            None if matches!(principal, Principal::Operator { .. }) => {
+                if let Ok(project) = hlctrl_priv::proto::types::ProjectName::parse(&project) {
+                    let host = &entry.ssh_host;
+                    let tool = "homelab_k3s_build";
+                    body["history"] = self
+                        .baseline_history(&w.node, host, &project, tool, call.reason)
+                        .await;
+                }
+            }
+            None => {}
+        }
+        Ok(body)
     }
 
     pub(crate) async fn k3s_copy_in(

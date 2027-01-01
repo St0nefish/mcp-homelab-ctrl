@@ -449,6 +449,9 @@ pkgs.testers.runNixOSTest {
                      "secret.generate", "secret.copy", "secret.delete"], "target": on_k3s},
             {"ops": ["file.read", "file.list", "file.edit"],
              "target": {"type": "path", "node": "box4", "path": "/srv/k3s/media"}},
+            {"ops": ["kube.build"], "target": on_k3s},
+            {"ops": ["compose.rebuild"],
+             "target": {"type": "project", "node": "box4", "project": "site"}},
         ]}
         digest = hashlib.sha256(token.encode()).hexdigest()
         sql = (
@@ -505,6 +508,28 @@ pkgs.testers.runNixOSTest {
         out = tool("homelab_k3s_apply", apply)
         assert out["data"]["rule"] == "kube:host_path", out
         assert cli("k3s apply media --wait-seconds 120")["settled"]
+
+    with subtest("the grant builds its project's own image, and no other"):
+        def build():
+            return tool("homelab_k3s_build", {
+                "workload": "media/site", "service": "site", "reason": "test"})
+
+        dockerfile("three")
+        workload("site", "test.local/site:latest", "Never")
+        out = build()
+        assert out["data"]["rule"] == "kube:image_name", out
+        box4.succeed("sed -i s,test.local/site,localhost/site/web, /srv/apps/site/compose.yaml")
+        workload("site", "localhost/site/web", "Never")
+        out = build()
+        assert out["ok"] and out["images"][0]["changed"], out
+        runs("site", "three")
+        kube("""-n media patch deploy site -p '{"spec":{"template":{"spec":{"hostPID":true}}}}'""")
+        out = build()
+        assert out["data"]["rule"] == "kube:image_privileged", out
+        out = tool("homelab_k3s_build", {
+            "workload": "media/site", "service": "site", "reason": "test"}, grant=False)
+        assert out.get("ok") or out["error"].startswith("approval"), out
+        kube("-n media delete deploy site")
 
     with subtest("and nothing else: no new reach, no other application, no other path"):
         edit("echo from a grant", "echo from the host")
