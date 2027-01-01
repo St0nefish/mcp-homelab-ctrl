@@ -1117,8 +1117,6 @@ fn an_applications_secrets() {
     assert!(!fx.root.join("manifests/arm/secrets/token").exists());
 }
 
-/// A tenant reaches the secrets of an application that lies in its
-/// namespaces, and is told nothing of any other.
 /// The `secrets/` of an application are floored as a project's are: no file op
 /// reads, hashes or writes one, for the admin either, by any form of its path.
 #[test]
@@ -1184,6 +1182,8 @@ fn an_applications_files_are_scrubbed_with_its_own_secrets() {
     assert_eq!(scrubbed("README").unwrap_err().data["rule"], "tenant_scope");
 }
 
+/// A tenant reaches the secrets of an application that lies in its
+/// namespaces, and is told nothing of any other.
 #[test]
 fn a_tenant_reaches_the_secrets_of_its_applications_alone() {
     let Some(fx) = Fx::new(true) else { return };
