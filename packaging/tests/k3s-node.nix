@@ -359,6 +359,7 @@ pkgs.testers.runNixOSTest {
             "git init -q --bare -b master /var/lib/state.git;"
             "git clone -q /var/lib/state.git /var/lib/state; cd /var/lib/state;"
             "cp -r ${state}/. .; chmod -R u+w .; git config user.name t; git config user.email t@t;"
+            "printf 'approval:\n  gate:\n    static_token: approve_tool\n' >> server.yaml;"
             "git checkout -q -B master; git add -A; git commit -qm init; git push -q origin master"
         )
         box4.succeed(
