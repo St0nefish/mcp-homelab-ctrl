@@ -5211,7 +5211,7 @@ dashboard under a path strips that path before forwarding:
 |---|---|
 | `GET /` | `303` to `/proposals` |
 | `GET /proposals` | The list: pending proposals by priority (highest first), then age (oldest first), at most 100; below them the 50 most recently changed others, decided ones dimmed and those `resolved`, `superseded` or `expired` dimmer |
-| `GET /proposals/{id}` | One proposal: source, dedupe key, proposer, grant, priority, age, rationale, evidence, decision and result, every step (index, tool, arguments, resolved target, digest, state, result), the earlier proposals with the same source and dedupe key, and, only while it is pending, the approve and deny forms. `404` for an unknown or malformed id |
+| `GET /proposals/{id}` | One proposal: source, dedupe key, proposer, grant, priority, age, rationale, evidence, decision and result, every step (index, tool, arguments, resolved target, digest, state, result), the earlier proposals with the same source and dedupe key, and, only while it is pending, for each step that is a compose `down` or `rmi` the stopped containers that lose a network (below), and the approve and deny forms. `404` for an unknown or malformed id |
 | `POST /proposals/{id}/approve` | Approve (below) |
 | `POST /proposals/{id}/deny` | Deny, with an optional `reason` (below) |
 | `GET /assets/dashboard.css` | The stylesheet |
@@ -5225,6 +5225,18 @@ step's arguments (bounded at that size when proposed) are always shown whole;
 only a larger value is cut, with an explicit `[N bytes omitted]` marker, never
 silently. Links,
 form actions and redirects are built from the integer id only.
+
+**Stopped containers that lose a network.** For each step of a pending
+proposal that is a `homelab_compose_remove` `down` or `rmi`, the page shows the
+`stopped_users` report of that tool (§`homelab_compose_remove`) as an admin
+reads it: the stopped containers of other projects that need a network the step
+removes, and what could not be checked. It is read from the nodes each time the
+page is opened, which can take up to about 12 seconds, and a failed read never
+keeps the page or the forms away. Each step is judged as the run would reach
+it: the projects that earlier steps take down on that node are gone, those of
+later steps are not. It is for the owner only: it is not stored, no
+proposal tool gives it to a grant, and it is not part of `revision`, so the
+proposal can be decided when it has changed since.
 
 **Deciding.** A decision is a form-urlencoded POST of at most 32 KiB (`413`
 past it) with the fields `token`, `revision` and, for a denial, `reason`; any
@@ -6660,8 +6672,8 @@ compose files and runs `docker compose`.
   - **tenant:** nothing beyond its own project's containers is read, `needs` is
     always empty, and `not_checked` says that other projects' stopped
     containers were not checked, whether or not there are any. When a grant
-    proposes a `down` or `rmi` (§The proposals dashboard), the dashboard does
-    not show the owner this list either: run the preflight as an admin first.
+    proposes a `down` or `rmi`, the owner sees the admin's list on the proposal's
+    page (§The proposals dashboard); the grant does not.
 
 - An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
