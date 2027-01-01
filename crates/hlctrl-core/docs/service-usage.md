@@ -1561,8 +1561,14 @@ On a node that runs k3s the `homelab_k3s_*` tools do what the compose tools do f
 - **The unit is an application**: a directory of the node's manifests directory with a
   `kustomization.yaml`. `homelab_which` tells the workloads, not the directory. Keep everything
   in that directory: a base outside it, a remote resource, a helm chart or a symlink is
-  refused. Values go in its `secrets/`, through a `secretGenerator`; the file and secret tools do
-  not write there, so the owner does.
+  refused.
+- **Secrets** go in its `secrets/`: write them with the secret tools (**secrets**) and `app` in
+  place of `service`, and name the file in a `secretGenerator` (`envs: [secrets/web.env]`, or
+  `files`) of the kustomization. Never put a value in a manifest. An env file there is
+  `KEY=value` without quotes. The cluster has the new value after the next `homelab_k3s_apply`.
+  A **tenant** needs the op on its `namespace` rule, and a kustomization that names that
+  namespace as its `namespace`. An **admin** can copy a compose project's secret over
+  (`homelab_secret_copy` with `to_app`).
 - **Change loop:** read and edit the manifests (`homelab_file_read`, `homelab_file_edit`), look at
   `homelab_k3s_diff`, then `homelab_k3s_apply`. Apply waits for the pods; `settled: false` means
   they did not come up: read `homelab_logs` (`previous` after a crash) and `homelab_inspect`.

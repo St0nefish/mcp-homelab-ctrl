@@ -61,6 +61,7 @@
 //! or `SSH_IDENTITY_OP_REF` for the SSH key (written to tmpfs). The service
 //! account token is the one credential still mounted. See [`startup_secrets`].
 
+use crate::k3s::secrets::Place;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -1324,12 +1325,35 @@ struct FileAttrsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretListParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
 }
+
+/// The two things a secret can belong to, as each tool's arguments name them.
+macro_rules! placed {
+    ($($params:ty),+) => {$(
+        impl $params {
+            fn place(&self) -> Result<Place<'_>, HlError> {
+                Place::of(("service", "app"), self.service.as_deref(), self.app.as_deref())
+            }
+        }
+    )+};
+}
+placed!(
+    SecretListParams,
+    SecretSetParams,
+    SecretGenerateParams,
+    SecretDeleteParams
+);
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeBaselineParams {
@@ -1812,8 +1836,14 @@ struct ComposeStandardsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretSetParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -1875,8 +1905,14 @@ struct SecretCheckParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretGenerateParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -1960,8 +1996,14 @@ struct SecretWireParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretDeleteParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -2001,16 +2043,27 @@ struct SecretDeleteParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretCopyParams {
-    /// The service whose secret is copied.
-    from_service: String,
+    /// The service whose secret is copied. Either this or `from_app`.
+    #[serde(default)]
+    from_service: Option<String>,
+    /// The k3s application whose secret is copied; only to another one
+    /// (`to_app`).
+    #[serde(default)]
+    from_app: Option<String>,
     /// The source secret's name in `from_service`'s secret directory.
     from_name: String,
     /// The env-file key to copy, when `from_name` ends `.env` (required
     /// then, refused otherwise).
     #[serde(default)]
     from_key: Option<String>,
-    /// The service the secret is copied to, on the same node.
-    to_service: String,
+    /// The service the secret is copied to, on the same node. Either this or
+    /// `to_app`.
+    #[serde(default)]
+    to_service: Option<String>,
+    /// The k3s application the secret is copied to, on the same node. Out of a
+    /// compose project (`from_service`) the admin only.
+    #[serde(default)]
+    to_app: Option<String>,
     /// The destination secret's name in `to_service`'s secret directory.
     to_name: String,
     /// The env-file key to set, when `to_name` ends `.env` (required then,
@@ -4704,7 +4757,8 @@ impl HomelabServer {
                        the key names it assigns (`keys`) and each value's length \
                        (`key_lengths`), never a value; `keys_error` says why they could not be \
                        listed. No hash or fingerprint is returned, and secret content is never \
-                       readable through any tool."
+                       readable through any tool. `app` in place of `service` lists the \
+                       `secrets/` of a k3s application."
     )]
     async fn homelab_secret_list(
         &self,
@@ -4713,13 +4767,22 @@ impl HomelabServer {
         const OP: &str = "secret.list";
         let result = async {
             let principal = Self::caller()?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    return self
+                        .app_secret_list(&principal, app, p.node.as_deref())
+                        .await;
+                }
+            };
             // The project is authorized before its directory is resolved:
             // nothing of a project outside the grant is looked at.
             let (inv, project) = self
-                .project_target(&principal, OP, &p.service, p.node.as_deref())
+                .project_target(&principal, OP, service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), None)?;
-            self.list_secrets_of(&inv, project).await
+            let listed = self.list_secrets_of(&inv, project).await?;
+            Ok(serde_json::to_value(listed).expect("a listing is plain data"))
         }
         .await;
         reply(result)
@@ -4736,7 +4799,9 @@ impl HomelabServer {
                        that is empty or holds ' \\ NUL CR LF, a file with a repeated key or an \
                        unclosed quote, or a key whose current value spans lines. \
                        Returns secret_backend_unavailable if no service-account token is \
-                       configured."
+                       configured. `app` in place of `service` writes to the `secrets/` of a \
+                       k3s application, an env key as KEY=value (what kustomize reads), and \
+                       reaches the cluster with the next homelab_k3s_apply."
     )]
     async fn homelab_secret_set(
         &self,
@@ -4778,10 +4843,38 @@ impl HomelabServer {
             }));
         };
 
+        let service = match p.place() {
+            Ok(Place::Service(s)) => s,
+            Ok(Place::App(app)) => {
+                if p.owner.is_some() || p.group.is_some() {
+                    return Json(ToolOutput::err(&HlError::InvalidInput {
+                        message: "owner and group are for a compose project's secret: only the \
+                                  node's helper reads a k3s application's"
+                            .to_string(),
+                    }));
+                }
+                let req = hlctrl_core::kube::secrets::AppSecretSet {
+                    target: SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    },
+                    op_ref: &op_ref,
+                    resolver: resolver.as_ref(),
+                    transform: secret_transform(p.transform),
+                };
+                let call = k3s::Call {
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                    changelog: p.changelog,
+                };
+                return reply(self.app_secret_set(&principal, app, req, call).await);
+            }
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         // `secret.set` is not grantable, so a grant never gets here through
         // `call_tool`; the check stands regardless.
         let (inv, project) = match self
-            .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+            .secret_project_target(&principal, OP, service, p.node.as_deref())
             .await
             .and_then(|(inv, project)| {
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
@@ -4881,7 +4974,8 @@ impl HomelabServer {
                        never leaves the node. A new whole secret is 0400, a new env file 0600. \
                        An existing secret or key is refused (`conflict`, reason `exists`) \
                        unless `replace` is true. Takes the project lock and a `pre-` snapshot \
-                       first."
+                       first. `app` in place of `service` writes to the `secrets/` of a k3s \
+                       application, for the next homelab_k3s_apply."
     )]
     async fn homelab_secret_generate(
         &self,
@@ -4897,8 +4991,22 @@ impl HomelabServer {
             };
             target.check()?;
             let bytes = secret_bytes(p.bytes)?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let how = (bytes, secret_alphabet(p.alphabet), p.replace);
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_generate(&principal, app, target, how, call)
+                        .await;
+                }
+            };
             let (inv, project) = self
-                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                .secret_project_target(&principal, OP, service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
             let mode = self.entry_mode(
@@ -4945,7 +5053,8 @@ impl HomelabServer {
                        $. An existing destination secret or key is refused (`conflict`, reason \
                        `exists`) unless `replace` is true. Takes both projects' locks and a \
                        `pre-` snapshot of the destination first. A grant must cover both \
-                       services."
+                       services. `to_app` copies to a k3s application, from another \
+                       (`from_app`) or, for the admin, from a service."
     )]
     async fn homelab_secret_copy(
         &self,
@@ -4967,6 +5076,36 @@ impl HomelabServer {
             from.check()?;
             to.check()?;
             check_copy_shape(&from, &to)?;
+            let source = Place::of(
+                ("from_service", "from_app"),
+                p.from_service.as_deref(),
+                p.from_app.as_deref(),
+            )?;
+            let dest = Place::of(
+                ("to_service", "to_app"),
+                p.to_service.as_deref(),
+                p.to_app.as_deref(),
+            )?;
+            let (from_service, to_service) = match (source, dest) {
+                (Place::Service(f), Place::Service(t)) => (f, t),
+                (_, Place::App(app)) => {
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_copy(&principal, (source, from), (app, to), p.replace, call)
+                        .await;
+                }
+                (Place::App(_), Place::Service(_)) => {
+                    return Err(HlError::InvalidInput {
+                        message: "a k3s application's secret is copied only to another \
+                                  application (to_app)"
+                            .to_string(),
+                    });
+                }
+            };
             // Each side is resolved and authorized on its own: a grant must
             // cover both projects, and either one outside it is the uniform
             // refusal.
@@ -4974,10 +5113,10 @@ impl HomelabServer {
             let ((inv, source), (_, dest)) = self
                 .gathered(&principal, async {
                     let source = self
-                        .secret_project_target(&principal, OP, &p.from_service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, from_service, p.node.as_deref())
                         .await?;
                     let dest = self
-                        .secret_project_target(&principal, OP, &p.to_service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, to_service, p.node.as_deref())
                         .await?;
                     Ok((source, dest))
                 })
@@ -5128,7 +5267,8 @@ impl HomelabServer {
                        value — beside `would`: `remove`, `nothing` when the secret or the key is \
                        not there, or `refuse` with the delete's own error in `would_refuse` \
                        (a symlink, a directory, a hardlinked file). The preflight is its own op, \
-                       `secret.delete_preflight`."
+                       `secret.delete_preflight`. `app` in place of `service` deletes from the \
+                       `secrets/` of a k3s application."
     )]
     async fn homelab_secret_delete(
         &self,
@@ -5142,12 +5282,29 @@ impl HomelabServer {
             let principal = Self::caller()?;
             let key = env_key_param(p.key.as_deref())?;
             check_delete_target(&p.name, key.as_ref())?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let target = SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    };
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_delete(&principal, app, target, false, call)
+                        .await;
+                }
+            };
             // The project's `self_target` and the delete's `secret_delete`
             // are asked once, together, before anything changes.
             let (inv, project) = self
                 .gathered(&principal, async {
                     let (inv, project) = self
-                        .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, service, p.node.as_deref())
                         .await?;
                     self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
                     self.approve_secret_delete(&principal, &project.0, &p.name, p.key.as_deref())
@@ -5195,11 +5352,27 @@ impl HomelabServer {
             let key = env_key_param(p.key.as_deref())?;
             // The same refusals the delete makes before it asks anything.
             check_delete_target(&p.name, key.as_ref())?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let target = SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    };
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        ..k3s::Call::default()
+                    };
+                    return self
+                        .app_secret_delete(&principal, app, target, true, call)
+                        .await;
+                }
+            };
             // The same resolution, gathering its `self_target` ask instead of
             // asking it: a preflight is never where an approval comes from.
             let (inv, project) = approval::deferring(async {
                 let (inv, project) = self
-                    .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                    .secret_project_target(&principal, OP, service, p.node.as_deref())
                     .await?;
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
                 Ok::<_, HlError>((inv, project))
@@ -19474,7 +19647,8 @@ mod tests {
                 let Json(out) = server
                     .homelab_secret_set(Parameters(SecretSetParams {
                         changelog: None,
-                        service: "myapp".to_string(),
+                        service: Some("myapp".to_string()),
+                        app: None,
                         node: None,
                         name: "tok".to_string(),
                         key: None,
@@ -19854,7 +20028,8 @@ mod tests {
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
@@ -19890,7 +20065,8 @@ mod tests {
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
@@ -20294,7 +20470,8 @@ nodes:
                 n.server
                     .homelab_secret_set(Parameters(SecretSetParams {
                         changelog: None,
-                        service: "myapp".into(),
+                        service: Some("myapp".to_string()),
+                        app: None,
                         node: Some("box4".into()),
                         name: "tok2".into(),
                         key: None,
@@ -24191,10 +24368,12 @@ nodes:
 
         fn copy_params(from: (&str, Option<&str>), to: (&str, Option<&str>)) -> SecretCopyParams {
             SecretCopyParams {
-                from_service: "myapp".into(),
+                from_service: Some("myapp".to_string()),
+                from_app: None,
                 from_name: from.0.into(),
                 from_key: from.1.map(str::to_string),
-                to_service: "seerr".into(),
+                to_service: Some("seerr".to_string()),
+                to_app: None,
                 to_name: to.0.into(),
                 to_key: to.1.map(str::to_string),
                 node: None,
@@ -24206,7 +24385,8 @@ nodes:
 
         fn generate_params(name: &str, key: Option<&str>) -> SecretGenerateParams {
             SecretGenerateParams {
-                service: "myapp".into(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: None,
                 name: name.into(),
                 key: key.map(str::to_string),
@@ -24393,7 +24573,7 @@ nodes:
                 };
                 let generate = || {
                     let mut generate = generate_params("token", None);
-                    generate.service = own.into();
+                    generate.service = Some(own.to_string());
                     n.server.homelab_secret_generate(Parameters(generate))
                 };
                 let mut rules = copy_rule(&["myapp", "seerr"]);
@@ -24477,7 +24657,8 @@ nodes:
 
         fn delete_params(name: &str, key: Option<&str>) -> SecretDeleteParams {
             SecretDeleteParams {
-                service: "myapp".into(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: None,
                 name: name.into(),
                 key: key.map(str::to_string),
@@ -24855,7 +25036,8 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_secret_list(Parameters(SecretListParams {
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    app: None,
                     node: None,
                 }))
                 .await;
@@ -25094,7 +25276,8 @@ nodes:
         fn params(name: &str, key: Option<&str>) -> SecretSetParams {
             SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: name.to_string(),
                 key: key.map(str::to_string),
@@ -25265,7 +25448,8 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_secret_list(Parameters(SecretListParams {
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    app: None,
                     node: Some("box4".to_string()),
                 }))
                 .await;

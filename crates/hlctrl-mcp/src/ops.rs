@@ -564,22 +564,27 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // the value leaving it; writing a value from 1Password is not. A copy
     // reads one project's secret into another, so a grant names both
     // projects (each authorized on its own) and never a whole node.
-    entry("homelab_secret_list", &["secret.list"], Project, true),
+    // Each also names the `secrets/` of a k3s application, by its namespace.
+    also(
+        entry("homelab_secret_list", &["secret.list"], Project, true),
+        Namespace,
+    ),
     entry("homelab_secret_set", &["secret.set"], Project, false),
     // The dry run of a set: resolves a reference with the same account, so it
     // is as ungrantable as the set, and it names no project.
     entry("homelab_secret_check", &["secret.check"], Global, false),
-    entry(
-        "homelab_secret_generate",
-        &["secret.generate"],
-        Project,
-        true,
+    also(
+        entry(
+            "homelab_secret_generate",
+            &["secret.generate"],
+            Project,
+            true,
+        ),
+        Namespace,
     ),
-    no_node_rule(entry(
-        "homelab_secret_copy",
-        &["secret.copy"],
-        Project,
-        true,
+    no_node_rule(also(
+        entry("homelab_secret_copy", &["secret.copy"], Project, true),
+        Namespace,
     )),
     // Wiring a secret edits the project's compose file to deliver it: a
     // grant names the project, never a whole node.
@@ -591,11 +596,14 @@ pub const TOOL_OPS: &[ToolOps] = &[
     )),
     // Deleting a secret destroys it (a `pre-` snapshot is the way back): a
     // grant names the project it may delete in, never a whole node.
-    no_node_rule(entry(
-        "homelab_secret_delete",
-        &["secret.delete", "secret.delete_preflight"],
-        Project,
-        true,
+    no_node_rule(also(
+        entry(
+            "homelab_secret_delete",
+            &["secret.delete", "secret.delete_preflight"],
+            Project,
+            true,
+        ),
+        Namespace,
     )),
     // Datasets and snapshots: each needs its storage capability, so none is
     // served on a fleet without a node that has it.

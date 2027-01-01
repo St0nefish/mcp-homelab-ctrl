@@ -502,6 +502,21 @@ fn lexical_project_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
         .map(|r| c[r.path.depth()..].to_vec())
 }
 
+/// The components of `abs` below the node's k3s manifests directory, as
+/// [`lexical_project_rel`] matches them, for the floor's `secret_dir` test: a
+/// `secrets` directory there is what a kustomization makes Secrets from. The
+/// manifests directory stands as the first component, since it can have a
+/// `secrets/` itself.
+fn lexical_manifests_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
+    let base = rt.policy.kubernetes()?.manifests();
+    let (c, depth) = (abs.components(), base.depth());
+    let beneath = c.len() >= depth
+        && c.iter()
+            .zip(base.components())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    (beneath && depth > 0).then(|| c[depth - 1..].to_vec())
+}
+
 /// The floor rule that judges `op` on `abs` for `caller`: the helper's own
 /// files ([`integrity::HelperFiles::judge`]) and [`floor_binding`], the
 /// stricter winning ([`crate::floor::stricter`]). `project_rel` is `abs`
@@ -514,6 +529,9 @@ fn lexical_project_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
 /// meets `secret_dir` exactly as the live file would. Every candidate is
 /// judged and the strictest answer holds: a guess that names no real
 /// original can only refuse more.
+///
+/// A `secrets/` in the node's k3s manifests directory is a `secret_dir` too,
+/// whatever root the path was named by.
 pub fn path_floor(
     rt: &Runtime,
     abs: &NormPath,
@@ -526,13 +544,16 @@ pub fn path_floor(
         integrity::HelperFiles::of(rt).judge(abs, op, caller, ancestors),
         floor_binding(abs, project_rel, op, caller),
     );
+    let judged = |acc, at: &NormPath, rel: Option<Vec<String>>| {
+        let rel: Option<Vec<&str>> = rel.as_ref().map(|r| r.iter().map(String::as_str).collect());
+        crate::floor::stricter(acc, floor_binding(at, rel.as_deref(), op, caller))
+    };
+    let own = judged(own, abs, lexical_manifests_rel(rt, abs));
     crate::floor::snapshot_live_paths(abs)
         .iter()
         .fold(own, |acc, live| {
-            let rel = lexical_project_rel(rt, live);
-            let rel: Option<Vec<&str>> =
-                rel.as_ref().map(|r| r.iter().map(String::as_str).collect());
-            crate::floor::stricter(acc, floor_binding(live, rel.as_deref(), op, caller))
+            let acc = judged(acc, live, lexical_project_rel(rt, live));
+            judged(acc, live, lexical_manifests_rel(rt, live))
         })
 }
 

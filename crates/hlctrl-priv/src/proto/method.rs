@@ -167,6 +167,11 @@ methods! {
     KubeJobStart => "kube.job_start",
     KubeJobList => "kube.job_list",
     KubeJobRemove => "kube.job_remove",
+    KubeSecretList => "kube.secret_list",
+    KubeSecretSet => "kube.secret_set",
+    KubeSecretGenerate => "kube.secret_generate",
+    KubeSecretCopy => "kube.secret_copy",
+    KubeSecretDelete => "kube.secret_delete",
 }
 
 impl Method {
@@ -237,6 +242,7 @@ impl Method {
             | Method::KubeStats
             | Method::KubeDiff
             | Method::KubeJobList
+            | Method::KubeSecretList
             | Method::ComposeNetworks => false,
             Method::KubeApply
             | Method::KubeRemove
@@ -244,6 +250,10 @@ impl Method {
             | Method::KubeExec
             | Method::KubeJobStart
             | Method::KubeJobRemove
+            | Method::KubeSecretSet
+            | Method::KubeSecretGenerate
+            | Method::KubeSecretCopy
+            | Method::KubeSecretDelete
             | Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
@@ -396,6 +406,11 @@ impl Method {
             | Method::KubeJobStart
             | Method::KubeJobList
             | Method::KubeJobRemove
+            | Method::KubeSecretList
+            | Method::KubeSecretSet
+            | Method::KubeSecretGenerate
+            | Method::KubeSecretCopy
+            | Method::KubeSecretDelete
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet

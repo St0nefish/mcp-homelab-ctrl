@@ -26,6 +26,7 @@ use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource};
 use crate::policy::load::parse_policy;
 use crate::proto::ops::{Features, Platform};
+use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 
@@ -137,7 +138,8 @@ impl Fx {
         };
         let policy = parse_policy(&format!(
             "version: 1\npeer_uid: {uid}\nroots:\n  apps:\n    path: \"{r}/apps\"\n    \
-             projects: true\n{section}"
+             projects: true\n  k3s:\n    path: \"{r}/manifests\"\nfs:\n  allow_paths: \
+             [\"{r}/manifests/**\"]\n{section}"
         ))
         .unwrap();
         let roots = match Roots::open(&policy) {
@@ -188,6 +190,11 @@ impl Fx {
 
     /// The output stream and the response of one call.
     fn call(&self, method: &str, params: Value) -> (String, Value) {
+        self.call_with(method, params, None)
+    }
+
+    /// [`call`](Self::call), with what it reads from its input stream.
+    fn call_with(&self, method: &str, params: Value, input: Option<&[u8]>) -> (String, Value) {
         let mut d = Dispatcher::new();
         register_with(
             &mut d,
@@ -219,6 +226,14 @@ impl Fx {
         }
         .to_line();
         client.write_all(&line).unwrap();
+        if let Some(bytes) = input {
+            for l in data_notifications(1, STREAM_IN, bytes) {
+                client.write_all(&l.to_line()).unwrap();
+            }
+            client
+                .write_all(&end_notification(1, STREAM_IN).to_line())
+                .unwrap();
+        }
         let mut reader = BufReader::new(client.try_clone().unwrap());
         let mut out = Vec::new();
         let resp = loop {
@@ -1034,4 +1049,234 @@ fn jobs_are_made_counted_and_removed() {
     assert_eq!(r["result"]["name"], "arm-job-1", "{r}");
     let sent = std::fs::read_to_string(fx.root.join("delete.json")).unwrap();
     assert!(sent.contains(r#""uid":"j1""#), "{sent}");
+}
+
+fn secret_call(fx: &Fx, method: &str, mut p: Value, tenant: Option<&str>) -> Value {
+    p["role"] = match tenant {
+        Some(ns) => json!({"tenant": {"namespaces": [ns]}}),
+        None => json!("admin"),
+    };
+    fx.call(method, p).1
+}
+
+/// What the secret ops write is what kustomize reads, and no answer holds a
+/// value.
+#[test]
+fn an_applications_secrets() {
+    let Some(fx) = Fx::new(true) else { return };
+    let read = |f: &str| std::fs::read_to_string(fx.root.join("manifests").join(f)).unwrap();
+    let set = |name: &str, key: Option<&str>, value: &str| {
+        let mut to = json!({"app": "arm", "name": name});
+        if let Some(k) = key {
+            to["key"] = json!(k);
+        }
+        let p = json!({"role": "admin", "to": to, "value": StreamIn::for_bytes(value.as_bytes())});
+        fx.call_with("kube.secret_set", p, Some(value.as_bytes())).1
+    };
+    let r = set("arr.env", Some("URL"), "it's #1 $x");
+    assert_eq!(r["result"]["created"], false, "{r}");
+    assert_eq!(
+        read("arm/secrets/arr.env"),
+        "API_KEY=hunter22\nURL=it's #1 $x\n"
+    );
+    let r = set("arr.env", Some("API_KEY"), "hunter33");
+    assert_eq!(r["result"]["replaced"], true, "{r}");
+    let r = set("arr.env", Some("URL"), " edge ");
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+    assert!(!r.to_string().contains("edge "), "{r}");
+    let r = set("token", None, "a\nb\n");
+    assert_eq!(r["result"]["created"], true, "{r}");
+    assert_eq!(read("arm/secrets/token"), "a\nb\n");
+
+    let generate = |app: &str, name: &str, replace: bool| {
+        let to = json!({"app": app, "name": name, "key": "K"});
+        secret_call(
+            &fx,
+            "kube.secret_generate",
+            json!({"to": to, "replace": replace}),
+            None,
+        )
+    };
+    assert_eq!(
+        generate("whoami", "a.env", false)["result"]["created"],
+        true
+    );
+    let first = read("whoami/secrets/a.env");
+    assert!(
+        first.starts_with("K=") && first.len() == 2 + 64 + 1,
+        "{first}"
+    );
+    assert_eq!(
+        generate("whoami", "a.env", false)["error"]["data"]["reason"],
+        "exists"
+    );
+    assert_eq!(
+        generate("whoami", "a.env", true)["result"]["replaced"],
+        true
+    );
+    assert_ne!(read("whoami/secrets/a.env"), first);
+    assert_eq!(kind(&generate("nothing", "a.env", false)), "not_found");
+
+    // Across applications, and out of a compose project.
+    std::fs::create_dir_all(fx.root.join("apps/web/secrets")).unwrap();
+    std::fs::write(fx.root.join("apps/web/compose.yaml"), "services: {}\n").unwrap();
+    std::fs::write(fx.root.join("apps/web/secrets/w.env"), "PW='p w'\n").unwrap();
+    let to = json!({"app": "arm", "name": "arr.env", "key": "PW"});
+    for from in [
+        json!({"project": {"project": "web", "name": "w.env", "key": "PW"}}),
+        json!({"app": {"app": "arm", "name": "arr.env", "key": "API_KEY"}}),
+    ] {
+        let p = json!({"from": from, "to": to, "replace": true});
+        let r = secret_call(&fx, "kube.secret_copy", p, None);
+        assert!(r["result"].is_object(), "{r}");
+    }
+    assert_eq!(
+        read("arm/secrets/arr.env"),
+        "API_KEY=hunter33\nURL=it's #1 $x\nPW=hunter33\n"
+    );
+
+    let r = secret_call(&fx, "kube.secret_list", json!({"app": "arm"}), None);
+    let names: Vec<&str> = r["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["arr.env", "token"], "{r}");
+    assert!(!r.to_string().contains("hunter"), "{r}");
+
+    let delete = |p: Value| secret_call(&fx, "kube.secret_delete", p, None);
+    let r = delete(json!({"app": "arm", "name": "arr.env", "key": "URL"}));
+    assert!(r["result"]["after"].is_object(), "{r}");
+    assert_eq!(
+        read("arm/secrets/arr.env"),
+        "API_KEY=hunter33\nPW=hunter33\n"
+    );
+    let r = delete(json!({"app": "arm", "name": "token"}));
+    assert!(r["result"]["before"].is_object(), "{r}");
+    assert!(!fx.root.join("manifests/arm/secrets/token").exists());
+}
+
+/// The `secrets/` of an application are floored as a project's are: no file op
+/// reads, hashes or writes one, for the admin either, by any form of its path.
+#[test]
+fn an_applications_secrets_are_no_files() {
+    use crate::floor::FloorRule;
+    use crate::guard::Operation;
+    use crate::ops::caller::Caller;
+
+    let Some(fx) = Fx::new(true) else { return };
+    let role = serde_json::from_value(json!({"tenant": {"projects": []}})).unwrap();
+    let floor = |path: Value, caller: &Caller, op| {
+        let path = serde_json::from_value(path).unwrap();
+        crate::ops::check_fs(&fx.rt, &path, op, caller)
+            .unwrap()
+            .floor
+    };
+    for caller in [Caller::Admin, Caller::of(&role)] {
+        for op in [Operation::Read, Operation::Mutate] {
+            for (rel, want) in [
+                ("arm/secrets/a.env", Some(FloorRule::SecretDir)),
+                ("arm/base/SECRETS/a", Some(FloorRule::SecretDir)),
+                ("secrets/a.env", Some(FloorRule::SecretDir)),
+                ("arm/app.yaml", None),
+            ] {
+                let got = floor(json!({"root": "k3s", "rel": rel}), &caller, op);
+                assert_eq!(got, want, "{rel} {op}");
+            }
+        }
+    }
+    let abs = fx.root.join("manifests/arm/secrets/a.env");
+    let abs = crate::proto::types::FsAbsPath::parse(abs.to_str().unwrap()).unwrap();
+    let abs = crate::proto::types::FsPathRef::Abs(abs);
+    let got = crate::ops::check_fs(&fx.rt, &abs, Operation::Read, &Caller::Admin);
+    assert_eq!(got.unwrap().floor, Some(FloorRule::SecretDir));
+}
+
+/// A tenant that may read an application's manifests is shown them without
+/// the values of that application's `secrets/`.
+#[test]
+fn an_applications_files_are_scrubbed_with_its_own_secrets() {
+    use crate::ops::caller::Caller;
+    use crate::ops::scrub::Secrets;
+    use crate::proto::error::HelperError;
+    use crate::proto::role::Role;
+
+    let Some(fx) = Fx::new(true) else { return };
+    fx.put("manifests/arm/app.yaml", "x: hunter22\n");
+    std::fs::create_dir_all(fx.root.join("manifests/other/secrets")).unwrap();
+    fx.put("manifests/other/secrets/b.env", "K=correct-horse\n");
+    let role: Role = serde_json::from_value(json!({"tenant": {"projects": []}})).unwrap();
+    let scrubbed = |path: &str| {
+        let path = serde_json::from_value(json!({"root": "k3s", "rel": path})).unwrap();
+        let caller = Caller::of(&role);
+        let c = crate::ops::check_fs(&fx.rt, &path, crate::guard::Operation::Read, &caller)?;
+        let set = Secrets::path(&fx.rt, &caller, &c)?.set()?;
+        Ok::<_, HelperError>(set.scrub_str("hunter22 correct-horse"))
+    };
+    assert_eq!(
+        scrubbed("arm/app.yaml").unwrap(),
+        "<redacted> correct-horse"
+    );
+    // In no application there is no set of its own.
+    assert_eq!(scrubbed("README").unwrap_err().data["rule"], "tenant_scope");
+}
+
+/// A tenant reaches the secrets of an application that lies in its
+/// namespaces, and is told nothing of any other.
+#[test]
+fn a_tenant_reaches_the_secrets_of_its_applications_alone() {
+    let Some(fx) = Fx::new(true) else { return };
+    let calls = || {
+        let to = json!({"app": "arm", "name": "arr.env", "key": "K"});
+        let own = json!({"app": {"app": "arm", "name": "arr.env", "key": "API_KEY"}});
+        [
+            ("kube.secret_list", json!({"app": "arm"})),
+            ("kube.secret_generate", json!({"to": to, "replace": true})),
+            (
+                "kube.secret_copy",
+                json!({"from": own, "to": to, "replace": true}),
+            ),
+            (
+                "kube.secret_delete",
+                json!({"app": "arm", "name": "arr.env", "key": "K"}),
+            ),
+        ]
+    };
+    let refused = |ns: &str| {
+        for (m, p) in calls() {
+            let r = secret_call(&fx, m, p, Some(ns));
+            assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{m}: {r}");
+        }
+    };
+    let kustomization = fx.root.join("manifests/arm/kustomization.yaml");
+    // It names no namespace.
+    std::fs::write(&kustomization, "resources: []\n").unwrap();
+    refused("arm");
+    std::fs::write(&kustomization, "namespace: arm\n").unwrap();
+    refused("media");
+    for (m, p) in calls() {
+        let r = secret_call(&fx, m, p, Some("arm"));
+        assert!(r["result"].is_object(), "{m}: {r}");
+    }
+    // One that is not there reads the same as another's.
+    let r = secret_call(&fx, "kube.secret_list", json!({"app": "nope"}), Some("arm"));
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    // A compose project is no namespace.
+    let p = json!({"from": {"project": {"project": "web", "name": "a", "key": null}},
+                   "to": {"app": "arm", "name": "b"}});
+    let r = secret_call(&fx, "kube.secret_copy", p, Some("arm"));
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    // What was applied of it lies elsewhere too.
+    std::fs::create_dir_all(fx.root.join("state/kube")).unwrap();
+    let app = crate::proto::kube_write::KubeApp::parse("arm").unwrap();
+    let elsewhere = crate::proto::kube_write::ObjectRef {
+        kind: "ConfigMap".into(),
+        namespace: "media".into(),
+        name: "x".into(),
+    };
+    Records::new(fx.root.join("state").display().to_string())
+        .write(&app, &[elsewhere].into())
+        .unwrap();
+    refused("arm");
 }

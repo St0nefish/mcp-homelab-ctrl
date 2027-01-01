@@ -8,7 +8,7 @@
 //!
 //! | op | lock |
 //! |---|---|
-//! | `diff`, `apply`, `remove` | EX on the key [`LOCK_NAME`] |
+//! | `diff`, `apply`, `remove`, and the `secret_*` ops that write | EX on the key [`LOCK_NAME`] |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsFd;
@@ -65,11 +65,13 @@ pub(super) fn register(d: &mut Dispatcher, env: &Arc<KubeEnv>) {
 }
 
 fn lock(env: &KubeEnv, ctx: &CallContext<'_>) -> Result<LockScope, HelperError> {
+    env.rt.locker.scope(ctx, &keys()?)
+}
+
+/// The lock of every op that reads or writes an application's files.
+pub(super) fn keys() -> Result<KeySet, HelperError> {
     let name = LockName::parse(LOCK_NAME).map_err(|e| HelperError::internal(e.to_string()))?;
-    env.rt.locker.scope(
-        ctx,
-        &KeySet::new().with(LockTarget::project(&name), LockMode::Ex),
-    )
+    Ok(KeySet::new().with(LockTarget::project(&name), LockMode::Ex))
 }
 
 /// What an application's manifests render to.
@@ -103,16 +105,21 @@ fn rendered(
         if own {
             return e;
         }
-        denied(
-            TENANT_SCOPE,
-            app.as_str(),
-            format!(
-                "application {} is not there, or is not known to lie in this caller's \
-                 namespaces: its kustomization must name one as its `namespace`",
-                app.as_str()
-            ),
-        )
+        unknown_app(app)
     })
+}
+
+/// What a tenant is told of an application that is not known to be its own.
+pub(super) fn unknown_app(app: &KubeApp) -> HelperError {
+    denied(
+        TENANT_SCOPE,
+        app.as_str(),
+        format!(
+            "application {} is not there, or is not known to lie in this caller's \
+             namespaces: its kustomization must name one as its `namespace`",
+            app.as_str()
+        ),
+    )
 }
 
 /// [`rendered`], which sets `own` once the kustomization shows it.

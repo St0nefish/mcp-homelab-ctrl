@@ -28,6 +28,8 @@ use crate::grants::{GrantSpec, Target};
 use crate::principal::{self, Principal};
 use crate::{HomelabServer, PolicyKey};
 
+pub(crate) mod secrets;
+
 /// The k3s scope of `op` for `principal`.
 pub(crate) fn scope(principal: &Principal, op: &str) -> Scope {
     match principal {

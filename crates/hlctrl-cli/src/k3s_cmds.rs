@@ -12,7 +12,15 @@ use hlctrl_core::kube::write::{
 };
 use serde_json::{Value, json};
 
-use crate::node_cmds::{ChangelogFlags, Env};
+use hlctrl_core::discovery::{resolve_target, which};
+use hlctrl_core::files::secrets::{
+    EnvKey, SecretAlphabet, SecretTarget, check_copy_shape, check_delete_target, secret_bytes,
+};
+use hlctrl_core::kube::secrets::{self, AppSecretSet, AppSecrets};
+use hlctrl_core::resolver::OpRef;
+use hlctrl_core::resolver::transform::SecretTransform;
+
+use crate::node_cmds::{ChangelogFlags, Env, SecretAlphabetArg, SecretTransformArg};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum KindArg {
@@ -204,6 +212,105 @@ pub enum K3sCmd {
         #[command(flatten)]
         record: Record,
     },
+    /// The secrets of an application, by name and length: the files in the
+    /// `secrets/` its kustomization reads (`homelab_secret_list` with `app`).
+    SecretList {
+        app: String,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Write a secret of an application from a 1Password reference
+    /// (`homelab_secret_set` with `app`). An existing one is replaced.
+    SecretSet {
+        #[command(flatten)]
+        secret: SecretArgs,
+        /// The 1Password reference, `op://vault/item/field`.
+        #[arg(long)]
+        op_ref: String,
+        /// Store the value as it is (`none`) or an Argon2id PHC hash of it.
+        #[arg(long, value_enum)]
+        transform: Option<SecretTransformArg>,
+        #[command(flatten)]
+        record: Record,
+    },
+    /// Have the node draw a random secret for an application
+    /// (`homelab_secret_generate` with `app`).
+    SecretGenerate {
+        #[command(flatten)]
+        secret: SecretArgs,
+        /// Random bytes to draw, 16 to 64 [default: 32].
+        #[arg(long)]
+        bytes: Option<u32>,
+        /// How the bytes are written [default: hex].
+        #[arg(long, value_enum)]
+        alphabet: Option<SecretAlphabetArg>,
+        /// Overwrite an existing value.
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        record: Record,
+    },
+    /// Copy a secret to an application, from another one or from a compose
+    /// project on the same node (`homelab_secret_copy` with `to_app`).
+    SecretCopy {
+        /// The secret that is written.
+        #[command(flatten)]
+        secret: SecretArgs,
+        /// The application the value is read from.
+        #[arg(long, required_unless_present = "from_service")]
+        from_app: Option<String>,
+        /// The compose project the value is read from.
+        #[arg(long, conflicts_with = "from_app")]
+        from_service: Option<String>,
+        #[arg(long)]
+        from_name: String,
+        /// The env key to copy; given exactly when `--key` is.
+        #[arg(long)]
+        from_key: Option<String>,
+        /// Overwrite an existing value.
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        record: Record,
+    },
+    /// Delete a secret of an application, or one key of an env file
+    /// (`homelab_secret_delete` with `app`).
+    SecretDelete {
+        #[command(flatten)]
+        secret: SecretArgs,
+        /// Say what would be deleted, and delete nothing.
+        #[arg(long)]
+        preflight: bool,
+        #[command(flatten)]
+        record: Record,
+    },
+}
+
+/// A secret of an application: a file in its `secrets/`.
+#[derive(Debug, clap::Args)]
+pub struct SecretArgs {
+    /// The application.
+    app: String,
+    /// Needed only when several nodes run k3s.
+    #[arg(long)]
+    node: Option<String>,
+    /// The file's name.
+    #[arg(long)]
+    name: String,
+    /// One key of the env file `--name` (ending `.env`), written as
+    /// `KEY=value`, which is how kustomize reads it.
+    #[arg(long)]
+    key: Option<String>,
+}
+
+/// A secret as a command named it: its key, and the application it is in.
+type Secret = (Option<EnvKey>, AppSecrets);
+
+async fn secret_of(c: &Cluster<'_>, a: &SecretArgs) -> Result<Secret> {
+    let app = write::app(&a.app)?;
+    let key = crate::node_cmds::env_key_arg(a.key.as_deref())?;
+    let node = c.node(a.node.as_deref())?;
+    Ok((key, c.app_secrets(&node, &app).await?))
 }
 
 /// Run `cmd`; its result, as the MCP tool gives it.
@@ -305,6 +412,137 @@ pub async fn execute(cmd: K3sCmd, env: &Env<'_>) -> Result<Value> {
             let mut body = write::removed_body(&node, &app, &done);
             body["changelog"] = changelog;
             Ok(body)
+        }
+        K3sCmd::SecretList { app, node } => {
+            let app = write::app(&app)?;
+            let node = c.node(node.as_deref())?;
+            Ok(c.app_secrets(&node, &app).await?.to_value())
+        }
+        K3sCmd::SecretSet {
+            secret,
+            op_ref,
+            transform,
+            record,
+        } => {
+            let op_ref = OpRef::parse(&op_ref)?;
+            let resolver =
+                env.op_resolver
+                    .as_ref()
+                    .ok_or_else(|| HlError::SecretBackendUnavailable {
+                        message: "no 1Password service-account token is configured".to_string(),
+                    })?;
+            let (key, at) = secret_of(&c, &secret).await?;
+            let target = SecretTarget {
+                name: &secret.name,
+                key: key.as_ref(),
+            };
+            let req = AppSecretSet {
+                target,
+                op_ref: &op_ref,
+                resolver: resolver.as_ref(),
+                transform: transform.map_or(SecretTransform::None, SecretTransform::from),
+            };
+            let (done, changelog) = record!(
+                record,
+                "secret.set",
+                &at.node,
+                at.subject(&target),
+                c.app_secret_set(&at, req)
+            );
+            Ok(done.to_value(&at, &target, None, changelog))
+        }
+        K3sCmd::SecretGenerate {
+            secret,
+            bytes,
+            alphabet,
+            replace,
+            record,
+        } => {
+            let bytes = secret_bytes(bytes)?;
+            let alphabet = alphabet.map_or(SecretAlphabet::default(), SecretAlphabet::from);
+            let (key, at) = secret_of(&c, &secret).await?;
+            let target = SecretTarget {
+                name: &secret.name,
+                key: key.as_ref(),
+            };
+            let (done, changelog) = record!(
+                record,
+                "secret.generate",
+                &at.node,
+                at.subject(&target),
+                c.app_secret_generate(&at, target, bytes, alphabet, replace)
+            );
+            Ok(done.to_value(&at, &target, None, changelog))
+        }
+        K3sCmd::SecretCopy {
+            secret,
+            from_app,
+            from_service,
+            from_name,
+            from_key,
+            replace,
+            record,
+        } => {
+            let from_key = crate::node_cmds::env_key_arg(from_key.as_deref())?;
+            let from = SecretTarget {
+                name: &from_name,
+                key: from_key.as_ref(),
+            };
+            let (key, at) = secret_of(&c, &secret).await?;
+            let target = SecretTarget {
+                name: &secret.name,
+                key: key.as_ref(),
+            };
+            check_copy_shape(&from, &target)?;
+            let mut shown = json!({"name": from_name, "key": from.key.map(EnvKey::as_str)});
+            let (source, place) = match from_service {
+                Some(service) => {
+                    let node = Some(at.node.as_str());
+                    let found =
+                        which(env.runner.as_ref(), env.inv, env.cfg, &service, node).await?;
+                    let project = resolve_target(found.matches, node)?.project;
+                    shown["service"] = json!(project);
+                    let source = secrets::from_project(&project, &from)?;
+                    (source, format!("project {project}"))
+                }
+                None => {
+                    let app = write::app(&from_app.unwrap_or_default())?;
+                    shown["app"] = json!(app);
+                    let source = secrets::from_app(&app, &from)?;
+                    (source, format!("application {}", app.as_str()))
+                }
+            };
+            let (done, changelog) = record!(
+                record,
+                "secret.copy",
+                &at.node,
+                format!("{} from {place}: {from_name}", at.subject(&target)),
+                c.app_secret_copy(&at, source, target, replace)
+            );
+            Ok(done.to_value(&at, &target, Some(shown), changelog))
+        }
+        K3sCmd::SecretDelete {
+            secret,
+            preflight,
+            record,
+        } => {
+            let (key, at) = secret_of(&c, &secret).await?;
+            check_delete_target(&secret.name, key.as_ref())?;
+            let target = SecretTarget {
+                name: &secret.name,
+                key: key.as_ref(),
+            };
+            if preflight {
+                return Ok(at.delete_preflight(&target));
+            }
+            let (done, changelog) = record!(
+                record,
+                "secret.delete",
+                &at.node,
+                at.subject(&target),
+                c.app_secret_delete(&at, target)
+            );
+            Ok(done.to_value(&at, &target, changelog))
         }
         K3sCmd::Restart {
             target,
@@ -770,6 +1008,77 @@ mod tests {
         run(&h, &["stop", "media/web", "--delete-claims"])
             .await
             .unwrap();
+    }
+
+    /// The secret commands send the application's slot, and say what is next.
+    #[tokio::test]
+    async fn secrets_of_an_application() {
+        use hlctrl_core::priv_client::proto::fs_ops::SecretPutResult;
+        use hlctrl_core::priv_client::proto::kube_write::{
+            KubeSecretCopy, KubeSecretDelete, KubeSecretGenerate, KubeSecretList,
+            KubeSecretListResult,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let h = lab();
+        // No root of the policy holds the manifests: nothing to snapshot.
+        h.with_policy(hlctrl_core::priv_client::testing::policy(
+            &[("apps", "/srv/apps", true)],
+            Default::default(),
+        ));
+        h.on::<KubeSecretList, _>(|p| {
+            Ok(KubeSecretListResult {
+                dir: format!("/srv/k3s/{}", p.app.as_str()),
+                namespace: None,
+                entries: vec![],
+            })
+        });
+        let put = || SecretPutResult {
+            created: true,
+            replaced: false,
+            before: None,
+            after: None,
+        };
+        h.on::<KubeSecretGenerate, _>(move |p| {
+            assert_eq!(p.to.key.as_ref().map(EnvKey::as_str), Some("PW"));
+            Ok(put())
+        });
+        h.on::<KubeSecretCopy, _>(move |_| Ok(put()));
+        h.on::<KubeSecretDelete, _>(|_| {
+            Ok(Mutated {
+                before: None,
+                after: None,
+            })
+        });
+        let out = run(&h, &["secret-list", "web"]).await.unwrap();
+        assert_eq!(out["path"], "/srv/k3s/web/secrets");
+        let of = ["web", "--name", "a.env", "--key", "PW"];
+        let out = run(&h, &[&["secret-generate"][..], &of].concat())
+            .await
+            .unwrap();
+        assert_eq!(out["next"][0]["args"]["app"], "web", "{out}");
+        assert!(out["snapshot"].is_null(), "{out}");
+        let from = ["--from-app", "b", "--from-name", "b.env"];
+        let copy = [&["secret-copy"][..], &of, &from].concat();
+        assert!(run(&h, &copy).await.is_err(), "a key from a whole file");
+        let out = run(&h, &[&copy[..], &["--from-key", "K"]].concat())
+            .await
+            .unwrap();
+        assert_eq!(out["from"]["app"], "b", "{out}");
+        let delete = [&["secret-delete"][..], &of].concat();
+        let out = run(&h, &[&delete[..], &["--preflight"]].concat())
+            .await
+            .unwrap();
+        assert_eq!(out["would"], "nothing", "{out}");
+        assert!(h.calls_of(Method::KubeSecretDelete).is_empty());
+        run(&h, &delete).await.unwrap();
+        assert_eq!(h.calls_of(Method::KubeSecretDelete).len(), 1);
+        let e = run(
+            &h,
+            &["secret-set", "web", "--name", "a", "--op-ref", "op://v/i/f"],
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("1Password"), "{e}");
     }
 
     /// A project k3s runs is refused, one it does not or a node without k3s

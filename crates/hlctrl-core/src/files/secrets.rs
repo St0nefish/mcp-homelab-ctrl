@@ -240,29 +240,7 @@ pub async fn list_secrets(
         .await?
         .entries;
 
-    let secrets: Vec<SecretEntry> = listed
-        .into_iter()
-        .map(|e| {
-            let keys = e
-                .keys
-                .as_ref()
-                .map(|ks| ks.iter().map(|k| k.key.clone()).collect());
-            SecretEntry {
-                name: e.name,
-                exists: true,
-                kind: e.kind,
-                size: e.size,
-                mtime: model::mtime_secs(e.mtime_ns),
-                owner: e.owner.unwrap_or_else(|| e.uid.to_string()),
-                group: e.group.unwrap_or_else(|| e.gid.to_string()),
-                mode: model::mode_string(e.mode),
-                value_len: e.value_len,
-                keys,
-                key_lengths: e.keys,
-                keys_error: e.keys_error,
-            }
-        })
-        .collect();
+    let secrets: Vec<SecretEntry> = listed.into_iter().map(SecretEntry::from).collect();
 
     Ok(SecretListResult {
         node: resolved.node,
@@ -707,7 +685,7 @@ impl SecretTarget<'_> {
         secret_name(self.name)
     }
 
-    fn slot(&self, project: &ProjectName, name: SecretName) -> SecretSlot {
+    pub(crate) fn slot(&self, project: &ProjectName, name: SecretName) -> SecretSlot {
         SecretSlot {
             project: project.clone(),
             name,
@@ -1075,6 +1053,12 @@ pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// [`check_delete_target`], with the name in the helper's form.
+pub(crate) fn delete_target(name: &str, key: Option<&EnvKey>) -> Result<SecretName> {
+    check_delete_target(name, key)?;
+    secret_name(name)
 }
 
 /// The read-back after a secret delete: list the project's secrets again —

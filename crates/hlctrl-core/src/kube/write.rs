@@ -121,7 +121,7 @@ fn qualified(name: &str, deep: bool) -> Result<()> {
 }
 
 impl<'a> Cluster<'a> {
-    fn client(&self, node: &str) -> Result<crate::priv_client::PrivClient> {
+    pub(super) fn client(&self, node: &str) -> Result<crate::priv_client::PrivClient> {
         client_of(self.runner, self.inv, self.cfg, node)
     }
 
