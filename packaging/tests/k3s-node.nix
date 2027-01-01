@@ -78,7 +78,9 @@ pkgs.testers.runNixOSTest {
         return json.loads(box4.succeed(f"hlctrl -o json {args} </dev/null"))
 
     def refused(args):
-        return box4.fail(f"hlctrl -o json {args} </dev/null 2>&1")
+        out = box4.fail(f"hlctrl -o json {args} </dev/null 2>&1")
+        print(f"refused {args}: {out}")
+        return out
 
     def kube(args):
         return box4.succeed(f"k3s kubectl {args}")
@@ -170,6 +172,139 @@ pkgs.testers.runNixOSTest {
         assert "Forbidden" in box4.fail(f"{kc} -n media get configmaps 2>&1")
         assert "Forbidden" in box4.fail(f"{kc} -n media delete pod --all 2>&1")
         assert "orbidden" in box4.fail(f"{kc} -n media exec deploy/media -- id 2>&1")
+
+    with subtest("without the deploy account nothing changes, and the error says so"):
+        box4.fail("test -e /root/.config/hlctrl/k3s-deploy.kubeconfig")
+        out = refused("k3s diff media")
+        assert "k3s-deploy.kubeconfig" in out and "sets it up" in out, out
+
+    with subtest("the deploy credential is good for the namespaces it was given"):
+        box4.succeed("k3s kubectl apply -f ${../k3s/hlctrl-deploy.yaml}")
+        box4.succeed("systemctl restart hlctrl-k3s-kubeconfig.service")
+        assert "allow-namespace" in refused("k3s stop media/both")
+        box4.fail("sh ${../k3s/allow-namespace.sh} kube-system")
+        box4.succeed("sh ${../k3s/allow-namespace.sh} media")
+        dk = "k3s kubectl --kubeconfig /root/.config/hlctrl/k3s-deploy.kubeconfig"
+        assert "Forbidden" in box4.fail(f"{dk} -n media get secrets 2>&1")
+        assert "Forbidden" in box4.fail(f"{dk} -n hlctrl get deployments 2>&1")
+        assert "orbidden" in box4.fail(
+            f"{dk} -n media create rolebinding x --clusterrole=cluster-admin"
+            " --serviceaccount=hlctrl:hlctrl-deploy 2>&1"
+        )
+
+    with subtest("a diff over what kubectl applied, and an apply of it"):
+        box4.succeed("sed -i 's/echo from k3s/echo anew from k3s/' /srv/k3s/media/app.yaml")
+        plan = cli("k3s diff media")
+        changed = {c["name"]: c for c in plan["changes"] if c["kind"] == "Deployment"}
+        assert list(changed) == ["both"], plan
+        assert any("args" in f["path"] for f in changed["both"]["fields"]), plan
+        assert "only-in-the-cluster" not in json.dumps(plan), plan
+        assert [u["kind"] for u in plan["unmanaged"]] == ["Namespace"], plan
+        assert plan["items"] == [], plan
+        done = cli("k3s apply media --wait-seconds 120")
+        assert done["settled"], done
+        assert "anew from k3s" in cli("logs media/both")["lines"]
+        again = cli("k3s diff media")
+        assert [c for c in again["changes"] if c["kind"] != "Secret"] == [], again
+
+    with subtest("the floor: no pod mounts it, by the helper or by kubectl"):
+        box4.succeed("cp /srv/k3s/media/app.yaml /tmp/good.yaml")
+        box4.succeed("sed -i 's,/srv/data/media/in,/var/lib/rancher/k3s,' /srv/k3s/media/app.yaml")
+        assert "host_path" in refused("k3s apply media")
+        box4.succeed("k3s kubectl apply -f ${../k3s/hlctrl-host-paths.yaml}")
+        box4.wait_until_succeeds(
+            "(k3s kubectl apply -k /srv/k3s/media --dry-run=server 2>&1 || true)"
+            " | grep 'no pod may mount'"
+        )
+
+        def pod(path):
+            spec = {"containers": [{"name": "a", "image": "test.local/busybox:latest"}],
+                    "volumes": [{"name": "v", "hostPath": {"path": path}}]}
+            return json.dumps({"apiVersion": "v1", "kind": "Pod",
+                               "metadata": {"name": "probe", "namespace": "media"}, "spec": spec})
+
+        for bad in ("/", "/proc", "/proc/1/", "/var/run", "/var/lib", "/run/k3s/containerd",
+                    "/dev", "//root", "/srv/./x", "/etc/sudoers.d/x"):
+            out = box4.fail(f"echo '{pod(bad)}' | k3s kubectl create --dry-run=server -f - 2>&1")
+            assert "hlctrl-host-paths" in out, (bad, out)
+        for good in ("/srv/data", "/var/run/docker.sock", "/dev/dri", "/procure", "/etc/hosts"):
+            box4.succeed(f"echo '{pod(good)}' | k3s kubectl create --dry-run=server -f -")
+        box4.succeed("cp /tmp/good.yaml /srv/k3s/media/app.yaml")
+        # What is there already may still change.
+        kube("-n media scale deploy/off --replicas=0")
+
+    with subtest("stop, start and restart"):
+        assert cli("k3s stop media/both")["replicas"] == 0
+        assert "scaled to zero" in refused("logs media/both")
+        out = cli("k3s start media/both --wait-seconds 120")
+        assert out["replicas"] == 1 and out["settled"], out
+        before = kube("-n media get pod -l app=both -o name")
+        assert cli("k3s restart media/both --wait-seconds 120")["settled"]
+        box4.wait_until_succeeds(
+            f"test \"$(k3s kubectl -n media get pod -l app=both -o name)\" != '{before.strip()}'"
+        )
+
+    with subtest("exec keeps the exit code, and scrubs"):
+        out = cli("k3s exec media/media -- sh -c 'echo $KNOWN; echo err >&2; exit 3'")
+        assert out["exit_code"] == 3, out
+        assert out["stdout"] == "<redacted>\n" and "err" in out["stderr"], out
+
+    with subtest("a job: the workload's environment, its log, and its end"):
+        job = cli("k3s job-start media/media -- sh -c 'echo job with $KNOWN'")
+        name = job["name"]
+        box4.wait_until_succeeds(
+            f"hlctrl -o json k3s job-status {name} </dev/null"
+            " | jq -e '.jobs[0].state == \"succeeded\"'",
+            timeout=120,
+        )
+        assert "job with <redacted>" in cli(f"logs {name}")["lines"]
+        cli(f"k3s job-remove {name}")
+        assert cli("k3s job-status")["jobs"] == []
+        name = cli("k3s job-start media/media -- /no/such/program")["name"]
+        box4.wait_until_succeeds(
+            f"hlctrl -o json k3s job-status {name} </dev/null"
+            " | jq -e '.jobs[0].state == \"failed\"'",
+            timeout=120,
+        )
+        cli(f"k3s job-remove {name}")
+
+    with subtest("prune deletes what left the manifests, and only when asked"):
+        box4.succeed(
+            "printf 'resources:\n  - app.yaml\n  - extra.yaml\nnamespace: media\n"
+            "secretGenerator:\n  - name: known\n    envs: [secrets/known.env]\n"
+            "  - name: unknown\n    literals: [UNKNOWN=only-in-the-cluster]\n'"
+            " > /srv/k3s/media/kustomization.yaml;"
+            "printf 'apiVersion: v1\nkind: Service\nmetadata:\n  name: extra\n"
+            "spec:\n  ports: [{port: 80}]\n  selector: {app: media}\n'"
+            " > /srv/k3s/media/extra.yaml"
+        )
+        cli("k3s apply media")
+        box4.succeed("sed -i /extra/d /srv/k3s/media/kustomization.yaml")
+        plan = cli("k3s apply media")
+        assert [o["name"] for o in plan["orphans"]] == ["extra"], plan
+        kube("-n media get service extra")
+        cli("k3s apply media --prune")
+        box4.fail("k3s kubectl -n media get service extra")
+
+    with subtest("compose does not start what k3s runs"):
+        box4.succeed(
+            "mkdir -p /srv/apps/both; printf 'services:\n  both:\n"
+            "    image: test.local/busybox:latest\n' > /srv/apps/both/compose.yaml"
+        )
+        out = box4.fail("hlctrl compose up both --no-tui </dev/null 2>&1")
+        assert "already runs both" in out and "--beside-k3s" in out, out
+
+    with subtest("remove deletes what the application made, and nothing else"):
+        kube("-n media create configmap by-hand")
+        listed = cli("k3s remove media --preflight")
+        kube("-n media get deploy media")
+        assert {o["name"] for o in listed["objects"]} >= {"media", "both", "off"}, listed
+        cli("k3s remove media")
+        box4.wait_until_fails("k3s kubectl -n media get deploy -o name | grep .")
+        kube("-n media get configmap by-hand")
+        box4.succeed("k3s kubectl apply -k /srv/k3s/media")
+        kube("-n media rollout status deploy/media --timeout=300s")
+        kube("-n media rollout status deploy/both --timeout=300s")
 
     with subtest("a revoked credential is said, and Docker still answers with a note"):
         kube("-n hlctrl delete serviceaccount hlctrl-read")
