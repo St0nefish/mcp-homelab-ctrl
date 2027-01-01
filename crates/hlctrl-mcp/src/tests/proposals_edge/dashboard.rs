@@ -1019,3 +1019,200 @@ async fn a_resolved_proposal_is_greyed_and_its_log_is_shown() {
     );
     assert!(page.body.contains("it came back"), "{}", page.body);
 }
+
+// ---- the networks a proposed removal takes ------------------------------
+
+fn remove_step(operation: &str) -> Value {
+    json!({"tool": "homelab_compose_remove",
+           "args": {"service": PROJECT, "operation": operation, "reason": "retired"}})
+}
+
+/// `dash`, with project `other`'s stopped `idle` on the network `jellyfin`
+/// owns, and a stopped container that cannot be inspected and whose name
+/// holds markup.
+async fn dash_with_stopped() -> Dash {
+    use hlctrl_priv::proto::docker_ops::{
+        ComposeNetworks, NetworkRow, NetworkSpec, NetworksReport, ProjectNetwork,
+    };
+    let d = dash().await;
+    let stopped = |name: &str| ContainerRow {
+        name: name.into(),
+        state: "exited".into(),
+        ..compose_row("other", "other")
+    };
+    let mut rows = d.f.rows.lock().unwrap();
+    rows.extend([stopped("idle"), stopped("<b>bad</b>")]);
+    drop(rows);
+    d.f.h.on::<ComposeNetworks, _>(|_| {
+        Ok(NetworksReport {
+            ok: true,
+            networks: vec![ProjectNetwork {
+                key: "default".into(),
+                name: "jellyfin_default".into(),
+                external: false,
+                rendered: NetworkSpec::default(),
+                live: None,
+            }],
+            ..Default::default()
+        })
+    });
+    d.f.h.with_networks(vec![NetworkRow {
+        name: "jellyfin_default".into(),
+        labels: [("com.docker.compose.project".into(), PROJECT.into())].into(),
+        ..Default::default()
+    }]);
+    d.f.h
+        .with_stopped_containers(&[("idle", &["jellyfin_default"], false)]);
+    d
+}
+
+/// A pending `down` shows the owner the stopped containers that lose a
+/// network, escaped, and can still be decided; the proposing grant reads none
+/// of it, and nothing of it is stored.
+#[tokio::test]
+async fn a_proposed_down_names_the_stopped_containers_that_lose_a_network() {
+    let d = dash_with_stopped().await;
+    let id = d.proposed(json!([remove_step("down")])).await;
+    let page = get(&d.app, &format!("/proposals/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains(
+            "stopped containers need network jellyfin_default and cannot start without it: idle"
+        ),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body.contains("not checked: &lt;b&gt;bad"),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("<b>"), "{}", page.body);
+    assert!(d.f.mutations().is_empty(), "a page changes nothing");
+
+    let seen = d.f.get(&d.f.grant, &json!(id)).await;
+    assert!(seen.get("error").is_none(), "{seen}");
+    let stored = format!("{seen}{:?}", d.f.stored().await);
+    assert!(!stored.contains("jellyfin_default"), "{stored}");
+
+    // What changed on the node since the page does not make the form stale.
+    let (_, deny) = forms(&d.app, id).await;
+    d.f.h.with_networks(vec![]);
+    let denied = post(&d.app, &format!("/proposals/{id}/deny"), &deny).await;
+    assert_eq!(denied.status, StatusCode::SEE_OTHER, "{}", denied.body);
+
+    // A decided one is not read again.
+    let reads = d.f.h.calls_of(Method::DockerNetworks).len();
+    let page = get(&d.app, &format!("/proposals/{id}")).await;
+    assert!(!page.body.contains("Networks it removes"), "{}", page.body);
+    assert_eq!(d.f.h.calls_of(Method::DockerNetworks).len(), reads);
+}
+
+/// Nobody loses one: the page says so. A node that cannot be read is said
+/// too, and the proposal can still be decided.
+#[tokio::test]
+async fn a_proposed_down_says_when_nobody_loses_a_network_or_it_is_not_known() {
+    let d = dash_with_stopped().await;
+    let id = d.proposed(json!([remove_step("down")])).await;
+    d.f.h.with_networks(vec![]);
+    let page = get(&d.app, &format!("/proposals/{id}")).await;
+    let none = "No stopped container that is there when this step runs needs one.";
+    assert!(page.body.contains(none), "{}", page.body);
+
+    d.f.h.fail_connections(true);
+    let page = get(&d.app, &format!("/proposals/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("not checked: "), "{}", page.body);
+    assert!(!page.body.contains(none), "{}", page.body);
+    assert_eq!(hidden(&page.body, "token").len(), 2);
+}
+
+/// A step that removes no network asks the node nothing.
+#[tokio::test]
+async fn a_proposed_restart_reads_no_networks() {
+    let d = dash_with_stopped().await;
+    let id = d.proposed(json!([restart_step()])).await;
+    let before = d.f.h.calls().len();
+    let page = get(&d.app, &format!("/proposals/{id}")).await;
+    assert!(!page.body.contains("Networks it removes"), "{}", page.body);
+    assert_eq!(d.f.h.calls().len(), before);
+}
+
+/// A later step of the same proposal may never run, so what it would remove
+/// still counts for an earlier one; what an earlier step removed does not.
+#[tokio::test]
+async fn each_proposed_removal_is_judged_after_the_steps_before_it() {
+    let d = dash_with_stopped().await;
+    let projects =
+        [PROJECT, "other"].map(|p| json!({"type": "project", "node": NODE, "project": p}));
+    let rule = |target: &Value| json!({"ops": ["compose.down"], "target": target, "approval": {"compose.down": "propose"}});
+    let spec = json!({"allow": [rule(&projects[0]), rule(&projects[1]),
+        {"ops": ["proposal.create"], "target": {"type": "global"}}]});
+    let grant = mint(d.f.server.store.as_ref().unwrap(), "both", spec).await;
+    let down = |service: &str| {
+        json!({"tool": "homelab_compose_remove",
+               "args": {"service": service, "operation": "down", "reason": "retired"}})
+    };
+    for (steps, named) in [
+        (json!([down(PROJECT), down("other")]), true),
+        (json!([down("other"), down(PROJECT)]), false),
+    ] {
+        let out = d.f.propose(&grant, proposal(steps)).await;
+        assert!(out.get("error").is_none(), "{out}");
+        let page = get(&d.app, &format!("/proposals/{}", out["proposal_id"])).await;
+        assert_eq!(page.body.matches("Networks it removes").count(), 2);
+        assert_eq!(
+            page.body.contains("without it: idle"),
+            named,
+            "{}",
+            page.body
+        );
+    }
+}
+
+/// A writer of the state clone that holds its guard keeps neither the page
+/// nor the forms away.
+#[tokio::test]
+async fn a_held_state_guard_does_not_hold_the_page() {
+    let d = dash_with_stopped().await;
+    let id = d.proposed(json!([remove_step("down")])).await;
+    let _held = d.f.server.state_guard.write().await;
+    let path = format!("/proposals/{id}");
+    let page = tokio::time::timeout(std::time::Duration::from_secs(20), get(&d.app, &path))
+        .await
+        .expect("the page comes back");
+    assert!(
+        page.body
+            .contains("not checked: the inventory could not be read (no answer in time)"),
+        "{}",
+        page.body
+    );
+    assert_eq!(hidden(&page.body, "token").len(), 2);
+}
+
+/// `rmi` takes the networks as `down` does; `rm` takes none and reads none.
+#[tokio::test]
+async fn a_proposed_rmi_is_reported_and_an_rm_is_not() {
+    let d = dash_with_stopped().await;
+    let spec = json!({"allow": [
+        {"ops": ["compose.rm", "compose.rmi"],
+         "target": {"type": "project", "node": NODE, "project": PROJECT},
+         "approval": {"compose.rm": "propose", "compose.rmi": "propose"}},
+        {"ops": ["proposal.create"], "target": {"type": "global"}}]});
+    let grant = mint(d.f.server.store.as_ref().unwrap(), "rm", spec).await;
+    for (op, reported) in [("rmi", true), ("rm", false)] {
+        let out =
+            d.f.propose(&grant, proposal(json!([remove_step(op)])))
+                .await;
+        assert!(out.get("error").is_none(), "{out}");
+        let before = d.f.h.calls().len();
+        let page = get(&d.app, &format!("/proposals/{}", out["proposal_id"])).await;
+        assert_eq!(
+            page.body.contains("without it: idle"),
+            reported,
+            "{op}: {}",
+            page.body
+        );
+        assert_eq!(d.f.h.calls().len() > before, reported, "{op}");
+    }
+}
