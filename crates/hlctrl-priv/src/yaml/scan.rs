@@ -26,7 +26,7 @@ use crate::yaml_guard::AnchorAt;
 /// past a fixed count (`too many buffered comments`). A comment is still
 /// scanned and checked as syntax; it is just not captured, so how many a file
 /// holds cannot decide whether it is valid.
-fn parser_options() -> Options {
+pub(super) fn parser_options() -> Options {
     let mut options = Options::default();
     options.emit_comments = false;
     options
@@ -46,9 +46,9 @@ pub struct Rules<'a> {
     /// leading zero (`0644`, `-007`, `+00`), which YAML 1.1 reads as octal
     /// and YAML 1.2 as decimal.
     pub leading_zero_ints: bool,
-    /// Refuse a plain, untagged integer (decimal, `0x` or `0o`) outside the
-    /// `i64`/`u64` range, which the deserializer would otherwise read as a
-    /// float.
+    /// Refuse a plain, untagged integer (decimal, `0x`, `0o` or `0b`) outside
+    /// the `i64`/`u64` range, which the deserializer would otherwise read as
+    /// a wider integer, a float or a string.
     pub int_range: bool,
     /// Refuse a merge key `<<` (plain, untagged) whose value is a scalar
     /// (`<<: 5`, `<<: ~`, `<<:`) or an alias of one, or a list holding a
@@ -64,6 +64,10 @@ pub struct Rules<'a> {
     /// them, so the two would read different keys from one text. An escape
     /// in a double-quoted scalar (`"\u2028"`) is not raw and passes.
     pub line_separators: bool,
+    /// Refuse a `!!timestamp` scalar ([`Error::Tag`]). The deserializer
+    /// refuses one in an untyped value but reads its text into a string
+    /// field; every read refuses it.
+    pub timestamps: bool,
 }
 
 impl<'a> Rules<'a> {
@@ -77,6 +81,7 @@ impl<'a> Rules<'a> {
             int_range: self.int_range || other.int_range,
             strict_merge: self.strict_merge || other.strict_merge,
             line_separators: self.line_separators || other.line_separators,
+            timestamps: self.timestamps || other.timestamps,
         }
     }
 }
@@ -124,7 +129,9 @@ enum Frame {
 
 /// An empty node: the parser stands in a zero-width plain `~` for it.
 fn is_empty_node(value: &str, style: ScalarStyle, span: &Span) -> bool {
-    style == ScalarStyle::Plain && value == "~" && span.start.index() == span.end.index()
+    matches!(style, ScalarStyle::Plain { .. })
+        && value == "~"
+        && span.start.index() == span.end.index()
 }
 
 /// What the pre-pass found.
@@ -134,6 +141,17 @@ pub struct Summary {
     /// comment-only text or a bare `---`. `~` and `null` are content, and
     /// so is a syntax error.
     pub has_content: bool,
+    /// A mapping key carries a tag that is not a core-schema one. The
+    /// deserializer takes such a key and its untagged twin for two keys, so
+    /// a read checks the text with [`repeated_key`].
+    pub tagged_key: bool,
+    /// A null carries a tag the reader ignores (`!reset null`). The
+    /// deserializer takes one for a value where an `Option` is read, so a
+    /// typed read respells it first.
+    pub tagged_null: bool,
+    /// A plain integer is past the 64-bit range. The deserializer hands one
+    /// over as a 128-bit integer, which few targets take.
+    pub wide_int: bool,
 }
 
 /// Walk `text` once and apply `rules`.
@@ -141,7 +159,12 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
     if rules.line_separators {
         check_line_separators(text)?;
     }
-    let mut summary = Summary { has_content: false };
+    let mut summary = Summary {
+        has_content: false,
+        tagged_key: false,
+        tagged_null: false,
+        wide_int: false,
+    };
     let mut stack: Vec<Frame> = Vec::new();
     // The anchors defined on scalars, for a merge of an alias.
     let mut scalar_anchors = std::collections::HashSet::new();
@@ -157,10 +180,10 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
         // mapping (a merge key's value, or an item of a merge list).
         let is_node = matches!(
             event,
-            Event::Scalar(..)
-                | Event::SequenceStart(..)
-                | Event::MappingStart(..)
-                | Event::Alias(_)
+            Event::Scalar { .. }
+                | Event::SequenceStart { .. }
+                | Event::MappingStart { .. }
+                | Event::Alias { .. }
         );
         let (merged, key) = match stack.last_mut() {
             Some(Frame::Mapping {
@@ -177,7 +200,13 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
             _ => (false, false),
         };
         match event {
-            Event::Scalar(value, style, anchor, tag) => {
+            Event::Scalar {
+                value,
+                style,
+                anchor_id: anchor,
+                tag,
+                ..
+            } => {
                 // An empty node as the whole document is no content.
                 let empty_root = stack.is_empty()
                     && anchor == 0
@@ -189,6 +218,8 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                 if anchor != 0 {
                     scalar_anchors.insert(anchor);
                 }
+                summary.wide_int |=
+                    matches!(style, ScalarStyle::Plain { .. }) && is_int_out_of_range(&value);
                 // A scalar is never a mapping: merging one is refused.
                 if merged && rules.strict_merge {
                     let (line, column) = position(&span, false);
@@ -196,13 +227,18 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                 }
                 if let Some(tag) = &tag {
                     check_tag(tag, &span, rules)?;
+                    if rules.timestamps && is_timestamp_tag(tag) {
+                        return Err(tag_error(tag, &span));
+                    }
+                    summary.tagged_key |= key && !tag.is_yaml_core_schema();
+                    summary.tagged_null |= is_tagged_null(&value, style, tag);
                     continue;
                 }
-                if style == ScalarStyle::Plain {
+                if matches!(style, ScalarStyle::Plain { .. }) {
                     check_plain(&value, &span, rules)?;
                 }
                 if key
-                    && style == ScalarStyle::Plain
+                    && matches!(style, ScalarStyle::Plain { .. })
                     && value == "<<"
                     && let Some(Frame::Mapping {
                         after_merge_key, ..
@@ -211,7 +247,7 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                     *after_merge_key = true;
                 }
             }
-            Event::SequenceStart(_, _, tag) => {
+            Event::SequenceStart { tag, .. } => {
                 summary.has_content = true;
                 if let Some(tag) = &tag {
                     check_tag(tag, &span, rules)?;
@@ -229,7 +265,7 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                     merge_list: merged && !in_merge_list,
                 });
             }
-            Event::MappingStart(_, _, tag) => {
+            Event::MappingStart { tag, .. } => {
                 summary.has_content = true;
                 if let Some(tag) = &tag {
                     check_tag(tag, &span, rules)?;
@@ -239,10 +275,10 @@ pub fn check(text: &str, rules: &Rules<'_>) -> Result<Summary, Error> {
                     after_merge_key: false,
                 });
             }
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 stack.pop();
             }
-            Event::Alias(id) => {
+            Event::Alias { anchor_id: id, .. } => {
                 summary.has_content = true;
                 // An alias of a scalar is a scalar.
                 if merged && rules.strict_merge && scalar_anchors.contains(&id) {
@@ -301,8 +337,8 @@ pub fn anchor_or_alias(text: &str) -> Option<AnchorAt> {
     for item in Parser::new_from_str_with_options(text, options) {
         let Ok((event, span)) = item else { return None };
         let mark = match event {
-            Event::Anchor(..) => '&',
-            Event::Alias(_) | Event::UnresolvedAlias(_) => '*',
+            Event::Anchor { .. } => '&',
+            Event::Alias { .. } | Event::UnresolvedAlias { .. } => '*',
             _ => continue,
         };
         let (line, column) = position(&span, false);
@@ -327,6 +363,32 @@ pub fn anchor_or_alias(text: &str) -> Option<AnchorAt> {
 /// own duplicate-key rule: it is what [`crate::yaml_guard`] refuses on. A
 /// syntax error ends the walk (the parse that follows reports it).
 pub fn duplicate_key(text: &str) -> Option<String> {
+    first_duplicate(text, |_, text| Some(text))
+}
+
+/// The first key a read takes for a repeat of an earlier one, tags ignored:
+/// as [`duplicate_key`], but an integer or a null key is not its quoted
+/// spelling (`1` and `"1"`, `~` and `"null"` are two keys).
+///
+/// The deserializer applies the same rule itself, except to a key with a
+/// local tag, which it never takes for its untagged twin
+/// ([`Summary::tagged_key`]). A repeated `<<` is not reported: whether two
+/// merge keys may stand in one mapping is the profile's to say.
+pub(super) fn repeated_key(text: &str) -> Option<String> {
+    first_duplicate(text, |kind, text| match kind {
+        'i' | 'n' => Some(format!("\u{0}{kind}{text}")),
+        _ => (text != "<<").then_some(text),
+    })
+    .map(|key| match key.strip_prefix(['\u{0}']) {
+        Some(typed) if typed.starts_with(['i', 'n']) => typed[1..].to_owned(),
+        _ => key,
+    })
+}
+
+/// The first key of a mapping of `text` whose identity repeats an earlier
+/// one's. `identity` makes a scalar key's identity of its kind and text
+/// ([`scalar_key`]); `None` leaves the key out of the comparison.
+fn first_duplicate(text: &str, identity: fn(char, String) -> Option<String>) -> Option<String> {
     use std::collections::{HashMap, HashSet};
 
     enum Frame {
@@ -353,30 +415,38 @@ pub fn duplicate_key(text: &str) -> Option<String> {
         let Ok((event, _)) = item else { break };
         if let Some(c) = capture.as_mut() {
             match &event {
-                Event::SequenceStart(..) => {
+                Event::SequenceStart { .. } => {
                     c.depth += 1;
                     c.text.push('[');
                 }
-                Event::MappingStart(..) => {
+                Event::MappingStart { .. } => {
                     c.depth += 1;
                     c.text.push('{');
                 }
-                Event::SequenceEnd => {
+                Event::SequenceEnd { .. } => {
                     c.depth -= 1;
                     c.text.push(']');
                 }
-                Event::MappingEnd => {
+                Event::MappingEnd { .. } => {
                     c.depth -= 1;
                     c.text.push('}');
                 }
-                Event::Scalar(value, style, anchor, tag) => {
+                Event::Scalar {
+                    value,
+                    style,
+                    anchor_id: anchor,
+                    tag,
+                    ..
+                } => {
                     let (kind, t) = scalar_key(value, *style, tag.as_deref());
-                    if *anchor != 0 {
-                        anchors.insert(*anchor, t.clone());
+                    if *anchor != 0
+                        && let Some(t) = identity(kind, t.clone())
+                    {
+                        anchors.insert(*anchor, t);
                     }
                     c.text.push_str(&format!("{kind}{t:?},"));
                 }
-                Event::Alias(id) => {
+                Event::Alias { anchor_id: id, .. } => {
                     c.text
                         .push_str(&format!("*{:?},", alias_text(&anchors, *id)));
                 }
@@ -394,10 +464,10 @@ pub fn duplicate_key(text: &str) -> Option<String> {
         }
         let is_node = matches!(
             event,
-            Event::Scalar(..)
-                | Event::SequenceStart(..)
-                | Event::MappingStart(..)
-                | Event::Alias(_)
+            Event::Scalar { .. }
+                | Event::SequenceStart { .. }
+                | Event::MappingStart { .. }
+                | Event::Alias { .. }
         );
         let key = match stack.last_mut() {
             Some(Frame::Mapping { at_key, .. }) if is_node => {
@@ -412,38 +482,50 @@ pub fn duplicate_key(text: &str) -> Option<String> {
             _ => None,
         };
         match event {
-            Event::Scalar(value, style, anchor, tag) => {
-                let (_, t) = scalar_key(&value, style, tag.as_deref());
-                if anchor != 0 {
+            Event::Scalar {
+                value,
+                style,
+                anchor_id: anchor,
+                tag,
+                ..
+            } => {
+                let (kind, t) = scalar_key(&value, style, tag.as_deref());
+                let t = identity(kind, t);
+                if anchor != 0
+                    && let Some(t) = &t
+                {
                     anchors.insert(anchor, t.clone());
                 }
-                if key && let Some(k) = check(&mut stack, t) {
+                if key
+                    && let Some(t) = t
+                    && let Some(k) = check(&mut stack, t)
+                {
                     return Some(k);
                 }
             }
-            Event::Alias(id) if key => {
+            Event::Alias { anchor_id: id, .. } if key => {
                 if let Some(k) = check(&mut stack, alias_text(&anchors, id)) {
                     return Some(k);
                 }
             }
-            Event::SequenceStart(..) if key => {
+            Event::SequenceStart { .. } if key => {
                 capture = Some(Capture {
                     depth: 1,
                     text: "\u{0}[".into(),
                 });
             }
-            Event::MappingStart(..) if key => {
+            Event::MappingStart { .. } if key => {
                 capture = Some(Capture {
                     depth: 1,
                     text: "\u{0}{".into(),
                 });
             }
-            Event::SequenceStart(..) => stack.push(Frame::Sequence),
-            Event::MappingStart(..) => stack.push(Frame::Mapping {
+            Event::SequenceStart { .. } => stack.push(Frame::Sequence),
+            Event::MappingStart { .. } => stack.push(Frame::Mapping {
                 at_key: true,
                 seen: HashSet::new(),
             }),
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 stack.pop();
             }
             _ => {}
@@ -457,11 +539,14 @@ pub fn duplicate_key(text: &str) -> Option<String> {
 fn scalar_key(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> (char, String) {
     let string = || ('s', value.to_owned());
     match tag {
-        Some(t) if t.is_yaml_core_schema_tag("str") => return string(),
+        // The standalone `!` makes a string, as `!!str` does.
+        Some(t) if t.is_yaml_core_schema_tag("str") || is_non_specific_tag(t) => {
+            return string();
+        }
         Some(t) if t.is_yaml_core_schema_tag("null") => return ('n', "null".into()),
         _ => {}
     }
-    if style != ScalarStyle::Plain {
+    if !matches!(style, ScalarStyle::Plain { .. }) {
         return string();
     }
     match value {
@@ -627,17 +712,19 @@ pub fn tag_sites(text: &str) -> Vec<TagSite> {
         let Ok((event, _)) = item else { break };
         if skip > 0 {
             match event {
-                Event::SequenceStart(..) | Event::MappingStart(..) => skip += 1,
-                Event::SequenceEnd | Event::MappingEnd => skip -= 1,
+                Event::SequenceStart { .. } | Event::MappingStart { .. } => skip += 1,
+                Event::SequenceEnd { .. } | Event::MappingEnd { .. } => skip -= 1,
                 _ => {}
             }
             continue;
         }
         let (tag, collection) = match &event {
-            Event::Scalar(_, _, _, tag) => (custom(tag), false),
-            Event::SequenceStart(_, _, tag) | Event::MappingStart(_, _, tag) => (custom(tag), true),
-            Event::Alias(_) => (None, false),
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::Scalar { tag, .. } => (custom(tag), false),
+            Event::SequenceStart { tag, .. } | Event::MappingStart { tag, .. } => {
+                (custom(tag), true)
+            }
+            Event::Alias { .. } => (None, false),
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 stack.pop();
                 continue;
             }
@@ -651,11 +738,16 @@ pub fn tag_sites(text: &str) -> Vec<TagSite> {
         {
             *at_key = false;
             *key = match &event {
-                Event::Scalar(value, style, _, t) => {
+                Event::Scalar {
+                    value,
+                    style,
+                    tag: t,
+                    ..
+                } => {
                     let (kind, text) = scalar_key(value, *style, t.as_deref());
                     format!("{kind}{text:?}")
                 }
-                Event::Alias(id) => format!("*{id}"),
+                Event::Alias { anchor_id: id, .. } => format!("*{id}"),
                 _ => "{}".to_owned(),
             };
             let key = key.clone();
@@ -688,8 +780,8 @@ pub fn tag_sites(text: &str) -> Vec<TagSite> {
             });
         }
         match event {
-            Event::SequenceStart(..) => stack.push(Frame::Sequence { step, next: 0 }),
-            Event::MappingStart(..) => stack.push(Frame::Mapping {
+            Event::SequenceStart { .. } => stack.push(Frame::Sequence { step, next: 0 }),
+            Event::MappingStart { .. } => stack.push(Frame::Mapping {
                 step,
                 at_key: true,
                 key: String::new(),
@@ -743,12 +835,38 @@ fn check_tag(tag: &Tag, span: &Span, rules: &Rules<'_>) -> Result<(), Error> {
     if tag.is_yaml_core_schema() || (tag.handle() == "!" && allowed.contains(&tag.suffix())) {
         return Ok(());
     }
+    Err(tag_error(tag, span))
+}
+
+/// `!!timestamp`, however it is spelled.
+fn is_timestamp_tag(tag: &Tag) -> bool {
+    format!("{}{}", tag.handle(), tag.suffix()) == "tag:yaml.org,2002:timestamp"
+}
+
+/// Whether a scalar is a null whose tag the reader ignores: any tag but a
+/// core-schema one, `!!binary`, `!!timestamp` and the standalone `!` (which
+/// makes a string).
+pub(super) fn is_tagged_null(value: &str, style: ScalarStyle, tag: &Tag) -> bool {
+    matches!(style, ScalarStyle::Plain { .. })
+        && matches!(value, "" | "~" | "null" | "Null" | "NULL")
+        && !tag.is_yaml_core_schema()
+        && !is_non_specific_tag(tag)
+        && !is_timestamp_tag(tag)
+        && format!("{}{}", tag.handle(), tag.suffix()) != "tag:yaml.org,2002:binary"
+}
+
+/// The tag `!` alone.
+fn is_non_specific_tag(tag: &Tag) -> bool {
+    format!("{}{}", tag.handle(), tag.suffix()) == "!"
+}
+
+fn tag_error(tag: &Tag, span: &Span) -> Error {
     let (line, column) = position(span, true);
-    Err(Error::Tag {
+    Error::Tag {
         tag: format!("{}{}", tag.original_handle(), tag.suffix()),
         line,
         column,
-    })
+    }
 }
 
 fn check_plain(value: &str, span: &Span, rules: &Rules<'_>) -> Result<(), Error> {
@@ -774,8 +892,8 @@ fn is_leading_zero_int(s: &str) -> bool {
 }
 
 /// A YAML 1.2 core-schema integer spelling (`[-+]?[0-9]+` without a leading
-/// zero, `[-+]?0x[0-9a-fA-F]+`, `[-+]?0o[0-7]+`) whose value fits neither
-/// `u64` nor (negative) `i64`.
+/// zero, `[-+]?0x[0-9a-fA-F]+`, `[-+]?0o[0-7]+`), or a binary one
+/// (`[-+]?0b[01]+`), whose value fits neither `u64` nor (negative) `i64`.
 fn is_int_out_of_range(s: &str) -> bool {
     let (negative, rest) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -784,6 +902,8 @@ fn is_int_out_of_range(s: &str) -> bool {
     };
     let (radix, digits) = if let Some(h) = rest.strip_prefix("0x") {
         (16, h)
+    } else if let Some(b) = rest.strip_prefix("0b") {
+        (2, b)
     } else if let Some(o) = rest.strip_prefix("0o") {
         (8, o)
     } else if rest.len() > 1 && rest.starts_with('0') {
@@ -1073,10 +1193,11 @@ mod tests {
     /// A syntax error ends a walk quietly, so a walk that stopped at a
     /// comment cap would miss what it looks for instead of failing: every
     /// finding below sits after a run of comments the parser looks ahead
-    /// through (a run past the parser's cap on buffered comments; re-check
-    /// that 250 stays above it when the library is upgraded).
+    /// through. The run is longer than the parser's default cap on buffered
+    /// comments, with emission on.
     fn after_comments(first: &str, rest: &str) -> String {
-        let run: String = (0..250).map(|i| format!("  # note {i}\n")).collect();
+        let cap = Options::default().max_buffered_comment_events;
+        let run: String = (0..cap + 50).map(|i| format!("  # note {i}\n")).collect();
         format!("{first}{run}{rest}")
     }
 

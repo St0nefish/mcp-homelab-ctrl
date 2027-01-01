@@ -562,7 +562,10 @@ and disagree resolve to the stricter (`propose` over `required` over
     the write found it, raw lines with three of context; for a redacted
     file the masked diff, or a plain statement that it cannot be shown) and
     the tool. Secret tools show names, keys and `op://` references, never
-    values. Every value from a caller or a node has its control, bidi and
+    values. An admin's `homelab_compose_remove` `down` or `rmi` that takes a
+    network a stopped container needs also shows `Networks it removes (not why
+    it asks):` and says so on line 3; neither the digest nor the approval covers
+    it. Every value from a caller or a node has its control, bidi and
     zero-width characters escaped (a diff line by line); a value that is
     empty, padded, holds a backslash or a character the escape changes is
     shown JSON-quoted. The same request always builds the same text, which
@@ -1417,7 +1420,9 @@ and disagree resolve to the stricter (`propose` over `required` over
   is absent when the tool has no such fields; it applies to every principal.
   An error envelope carries `untrusted` for every tool, with `/message`,
   `/data` and `/holders/*/holder/reason`: its `message` quotes what the node,
-  a command, a forge or a file said. Paths by tool:
+  a command, a forge or a file said. Those of the tool's own paths that the
+  envelope carries (what a failed call read, such as `target` or
+  `stopped_users`) are listed after them. Paths by tool:
   `homelab_which` `/matches/*/project`, `/matches/*/service`,
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
   `/skipped/*/error`, `/notes`, and of its detail `/projects/*/project`,
@@ -1471,7 +1476,9 @@ and disagree resolve to the stricter (`propose` over `required` over
   `homelab_compose` and `homelab_compose_remove` `/stdout`,
   `/containers/*/reported`; `homelab_compose_remove` also
   `/target/project` and `/target/narrowed_to/*`, the names its `target` echoes
-  are the labels the node's containers carry, and, for its preflight,
+  are the labels the node's containers carry, `/stopped_users/needs/*/network`,
+  `/stopped_users/needs/*/containers/*` and `/stopped_users/not_checked/*`, and,
+  for its preflight,
   `/containers/*/name`, `/containers/*/service`, `/containers/*/state`,
   `/images/*`, `/networks/*` and `/would_refuse/message`,
   `/would_refuse/data`; `homelab_file_remove` `/entries/*` (a preflight's
@@ -6516,10 +6523,10 @@ compose files and runs `docker compose`.
       the success body's `note` says so. The
       images come back only by a later `pull` or `rebuild`, so it is
       irreversible in that sense.
-    For both callers, and for `hlctrl compose` too, `down` and `rmi` do not
-    check stopped containers of other projects: docker keeps a network a
-    running container is attached to, but removes one only a stopped container
-    needs, which then cannot start. `homelab_project_teardown` names those.
+    Docker keeps a network a running container is attached to, but removes one
+    only a stopped container needs, which then cannot start. `down` and `rmi`
+    report those containers (*Stopped containers that lose a network* below)
+    and go ahead.
   - `services` (array of strings, optional, default empty) —
     valid for `rm` only, with the same checks as on `homelab_compose`
     (wildcards, malformed names and more than 64 names are `invalid_input`;
@@ -6540,6 +6547,46 @@ compose files and runs `docker compose`.
   - `preflight` (bool, optional, default `false`) — report what the call would do
     and change nothing (**Preflight** below).
 
+- **Stopped containers that lose a network.** The answer of a `down` or `rmi`,
+  success or failure, and its preflight carry
+
+  ```json
+  "stopped_users": {"needs": [{"network": "myapp_default", "containers": ["other-idle"]}],
+                    "not_checked": []}
+  ```
+
+  as read before the run (`hlctrl_core::lifecycle::network_users`). `needs`
+  lists each network the removal takes that a stopped container of another
+  project is configured on. It leaves out a network the removal does not take:
+  an `external` one, one that does not exist or carries another project's
+  label, and one another project's container is attached to. It leaves out the
+  project's own containers and compose one-offs (jobs), which nothing starts
+  again. `not_checked` says in words what was not read. It is a report for both
+  callers: it refuses nothing and adds no prompt, and the removal goes on.
+  `rm` takes no network, so it reads and carries none of it.
+  - **admin:** every container of the node is looked at, for at most 10
+    seconds in all (the first 5 for the lists and the projects' renders). Each
+    read that fails or is late is one entry of `not_checked`, with its cause;
+    what the others found is still in `needs`. When it cannot be read whether
+    docker would keep a network, the network counts, that is said, and only
+    containers that are `created`, `exited` or `dead` are named for it. Every
+    container of the project counts as leaving with it, although `down` leaves
+    the containers of a service behind a profile compose's default does not
+    enable: one of those that is stopped and needs a network `down` takes is
+    not named. An OAuth client restricted through `principals` is an admin
+    here and sees the names. When the call asks for
+    approval and there is something to say, the prompt says so on its third line
+    and lists it under `Networks it removes (not why it asks):`, cut with a
+    note when it is very long. The approval does not cover the list: a held
+    call still runs when the list differs at the replay, and its answer has the
+    current one. With gate `none` or a mode that does not ask, the answer still
+    carries it.
+  - **tenant:** nothing beyond its own project's containers is read, `needs` is
+    always empty, and `not_checked` says that other projects' stopped
+    containers were not checked, whether or not there are any. When a grant
+    proposes a `down` or `rmi` (§The proposals dashboard), the dashboard does
+    not show the owner this list either: run the preflight as an admin first.
+
 - An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that. A
@@ -6559,15 +6606,21 @@ compose files and runs `docker compose`.
   for `rm` only), over the same functions and rules as the tool, including the
   `rm` narrowing. Before the run it shows one line saying how the name matched
   and what `rm` narrowed to (`matched service web of project myapp: rm narrowed to web`);
-  `-o json` carries the same `target` object as one NDJSON line first. The CLI also
+  `-o json` carries the same `target` object as one NDJSON line first. A `down`
+  or `rmi` then prints, before it runs, a `warning:` line per network a stopped
+  container needs and per thing not checked (`-o json`: one line `{ "key",
+  "node", "project", "stopped_users" }` per project). Over several projects each
+  node's containers are read once, and a container the same run removes with its
+  own project is not named; `--preflight` repeats the node's reads for each
+  project. The CLI also
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks
   for no confirmation: approval is the MCP edge's (the CLI is the admin).
   `--preflight` is the tool's preflight, the same function and the same result:
   it prints the target line, one line per container with what the verb would do
-  to it, the images, networks and volumes, and the refusal if the call would
-  raise one; no TUI starts, nothing is logged, and `--preflight` on an op that
+  to it, the images, networks and volumes, the stopped containers that lose a
+  network, and the refusal if the call would raise one; no TUI starts, nothing is logged, and `--preflight` on an op that
   removes nothing (`up`, `start`, `check`, …) is refused before any node is asked.
 
 - **Returns, gate errors, target-resolution errors, helper-call failures and
@@ -6589,14 +6642,15 @@ compose files and runs `docker compose`.
 removal would do, without doing it. The name is resolved and narrowed exactly as
 the removal resolves and narrows it, and the preflight then reads what the
 removal reads first: the project's containers, stopped ones included
-(`docker.ps`) and, for `down` and `rmi`, the networks its compose files declare
-(`compose.networks`). It takes no project lock, takes no snapshot, asks the admin
+(`docker.ps`) and, for an admin's `down` and `rmi`, the networks its compose files
+declare (`compose.networks`) and which stopped containers need one (`docker.ps` of
+the node, `docker.networks`, `docker.container_detail`). It takes no project lock, takes no snapshot, asks the admin
 nothing, writes no changelog entry and runs no compose command.
 
 - **Returns:** `{ "node", "project", "operation", "target"?, "containers": [ {
   "name", "service", "state", "would": "remove" | "keep_running" |
   "stop_and_remove" } ], "images"?: [names], "networks"?: [names],
-  "networks_omitted"?, "volumes": "kept", "would_refuse"? }`. `containers` are
+  "networks_omitted"?, "stopped_users"?, "volumes": "kept", "would_refuse"? }`. `containers` are
   the ones the verb would act on, so an `rm` narrowed to a service lists that
   service's only. `would` is `keep_running` for a running container an `rm`
   leaves alone, `stop_and_remove` for one `down` or `rmi` stops first, and

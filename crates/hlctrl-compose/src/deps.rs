@@ -476,6 +476,50 @@ networks:
         assert_eq!(external_name("local-alias", &def.name), "real-network-name");
     }
 
+    /// Whether `app` waits for the owner of the network `shared`.
+    fn waits_for_owner(app: &str) -> bool {
+        let map = projects(&[
+            ("node1/owner", "networks:\n  shared: {}\n"),
+            ("node1/app", app),
+        ]);
+        let graph = ProjectGraph::build(&map).unwrap();
+        graph.deps["node1/app"].contains("node1/owner")
+    }
+
+    #[test]
+    fn a_tagged_null_keeps_a_project_in_the_order() {
+        for app in [
+            "networks: {default: !reset null, shared: {external: true}}\n",
+            "networks: {default: !reset , shared: {external: true}}\n",
+            "networks:\n  default: !reset\n  shared:\n    external: true\n",
+            "networks: {shared: {external: true}}\nvolumes: !reset\n",
+            "networks: {shared: {external: true}}\nservices: !reset null\n",
+            "networks: {shared: {external: true, name: !reset null}}\n",
+        ] {
+            assert!(waits_for_owner(app), "{app:?}");
+        }
+        assert!(!waits_for_owner("networks: !reset\n"));
+    }
+
+    #[test]
+    fn an_integer_past_64_bits_keeps_a_project_in_the_order() {
+        for big in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            "0xffffffffffffffffffffffffffffffffffffffff",
+        ] {
+            for rest in [
+                format!("services: {{web: {{environment: {{ID: {big}}}}}}}\n"),
+                format!("services: {{web: {{args: [{big}]}}}}\n"),
+                format!("x-id: {big}\n"),
+                format!("volumes: {{v: {{driver_opts: {{size: {big}}}}}}}\n"),
+            ] {
+                let app = format!("networks: {{shared: {{external: true}}}}\n{rest}");
+                assert!(waits_for_owner(&app), "{app:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_external_name_fallback_to_key() {
         assert_eq!(external_name("mynet", &None), "mynet");

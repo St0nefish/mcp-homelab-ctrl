@@ -8,7 +8,7 @@
 //! the controller, and a caller that must not get it (a grant principal)
 //! asks with [`NameMatch::Exact`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use crate::caller::CallerRole;
 use crate::config::Config;
 use crate::error::{HlError, Result, SshError, envelope, error_chain};
 use crate::inventory::Inventory;
+use crate::lifecycle::network_users::{self, NetworkNeeds};
 use crate::remote_cmd::validate_identifier;
 use crate::ssh::SshRunner;
 use crate::types::{
@@ -1011,7 +1012,8 @@ pub struct ContainerWould {
 /// command, asks the admin nothing and writes no changelog entry. It resolves
 /// the target exactly as the removal does and then reads the project's
 /// containers (`docker.ps`, stopped ones included) and, for a verb that
-/// removes networks, the project's own networks.
+/// removes networks and an admin, the project's own networks and the node's
+/// stopped containers that need one ([`network_users`]).
 ///
 /// A refusal the removal would answer with is in
 /// [`would_refuse`](Self::would_refuse), and the preflight itself is not an
@@ -1050,6 +1052,12 @@ pub struct RemovePreflight {
     /// tenant, or that the node could not render the project's networks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub networks_omitted: Option<String>,
+    /// The stopped containers that need one of those networks and cannot
+    /// start once it is gone. A report, never a refusal. The admin's names
+    /// them; a tenant's says that other projects' were not checked. Absent
+    /// when the verb removes no networks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_users: Option<NetworkNeeds>,
     /// Named and anonymous volumes are kept by all three verbs, always: none
     /// of them passes docker's `-v`. The answer says it rather than leaving it
     /// to be inferred.
@@ -1073,6 +1081,7 @@ impl RemovePreflight {
             images: None,
             networks: None,
             networks_omitted: None,
+            stopped_users: None,
             volumes: VOLUMES_KEPT,
             would_refuse: Some(envelope(e)),
         }
@@ -1108,7 +1117,9 @@ fn container_is_up(state: &str) -> bool {
 /// logged.
 ///
 /// `services` is the list the run would name — the caller's own, or the one
-/// service `rm` narrowed to — and is empty for a whole-project verb.
+/// service `rm` narrowed to — and is empty for a whole-project verb. `with`
+/// names the other projects on the node the same run removes (none for the
+/// tool, which takes one project): their containers go too.
 ///
 /// # Errors
 ///
@@ -1127,6 +1138,7 @@ pub async fn remove_preflight(
     operation: RemoveOp,
     services: &[String],
     target: Option<TargetMatch>,
+    with: &BTreeSet<String>,
 ) -> Result<RemovePreflight> {
     use crate::self_network;
 
@@ -1184,30 +1196,34 @@ pub async fn remove_preflight(
 
     // A tenant never sees the network list of a project beyond what the
     // container rows give it; the admin sees what `down` would take away.
-    let (networks, networks_omitted) = if !operation.removes_networks() {
-        (None, None)
-    } else if *caller == CallerRole::Admin {
-        match self_network::project_networks(runner, inv, cfg, node, project).await {
-            Ok(report) if report.ok => (
-                Some(
-                    report
-                        .networks
-                        .iter()
-                        .filter(|n| !n.external)
-                        .map(|n| n.name.clone())
-                        .collect(),
-                ),
-                None,
-            ),
-            // The render failed: the preflight cannot say what would go, and
-            // says that instead of guessing at an empty list.
-            _ => (
-                None,
-                Some("the project's networks could not be rendered".to_string()),
-            ),
-        }
+    let (networks, networks_omitted, stopped_users) = if operation.removes_networks() {
+        // The render failed: the preflight cannot say what would go, and says
+        // that instead of guessing at an empty list.
+        let (own, omitted) = if *caller == CallerRole::Admin {
+            let report = self_network::project_networks(runner, inv, cfg, node, project).await;
+            let own = network_users::own_networks(report.map_err(|e| error_chain(&e)));
+            (own, network_users::NOT_RENDERED)
+        } else {
+            (Err(String::new()), "admin only")
+        };
+        let needs = network_users::project_needs(
+            runner,
+            inv,
+            cfg,
+            caller,
+            node,
+            project,
+            own.clone(),
+            with,
+        )
+        .await;
+        (
+            own.as_ref().ok().cloned(),
+            own.is_err().then(|| omitted.to_string()),
+            Some(needs),
+        )
     } else {
-        (None, Some("admin only".to_string()))
+        (None, None, None)
     };
 
     // `rm` of services none of which has a container acted on nothing, and the
@@ -1231,6 +1247,7 @@ pub async fn remove_preflight(
         images,
         networks,
         networks_omitted,
+        stopped_users,
         volumes: VOLUMES_KEPT,
         would_refuse,
     })
@@ -1468,7 +1485,8 @@ mod tests {
     use crate::test_nodes::Nodes;
     use hlctrl_priv::proto::HelperError;
     use hlctrl_priv::proto::docker_ops::{
-        ComposeNetworks, LocateResult, NetworkSpec, NetworksReport, ProjectNetwork, ProjectSource,
+        ComposeNetworks, DockerNetworks, LocateResult, NetworkMember, NetworkRow, NetworkSpec,
+        NetworksReport, NetworksResult, ProjectNetwork, ProjectSource,
     };
     use hlctrl_priv::proto::method::Method;
     use hlctrl_priv::proto::types::RootName;
@@ -3429,6 +3447,7 @@ nodes:
             RemoveOp::Rm,
             &[web()],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3484,6 +3503,7 @@ nodes:
             RemoveOp::Down,
             &[],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3519,6 +3539,7 @@ nodes:
             RemoveOp::Down,
             &[],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3545,6 +3566,7 @@ nodes:
             RemoveOp::Rmi,
             &[],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3575,6 +3597,7 @@ nodes:
             RemoveOp::Rm,
             &[web()],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3599,6 +3622,7 @@ nodes:
             RemoveOp::Rm,
             &[],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -3607,11 +3631,12 @@ nodes:
     }
 
     /// The preflight asks the node for the project's containers and, for a
-    /// verb that removes networks, its networks — and nothing else: no
-    /// `compose.run`, no lock.
+    /// verb that removes networks, its networks and who else needs one — and
+    /// nothing else: no `compose.run`, no lock.
     #[tokio::test]
     async fn remove_preflight_asks_only_for_the_reads() {
         let h = pre_helper(vec![pre_row("myapp", "web", "running", "web:latest")]);
+        h.with_networks(vec![live_net("myapp_default", "myapp", &["myapp-web"])]);
         let runner = Nodes::new().up("nodea.host", h.clone());
         remove_preflight(
             &runner,
@@ -3623,13 +3648,304 @@ nodes:
             RemoveOp::Down,
             &[],
             None,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
-        let methods = h.methods();
-        assert!(methods.contains(&Method::DockerPs), "{methods:?}");
-        assert!(methods.contains(&Method::ComposeNetworks), "{methods:?}");
-        assert!(!methods.contains(&Method::ComposeRun), "{methods:?}");
+        let methods: BTreeSet<&str> = h.methods().iter().map(|m| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            BTreeSet::from(["compose.networks", "docker.networks", "docker.ps"])
+        );
         assert!(h.sessions().is_empty(), "a preflight takes no lock");
+    }
+
+    // ---- the stopped containers a removal leaves without a network -------
+
+    /// A live network `name` of project `project`, with `members` attached.
+    fn live_net(name: &str, project: &str, members: &[&str]) -> NetworkRow {
+        NetworkRow {
+            name: name.into(),
+            labels: BTreeMap::from([("com.docker.compose.project".into(), project.into())]),
+            members: members
+                .iter()
+                .map(|m| NetworkMember {
+                    container: m.to_string(),
+                    ipv4: None,
+                })
+                .collect(),
+            ..NetworkRow::default()
+        }
+    }
+
+    /// A node with `myapp` (one container up, one stopped, networks
+    /// `myapp_default` and the external `net-shared`) and project `other`'s
+    /// containers `others` (name, state).
+    fn needs_helper(others: &[(&str, &str)]) -> FakeHelper {
+        let mut rows = vec![
+            pre_row("myapp", "web", "running", "web:latest"),
+            pre_row("myapp", "old", "exited", "web:latest"),
+        ];
+        rows.extend(others.iter().map(|(name, state)| ContainerRow {
+            name: name.to_string(),
+            ..pre_row("other", "x", state, "x:latest")
+        }));
+        let h = pre_helper(vec![]);
+        h.on::<DockerPs, _>(move |p| {
+            let mut rows = rows.clone();
+            if let PsFilter::Project(p) = &p.filter {
+                rows.retain(|r| r.project.as_deref() == Some(p.as_str()));
+            }
+            Ok(rows)
+        });
+        h.with_networks(vec![
+            live_net("myapp_default", "myapp", &["myapp-web"]),
+            live_net("net-shared", "infra", &[]),
+        ]);
+        h
+    }
+
+    async fn pre_of(h: &FakeHelper, caller: CallerRole, op: RemoveOp) -> RemovePreflight {
+        pre_with(h, caller, op, &BTreeSet::new()).await
+    }
+
+    async fn pre_with(
+        h: &FakeHelper,
+        caller: CallerRole,
+        op: RemoveOp,
+        with: &BTreeSet<String>,
+    ) -> RemovePreflight {
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let (inv, cfg) = (test_inv(), test_cfg());
+        remove_preflight(
+            &runner,
+            &inv,
+            &cfg,
+            "nodeA",
+            "myapp",
+            &caller,
+            op,
+            &[],
+            None,
+            with,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn needs_json(pre: &RemovePreflight) -> Value {
+        serde_json::to_value(pre.stopped_users.as_ref().expect("a report")).unwrap()
+    }
+
+    /// The admin's `down` and `rmi` name the stopped containers that need a
+    /// network the project owns: not its own, not a job, not one on another
+    /// network only (an external one is not removed).
+    #[tokio::test]
+    async fn remove_preflight_names_the_stopped_containers_that_need_a_network() {
+        for op in [RemoveOp::Down, RemoveOp::Rmi] {
+            let h = needs_helper(&[
+                ("other-idle", "exited"),
+                ("other-new", "created"),
+                ("other-job", "exited"),
+                ("other-ext", "exited"),
+                ("other-up", "running"),
+            ]);
+            h.with_stopped_containers(&[
+                ("myapp-old", &["myapp_default"], false),
+                ("other-idle", &["myapp_default", "net-shared"], false),
+                ("other-new", &["myapp_default"], false),
+                ("other-job", &["myapp_default"], true),
+                ("other-ext", &["net-shared"], false),
+            ]);
+            let pre = pre_of(&h, CallerRole::Admin, op).await;
+            assert_eq!(
+                needs_json(&pre),
+                serde_json::json!({
+                    "needs": [{"network": "myapp_default",
+                               "containers": ["other-idle", "other-new"]}],
+                    "not_checked": [],
+                })
+            );
+            assert!(pre.would_refuse.is_none(), "a report refuses nothing");
+        }
+    }
+
+    /// Nobody needs one: the report says so, with nothing left unchecked.
+    #[tokio::test]
+    async fn remove_preflight_reports_no_stopped_container() {
+        let h = needs_helper(&[("other-ext", "exited")]);
+        h.with_stopped_containers(&[("other-ext", &["net-shared"], false)]);
+        let pre = pre_of(&h, CallerRole::Admin, RemoveOp::Down).await;
+        assert_eq!(
+            needs_json(&pre),
+            serde_json::json!({"needs": [], "not_checked": []})
+        );
+        assert!(pre.stopped_users.unwrap().lines().is_empty());
+    }
+
+    /// Docker keeps a network something else is attached to, compose removes
+    /// none that carries another project's label, and one that does not exist
+    /// is not removed: no stopped container loses it, and none is inspected.
+    #[tokio::test]
+    async fn a_network_the_removal_leaves_is_not_reported() {
+        for live in [
+            vec![live_net("myapp_default", "myapp", &["other-up"])],
+            vec![live_net("myapp_default", "infra", &[])],
+            vec![],
+        ] {
+            let h = needs_helper(&[("other-idle", "exited"), ("other-up", "running")]);
+            h.with_stopped_containers(&[("other-idle", &["myapp_default"], false)]);
+            h.with_networks(live);
+            let pre = pre_of(&h, CallerRole::Admin, RemoveOp::Down).await;
+            assert_eq!(pre.stopped_users, Some(NetworkNeeds::default()));
+            assert!(!h.methods().contains(&Method::DockerContainerDetail));
+        }
+    }
+
+    /// A container the same run removes with its own project loses nothing.
+    #[tokio::test]
+    async fn a_container_the_same_run_removes_is_not_reported() {
+        let h = needs_helper(&[("other-idle", "exited")]);
+        h.with_stopped_containers(&[("other-idle", &["myapp_default"], false)]);
+        let with = BTreeSet::from(["other".to_string()]);
+        let pre = pre_with(&h, CallerRole::Admin, RemoveOp::Down, &with).await;
+        assert_eq!(pre.stopped_users, Some(NetworkNeeds::default()));
+    }
+
+    /// What cannot be read is said, and what can is still named: one failed
+    /// inspect, no container list, no render, no network list.
+    #[tokio::test]
+    async fn an_unreadable_part_of_the_report_is_not_checked() {
+        let fail = || HelperError::new(ErrorKind::Internal, "broken");
+        let others = [("other-bad", "exited"), ("other-idle", "exited")];
+        let stopped: &[(&str, &[&str], bool)] = &[("other-idle", &["myapp_default"], false)];
+        let named = serde_json::json!([{"network": "myapp_default", "containers": ["other-idle"]}]);
+
+        // `other-bad` has no canned detail: its inspect fails.
+        let h = needs_helper(&others);
+        h.with_stopped_containers(stopped);
+        let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
+        assert_eq!(v["needs"], named, "{v}");
+        let why = v["not_checked"][0].as_str().unwrap();
+        assert!(why.contains("other-bad could not be inspected"), "{why}");
+
+        // The project's own list still answers; the node's does not.
+        let h = needs_helper(&others);
+        h.on::<DockerPs, _>(move |p| match p.filter {
+            PsFilter::All => Err(fail()),
+            _ => Ok(vec![pre_row("myapp", "web", "running", "web:latest")]),
+        });
+        let pre = pre_of(&h, CallerRole::Admin, RemoveOp::Down).await;
+        let v = needs_json(&pre);
+        assert_eq!(v["needs"], serde_json::json!([]), "{v}");
+        let why = v["not_checked"][0].as_str().unwrap();
+        assert!(why.contains("containers could not be listed"), "{why}");
+        assert_eq!(pre.networks.unwrap(), ["myapp_default"]);
+
+        let h = needs_helper(&others);
+        h.on::<ComposeNetworks, _>(move |_| Err(fail()));
+        let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
+        let why = v["not_checked"][0].as_str().unwrap();
+        assert!(
+            why.contains("could not be rendered (") && why.contains("broken"),
+            "{why}"
+        );
+
+        // No network list, a cut one, or a cut member list: the network counts,
+        // that docker may keep it is said, and what is only paused (docker
+        // keeps its network) is not called stopped.
+        let cut = |networks: Vec<NetworkRow>| NetworksResult {
+            networks,
+            truncated: true,
+        };
+        let members_cut = NetworkRow {
+            members_truncated: true,
+            ..live_net("myapp_default", "myapp", &["myapp-web"])
+        };
+        for (live, cause) in [
+            (None, "broken"),
+            (Some(cut(vec![])), "network list is truncated"),
+            (
+                Some(cut(vec![members_cut])),
+                "attached containers is truncated",
+            ),
+        ] {
+            let h = needs_helper(&[
+                ("other-idle", "exited"),
+                ("other-paused", "paused"),
+                ("other-again", "restarting"),
+            ]);
+            h.with_stopped_containers(&[
+                ("other-idle", &["myapp_default"], false),
+                ("other-paused", &["myapp_default"], false),
+                ("other-again", &["myapp_default"], false),
+            ]);
+            h.on::<DockerNetworks, _>(move |_| live.clone().ok_or_else(fail));
+            let v = needs_json(&pre_of(&h, CallerRole::Admin, RemoveOp::Down).await);
+            assert_eq!(v["needs"], named, "{v}");
+            assert_eq!(v["not_checked"].as_array().unwrap().len(), 1, "{v}");
+            let why = v["not_checked"][0].as_str().unwrap();
+            assert!(
+                why.starts_with("whether docker would keep network myapp_default could not")
+                    && why.contains(cause),
+                "{why}"
+            );
+        }
+    }
+
+    /// A tenant is told other projects' containers were not checked: no
+    /// network and no container is named, and the node is asked for its own
+    /// project's containers only.
+    #[tokio::test]
+    async fn a_tenants_report_names_nothing_and_reads_its_own_project_only() {
+        let h = needs_helper(&[("other-idle", "exited")]);
+        h.with_stopped_containers(&[("other-idle", &["myapp_default"], false)]);
+        let tenant = CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let pre = pre_of(&h, tenant, RemoveOp::Down).await;
+        let v = needs_json(&pre);
+        assert_eq!(v["needs"], serde_json::json!([]));
+        assert_eq!(
+            v["not_checked"],
+            serde_json::json!([
+                "other projects' stopped containers: a grant reads its own projects' \
+                 containers only"
+            ])
+        );
+        let whole = serde_json::to_string(&pre).unwrap();
+        assert!(!whole.contains("other-idle") && !whole.contains("myapp_default"));
+        assert_eq!(h.methods(), [Method::DockerPs]);
+        assert!(h.calls()[0].params["filter"].to_string().contains("myapp"));
+    }
+
+    /// `rm` takes no network: it reads the project's containers and no more.
+    #[tokio::test]
+    async fn remove_preflight_rm_reads_no_stopped_users() {
+        let h = needs_helper(&[("other-idle", "exited")]);
+        let pre = pre_of(&h, CallerRole::Admin, RemoveOp::Rm).await;
+        assert!(pre.stopped_users.is_none());
+        assert_eq!(h.methods(), [Method::DockerPs]);
+    }
+
+    /// Several projects in one run cost one container list and one network
+    /// list, and each gets its own report.
+    #[tokio::test]
+    async fn removal_needs_reads_the_node_once_for_every_project() {
+        let h = needs_helper(&[("other-idle", "exited")]);
+        h.with_stopped_containers(&[("other-idle", &["myapp_default"], false)]);
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let projects = BTreeSet::from(["myapp".to_string(), "second".to_string()]);
+        let found = network_users::removal_needs(
+            &runner,
+            &test_inv(),
+            &test_cfg(),
+            &CallerRole::Admin,
+            "nodeA",
+            &projects,
+        )
+        .await;
+        assert_eq!(found["myapp"].needs[0].containers, ["other-idle"]);
+        assert_eq!(found["second"], NetworkNeeds::default());
+        assert_eq!(h.calls_of(Method::DockerPs).len(), 1);
+        assert_eq!(h.calls_of(Method::DockerNetworks).len(), 1);
     }
 }

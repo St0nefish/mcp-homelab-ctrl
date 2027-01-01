@@ -2884,8 +2884,33 @@ impl HomelabServer {
             operation,
             services,
             Some(target),
+            &BTreeSet::new(),
         )
         .await
+    }
+
+    /// The stopped containers that need a network the `down` or `rmi` `auth`
+    /// was authorized for takes away, read before it runs: for its approval
+    /// and its result. `None` for any other op, which removes no network.
+    pub(crate) async fn compose_removal_needs(
+        &self,
+        auth: &Authorized<Compose>,
+        inv: &Inventory,
+    ) -> Option<hlctrl_core::lifecycle::network_users::NetworkNeeds> {
+        if !matches!(auth.op(), "compose.down" | "compose.rmi") {
+            return None;
+        }
+        let m = &auth.project;
+        hlctrl_core::lifecycle::network_users::removal_needs(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &auth.caller(),
+            &m.node,
+            &BTreeSet::from([m.project.clone()]),
+        )
+        .await
+        .remove(&m.project)
     }
 
     /// Run the authorized op on the authorized project, on exactly the

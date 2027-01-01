@@ -193,6 +193,24 @@ mod tests {
         assert_eq!(got.content, input, "MD013 should be disabled");
     }
 
+    /// Only the closing fence's own indentation moves, never the code.
+    #[test]
+    fn aligns_a_closing_fence_with_its_opening_md101() {
+        let input = entry("```sh\n   ls -l\n   ```\n");
+        let got = fix(&input).expect("fix");
+        assert_eq!(got.content, entry("```sh\n   ls -l\n```\n"));
+        assert_eq!(got.rules_applied, vec!["MD101".to_string()]);
+    }
+
+    /// A line inside a paragraph that starts with a hash is text, not a
+    /// heading missing its space.
+    #[test]
+    fn a_hash_inside_a_paragraph_stays_text() {
+        let input = entry("Closes the two issues\n#15 and\n#nospace here.\n");
+        let got = fix(&input).expect("fix");
+        assert_eq!(got.content, input, "rules fired: {:?}", got.rules_applied);
+    }
+
     /// The property the write path depends on: fixing is a fixed point.
     #[test]
     fn is_idempotent() {
