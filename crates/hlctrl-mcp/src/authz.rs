@@ -408,12 +408,22 @@ impl Subject for Container {
     }
 }
 
+/// What [`HomelabServer::pod_target`] found.
+#[derive(Default)]
+pub(crate) struct PodTarget {
+    /// `None` when the read is Docker's.
+    pub(crate) pod: Option<(Inventory, Authorized<Pod>)>,
+    /// What the resolution could not see ([`kube::ReadTarget::notes`]).
+    pub(crate) notes: Vec<String>,
+}
+
 impl Subject for Pod {
     fn targets(&self) -> Vec<OpTarget> {
         vec![OpTarget::Pod {
             node: self.0.node.clone(),
             namespace: self.0.namespace.clone(),
             pod: self.0.pod.clone(),
+            container: self.0.container.clone(),
         }]
     }
 }
@@ -688,6 +698,7 @@ fn reads_kubernetes(principal: &Principal, op: &str) -> bool {
         node: String::new(),
         namespace: String::new(),
         pod: String::new(),
+        container: String::new(),
     };
     permits(principal, op, &any)
 }
@@ -1605,7 +1616,7 @@ impl HomelabServer {
         Ok((inv, self.authorize(principal, op, Container(m))?))
     }
 
-    /// The k3s container `service` means for a read, authorized; `None` when
+    /// The k3s container `service` means for a read, authorized; none when
     /// the read is Docker's ([`kube::read_target`]). A caller that may not
     /// look at k3s is never told whether it holds the name: its call goes to
     /// Docker, or is refused when it asks for k3s outright.
@@ -1616,31 +1627,38 @@ impl HomelabServer {
         service: &str,
         node: Option<&str>,
         engine: Option<kube::Engine>,
-    ) -> Result<Option<(Inventory, Authorized<Pod>)>, HlError> {
+    ) -> Result<PodTarget, HlError> {
         if !reads_kubernetes(principal, op) {
             if engine == Some(kube::Engine::Kubernetes) {
                 let named = json!({"type": "service", "service": service, "node": node});
                 return Err(self.refuse(op, named, "no rule covers a k3s pod"));
             }
-            return Ok(None);
+            return Ok(PodTarget::default());
         }
         let inv = self.load_inventory().await?;
         let found =
             kube::read_target(self.runner.as_ref(), &inv, &self.cfg, service, node, engine).await?;
-        found
-            .map(|k| Ok((inv, self.authorize(principal, op, Pod(k))?)))
-            .transpose()
+        Ok(PodTarget {
+            pod: found
+                .pod
+                .map(|k| Ok::<_, HlError>((inv, self.authorize(principal, op, Pod(k))?)))
+                .transpose()?,
+            notes: found.notes,
+        })
     }
 
-    /// Read the log of the authorized k3s container, from its node.
+    /// Read the log of the authorized k3s container, from its node or Loki.
     pub(crate) async fn read_pod_logs(
         &self,
         inv: &Inventory,
         auth: Authorized<Pod>,
         plan: &ContainerLogs,
+        loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(LOGS_OP)?;
-        kube::logs_of(self.runner.as_ref(), inv, &self.cfg, &auth.subject.0, plan).await
+        let loki = loki.map(|l| l.pod(&auth)).transpose()?;
+        let runner = self.runner.as_ref();
+        kube::logs_of(runner, inv, &self.cfg, loki, &auth.subject.0, plan).await
     }
 
     pub(crate) async fn inspect_pod(
@@ -4737,10 +4755,11 @@ pub(crate) const HOST_LOGS_OP: &str = "logs.host_read";
 
 /// The shared Loki client ([`hlctrl_core::loki::Loki`], which takes no
 /// witness because the CLI uses it too) as the server holds it. The client
-/// is reached only through [`Self::container`] and [`Self::host`], each of
+/// is reached only through [`Self::container`], [`Self::pod`] and [`Self::host`], each of
 /// which takes the witness of its own op on the subject the query names;
-/// both are private to this module, whose read wrappers
-/// ([`HomelabServer::read_logs`], [`HomelabServer::read_node_logs`]) are a
+/// all are private to this module, whose read wrappers
+/// ([`HomelabServer::read_logs`], [`HomelabServer::read_pod_logs`],
+/// [`HomelabServer::read_node_logs`]) are a
 /// handler's only way to a Loki query.
 pub(crate) struct GatedLoki(hlctrl_core::loki::Loki);
 
@@ -4752,6 +4771,13 @@ impl GatedLoki {
     /// The client, for a container read `auth` authorizes for
     /// [`LOGS_OP`]: the selector is built from the container it carries.
     fn container(&self, auth: &Authorized<Container>) -> Result<&hlctrl_core::loki::Loki, HlError> {
+        auth.require(LOGS_OP)?;
+        Ok(&self.0)
+    }
+
+    /// The client, for a read of the k3s container `auth` authorizes for
+    /// [`LOGS_OP`]: the selector is built from the container it carries.
+    fn pod(&self, auth: &Authorized<Pod>) -> Result<&hlctrl_core::loki::Loki, HlError> {
         auth.require(LOGS_OP)?;
         Ok(&self.0)
     }
@@ -5089,6 +5115,7 @@ impl HomelabServer {
             inv,
             cfg: &self.cfg,
             caller,
+            kubernetes: false,
         }
     }
 
@@ -5206,19 +5233,21 @@ impl HomelabServer {
         if nodes.is_empty() && !unreachable.is_empty() {
             return Err(unreachable.swap_remove(0).1);
         }
-        let r = self
-            .explore(&inv, principal.caller_role())
-            .which_path(path, &nodes)
-            .await
-            .map(|mut r| {
-                r.which.skipped.extend(unreachable.iter().map(|(n, e)| {
-                    hlctrl_core::types::SkippedNode {
-                        node: n.clone(),
-                        error: hlctrl_core::error::error_chain(e),
-                    }
-                }));
-                r
-            });
+        let r = hlctrl_core::explore::Explore {
+            kubernetes: reads_kubernetes(principal, gate.op),
+            ..self.explore(&inv, principal.caller_role())
+        }
+        .which_path(path, &nodes)
+        .await
+        .map(|mut r| {
+            r.which.skipped.extend(unreachable.iter().map(|(n, e)| {
+                hlctrl_core::types::SkippedNode {
+                    node: n.clone(),
+                    error: hlctrl_core::error::error_chain(e),
+                }
+            }));
+            r
+        });
         let r = self.conceal(principal, gate.op, &named, r)?;
         let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
         keep_next(principal, &mut v);

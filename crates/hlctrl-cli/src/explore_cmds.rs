@@ -77,6 +77,7 @@ impl Env<'_> {
             inv: self.inv,
             cfg: self.cfg,
             caller: CallerRole::Admin,
+            kubernetes: true,
         }
     }
 }

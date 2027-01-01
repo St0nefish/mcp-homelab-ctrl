@@ -71,6 +71,7 @@ use crate::files::secrets::{key_names_a_secret, value_looks_random};
 use crate::fs::capability::Filesystem;
 use crate::fs::path::NormPath;
 use crate::inventory::{Inventory, NodeEntry};
+use crate::kube::KubeBinding;
 use crate::lifecycle::service::RenderedProject;
 use crate::node_policy::NodePolicy;
 use crate::priv_client::PrivClient;
@@ -328,7 +329,7 @@ pub enum PathKind {
 }
 
 /// How a path relates to a bind source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {
     /// The path is the bind source.
@@ -337,6 +338,22 @@ pub enum Relation {
     Inside,
     /// The bind source is inside the path: removing the path removes it.
     Contains,
+}
+
+impl Relation {
+    /// How `path` lies to the bind source `source`; `None` when they do not
+    /// touch.
+    pub(crate) fn of(source: &str, path: &str) -> Option<Self> {
+        if source == path {
+            Some(Relation::Same)
+        } else if relative_to(source, path).is_some() {
+            Some(Relation::Inside)
+        } else if relative_to(path, source).is_some() {
+            Some(Relation::Contains)
+        } else {
+            None
+        }
+    }
 }
 
 /// A service bind that touches a path.
@@ -367,6 +384,11 @@ pub struct PathInfo {
     pub relative_path: Option<String>,
     /// The service binds the path is, is inside, or contains.
     pub bindings: Vec<Binding>,
+    /// The k3s workloads that mount the path, a directory above it or
+    /// something in it. Omitted when empty; `notes` says when k3s was not
+    /// asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kubernetes: Vec<KubeBinding>,
     pub dataset: Option<DatasetRef>,
     /// What to know before acting on the path.
     pub notes: Vec<String>,
@@ -389,6 +411,7 @@ impl PathInfo {
             project_dir: None,
             relative_path: None,
             bindings: Vec::new(),
+            kubernetes: Vec::new(),
             dataset: None,
             notes: vec![note.to_string()],
             next: Vec::new(),
@@ -493,6 +516,9 @@ pub struct Explore<'a> {
     pub inv: &'a Inventory,
     pub cfg: &'a Config,
     pub caller: CallerRole,
+    /// Whether the caller may look at what k3s runs. One that may not is told
+    /// that a path's k3s users were not looked for.
+    pub kubernetes: bool,
 }
 
 /// Everything read about one project.
@@ -1167,6 +1193,7 @@ impl Explore<'_> {
                     let something = p.kind != PathKind::None
                         || p.project.is_some()
                         || !p.bindings.is_empty()
+                        || !p.kubernetes.is_empty()
                         || p.identity_unavailable;
                     if something || nodes.len() == 1 {
                         paths.push(p);
@@ -1347,13 +1374,7 @@ impl Explore<'_> {
             for (service, mounts) in render_mounts(&f) {
                 for m in mounts.into_iter().filter(|m| m.kind == "bind") {
                     let Some(src) = &m.source else { continue };
-                    let relation = if *src == path {
-                        Relation::Same
-                    } else if relative_to(src, &path).is_some() {
-                        Relation::Inside
-                    } else if relative_to(&path, src).is_some() {
-                        Relation::Contains
-                    } else {
+                    let Some(relation) = Relation::of(src, &path) else {
                         continue;
                     };
                     bindings.push(Binding {
@@ -1380,9 +1401,6 @@ impl Explore<'_> {
             info.notes.extend(skipped_notes);
             return Ok(info);
         }
-        let bound = bindings
-            .iter()
-            .any(|b| matches!(b.relation, Relation::Same | Relation::Inside));
         let mut notes = skipped_notes;
         let mut identity_unavailable = false;
         // `storage.identify` takes no role and follows symlinks: the
@@ -1430,6 +1448,39 @@ impl Explore<'_> {
                 Err(e) => return Err(e),
             }
         };
+        // k3s may use the path under either name, so both are looked for. A
+        // failure is a note: what is known of the path still stands.
+        let mut kubernetes = Vec::new();
+        if self.entry(node)?.kubernetes {
+            if self.kubernetes && !tenant {
+                let resolved = identity.as_ref().and_then(|id| id.resolved_path.as_deref());
+                let paths: Vec<&str> = std::iter::once(path.as_str()).chain(resolved).collect();
+                let runner = self.runner.as_ref();
+                match crate::kube::path_users(runner, self.inv, self.cfg, node, &paths).await {
+                    Ok((users, truncated)) => {
+                        kubernetes = users;
+                        if truncated {
+                            notes.push(crate::kube::TRUNCATED.to_string());
+                        }
+                    }
+                    Err(e) => notes.push(format!(
+                        "k3s was not checked, so its pods may use the path: {}",
+                        crate::error::error_chain(&e)
+                    )),
+                }
+            } else {
+                notes.push(
+                    "the node also runs k3s, which was not checked for this caller: its pods \
+                     may use the path"
+                        .to_string(),
+                );
+            }
+        }
+        let relations = || {
+            let docker = bindings.iter().map(|b| b.relation);
+            docker.chain(kubernetes.iter().map(|b| b.relation))
+        };
+        let bound = relations().any(|r| matches!(r, Relation::Same | Relation::Inside));
         let is_project_dir = owner.as_ref().is_some_and(|(_, _, rel)| rel.is_empty());
         let (kind, dataset, subvolume) = match &identity {
             // Not identified: a project directory is still one (it says
@@ -1474,7 +1525,7 @@ impl Explore<'_> {
         {
             notes.push(format!("the path resolves to {r} (a symlink is followed)"));
         }
-        if bindings.iter().any(|b| b.relation == Relation::Contains) {
+        if relations().any(|r| r == Relation::Contains) {
             notes.push(
                 "the path holds data a service binds: removing it removes that service's data"
                     .to_string(),
@@ -1495,6 +1546,7 @@ impl Explore<'_> {
             project_dir: owner.as_ref().map(|(_, d, _)| (*d).clone()),
             relative_path: owner.as_ref().map(|(_, _, rel)| rel.clone()),
             bindings,
+            kubernetes,
             dataset,
             notes,
             next: Vec::new(),

@@ -34,6 +34,7 @@ T='@T@'
 printf '%s\n' "$*" >> "$T/argv.log"
 # kubectl --kubeconfig <fd> --request-timeout=0 get --raw <path>
 [ "$(cat "$3")" = "the credential" ] || { echo 'no credential' >&2; exit 1; }
+[ -e "$T/revoked" ] && { echo 'error: You must be logged in to the server (the server has asked for the client to provide credentials)' >&2; exit 1; }
 case "$7" in
 */log\?*) cat "$T/log.out" ;;
 /api/v1/pods\?*) cat "$T/pods.json" ;;
@@ -270,6 +271,17 @@ fn a_node_must_opt_in_and_hold_a_private_credential() {
     assert_eq!(fx.argv(), "");
 }
 
+/// kubectl has its own words for a 401, which the fake prints as k3s does.
+#[test]
+fn a_refused_token_is_said() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.root.join("revoked"), "").unwrap();
+    let (_, r) = fx.call("kube.list", json!({"role": "admin"}));
+    assert_eq!(kind(&r), "unavailable", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.contains("does not accept the credential"), "{r}");
+}
+
 #[test]
 fn a_pods_detail_is_scrubbed_with_the_manifests_secrets() {
     let Some(fx) = Fx::new(true) else { return };
@@ -340,5 +352,73 @@ fn stats_come_from_the_metrics_api() {
         r["result"]["containers"][0],
         json!({"namespace": "arm", "pod": "arm-1", "container": "arm",
                "cpu_millicores": 2, "memory_bytes": 1024})
+    );
+}
+
+/// A Secret the manifests' `secrets/` produce is scrubbed; any other one
+/// makes the scrub incomplete, and the result says so.
+#[test]
+fn a_secret_no_scanned_file_produces_is_said() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(
+        fx.root.join("manifests/arm/kustomization.yaml"),
+        "secretGenerator:\n- name: arr\n  namespace: arm\n  envs: [secrets/arr.env]\n",
+    )
+    .unwrap();
+    let uses = |field: &str, secret: &str| {
+        let mut p = pod();
+        let c = &mut p["spec"]["containers"][0];
+        match field {
+            "envFrom" => c["envFrom"] = json!([{"secretRef": {"name": secret}}]),
+            "env" => {
+                c["env"] = json!([{"name": "K",
+                    "valueFrom": {"secretKeyRef": {"name": secret, "key": "k"}}}]);
+            }
+            "volume" => {
+                p["spec"]["volumes"] = json!([{"name": "v", "secret": {"secretName": secret}}]);
+            }
+            _ => {
+                p["spec"]["volumes"] = json!([{"name": "v",
+                    "projected": {"sources": [{"secret": {"name": secret}}]}}]);
+            }
+        }
+        std::fs::write(fx.root.join("pod.json"), p.to_string()).unwrap();
+        let logs = json!({"role": "admin", "namespace": "arm", "pod": "arm-1",
+                          "container": "arm", "tail": 5});
+        let read = json!({"role": "admin", "namespace": "arm", "pod": "arm-1"});
+        [("kube.logs", logs), ("kube.pod", read)]
+            .map(|(m, p)| fx.call(m, p).1["result"]["scrub_incomplete"] == true)
+    };
+    for field in ["envFrom", "env", "volume", "projected"] {
+        assert_eq!(uses(field, "arr-5f6kt2h9m8"), [false, false], "{field}");
+        assert_eq!(uses(field, "made-in-the-cluster"), [true, true], "{field}");
+    }
+}
+
+#[test]
+fn a_path_s_users_are_listed_while_none_runs() {
+    let Some(fx) = Fx::new(true) else { return };
+    let spec = json!({
+        "containers": [
+            {"name": "a", "volumeMounts": [{"name": "data", "mountPath": "/d"},
+                {"name": "conf", "mountPath": "/c", "readOnly": true}]}],
+        "volumes": [
+            {"name": "data", "hostPath": {"path": "/srv/data"}},
+            {"name": "conf", "hostPath": {"path": "/srv/conf"}},
+            {"name": "tmp", "emptyDir": {}}],
+    });
+    std::fs::write(
+        fx.root.join("deployments.json"),
+        json!({"items": [{"metadata": {"namespace": "arm", "name": "arm"},
+            "spec": {"replicas": 0, "template": {"spec": spec}}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let (_, r) = fx.call("kube.list", json!({"role": "admin"}));
+    assert_eq!(
+        r["result"]["workloads"][0]["host_paths"],
+        json!([{"path": "/srv/data", "read_only": false},
+               {"path": "/srv/conf", "read_only": true}]),
+        "{r}"
     );
 }

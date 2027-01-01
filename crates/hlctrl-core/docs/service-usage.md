@@ -1497,7 +1497,8 @@ than by hand: each is one call that plans every step first and then runs them in
   usual next calls need no further exploration; they are listed in `next`.
 - **k3s.** On a node that runs k3s, `homelab_which` and `homelab_status` list its workloads
   under `kubernetes`, and `homelab_logs` and `homelab_inspect` read a pod, by workload name or
-  `<namespace>/<pod>/<container>`. Admin: these are reads only; no tool here deploys, edits,
+  `<namespace>/<pod>/<container>` (`previous` is the log of the run before its last restart).
+  A path query names the pods that mount the path, or says k3s was not checked. Admin: these are reads only; no tool here deploys, edits,
   restarts or runs anything on k3s, and a compose project left over from a service that moved
   there still starts a second copy if it is brought up. Tenant: k3s is in no grant's scope
   and is not shown.

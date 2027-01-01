@@ -944,6 +944,10 @@ struct LogsParams {
     /// `invalid_input`); `loki` forces Loki.
     #[serde(default)]
     source: hlctrl_core::logs::SourceArg,
+    /// k3s only: the log of the container's previous run, which says why it restarted. Read from
+    /// the node, so refused with a value only Loki serves.
+    #[serde(default)]
+    previous: bool,
     /// Which engine to read on a node that runs both: `docker` or
     /// `kubernetes` (k3s). Needed only when both have the name.
     #[serde(default)]
@@ -3942,6 +3946,7 @@ impl HomelabServer {
                 level: p.level,
                 stream: p.stream,
                 source: p.source,
+                previous: p.previous,
             };
             // One snapshot of the Loki client for the whole call: the plan
             // and the read see the same one, whatever a reload does meanwhile.
@@ -3974,7 +3979,7 @@ impl HomelabServer {
                             ));
                         }
                     };
-                    if let Some((inv, pod)) = self
+                    let target = self
                         .pod_target(
                             &principal,
                             authz::LOGS_OP,
@@ -3982,15 +3987,22 @@ impl HomelabServer {
                             plan.node(),
                             p.engine,
                         )
-                        .await?
-                    {
-                        return self.read_pod_logs(&inv, pod, &plan).await;
+                        .await?;
+                    if let Some((inv, pod)) = target.pod {
+                        let mut r = self
+                            .read_pod_logs(&inv, pod, &plan, loki.as_deref())
+                            .await?;
+                        r.notes.extend(target.notes);
+                        return Ok(r);
                     }
                     let (inv, container) = self
                         .container_target(&principal, authz::LOGS_OP, plan.service(), plan.node())
                         .await?;
-                    self.read_logs(&inv, container, &plan, loki.as_deref())
-                        .await
+                    let mut r = self
+                        .read_logs(&inv, container, &plan, loki.as_deref())
+                        .await?;
+                    r.notes.extend(target.notes);
+                    Ok(r)
                 }
             }
         }
@@ -4015,16 +4027,18 @@ impl HomelabServer {
         const OP: &str = "container.inspect";
         let result = async {
             let principal = Self::caller()?;
-            if let Some((inv, pod)) = self
+            let target = self
                 .pod_target(&principal, OP, &p.service, p.node.as_deref(), p.engine)
-                .await?
-            {
-                return Ok(json!(self.inspect_pod(&inv, pod).await?));
+                .await?;
+            if let Some((inv, pod)) = target.pod {
+                let r = self.inspect_pod(&inv, pod).await?;
+                return Ok(hlctrl_core::kube::with_notes(&r, target.notes));
             }
             let (inv, container) = self
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
-            Ok(json!(self.inspect_container(&inv, container).await?))
+            let r = self.inspect_container(&inv, container).await?;
+            Ok(hlctrl_core::kube::with_notes(&r, target.notes))
         }
         .await;
         reply(result)

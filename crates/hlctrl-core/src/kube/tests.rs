@@ -4,7 +4,7 @@
 use hlctrl_priv::proto::docker_ops::{ContainerRow, DockerPs, LogsResult as HelperLogs};
 use hlctrl_priv::proto::docker_ops::{EnvVar, PsFilter};
 use hlctrl_priv::proto::kube_ops::{
-    ContainerSpec, KubeStatsResult, PodContainer, PodEvent, WorkloadRef, WorkloadRow,
+    ContainerSpec, KubeHostPath, KubeStatsResult, PodContainer, PodEvent, WorkloadRef, WorkloadRow,
 };
 use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
 use serde_json::json;
@@ -36,6 +36,7 @@ fn pod(ns: &str, name: &str, owner: Option<(&str, &str)>, containers: &[&str]) -
         status: "Running".into(),
         ready: true,
         created_at: String::new(),
+        host_paths: vec![],
         containers: containers
             .iter()
             .map(|c| PodContainer {
@@ -58,6 +59,7 @@ fn workload(ns: &str, name: &str, desired: u32) -> WorkloadRow {
         name: name.into(),
         desired,
         ready: desired,
+        host_paths: vec![],
     }
 }
 
@@ -178,7 +180,7 @@ async fn a_docker_node_is_as_before() {
         read_target(&h, &inv, &cfg, "arm", None, None)
             .await
             .unwrap(),
-        None
+        ReadTarget::default()
     );
     let e = read_target(&h, &inv, &cfg, "arm", None, Some(Engine::Kubernetes)).await;
     assert!(matches!(e, Err(HlError::InvalidInput { .. })));
@@ -239,12 +241,15 @@ async fn a_k3s_failure_does_not_hide_docker() {
             .await
             .is_err()
     );
-    assert_eq!(
-        read_target(&h, &inv, &cfg, "web", None, None)
-            .await
-            .unwrap(),
-        None
-    );
+    // Docker's answer stands, and says what it may hide.
+    let t = read_target(&h, &inv, &cfg, "web", None, None)
+        .await
+        .unwrap();
+    assert_eq!(t.pod, None);
+    assert!(t.notes[0].contains("no credential"), "{:?}", t.notes);
+    // `engine` says which one is meant, so nothing is left to say.
+    let t = read_target(&h, &inv, &cfg, "web", None, Some(Engine::Docker)).await;
+    assert_eq!(t.unwrap(), ReadTarget::default());
 }
 
 #[tokio::test]
@@ -253,7 +258,7 @@ async fn a_read_resolves_to_one_container_or_says_why_not() {
     let get = async |q: &str, e: Option<Engine>| {
         read_target(&h, &inv, &cfg, q, None, e)
             .await
-            .map(|k| k.map(|k| k.qualified()))
+            .map(|t| t.pod.map(|k| k.qualified()))
     };
     let found = |s: &str| Some(s.to_string());
     // The init container counts only when named.
@@ -276,7 +281,7 @@ async fn a_read_resolves_to_one_container_or_says_why_not() {
         let Err(HlError::Ambiguous { candidates, .. }) = get(q, None).await else {
             panic!("{q}");
         };
-        assert_eq!(candidates[0]["service"], "proxies/a-5-x/socket-proxy");
+        assert_eq!(candidates[0]["service"], "proxies/a");
     }
     // Both engines have it: the caller chooses.
     let Err(HlError::Ambiguous { candidates, .. }) = get("both", None).await else {
@@ -338,20 +343,263 @@ async fn logs_come_from_the_node() {
     assert!(h.calls_of(Method::DockerLogs).is_empty());
 }
 
-/// A plan that reads Loki cannot be answered for a pod.
+/// What kubectl said is the error, and `previous` reaches the helper.
 #[tokio::test]
-async fn a_loki_value_is_refused_for_a_pod() {
+async fn a_failed_log_read_carries_what_kubectl_said() {
     let (h, inv, cfg) = (lab(), inventory(true), cfg());
-    let plan = LogsPlan::parse(&cfg, &inv, &request(None, Some("x")), true).unwrap();
-    let LogsPlan::Container(plan) = plan else {
-        panic!()
+    h.on_ctx::<KubeLogs, _>(|ctx, _| {
+        ctx.write_output(1, b"a line of output\n")?;
+        ctx.write_output(2, b"previous terminated container \"ripper\" not found\n")?;
+        Err(HelperError::new(ErrorKind::CommandFailed, "k3s exited 1"))
+    });
+    let req = LogsRequest {
+        previous: true,
+        ..request(None, None)
     };
-    let k = read_target(&h, &inv, &cfg, "arm", None, None)
+    let e = logs(&h, &inv, &cfg, CallerRole::Admin, None, &req, None)
         .await
-        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("k3s exited 1"), "{e}");
+    assert!(e.contains("previous terminated container"), "{e}");
+    assert!(!e.contains("a line of output"), "{e}");
+    assert_eq!(h.calls_of(Method::KubeLogs)[0].params["previous"], true);
+
+    // Docker keeps one log over its restarts, and Loki all of them.
+    for req in [
+        LogsRequest {
+            service: Some("web"),
+            ..req
+        },
+        LogsRequest {
+            source: crate::logs::SourceArg::Loki,
+            ..req
+        },
+    ] {
+        let e = logs(&h, &inv, &cfg, CallerRole::Admin, None, &req, None).await;
+        assert!(matches!(e, Err(HlError::InvalidInput { .. })), "{e:?}");
+    }
+}
+
+/// What only Loki serves is read there, by the labels the pods' collector
+/// sets.
+#[tokio::test]
+async fn a_loki_value_reads_the_pods_lines_from_loki() {
+    let (h, inv, cfg) = (lab(), inventory(true), cfg());
+    let e = logs(
+        &h,
+        &inv,
+        &cfg,
+        CallerRole::Admin,
+        None,
+        &request(None, Some("x")),
+        None,
+    )
+    .await;
+    assert!(matches!(e, Err(HlError::LokiUnavailable { .. })), "{e:?}");
+
+    let fake = crate::loki::fake::FakeLoki::start().await;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let at = i128::try_from(now.as_nanos()).unwrap() - 1_000_000_000;
+    fake.push(&[], &[(at, "an x"), (at + 1, "a y")]);
+    let r = logs(
+        &h,
+        &inv,
+        &cfg,
+        CallerRole::Admin,
+        Some(&fake.loki()),
+        &request(None, Some("x")),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.lines, ["an x"]);
+    assert_eq!(r.source, LogsSource::Loki);
+    assert_eq!(r.service.as_deref(), Some("arm/arm-5-x/ripper"));
+    assert_eq!(r.notes, [LOKI_WORKLOAD]);
+    assert_eq!(
+        fake.requests()[0].params["query"],
+        r#"{job="k3s",node="box4",project="arm",container="ripper",workload="arm"}"#
+    );
+}
+
+/// A helper that lists `workloads` and `pods` on box4, and no container.
+fn listing(workloads: Vec<WorkloadRow>, pods: Vec<PodRow>, truncated: bool) -> FakeHelper {
+    let h = lab();
+    h.on::<KubeList, _>(move |_| {
+        Ok(KubeListResult {
+            workloads: workloads.clone(),
+            pods: pods.clone(),
+            truncated,
+        })
+    });
+    h
+}
+
+async fn target(h: &FakeHelper, q: &str) -> Result<String> {
+    read_target(h, &inventory(true), &cfg(), q, None, None)
+        .await
+        .map(|t| t.pod.expect("a pod").qualified())
+}
+
+/// A workload is what its name says even while it has no pod: its neighbour
+/// in the namespace never answers for it.
+#[tokio::test]
+async fn a_workload_without_a_pod_is_not_its_neighbour() {
+    let d = |n| Some(("Deployment", n));
+    let neighbour = pod("arm", "ingest-5-x", d("ingest"), &["ingest"]);
+    let h = listing(
+        vec![workload("arm", "arm", 0), workload("arm", "ingest", 1)],
+        vec![neighbour.clone()],
+        false,
+    );
+    for q in ["arm", "arm/arm"] {
+        let e = target(&h, q).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{q}: {e:?}");
+        assert!(e.to_string().contains("scaled to zero"), "{e}");
+    }
+    assert_eq!(target(&h, "ingest").await.unwrap(), "arm/ingest-5-x/ingest");
+
+    // Nothing is called `arm`: two workloads, and the one without a pod may
+    // be the one that was meant.
+    let h = listing(
+        vec![workload("arm", "web", 0), workload("arm", "ingest", 1)],
+        vec![neighbour],
+        false,
+    );
+    let Err(HlError::Ambiguous { candidates, .. }) = target(&h, "arm").await else {
+        panic!();
+    };
+    assert_eq!(candidates.len(), 2);
+}
+
+/// A workload of that name in another namespace is not hidden by the
+/// namespace.
+#[tokio::test]
+async fn a_namespace_does_not_hide_a_workload() {
+    let d = |n| Some(("Deployment", n));
+    let h = listing(
+        vec![workload("arm", "web", 1), workload("media", "arm", 1)],
+        vec![
+            pod("arm", "web-5-x", d("web"), &["web"]),
+            pod("media", "arm-5-x", d("arm"), &["arm"]),
+        ],
+        false,
+    );
+    assert!(matches!(
+        target(&h, "arm").await,
+        Err(HlError::Ambiguous { .. })
+    ));
+    assert_eq!(target(&h, "media/arm").await.unwrap(), "media/arm-5-x/arm");
+}
+
+/// Pods that are over do not make the one that runs ambiguous.
+#[tokio::test]
+async fn an_evicted_pod_does_not_stand_in_the_way() {
+    let d = Some(("Deployment", "arm"));
+    let one = |name: &str, phase: &str, status: &str, at: &str| PodRow {
+        phase: phase.into(),
+        status: status.into(),
+        created_at: at.into(),
+        ..pod("arm", name, d, &["arm"])
+    };
+    let gone = [
+        one("arm-5-a", "Failed", "Evicted", "2026-01-01T00:00:00Z"),
+        one("arm-5-b", "Running", "Terminating", "2026-01-02T00:00:00Z"),
+    ];
+    let with = |more: Vec<PodRow>| {
+        let pods = gone.iter().cloned().chain(more).collect();
+        listing(vec![workload("arm", "arm", 1)], pods, false)
+    };
+    let h = with(vec![one(
+        "arm-5-c",
+        "Running",
+        "Running",
+        "2026-01-03T00:00:00Z",
+    )]);
+    assert_eq!(target(&h, "arm").await.unwrap(), "arm/arm-5-c/arm");
+    // A pod named outright is that one.
+    assert_eq!(target(&h, "arm/arm-5-a").await.unwrap(), "arm/arm-5-a/arm");
+    // Only pods that are over: the newest.
+    assert_eq!(
+        target(&with(vec![]), "arm").await.unwrap(),
+        "arm/arm-5-b/arm"
+    );
+    // Two that run are two.
+    let h = with(vec![
+        one("arm-5-c", "Running", "Running", ""),
+        one("arm-5-d", "Pending", "Pending", ""),
+    ]);
+    assert!(matches!(
+        target(&h, "arm").await,
+        Err(HlError::Ambiguous { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_listing_cut_short_is_said() {
+    let h = listing(vec![], vec![], true);
+    let t = read_target(&h, &inventory(true), &cfg(), "web", None, None)
+        .await
         .unwrap();
-    let e = logs_of(&h, &inv, &cfg, &k, &plan).await;
-    assert!(matches!(e, Err(HlError::InvalidInput { .. })), "{e:?}");
+    assert_eq!(t.pod, None);
+    assert!(t.notes[0].contains(TRUNCATED), "{:?}", t.notes);
+}
+
+/// A path's users are found while none of them runs, and whichever way the
+/// path lies to the mount.
+#[tokio::test]
+async fn a_path_names_the_workloads_that_mount_it() {
+    let mounts = |path: &str, read_only| {
+        vec![KubeHostPath {
+            path: path.into(),
+            read_only,
+        }]
+    };
+    let d = |n| Some(("Deployment", n));
+    let h = listing(
+        vec![
+            WorkloadRow {
+                host_paths: mounts("/srv/media/", false),
+                ..workload("arm", "arm", 0)
+            },
+            WorkloadRow {
+                host_paths: mounts("/srv/other", false),
+                ..workload("arm", "no", 1)
+            },
+        ],
+        vec![PodRow {
+            host_paths: mounts("/srv/media/in", true),
+            ..pod("ci", "run-5-x", d("run"), &["run"])
+        }],
+        false,
+    );
+    let (inv, cfg) = (inventory(true), cfg());
+    let get = async |paths: &[&str]| {
+        path_users(&h, &inv, &cfg, "box4", paths)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|b| (b.workload, b.relation, b.read_only))
+            .collect::<Vec<_>>()
+    };
+    let (arm, run) = ("arm".to_string(), "run".to_string());
+    assert_eq!(
+        get(&["/srv/media"]).await,
+        [
+            (arm.clone(), Relation::Same, false),
+            (run.clone(), Relation::Contains, true)
+        ]
+    );
+    assert_eq!(
+        get(&["/link", "/srv/media/in/x"]).await,
+        [
+            (arm, Relation::Inside, false),
+            (run, Relation::Inside, true)
+        ]
+    );
+    assert_eq!(get(&["/srv/med"]).await, []);
 }
 
 #[test]
@@ -445,4 +693,22 @@ async fn stats_are_added_largest_first_and_their_failure_is_a_field() {
     h.on::<KubeStats, _>(|_| Err(HelperError::new(ErrorKind::Unavailable, "no metrics")));
     let s = with_stats(&h, &inv, &cfg, "box4", SystemStatsResult::default()).await;
     assert!(s.kubernetes_error.unwrap().contains("no metrics"));
+}
+
+/// A helper that predates `kube.list` is not asked for it: what k3s runs is
+/// an error to look at, and Docker's answer stands.
+#[tokio::test]
+async fn an_older_helper_is_said() {
+    let h = lab();
+    let mut digests = hlctrl_priv::proto::digest::op_digests().clone();
+    digests.retain(|m, _| !m.starts_with("kube."));
+    h.with_op_digests(digests);
+    let n = status(&h, None, false).await;
+    assert_eq!(n.containers.unwrap().len(), 2);
+    assert!(n.kubernetes_error.unwrap().contains("kube.list"));
+    let t = read_target(&h, &inventory(true), &cfg(), "web", None, None)
+        .await
+        .unwrap();
+    assert!(t.pod.is_none() && t.notes[0].contains("kube.list"), "{t:?}");
+    assert!(h.calls_of(Method::KubeList).is_empty());
 }

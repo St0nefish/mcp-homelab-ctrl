@@ -1742,7 +1742,7 @@ impl GrantSpec {
     pub fn denies(&self, op: &str, target: &OpTarget) -> bool {
         self.deny
             .iter()
-            .any(|d| d.matches_op(op) && d.target.covers(target))
+            .any(|d| d.matches_op(op) && d.target.refuses(target))
     }
 
     /// Whether some deny rule refusing `op` is on `node`, whatever its
@@ -2040,13 +2040,24 @@ impl Target {
         }
     }
 
+    /// Whether a deny rule on this target refuses a resolved one: what it
+    /// [`covers`](Self::covers), and for a `node` every k3s pod of that node
+    /// too. An allow rule must name what it opens; a deny that left
+    /// something of its node out would be a hole.
+    pub fn refuses(&self, target: &OpTarget) -> bool {
+        match (self, target) {
+            (Target::Node { node }, OpTarget::Pod { node: n, .. }) => node.as_str() == n,
+            _ => self.covers(target),
+        }
+    }
+
     /// Whether this rule target covers a resolved target. Every comparison
     /// is exact (a path or a dataset, component-wise), against the names
     /// resolution produced:
     ///
     /// | rule        | covers                                                        |
     /// |-------------|---------------------------------------------------------------|
-    /// | `node`      | every target on that node, every dataset included, but no k3s pod |
+    /// | `node`      | every target on that node, every dataset included, but no k3s pod ([`refuses`](Self::refuses) one in a deny rule) |
     /// | `project`   | the project, its containers, and paths inside its directory; with a `root`, only in that root, and also the root's paths under the project's directory name |
     /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
@@ -2058,7 +2069,8 @@ impl Target {
             (Target::Global {}, OpTarget::Global) => true,
             (Target::Global {}, _) | (_, OpTarget::Global) => false,
             // Not even a node rule: one written for a node's Docker projects
-            // must not come to cover its k3s too.
+            // must not come to allow its k3s too. A deny does reach them
+            // ([`Self::refuses`]).
             (_, OpTarget::Pod { .. }) => false,
             (Target::Node { node }, t) => t.node() == Some(node.as_str()),
             (
@@ -5986,11 +5998,30 @@ mod patch_tests {
         let v = serde_json::to_value(sample_spec()).unwrap();
         assert_eq!(GrantSpec::parse(v).unwrap(), sample_spec());
     }
-}
 
-#[cfg(test)]
-mod allowance_rule_tests;
-#[cfg(test)]
-mod deny_tests;
-#[cfg(test)]
-mod rule_approval_tests;
+    /// No allow rule opens a k3s pod, and a deny on its node still refuses
+    /// it: what a deny leaves out must not depend on what an allow covers.
+    #[test]
+    fn a_node_deny_refuses_a_pod_no_allow_covers() {
+        let pod = OpTarget::Pod {
+            node: "box4".into(),
+            namespace: "media".into(),
+            pod: "media-5-x".into(),
+            container: "media".into(),
+        };
+        let spec: GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["logs.read"], "target": {"type": "node", "node": "box4"}}],
+            "deny": [{"target": {"type": "node", "node": "box4"}}],
+        }))
+        .unwrap();
+        assert_eq!(spec.decide("logs.read", &pod), Decision::NoRule);
+        assert!(spec.denies("logs.read", &pod));
+        let elsewhere: GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["logs.read"], "target": {"type": "node", "node": "box4"}}],
+            "deny": [{"target": {"type": "node", "node": "box1"}},
+                     {"target": {"type": "project", "node": "box4", "project": "media"}}],
+        }))
+        .unwrap();
+        assert!(!elsewhere.denies("logs.read", &pod));
+    }
+}

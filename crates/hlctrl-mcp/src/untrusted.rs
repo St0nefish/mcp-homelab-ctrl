@@ -77,6 +77,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/paths/*/project_dir",
             "/paths/*/relative_path",
             "/paths/*/bindings",
+            "/paths/*/kubernetes",
             "/paths/*/dataset",
             "/paths/*/notes",
             "/paths/*/next/*/args",
@@ -1024,6 +1025,7 @@ mod tests {
                 status: s("Running"),
                 ready: true,
                 created_at: s(""),
+                host_paths: vec![],
                 containers: vec![],
             }],
         }
@@ -1085,6 +1087,7 @@ mod tests {
             "paths": [{"kind": "directory", "path": "/srv/web/data", "project": "web",
                 "project_dir": "/srv/web", "relative_path": "data",
                 "bindings": [{"service": "app"}], "dataset": {"name": "tank/web"},
+                "kubernetes": [{"workload": "app"}],
                 "notes": ["n"],
                 "next": [{"tool": "homelab_file_read", "args": {"path": "data/"}, "why": "w"}]}],
         });
@@ -1395,6 +1398,7 @@ mod tests {
             timestamps: vec![],
             truncated: false,
             redactions: 1,
+            notes: vec![],
             scrub_incomplete: false,
         };
         assert_paths_resolve("homelab_logs", &serde_json::to_value(r).unwrap());

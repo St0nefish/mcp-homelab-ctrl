@@ -367,7 +367,8 @@ NixOS.
   directory>}`. The helper then needs the `k3s` binary, the API on the node, and its own
   kubeconfig `/root/.config/hlctrl/k3s-read.kubeconfig` (root-owned, mode 0600, or a symlink to
   such a file): a service account that may get and list pods, pod logs, events, workloads and pod
-  metrics, and nothing else (`packaging/k3s/hlctrl-read.yaml`). It is never given, and never
+  metrics, and nothing else (`packaging/k3s/hlctrl-read.yaml`). Its token lasts two hours:
+  `hlctrl-k3s-kubeconfig.timer` mints the next one as root, with k3s's own credential. The helper is never given, and never
   uses, k3s's cluster-admin kubeconfig. As root it reads the `secrets/` directories beneath
   `manifests`, only to scrub their values from what it returns.
 - **sanoid.** `sanoid.get`, `sanoid.set` and `sanoid.remove` are off until the node's policy
@@ -526,11 +527,11 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `exec_privileged` (otherwise `denied`, rule `exec_into_privileged`). The helper
   judges a container privileged, from `docker inspect`, when it runs in privileged mode,
   with `pid: host` or `network_mode: host`, with an added `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`
-  capability, with any mapped device, with any mount of a docker socket or a directory
+  capability, with any mapped device, with any mount of a docker or containerd socket or a directory
   holding one, or with a writable bind mount (any mount but a docker volume, a
   mount of unreported type included) whose source is at, beneath or above one of `/etc`,
-  `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr` and
-  `/var/lib/docker`, has a `.ssh` component, or is `/home` or a home directory directly
+  `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr`,
+  `/var/lib/docker`, `/var/lib/rancher` and `/var/lib/kubelet`, has a `.ssh` component, or is `/home` or a home directory directly
   beneath it (`docs/operation-safety-architecture.md` §8,
   `docker::parse::container_inspect_with`). The judgement is the node's helper's: a node
   applies the rule of the `hlctrl-priv` it runs. To scrub known secret values from the

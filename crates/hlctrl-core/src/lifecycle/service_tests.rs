@@ -544,6 +544,7 @@ async fn the_service_list_shows_state_temporary_and_data() {
         inv: &t.inv,
         cfg: &t.cfg,
         caller: CallerRole::Admin,
+        kubernetes: true,
     };
     let list = ex.service_list("box4", "media").await.unwrap();
     let names: Vec<&str> = list

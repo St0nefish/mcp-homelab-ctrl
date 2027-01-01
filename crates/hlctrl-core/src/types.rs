@@ -191,6 +191,10 @@ pub struct LogsResult {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scrub_incomplete: bool,
+    /// What to know about the answer: an engine that could not be asked, or
+    /// lines of more than the container named. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

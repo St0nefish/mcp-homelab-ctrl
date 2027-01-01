@@ -268,6 +268,10 @@ enum Cmd {
         /// Log source: auto routes by the arguments given (see above).
         #[arg(long, value_enum, default_value = "auto")]
         source: LogSourceArg,
+        /// The log of a k3s container's previous run, which says why it
+        /// restarted.
+        #[arg(long)]
+        previous: bool,
         /// Which engine to read on a node that runs Docker and k3s, when both
         /// have the name.
         #[arg(long, value_enum)]
@@ -999,6 +1003,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             level,
             stream,
             source,
+            previous,
             engine,
             timestamps,
         } => {
@@ -1031,6 +1036,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     level: level.map(Level::from),
                     stream: stream.map(Stream::from),
                     source: source.into(),
+                    previous,
                 },
                 engine.map(Into::into),
             )
@@ -1039,6 +1045,9 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             print!("{text}");
             if let Some(note) = truncation_note(&result) {
                 eprintln!("{note}");
+            }
+            for note in &result.notes {
+                eprintln!("note: {}", hlctrl_core::display_escape::escape_line(note));
             }
         }
 
@@ -6360,6 +6369,7 @@ mod tests {
             },
             truncated,
             redactions: 0,
+            notes: vec![],
             scrub_incomplete: false,
         }
     }
@@ -6426,8 +6436,10 @@ mod tests {
                 stream,
                 source,
                 engine: _,
+                previous,
                 timestamps,
             } => {
+                assert!(!previous);
                 assert_eq!(service.as_deref(), Some("web"));
                 assert_eq!(node.as_deref(), Some("n1"));
                 assert_eq!(tail, 5);

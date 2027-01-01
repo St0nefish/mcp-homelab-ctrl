@@ -6,8 +6,9 @@
 //! fields, so every operation that resolves a Docker target (compose, exec,
 //! files, removals) cannot be handed a pod.
 //!
-//! A k3s name is matched as a namespace, then a workload, then a pod, then a
-//! container. `<namespace>/<workload or pod>[/<container>]` names one
+//! A k3s name is matched as a namespace or a workload, then a pod, then a
+//! container; a read of one container takes the workload before the namespace
+//! of the same name. `<namespace>/<workload or pod>[/<container>]` names one
 //! exactly, and is never a Docker name.
 //!
 //! Every function here runs as the admin: no grant maps to a namespace, and
@@ -20,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
+use hlctrl_priv::proto::ErrorKind;
 use hlctrl_priv::proto::docker_ops::LogTail;
 use hlctrl_priv::proto::kube_ops::{
     KubeContainerName, KubeContainerStats, KubeList, KubeListResult, KubeLogs, KubeLogsParams,
@@ -33,12 +35,13 @@ use crate::caller::CallerRole;
 use crate::config::Config;
 use crate::discovery::{NameMatch, which_with};
 use crate::error::{HlError, Result, error_chain};
+use crate::explore::Relation;
 use crate::files::redact::{REDACTION_TOKEN, RedactSpec, mask_env, mask_text};
 use crate::inventory::{Inventory, NodeEntry};
 use crate::logs::{ContainerLogs, DOCKER_LOGS_MAX_BYTES, LogsPlan, LogsRequest};
-use crate::loki::{Loki, LokiTime};
+use crate::loki::{Loki, LokiTime, Selector};
 use crate::ssh::SshRunner;
-use crate::stream_lines::LineSink;
+use crate::stream_lines::{LineSink, StreamLine};
 use crate::types::{LogsResult, LogsSource, SkippedNode, StatusResult, WhichResult};
 
 /// Which container engine of a node a read is about.
@@ -65,6 +68,13 @@ pub struct KubeWorkload {
     pub pods: Vec<PodRow>,
 }
 
+impl KubeWorkload {
+    /// `<namespace>/<name>`.
+    pub fn qualified(&self) -> String {
+        format!("{}/{}", self.namespace, self.name)
+    }
+}
+
 /// What a `which` found on a k3s node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KubeMatch {
@@ -78,6 +88,9 @@ pub struct KubeMatch {
 pub struct KubeContainer {
     pub node: String,
     pub namespace: String,
+    /// The workload the pod belongs to, as [`KubeWorkload`] names it.
+    pub kind: String,
+    pub workload: String,
     pub pod: String,
     pub container: String,
 }
@@ -147,6 +160,14 @@ fn nodes<'i>(inv: &'i Inventory, node: Option<&str>) -> Vec<(&'i str, &'i NodeEn
         .collect()
 }
 
+/// The kind and name of the workload `pod` is shown under.
+fn owner_of(pod: &PodRow) -> (String, String) {
+    match &pod.workload {
+        Some(w) => (w.kind.clone(), w.name.clone()),
+        None => ("Pod".to_string(), pod.name.clone()),
+    }
+}
+
 /// A listing with each pod under its workload, in name order.
 fn grouped(list: KubeListResult) -> Vec<KubeWorkload> {
     let mut out: Vec<KubeWorkload> = list
@@ -162,10 +183,7 @@ fn grouped(list: KubeListResult) -> Vec<KubeWorkload> {
         })
         .collect();
     for pod in list.pods {
-        let (kind, name) = match &pod.workload {
-            Some(w) => (w.kind.clone(), w.name.clone()),
-            None => ("Pod".to_string(), pod.name.clone()),
-        };
+        let (kind, name) = owner_of(&pod);
         let held = out
             .iter_mut()
             .find(|w| w.namespace == pod.namespace && w.kind == kind && w.name == name);
@@ -185,7 +203,7 @@ fn grouped(list: KubeListResult) -> Vec<KubeWorkload> {
     out
 }
 
-const TRUNCATED: &str = "the Kubernetes API held more objects than one listing returns: some \
+pub(crate) const TRUNCATED: &str = "the Kubernetes API held more objects than one listing returns: some \
                          workloads or pods are missing";
 
 /// Every workload of each of `targets`, with its node.
@@ -268,8 +286,8 @@ fn with_pods(m: &KubeMatch, keep: impl Fn(&PodRow) -> bool) -> Option<KubeMatch>
     (!m.workload.pods.is_empty()).then_some(m)
 }
 
-/// The workloads `query` names exactly: the first of namespace, workload,
-/// pod and container that matches anything. A qualified name's container
+/// The workloads `query` names exactly: those of the namespace and those of
+/// the name, else by a pod, else by a container. A qualified name's container
 /// part only has to exist here; [`resolve`] picks it.
 fn exact(all: &[KubeMatch], query: &str) -> Vec<KubeMatch> {
     if let Some((ns, rest)) = query.split_once('/') {
@@ -302,13 +320,9 @@ fn exact(all: &[KubeMatch], query: &str) -> Vec<KubeMatch> {
     let pods = |f: &dyn Fn(&PodRow) -> bool| -> Vec<KubeMatch> {
         all.iter().filter_map(|m| with_pods(m, f)).collect()
     };
-    let by_namespace = whole(&|w| w.namespace == query);
-    if !by_namespace.is_empty() {
-        return by_namespace;
-    }
-    let by_workload = whole(&|w| w.name == query);
-    if !by_workload.is_empty() {
-        return by_workload;
+    let named = whole(&|w| w.namespace == query || w.name == query);
+    if !named.is_empty() {
+        return named;
     }
     let by_pod = pods(&|p| p.name == query);
     if !by_pod.is_empty() {
@@ -469,68 +483,134 @@ pub async fn add_status(
 // logs and inspect
 // ---------------------------------------------------------------------------
 
-/// The one container `query` names among `matches`: the only one; else the
-/// one a qualified name's container part names; else the only one of a
-/// workload, then of a container, called `query`. Init containers count only
-/// when named.
+/// The workloads an unqualified or qualified `query` may mean as the target
+/// of one read: [`exact`], except that a namespace never hides the workload
+/// the name is. `arm` is the workload `arm` of the namespace `arm`, whatever
+/// else runs there and whether or not it has a pod.
+fn candidates(all: &[KubeMatch], query: &str) -> Vec<KubeMatch> {
+    let own: Vec<KubeMatch> = all
+        .iter()
+        .filter(|m| m.workload.name == query && m.workload.namespace == query)
+        .cloned()
+        .collect();
+    if own.is_empty() {
+        exact(all, query)
+    } else {
+        own
+    }
+}
+
+/// The pods of a workload a read may mean: those that run or are about to,
+/// when there are any (an evicted or a finished pod stays listed beside its
+/// replacement), else the newest.
+fn current(pods: &[PodRow]) -> Vec<&PodRow> {
+    let over = |p: &&PodRow| {
+        matches!(p.phase.as_str(), "Failed" | "Succeeded") || p.status == "Terminating"
+    };
+    let live: Vec<&PodRow> = pods.iter().filter(|p| !over(p)).collect();
+    if live.is_empty() {
+        // RFC 3339 in UTC sorts as text.
+        pods.iter()
+            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+            .into_iter()
+            .collect()
+    } else {
+        live
+    }
+}
+
+/// The one container `query` names among `matches` ([`candidates`]). Several
+/// workloads are ambiguous even when only one of them has a pod: what has
+/// none may be the one that was meant. Of the workload's pods it is the
+/// current one ([`current`]), and of the pod's containers the one a
+/// qualified name's last part names, else the only one, else the one named as
+/// `query` or the workload. Init containers count only when named.
 fn resolve(matches: &[KubeMatch], query: &str) -> Result<KubeContainer> {
-    let mut all: Vec<(&str, KubeContainer, bool)> = Vec::new();
-    for m in matches {
-        for p in &m.workload.pods {
-            for c in &p.containers {
-                all.push((
-                    &m.workload.name,
-                    KubeContainer {
-                        node: m.node.clone(),
-                        namespace: p.namespace.clone(),
-                        pod: p.name.clone(),
-                        container: c.name.clone(),
-                    },
-                    c.init,
-                ));
-            }
-        }
-    }
-    let wanted = query.split('/').nth(2);
-    if let Some(c) = wanted {
-        all.retain(|(_, k, _)| k.container == c);
-    } else if all.iter().any(|(_, _, init)| !init) {
-        all.retain(|(_, k, init)| !init || k.container == query);
-    }
-    if all.is_empty() {
-        return Err(HlError::NotFound {
-            data: Default::default(),
-            message: format!("'{query}' matches no pod"),
-        });
-    }
-    type Named<'q> = Box<dyn Fn(&(&str, KubeContainer, bool)) -> bool + 'q>;
-    let narrow: [Named<'_>; 3] = [
-        Box::new(|_| true),
-        Box::new(|(w, _, _)| *w == query),
-        Box::new(|(_, k, _)| k.container == query),
-    ];
-    for keep in narrow {
-        let mut left = all.iter().filter(|c| keep(c));
-        if let (Some(one), None) = (left.next(), left.next()) {
-            return Ok(one.1.clone());
-        }
-    }
-    Err(HlError::Ambiguous {
+    let not_found = |message: String| HlError::NotFound {
+        data: Default::default(),
+        message,
+    };
+    let ambiguous = |of: Vec<(&KubeMatch, String)>| HlError::Ambiguous {
         message: format!(
-            "'{query}' matched {} k3s containers; name one as <namespace>/<pod>/<container>",
-            all.len()
+            "'{query}' matches {} things in k3s; name one as <namespace>/<workload or \
+             pod>[/<container>]",
+            of.len()
         ),
-        candidates: all
+        candidates: of
             .iter()
-            .map(|(_, k, _)| {
+            .map(|(m, name)| {
                 serde_json::json!({
                     "engine": Engine::Kubernetes,
-                    "node": k.node,
-                    "service": k.qualified(),
+                    "node": m.node,
+                    "service": name,
                 })
             })
             .collect(),
-    })
+    };
+    let m = match matches {
+        [] => return Err(not_found(format!("'{query}' matches no pod"))),
+        [one] => one,
+        many => {
+            return Err(ambiguous(
+                many.iter().map(|m| (m, m.workload.qualified())).collect(),
+            ));
+        }
+    };
+    let w = &m.workload;
+    let pods = current(&w.pods);
+    let wanted = query.split('/').nth(2);
+    let mut found: Vec<KubeContainer> = Vec::new();
+    for p in &pods {
+        let named = |n: &str| p.containers.iter().find(|c| c.name == n);
+        let app: Vec<_> = p.containers.iter().filter(|c| !c.init).collect();
+        let picked = if let Some(c) = wanted {
+            named(c).into_iter().collect()
+        } else if let Some(c) = named(query) {
+            vec![c]
+        } else if app.len() == 1 {
+            app
+        } else if let Some(c) = named(&w.name) {
+            vec![c]
+        } else {
+            app
+        };
+        found.extend(picked.into_iter().map(|c| KubeContainer {
+            node: m.node.clone(),
+            namespace: p.namespace.clone(),
+            kind: w.kind.clone(),
+            workload: w.name.clone(),
+            pod: p.name.clone(),
+            container: c.name.clone(),
+        }));
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 if pods.is_empty() => Err(not_found(format!(
+            "{} {} on {} has no pod{}",
+            w.kind,
+            w.qualified(),
+            m.node,
+            if w.desired == Some(0) {
+                ": it is scaled to zero"
+            } else {
+                ""
+            }
+        ))),
+        0 => Err(not_found(format!("'{query}' matches no container"))),
+        _ => Err(ambiguous(
+            found.iter().map(|c| (m, c.qualified())).collect(),
+        )),
+    }
+}
+
+/// What a `logs` or `inspect` of a name means ([`read_target`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadTarget {
+    /// The k3s container; `None` when the name is Docker's (or nobody's).
+    pub pod: Option<KubeContainer>,
+    /// What the answer may be missing: a k3s node that could not be asked,
+    /// or listed only part of what it runs. For the result's `notes`.
+    pub notes: Vec<String>,
 }
 
 /// The k3s container a `logs` or `inspect` of `service` means, or `None`
@@ -539,7 +619,9 @@ fn resolve(matches: &[KubeMatch], query: &str) -> Result<KubeContainer> {
 ///
 /// A name both engines have is ambiguous: `engine` chooses. A k3s node that
 /// does not answer is an error only when Docker has no such container
-/// either, so "not found" is never said of a node that was not asked.
+/// either, so "not found" is never said of a node that was not asked; when
+/// Docker has one, the answer is Docker's with a note that k3s may have one
+/// too.
 ///
 /// # Errors
 ///
@@ -552,10 +634,10 @@ pub async fn read_target(
     service: &str,
     node: Option<&str>,
     engine: Option<Engine>,
-) -> Result<Option<KubeContainer>> {
+) -> Result<ReadTarget> {
     let only_kube = engine == Some(Engine::Kubernetes) || service.contains('/');
     if engine == Some(Engine::Docker) {
-        return Ok(None);
+        return Ok(ReadTarget::default());
     }
     if nodes(inv, node).is_empty() {
         return if only_kube {
@@ -567,19 +649,32 @@ pub async fn read_target(
                 }
             )))
         } else {
-            Ok(None)
+            Ok(ReadTarget::default())
         };
     }
-    let found = search(runner, inv, cfg, node).await;
-    let matches = exact(&found.all, service);
+    let mut found = search(runner, inv, cfg, node).await;
+    let matches = candidates(&found.all, service);
+    let mut notes = std::mem::take(&mut found.notes);
+    notes.extend(
+        found
+            .skipped
+            .iter()
+            .map(|s| format!("{}: k3s was not searched: {}", s.node, s.error)),
+    );
+    let in_kube = |notes| {
+        Ok(ReadTarget {
+            pod: Some(resolve(&matches, service)?),
+            notes,
+        })
+    };
     if only_kube {
         return match (matches.is_empty(), found.first) {
             (true, Some(e)) => Err(e),
-            _ => resolve(&matches, service).map(Some),
+            _ => in_kube(notes),
         };
     }
     if matches.is_empty() && found.first.is_none() {
-        return Ok(None);
+        return Ok(ReadTarget { pod: None, notes });
     }
     let docker = match which_with(runner, inv, cfg, service, node, NameMatch::Exact).await {
         Ok(w) => w
@@ -592,10 +687,9 @@ pub async fn read_target(
         Err(e) => return Err(e),
     };
     match (matches.is_empty(), docker.is_empty(), found.first) {
-        (true, false, _) => Ok(None),
         (true, true, Some(e)) => Err(e),
-        (true, true, None) => Ok(None),
-        (false, true, _) => resolve(&matches, service).map(Some),
+        (true, _, _) => Ok(ReadTarget { pod: None, notes }),
+        (false, true, _) => in_kube(notes),
         (false, false, _) => {
             let mut candidates: Vec<serde_json::Value> = docker
                 .iter()
@@ -612,7 +706,7 @@ pub async fn read_target(
                 serde_json::json!({
                     "engine": Engine::Kubernetes,
                     "node": m.node,
-                    "service": format!("{}/{}", m.workload.namespace, m.workload.name),
+                    "service": m.workload.qualified(),
                 })
             }));
             Err(HlError::Ambiguous {
@@ -640,16 +734,23 @@ pub async fn logs(
     req: &LogsRequest<'_>,
     engine: Option<Engine>,
 ) -> Result<LogsResult> {
-    if let LogsPlan::Container(plan) = LogsPlan::parse(cfg, inv, req, loki.is_some())?
-        && let Some(k) = read_target(runner, inv, cfg, plan.service(), plan.node(), engine).await?
-    {
-        return logs_of(runner, inv, cfg, &k, &plan).await;
+    let mut notes = Vec::new();
+    if let LogsPlan::Container(plan) = LogsPlan::parse(cfg, inv, req, loki.is_some())? {
+        let t = read_target(runner, inv, cfg, plan.service(), plan.node(), engine).await?;
+        notes = t.notes;
+        if let Some(k) = t.pod {
+            let mut r = logs_of(runner, inv, cfg, loki, &k, &plan).await?;
+            r.notes.extend(notes);
+            return Ok(r);
+        }
     }
-    crate::logs::logs(runner, inv, cfg, caller, loki, req).await
+    let mut r = crate::logs::logs(runner, inv, cfg, caller, loki, req).await?;
+    r.notes.extend(notes);
+    Ok(r)
 }
 
 /// [`crate::inspect::inspect`] over both engines, for the admin: an
-/// `InspectResult` or a [`KubeInspectResult`], as JSON.
+/// `InspectResult` or a [`KubeInspectResult`], as JSON ([`with_notes`]).
 ///
 /// # Errors
 ///
@@ -663,11 +764,25 @@ pub async fn inspect(
     node: Option<&str>,
     engine: Option<Engine>,
 ) -> Result<serde_json::Value> {
-    if let Some(k) = read_target(runner, inv, cfg, service, node, engine).await? {
-        return Ok(serde_json::json!(inspect_of(runner, inv, cfg, &k).await?));
+    let t = read_target(runner, inv, cfg, service, node, engine).await?;
+    if let Some(k) = t.pod {
+        return Ok(with_notes(
+            &inspect_of(runner, inv, cfg, &k).await?,
+            t.notes,
+        ));
     }
     let found = crate::inspect::inspect(runner, inv, cfg, caller, service, node).await?;
-    Ok(serde_json::json!(found))
+    Ok(with_notes(&found, t.notes))
+}
+
+/// An inspect result as JSON, with what its resolution could not see as
+/// `notes` (omitted when empty).
+pub fn with_notes(result: &impl Serialize, notes: Vec<String>) -> serde_json::Value {
+    let mut v = serde_json::json!(result);
+    if !notes.is_empty() {
+        v["notes"] = notes.into();
+    }
+    v
 }
 
 fn names(k: &KubeContainer) -> Result<(Namespace, PodName, KubeContainerName)> {
@@ -698,26 +813,45 @@ fn since_seconds(since: LokiTime, now: SystemTime) -> Result<SinceSeconds> {
     SinceSeconds::new(seconds.max(1)).map_err(invalid)
 }
 
-/// Read the log of `k` (from [`read_target`]) as `plan` asks.
+/// What a Loki read of a pod's container covers: the collector keeps no pod
+/// name, since a pod's is used once.
+const LOKI_WORKLOAD: &str = "Loki holds the lines of every pod the workload had, not of one pod";
+const LOKI_NAMESPACE: &str = "Loki holds the lines of every container of this name in the \
+                              namespace, not of one pod";
+
+/// Read the log of `k` (from [`read_target`]) as `plan` asks: from its node,
+/// or from Loki for what only Loki serves. kubectl's own words for a read
+/// that failed are in the error.
 ///
 /// # Errors
 ///
-/// [`HlError::InvalidInput`] when the plan reads Loki, which holds no k3s
-/// logs; the helper's.
+/// The helper's; Loki's ([`crate::logs::read_pod_logs`]).
 pub async fn logs_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    loki: Option<&Loki>,
     k: &KubeContainer,
     plan: &ContainerLogs,
 ) -> Result<LogsResult> {
     let Some((tail, since)) = plan.node_read() else {
-        return Err(invalid(format!(
-            "{} runs in k3s, whose logs are read from the node only: pass tail and since (a \
-             duration without days, a unix timestamp or a date), and none of until, grep, level, \
-             stream or source=loki",
-            k.qualified()
-        )));
+        let workload = (k.kind == "Deployment").then(|| k.workload.clone());
+        let note = if workload.is_some() {
+            LOKI_WORKLOAD
+        } else {
+            LOKI_NAMESPACE
+        };
+        let selector = Selector::Pod {
+            node: k.node.clone(),
+            namespace: k.namespace.clone(),
+            workload,
+            container: k.container.clone(),
+        };
+        let mut r = crate::logs::read_pod_logs(cfg, loki, plan, &selector).await?;
+        r.service = Some(k.qualified());
+        r.node.clone_from(&k.node);
+        r.notes.push(note.to_string());
+        return Ok(r);
     };
     let since_seconds = since
         .map(|s| LokiTime::parse("since", s))
@@ -732,30 +866,54 @@ pub async fn logs_of(
         container,
         tail: LogTail::parse(tail).map_err(|e| invalid(e.to_string()))?,
         since_seconds,
+        previous: plan.previous(),
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut sink = LineSink::new(tx).with_total_budget(DOCKER_LOGS_MAX_BYTES);
     let read = client_of(runner, inv, cfg, &k.node)?
         .call_streaming::<KubeLogs>(&params, None, &mut sink)
-        .await?;
+        .await;
     sink.finish();
     let truncated = sink.truncated();
     drop(sink);
     let mut lines = Vec::new();
     while let Ok(l) = rx.try_recv() {
-        lines.push(l.line);
+        lines.push(l);
     }
+    let read = read.map_err(|e| said(e, &lines))?;
     Ok(LogsResult {
         service: Some(k.qualified()),
         node: k.node.clone(),
         unit: None,
         source: LogsSource::Kubernetes,
-        lines,
+        lines: lines.into_iter().map(|l| l.line).collect(),
         timestamps: Vec::new(),
         truncated: truncated || read.truncated || read.timed_out,
         redactions: read.redactions,
         scrub_incomplete: read.scrub_incomplete,
+        notes: Vec::new(),
     })
+}
+
+/// `e` with what the failed command printed on stderr: the helper streamed it
+/// as output, so its error says only that the command failed.
+fn said(e: HlError, lines: &[StreamLine]) -> HlError {
+    const KEEP: usize = 5;
+    let stderr: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.is_stderr)
+        .map(|l| l.line.as_str())
+        .collect();
+    match e {
+        HlError::Helper { node, mut error }
+            if error.kind == ErrorKind::CommandFailed && !stderr.is_empty() =>
+        {
+            let last = stderr[stderr.len().saturating_sub(KEEP)..].join("\n");
+            error.message = format!("{}: {last}", error.message);
+            HlError::Helper { node, error }
+        }
+        e => e,
+    }
 }
 
 /// Inspect the pod of `k` (from [`read_target`]), every container of it,
@@ -812,6 +970,70 @@ pub async fn inspect_of(
         detail,
         env_masked,
     })
+}
+
+// ---------------------------------------------------------------------------
+// path users
+// ---------------------------------------------------------------------------
+
+/// A workload whose pods mount a host path that touches a path asked about.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KubeBinding {
+    pub namespace: String,
+    pub kind: String,
+    pub workload: String,
+    /// The `hostPath`, as the spec writes it.
+    pub source: String,
+    pub read_only: bool,
+    pub relation: Relation,
+}
+
+/// The workloads of `node` whose `hostPath` volumes touch one of `paths`
+/// (several spellings of one path), one scaled to zero included; and whether
+/// the listing was cut short. A persistent volume, and the template of a
+/// CronJob that is not running, are not looked at.
+///
+/// # Errors
+///
+/// The helper's.
+pub async fn path_users(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+    paths: &[&str],
+) -> Result<(Vec<KubeBinding>, bool)> {
+    let list = client_of(runner, inv, cfg, node)?
+        .call::<KubeList>(&admin())
+        .await?;
+    let truncated = list.truncated;
+    let of_workloads = list
+        .workloads
+        .into_iter()
+        .map(|w| (w.namespace, w.kind, w.name, w.host_paths));
+    let of_pods = list.pods.into_iter().map(|p| {
+        let (kind, name) = owner_of(&p);
+        (p.namespace, kind, name, p.host_paths)
+    });
+    let mut out = std::collections::BTreeSet::new();
+    for (namespace, kind, workload, mounts) in of_workloads.chain(of_pods) {
+        for m in mounts {
+            let source = m.path.trim_end_matches('/');
+            let source = if source.is_empty() { "/" } else { source };
+            let Some(relation) = paths.iter().find_map(|p| Relation::of(source, p)) else {
+                continue;
+            };
+            out.insert(KubeBinding {
+                namespace: namespace.clone(),
+                kind: kind.clone(),
+                workload: workload.clone(),
+                source: m.path.clone(),
+                read_only: m.read_only,
+                relation,
+            });
+        }
+    }
+    Ok((out.into_iter().collect(), truncated))
 }
 
 // ---------------------------------------------------------------------------

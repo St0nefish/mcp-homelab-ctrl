@@ -4,14 +4,16 @@
 //! as empty; an object without a name is refused, since nothing could address
 //! it.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::WorkloadKind;
 use crate::proto::docker_ops::{DETAIL_VALUE_MAX, EnvVar};
 use crate::proto::error::HelperError;
 use crate::proto::kube_ops::{
-    ContainerSpec, KUBE_EVENTS_MAX, KubeContainerStats, LastExit, PodCondition, PodContainer,
-    PodDetail, PodEvent, PodRow, PodVolume, WorkloadRef, WorkloadRow,
+    ContainerSpec, KUBE_EVENTS_MAX, KubeContainerStats, KubeHostPath, LastExit, PodCondition,
+    PodContainer, PodDetail, PodEvent, PodRow, PodVolume, WorkloadRef, WorkloadRow,
 };
 
 /// The label a Deployment puts on its ReplicaSets and their pods.
@@ -70,7 +72,58 @@ pub fn workload(kind: WorkloadKind, v: &Value) -> Result<WorkloadRow, HelperErro
         name: name(v)?,
         desired: number(v, desired),
         ready: number(v, ready),
+        host_paths: v
+            .pointer("/spec/template/spec")
+            .map(host_paths)
+            .unwrap_or_default(),
     })
+}
+
+/// The containers of a pod spec, the ones that run first included.
+fn all_containers(spec: &Value) -> impl Iterator<Item = &Value> {
+    ["/initContainers", "/containers", "/ephemeralContainers"]
+        .into_iter()
+        .flat_map(|p| list(spec, p))
+}
+
+/// The `hostPath` volumes of a pod spec.
+fn host_paths(spec: &Value) -> Vec<KubeHostPath> {
+    list(spec, "/volumes")
+        .iter()
+        .filter_map(|v| {
+            let path = v.pointer("/hostPath/path")?.as_str()?.to_string();
+            let volume = text(v, "/name");
+            let read_only = all_containers(spec)
+                .flat_map(|c| list(c, "/volumeMounts"))
+                .filter(|m| text(m, "/name") == volume)
+                .all(|m| flag(m, "/readOnly"));
+            Some(KubeHostPath { path, read_only })
+        })
+        .collect()
+}
+
+/// The names of the Secrets whose values a pod's containers hold: from the
+/// environment, and from `secret` and `projected` volumes.
+pub fn secret_refs(pod: &Value) -> BTreeSet<String> {
+    let Some(spec) = pod.pointer("/spec") else {
+        return BTreeSet::new();
+    };
+    let env = all_containers(spec).flat_map(|c| {
+        let whole = list(c, "/envFrom")
+            .iter()
+            .map(|s| text(s, "/secretRef/name"));
+        let one = list(c, "/env")
+            .iter()
+            .map(|e| text(e, "/valueFrom/secretKeyRef/name"));
+        whole.chain(one)
+    });
+    let volumes = list(spec, "/volumes").iter().flat_map(|v| {
+        let projected = list(v, "/projected/sources")
+            .iter()
+            .map(|s| text(s, "/secret/name"));
+        std::iter::once(text(v, "/secret/secretName")).chain(projected)
+    });
+    env.chain(volumes).filter(|n| !n.is_empty()).collect()
 }
 
 fn owner(v: &Value) -> Option<WorkloadRef> {
@@ -153,6 +206,7 @@ pub fn pod(v: &Value) -> Result<PodRow, HelperError> {
         status,
         created_at: text(v, "/metadata/creationTimestamp"),
         containers: all,
+        host_paths: v.pointer("/spec").map(host_paths).unwrap_or_default(),
     })
 }
 

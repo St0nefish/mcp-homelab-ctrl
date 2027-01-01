@@ -36,6 +36,7 @@ fn lab(tmp: &std::path::Path) -> (HomelabServer, FakeHelper) {
                 kind: "Deployment".into(),
                 name: "arm".into(),
                 desired: 1,
+                host_paths: vec![],
                 ready: 1,
             }],
             pods: vec![PodRow {
@@ -49,6 +50,7 @@ fn lab(tmp: &std::path::Path) -> (HomelabServer, FakeHelper) {
                 status: "Running".into(),
                 ready: true,
                 created_at: String::new(),
+                host_paths: vec![],
                 containers: vec![PodContainer {
                     name: "arm".into(),
                     image: "arm:latest".into(),
@@ -105,7 +107,10 @@ async fn an_operator_reads_k3s_and_the_audit_row_names_the_pod() {
     );
     assert_eq!(
         row.target,
-        Some(json!({"type": "pod", "node": "box4", "namespace": "arm", "pod": "arm-5-x"}))
+        Some(
+            json!({"type": "pod", "node": "box4", "namespace": "arm", "pod": "arm-5-x",
+                    "container": "arm"})
+        )
     );
 }
 

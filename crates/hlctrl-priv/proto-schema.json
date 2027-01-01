@@ -22787,6 +22787,24 @@
                 "created_at": {
                   "type": "string"
                 },
+                "host_paths": {
+                  "items": {
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "read_only": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "read_only"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "name": {
                   "type": "string"
                 },
@@ -22845,6 +22863,24 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "host_paths": {
+                  "items": {
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "read_only": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "read_only"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "kind": {
                   "type": "string"
                 },
@@ -22891,6 +22927,9 @@
           },
           "pod": {
             "type": "string"
+          },
+          "previous": {
+            "type": "boolean"
           },
           "role": {
             "oneOf": [
@@ -23595,6 +23634,24 @@
               },
               "created_at": {
                 "type": "string"
+              },
+              "host_paths": {
+                "items": {
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "read_only": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "read_only"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
               },
               "name": {
                 "type": "string"

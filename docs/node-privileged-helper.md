@@ -2687,11 +2687,12 @@ when **any** of these holds in `docker inspect`:
 - a writable bind mount (`Mounts[].RW` true, or absent; `Mounts[].Type` anything but
   `volume`, or absent) whose `Source`, as written, is at,
   beneath or above one of `/etc`, `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`,
-  `/boot`, `/usr` and `/var/lib/docker` (`/etc/cron.d`, `/root/.ssh`, `/`, `/var/lib`), has a
+  `/boot`, `/usr`, `/var/lib/docker`, `/var/lib/rancher` and `/var/lib/kubelet` (`/etc/cron.d`, `/root/.ssh`, `/`, `/var/lib`), has a
   `.ssh` component, or is `/home` or a home directory directly beneath it
   (`privilege::covers_host_dir`, `PRIVILEGED_HOST_DIRS`);
-- any `Mounts[].Source` reaches the daemon's socket: it is `/var/run/docker.sock` or
-  `/run/docker.sock`, or a directory holding one (`/var/run`, `/run`, `/var`, `/`), as
+- any `Mounts[].Source` reaches the daemon's socket or containerd's (the system's, or k3s's
+  own): it is `/var/run/docker.sock`, `/run/docker.sock`, `containerd/containerd.sock` or
+  `k3s/containerd/containerd.sock` beneath either directory, or a directory holding one (`/var/run`, `/run`, `/var`, `/`), as
   written (`privilege::covers_socket`) or after following root-owned links on the host
   (`docker::exposes_docker_socket`, the §10.3 walk; `/srv/dockerrun → /run` counts).
   `DOCKER_HOST` is never set for the helper's children (§6.5), so the default socket is the
@@ -2908,7 +2909,7 @@ everything root-equivalent or reaching the host, and no more.
   followed to one of those;
 - a device (`devices`: a host node or a CDI name) and a `device_cgroup_rules` entry;
 - a bind, in any mode, of the docker socket, of `/`, `/etc`, `/root`, `/boot`, `/usr`,
-  `/var/lib/docker`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the
+  `/var/lib/docker`, `/var/lib/rancher`, `/var/lib/kubelet`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the
   policy roots but a read-only one at or beneath `BENIGN_READ_ONLY` (`/etc/localtime`,
   `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`, `/etc/ca-certificates`,
   `/etc/pki/ca-trust`, `/etc/hostname`, `/etc/machine-id`; a writable one is elevated); a
@@ -3801,28 +3802,34 @@ namespace. They need the policy's `kubernetes` section (absent: `unavailable`, `
 
 | op | params | result | ctrl caller | API paths |
 |---|---|---|---|---|
-| `kube.list` | `role` | `{workloads: [{namespace, kind, name, desired, ready}], pods: [{namespace, name, workload?, phase, status, ready, created_at, containers}], truncated?}` | `hlctrl_core::kube`, for `homelab_which`, `homelab_status` and the target of the two below | the pods, Deployments, StatefulSets and DaemonSets of every namespace, one page each |
+| `kube.list` | `role` | `{workloads: [{namespace, kind, name, desired, ready, host_paths?}], pods: [{namespace, name, workload?, phase, status, ready, created_at, containers, host_paths?}], truncated?}` | `hlctrl_core::kube`, for `homelab_which`, `homelab_status` and the target of the two below | the pods, Deployments, StatefulSets and DaemonSets of every namespace, one page each |
 | `kube.pod` | `namespace`; `pod`; `role` | `{pod, service_account, restart_policy, host_network, pod_ip, conditions, containers, volumes, events, events_error?, redactions?, scrub_incomplete?}` | `homelab_inspect` and `hlctrl inspect` | the pod, and its events |
-| `kube.logs` | `namespace`; `pod`; `container`; `tail`; `since_seconds?`; `role` | as `docker.logs`, streamed | `homelab_logs` and `hlctrl logs` | the pod, then its log |
+| `kube.logs` | `namespace`; `pod`; `container`; `tail`; `since_seconds?`; `previous?`; `role` | as `docker.logs`, streamed | `homelab_logs` and `hlctrl logs` | the pod, then its log |
 | `kube.stats` | `role` | `{containers: [{namespace, pod, container, cpu_millicores?, memory_bytes?}]}` | `homelab_node_stats` and `hlctrl node-stats` | the pod metrics |
 
 - **Argv.** `$K3S kubectl --kubeconfig /proc/self/fd/N --request-timeout=0 get --raw <path>`
   and nothing else. `get --raw` sends one GET: no discovery, no cache, no verb a request could
   choose. `<path>` is a `kube::ApiPath`, whose only free parts are the namespace, pod and
-  container (validated newtypes none of whose characters means anything in a URL) and two
-  numbers.
+  container (validated newtypes none of whose characters means anything in a URL), two
+  numbers and `previous`.
 - **Credential.** `/root/.config/hlctrl/k3s-read.kubeconfig`, compiled in: owned by root, no
   group or other permission; a symlink to such a file is accepted. It is the kubeconfig of the
   service account `hlctrl-read` (`packaging/k3s/hlctrl-read.yaml`), whose role may `get` and
   `list` pods, pod logs, events, workloads and pod metrics. It may read **no Secret and no
-  ConfigMap** and may change nothing. Without it the ops are `unavailable`; the helper never
+  ConfigMap** and may change nothing. Its token lasts two hours and is renewed by
+  `hlctrl-k3s-kubeconfig.timer`, which replaces the file. Without it the ops are `unavailable`; the helper never
   falls back to k3s's own cluster-admin kubeconfig. The file is one of the helper's own: no op
   reads, writes or lists it for any role (`ops::integrity`).
-- **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, `Unauthorized`)
-  and an API that does not answer are typed errors carrying what kubectl printed.
+- **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, an expired or
+  revoked token) and an API that does not answer are `unavailable`, carrying what kubectl
+  printed (`kube::api_error`).
 - **Scrub.** §8.2. Because the credential cannot read a Secret, a value that is only in the
   cluster (made by hand, or by a controller) is unknown to the helper and is not scrubbed from
-  a log. An env value that a manifest takes from a Secret or ConfigMap is reported as the
+  a log. The result says `scrub_incomplete` when the pod takes a value (environment, `secret` or
+  `projected` volume) from a Secret that no scanned file produces: one is accounted for only when a
+  kustomization in the manifests directory, or in a directory in it, generates it from its own
+  `secrets/` and nothing else (`kube::generated`). A file changed since the last apply is
+  scrubbed by its new value. An env value that a manifest takes from a Secret or ConfigMap is reported as the
   reference (`env_refs`), never as a value. A literal env value whose name a file under a
   `secrets/` tree assigns is withheld.
 

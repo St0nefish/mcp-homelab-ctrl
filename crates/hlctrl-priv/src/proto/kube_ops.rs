@@ -225,6 +225,9 @@ pub struct KubeLogsParams {
     pub tail: LogTail,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_seconds: Option<SinceSeconds>,
+    /// The log of the container's previous run, before its last restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +251,20 @@ pub struct WorkloadRow {
     /// How many pods it asks for; 0 is scaled down.
     pub desired: u32,
     pub ready: u32,
+    /// What its pods mount from the host, so a path's users are known while
+    /// none runs. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_paths: Vec<KubeHostPath>,
+}
+
+/// A `hostPath` volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct KubeHostPath {
+    /// As the spec writes it: a symlink in it is not followed.
+    pub path: String,
+    /// Every container that mounts it does so read-only.
+    pub read_only: bool,
 }
 
 /// The controller a pod belongs to. A Deployment's pod names the Deployment,
@@ -277,6 +294,9 @@ pub struct PodRow {
     /// RFC 3339.
     pub created_at: String,
     pub containers: Vec<PodContainer>,
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_paths: Vec<KubeHostPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,8 +337,9 @@ pub struct PodDetail {
     /// How many secret values were replaced by `<redacted>`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
-    /// Part of what the scrub needs could not be read, so a secret value may
-    /// be shown in clear. Omitted when false.
+    /// The scrub does not know every value: a `secrets/` file could not be
+    /// read, or the pod uses a Kubernetes Secret that no scanned file
+    /// produces. A secret value may be shown in clear. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scrub_incomplete: bool,
 }

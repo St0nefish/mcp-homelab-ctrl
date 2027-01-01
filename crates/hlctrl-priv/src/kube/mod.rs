@@ -1,12 +1,14 @@
 //! The Kubernetes API of the node's k3s, as the helper reads it (§11.15).
 //!
 //! - [`ApiPath`] — every API path the helper can ask for, as one argv value.
+//! - [`generated`] — which Secrets the manifests' `secrets/` files produce.
 //! - [`parse`] — pure parsers over the API's JSON.
 //! - [`Api`] — runs `k3s kubectl get --raw <path>` with the helper's own
 //!   read-only kubeconfig. `get --raw` sends one GET and nothing else: it
 //!   does no discovery, writes no cache and takes no verb, so the verb is
 //!   fixed in the argv as well as by the credential's role.
 
+pub mod generated;
 pub mod parse;
 
 use std::borrow::Cow;
@@ -95,6 +97,9 @@ impl ApiPath<'_> {
                 );
                 if let Some(since) = p.since_seconds {
                     s.push_str(&format!("&sinceSeconds={}", since.get()));
+                }
+                if p.previous {
+                    s.push_str("&previous=true");
                 }
                 s
             }
@@ -199,14 +204,27 @@ fn unavailable(message: impl Into<String>) -> HelperError {
     HelperError::new(ErrorKind::Unavailable, message).with("feature", "kubernetes")
 }
 
+/// How kubectl says the API did not answer.
+const NO_ANSWER: [&str; 2] = ["The connection to ", "Unable to connect to the server"];
+/// What kubectl prints in place of `Error from server (Unauthorized)`.
+const NOT_LOGGED_IN: &str = "error: You must be logged in to the server";
+
 /// What kubectl's stderr says the API answered: `Error from server
-/// (<Reason>): <message>`, or that it did not answer. `None` for anything
-/// else, which stays the child's failure.
+/// (<Reason>): <message>`, that it took no such token, or that it did not
+/// answer. `None` for anything else, which stays the child's failure.
 pub fn api_error(stderr: &str) -> Option<HelperError> {
     // kubectl and k3s may print warnings first.
-    let line = stderr
-        .lines()
-        .find(|l| l.starts_with("Error from server") || l.starts_with("The connection to"))?;
+    let line = stderr.lines().find(|l| {
+        l.starts_with("Error from server")
+            || l.starts_with(NOT_LOGGED_IN)
+            || NO_ANSWER.iter().any(|p| l.starts_with(p))
+    })?;
+    if line.starts_with(NOT_LOGGED_IN) {
+        return Some(unavailable(format!(
+            "k3s does not accept the credential: it is revoked, or expired because nothing \
+             renews it (packaging/README.md, k3s nodes): {line}"
+        )));
+    }
     let reason = line
         .strip_prefix("Error from server (")
         .and_then(|r| r.split_once(')'))
@@ -217,7 +235,7 @@ pub fn api_error(stderr: &str) -> Option<HelperError> {
             "the k3s credential may not read this (packaging/k3s/hlctrl-read.yaml): {line}"
         ))),
         Some("ServiceUnavailable") => Some(unavailable(line)),
-        None if line.starts_with("The connection to") => Some(unavailable(line)),
+        None if NO_ANSWER.iter().any(|p| line.starts_with(p)) => Some(unavailable(line)),
         _ => None,
     }
 }
@@ -237,6 +255,15 @@ mod tests {
         assert_eq!(
             ApiPath::Log(&p).path(),
             "/api/v1/namespaces/arm/pods/arm-5-x/log?container=arm&tailLines=50&sinceSeconds=600"
+        );
+        let previous = KubeLogsParams {
+            since_seconds: None,
+            previous: true,
+            ..p.clone()
+        };
+        assert_eq!(
+            ApiPath::Log(&previous).path(),
+            "/api/v1/namespaces/arm/pods/arm-5-x/log?container=arm&tailLines=50&previous=true"
         );
         assert_eq!(
             ApiPath::PodEvents(&p.namespace, &p.pod).path(),
@@ -259,6 +286,9 @@ mod tests {
         for s in [
             "Error from server (Forbidden): pods is forbidden",
             "Error from server (Unauthorized): Unauthorized",
+            "error: You must be logged in to the server (the server has asked for the client to \
+             provide credentials)",
+            "Unable to connect to the server: dial tcp 127.0.0.1:6443: i/o timeout",
             "Error from server (ServiceUnavailable): the server is currently unable",
             "The connection to the server 127.0.0.1:6443 was refused - did you specify",
         ] {

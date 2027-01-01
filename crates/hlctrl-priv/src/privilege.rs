@@ -10,16 +10,27 @@ use crate::baseline::item::Item;
 use crate::policy::caps::is_privileged_cap;
 use crate::proto::role::NamespaceKind;
 
-/// The daemon sockets whose bind makes a container privileged (§10.6).
+/// The daemon sockets whose bind makes a container privileged (§10.6):
+/// docker's, and containerd's, which starts containers as docker does (the
+/// system's own, and the one k3s runs).
 /// `DOCKER_HOST` is never set for the helper's children (§6.5), so the
 /// daemon's socket is the default one.
-pub const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+pub const DOCKER_SOCKETS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/var/run/containerd/containerd.sock",
+    "/run/containerd/containerd.sock",
+    "/var/run/k3s/containerd/containerd.sock",
+    "/run/k3s/containerd/containerd.sock",
+];
 
 /// Host directories a writable bind at, beneath or above which makes a
 /// container privileged (§10.6): the host's configuration and boot files
 /// (`/etc`, `/boot`, `/usr`), root's home, the runtime sockets (`/var/run`,
-/// `/run`), the kernel's interfaces (`/proc`, `/sys`, `/dev`) and the docker
-/// daemon's own state (`/var/lib/docker`). A writable bind of a directory
+/// `/run`), the kernel's interfaces (`/proc`, `/sys`, `/dev`) and the state
+/// of what runs containers: the docker daemon's (`/var/lib/docker`), k3s's
+/// with its cluster-admin credential (`/var/lib/rancher`) and the kubelet's
+/// with every pod's Secrets (`/var/lib/kubelet`). A writable bind of a directory
 /// above one (`/`, `/var`) reaches it too. [`covers_host_dir`] adds users'
 /// `.ssh` directories.
 pub const PRIVILEGED_HOST_DIRS: &[&str] = &[
@@ -33,6 +44,8 @@ pub const PRIVILEGED_HOST_DIRS: &[&str] = &[
     "/boot",
     "/usr",
     "/var/lib/docker",
+    "/var/lib/rancher",
+    "/var/lib/kubelet",
 ];
 
 /// The directory whose children are users' home directories: a writable

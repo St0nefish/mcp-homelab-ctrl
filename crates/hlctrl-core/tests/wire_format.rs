@@ -186,6 +186,7 @@ fn logs_result() {
         truncated: false,
         redactions: 0,
         scrub_incomplete: false,
+        notes: vec![],
     };
 
     insta::assert_json_snapshot!("logs_result", resp);
@@ -203,6 +204,7 @@ fn logs_result_loki_host() {
         truncated: true,
         redactions: 0,
         scrub_incomplete: false,
+        notes: vec![],
     };
 
     insta::assert_json_snapshot!("logs_result_loki_host", resp);

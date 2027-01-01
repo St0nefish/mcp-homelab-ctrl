@@ -16,7 +16,8 @@ command of its own. The design is in `docs/node-privileged-helper.md`.
 | `ansible/hlctrl-priv/` | The Ubuntu role. Variables: `ansible/hlctrl-priv/README.md`. |
 | `ansible/deploy.yml`, `ansible/ansible.cfg` | The deployment of the role to the Ubuntu nodes of an inventory: a playbook that takes the registry credentials as plain (or vaulted) inventory values, or reads them from 1Password at run time. |
 | `ansible/update-binary.yml`, `ansible/update-binary.sh` | Binary-only update of the helper on those nodes (see Updating the helper binary). |
-| `k3s/hlctrl-read.yaml`, `k3s/write-read-kubeconfig.sh` | The read-only credential of the helper's `kube.*` ops (see k3s nodes). |
+| `k3s/hlctrl-read.yaml`, `k3s/renew-kubeconfig.sh`, `systemd/hlctrl-k3s-kubeconfig.{service,timer}` | The read-only credential of the helper's `kube.*` ops, and its renewal (see k3s nodes). |
+| `tests/k3s-node.nix` | The NixOS VM test of a node with a real k3s (see k3s nodes). |
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
 The per-node policy, the controller key and the Ansible inventory (with its settings in
@@ -336,16 +337,31 @@ admin (`homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect`,
 2. As a cluster admin, `kubectl apply -f packaging/k3s/hlctrl-read.yaml`: a service account
    that may get and list pods, pod logs, events, workloads and pod metrics, and no Secret, no
    ConfigMap and no write.
-3. As root on the node, `sh packaging/k3s/write-read-kubeconfig.sh`: it writes that account's
-   kubeconfig to `/root/.config/hlctrl/k3s-read.kubeconfig`, mode 0600. The token does not
-   expire. Where a secret manager owns root's files, give the script another path and make
-   this one a symlink to what the manager writes.
+3. Have the node mint and renew that account's kubeconfig,
+   `/root/.config/hlctrl/k3s-read.kubeconfig` (mode 0600). The token lasts two hours and a
+   timer replaces it every 30 minutes, so no long-lived credential exists.
+   - NixOS: `services.hlctrl-priv.k3sCredentials = true`.
+
+   - Elsewhere, as root:
+
+     ```bash
+     install -m 0755 packaging/k3s/renew-kubeconfig.sh /usr/local/libexec/hlctrl-k3s-kubeconfig
+     install -m 0644 packaging/systemd/hlctrl-k3s-kubeconfig.* /etc/systemd/system/
+     systemctl daemon-reload
+     systemctl enable --now hlctrl-k3s-kubeconfig.service hlctrl-k3s-kubeconfig.timer
+     ```
+
 4. Add the `kubernetes` section to the node's policy (`policy.example.yaml`).
 5. Set `kubernetes: true` on the node's entry in `inventory/nodes.yaml`.
 
-To revoke, delete the Secret `hlctrl-read-token` in the namespace `hlctrl`.
+To revoke, delete the service account `hlctrl-read` in the namespace `hlctrl`: its tokens stop
+working at once, and the timer has nothing to mint the next one from.
 `homelab_node_stats` needs the metrics server, which k3s ships; without it only the k3s
 figures are missing.
+
+`docker/dev/nix-check.sh k3s-node` boots a NixOS VM with Docker and a real k3s and reads it with
+`hlctrl` through ssh, the relay and the helper: names both engines have, a revoked token, what the
+credential may not do, a stopped k3s. It needs `/dev/kvm`; CI does not run it.
 
 ## Binary
 

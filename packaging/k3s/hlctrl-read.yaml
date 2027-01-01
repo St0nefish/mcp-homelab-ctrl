@@ -2,7 +2,8 @@
 # may get and list what homelab_which, _status, _logs, _inspect and _node_stats show, and
 # nothing else. It changes nothing, and reads no Secret and no ConfigMap.
 #
-# Apply it once per k3s node, then write the kubeconfig: packaging/README.md, "k3s nodes".
+# Apply it once per k3s node. hlctrl-k3s-kubeconfig.timer then mints the account a token that
+# lasts two hours and renews it: packaging/README.md, "k3s nodes".
 apiVersion: v1
 kind: List
 items:
@@ -42,12 +43,3 @@ items:
       - kind: ServiceAccount
         name: hlctrl-read
         namespace: hlctrl
-  # A token that does not expire; deleting this Secret revokes it.
-  - apiVersion: v1
-    kind: Secret
-    metadata:
-      name: hlctrl-read-token
-      namespace: hlctrl
-      annotations:
-        kubernetes.io/service-account.name: hlctrl-read
-    type: kubernetes.io/service-account-token
