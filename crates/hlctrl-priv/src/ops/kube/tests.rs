@@ -963,6 +963,7 @@ fn a_scale_writes_the_object_that_was_resolved() {
 #[test]
 fn an_exec_is_in_the_pod_that_was_resolved_and_scrubbed() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     let run = |role: &Value, uid: &str, spec: Value| {
         let mut v = pod();
         v["metadata"]["uid"] = json!("p1");
@@ -998,6 +999,44 @@ fn an_exec_is_in_the_pod_that_was_resolved_and_scrubbed() {
         assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged", "{r}");
         let (_, r) = run(&json!(ADMIN), "p1", spec);
         assert_eq!(r["result"]["exit_code"], 3, "{r}");
+    }
+}
+
+/// The kubelet looks a path up again when it restarts a container, so who can
+/// write above a mount could choose what is mounted there.
+#[test]
+fn a_tenant_has_no_command_in_a_pod_that_writes_above_a_mount() {
+    let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
+    let apps = fx.root.join("apps").display().to_string();
+    let with = |path: &str, image: &str| {
+        let path = format!("{apps}/{path}");
+        let mut s = plain(image);
+        s["volumes"] = json!([{"name": "v", "hostPath": {"path": path}}]);
+        s["containers"][0]["volumeMounts"] = json!([{"name": "v", "mountPath": "/v"}]);
+        s
+    };
+    fx.app(
+        &[deployment(with("a", "arm:2"))],
+        &[deployment(with("a", "arm:1"))],
+    );
+    let exec = json!({"namespace": "arm", "pod": "arm-1", "uid": "p1", "container": "arm",
+                      "argv": ["id"]});
+    let mut v = pod();
+    v["metadata"]["uid"] = json!("p1");
+    v["spec"] = with("a", "arm:1");
+    fx.put("pod.json", &v.to_string());
+    for (other, above) in [("a/b", true), ("b", false)] {
+        v["spec"] = with(other, "arm:1");
+        fx.put("pods.json", &json!({"items": [v.clone()]}).to_string());
+        let rule = |r: &Value| r["error"]["data"]["rule"].clone();
+        let r = fx.kube("kube.exec", &tenant(), exec.clone());
+        let want = |rule: &str| if above { json!(rule) } else { json!(null) };
+        assert_eq!(rule(&r), want("exec_into_privileged"), "{r}");
+        let r = fx.kube("kube.apply", &tenant(), arm(json!({})));
+        assert_eq!(rule(&r), want("kube:writable_contains_mount"), "{r}");
+        let r = fx.kube("kube.exec", &json!(ADMIN), exec.clone());
+        assert!(r.get("result").is_some(), "{r}");
     }
 }
 
@@ -1128,6 +1167,7 @@ fn a_workloads_images_are_pulled_and_loaded() {
 #[test]
 fn jobs_are_made_counted_and_removed() {
     let Some(fx) = Fx::new(true) else { return };
+    fx.put("deployments.json", r#"{"items":[]}"#);
     fx.put("deployment.json", &deployment(plain("arm")).to_string());
     let made = |name: &str, label: &str| {
         json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "arm",

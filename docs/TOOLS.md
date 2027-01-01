@@ -8842,7 +8842,8 @@ for the pods. Returns the diff's fields with `pruned`, `settled`, `workloads`
   a workload that runs with a root-equivalent item, a deleted NetworkPolicy
   (`kube:network_policy`), a claim that would go (`kube:claim_deletion`), a change to a
   ConfigMap or Secret that a pod reaching out of the namespace reads
-  (`kube:read_by_privileged`), and an object outside its namespaces. There is no
+  (`kube:read_by_privileged`), a change to a workload that can write above a host
+  path some pod mounts (`kube:writable_contains_mount`), and an object outside its namespaces. There is no
   grant allowance for these: the owner applies them once, and then they are
   what runs.
 - **Everyone** is refused a host path of the floor (`floor:host_path`), and one through a
@@ -8875,7 +8876,7 @@ shell, TTY or stdin. Returns `homelab_docker_exec`'s fields, scrubbed as
 helper stopped reading and the command may still run. An exit code of 1, 126
 or 127 can also be kubectl's own; `stderr` says. An admin is asked when the pod
 reaches the host or holds a service account token (`exec_privileged`); a tenant
-needs `exec_privileged` on a `kube.exec` rule for that namespace.
+(for whom a pod that can write above a host path some pod mounts counts too) needs `exec_privileged` on a `kube.exec` rule for that namespace.
 
 **`homelab_k3s_copy_in`** (`kube.copy_in`, mode `dynamic`, asks as exec does, with
 `exec_privileged` on its own rule): `pod`, and the rest as
