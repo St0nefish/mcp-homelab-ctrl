@@ -2046,7 +2046,7 @@ impl Target {
     ///
     /// | rule        | covers                                                        |
     /// |-------------|---------------------------------------------------------------|
-    /// | `node`      | every target on that node, every dataset included             |
+    /// | `node`      | every target on that node, every dataset included, but no k3s pod |
     /// | `project`   | the project, its containers, and paths inside its directory; with a `root`, only in that root, and also the root's paths under the project's directory name |
     /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
@@ -2057,6 +2057,9 @@ impl Target {
         match (self, target) {
             (Target::Global {}, OpTarget::Global) => true,
             (Target::Global {}, _) | (_, OpTarget::Global) => false,
+            // Not even a node rule: one written for a node's Docker projects
+            // must not come to cover its k3s too.
+            (_, OpTarget::Pod { .. }) => false,
             (Target::Node { node }, t) => t.node() == Some(node.as_str()),
             (
                 Target::Project {

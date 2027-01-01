@@ -105,7 +105,8 @@ pub async fn which_value(
         };
         return Ok(ex.which_path(service, &nodes).await?);
     }
-    let found = discovery::which(env.runner.as_ref(), env.inv, env.cfg, service, node).await?;
+    let found =
+        hlctrl_core::kube::which(env.runner.as_ref(), env.inv, env.cfg, service, node).await?;
     let detail = if detail.unwrap_or_else(|| detail_default(&found.matches)) {
         ex.which_detail(&found.matches).await
     } else {

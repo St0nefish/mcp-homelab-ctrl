@@ -54,6 +54,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/matches/*/container",
             "/matches/*/image",
             "/matches/*/compose_path",
+            "/kubernetes",
             "/skipped/*/error",
             "/notes",
             // `detail`: what the nodes report of each project, and the
@@ -130,6 +131,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/nodes/*/containers/*/name",
             "/nodes/*/containers/*/image",
             "/nodes/*/error",
+            "/nodes/*/kubernetes",
+            "/nodes/*/kubernetes_error",
         ],
     ),
     ("homelab_nodes", &[]),
@@ -207,6 +210,13 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/labels",
             "/health/log/*/output",
             "/state/error",
+            // A k3s pod's answer.
+            "/pod",
+            "/conditions",
+            "/containers",
+            "/volumes",
+            "/events",
+            "/events_error",
         ],
     ),
     (
@@ -278,6 +288,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/processes/by_memory/*/container",
             "/processes/by_gpu_memory/*/name",
             "/processes/by_gpu_memory/*/container",
+            "/kubernetes",
+            "/kubernetes_error",
             "/unavailable/*/reason",
         ],
     ),
@@ -997,6 +1009,26 @@ mod tests {
         }
     }
 
+    fn k3s_workload() -> hlctrl_core::kube::KubeWorkload {
+        hlctrl_core::kube::KubeWorkload {
+            namespace: s("arm"),
+            kind: s("Pod"),
+            name: s("arm-1"),
+            desired: None,
+            ready: None,
+            pods: vec![hlctrl_priv::proto::kube_ops::PodRow {
+                namespace: s("arm"),
+                name: s("arm-1"),
+                workload: None,
+                phase: s("Running"),
+                status: s("Running"),
+                ready: true,
+                created_at: s(""),
+                containers: vec![],
+            }],
+        }
+    }
+
     /// The names a node reports in `homelab_which`, `homelab_status`,
     /// `homelab_docker_usage`, `homelab_dataset_list` and
     /// `homelab_dataset_destroy_preflight` are marked.
@@ -1034,6 +1066,10 @@ mod tests {
                 error: s("timeout"),
             }],
             notes: vec![s("n3: whether it defines project web could not be read")],
+            kubernetes: vec![hlctrl_core::kube::KubeMatch {
+                node: s("n1"),
+                workload: k3s_workload(),
+            }],
         };
         // The detailed shapes: a project's detail and a path's.
         let detailed = json!({
@@ -1117,12 +1153,16 @@ mod tests {
                         ports: vec![],
                     }]),
                     error: None,
+                    kubernetes: Some(vec![k3s_workload()]),
+                    kubernetes_error: Some(s("truncated")),
                 },
                 NodeStatus {
                     node: s("n2"),
                     reachable: false,
                     containers: None,
                     error: Some(s("refused")),
+                    kubernetes: None,
+                    kubernetes_error: None,
                 },
             ],
         };
@@ -1178,6 +1218,11 @@ mod tests {
                     reason: s("exit 9"),
                 }],
                 ..Default::default()
+            };
+            let stats = hlctrl_core::kube::NodeStats {
+                system: stats,
+                kubernetes: Some(vec![]),
+                kubernetes_error: Some(s("no metrics")),
             };
             assert_paths_resolve("homelab_node_stats", &serde_json::to_value(stats).unwrap());
         }
@@ -1527,7 +1572,34 @@ mod tests {
             detail,
             env_masked: 0,
         };
-        assert_paths_resolve("homelab_inspect", &serde_json::to_value(r).unwrap());
+        // A k3s pod's shape, whose text is in other fields.
+        let pod = hlctrl_core::kube::KubeInspectResult {
+            service: s("arm/arm-1/arm"),
+            node: s("n1"),
+            engine: hlctrl_core::kube::Engine::Kubernetes,
+            detail: hlctrl_priv::proto::kube_ops::PodDetail {
+                pod: k3s_workload().pods.remove(0),
+                service_account: s("default"),
+                restart_policy: s("Always"),
+                host_network: false,
+                pod_ip: s("10.0.0.1"),
+                conditions: vec![],
+                containers: vec![],
+                volumes: vec![],
+                events: vec![],
+                events_error: Some(s("refused")),
+                redactions: 0,
+                scrub_incomplete: false,
+            },
+            env_masked: 0,
+        };
+        assert_paths_resolve_in(
+            "homelab_inspect",
+            &[
+                serde_json::to_value(r).unwrap(),
+                serde_json::to_value(pod).unwrap(),
+            ],
+        );
     }
 
     #[test]

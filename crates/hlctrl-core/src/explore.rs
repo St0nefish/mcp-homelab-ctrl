@@ -1198,6 +1198,7 @@ impl Explore<'_> {
                 matches: Vec::new(),
                 skipped,
                 notes: Vec::new(),
+                kubernetes: vec![],
             },
             detail: WhichDetail {
                 detail: true,

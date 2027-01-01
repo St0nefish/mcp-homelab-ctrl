@@ -58,7 +58,7 @@ use hlctrl_core::fs::report::{build_storage_report_scoped, narrow_to_pool};
 use hlctrl_core::fs::resolve::resolve_node_for_pool;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
-use hlctrl_core::logs::{LogsRequest, SourceArg, logs};
+use hlctrl_core::logs::{LogsRequest, SourceArg};
 use hlctrl_core::loki::{Level, Loki, LokiSection, LokiToken, Setup as LokiSetup, Stream};
 use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
@@ -137,6 +137,22 @@ impl From<LogSourceArg> for SourceArg {
             LogSourceArg::Auto => SourceArg::Auto,
             LogSourceArg::Docker => SourceArg::Docker,
             LogSourceArg::Loki => SourceArg::Loki,
+        }
+    }
+}
+
+/// `--engine` values: [`hlctrl_core::kube::Engine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EngineArg {
+    Docker,
+    Kubernetes,
+}
+
+impl From<EngineArg> for hlctrl_core::kube::Engine {
+    fn from(e: EngineArg) -> Self {
+        match e {
+            EngineArg::Docker => Self::Docker,
+            EngineArg::Kubernetes => Self::Kubernetes,
         }
     }
 }
@@ -252,6 +268,10 @@ enum Cmd {
         /// Log source: auto routes by the arguments given (see above).
         #[arg(long, value_enum, default_value = "auto")]
         source: LogSourceArg,
+        /// Which engine to read on a node that runs Docker and k3s, when both
+        /// have the name.
+        #[arg(long, value_enum)]
+        engine: Option<EngineArg>,
         /// Prefix each line with its RFC 3339 timestamp (Loki results only).
         #[arg(long)]
         timestamps: bool,
@@ -946,7 +966,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             match_name,
             all,
         } => {
-            let result = discovery::status(
+            let mut result = discovery::status(
                 &runner,
                 &inv,
                 &cfg,
@@ -955,6 +975,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 all,
             )
             .await?;
+            hlctrl_core::kube::add_status(
+                &runner,
+                &inv,
+                &cfg,
+                node.as_deref(),
+                match_name.as_deref(),
+                all,
+                &mut result,
+            )
+            .await;
             emit(out, &result);
         }
 
@@ -969,6 +999,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             level,
             stream,
             source,
+            engine,
             timestamps,
         } => {
             let loki = logs_loki(
@@ -983,7 +1014,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 },
                 |w| eprintln!("warning: {w}"),
             )?;
-            let result = logs(
+            let result = hlctrl_core::kube::logs(
                 &runner,
                 &inv,
                 &cfg,
@@ -1001,6 +1032,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     stream: stream.map(Stream::from),
                     source: source.into(),
                 },
+                engine.map(Into::into),
             )
             .await?;
             let text = render_logs(&result, timestamps, matches!(out, OutputFormat::Json))?;
@@ -2359,7 +2391,7 @@ fn render_logs(
     timestamps: bool,
     json: bool,
 ) -> Result<String, hlctrl_core::HlError> {
-    if timestamps && result.source == LogsSource::Docker {
+    if timestamps && result.source != LogsSource::Loki {
         return Err(hlctrl_core::HlError::InvalidInput {
             message: "--timestamps needs a Loki result; docker logs carry no timestamps here (use --source loki)"
                 .to_string(),
@@ -2395,6 +2427,36 @@ fn emit<T: Serialize>(out: OutputFormat, value: &T) {
             Err(e) => eprintln!("JSON serialization error: {e}"),
         },
         OutputFormat::Table => print_table(value),
+    }
+}
+
+/// One line per workload, then one per pod under it.
+fn write_kube_workloads(out: &mut String, node: &str, workloads: Option<&serde_json::Value>) {
+    use std::fmt::Write as _;
+    for w in workloads.and_then(|w| w.as_array()).into_iter().flatten() {
+        let name = format!("{}/{}", str_field(w, "namespace"), str_field(w, "name"));
+        let count = match (w["ready"].as_u64(), w["desired"].as_u64()) {
+            (Some(r), Some(d)) => format!("{r}/{d} ready"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "{node}  {name:<30} k3s {} {count}",
+            str_field(w, "kind")
+        );
+        for p in w["pods"].as_array().into_iter().flatten() {
+            let ready = if p["ready"] == true {
+                "ready"
+            } else {
+                "not ready"
+            };
+            let _ = writeln!(
+                out,
+                "{node}    {} {} ({ready})",
+                str_field(p, "name"),
+                str_field(p, "status")
+            );
+        }
     }
 }
 
@@ -3239,6 +3301,10 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                         let err = str_field(ns, "error");
                         let _ = writeln!(out, "{node}: UNREACHABLE — {err}");
                     }
+                    write_kube_workloads(&mut out, node, ns.get("kubernetes"));
+                    if let Some(e) = ns.get("kubernetes_error").and_then(|e| e.as_str()) {
+                        let _ = writeln!(out, "{node}: k3s: {e}");
+                    }
                 }
                 return out;
             }
@@ -3261,6 +3327,10 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                 out,
                 "  {node}/{service}  container={container}  {state}  {status}"
             );
+        }
+        for m in v["kubernetes"].as_array().into_iter().flatten() {
+            let one = serde_json::json!([m]);
+            write_kube_workloads(&mut out, str_field(m, "node"), Some(&one));
         }
         return out;
     }
@@ -3625,6 +3695,28 @@ mod tests {
 
     /// A compose baseline renders its state, project items and each
     /// service's items, elevated ones marked, with node text escaped.
+    /// k3s workloads show under `status` and `which`, with what failed.
+    #[test]
+    fn k3s_workloads_are_listed_beside_containers() {
+        let w = serde_json::json!({"node": "box4", "namespace": "media", "kind": "Deployment",
+            "name": "ripper", "desired": 1, "ready": 0,
+            "pods": [{"name": "ripper-5-x", "status": "CrashLoopBackOff", "ready": false}]});
+        let status = format_table_value(&serde_json::json!({"nodes": [{"node": "box4",
+            "reachable": true, "containers": [], "kubernetes": [w],
+            "kubernetes_error": "a\u{1b}b"}]}));
+        let which = format_table_value(&serde_json::json!({"query": "ripper", "matches": [],
+            "kubernetes": [w], "skipped": []}));
+        for text in [&status, &which] {
+            assert!(text.contains("media/ripper"), "{text}");
+            assert!(text.contains("0/1 ready"), "{text}");
+            assert!(
+                text.contains("ripper-5-x CrashLoopBackOff (not ready)"),
+                "{text}"
+            );
+        }
+        assert!(status.contains("k3s: a\\u{1b}b"), "{status}");
+    }
+
     #[test]
     fn a_compose_baseline_renders_per_service() {
         let v = serde_json::json!({
@@ -6333,6 +6425,7 @@ mod tests {
                 level,
                 stream,
                 source,
+                engine: _,
                 timestamps,
             } => {
                 assert_eq!(service.as_deref(), Some("web"));

@@ -114,7 +114,8 @@ pub enum SourceArg {
     /// Loki when the request needs it, `docker.logs` otherwise.
     #[default]
     Auto,
-    /// `docker.logs` only; a Loki-only value is refused.
+    /// The node only (`docker.logs`, or `kube.logs` for a k3s container); a
+    /// Loki-only value is refused.
     Docker,
     /// Loki only.
     Loki,
@@ -377,6 +378,15 @@ impl ContainerLogs {
     /// The node constraint for the resolution.
     pub fn node(&self) -> Option<&str> {
         self.node.as_deref()
+    }
+
+    /// The tail and `since` of a read from the node, `None` when the plan
+    /// reads Loki.
+    pub(crate) fn node_read(&self) -> Option<(u32, Option<&str>)> {
+        match &self.route {
+            ContainerRoute::Docker(q) => Some((q.tail.get(), q.since.as_ref().map(Since::as_str))),
+            ContainerRoute::Loki { .. } => None,
+        }
     }
 
     /// The source the plan reads.
@@ -1398,6 +1408,7 @@ nodes:
                     assert_eq!(out.lines, ["from loki"], "{name}");
                     assert_eq!(out.timestamps.len(), 1, "{name}");
                 }
+                LogsSource::Kubernetes => unreachable!("no k3s node here"),
             }
             assert_eq!(out.service.as_deref(), Some("traefik"), "{name}");
             let plan = LogsPlan::parse(&test_cfg(), &inv(INV_ONE_NODE), &req, true).expect(name);

@@ -47,6 +47,7 @@ fn which_result() {
         ],
         skipped: vec![],
         notes: vec![],
+        kubernetes: vec![],
     };
 
     insta::assert_json_snapshot!("which_result", resp);
@@ -60,6 +61,7 @@ fn which_result_skipped_round_trips_and_is_omitted_when_empty() {
         matches: vec![],
         skipped: vec![],
         notes: vec![],
+        kubernetes: vec![],
     };
     let json = serde_json::to_value(&r).unwrap();
     assert!(json.get("skipped").is_none(), "{json}");
@@ -107,12 +109,16 @@ fn status_result() {
                     },
                 ]),
                 error: None,
+                kubernetes: None,
+                kubernetes_error: None,
             },
             NodeStatus {
                 node: "offline-node".to_string(),
                 reachable: false,
                 containers: None,
                 error: Some("ssh: connect timeout".to_string()),
+                kubernetes: None,
+                kubernetes_error: None,
             },
         ],
     };
@@ -139,6 +145,7 @@ fn nodes_result() {
                 capabilities: Filesystem::Zfs.capabilities(),
                 roles: vec!["media".to_string(), "storage".to_string()],
                 enabled: true,
+                kubernetes: false,
             },
             NodeInfo {
                 name: "gateway".to_string(),
@@ -151,6 +158,7 @@ fn nodes_result() {
                 capabilities: Filesystem::Directory.capabilities(),
                 roles: vec!["firewall".to_string()],
                 enabled: true,
+                kubernetes: false,
             },
         ],
     };

@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use hlctrl_core::display_escape::escape_line;
+use hlctrl_core::kube::NodeStats;
 use hlctrl_core::priv_client::proto::system_ops::{
     BytesGauge, GpuStats, PercentGauge, ProcessRow, SystemStatsResult,
 };
@@ -15,13 +16,14 @@ use crate::human_bytes;
 
 /// Append the table for `v`, the command's JSON result.
 pub(crate) fn format(out: &mut String, v: &Value) {
-    let stats: SystemStatsResult = match serde_json::from_value(v.clone()) {
+    let all: NodeStats = match serde_json::from_value(v.clone()) {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(out, "render error: {}", escape_line(&e.to_string()));
             return;
         }
     };
+    let stats = &all.system;
     let node = v.get("node").and_then(Value::as_str).unwrap_or("-");
     let _ = writeln!(
         out,
@@ -30,11 +32,23 @@ pub(crate) fn format(out: &mut String, v: &Value) {
         stats.samples,
         stats.window_ms as f64 / 1000.0
     );
-    write_host(out, &stats);
+    write_host(out, stats);
     write_gpus(out, &stats.gpus);
     if let Some(p) = &stats.processes {
         write_processes(out, "by memory", &p.by_memory);
         write_processes(out, "by GPU memory", &p.by_gpu_memory);
+    }
+    if let Some(containers) = &all.kubernetes {
+        out.push_str("\nk3s containers\n");
+        for c in containers {
+            let name = format!("{}/{}/{}", c.namespace, c.pod, c.container);
+            let cpu = c.cpu_millicores.map_or("-".into(), |m| format!("{m}m"));
+            let memory = c.memory_bytes.map_or("-".into(), human_bytes);
+            let _ = writeln!(out, "  {cpu:>8} {memory:>10}  {}", escape_line(&name));
+        }
+    }
+    if let Some(e) = &all.kubernetes_error {
+        let _ = writeln!(out, "\nk3s: {}", escape_line(e));
     }
     if !stats.unavailable.is_empty() {
         out.push_str("\nunavailable:\n");

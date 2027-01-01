@@ -1487,11 +1487,16 @@ pub enum RuntimeCmd {
     /// containers picks the one whose service name equals it, otherwise the
     /// command fails as ambiguous.
     Inspect {
-        /// Service name.
+        /// Service name; of a k3s container, its workload, pod or
+        /// `<namespace>/<pod>/<container>` (the answer is then its pod).
         service: String,
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
+        /// Which engine to read on a node that runs Docker and k3s, when both
+        /// have the name.
+        #[arg(long, value_enum)]
+        engine: Option<crate::EngineArg>,
     },
 
     /// List the docker images on a node.
@@ -3543,6 +3548,9 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 crate::CLI_CALLER,
             )
             .await?;
+            let stats =
+                hlctrl_core::kube::with_stats(env.runner.as_ref(), env.inv, env.cfg, &node, stats)
+                    .await;
             Ok(with_node(&node, &stats))
         }
 
@@ -4048,18 +4056,20 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
                 .await?)
         }
 
-        RuntimeCmd::Inspect { service, node } => {
-            let result = hlctrl_core::inspect::inspect(
-                env.runner.as_ref(),
-                env.inv,
-                env.cfg,
-                crate::CLI_CALLER,
-                &service,
-                node.as_deref(),
-            )
-            .await?;
-            Ok(serde_json::to_value(result)?)
-        }
+        RuntimeCmd::Inspect {
+            service,
+            node,
+            engine,
+        } => Ok(hlctrl_core::kube::inspect(
+            env.runner.as_ref(),
+            env.inv,
+            env.cfg,
+            crate::CLI_CALLER,
+            &service,
+            node.as_deref(),
+            engine.map(Into::into),
+        )
+        .await?),
 
         RuntimeCmd::LockStatus {
             node,
