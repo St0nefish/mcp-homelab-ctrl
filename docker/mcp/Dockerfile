@@ -254,7 +254,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           crates/hlctrl-validate/src/lib.rs \
           crates/hlctrl-compose/src/lib.rs \
           crates/hlctrl-mcp/src/main.rs && \
-    cargo build --release -p hlctrl-mcp && \
+    apk add --no-cache mimalloc2-insecure && \
+    lib=/usr/lib/libmimalloc-insecure.so.2 && test -e "$lib" && \
+    echo "BENCH preload in rustc: $(LD_PRELOAD=$lib LD_TRACE_LOADED_OBJECTS=1 $(rustc --print sysroot)/bin/rustc 2>&1 | grep -c mimalloc)" && \
+    echo "BENCH preload maps: $(LD_PRELOAD=$lib cat /proc/self/maps | grep -c mimalloc)" && \
+    echo "BENCH nproc=$(nproc) cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)" && \
+    { time LD_PRELOAD=$lib cargo build --release -p hlctrl-mcp; } && \
+    { echo "BENCH cpu.stat"; grep -E "usage|user|system|throttled" /sys/fs/cgroup/cpu.stat || true; } && \
     cp target/release/hlctrl-mcp /usr/local/bin/hlctrl-mcp
 
 # --- Runtime: minimal Alpine image ---
