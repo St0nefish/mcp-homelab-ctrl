@@ -39,6 +39,16 @@
         doCheck = false; # CI runs the tests; some need tmpfs, docker or root
         meta.mainProgram = "hlctrl-priv";
       };
+
+      # The CLI and the server, for the VM test: they are not installed from here, so they are
+      # built to be done soon, not to run fast.
+      controller = hlctrl-priv.overrideAttrs (_: {
+        pname = "hlctrl-controller";
+        cargoBuildFlags = [ "-p" "hlctrl-cli" "-p" "hlctrl-mcp" ];
+        CARGO_PROFILE_RELEASE_OPT_LEVEL = "0";
+        CARGO_PROFILE_RELEASE_LTO = "off";
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "256";
+      });
     in
     {
       packages.${system} = {
@@ -202,6 +212,17 @@
               '';
             };
 
+            k3sCredentials = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Mint the helper's k3s credentials under /root/.config/hlctrl and renew them
+                every 30 minutes (hlctrl-k3s-kubeconfig.timer), from the service accounts of
+                packaging/k3s, which a cluster admin applies. For a node whose policy has a
+                `kubernetes` section.
+              '';
+            };
+
             registryAuthFile = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
@@ -340,6 +361,24 @@
             # policyPath: the same setting as the Ansible role's 20-policy-path.conf drop-in.
             systemd.units."hlctrl-priv@.service".text = serviceText;
 
+            systemd.services.hlctrl-k3s-kubeconfig = lib.mkIf cfg.k3sCredentials {
+              description = "Renew the node helper's k3s credentials";
+              after = [ "k3s.service" ];
+              wantedBy = [ "multi-user.target" ];
+              path = [ config.services.k3s.package pkgs.coreutils ];
+              unitConfig.StartLimitIntervalSec = 0;
+              serviceConfig = {
+                Type = "oneshot";
+                ExecStart = "${pkgs.runtimeShell} ${./packaging/k3s/renew-kubeconfig.sh} read deploy";
+                Restart = "on-failure";
+                RestartSec = 15;
+              };
+            };
+            systemd.timers.hlctrl-k3s-kubeconfig = lib.mkIf cfg.k3sCredentials {
+              wantedBy = [ "timers.target" ];
+              timerConfig = { OnBootSec = "2min"; OnUnitActiveSec = "30min"; };
+            };
+
             systemd.tmpfiles.rules = tmpfilesRules
               ++ lib.optionals (cfg.registryAuthFile != null) [
                 "d /root/.docker 0700 root root -"
@@ -355,6 +394,11 @@
           ${hlctrl-priv}/bin/hlctrl-priv check-policy ${./packaging/policy.example.yaml} --no-owner-check --no-host-check
           touch $out
         '';
+        # A node with a real k3s, read through ssh and the helper. Boots a VM: needs /dev/kvm.
+        k3s-node = import ./packaging/tests/k3s-node.nix {
+          inherit pkgs controller;
+          module = self.nixosModules.hlctrl-priv;
+        };
         # Eval only: the module's two policy modes and their exclusivity. Nothing is built.
         module-policy-modes =
           let

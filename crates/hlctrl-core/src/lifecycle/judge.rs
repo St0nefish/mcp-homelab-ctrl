@@ -16,6 +16,9 @@ pub struct ApprovalAsk {
     pub op: String,
     pub node: String,
     pub project: String,
+    /// It starts containers of the project that may not run now: what k3s
+    /// runs under that name would then run twice.
+    pub starts: bool,
     /// Every step's action, in order.
     pub steps: Vec<String>,
     /// Destroys or renames data: the tool is an `always` tool.

@@ -1,0 +1,11 @@
+# The application of k3s-node.nix.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: media
+resources:
+  - app.yaml
+secretGenerator:
+  - name: known
+    envs: [secrets/known.env]
+  - name: unknown
+    literals: [UNKNOWN=only-in-the-cluster]

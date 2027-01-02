@@ -379,45 +379,53 @@ pub async fn check_project_with(
     }
 
     // --- Step 4 (optional): registry phase ---
-    if let Some(registry) = registry
-        && !checks.is_empty()
-    {
-        // Unique image refs, digest-pinned ones skipped.
-        let unique: Vec<(String, LocalImage)> = {
-            let mut seen = std::collections::HashSet::new();
-            images
-                .iter()
-                .filter(|(img, _)| !is_digest_pinned(img))
-                .filter(|(img, _)| seen.insert(img.clone()))
-                .cloned()
-                .collect()
-        };
-
-        let registry_results = fetch_registry_digests_for(registry, &unique).await;
-
-        for (check, (image_ref, _)) in checks.iter_mut().zip(images.iter()) {
-            match registry_results.get(image_ref) {
-                Some(Ok(answer)) => {
-                    // An empty id says nothing about the local image.
-                    check.update_available =
-                        (!check.local_digest.is_empty()).then_some(answer.update_available);
-                    check.registry_digest = Some(answer.digest.clone());
-                    check.registry = RegistryCheck::Checked;
-                }
-                Some(Err(e)) => {
-                    // The registry could not tell: never "up to date".
-                    check.registry = RegistryCheck::CheckFailed {
-                        kind: e.kind(),
-                        message: error_chain(e),
-                    };
-                }
-                // Not asked: only a digest-pinned reference is skipped.
-                None => check.registry = RegistryCheck::Pinned,
-            }
-        }
+    if let Some(registry) = registry {
+        ask_registry(registry, &mut checks, &images).await;
     }
 
     Ok(ProjectCheck { checks, errors })
+}
+
+/// Ask the registry whether each check's image (the reference and the local
+/// image beside it in `images`) has an update.
+pub(crate) async fn ask_registry(
+    registry: &RegistryClient,
+    checks: &mut [ContainerCheck],
+    images: &[(String, LocalImage)],
+) {
+    // Unique image refs, digest-pinned ones skipped.
+    let unique: Vec<(String, LocalImage)> = {
+        let mut seen = std::collections::HashSet::new();
+        images
+            .iter()
+            .filter(|(img, _)| !is_digest_pinned(img))
+            .filter(|(img, _)| seen.insert(img.clone()))
+            .cloned()
+            .collect()
+    };
+
+    let registry_results = fetch_registry_digests_for(registry, &unique).await;
+
+    for (check, (image_ref, _)) in checks.iter_mut().zip(images.iter()) {
+        match registry_results.get(image_ref) {
+            Some(Ok(answer)) => {
+                // An empty id says nothing about the local image.
+                check.update_available =
+                    (!check.local_digest.is_empty()).then_some(answer.update_available);
+                check.registry_digest = Some(answer.digest.clone());
+                check.registry = RegistryCheck::Checked;
+            }
+            Some(Err(e)) => {
+                // The registry could not tell: never "up to date".
+                check.registry = RegistryCheck::CheckFailed {
+                    kind: e.kind(),
+                    message: error_chain(e),
+                };
+            }
+            // Not asked: only a digest-pinned reference is skipped.
+            None => check.registry = RegistryCheck::Pinned,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,21 +515,7 @@ pub fn check_errors(
 ) -> Vec<serde_json::Value> {
     use serde_json::json;
     match result {
-        Ok(project) => project
-            .errors
-            .iter()
-            .map(|e| {
-                json!({
-                    "node": e.node,
-                    "project": e.project,
-                    "key": e.key,
-                    "service": e.service,
-                    "container": e.container,
-                    "step": e.step,
-                    "error": hlctrl_core::error::envelope(&e.source),
-                })
-            })
-            .collect(),
+        Ok(project) => project.errors.iter().map(container_error).collect(),
         Err(e) => vec![json!({
             "node": target.node,
             "project": target.project,
@@ -529,6 +523,19 @@ pub fn check_errors(
             "error": hlctrl_core::error::envelope(e),
         })],
     }
+}
+
+/// One container's entry of [`check_errors`].
+pub fn container_error(e: &ContainerCheckError) -> serde_json::Value {
+    serde_json::json!({
+        "node": e.node,
+        "project": e.project,
+        "key": e.key,
+        "service": e.service,
+        "container": e.container,
+        "step": e.step,
+        "error": hlctrl_core::error::envelope(&e.source),
+    })
 }
 
 /// The `(checks, errors)` arrays of a check report, one result per target in

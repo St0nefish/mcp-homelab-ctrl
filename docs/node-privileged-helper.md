@@ -937,6 +937,9 @@ snapshots:                       # optional
 sanoid:                          # optional; absent, every sanoid.* op is denied (§11.12)
   config: /etc/sanoid/sanoid.conf   # absolute, normalized, a file named sanoid.conf; its directory also holds sanoid.defaults.conf
 
+kubernetes:                      # optional; absent, every kube.* op is unavailable (§11.15)
+  manifests: /srv/k3s/manifests  # absolute, normalized: one kustomize directory per application
+
 btrfs:                           # optional; absent, no btrfs subvolume is created or deleted (§11.7)
   subvolumes:                    # allow patterns beneath a root; each covers its subtree
     - /srv/volumes
@@ -973,6 +976,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | `btrfs.subvolumes` entry | A `PathPattern` allow entry that lies beneath a policy root (`PolicyError::BtrfsOutsideRoots` otherwise, `PolicyError::BtrfsPattern` for a bad pattern). An entry covers its path and everything below it. Evaluated in addition to `allow_paths`/`block_paths`, never instead |
 | `sanoid` | Optional (`SanoidSection`, `crates/hlctrl-priv/src/policy/schema.rs`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `sanoid.*` ops: absent, each is `denied` (rule `sanoid_not_configured`). On NixOS, where sanoid.conf is generated from the system configuration, the ops are `unavailable` (`data.reason = "nixos"`) whatever the policy says |
 | `sanoid.config` | An absolute, normalized path (no `.`, `..`, empty or trailing component, at most 4096 bytes) to a file named exactly `sanoid.conf` (sanoid reads `<configdir>/sanoid.conf`), in a directory other than `/`; the load fails otherwise (`PolicyError::Sanoid`). The directory is opened at each call from `/` with no symlink in any component and must be owned by the helper's user and not group- or other-writable (`denied`, `sanoid_dir_untrusted`). It must also hold `sanoid.defaults.conf` (a regular file owned by the helper's user, not group- or other-writable, read through a symlink if it is one) for a mutation |
+| `kubernetes` | Optional (`KubernetesSection`); unknown members are refused. It is not part of `meta.policy_get`. It is the node's opt-in to the `kube.*` ops: absent, each is `unavailable`. A helper that predates the section refuses a policy that has it, so update the helper first |
+| `kubernetes.manifests` | An absolute, normalized path other than `/`; the load fails otherwise (`PolicyError::Kubernetes`). The directory that holds one kustomize directory per application. Its `secrets/` directories feed the scrub (§8.2); nothing is written there |
 
 ### 5.3 Defaults
 
@@ -1211,6 +1216,7 @@ Gaps the method ban cannot see are closed separately:
 | `docker` | `/usr/bin/docker` | `/run/current-system/sw/bin/docker` |
 | `sanoid` | `/usr/sbin/sanoid`, `/usr/bin/sanoid`, `/usr/local/sbin/sanoid` | `/run/current-system/sw/bin/sanoid` |
 | `nvidia-smi` | `/usr/bin/nvidia-smi` | `/run/current-system/sw/bin/nvidia-smi` |
+| `k3s` | `/usr/local/bin/k3s`, `/usr/bin/k3s` | `/run/current-system/sw/bin/k3s` |
 
 - **Platform.** `nixos` when `/etc/NIXOS` exists, otherwise `debian`.
 
@@ -1239,7 +1245,8 @@ Gaps the method ban cannot see are closed separately:
     `unavailable` with `data.feature` (`zfs` for `zfs` and `zpool`, `btrfs`, `docker`) and
     `data.program`. `meta.hello` reports `zfs` when both `zfs` and `zpool` resolved,
     `btrfs` and `docker` likewise; `nfsd_unlock` is not a program. `nvidia-smi` is no
-    `meta.hello` feature: without it `system.stats` answers with no NVIDIA figures.
+    `meta.hello` feature: without it `system.stats` answers with no NVIDIA figures. Nor is
+    `k3s`: without it the `kube.*` ops are `unavailable` (`feature` `kubernetes`).
 
 - **Child environment.** Cleared, then exactly: `PATH` (on `debian`,
   `/usr/sbin:/usr/bin:/sbin:/bin`; on `nixos`, `/run/current-system/sw/bin`),
@@ -1487,7 +1494,7 @@ cannot be added without deciding each. The rule ids are those of `floor::FloorRu
 
 | Rule id | Match | Effect | Binds |
 |---|---|---|---|
-| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete`, `file.remove`, `file.attrs` and `dir.create`; `secret.copy` also reads a source here, whose value never leaves the helper. `file.write` refuses, because secret content always goes through `secret.*` | Both roles, every op |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary; and a `secrets` directory at any depth in the directory of `kubernetes.manifests` | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete`, `file.remove`, `file.attrs` and `dir.create`; `secret.copy` also reads a source here, whose value never leaves the helper. `file.write` refuses, because secret content always goes through `secret.*` | Both roles, every op |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `ppk`, `jks`, `keystore`, `p12` or `pfx`; name prefix `id_` unless the extension is `pub` (`id_ed25519.pub` is public); all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SSH_IDENTITY_PREFIX`; the controller calls the same `is_secret_file_name`) | Write-only: `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash. `file.remove` accepts `expect.any` only | Both roles, every op |
 | `secret_content` | A regular file holding a PEM or RFC 4716 private-key block (a `PRIVATE KEY` label at any offset, so a chain with a key appended is caught) or a PuTTY key header, whatever it is called (`floor::holds_private_key`). Certificates and public keys are not secret. Judged on the bytes (at most 1 MiB, `SNIFF_MAX_BYTES`), so `dir.list` shows such a file's full metadata | `file.read` and `file.rename` refuse; `file.write` over it, and `file.remove` with `expect.sha256`, are `denied` (a comparison would be a content oracle). A file an `fs.redact` rule covers is exempt from the read refusal: the controller masks it | Both roles |
 | `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Refuse. It is no bind rule: the bind check judges a snapshot source like any other path (§10.3) | **Writes:** both roles (a `mkdir` or `rmdir` there creates or destroys a snapshot). **Reads:** a tenant; an admin reads, and a secret inside a snapshot stays floored for the admin, because the path is also judged as each live path it may be a copy of |
@@ -1702,7 +1709,11 @@ No op returns a secret value, for either role. One set per op, built in
   add only what the project's containers hold of those files (`Secrets::compose_delivered`),
   since a tenant writes its own compose files and naming a file must not test a guess against
   it.
-- **Applied to:** the `docker.logs`, `docker.exec`, `compose.run`, `compose.build` and
+  A `kube.*` op's set is the node-wide set plus the `secrets/` trees of the policy's
+  `kubernetes.manifests` directory and of each directory in it, built leniently
+  (`Secrets::manifests`); a value that exists only as a Kubernetes Secret is not in it (§11.15).
+- **Applied to:** the `kube.logs` stream and `kube.pod`'s env values, condition and event
+  messages; the `docker.logs`, `docker.exec`, `compose.run`, `compose.build` and
   `compose.oneshot` streams (`exec::RunOptions::scrub`, after compose's stderr
   redaction); `secret.scrub`'s lines; `compose.config`'s `error`, host paths, refusals and
   items; the message and data of every error the compose ops return, identifier keys (`rule`,
@@ -2676,11 +2687,12 @@ when **any** of these holds in `docker inspect`:
 - a writable bind mount (`Mounts[].RW` true, or absent; `Mounts[].Type` anything but
   `volume`, or absent) whose `Source`, as written, is at,
   beneath or above one of `/etc`, `/root`, `/var/run`, `/run`, `/proc`, `/sys`, `/dev`,
-  `/boot`, `/usr` and `/var/lib/docker` (`/etc/cron.d`, `/root/.ssh`, `/`, `/var/lib`), has a
+  `/boot`, `/usr`, `/var/lib/docker`, `/var/lib/rancher` and `/var/lib/kubelet` (`/etc/cron.d`, `/root/.ssh`, `/`, `/var/lib`), has a
   `.ssh` component, or is `/home` or a home directory directly beneath it
   (`privilege::covers_host_dir`, `PRIVILEGED_HOST_DIRS`);
-- any `Mounts[].Source` reaches the daemon's socket: it is `/var/run/docker.sock` or
-  `/run/docker.sock`, or a directory holding one (`/var/run`, `/run`, `/var`, `/`), as
+- any `Mounts[].Source` reaches the daemon's socket or containerd's (the system's, or k3s's
+  own): it is `/var/run/docker.sock`, `/run/docker.sock`, `containerd/containerd.sock` or
+  `k3s/containerd/containerd.sock` beneath either directory, or a directory holding one (`/var/run`, `/run`, `/var`, `/`), as
   written (`privilege::covers_socket`) or after following root-owned links on the host
   (`docker::exposes_docker_socket`, the §10.3 walk; `/srv/dockerrun → /run` counts).
   `DOCKER_HOST` is never set for the helper's children (§6.5), so the default socket is the
@@ -2897,7 +2909,7 @@ everything root-equivalent or reaching the host, and no more.
   followed to one of those;
 - a device (`devices`: a host node or a CDI name) and a `device_cgroup_rules` entry;
 - a bind, in any mode, of the docker socket, of `/`, `/etc`, `/root`, `/boot`, `/usr`,
-  `/var/lib/docker`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the
+  `/var/lib/docker`, `/var/lib/rancher`, `/var/lib/kubelet`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the
   policy roots but a read-only one at or beneath `BENIGN_READ_ONLY` (`/etc/localtime`,
   `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`, `/etc/ca-certificates`,
   `/etc/pki/ca-trust`, `/etc/hostname`, `/etc/machine-id`; a writable one is elevated); a
@@ -3780,6 +3792,121 @@ Live use of the node's CPU, memory and GPUs. The helper reads fixed paths under 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `system.stats` | `window_seconds: 1..=30`; `top: 0..=50`; `role` | `{window_ms, samples, cpu, memory, gpus, processes?: {by_memory, by_gpu_memory}, processes_withheld, unavailable: [{what, reason}]}` (`proto::system_ops`; fields under `homelab_node_stats` in `docs/TOOLS.md`) | - | - | `homelab_node_stats` and `hlctrl node-stats` | native reads of `/proc` and `/sys`; on a node with an NVIDIA GPU `$NVIDIA_SMI --query-gpu=pci.bus_id,name,memory.total,memory.used,utilization.gpu,utilization.memory,power.draw,temperature.gpu,clocks.sm,clocks.mem --format=csv,noheader,nounits` and, for an admin's process list, `$NVIDIA_SMI --query-compute-apps=gpu_bus_id,pid,used_gpu_memory --format=csv,noheader,nounits`; for the process list's container names `$DOCKER ps --no-trunc --format <PS_FORMAT>` | Read. The process list is the admin's: a tenant's answer has `processes: null` and `processes_withheld: true`, and no process is looked at. Command lines are never read. `/proc` and sysfs are sampled every 250 ms and `nvidia-smi` about once a second, each run limited to 10 s. Only an unreadable or unparsable `/proc/stat` or `/proc/meminfo` fails the call; any other source that cannot be read gives `null` figures and a row in `unavailable` |
+
+### 11.15 `kube.*`
+
+The k3s that runs on the node, beside Docker or alone. Every op carries a `role` of its own
+type (`KubeRole`): `admin`, or `tenant` with its `namespaces` and `exec_privileged`. What a
+tenant names outside them is `denied` (`tenant_scope`) and what a listing holds of others is
+left out. The ops need the policy's `kubernetes` section (absent: `unavailable`, `feature`
+`kubernetes`) and a credential below.
+
+The reads take no lock and change nothing:
+
+| op | params | result | ctrl caller | API paths |
+|---|---|---|---|---|
+| `kube.list` | `role` | `{workloads: [{namespace, kind, name, desired, ready, host_paths?}], pods: [{namespace, name, workload?, phase, status, ready, created_at, containers, host_paths?}], truncated?}` | `hlctrl_core::kube`, for `homelab_which`, `homelab_status` and the target of the two below | the pods, Deployments, StatefulSets and DaemonSets of every namespace, one page each |
+| `kube.pod` | `namespace`; `pod`; `role` | `{pod, service_account, restart_policy, host_network, pod_ip, conditions, containers, volumes, events, events_error?, redactions?, scrub_incomplete?}` | `homelab_inspect` and `hlctrl inspect` | the pod, and its events |
+| `kube.logs` | `namespace`; `pod`; `container`; `tail`; `since_seconds?`; `previous?`; `role` | as `docker.logs`, streamed | `homelab_logs` and `hlctrl logs` | the pod, then its log |
+| `kube.stats` | `role` | `{containers: [{namespace, pod, container, cpu_millicores?, memory_bytes?}]}` | `homelab_node_stats` and `hlctrl node-stats` | the pod metrics |
+
+The rest act with the deploy credential:
+
+| op | params | result | what it does |
+|---|---|---|---|
+| `kube.diff` | `role`; `app`; `prune?` | `KubePlan` | Renders the application, judges it, and asks the API for a dry run of the apply. Changes nothing. |
+| `kube.apply` | as `kube.diff`, and `expected_digest?` | `{plan, pruned?}` | The same again; `conflict` (`changed`) when the digest is another; then the server-side apply, and the deletion of orphans with `prune`. |
+| `kube.remove` | `role`; `app`; `dry_run?`; `expected_digest?` | `{digest, namespaces, objects, claims?, kept?, unmanaged?}` | Deletes the rendered and the recorded objects, never a PersistentVolumeClaim; `claims` go with a StatefulSet that says so. |
+| `kube.scale` | `role`; `namespace`; `kind`; `name`; `uid`; `action`; `delete_claims?` | `{changed, replicas?}` | Reads the workload and puts it back with the restart annotation or other replicas, at the `resourceVersion` it read. `conflict` (`deletes_claims`, `claims`) when claims would go and `delete_claims` is not set. |
+| `kube.exec` | `role`; `namespace`; `pod`; `uid`; `container`; `argv`; `stdin?`; `timeout_secs?`; `max_output_bytes?` | as `docker.exec`, streamed | `kubectl exec` with a static argv and the command after `--`. |
+| `kube.create` | `role`; `app`; `namespace`; `manifests` | `{dir, kustomization}` | A new directory beneath `kubernetes.manifests` with the text given as `app.yaml` and a kustomization the helper writes. `conflict` (`exists`), or for a tenant `denied` (`tenant_scope`), when it is there. |
+| `kube.copy_in` | `role`; `namespace`; `pod`; `uid`; `container`; `file` (`path`, `size`, `sha256`, `mode?`, `uid?`, `gid?`, `overwrite?`), streamed | as `docker.copy_in` | `tar` in the container, through `kubectl exec` with a static argv: a probe of the path, the one-entry archive, the read-back. `conflict` (`no_tar`) without one. |
+| `kube.image` | `image` | as `docker.image_inspect` | `crictl inspecti`: what the tag names in k3s's store. |
+| `kube.pull` | `role`; `namespace`; `kind`; `name`; `uid` | `{images: [{image, before?, id, changed}]}` | `crictl pull` of each image of the live workload's template. |
+| `kube.image_load` | as `kube.pull`, and `project`; `project_role` | as `kube.pull`, and `left?` | For each such image that docker labels as built by `project`: `docker image save` to one file in the record directory, `ctr images import`, and the file deleted. The tags are judged under the lock, and docker must have the same image under the tag after the save (else `conflict`, `changed`). A tenant is `denied` a tag outside `localhost/<project>/` (`kube:image_name`), one that a pod, workload or CronJob outside its namespaces names (`kube:image_shared`), and without `exec_privileged` one that runs where a command would reach out (`kube:image_privileged`). |
+| `kube.job_start`, `kube.job_list`, `kube.job_remove` | the workload and `argv`; none; the job | `KubeJob`, or a list | A Job labelled `hlctrl.io/job` whose pod is the workload's template, narrowed to one container. At most `KUBE_JOBS_MAX` in a namespace; only such a job is listed or removed. |
+| `kube.secret_list` | `role`; `app` | `{dir, namespace?, entries}` | What the application's `secrets/` holds, as `secret.list` says it. |
+| `kube.secret_set` | `role`; `to` (`app`, `name`, `key?`); `value` (streamed) | as `secret.generate` | Writes a secret, whole or one env key. |
+| `kube.secret_generate` | `role`; `to`; `bytes?`; `alphabet?`; `replace?` | as `secret.generate` | The same, with a value drawn on the node. |
+| `kube.secret_copy` | `role`; `from` (`app` or `project`, each a slot); `to`; `replace?` | as `secret.copy` | The same, with the value of another secret. `project` is the admin's alone. |
+| `kube.secret_delete` | `role`; `app`; `name`; `key?` | as `secret.delete` | Removes a secret, or one env key. |
+
+The last five need no credential and ask the API nothing. An application is a tenant's when its
+kustomization names one of the tenant's namespaces as its `namespace` and its record holds
+nothing outside them. An env file is read and written in kustomize's form (`EnvForm::Literal`),
+and they hold the k3s lock.
+
+- **Render.** `kube::render` copies the application's directory, without following a link, to a
+  private directory and runs `kubectl kustomize` there, in a network namespace with no
+  interface: a remote or outside resource, a directory whose path kustomize could take for a
+  repository, a plugin, a helm chart and every kustomization field the helper does not
+  know are refused before it runs. What is wrong with an application is told to a tenant only
+  when its kustomization names one of the tenant's namespaces as its `namespace`, or what was
+  applied of it lies in them; else it is `tenant_scope`.
+- **Kinds.** `kube::kinds::MANAGED`. Any other object is reported as `unmanaged` and never
+  applied: a namespace, role or binding would let the helper widen its own reach.
+- **Judging** (`kube::judge`). Each pod spec gives items, in the baseline's vocabulary: host
+  paths, capabilities, devices, privileged, host namespaces, a service account (the
+  namespace's own too, when a role binding gives it rights), and any field the helper does not
+  know. So do a claim, or a StatefulSet's claim template, that picks its volume or class, each
+  port of a Service that is exposed, and a claim retention policy of `Delete`. An item that the live object has is not new. New ones are reported
+  to an admin, and refused to a tenant with the item's rule (`kube:...`). A tenant may also not
+  change the pods of a workload that runs with a root-equivalent item, nor a ConfigMap or
+  Secret such a pod reads (`kube:read_by_privileged`), nor delete a NetworkPolicy or lose a
+  claim (`kube:claim_deletion`). `HOST_PATH_FLOOR` (rule `floor:host_path`) binds every caller,
+  and so does `floor:host_path_link`: a host path through a symlink that others than root can
+  change is refused on apply, restart, start and job start.
+  The kubelet looks a host path up again whenever it starts a container, one of a pod that is
+  there already included, and nothing judges it then. So whoever has a command in a pod with a
+  writable host path above one that any pod mounts could put a link there and choose what is
+  mounted. Such a pod reaches out: a tenant without `exec_privileged` has no exec, copy-in or
+  job in it, and no tenant may change what it runs (`kube:writable_contains_mount`, compose's
+  rule). The host path of a PersistentVolume is not looked at, and the software of a pod the
+  admin made so is trusted with it: mount sibling directories.
+  `packaging/k3s/hlctrl-host-paths.yaml` makes the cluster refuse the same list from anyone,
+  and a test holds the two equal.
+- **Record.** `/var/lib/hlctrl-priv/kube/<app>.json` names what the applies of an application
+  made, written before each apply. It is how an orphan is known; an object another
+  application's record claims is not this one's to delete, nor is one whose `managedFields`
+  do not name the helper's apply. A deletion names the uid that was looked at.
+- **Digest.** Of the rendered objects, what runs in their place (without its status), the new
+  items and what would be deleted, keyed with a key of the node's own in the record directory,
+  so that it is no oracle for a Secret.
+- **Lock.** Diff, apply and remove hold one node-wide k3s lock: an application is no dataset, and two
+  can share a namespace. Scale relies on the API's `resourceVersion`.
+- **Exec.** The pod's uid is checked and then the pod named, since kubectl takes no uid: a pod
+  replaced between the two by one of the same name is the one reached. Stopping the client
+  does not stop the command in the container.
+- **Argv of a read.** `$K3S kubectl --kubeconfig /proc/self/fd/N --request-timeout=0 get --raw <path>`
+  and nothing else. `get --raw` sends one GET: no discovery, no cache, no verb a request could
+  choose. `<path>` is a `kube::ApiPath`, whose only free parts are the namespace, pod and
+  container (validated newtypes none of whose characters means anything in a URL), two
+  numbers and `previous`.
+- **Credential.** `/root/.config/hlctrl/k3s-read.kubeconfig`, compiled in: owned by root, no
+  group or other permission; a symlink to such a file is accepted. It is the kubeconfig of the
+  service account `hlctrl-read` (`packaging/k3s/hlctrl-read.yaml`), whose role may `get` and
+  `list` pods, pod logs, events, workloads, jobs, role bindings and pod metrics. It may read **no Secret and no
+  ConfigMap** and may change nothing. Its token lasts two hours and is renewed by
+  `hlctrl-k3s-kubeconfig.timer`, which replaces the file. Without it the ops are `unavailable`; the helper never
+  falls back to k3s's own cluster-admin kubeconfig. `/root/.config/hlctrl/k3s-deploy.kubeconfig`
+  is the same for the account `hlctrl-deploy` (`packaging/k3s/hlctrl-deploy.yaml`), whose role
+  counts only in the namespaces where `packaging/k3s/allow-namespace.sh` bound it. It may not
+  `get` a Secret, but the API answers a write with the whole object, so whoever holds the
+  credential can see the Secrets of those namespaces. The helper uses that, as a dry run that
+  writes nothing, to compare a Secret with its manifest, and returns no value. Each file is one of the helper's own: no op
+  reads, writes or lists it for any role (`ops::integrity`).
+- **Errors.** The API's `NotFound` is `not_found`; its refusal (`Forbidden`, an expired or
+  revoked token) and an API that does not answer are `unavailable`, carrying what kubectl
+  printed (`kube::api_error`).
+- **Scrub.** §8.2. Because the credential cannot read a Secret, a value that is only in the
+  cluster (made by hand, or by a controller) is unknown to the helper and is not scrubbed from
+  a log. The result says `scrub_incomplete` when the pod takes a value (environment, `secret` or
+  `projected` volume) from a Secret that no scanned file produces: one is accounted for only when a
+  kustomization in the manifests directory, or in a directory in it, generates it from its own
+  `secrets/` and nothing else (`kube::generated`). A file changed since the last apply is
+  scrubbed by its new value. An env value that a manifest takes from a Secret or ConfigMap is reported as the
+  reference (`env_refs`), never as a value. A literal env value whose name a file under a
+  `secrets/` tree assigns is withheld.
 
 ## 12. Controller integration
 

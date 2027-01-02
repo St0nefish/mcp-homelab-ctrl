@@ -1,0 +1,52 @@
+# The credential the node helper reads k3s with (its kube.* ops): a service account that
+# may get and list what homelab_which, _status, _logs, _inspect and _node_stats show, and
+# nothing else, and the role bindings, which tell whether a pod's account has rights in the
+# cluster. It changes nothing, and reads no Secret and no ConfigMap.
+#
+# Apply it once per k3s node. hlctrl-k3s-kubeconfig.timer then mints the account a token that
+# lasts two hours and renews it: packaging/README.md, "k3s nodes".
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: hlctrl
+  - apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: hlctrl-read
+      namespace: hlctrl
+    automountServiceAccountToken: false
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: hlctrl-read
+    rules:
+      - apiGroups: [""]
+        resources: [pods, pods/log, events]
+        verbs: [get, list]
+      - apiGroups: [apps]
+        resources: [deployments, statefulsets, daemonsets]
+        verbs: [get, list]
+      - apiGroups: [batch]
+        resources: [jobs, cronjobs]
+        verbs: [get, list]
+      - apiGroups: [rbac.authorization.k8s.io]
+        resources: [rolebindings, clusterrolebindings]
+        verbs: [get, list]
+      - apiGroups: [metrics.k8s.io]
+        resources: [pods]
+        verbs: [get, list]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: hlctrl-read
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: hlctrl-read
+    subjects:
+      - kind: ServiceAccount
+        name: hlctrl-read
+        namespace: hlctrl

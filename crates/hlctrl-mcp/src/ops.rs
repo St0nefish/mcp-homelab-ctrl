@@ -28,6 +28,7 @@
 //! | `dataset`   | a ZFS dataset on a node, as the node's helper listed it    |
 //! | `mountpoint`| a path a dataset create would mount the new dataset at     |
 //! | `node`      | an inventory node                                          |
+//! | `namespace` | a namespace of a node's k3s                                |
 //! | `global`    | nothing node-side (changelog, infra issues, own report)    |
 //!
 //! A list tool (`homelab_which`, `homelab_status`, `homelab_nodes`,
@@ -54,7 +55,8 @@
 //! every container of a node; `homelab_compose_run` and `homelab_job_start`,
 //! whose ops run an arbitrary command in a new container of a compose
 //! service, only on a project or a root rule, and so `homelab_job_status` and
-//! `homelab_job_remove`, which read and remove what those left behind.
+//! `homelab_job_remove`, which read and remove what those left behind; and the
+//! `homelab_k3s_*` tools, which only a namespace rule names.
 //!
 //! A tool whose [`ToolOps::node_rule`] is false is also
 //! `homelab_secret_copy`, which moves a secret from one project into another:
@@ -97,6 +99,7 @@ pub enum TargetKind {
     Dataset,
     Mountpoint,
     Node,
+    Namespace,
     Global,
 }
 
@@ -185,6 +188,10 @@ const fn entry(
         operator_ops: &[],
         fs_need: None,
     }
+}
+
+const fn k3s(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
+    no_node_rule(entry(tool, ops, TargetKind::Namespace, true))
 }
 
 const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
@@ -313,7 +320,15 @@ impl ToolOps {
     /// Every kind a call of this tool may resolve to: its own, then
     /// [`Self::also`].
     pub fn kinds(&self) -> impl Iterator<Item = TargetKind> {
-        std::iter::once(self.target).chain(self.also)
+        let own = std::iter::once(self.target).chain(self.also);
+        // A kind only one op of the tool takes (`logs.read`: a namespace).
+        let mut narrowed: Vec<TargetKind> = Vec::new();
+        for k in self.op_kinds.iter().flat_map(|(_, kinds)| *kinds) {
+            if *k != self.target && Some(*k) != self.also && !narrowed.contains(k) {
+                narrowed.push(*k);
+            }
+        }
+        own.chain(narrowed)
     }
 
     /// The ops a grant may list: [`Self::ops`] without
@@ -335,12 +350,16 @@ impl ToolOps {
     }
 }
 
-use TargetKind::{Container, Dataset, Global, Mountpoint, Node, Path, Project};
+use TargetKind::{Container, Dataset, Global, Mountpoint, Namespace, Node, Path, Project};
 
 /// Every registered tool, exactly once.
 pub const TOOL_OPS: &[ToolOps] = &[
     // Discovery and inventory reads.
-    entry("homelab_which", &["service.which"], Container, true),
+    // What these list, or name, may run in Docker or in k3s.
+    also(
+        entry("homelab_which", &["service.which"], Container, true),
+        Namespace,
+    ),
     // The full definition of a project, a service, a network or a volume
     // (`describe.read`: a project, or a node for a network or volume named
     // without one) or of a dataset (`describe.dataset`, operator only).
@@ -356,9 +375,15 @@ pub const TOOL_OPS: &[ToolOps] = &[
         ),
         &["describe.dataset"],
     ),
-    entry("homelab_status", &["service.status"], Container, true),
+    also(
+        entry("homelab_status", &["service.status"], Container, true),
+        Namespace,
+    ),
     entry("homelab_nodes", &["node.list"], Node, true),
-    entry("homelab_check", &["compose.check"], Project, true),
+    also(
+        entry("homelab_check", &["compose.check"], Project, true),
+        Namespace,
+    ),
     // A service's container logs (docker.logs or Loki), or (`node` and an
     // optional `unit`, no `service`) a node's host journal from Loki.
     per_op(
@@ -371,9 +396,15 @@ pub const TOOL_OPS: &[ToolOps] = &[
             ),
             Node,
         ),
-        &[("logs.read", &[Container]), ("logs.host_read", &[Node])],
+        &[
+            ("logs.read", &[Container, Namespace]),
+            ("logs.host_read", &[Node]),
+        ],
     ),
-    entry("homelab_inspect", &["container.inspect"], Container, true),
+    also(
+        entry("homelab_inspect", &["container.inspect"], Container, true),
+        Namespace,
+    ),
     // Compose. A lifecycle call naming `services` acts on their containers
     // (and, for `up`/`start`/`rebuild`, their dependencies' containers);
     // `down`, `rm` and `rmi` act on the whole project only.
@@ -536,22 +567,27 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // the value leaving it; writing a value from 1Password is not. A copy
     // reads one project's secret into another, so a grant names both
     // projects (each authorized on its own) and never a whole node.
-    entry("homelab_secret_list", &["secret.list"], Project, true),
+    // Each also names the `secrets/` of a k3s application, by its namespace.
+    also(
+        entry("homelab_secret_list", &["secret.list"], Project, true),
+        Namespace,
+    ),
     entry("homelab_secret_set", &["secret.set"], Project, false),
     // The dry run of a set: resolves a reference with the same account, so it
     // is as ungrantable as the set, and it names no project.
     entry("homelab_secret_check", &["secret.check"], Global, false),
-    entry(
-        "homelab_secret_generate",
-        &["secret.generate"],
-        Project,
-        true,
+    also(
+        entry(
+            "homelab_secret_generate",
+            &["secret.generate"],
+            Project,
+            true,
+        ),
+        Namespace,
     ),
-    no_node_rule(entry(
-        "homelab_secret_copy",
-        &["secret.copy"],
-        Project,
-        true,
+    no_node_rule(also(
+        entry("homelab_secret_copy", &["secret.copy"], Project, true),
+        Namespace,
     )),
     // Wiring a secret edits the project's compose file to deliver it: a
     // grant names the project, never a whole node.
@@ -563,11 +599,14 @@ pub const TOOL_OPS: &[ToolOps] = &[
     )),
     // Deleting a secret destroys it (a `pre-` snapshot is the way back): a
     // grant names the project it may delete in, never a whole node.
-    no_node_rule(entry(
-        "homelab_secret_delete",
-        &["secret.delete", "secret.delete_preflight"],
-        Project,
-        true,
+    no_node_rule(also(
+        entry(
+            "homelab_secret_delete",
+            &["secret.delete", "secret.delete_preflight"],
+            Project,
+            true,
+        ),
+        Namespace,
     )),
     // Datasets and snapshots: each needs its storage capability, so none is
     // served on a fleet without a node that has it.
@@ -741,6 +780,23 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // name the grant could have listed before it existed.
     no_node_rule(entry("homelab_job_status", &["job.read"], Project, true)),
     no_node_rule(entry("homelab_job_remove", &["job.remove"], Project, true)),
+    // k3s: an application, a workload, a pod, and the jobs left behind. Only
+    // a namespace rule names any of them.
+    k3s("homelab_k3s_diff", &["kube.diff"]),
+    k3s("homelab_k3s_apply", &["kube.apply"]),
+    k3s("homelab_k3s_scale", &["kube.scale"]),
+    k3s(
+        "homelab_k3s_remove",
+        &["kube.remove", "kube.remove_preflight"],
+    ),
+    k3s("homelab_k3s_exec", &["kube.exec"]),
+    k3s("homelab_k3s_copy_in", &["kube.copy_in"]),
+    k3s("homelab_k3s_pull", &["kube.pull"]),
+    k3s("homelab_k3s_create", &["kube.create"]),
+    k3s("homelab_k3s_build", &["kube.build"]),
+    k3s("homelab_k3s_job_start", &["kube.job"]),
+    k3s("homelab_k3s_job_status", &["kube.job_read"]),
+    k3s("homelab_k3s_job_remove", &["kube.job_remove"]),
     entry("homelab_lock_status", &["lock.status"], Node, true),
     // Changelog.
     entry(
@@ -942,7 +998,8 @@ pub enum OpClass {
 /// new op: the preflights (each reads what the write it precedes would
 /// touch), `secret.*`, the ops that run or write something (`docker.exec`,
 /// `compose.oneshot`, `changelog.add`, `report.status`), `job.read` (it
-/// returns the output of a command a grant ran), `usage.read` (every grant
+/// returns the output of a command a grant ran), `kube.diff` and
+/// `kube.job_read` for the same two reasons, `usage.read` (every grant
 /// has it) and the grant's own proposal ops.
 const READ_OPS: &[&str] = &[
     "service.which",
@@ -1480,7 +1537,19 @@ mod tests {
                 "homelab_compose_run",
                 "homelab_job_start",
                 "homelab_job_status",
-                "homelab_job_remove"
+                "homelab_job_remove",
+                "homelab_k3s_diff",
+                "homelab_k3s_apply",
+                "homelab_k3s_scale",
+                "homelab_k3s_remove",
+                "homelab_k3s_exec",
+                "homelab_k3s_copy_in",
+                "homelab_k3s_pull",
+                "homelab_k3s_create",
+                "homelab_k3s_build",
+                "homelab_k3s_job_start",
+                "homelab_k3s_job_status",
+                "homelab_k3s_job_remove"
             ]
         );
     }
@@ -1636,7 +1705,7 @@ mod tests {
 
     /// Every [`ToolOps::op_kinds`] row names an op of its own tool, listed
     /// once, with kinds the tool resolves to; `homelab_logs` is the one tool
-    /// narrowing them: `logs.read` to a container, `logs.host_read` to a
+    /// narrowing them: `logs.read` to a container or a k3s namespace, `logs.host_read` to a
     /// node.
     #[test]
     fn op_kinds_narrow_their_own_tools_kinds() {
@@ -1661,7 +1730,10 @@ mod tests {
             .collect();
         assert_eq!(narrowing, ["homelab_logs"]);
         let logs = for_tool("homelab_logs").unwrap();
-        assert_eq!(logs.kinds_of("logs.read"), [TargetKind::Container]);
+        assert_eq!(
+            logs.kinds_of("logs.read"),
+            [TargetKind::Container, TargetKind::Namespace]
+        );
         assert_eq!(logs.kinds_of("logs.host_read"), [TargetKind::Node]);
         assert!(logs.node_rule && logs.grantable);
         // An op without a row resolves to every kind of its tool.
@@ -1768,6 +1840,19 @@ mod tests {
             "compose.rm",
             "compose.rmi",
             "compose.remove_preflight",
+            "kube.diff",
+            "kube.apply",
+            "kube.scale",
+            "kube.remove",
+            "kube.remove_preflight",
+            "kube.exec",
+            "kube.copy_in",
+            "kube.pull",
+            "kube.create",
+            "kube.build",
+            "kube.job",
+            "kube.job_read",
+            "kube.job_remove",
             "project.create",
             "project.create_preflight",
             "service.create",

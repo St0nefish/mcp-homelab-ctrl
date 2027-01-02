@@ -18,6 +18,7 @@ mod changelog_search;
 mod compose_ops;
 mod dataset_destroy;
 mod explore_cmds;
+mod k3s_cmds;
 mod lifecycle_cmds;
 mod node_cmds;
 mod node_stats;
@@ -58,7 +59,7 @@ use hlctrl_core::fs::report::{build_storage_report_scoped, narrow_to_pool};
 use hlctrl_core::fs::resolve::resolve_node_for_pool;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
-use hlctrl_core::logs::{LogsRequest, SourceArg, logs};
+use hlctrl_core::logs::{LogsRequest, SourceArg};
 use hlctrl_core::loki::{Level, Loki, LokiSection, LokiToken, Setup as LokiSetup, Stream};
 use hlctrl_core::ssh::{OpenSshRunner, SshRunner};
 use hlctrl_core::ssh_pool::SessionPool;
@@ -141,6 +142,22 @@ impl From<LogSourceArg> for SourceArg {
     }
 }
 
+/// `--engine` values: [`hlctrl_core::kube::Engine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EngineArg {
+    Docker,
+    Kubernetes,
+}
+
+impl From<EngineArg> for hlctrl_core::kube::Engine {
+    fn from(e: EngineArg) -> Self {
+        match e {
+            EngineArg::Docker => Self::Docker,
+            EngineArg::Kubernetes => Self::Kubernetes,
+        }
+    }
+}
+
 /// `--target` values for `file-read`: well-known files a caller can name
 /// without knowing their real path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -159,6 +176,13 @@ struct Cli {
     /// Output format: table (default) or json.
     #[arg(long, short = 'o', global = true, value_enum, default_value = "table")]
     output: OutputFormat,
+
+    /// For what starts compose containers (`compose up`, `start`, `restart`,
+    /// `rebuild`, `service-create`, `service-update`): go on although k3s
+    /// on the node already runs a workload of the project's name. Without it
+    /// the command is refused, and nothing starts.
+    #[arg(long, global = true)]
+    beside_k3s: bool,
 
     #[command(subcommand)]
     command: Cmd,
@@ -252,6 +276,14 @@ enum Cmd {
         /// Log source: auto routes by the arguments given (see above).
         #[arg(long, value_enum, default_value = "auto")]
         source: LogSourceArg,
+        /// The log of a k3s container's previous run, which says why it
+        /// restarted.
+        #[arg(long)]
+        previous: bool,
+        /// Which engine to read on a node that runs Docker and k3s, when both
+        /// have the name.
+        #[arg(long, value_enum)]
+        engine: Option<EngineArg>,
         /// Prefix each line with its RFC 3339 timestamp (Loki results only).
         #[arg(long)]
         timestamps: bool,
@@ -853,6 +885,7 @@ fn render_failure(f: &Failure) -> String {
 
 async fn run_cli(cli: Cli) -> Result<(), Failure> {
     let out = cli.output;
+    let beside_k3s = cli.beside_k3s;
 
     // Compiled-in text: needs no configuration, clone or inventory.
     if let Cmd::Usage { section } = &cli.command {
@@ -946,7 +979,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             match_name,
             all,
         } => {
-            let result = discovery::status(
+            let mut result = discovery::status(
                 &runner,
                 &inv,
                 &cfg,
@@ -955,6 +988,17 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 all,
             )
             .await?;
+            hlctrl_core::kube::add_status(
+                &runner,
+                &inv,
+                &cfg,
+                &hlctrl_core::kube::Scope::Admin,
+                node.as_deref(),
+                match_name.as_deref(),
+                all,
+                &mut result,
+            )
+            .await;
             emit(out, &result);
         }
 
@@ -969,6 +1013,8 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             level,
             stream,
             source,
+            previous,
+            engine,
             timestamps,
         } => {
             let loki = logs_loki(
@@ -983,10 +1029,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 },
                 |w| eprintln!("warning: {w}"),
             )?;
-            let result = logs(
+            let result = hlctrl_core::kube::logs(
                 &runner,
                 &inv,
                 &cfg,
+                &hlctrl_core::kube::Scope::Admin,
                 crate::CLI_CALLER,
                 loki.as_ref(),
                 &LogsRequest {
@@ -1000,13 +1047,18 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     level: level.map(Level::from),
                     stream: stream.map(Stream::from),
                     source: source.into(),
+                    previous,
                 },
+                engine.map(Into::into),
             )
             .await?;
             let text = render_logs(&result, timestamps, matches!(out, OutputFormat::Json))?;
             print!("{text}");
             if let Some(note) = truncation_note(&result) {
                 eprintln!("{note}");
+            }
+            for note in &result.notes {
+                eprintln!("note: {}", hlctrl_core::display_escape::escape_line(note));
             }
         }
 
@@ -1160,6 +1212,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     standards: standards.as_ref(),
                     json: matches!(out, OutputFormat::Json),
                     capture: None,
+                    beside_k3s,
                 },
                 cmd,
             )
@@ -1531,6 +1584,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 signal,
                 build,
                 force_recreate,
+                beside_k3s,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1746,6 +1800,7 @@ async fn run_compose_cmd(
     signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     build: hlctrl_compose::model::BuildOpts,
     force_recreate: bool,
+    beside_k3s: bool,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1845,6 +1900,28 @@ async fn run_compose_cmd(
     }
 
     // ------------------------------------------------------------------
+    // Step 2a: what k3s runs already is not started a second time.
+    // ------------------------------------------------------------------
+    if !beside_k3s
+        && matches!(
+            op,
+            ComposeOp::Up | ComposeOp::Start | ComposeOp::Restart | ComposeOp::Rebuild
+        )
+    {
+        let projects: std::collections::BTreeSet<(String, String)> = targets
+            .iter()
+            .map(|t| (t.node.clone(), t.project.clone()))
+            .collect();
+        let projects: Vec<_> = projects.into_iter().collect();
+        let warnings = k3s_cmds::refuse_beside_k3s(runner.as_ref(), inv, cfg, &projects)
+            .await
+            .context("pass --beside-k3s to start it all the same")?;
+        for w in warnings {
+            eprintln!("warning: {}", escape_line(&w));
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Step 2b: the compose standards. `standards` reports them; `up` and
     // `rebuild` print them as warnings first (the admin is never refused).
     // ------------------------------------------------------------------
@@ -1903,20 +1980,7 @@ async fn run_compose_cmd(
                 return Ok(());
             }
             for (t, r) in &results {
-                match r {
-                    Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
-                        for l in compose_ops::standards_lines(&t.key, r) {
-                            eprintln!("{l}");
-                        }
-                    }
-                    Ok(_) => {}
-                    // The run's own render reports a project that does not render.
-                    Err(e) => eprintln!(
-                        "warning: {}: compose standards not checked: {}",
-                        escape_line(&t.key),
-                        escape_line(&e.to_string())
-                    ),
-                }
+                warn_standards(&t.key, r);
             }
         }
     }
@@ -2279,6 +2343,28 @@ fn logs_loki(
     }
 }
 
+/// Say what the standards found in the project `key`, before a run that
+/// deploys or builds it. They never stop the admin.
+fn warn_standards(
+    key: &str,
+    r: &hlctrl_core::error::Result<Option<hlctrl_core::standards::StandardsReport>>,
+) {
+    match r {
+        Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
+            for l in compose_ops::standards_lines(key, r) {
+                eprintln!("{l}");
+            }
+        }
+        Ok(_) => {}
+        // The run's own render reports a project that does not render.
+        Err(e) => eprintln!(
+            "warning: {}: compose standards not checked: {}",
+            escape_line(key),
+            escape_line(&e.to_string())
+        ),
+    }
+}
+
 /// The compose standards the CLI checks, read as the MCP server reads them:
 /// the `standards` section of `server.yaml` in the state clone
 /// ([`hlctrl_core::standards::StandardsConfig::load`], that key only).
@@ -2376,7 +2462,7 @@ fn render_logs(
     timestamps: bool,
     json: bool,
 ) -> Result<String, hlctrl_core::HlError> {
-    if timestamps && result.source == LogsSource::Docker {
+    if timestamps && result.source != LogsSource::Loki {
         return Err(hlctrl_core::HlError::InvalidInput {
             message: "--timestamps needs a Loki result; docker logs carry no timestamps here (use --source loki)"
                 .to_string(),
@@ -2412,6 +2498,36 @@ fn emit<T: Serialize>(out: OutputFormat, value: &T) {
             Err(e) => eprintln!("JSON serialization error: {e}"),
         },
         OutputFormat::Table => print_table(value),
+    }
+}
+
+/// One line per workload, then one per pod under it.
+fn write_kube_workloads(out: &mut String, node: &str, workloads: Option<&serde_json::Value>) {
+    use std::fmt::Write as _;
+    for w in workloads.and_then(|w| w.as_array()).into_iter().flatten() {
+        let name = format!("{}/{}", str_field(w, "namespace"), str_field(w, "name"));
+        let count = match (w["ready"].as_u64(), w["desired"].as_u64()) {
+            (Some(r), Some(d)) => format!("{r}/{d} ready"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "{node}  {name:<30} k3s {} {count}",
+            str_field(w, "kind")
+        );
+        for p in w["pods"].as_array().into_iter().flatten() {
+            let ready = if p["ready"] == true {
+                "ready"
+            } else {
+                "not ready"
+            };
+            let _ = writeln!(
+                out,
+                "{node}    {} {} ({ready})",
+                str_field(p, "name"),
+                str_field(p, "status")
+            );
+        }
     }
 }
 
@@ -3256,6 +3372,10 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                         let err = str_field(ns, "error");
                         let _ = writeln!(out, "{node}: UNREACHABLE — {err}");
                     }
+                    write_kube_workloads(&mut out, node, ns.get("kubernetes"));
+                    if let Some(e) = ns.get("kubernetes_error").and_then(|e| e.as_str()) {
+                        let _ = writeln!(out, "{node}: k3s: {e}");
+                    }
                 }
                 return out;
             }
@@ -3278,6 +3398,10 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                 out,
                 "  {node}/{service}  container={container}  {state}  {status}"
             );
+        }
+        for m in v["kubernetes"].as_array().into_iter().flatten() {
+            let one = serde_json::json!([m]);
+            write_kube_workloads(&mut out, str_field(m, "node"), Some(&one));
         }
         return out;
     }
@@ -3642,6 +3766,28 @@ mod tests {
 
     /// A compose baseline renders its state, project items and each
     /// service's items, elevated ones marked, with node text escaped.
+    /// k3s workloads show under `status` and `which`, with what failed.
+    #[test]
+    fn k3s_workloads_are_listed_beside_containers() {
+        let w = serde_json::json!({"node": "box4", "namespace": "media", "kind": "Deployment",
+            "name": "ripper", "desired": 1, "ready": 0,
+            "pods": [{"name": "ripper-5-x", "status": "CrashLoopBackOff", "ready": false}]});
+        let status = format_table_value(&serde_json::json!({"nodes": [{"node": "box4",
+            "reachable": true, "containers": [], "kubernetes": [w],
+            "kubernetes_error": "a\u{1b}b"}]}));
+        let which = format_table_value(&serde_json::json!({"query": "ripper", "matches": [],
+            "kubernetes": [w], "skipped": []}));
+        for text in [&status, &which] {
+            assert!(text.contains("media/ripper"), "{text}");
+            assert!(text.contains("0/1 ready"), "{text}");
+            assert!(
+                text.contains("ripper-5-x CrashLoopBackOff (not ready)"),
+                "{text}"
+            );
+        }
+        assert!(status.contains("k3s: a\\u{1b}b"), "{status}");
+    }
+
     #[test]
     fn a_compose_baseline_renders_per_service() {
         let v = serde_json::json!({
@@ -6285,6 +6431,7 @@ mod tests {
             },
             truncated,
             redactions: 0,
+            notes: vec![],
             scrub_incomplete: false,
         }
     }
@@ -6350,8 +6497,11 @@ mod tests {
                 level,
                 stream,
                 source,
+                engine: _,
+                previous,
                 timestamps,
             } => {
+                assert!(!previous);
                 assert_eq!(service.as_deref(), Some("web"));
                 assert_eq!(node.as_deref(), Some("n1"));
                 assert_eq!(tail, 5);

@@ -266,8 +266,8 @@ const BENIGN_READ_ONLY: &[&str] = &[
 ];
 
 /// Host directories a bind of which, in any mode, reaches the host itself:
-/// its root, configuration, boot files and binaries, root's home, docker's
-/// state, the runtime sockets and the kernel's interfaces. A bind source
+/// its root, configuration, boot files and binaries, root's home, the state
+/// of docker, k3s and the kubelet, the runtime sockets and the kernel's interfaces. A bind source
 /// equal to one is elevated wherever the policy roots lie.
 const HOST_DIRS: &[&str] = &[
     "/",
@@ -276,6 +276,8 @@ const HOST_DIRS: &[&str] = &[
     "/boot",
     "/usr",
     "/var/lib/docker",
+    "/var/lib/rancher",
+    "/var/lib/kubelet",
     "/run",
     "/proc",
     "/sys",

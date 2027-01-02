@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 pub struct WhichResult {
     pub query: String,
     pub matches: Vec<ServiceMatch>,
+    /// What matched on the nodes that run k3s ([`crate::kube::which`]),
+    /// never mixed into `matches`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kubernetes: Vec<crate::kube::KubeMatch>,
     /// Nodes the search could not reach and so did not cover. Omitted when
     /// empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +83,14 @@ pub struct NodeStatus {
     pub containers: Option<Vec<ContainerInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the node's k3s runs ([`crate::kube::add_status`]). Omitted on a
+    /// node without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<Vec<crate::kube::KubeWorkload>>,
+    /// Why `kubernetes` is missing or incomplete; `reachable` and
+    /// `containers` are about Docker alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +132,9 @@ pub struct NodeInfo {
     #[serde(default)]
     pub roles: Vec<String>,
     pub enabled: bool,
+    /// The node runs k3s, beside Docker or alone. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kubernetes: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +150,8 @@ pub enum LogsSource {
     Docker,
     /// Loki's `query_range` ([`crate::loki`]).
     Loki,
+    /// The node helper's `kube.logs`: a k3s container's current logs.
+    Kubernetes,
 }
 
 pub(crate) fn is_zero(n: &u32) -> bool {
@@ -174,6 +191,10 @@ pub struct LogsResult {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scrub_incomplete: bool,
+    /// What to know about the answer: an engine that could not be asked, or
+    /// lines of more than the container named. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -361,12 +382,16 @@ mod tests {
                         ports: vec!["8096/tcp".into()],
                     }]),
                     error: None,
+                    kubernetes: None,
+                    kubernetes_error: None,
                 },
                 NodeStatus {
                     node: "box2".into(),
                     reachable: false,
                     containers: None,
                     error: Some("ssh: timeout".into()),
+                    kubernetes: None,
+                    kubernetes_error: None,
                 },
             ],
         };
@@ -424,6 +449,7 @@ mod tests {
     fn which_result_roundtrip() {
         let r = WhichResult {
             query: "jellyfin".into(),
+            kubernetes: vec![],
             matches: vec![ServiceMatch {
                 project: "jellyfin".into(),
                 service: "jellyfin".into(),

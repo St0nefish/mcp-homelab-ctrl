@@ -319,6 +319,43 @@ impl ArgValue for CpEndpoint<'_> {
     }
 }
 
+/// The two halves of a [`ContainerPath`], as `tar -C <dir> -- <name>` takes
+/// them. A directory is absolute; a name can begin with `-`, so it belongs
+/// behind the `--`.
+pub struct TarDir<'a>(&'a str);
+pub struct TarName<'a>(&'a str);
+
+impl TarDir<'_> {
+    pub fn as_str(&self) -> &str {
+        self.0
+    }
+}
+
+impl TarName<'_> {
+    pub fn as_str(&self) -> &str {
+        self.0
+    }
+}
+
+/// `path` as `tar`'s directory and member.
+pub fn tar_parts(path: &ContainerPath) -> (TarDir<'_>, TarName<'_>) {
+    (TarDir(parent_of(path)), TarName(basename_of(path)))
+}
+
+impl Sealed for TarDir<'_> {}
+impl ArgValue for TarDir<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(OsStr::new(self.0))
+    }
+}
+
+impl Sealed for TarName<'_> {}
+impl ArgValue for TarName<'_> {
+    fn to_arg(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(OsStr::new(self.0))
+    }
+}
+
 /// The directory that holds `path`: its text up to the last `/`, and `/` for
 /// a file at the root. A `ContainerPath` is absolute and never ends in `/`,
 /// so the last `/` is never the last byte.

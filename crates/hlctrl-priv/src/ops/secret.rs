@@ -19,8 +19,8 @@ use rustix::fs::OFlags;
 use super::file::{Disclose, Written, write_cas};
 use super::{Checked, Runtime, check, conflict, helper_error, schema};
 use crate::env::{
-    EnvKey, EnvSlot, check_env_value, env_keys, env_value, env_value_lens, locate_env_key,
-    remove_env_key, splice_env_value,
+    EnvForm, EnvKey, EnvSlot, check_env_value, env_keys, env_value_lens, locate_env_key,
+    splice_env_value,
 };
 use crate::exec::scrub::{SCRUB_MIN_LEN, SCRUB_VALUES_MAX};
 use crate::floor::{SECRETS_DIR, holds_private_key, is_key_file_name};
@@ -41,7 +41,7 @@ use crate::proto::fs_ops::{
     SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams, SecretEnvSetResult,
     SecretGenerate, SecretGenerateParams, SecretInfo, SecretKeyLen, SecretKind, SecretList,
     SecretListParams, SecretListResult, SecretPutResult, SecretSet, SecretSetParams,
-    SecretSetResult, SecretSlot,
+    SecretSetResult,
 };
 use crate::proto::types::{Expect, Kind, Mutated, PathRef, ProjectName, RelPath, SecretName};
 use crate::server::{CallContext, Dispatcher};
@@ -123,9 +123,20 @@ fn secret_path<'a>(
     Ok((checked, path))
 }
 
-/// Ensure `<project dir>/secrets` exists for the secret at `path`.
-fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>, path: &PathRef) -> Result<(), HelperError> {
-    let secrets_rel = path
+/// The secret `name` of `project`, for an admin's op that has no role of this
+/// module's.
+pub(super) fn project_secret<'a>(
+    rt: &'a Runtime,
+    project: &ProjectName,
+    name: &SecretName,
+    op: Operation,
+) -> Result<Checked<'a>, HelperError> {
+    secret_path(rt, project, name, op, &Caller::Admin).map(|(c, _)| c)
+}
+
+/// Ensure the `secrets` directory of the secret `c` exists.
+fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>) -> Result<(), HelperError> {
+    let secrets_rel = c
         .rel
         .parent()
         .ok_or_else(|| HelperError::internal("a secret path has no parent"))?;
@@ -233,7 +244,7 @@ fn set(
     let target = c.target();
     let content = ctx.read_input(&p.content)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    ensure_secrets_dir(rt, &c, &path)?;
+    ensure_secrets_dir(rt, &c)?;
     let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
     let requested = Requested {
         owner: p.owner.as_ref(),
@@ -269,7 +280,7 @@ fn set(
 // secret.env_keys
 // ---------------------------------------------------------------------------
 
-fn require_env_name(name: &SecretName) -> Result<(), HelperError> {
+pub(super) fn require_env_name(name: &SecretName) -> Result<(), HelperError> {
     if !name.is_env_file() {
         return Err(schema("name", "must end `.env`"));
     }
@@ -750,7 +761,7 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
 }
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NonUtf8 {
+pub(super) enum NonUtf8 {
     /// Left out: the project directory is only searched for the name
     /// `secrets` in some case, which a non-UTF-8 name can never equal.
     Skip,
@@ -762,7 +773,7 @@ enum NonUtf8 {
 /// The UTF-8 entry names of the directory `rel` (`what` names it in an
 /// error), at most [`SECRET_SCAN_MAX`]. More entries is an error; so is a
 /// non-UTF-8 name unless `non_utf8` is [`NonUtf8::Skip`].
-fn read_dir_names(
+pub(super) fn read_dir_names(
     root: &RootFd,
     rel: &RelPath,
     target: &str,
@@ -846,7 +857,7 @@ fn env_set(
     let value = String::from_utf8(value).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
     check_env_value(&p.key, &value).map_err(|e| helper_error(FsOpError::Env(e), &target))?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    ensure_secrets_dir(rt, &c, &path)?;
+    ensure_secrets_dir(rt, &c)?;
     let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
     let requested = Requested {
         owner: p.owner.as_ref(),
@@ -909,7 +920,11 @@ fn env_set(
 /// Refuse a slot whose `name` and `key` do not pair: a key needs an env file
 /// name, and an env file name needs a key (an env secret is written one key
 /// at a time, never whole).
-fn check_slot(name: &SecretName, key: Option<&EnvKey>, field: &str) -> Result<(), HelperError> {
+pub(super) fn check_slot(
+    name: &SecretName,
+    key: Option<&EnvKey>,
+    field: &str,
+) -> Result<(), HelperError> {
     match (key, name.is_env_file()) {
         (Some(_), false) => Err(schema(field, "a key needs an env file name, ending `.env`")),
         (None, true) => Err(schema(
@@ -930,22 +945,22 @@ fn exists(target: &str, what: String) -> HelperError {
     .with("target", target)
 }
 
-/// Write `value` into the secret `path` names (`key`: one key of that env
-/// file) under the lock the caller holds: a whole secret is created `0400`,
+/// Write `value` into the secret `c` (`key`: one key of that env
+/// file, written in `form`) under the lock the caller holds: a whole secret is created `0400`,
 /// a new env file `0600`, both with the `secrets` directory's ids. An existing
 /// value is overwritten only with `replace`. No hash of either value is
 /// computed for the caller, and none leaves.
-fn put_value(
+pub(super) fn put_value(
     rt: &Runtime,
     c: &Checked<'_>,
-    path: &PathRef,
     key: Option<&EnvKey>,
+    form: EnvForm,
     value: &[u8],
     replace: bool,
 ) -> Result<SecretPutResult, HelperError> {
     let target = c.target();
-    ensure_secrets_dir(rt, c, path)?;
-    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
+    ensure_secrets_dir(rt, c)?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let existing = located.stat().map_err(|e| helper_error(e, &target))?;
     let Some(key) = key else {
         if existing.is_none() {
@@ -990,9 +1005,10 @@ fn put_value(
     };
     let value =
         std::str::from_utf8(value).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
-    check_env_value(key, value).map_err(|e| helper_error(FsOpError::Env(e), &target))?;
+    let env = |e| helper_error(FsOpError::Env(e), &target);
+    form.check(key, value).map_err(env)?;
     if existing.is_none() {
-        let content = splice_env_value("", &EnvSlot::Append, key, value);
+        let (content, _) = form.set("", key, value).map_err(env)?;
         let w = write_cas(
             rt,
             &located,
@@ -1014,12 +1030,10 @@ fn put_value(
     verified
         .refuse_setid()
         .map_err(|e| helper_error(e, &target))?;
-    let slot = locate_env_key(&text, key).map_err(|e| helper_error(FsOpError::Env(e), &target))?;
-    let replaced = matches!(slot, EnvSlot::Replace(_));
+    let (content, replaced) = form.set(&text, key, value).map_err(env)?;
     if replaced && !replace {
         return Err(exists(&target, format!("{key} in {target}")));
     }
-    let content = splice_env_value(&text, &slot, key, value);
     let after = verified
         .write(content.as_bytes())
         .map_err(|e| helper_error(e, &target))?;
@@ -1032,7 +1046,10 @@ fn put_value(
 }
 
 /// `bytes` random bytes from the kernel, written in `alphabet`.
-fn random_value(bytes: SecretBytes, alphabet: SecretAlphabet) -> Result<String, HelperError> {
+pub(super) fn random_value(
+    bytes: SecretBytes,
+    alphabet: SecretAlphabet,
+) -> Result<String, HelperError> {
     use base64::Engine as _;
     let mut raw = vec![0u8; bytes.get() as usize];
     getrandom::fill(&mut raw).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
@@ -1048,7 +1065,7 @@ fn generate(
     p: SecretGenerateParams,
 ) -> Result<SecretPutResult, HelperError> {
     check_slot(&p.name, p.key.as_ref(), "key")?;
-    let (c, path) = secret_path(
+    let (c, _) = secret_path(
         rt,
         &p.project,
         &p.name,
@@ -1057,7 +1074,32 @@ fn generate(
     )?;
     let value = random_value(p.bytes, p.alphabet)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    put_value(rt, &c, &path, p.key.as_ref(), value.as_bytes(), p.replace)
+    put_value(
+        rt,
+        &c,
+        p.key.as_ref(),
+        EnvForm::Dotenv,
+        value.as_bytes(),
+        p.replace,
+    )
+}
+
+/// Refuse a copy between a whole file and an env key.
+pub(super) fn check_copy(
+    from: &SecretName,
+    from_key: Option<&EnvKey>,
+    to: &SecretName,
+    to_key: Option<&EnvKey>,
+) -> Result<(), HelperError> {
+    check_slot(from, from_key, "from")?;
+    check_slot(to, to_key, "to")?;
+    if from_key.is_some() != to_key.is_some() {
+        return Err(schema(
+            "to",
+            "from and to must have the same shape: both whole secret files, or both env-file keys",
+        ));
+    }
+    Ok(())
 }
 
 fn copy(
@@ -1072,41 +1114,41 @@ fn copy(
         role,
     } = p;
     let caller = Caller::of(&role);
-    check_slot(&from.name, from.key.as_ref(), "from")?;
-    check_slot(&to.name, to.key.as_ref(), "to")?;
-    if from.key.is_some() != to.key.is_some() {
-        return Err(schema(
-            "to",
-            "from and to must have the same shape: both whole secret files, or both env-file keys",
-        ));
-    }
+    check_copy(&from.name, from.key.as_ref(), &to.name, to.key.as_ref())?;
     if from == to {
         return Err(schema("to", "from and to name the same secret"));
     }
     // The source is read here and its value never leaves this op, so the
     // floor's read rule (content never leaves the helper) holds.
-    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read, &caller)?;
-    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate, &caller)?;
+    let (src, _) = secret_path(rt, &from.project, &from.name, Operation::Read, &caller)?;
+    let (dst, _) = secret_path(rt, &to.project, &to.name, Operation::Mutate, &caller)?;
     // Both projects EX, taken as one set in the locker's order: the source
     // cannot change between the read and the write.
     let mut keys = KeySet::new();
     keys.extend(&src.mutation_keys());
     keys.extend(&dst.mutation_keys());
     let _scope = rt.locker.scope(ctx, &keys)?;
-    let value = read_slot(&src, &src_path, &from)?;
-    put_value(rt, &dst, &dst_path, to.key.as_ref(), &value, replace)
+    let value = read_slot(&src, from.key.as_ref(), EnvForm::Dotenv)?;
+    put_value(rt, &dst, to.key.as_ref(), EnvForm::Dotenv, &value, replace)
 }
 
-/// The value the source slot holds: the whole file's bytes, or one env key's
+/// The value the source secret holds: the whole file's bytes, or one env key's
 /// value ([`env_value`]). `not_found` when the file or the key is absent.
-fn read_slot(c: &Checked<'_>, path: &PathRef, slot: &SecretSlot) -> Result<Vec<u8>, HelperError> {
+pub(super) fn read_slot(
+    c: &Checked<'_>,
+    key: Option<&EnvKey>,
+    form: EnvForm,
+) -> Result<Vec<u8>, HelperError> {
     let target = c.target();
-    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
-    let Some(key) = &slot.key else {
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
+    let Some(key) = key else {
         return read_secret_file(&located, &target);
     };
     let (_, text) = read_env(&located, &target)?;
-    match env_value(&text, key).map_err(|e| helper_error(FsOpError::Env(e), &target))? {
+    match form
+        .get(&text, key)
+        .map_err(|e| helper_error(FsOpError::Env(e), &target))?
+    {
         Some(v) => Ok(v.as_bytes().to_vec()),
         None => Err(
             HelperError::new(ErrorKind::NotFound, format!("{target} does not set {key}"))
@@ -1138,9 +1180,13 @@ fn list(rt: &Runtime, p: SecretListParams) -> Result<SecretListResult, HelperErr
     };
     // Enumerating names is not reading values: the floor's read rule does not
     // apply, as for `secret.env_keys`.
-    let c = check(rt, &path, Operation::Read, &caller)?;
+    list_dir(rt, &check(rt, &path, Operation::Read, &caller)?)
+}
+
+/// [`list`] of the `secrets` directory `c`.
+pub(super) fn list_dir(rt: &Runtime, c: &Checked<'_>) -> Result<SecretListResult, HelperError> {
     let target = c.target();
-    let names = match read_dir_names(c.root, &path.rel, &target, "secrets", NonUtf8::Skip) {
+    let names = match read_dir_names(c.root, &c.rel, &target, "secrets", NonUtf8::Skip) {
         Ok(names) => names,
         Err(e) if e.kind == ErrorKind::NotFound => {
             return Ok(SecretListResult {
@@ -1151,7 +1197,7 @@ fn list(rt: &Runtime, p: SecretListParams) -> Result<SecretListResult, HelperErr
     };
     let mut entries = Vec::with_capacity(names.len());
     for name in names {
-        let rel = path
+        let rel = c
             .rel
             .join(&name)
             .map_err(|e| HelperError::internal(e.to_string()))?;
@@ -1250,22 +1296,41 @@ fn delete(
     if p.key.is_some() {
         require_env_name(&p.name)?;
     }
-    let (c, path) = secret_path(
+    let (c, _) = secret_path(
         rt,
         &p.project,
         &p.name,
         Operation::Mutate,
         &Caller::of(&p.role),
     )?;
+    delete_at(
+        rt,
+        ctx,
+        &c,
+        p.key.as_ref(),
+        EnvForm::Dotenv,
+        &c.mutation_keys(),
+    )
+}
+
+/// [`delete`] of the secret `c`, holding `keys`.
+pub(super) fn delete_at(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    c: &Checked<'_>,
+    key: Option<&EnvKey>,
+    form: EnvForm,
+    keys: &KeySet,
+) -> Result<Mutated, HelperError> {
     let target = c.target();
-    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let fd = located
         .open(PATH_NOFOLLOW, "the secret file")
         .map_err(|e| helper_error(e, &target))?;
     let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &target))?;
     let verified =
         Verified::regular(fd, st, "the secret file").map_err(|e| helper_error(e, &target))?;
-    let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
+    let _scope = rt.locker.scope(ctx, keys)?;
     // Under the lock: the name must still be the verified inode.
     let now = located
         .stat()
@@ -1275,7 +1340,7 @@ fn delete(
         return Err(helper_error(FsOpError::Changed, &target));
     }
     let before = Some(rt.stat(&verified.st));
-    let Some(key) = &p.key else {
+    let Some(key) = key else {
         unlink(&located.parent, &located.name).map_err(|e| helper_error(e, &target))?;
         return Ok(Mutated {
             before,
@@ -1289,7 +1354,8 @@ fn delete(
         .read_all("the env file")
         .map_err(|e| helper_error(e, &target))?;
     let text = String::from_utf8(bytes).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
-    let content = remove_env_key(&text, key)
+    let content = form
+        .remove(&text, key)
         .map_err(|e| helper_error(FsOpError::Env(e), &target))?
         .ok_or_else(|| {
             HelperError::new(ErrorKind::NotFound, format!("{target} does not set {key}"))

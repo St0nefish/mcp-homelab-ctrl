@@ -114,7 +114,8 @@ pub enum SourceArg {
     /// Loki when the request needs it, `docker.logs` otherwise.
     #[default]
     Auto,
-    /// `docker.logs` only; a Loki-only value is refused.
+    /// The node only (`docker.logs`, or `kube.logs` for a k3s container); a
+    /// Loki-only value is refused.
     Docker,
     /// Loki only.
     Loki,
@@ -138,6 +139,8 @@ pub struct LogsRequest<'a> {
     pub level: Option<Level>,
     pub stream: Option<Stream>,
     pub source: SourceArg,
+    /// The log of a k3s container's previous run.
+    pub previous: bool,
 }
 
 impl LogsRequest<'_> {
@@ -174,6 +177,7 @@ pub struct ContainerLogs {
     service: String,
     node: Option<String>,
     route: ContainerRoute,
+    previous: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +328,12 @@ impl ContainerLogs {
             },
         };
         let loki_only = req.loki_only_arg(since_needs_loki);
+        if req.previous && (loki_only.is_some() || req.source == SourceArg::Loki) {
+            return Err(invalid(
+                "previous reads the last run's log from the node; Loki holds every run's lines \
+                 together, so leave previous out of a read it serves",
+            ));
+        }
         let docker = match loki_only {
             None => Some(LogsQuery::parse(cfg, req.tail, req.since)?),
             Some(_) => None,
@@ -366,6 +376,7 @@ impl ContainerLogs {
             service: service.to_string(),
             node: node.map(str::to_string),
             route,
+            previous: req.previous,
         })
     }
 
@@ -377,6 +388,20 @@ impl ContainerLogs {
     /// The node constraint for the resolution.
     pub fn node(&self) -> Option<&str> {
         self.node.as_deref()
+    }
+
+    /// The tail and `since` of a read from the node, `None` when the plan
+    /// reads Loki.
+    pub(crate) fn node_read(&self) -> Option<(u32, Option<&str>)> {
+        match &self.route {
+            ContainerRoute::Docker(q) => Some((q.tail.get(), q.since.as_ref().map(Since::as_str))),
+            ContainerRoute::Loki { .. } => None,
+        }
+    }
+
+    /// Whether the log of the container's previous run is asked for.
+    pub(crate) fn previous(&self) -> bool {
+        self.previous
     }
 
     /// The source the plan reads.
@@ -402,6 +427,9 @@ impl HostLogs {
             return Err(invalid(
                 "level and stream select container logs; a host journal has neither",
             ));
+        }
+        if req.previous {
+            return Err(invalid("previous selects a k3s container's log"));
         }
         if req.source == SourceArg::Docker {
             return Err(invalid(
@@ -505,6 +533,42 @@ pub async fn read_container_logs(
     read_container_logs_at(runner, inv, cfg, caller, loki, m, plan, SystemTime::now()).await
 }
 
+/// Read a k3s container's lines from Loki, for a `plan` that routes there.
+/// The result's `service` and `node` are the caller's to set.
+///
+/// # Errors
+///
+/// [`HlError::LokiUnavailable`] when `loki` is `None`; Loki's errors;
+/// [`HlError::InvalidInput`] when the window, placed now, breaks a window rule.
+pub(crate) async fn read_pod_logs(
+    cfg: &Config,
+    loki: Option<&Loki>,
+    plan: &ContainerLogs,
+    selector: &Selector,
+) -> Result<LogsResult> {
+    let ContainerRoute::Loki {
+        parts, loki_only, ..
+    } = &plan.route
+    else {
+        return Err(invalid("the plan does not read Loki"));
+    };
+    let loki = loki.ok_or_else(|| loki_unavailable(loki_only.unwrap_or("source=loki")))?;
+    let query = parts.query(cfg, selector, SystemTime::now())?;
+    let out = grep_lines(&query, loki.query(&query).await?);
+    Ok(LogsResult {
+        service: None,
+        node: String::new(),
+        unit: None,
+        source: LogsSource::Loki,
+        lines: out.lines,
+        timestamps: out.timestamps,
+        truncated: out.truncated,
+        redactions: 0,
+        scrub_incomplete: false,
+        notes: Vec::new(),
+    })
+}
+
 /// [`read_container_logs`] with the Loki window placed at `now`.
 #[allow(
     clippy::too_many_arguments,
@@ -520,6 +584,12 @@ async fn read_container_logs_at(
     plan: &ContainerLogs,
     now: SystemTime,
 ) -> Result<LogsResult> {
+    if plan.previous {
+        return Err(invalid(format!(
+            "{} is a Docker container, whose log holds its previous runs too: leave out previous",
+            m.container
+        )));
+    }
     let (parts, loki_only, auto) = match &plan.route {
         ContainerRoute::Docker(q) => return logs_of(runner, inv, cfg, caller, m, q.clone()).await,
         ContainerRoute::Loki {
@@ -562,6 +632,7 @@ async fn read_container_logs_at(
         truncated: out.truncated,
         redactions: 0,
         scrub_incomplete: false,
+        notes: Vec::new(),
     })
 }
 
@@ -601,6 +672,7 @@ async fn read_host_logs_at(
         truncated: out.truncated,
         redactions: 0,
         scrub_incomplete: false,
+        notes: Vec::new(),
     })
 }
 
@@ -719,6 +791,7 @@ pub async fn logs_of(
         truncated: truncated || read.truncated || read.timed_out,
         redactions: read.redactions,
         scrub_incomplete: read.scrub_incomplete,
+        notes: Vec::new(),
     })
 }
 
@@ -1398,6 +1471,7 @@ nodes:
                     assert_eq!(out.lines, ["from loki"], "{name}");
                     assert_eq!(out.timestamps.len(), 1, "{name}");
                 }
+                LogsSource::Kubernetes => unreachable!("no k3s node here"),
             }
             assert_eq!(out.service.as_deref(), Some("traefik"), "{name}");
             let plan = LogsPlan::parse(&test_cfg(), &inv(INV_ONE_NODE), &req, true).expect(name);

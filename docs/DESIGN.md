@@ -725,6 +725,21 @@ Gated only by base server auth (§6.1). No approval prompt.
   absolute path (project, service bind, dataset, directory, file or none).
   Its storage answers come from the helper's `storage.identify` and consult
   no node policy (§6.3, *What a call may touch*).
+- **k3s nodes.** A node whose inventory entry says `kubernetes: true` is asked for its k3s
+  workloads too (the helper's `kube.*` ops, `hlctrl_core::kube`), beside Docker or alone.
+  `homelab_which`, `homelab_status`, `homelab_logs`, `homelab_inspect` and
+  `homelab_node_stats` show them to an operator, in fields of their own. They are never
+  `matches`, so no Docker tool can resolve to a pod. A name
+  both engines have is `ambiguous` for a log read or an inspection until `engine` picks one.
+  The `homelab_k3s_*` tools change it (`hlctrl_core::kube::write`, `hlctrl k3s`): an
+  application, one kustomize directory, is rendered and judged by the helper, diffed by the
+  API's dry run and applied as decided; a workload is restarted or scaled; a command runs in a
+  pod or a job. What runs is the baseline: an admin is asked about what a change newly
+  reaches, a tenant is refused it. Neither engine starts what the other runs under the same name
+  unless the admin says so. A grant, or an OAuth client restricted to rules, reaches
+  the namespaces its `namespace` rules name (`k3s::scope`) and no other; a `node` or `project`
+  rule covers none. The helper reads with one credential and writes with another, which holds
+  only in the namespaces a cluster admin opened.
 - `homelab_describe` — the full definition of a project, service, network,
   volume or dataset, with no environment or `.env` value and every secret
   redacted.
@@ -1473,7 +1488,8 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
   `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
   `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`,
-  `homelab_project_rename`, `homelab_service_remove` and `homelab_job_remove`,
+  `homelab_project_rename`, `homelab_service_remove`, `homelab_job_remove`,
+  `homelab_k3s_remove` and `homelab_k3s_job_remove`,
   and the administration tools
   `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend` and
   `homelab_grant_update` (`approval::DEFAULT_MODES` is the authoritative table);
@@ -1481,7 +1497,9 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `exec_privileged` (`homelab_docker_exec` or `homelab_docker_copy_in` into a
   container the helper judges privileged, `docker.container_inspect`;
   `homelab_compose_run` of a service
-  whose rendered items hold `privileged`, and likewise `homelab_job_start`), `self_target`,
+  whose rendered items hold `privileged`, and likewise `homelab_job_start`; and
+  `homelab_k3s_exec`, `homelab_k3s_copy_in` and `homelab_k3s_job_start` of a pod that reaches out of its
+  namespace), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root
   the entries leave out), `write_unlisted_dataset` (a `homelab_dataset_create`
@@ -1853,7 +1871,8 @@ controller decides:
     `hlctrl compose-baseline`.
   - **Compose standards** (server side, per role; operation-safety §8.9).
     `compose.config` also reports the raw compose files and a cut of the
-    render; the controller's `hlctrl_core::standards::check` judges them
+    render (of a k3s application `kube.diff` does, for `standards::manifests`);
+    the controller's `hlctrl_core::standards::check` judges them
     against `server.yaml` `standards`. A tenant is refused an error finding
     on a compose write or `up`/`rebuild`; the admin gets every finding as a
     warning and is never refused. Node policy holds nothing for it.

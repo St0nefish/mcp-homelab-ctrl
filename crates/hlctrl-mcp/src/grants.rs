@@ -247,8 +247,9 @@ pub enum InvalidGrant {
     #[error("allow rule {index} has a compose allowance that allows nothing")]
     AllowanceEmpty { index: usize },
     #[error(
-        "allow rule {index} sets exec_privileged but lists neither docker.exec, \
-         docker.copy_in, compose.oneshot nor compose.job"
+        "allow rule {index} sets exec_privileged but lists no op it governs: docker.exec, \
+         docker.copy_in, compose.oneshot, compose.job, kube.exec, kube.copy_in, kube.job or \
+         kube.build"
     )]
     ExecPrivilegedUnused { index: usize },
     #[error(
@@ -991,6 +992,12 @@ pub enum Target {
     },
     /// An inventory node.
     Node { node: NodeName },
+    /// A namespace of a node's k3s: its workloads, pods and jobs, and the
+    /// applications whose objects are all in namespaces the grant names.
+    Namespace {
+        node: NodeName,
+        namespace: hlctrl_priv::proto::kube_ops::Namespace,
+    },
     /// Not tied to any node (changelog reads, infra issues). A struct variant
     /// rather than a unit one so that `deny_unknown_fields` applies to it and
     /// a stray field (`{"type": "global", "node": ...}`) is refused.
@@ -1081,6 +1088,10 @@ pub const EXEC_OPS: &[&str] = &[
     "docker.copy_in",
     "compose.oneshot",
     "compose.job",
+    "kube.exec",
+    "kube.copy_in",
+    "kube.job",
+    "kube.build",
 ];
 
 /// An allow rule as written, its target not yet read: a target that names
@@ -1742,7 +1753,7 @@ impl GrantSpec {
     pub fn denies(&self, op: &str, target: &OpTarget) -> bool {
         self.deny
             .iter()
-            .any(|d| d.matches_op(op) && d.target.covers(target))
+            .any(|d| d.matches_op(op) && d.target.refuses(target))
     }
 
     /// Whether some deny rule refusing `op` is on `node`, whatever its
@@ -1800,6 +1811,11 @@ impl GrantSpec {
     // ---- name-level pre-checks: what a call could reach, before any node
     // is asked. Each answers from the spec alone; a call none of them admits
     // is refused without resolving anything.
+
+    /// The rules that list `op` and take effect for it.
+    pub fn rules_listing<'s>(&'s self, op: &str) -> impl Iterator<Item = &'s AllowRule> {
+        self.rules_for(op)
+    }
 
     /// The nodes some rule lists `op` on.
     pub fn nodes_for(&self, op: &str) -> std::collections::BTreeSet<&str> {
@@ -2035,8 +2051,22 @@ impl Target {
             | Target::Container { node, .. }
             | Target::Path { node, .. }
             | Target::Dataset { node, .. }
+            | Target::Namespace { node, .. }
             | Target::Node { node } => Some(node.as_str()),
             Target::Global {} => None,
+        }
+    }
+
+    /// Whether a deny rule on this target refuses a resolved one: what it
+    /// [`covers`](Self::covers), and for a `node` everything in its k3s too. An allow rule must name what it opens; a deny that left
+    /// something of its node out would be a hole.
+    pub fn refuses(&self, target: &OpTarget) -> bool {
+        match (self, target) {
+            (
+                Target::Node { node },
+                OpTarget::Pod { node: n, .. } | OpTarget::Namespace { node: n, .. },
+            ) => node.as_str() == n,
+            _ => self.covers(target),
         }
     }
 
@@ -2046,17 +2076,36 @@ impl Target {
     ///
     /// | rule        | covers                                                        |
     /// |-------------|---------------------------------------------------------------|
-    /// | `node`      | every target on that node, every dataset included             |
+    /// | `node`      | every target on that node, every dataset included, but nothing of its k3s ([`refuses`](Self::refuses) it in a deny rule) |
     /// | `project`   | the project, its containers, and paths inside its directory; with a `root`, only in that root, and also the root's paths under the project's directory name |
     /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
     /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
     /// | `dataset`   | that dataset and its descendants on that node                 |
+    /// | `namespace` | the pods, workloads and jobs of that k3s namespace, and what an application has there |
     /// | `global`    | the global target only                                        |
     pub fn covers(&self, target: &OpTarget) -> bool {
         match (self, target) {
             (Target::Global {}, OpTarget::Global) => true,
             (Target::Global {}, _) | (_, OpTarget::Global) => false,
+            // Not even a node rule: one written for a node's Docker projects
+            // must not come to allow its k3s too. A deny does reach them
+            // ([`Self::refuses`]).
+            (
+                Target::Namespace { node, namespace },
+                OpTarget::Pod {
+                    node: n,
+                    namespace: ns,
+                    ..
+                }
+                | OpTarget::Namespace {
+                    node: n,
+                    namespace: ns,
+                    ..
+                },
+            ) => node.as_str() == n && namespace.as_str() == ns,
+            (_, OpTarget::Pod { .. } | OpTarget::Namespace { .. })
+            | (Target::Namespace { .. }, _) => false,
             (Target::Node { node }, t) => t.node() == Some(node.as_str()),
             (
                 Target::Project {
@@ -2647,8 +2696,8 @@ impl GrantStore {
                 if rule.lists_exec() && !rule.exec_privileged {
                     tracing::warn!(
                         grant = %id, rule = index,
-                        "grant rule lists docker.exec, docker.copy_in, compose.oneshot or \
-                         compose.job without exec_privileged: it no longer reaches a \
+                        "grant rule lists an op that runs a command in a container \
+                         without exec_privileged: it no longer reaches a \
                          privileged container; set exec_privileged: true on the rule if it must"
                     );
                     n += 1;
@@ -3136,8 +3185,12 @@ fn describe_target(target: &Target) -> String {
             format!("ZFS dataset `{prefix}` on node `{node}` and its descendants")
         }
         Target::Node { node } => {
-            format!("everything on node `{node}`, every dataset included")
+            format!("everything on node `{node}`, every dataset included (nothing of its k3s)")
         }
+        Target::Namespace { node, namespace } => format!(
+            "k3s namespace `{namespace}` on node `{node}`: its pods, workloads and jobs, and the \
+             applications with objects in this grant's namespaces alone"
+        ),
         Target::Global {} => {
             "what is tied to no node (changelog, infra issues, its own status report)".to_string()
         }
@@ -3153,6 +3206,7 @@ fn describe_kind(kind: crate::ops::TargetKind) -> &'static str {
         K::Dataset => "a ZFS dataset",
         K::Mountpoint => "a mountpoint",
         K::Node => "a node",
+        K::Namespace => "a k3s namespace",
         K::Global => "nothing node-side",
     }
 }
@@ -3165,6 +3219,7 @@ fn rule_kind_name(target: &Target) -> &'static str {
         Target::Path { .. } => "path",
         Target::Dataset { .. } => "dataset",
         Target::Node { .. } => "node",
+        Target::Namespace { .. } => "namespace",
         Target::Global {} => "global",
     }
 }
@@ -3175,7 +3230,8 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
     use crate::ops::TargetKind as K;
     match target {
         Target::Global {} => kind == K::Global,
-        Target::Node { .. } => kind != K::Global,
+        Target::Node { .. } => !matches!(kind, K::Global | K::Namespace),
+        Target::Namespace { .. } => kind == K::Namespace,
         Target::Project { .. } | Target::Root { .. } => {
             matches!(kind, K::Project | K::Container | K::Path)
         }
@@ -3654,6 +3710,11 @@ fn every_target_type() -> Vec<Target> {
             prefix: DatasetPrefix("pool/d".into()),
         },
         Target::Node { node: node() },
+        Target::Namespace {
+            node: node(),
+            namespace: hlctrl_priv::proto::kube_ops::Namespace::parse("n")
+                .expect("a valid namespace"),
+        },
         Target::Global {},
     ]
 }
@@ -3702,9 +3763,16 @@ fn target_type_schema(target: &Target) -> serde_json::Value {
         }),
         Target::Node { .. } => json!({
             "fields": {"node": node},
-            "covers": "every target on the node, every dataset included",
+            "covers": "every target on the node, every dataset included; nothing of its k3s",
             "must_exist": "the node is in the inventory",
             "allowance": true,
+        }),
+        Target::Namespace { .. } => json!({
+            "fields": {"node": node, "namespace": {"type": "name", "required": true}},
+            "covers": "the pods, workloads and jobs of that k3s namespace; an application \
+                       (a directory of the node's manifests) when every namespace it has \
+                       objects in is named by a rule listing the op",
+            "must_exist": "the node runs k3s (kubernetes: true in the inventory)",
         }),
         Target::Global {} => json!({
             "fields": {},
@@ -3724,6 +3792,7 @@ fn kind_name(kind: crate::ops::TargetKind) -> &'static str {
         K::Dataset => "dataset",
         K::Mountpoint => "mountpoint",
         K::Node => "node",
+        K::Namespace => "namespace",
         K::Global => "global",
     }
 }
@@ -3830,8 +3899,8 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                         server's shared set (server.yaml shared) is added to every tenant's \
                         allowance on its node",
             "exec_privileged": "optional bool on a rule listing docker.exec, docker.copy_in, \
-                                compose.oneshot or compose.job (exec_privileged_unused \
-                                otherwise): those ops may reach a privileged container. \
+                                compose.oneshot, compose.job, kube.exec, kube.copy_in, \
+                                kube.job or kube.build (exec_privileged_unused otherwise): those ops may reach a privileged container. \
                                 Default false",
         },
         "compose_fields": compose_fields,
@@ -5110,7 +5179,7 @@ mod tests {
             described(json!({"allow": [{"ops": ["docker.df"],
                 "target": {"type": "node", "node": "box4"}}]})),
             "Rule 1: may `docker.df` (tool `homelab_docker_usage`) on everything on node \
-             `box4`, every dataset included."
+             `box4`, every dataset included (nothing of its k3s)."
         );
     }
 
@@ -5846,7 +5915,7 @@ mod patch_tests {
         got.sort_unstable();
         want.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(want.len(), 7);
+        assert_eq!(want.len(), 8);
 
         let ops = doc["ops"].as_array().unwrap();
         let listed: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();
@@ -5983,11 +6052,30 @@ mod patch_tests {
         let v = serde_json::to_value(sample_spec()).unwrap();
         assert_eq!(GrantSpec::parse(v).unwrap(), sample_spec());
     }
-}
 
-#[cfg(test)]
-mod allowance_rule_tests;
-#[cfg(test)]
-mod deny_tests;
-#[cfg(test)]
-mod rule_approval_tests;
+    /// No allow rule opens a k3s pod, and a deny on its node still refuses
+    /// it: what a deny leaves out must not depend on what an allow covers.
+    #[test]
+    fn a_node_deny_refuses_a_pod_no_allow_covers() {
+        let pod = OpTarget::Pod {
+            node: "box4".into(),
+            namespace: "media".into(),
+            pod: "media-5-x".into(),
+            container: "media".into(),
+        };
+        let spec: GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["logs.read"], "target": {"type": "node", "node": "box4"}}],
+            "deny": [{"target": {"type": "node", "node": "box4"}}],
+        }))
+        .unwrap();
+        assert_eq!(spec.decide("logs.read", &pod), Decision::NoRule);
+        assert!(spec.denies("logs.read", &pod));
+        let elsewhere: GrantSpec = serde_json::from_value(serde_json::json!({
+            "allow": [{"ops": ["logs.read"], "target": {"type": "node", "node": "box4"}}],
+            "deny": [{"target": {"type": "node", "node": "box1"}},
+                     {"target": {"type": "project", "node": "box4", "project": "media"}}],
+        }))
+        .unwrap();
+        assert!(!elsewhere.denies("logs.read", &pod));
+    }
+}

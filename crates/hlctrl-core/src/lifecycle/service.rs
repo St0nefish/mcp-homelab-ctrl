@@ -2205,6 +2205,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: ServiceCreateReq) -> Result<Servi
         Vec::new()
     };
     let ask = ApprovalAsk {
+        starts: req.start,
         op: CREATE_OP.to_string(),
         node: node.clone(),
         project: p.project.to_string(),
@@ -3991,6 +3992,7 @@ pub async fn plan_remove(
         return Err(plan_changed(&s, project, want, &digest));
     }
     let ask = ApprovalAsk {
+        starts: false,
         op: REMOVE_OP.to_string(),
         node: node.clone(),
         project: p.project.to_string(),
@@ -4234,6 +4236,7 @@ async fn plan_orphans(
         return Err(plan_changed(&s, &project, want, &digest));
     }
     let ask = ApprovalAsk {
+        starts: false,
         op: REMOVE_OP.to_string(),
         node: node.clone(),
         project,

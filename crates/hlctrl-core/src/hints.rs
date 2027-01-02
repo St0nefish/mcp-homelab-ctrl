@@ -412,6 +412,61 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Work only in the projects your grant names; another project needs a grant that \
              covers it, which only the owner issues.",
         ),
+        // Only a tenant: an admin is asked instead.
+        "runs_on_k3s" => h(
+            "k3s",
+            "k3s runs this service already: change it with the `homelab_k3s_*` tools if the \
+             grant covers its namespace, or ask the owner.",
+        ),
+        // Only a tenant: an admin is asked instead.
+        "runs_in_compose" => h(
+            "k3s",
+            "A compose project of this name runs on the node: have it stopped first, or ask \
+             the owner.",
+        ),
+        "floor:host_path_link" => h(
+            "k3s",
+            "Write the directory the link leads to into the manifest: a link that others than \
+             root can change could lead a pod anywhere.",
+        ),
+        "kube:read_by_privileged" => h(
+            "k3s",
+            "A pod that reaches the host reads this ConfigMap or Secret: ask the owner to \
+             change it.",
+        ),
+        "kube:image_name" => h(
+            "k3s",
+            "Name the image `localhost/<project>/<service>:latest` in the compose file and the \
+             manifest, or ask the owner to build it.",
+        ),
+        "kube:image_privileged" => h(
+            "k3s",
+            "A pod that reaches the host runs this image: ask the owner to build it, or for \
+             `exec_privileged` on the `kube.build` rule.",
+        ),
+        "kube:image_shared" => h(
+            "k3s",
+            "Give the image a name of this project's own: the build would replace what others run.",
+        ),
+        "kube:writable_contains_mount" => h(
+            "k3s",
+            "Ask the owner to apply it: the pod can write above a host path that some pod mounts.",
+        ),
+        "kube:claim_deletion" => h(
+            "k3s",
+            "The StatefulSet deletes its claims with its pods: ask the owner, or set its \
+             `persistentVolumeClaimRetentionPolicy` to `Retain` first.",
+        ),
+        "floor:host_path" => h(
+            "k3s",
+            "No caller may mount this path in a pod: mount a directory of the service's data.",
+        ),
+        // Only a tenant: an admin is asked about what a change newly reaches.
+        r if r.starts_with("kube:") => h(
+            "k3s",
+            "Leave this out of the manifests, or ask the owner to apply it once: what runs \
+             already stays usable.",
+        ),
         "lifecycle:healthcheck_required" => h(
             "standards",
             "Give each scaffold service a `healthcheck` (a command or an argv array), or \
@@ -774,6 +829,17 @@ mod tests {
         "block_paths",
         "allow_paths",
         "tenant_scope",
+        "runs_on_k3s",
+        "runs_in_compose",
+        "floor:host_path_link",
+        "kube:read_by_privileged",
+        "kube:claim_deletion",
+        "kube:image_shared",
+        "kube:image_name",
+        "kube:image_privileged",
+        "kube:writable_contains_mount",
+        "floor:host_path",
+        "kube:host_network",
         "lifecycle:slug_taken",
         "lifecycle:project_exists",
         "lifecycle:dataset_not_empty",

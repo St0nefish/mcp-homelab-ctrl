@@ -418,6 +418,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         format!("look again for references to {}", at.dir),
     ));
     let ask = ApprovalAsk {
+        starts: false,
         op: Lifecycle::Rename.op().to_string(),
         node: node.clone(),
         project: at.project.to_string(),

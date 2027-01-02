@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod dispatch;
 pub mod event;
 pub mod filter;
+pub mod k3s;
 pub mod lifecycle;
 pub mod model;
 pub mod outcome;

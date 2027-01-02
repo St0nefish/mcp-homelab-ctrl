@@ -181,6 +181,9 @@ impl HelperFiles {
         // The credentials of the helper's own fetches.
         set.add(REGISTRY_TOKEN_PATH, Reach::File, true);
         set.add(CONFIG_CREDENTIALS_PATH, Reach::File, true);
+        // What the `kube.*` ops read and change the cluster with.
+        set.add(crate::kube::READ_KUBECONFIG_PATH, Reach::File, true);
+        set.add(crate::kube::DEPLOY_KUBECONFIG_PATH, Reach::File, true);
         set
     }
 

@@ -27,14 +27,13 @@
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::path::Path;
-
-use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
 use crate::exec::cmd::{ArgValue, sealed};
 use crate::exec::{CaptureLimits, Captured, Cmd, ExecError, Program, Programs};
-use crate::fsops::resolve::DIR_RDONLY;
+pub use crate::fsops::scratch::Scratch;
+use crate::fsops::scratch::write_file;
 use crate::proto::error::{ErrorKind, HelperError};
 
 /// The candidate file name inside the scratch directory (what sanoid reads).
@@ -59,113 +58,17 @@ impl ArgValue for Sub {
     }
 }
 
-fn io(syscall: &'static str) -> impl Fn(rustix::io::Errno) -> HelperError {
-    move |e| {
-        HelperError::new(
-            ErrorKind::Io,
-            format!("{syscall} in the sanoid scratch directory: {e}"),
-        )
-        .with("errno", e.raw_os_error())
-        .with("syscall", syscall)
-    }
-}
-
-/// A fresh mode-0700 directory beside the lock directory, holding the
-/// candidate configuration, the defaults, and whatever sanoid writes while
-/// it runs. Removed, with everything in it, on drop.
-pub struct Scratch {
-    base: OwnedFd,
-    name: String,
-    pub dir: OwnedFd,
-}
-
-impl Scratch {
-    /// # Errors
-    ///
-    /// `internal` when the base directory is not private to the helper; `io`
-    /// otherwise.
-    pub fn create(
-        base_path: &Path,
-        candidate: &[u8],
-        defaults: &[u8],
-    ) -> Result<Self, HelperError> {
-        let base_str = base_path
-            .to_str()
-            .ok_or_else(|| HelperError::internal("the runtime directory is not UTF-8"))?;
-        let base = crate::fsops::fixed::open_nofollow(base_str, OFlags::RDONLY | OFlags::DIRECTORY)
-            .map_err(io("open"))?;
-        let st = rustix::fs::fstat(&base).map_err(io("fstat"))?;
-        if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o077 != 0 {
-            return Err(
-                HelperError::internal(format!("{base_str} is not private to the helper"))
-                    .with("reason", "runtime_dir"),
-            );
-        }
-        sweep_stale(&base);
-        let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
-        let name = format!(
-            "sanoid-{}",
-            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        rustix::fs::mkdirat(&base, name.as_str(), Mode::from_raw_mode(0o700))
-            .map_err(io("mkdirat"))?;
-        let dir = match rustix::fs::openat(&base, name.as_str(), DIR_RDONLY, Mode::empty()) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = rustix::fs::unlinkat(&base, name.as_str(), AtFlags::REMOVEDIR);
-                return Err(io("openat")(e));
-            }
-        };
-        // From here `Drop` cleans up.
-        let me = Self { base, name, dir };
-        for (n, bytes) in [(CONF, candidate), (DEFAULTS, defaults)] {
-            let fd = rustix::fs::openat(
-                &me.dir,
-                n,
-                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            )
-            .map_err(io("openat"))?;
-            let mut off = 0;
-            while off < bytes.len() {
-                off += rustix::io::write(&fd, &bytes[off..]).map_err(io("write"))?;
-            }
-        }
-        Ok(me)
-    }
-}
-
-/// Remove every entry of `dir`, recursing into subdirectories, using only
-/// `*at` calls on fds.
-fn empty_dir(dir: &OwnedFd) {
-    let Ok(read) = rustix::fs::openat(dir, ".", DIR_RDONLY, Mode::empty()) else {
-        return;
-    };
-    let Ok(entries) = Dir::read_from(&read) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        if entry.file_type() == rustix::fs::FileType::Directory {
-            if let Ok(sub) = rustix::fs::openat(dir, name, DIR_RDONLY, Mode::empty()) {
-                empty_dir(&sub);
-            }
-            let _ = rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
-        } else {
-            let _ = rustix::fs::unlinkat(dir, name, AtFlags::empty());
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        empty_dir(&self.dir);
-        let _ = rustix::fs::unlinkat(&self.base, self.name.as_str(), AtFlags::REMOVEDIR);
-    }
+/// The scratch directory of one check, holding the candidate configuration,
+/// the defaults, and whatever sanoid writes while it runs.
+///
+/// # Errors
+///
+/// [`Scratch::create`]'s.
+pub fn scratch(base: &Path, candidate: &[u8], defaults: &[u8]) -> Result<Scratch, HelperError> {
+    let me = Scratch::create(base, "sanoid")?;
+    write_file(me.dir.as_fd(), CONF, candidate)?;
+    write_file(me.dir.as_fd(), DEFAULTS, defaults)?;
+    Ok(me)
 }
 
 /// The oldest sanoid that takes `--cache-dir` and `--run-dir` (added in
@@ -252,38 +155,6 @@ pub fn require_version(programs: &Programs, limits: &CaptureLimits) -> Result<()
         .with("found", format!("{a}.{b}.{c}")));
     }
     Ok(())
-}
-
-/// Remove scratch directories an earlier run left behind (a helper killed
-/// with SIGKILL never ran [`Scratch`]'s `Drop`). Only a real directory named
-/// `sanoid-<16 hex digits>` and owned by the helper's user is touched, opened
-/// without following a symlink; everything is best effort. The caller holds
-/// the `.sanoid` lock, so no live scratch directory can be among them.
-fn sweep_stale(base: &OwnedFd) {
-    let Ok(read) = rustix::fs::openat(base, ".", DIR_RDONLY, Mode::empty()) else {
-        return;
-    };
-    let Ok(entries) = Dir::read_from(&read) else {
-        return;
-    };
-    let me = rustix::process::geteuid().as_raw();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Ok(text) = name.to_str() else { continue };
-        let stale = text
-            .strip_prefix("sanoid-")
-            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !stale || entry.file_type() != rustix::fs::FileType::Directory {
-            continue;
-        }
-        let Ok(dir) = rustix::fs::openat(base, name, DIR_RDONLY, Mode::empty()) else {
-            continue;
-        };
-        if rustix::fs::fstat(&dir).is_ok_and(|st| st.st_uid == me) {
-            empty_dir(&dir);
-            let _ = rustix::fs::unlinkat(base, name, AtFlags::REMOVEDIR);
-        }
-    }
 }
 
 /// The check command over `scratch` (see the module docs).

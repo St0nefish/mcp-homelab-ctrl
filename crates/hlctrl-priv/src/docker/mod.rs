@@ -654,6 +654,45 @@ pub fn image_inspect(
         .map_err(|e| bad_output(&e))
 }
 
+/// What docker has under the tag `image`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltImage {
+    pub id: String,
+    /// The compose project that built it, which compose labels it with.
+    pub project: Option<String>,
+}
+
+/// `None` for an image docker does not have.
+///
+/// # Errors
+///
+/// As [`image_inspect`].
+pub fn built_image(
+    programs: &Programs,
+    image: &ImageRef,
+) -> Result<Option<BuiltImage>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["image", "inspect", "--format"])
+        // `.ID`, the field: with the JSON's `.Id` docker falls back to the
+        // JSON, where an image without labels is an error.
+        .lit(r#"{{.ID}} {{index .Config.Labels "com.docker.compose.project"}}"#)
+        .end_of_options()
+        .arg(image)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    let text = String::from_utf8_lossy(out.stdout_bytes());
+    let line = crate::line::strip_line_ending(&text);
+    let (id, project) = line.split_once(' ').unwrap_or((line, ""));
+    Ok(Some(BuiltImage {
+        id: id.to_string(),
+        project: Some(project.to_string()).filter(|p| !p.is_empty()),
+    }))
+}
+
 /// The overlay2 layer directories of `image`, top-most first; `None` when
 /// docker stores it another way, has no such image, or the read fails
 /// ([`parse::image_layers`]).

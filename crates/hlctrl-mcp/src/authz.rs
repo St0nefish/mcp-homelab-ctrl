@@ -88,6 +88,7 @@ use hlctrl_core::fs::zfs_mutate::CreateRequest;
 use hlctrl_core::fs::{report, resolve};
 use hlctrl_core::inspect::inspect_of;
 use hlctrl_core::inventory::Inventory;
+use hlctrl_core::kube;
 use hlctrl_core::logs::{ContainerLogs, HostLogs, read_container_logs, read_host_logs};
 use hlctrl_core::node_ops;
 use hlctrl_core::op_target::OpTarget;
@@ -258,6 +259,10 @@ pub(crate) enum ComposeScope {
 #[derive(Debug, Clone)]
 pub(crate) struct Container(pub ServiceMatch);
 
+/// One k3s container, as discovery resolved it.
+#[derive(Debug, Clone)]
+pub(crate) struct Pod(pub kube::KubeContainer);
+
 /// An inventory node, by the name the call gave.
 #[derive(Debug, Clone)]
 pub(crate) struct Node(pub String);
@@ -400,6 +405,43 @@ impl Subject for Container {
 
     fn containers(&self) -> Vec<&ServiceMatch> {
         vec![&self.0]
+    }
+}
+
+/// The k3s scope of a read already authorized on `k`: its namespace alone,
+/// for a caller that is not the admin.
+fn of_pod(caller: CallerRole, k: &kube::KubeContainer) -> kube::Scope {
+    use hlctrl_core::priv_client::proto::kube_ops::Namespace;
+    use hlctrl_core::priv_client::proto::kube_write::KubeTenant;
+    match caller {
+        CallerRole::Admin => kube::Scope::Admin,
+        CallerRole::Tenant(_) => kube::Scope::Tenant(BTreeMap::from([(
+            k.node.clone(),
+            KubeTenant {
+                namespaces: Namespace::parse(&k.namespace).into_iter().collect(),
+                exec_privileged: false,
+            },
+        )])),
+    }
+}
+
+/// What [`HomelabServer::pod_target`] found.
+#[derive(Default)]
+pub(crate) struct PodTarget {
+    /// `None` when the read is Docker's.
+    pub(crate) pod: Option<(Inventory, Authorized<Pod>)>,
+    /// What the resolution could not see ([`kube::ReadTarget::notes`]).
+    pub(crate) notes: Vec<String>,
+}
+
+impl Subject for Pod {
+    fn targets(&self) -> Vec<OpTarget> {
+        vec![OpTarget::Pod {
+            node: self.0.node.clone(),
+            namespace: self.0.namespace.clone(),
+            pod: self.0.pod.clone(),
+            container: self.0.container.clone(),
+        }]
     }
 }
 
@@ -551,6 +593,8 @@ fn kind_name(t: &OpTarget) -> &'static str {
     match t {
         OpTarget::Project { .. } => "project",
         OpTarget::Container { .. } => "container",
+        OpTarget::Pod { .. } => "pod",
+        OpTarget::Namespace { .. } => "namespace",
         OpTarget::Path { .. } => "path",
         OpTarget::Dataset { .. } => "dataset",
         OpTarget::Mountpoint { .. } => "mountpoint",
@@ -1575,6 +1619,103 @@ impl HomelabServer {
             discovery::resolve_container(matches, node, service),
         )?;
         Ok((inv, self.authorize(principal, op, Container(m))?))
+    }
+
+    /// The k3s container `service` means for a read, authorized; none when
+    /// the read is Docker's ([`kube::read_target`]). A caller without a k3s
+    /// scope is never told whether k3s holds the name: its call goes to
+    /// Docker, or is refused when it asks for k3s outright. A grant's name is
+    /// looked for in its namespaces first, and not in Docker beside them: an
+    /// ambiguity would tell it of a container outside its rules.
+    pub(crate) async fn pod_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        engine: Option<kube::Engine>,
+    ) -> Result<PodTarget, HlError> {
+        let scope = crate::k3s::scope(principal, op);
+        let asked = engine == Some(kube::Engine::Kubernetes);
+        if scope.is_empty() {
+            if asked {
+                let named = json!({"type": "service", "service": service, "node": node});
+                return Err(self.refuse(op, named, "no rule covers a k3s pod"));
+            }
+            return Ok(PodTarget::default());
+        }
+        let inv = self.load_inventory().await?;
+        let (engine, or_docker) = match &scope {
+            kube::Scope::Tenant(_) if engine.is_none() && !service.contains('/') => {
+                if !inv.helper_nodes().any(|(n, e)| {
+                    e.kubernetes && node.is_none_or(|w| w == n) && scope.role(n).is_some()
+                }) {
+                    return Ok(PodTarget::default());
+                }
+                (Some(kube::Engine::Kubernetes), true)
+            }
+            _ => (engine, false),
+        };
+        let runner = self.runner.as_ref();
+        let found =
+            match kube::read_target(runner, &inv, &self.cfg, &scope, service, node, engine).await {
+                Err(HlError::NotFound { .. }) if or_docker => return Ok(PodTarget::default()),
+                // A k3s that cannot be asked takes nothing from what the
+                // grant may do in Docker. An answer that holds, holds.
+                Err(
+                    e @ (HlError::Helper { .. }
+                    | HlError::Unreachable { .. }
+                    | HlError::NodePolicy { .. }),
+                ) if or_docker => {
+                    return Ok(PodTarget {
+                        pod: None,
+                        notes: vec![format!(
+                            "k3s could not be asked for {service}: {}",
+                            hlctrl_core::error::error_chain(&e)
+                        )],
+                    });
+                }
+                other => other?,
+            };
+        Ok(PodTarget {
+            pod: found
+                .pod
+                .map(|k| Ok::<_, HlError>((inv, self.authorize(principal, op, Pod(k))?)))
+                .transpose()?,
+            notes: found.notes,
+        })
+    }
+
+    /// Read the log of the authorized k3s container, from its node or Loki.
+    pub(crate) async fn read_pod_logs(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Pod>,
+        plan: &ContainerLogs,
+        loki: Option<&GatedLoki>,
+    ) -> Result<hlctrl_core::types::LogsResult, HlError> {
+        auth.require(LOGS_OP)?;
+        let loki = loki.map(|l| l.pod(&auth)).transpose()?;
+        let runner = self.runner.as_ref();
+        let scope = of_pod(auth.caller(), &auth.subject.0);
+        kube::logs_of(runner, inv, &self.cfg, &scope, loki, &auth.subject.0, plan).await
+    }
+
+    pub(crate) async fn inspect_pod(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Pod>,
+    ) -> Result<kube::KubeInspectResult, HlError> {
+        auth.require("container.inspect")?;
+        let scope = of_pod(auth.caller(), &auth.subject.0);
+        kube::inspect_of(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &scope,
+            &auth.subject.0,
+        )
+        .await
     }
 
     /// Resolve `service` to the one running container a `docker exec` runs
@@ -4286,16 +4427,19 @@ impl HomelabServer {
     }
 
     /// `system.stats` on the authorized node, asked in the caller's role: the
-    /// helper withholds the process list from a tenant.
+    /// helper withholds the process list from a tenant. What its k3s runs is
+    /// added for a `principal` that may look at it: a client restricted to
+    /// rules acts as the admin and still may not.
     pub(crate) async fn node_stats_on(
         &self,
+        principal: &Principal,
         auth: &Authorized<Node>,
         window_seconds: Option<u32>,
         top: Option<u32>,
-    ) -> Result<hlctrl_core::priv_client::proto::system_ops::SystemStatsResult, HlError> {
+    ) -> Result<kube::NodeStats, HlError> {
         auth.require("node.stats")?;
         let inv = self.load_inventory().await?;
-        node_ops::node_stats(
+        let system = node_ops::node_stats(
             self.runner.as_ref(),
             &inv,
             &self.cfg.deploy_user,
@@ -4304,7 +4448,10 @@ impl HomelabServer {
             top,
             auth.caller(),
         )
-        .await
+        .await?;
+        let scope = crate::k3s::scope(principal, auth.op());
+        let runner = self.runner.as_ref();
+        Ok(kube::with_stats(runner, &inv, &self.cfg, &scope, &auth.0, system).await)
     }
 
     pub(crate) async fn docker_image_prune_on(
@@ -4680,10 +4827,11 @@ pub(crate) const HOST_LOGS_OP: &str = "logs.host_read";
 
 /// The shared Loki client ([`hlctrl_core::loki::Loki`], which takes no
 /// witness because the CLI uses it too) as the server holds it. The client
-/// is reached only through [`Self::container`] and [`Self::host`], each of
+/// is reached only through [`Self::container`], [`Self::pod`] and [`Self::host`], each of
 /// which takes the witness of its own op on the subject the query names;
-/// both are private to this module, whose read wrappers
-/// ([`HomelabServer::read_logs`], [`HomelabServer::read_node_logs`]) are a
+/// all are private to this module, whose read wrappers
+/// ([`HomelabServer::read_logs`], [`HomelabServer::read_pod_logs`],
+/// [`HomelabServer::read_node_logs`]) are a
 /// handler's only way to a Loki query.
 pub(crate) struct GatedLoki(hlctrl_core::loki::Loki);
 
@@ -4695,6 +4843,13 @@ impl GatedLoki {
     /// The client, for a container read `auth` authorizes for
     /// [`LOGS_OP`]: the selector is built from the container it carries.
     fn container(&self, auth: &Authorized<Container>) -> Result<&hlctrl_core::loki::Loki, HlError> {
+        auth.require(LOGS_OP)?;
+        Ok(&self.0)
+    }
+
+    /// The client, for a read of the k3s container `auth` authorizes for
+    /// [`LOGS_OP`]: the selector is built from the container it carries.
+    fn pod(&self, auth: &Authorized<Pod>) -> Result<&hlctrl_core::loki::Loki, HlError> {
         auth.require(LOGS_OP)?;
         Ok(&self.0)
     }
@@ -4976,20 +5131,45 @@ impl HomelabServer {
         let named = json!({"type": "service", "service": service, "node": node});
         let scope = self.list_scope(gate, node, &named)?;
         let inv = self.load_inventory().await?;
-        let found = discovery::which_scoped(
-            self.runner.as_ref(),
-            &inv,
-            &self.cfg,
-            service,
-            node,
-            principal.name_match(),
-            &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
-        )
-        .await;
+        let k3s = crate::k3s::scope(principal, gate.op);
+        let found = if k3s == kube::Scope::Admin {
+            kube::which(self.runner.as_ref(), &inv, &self.cfg, &k3s, service, node).await
+        } else {
+            discovery::which_scoped(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                service,
+                node,
+                principal.name_match(),
+                &|n| scope.as_ref().is_none_or(|s| s.contains(n)),
+            )
+            .await
+        };
         let mut found = self.conceal(principal, gate.op, &named, found)?;
         self.fill_roots(principal, gate.op, &inv, &mut found.matches, true)
             .await?;
         found.matches.retain(|m| gate.keep(&container_of(m)));
+        // A tenant's namespaces, beside the Docker search its own rules bound.
+        if k3s != kube::Scope::Admin {
+            kube::add_which(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                &k3s,
+                service,
+                node,
+                &mut found,
+            )
+            .await;
+            found.kubernetes.retain(|m| {
+                gate.keep(&OpTarget::Namespace {
+                    node: m.node.clone(),
+                    namespace: m.workload.namespace.clone(),
+                    object: format!("{} {}", m.workload.kind, m.workload.name),
+                })
+            });
+        }
         // A skipped node is reported only to a caller that may see the node:
         // the same scope the search was confined to.
         found
@@ -5028,6 +5208,7 @@ impl HomelabServer {
             inv,
             cfg: &self.cfg,
             caller,
+            kubernetes: kube::Scope::Tenant(BTreeMap::new()),
         }
     }
 
@@ -5145,19 +5326,21 @@ impl HomelabServer {
         if nodes.is_empty() && !unreachable.is_empty() {
             return Err(unreachable.swap_remove(0).1);
         }
-        let r = self
-            .explore(&inv, principal.caller_role())
-            .which_path(path, &nodes)
-            .await
-            .map(|mut r| {
-                r.which.skipped.extend(unreachable.iter().map(|(n, e)| {
-                    hlctrl_core::types::SkippedNode {
-                        node: n.clone(),
-                        error: hlctrl_core::error::error_chain(e),
-                    }
-                }));
-                r
-            });
+        let r = hlctrl_core::explore::Explore {
+            kubernetes: crate::k3s::scope(principal, gate.op),
+            ..self.explore(&inv, principal.caller_role())
+        }
+        .which_path(path, &nodes)
+        .await
+        .map(|mut r| {
+            r.which.skipped.extend(unreachable.iter().map(|(n, e)| {
+                hlctrl_core::types::SkippedNode {
+                    node: n.clone(),
+                    error: hlctrl_core::error::error_chain(e),
+                }
+            }));
+            r
+        });
         let r = self.conceal(principal, gate.op, &named, r)?;
         let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
         keep_next(principal, &mut v);
@@ -5299,7 +5482,22 @@ impl HomelabServer {
             },
         )
         .await;
-        self.conceal(principal, op, &named, result)
+        let mut result = self.conceal(principal, op, &named, result)?;
+        let k3s = crate::k3s::scope(principal, op);
+        if !k3s.is_empty() {
+            kube::add_status(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                &k3s,
+                node,
+                match_name,
+                all,
+                &mut result,
+            )
+            .await;
+        }
+        Ok(result)
     }
 
     /// `homelab_nodes`: the inventory's nodes the gate keeps.

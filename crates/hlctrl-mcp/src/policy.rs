@@ -293,6 +293,8 @@
 //!   project.
 //! - `job.remove` — `homelab_job_remove`. Its project is the resolved compose
 //!   project.
+//! - `kube.apply`, `kube.scale`, `kube.remove`, `kube.exec`,
+//!   `kube.copy_in`, `kube.pull`, `kube.create`, `kube.build`, `kube.job`, `kube.job_remove` — the `homelab_k3s_*` tools. They have no project.
 //! - `changelog.add` — `homelab_changelog_add`. (`changelog.list`/`.show` are
 //!   read-only and untracked here; they fall back to the global default,
 //!   which matches their current unauthenticated behaviour.)

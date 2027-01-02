@@ -660,6 +660,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         }
     }
     let ask = ApprovalAsk {
+        starts: false,
         op: Lifecycle::Teardown.op().to_string(),
         node: node.clone(),
         project: at.project.to_string(),

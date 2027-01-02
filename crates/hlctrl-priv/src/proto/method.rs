@@ -154,6 +154,29 @@ methods! {
     StorageIdentify => "storage.identify",
     // Live CPU, memory and GPU use.
     SystemStats => "system.stats",
+    // §11.15
+    KubeList => "kube.list",
+    KubePod => "kube.pod",
+    KubeLogs => "kube.logs",
+    KubeStats => "kube.stats",
+    KubeDiff => "kube.diff",
+    KubeApply => "kube.apply",
+    KubeRemove => "kube.remove",
+    KubeScale => "kube.scale",
+    KubeExec => "kube.exec",
+    KubeCopyIn => "kube.copy_in",
+    KubeImage => "kube.image",
+    KubePull => "kube.pull",
+    KubeImageLoad => "kube.image_load",
+    KubeJobStart => "kube.job_start",
+    KubeJobList => "kube.job_list",
+    KubeJobRemove => "kube.job_remove",
+    KubeSecretList => "kube.secret_list",
+    KubeSecretSet => "kube.secret_set",
+    KubeCreate => "kube.create",
+    KubeSecretGenerate => "kube.secret_generate",
+    KubeSecretCopy => "kube.secret_copy",
+    KubeSecretDelete => "kube.secret_delete",
 }
 
 impl Method {
@@ -218,8 +241,30 @@ impl Method {
             | Method::HostRefScan
             | Method::StorageIdentify
             | Method::SystemStats
+            | Method::KubeList
+            | Method::KubePod
+            | Method::KubeLogs
+            | Method::KubeStats
+            | Method::KubeDiff
+            | Method::KubeImage
+            | Method::KubeJobList
+            | Method::KubeSecretList
             | Method::ComposeNetworks => false,
-            Method::PolicySync
+            Method::KubeApply
+            | Method::KubeRemove
+            | Method::KubeScale
+            | Method::KubeExec
+            | Method::KubeCopyIn
+            | Method::KubePull
+            | Method::KubeImageLoad
+            | Method::KubeJobStart
+            | Method::KubeJobRemove
+            | Method::KubeSecretSet
+            | Method::KubeCreate
+            | Method::KubeSecretGenerate
+            | Method::KubeSecretCopy
+            | Method::KubeSecretDelete
+            | Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
@@ -359,6 +404,27 @@ impl Method {
             | Method::SecretDirEnsure
             | Method::HostRefScan
             | Method::SystemStats
+            | Method::KubeList
+            | Method::KubePod
+            | Method::KubeLogs
+            | Method::KubeStats
+            | Method::KubeDiff
+            | Method::KubeApply
+            | Method::KubeRemove
+            | Method::KubeScale
+            | Method::KubeExec
+            | Method::KubeCopyIn
+            | Method::KubePull
+            | Method::KubeImageLoad
+            | Method::KubeJobStart
+            | Method::KubeJobList
+            | Method::KubeJobRemove
+            | Method::KubeSecretList
+            | Method::KubeSecretSet
+            | Method::KubeCreate
+            | Method::KubeSecretGenerate
+            | Method::KubeSecretCopy
+            | Method::KubeSecretDelete
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet
@@ -376,6 +442,7 @@ impl Method {
             | Method::ProcMounts
             | Method::NfsdClients
             | Method::DockerPs
+            | Method::KubeImage
             | Method::DockerImageInspect
             | Method::DockerImagePrune
             | Method::DockerImageLs
@@ -473,6 +540,7 @@ mod tests {
             Method::DockerImagePrune,
             Method::DockerContainerRemove,
             Method::DockerCopyIn,
+            Method::KubeCopyIn,
             Method::ComposeRun,
             Method::ComposeBuild,
             Method::ComposeOneshot,

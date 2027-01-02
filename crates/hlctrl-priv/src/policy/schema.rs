@@ -60,6 +60,10 @@ pub struct PolicyFile {
     /// refused. Not part of `meta.policy_get`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanoid: Option<SanoidSection>,
+    /// `kube.*` (§11.15): the node's opt-in to the reads of its k3s. Absent,
+    /// every `kube.*` op is `unavailable`. Not part of `meta.policy_get`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesSection>,
     /// `btrfs` (§11.7): where the btrfs subvolume ops may create and delete.
     /// Absent, `btrfs.subvolume_create`, `btrfs.subvolume_delete` and
     /// `btrfs.snapshot_delete` are refused (`denied`, rule
@@ -79,6 +83,17 @@ pub struct BtrfsSection {
     /// The `fs` path rules apply as well; this list only narrows them.
     #[serde(default, deserialize_with = "null_default")]
     pub subvolumes: Vec<String>,
+}
+
+/// `kubernetes`: the opt-in of the `kube.*` ops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesSection {
+    /// Absolute, normalized path of the directory that holds one kustomize
+    /// directory per application. The values under each one's `secrets/` are
+    /// scrubbed from what the `kube.*` ops return.
+    pub manifests: String,
 }
 
 /// `sanoid`: the opt-in of the `sanoid.*` ops.

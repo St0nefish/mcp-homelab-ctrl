@@ -1,6 +1,6 @@
 //! The op handlers of §11.2 (`meta.policy_get`, `policy.sync`), §11.4 (`path.*`, `dir.*`,
 //! `file.*`), §11.5 (`secret.*`), §11.6 (`zfs.*`), §11.7 (`btrfs.*`), §11.8
-//! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`) and §11.10 (`compose.*`).
+//! (`proc.*`, `nfsd.*`), §11.9 (`docker.*`), §11.10 (`compose.*`) and §11.15 (`kube.*`).
 //!
 //! Every handler follows one shape: decode typed params (the dispatcher's
 //! job), look the root up, check the policy and the floor on the real path
@@ -16,6 +16,7 @@ pub mod docker;
 pub mod file;
 pub mod host;
 pub mod integrity;
+pub mod kube;
 pub mod meta;
 pub mod path;
 pub mod policy;
@@ -129,6 +130,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     host::register(d, rt);
     storage::register(d, rt);
     system::register(d, rt);
+    kube::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +502,21 @@ fn lexical_project_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
         .map(|r| c[r.path.depth()..].to_vec())
 }
 
+/// The components of `abs` below the node's k3s manifests directory, as
+/// [`lexical_project_rel`] matches them, for the floor's `secret_dir` test: a
+/// `secrets` directory there is what a kustomization makes Secrets from. The
+/// manifests directory stands as the first component, since it can have a
+/// `secrets/` itself.
+fn lexical_manifests_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
+    let base = rt.policy.kubernetes()?.manifests();
+    let (c, depth) = (abs.components(), base.depth());
+    let beneath = c.len() >= depth
+        && c.iter()
+            .zip(base.components())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    (beneath && depth > 0).then(|| c[depth - 1..].to_vec())
+}
+
 /// The floor rule that judges `op` on `abs` for `caller`: the helper's own
 /// files ([`integrity::HelperFiles::judge`]) and [`floor_binding`], the
 /// stricter winning ([`crate::floor::stricter`]). `project_rel` is `abs`
@@ -512,6 +529,9 @@ fn lexical_project_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
 /// meets `secret_dir` exactly as the live file would. Every candidate is
 /// judged and the strictest answer holds: a guess that names no real
 /// original can only refuse more.
+///
+/// A `secrets/` in the node's k3s manifests directory is a `secret_dir` too,
+/// whatever root the path was named by.
 pub fn path_floor(
     rt: &Runtime,
     abs: &NormPath,
@@ -524,13 +544,16 @@ pub fn path_floor(
         integrity::HelperFiles::of(rt).judge(abs, op, caller, ancestors),
         floor_binding(abs, project_rel, op, caller),
     );
+    let judged = |acc, at: &NormPath, rel: Option<Vec<String>>| {
+        let rel: Option<Vec<&str>> = rel.as_ref().map(|r| r.iter().map(String::as_str).collect());
+        crate::floor::stricter(acc, floor_binding(at, rel.as_deref(), op, caller))
+    };
+    let own = judged(own, abs, lexical_manifests_rel(rt, abs));
     crate::floor::snapshot_live_paths(abs)
         .iter()
         .fold(own, |acc, live| {
-            let rel = lexical_project_rel(rt, live);
-            let rel: Option<Vec<&str>> =
-                rel.as_ref().map(|r| r.iter().map(String::as_str).collect());
-            crate::floor::stricter(acc, floor_binding(live, rel.as_deref(), op, caller))
+            let acc = judged(acc, live, lexical_project_rel(rt, live));
+            judged(acc, live, lexical_manifests_rel(rt, live))
         })
 }
 

@@ -618,6 +618,7 @@ mod tests {
             enabled: true,
             helper: true,
             lan_ip: None,
+            kubernetes: false,
         }
     }
 
@@ -633,6 +634,7 @@ mod tests {
             enabled: true,
             helper: true,
             lan_ip: None,
+            kubernetes: false,
         }
     }
 
@@ -648,6 +650,7 @@ mod tests {
             enabled: true,
             helper: true,
             lan_ip: None,
+            kubernetes: false,
         }
     }
 

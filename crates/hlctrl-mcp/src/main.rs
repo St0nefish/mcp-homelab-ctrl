@@ -61,6 +61,7 @@
 //! or `SSH_IDENTITY_OP_REF` for the SSH key (written to tmpfs). The service
 //! account token is the one credential still mounted. See [`startup_secrets`].
 
+use crate::k3s::secrets::Place;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -85,6 +86,7 @@ mod grants;
 mod health;
 mod history;
 mod infra_issue;
+mod k3s;
 mod lifecycle;
 mod liveness;
 mod mcp_trace;
@@ -944,6 +946,14 @@ struct LogsParams {
     /// `invalid_input`); `loki` forces Loki.
     #[serde(default)]
     source: hlctrl_core::logs::SourceArg,
+    /// k3s only: the log of the container's previous run, which says why it restarted. Read from
+    /// the node, so refused with a value only Loki serves.
+    #[serde(default)]
+    previous: bool,
+    /// Which engine to read on a node that runs both: `docker` or
+    /// `kubernetes` (k3s). Needed only when both have the name.
+    #[serde(default)]
+    engine: Option<hlctrl_core::kube::Engine>,
 }
 
 fn default_true() -> bool {
@@ -961,11 +971,15 @@ struct InspectParams {
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
+    /// Which engine to read on a node that runs both: `docker` or
+    /// `kubernetes` (k3s). Needed only when both have the name.
+    #[serde(default)]
+    engine: Option<hlctrl_core::kube::Engine>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CheckParams {
-    /// Service name.
+    /// Service name; or a k3s workload, `<namespace>/<name>`.
     service: String,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
@@ -1311,12 +1325,35 @@ struct FileAttrsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretListParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
 }
+
+/// The two things a secret can belong to, as each tool's arguments name them.
+macro_rules! placed {
+    ($($params:ty),+) => {$(
+        impl $params {
+            fn place(&self) -> Result<Place<'_>, HlError> {
+                Place::of(("service", "app"), self.service.as_deref(), self.app.as_deref())
+            }
+        }
+    )+};
+}
+placed!(
+    SecretListParams,
+    SecretSetParams,
+    SecretGenerateParams,
+    SecretDeleteParams
+);
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeBaselineParams {
@@ -1799,8 +1836,14 @@ struct ComposeStandardsParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretSetParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -1862,8 +1905,14 @@ struct SecretCheckParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretGenerateParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -1947,8 +1996,14 @@ struct SecretWireParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretDeleteParams {
-    /// Service name.
-    service: String,
+    /// Service name. Either this or `app`.
+    #[serde(default)]
+    service: Option<String>,
+    /// A k3s application, in place of `service`: the secret is a file in the
+    /// `secrets/` of its directory, which its kustomization's
+    /// `secretGenerator` reads.
+    #[serde(default)]
+    app: Option<String>,
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
@@ -1988,16 +2043,27 @@ struct SecretDeleteParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SecretCopyParams {
-    /// The service whose secret is copied.
-    from_service: String,
+    /// The service whose secret is copied. Either this or `from_app`.
+    #[serde(default)]
+    from_service: Option<String>,
+    /// The k3s application whose secret is copied; only to another one
+    /// (`to_app`).
+    #[serde(default)]
+    from_app: Option<String>,
     /// The source secret's name in `from_service`'s secret directory.
     from_name: String,
     /// The env-file key to copy, when `from_name` ends `.env` (required
     /// then, refused otherwise).
     #[serde(default)]
     from_key: Option<String>,
-    /// The service the secret is copied to, on the same node.
-    to_service: String,
+    /// The service the secret is copied to, on the same node. Either this or
+    /// `to_app`.
+    #[serde(default)]
+    to_service: Option<String>,
+    /// The k3s application the secret is copied to, on the same node. Out of a
+    /// compose project (`from_service`) the admin only.
+    #[serde(default)]
+    to_app: Option<String>,
     /// The destination secret's name in `to_service`'s secret directory.
     to_name: String,
     /// The env-file key to set, when `to_name` ends `.env` (required then,
@@ -2167,7 +2233,7 @@ struct ChangelogSearchParams {
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
     /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations,
-    /// standards, lifecycle, discovery, refusals, limits. Omit for the whole document.
+    /// standards, lifecycle, discovery, k3s, refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
 }
@@ -3009,6 +3075,376 @@ fn exec_recorded_argv(argv: &[&str]) -> (Value, bool) {
     }
 }
 
+/// The workload kinds the k3s tools act on.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+enum K3sWorkloadKind {
+    Deployment,
+    StatefulSet,
+    DaemonSet,
+}
+
+impl From<K3sWorkloadKind> for hlctrl_core::kube::write::WorkloadKind {
+    fn from(k: K3sWorkloadKind) -> Self {
+        match k {
+            K3sWorkloadKind::Deployment => Self::Deployment,
+            K3sWorkloadKind::StatefulSet => Self::StatefulSet,
+            K3sWorkloadKind::DaemonSet => Self::DaemonSet,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sDiffParams {
+    /// The application: the name of its directory in the node's manifests
+    /// directory.
+    app: String,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Also delete what an earlier apply made and the manifests no longer
+    /// hold.
+    #[serde(default)]
+    prune: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sApplyParams {
+    /// The application: the name of its directory in the node's manifests
+    /// directory.
+    app: String,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Also delete what an earlier apply made and the manifests no longer
+    /// hold (the diff's `orphans`), but never a PersistentVolumeClaim.
+    #[serde(default)]
+    prune: bool,
+    /// How long to wait for the workloads' new pods to be ready, in seconds:
+    /// 0 to 300 (default 60). The change stays whether they are or not.
+    #[serde(default)]
+    wait_seconds: Option<u32>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+/// What `homelab_k3s_scale` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum K3sScaleAction {
+    /// Replace the pods, as the workload's update strategy does.
+    Restart,
+    /// Scale to no pods, remembering how many there were.
+    Stop,
+    /// Bring back as many pods as before the stop.
+    Start,
+    /// Scale to `replicas` pods.
+    Scale,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sScaleParams {
+    /// The workload: `<namespace>/<name>`.
+    workload: String,
+    action: K3sScaleAction,
+    /// With `scale` only: how many pods, 0 to 100.
+    #[serde(default)]
+    replicas: Option<u32>,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// How long to wait for the workloads' new pods to be ready, in seconds:
+    /// 0 to 300 (default 60). The change stays whether they are or not.
+    #[serde(default)]
+    wait_seconds: Option<u32>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sRemoveParams {
+    /// The application: the name of its directory in the node's manifests
+    /// directory.
+    app: String,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Say what would be deleted, and delete nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sExecParams {
+    /// The pod: `<namespace>/<pod or workload>[/<container>]`.
+    pod: String,
+    /// The command as an argv array: 1 to 64 elements, the first the program.
+    /// Never a shell string: for a pipeline pass ["sh", "-c", "..."].
+    argv: Vec<String>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Stop reading after this many seconds, 1 to 3600 (default 60).
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    /// Stop reading once stdout and stderr together pass this many bytes
+    /// (default 1048576).
+    #[serde(default)]
+    max_output_bytes: Option<u32>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sStorage {
+    /// Where the container sees the volume, absolute.
+    path: String,
+    /// Its size: a whole number of Mi, Gi or Ti (`5Gi`).
+    size: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sCreateParams {
+    /// The application's name: its directory, and its objects' name (a-z, 0-9
+    /// and -).
+    app: String,
+    /// The namespace its objects go in. It must be there before an apply.
+    namespace: String,
+    /// The image. On `latest` unless `pin_reason` says why not; never a digest.
+    image: String,
+    /// Why the image is on another tag than `latest` (written beside it).
+    #[serde(default)]
+    pin_reason: Option<String>,
+    /// The port it listens on: makes a Service, and a readiness probe of it.
+    #[serde(default)]
+    port: Option<u16>,
+    /// The HTTP path the readiness probe asks, instead of only connecting.
+    #[serde(default)]
+    probe_path: Option<String>,
+    /// The DNS name an Ingress routes to the port.
+    #[serde(default)]
+    host: Option<String>,
+    /// Environment variables. Never a secret: those go through the
+    /// homelab_secret_* tools.
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    /// Volumes the cluster makes for it.
+    #[serde(default)]
+    storage: Vec<K3sStorage>,
+    /// The container's arguments, instead of the image's own.
+    #[serde(default)]
+    argv: Vec<String>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sPullParams {
+    /// The workload whose images to pull: `<namespace>/<name>`.
+    workload: String,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sBuildParams {
+    /// The workload the images are for: `<namespace>/<name>`.
+    workload: String,
+    /// The compose project, on the same node, whose `build` sections make
+    /// them. It need not run.
+    service: String,
+    /// Build without the cache.
+    #[serde(default)]
+    no_cache: bool,
+    /// Pull the base images first.
+    #[serde(default)]
+    pull: bool,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+/// The file one `homelab_k3s_copy_in` call writes: `content` or
+/// `content_base64`, never both.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sCopyInParams {
+    /// The pod: `<namespace>/<pod or workload>[/<container>]`.
+    pod: String,
+    /// The path inside the container the file lands at: absolute, in a
+    /// directory that exists.
+    path: String,
+    /// The file as text. At most 16777216 bytes.
+    #[serde(default)]
+    content: Option<String>,
+    /// The file as base64, for bytes that are not text.
+    #[serde(default)]
+    content_base64: Option<String>,
+    /// The sha256 the content must hash to, 64 lowercase hex (optional).
+    #[serde(default)]
+    sha256: Option<String>,
+    /// Three or four octal digits, at most 2777. Unnamed: the mode of the
+    /// file that is replaced, else 0644.
+    #[serde(default)]
+    mode: Option<String>,
+    /// `uid:gid`, both decimal numbers, for a container that runs as root.
+    /// Unnamed: the owner of the file that is replaced, else the container's
+    /// own user.
+    #[serde(default)]
+    owner: Option<String>,
+    /// Replace a file that is already at `path`. A directory or a link is
+    /// never replaced.
+    #[serde(default)]
+    overwrite: bool,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sJobStartParams {
+    /// The workload the job's pod is made like: `<namespace>/<name>`.
+    workload: String,
+    /// The command as an argv array, run in place of the image's entrypoint.
+    argv: Vec<String>,
+    /// The container of the workload to run as; needed only when it has
+    /// several (optional).
+    #[serde(default)]
+    container: Option<String>,
+    /// Needed only when workloads of two kinds have the name (optional).
+    #[serde(default)]
+    kind: Option<K3sWorkloadKind>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sJobStatusParams {
+    /// One job: `<namespace>/<name>`, as homelab_k3s_job_start returned it.
+    /// Omit it to list them all (optional).
+    #[serde(default)]
+    job: Option<String>,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct K3sJobRemoveParams {
+    /// The job: `<namespace>/<name>`, as homelab_k3s_job_start returned it.
+    job: String,
+    /// Needed only when several nodes run k3s (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+    /// Whether the change is written to the changelog, as for the other
+    /// tools. Omitted: recorded when a `reason` is given, unless server.yaml
+    /// says otherwise. Operators only may pass `false`.
+    #[serde(default)]
+    changelog: Option<bool>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct LockStatusParams {
     /// The inventory node to ask.
@@ -3407,7 +3843,11 @@ impl HomelabServer {
                        the project and service binds that own or use it, and its dataset; \
                        call this before any destructive operation on a path. Unreachable \
                        nodes do not fail a search over several nodes: they are listed in \
-                       `skipped`. Start here before any other tool that takes a service."
+                       `skipped`. For an operator, `kubernetes` holds what matches on the \
+                       nodes that run k3s (a namespace, workload, pod or container name, or \
+                       `<namespace>/<workload or pod>`): each workload with its pods. Those \
+                       are read-only here: homelab_logs, homelab_inspect, homelab_status. \
+                       Start here before any other tool that takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
@@ -3469,7 +3909,9 @@ impl HomelabServer {
         description = "Query container status across nodes: running containers per node, or \
                        stopped ones too with `all`. Use it for \"what is down?\" sweeps; \
                        `match` filters by container-name substring (a grant matches whole \
-                       names only). To locate one named service use homelab_which; for why a \
+                       names only). On a node that runs k3s an operator also gets \
+                       `kubernetes`: its workloads (`desired` and `ready` pods) and pods. \
+                       To locate one named service use homelab_which; for why a \
                        container is down read homelab_logs."
     )]
     async fn homelab_status(&self, Parameters(p): Parameters<StatusParams>) -> Json<ToolOutput> {
@@ -3520,11 +3962,25 @@ impl HomelabServer {
                        (is_stale), and optionally whether the registry has a newer image \
                        (update_available; null with registry.state check_failed when the \
                        registry could not tell). Read-only: no containers are started, stopped, \
-                       or pulled. `errors` lists each target or container that could not be checked, \
+                       or pulled. A k3s workload is named `<namespace>/<name>`. `errors` lists each target or container that could not be checked, \
                        each with its node, project and an `error` envelope."
     )]
     async fn homelab_check(&self, Parameters(p): Parameters<CheckParams>) -> Json<ToolOutput> {
         const OP: &str = "compose.check";
+        // No compose project's name holds a `/`; a workload's always does.
+        if p.service.contains('/') {
+            let checked = async {
+                let principal = Self::caller()?;
+                self.k3s_check(&principal, &p.service, p.node.as_deref(), p.registry)
+                    .await
+            };
+            return reply(checked.await.map(|c| {
+                json!({
+                    "checks": c.checks,
+                    "errors": c.errors.iter().map(hlctrl_compose::checker::container_error).collect::<Vec<_>>(),
+                })
+            }));
+        }
         let results = async {
             let principal = Self::caller()?;
             // A grant checks only the projects it may; when it may check
@@ -3654,7 +4110,10 @@ impl HomelabServer {
                     .btrfs_target(&principal, OP, &p.dataset, p.node.as_deref())
                     .await?;
                 let pre = self.btrfs_preflight_of(&auth).await?;
-                return Ok(node_body(&auth.node, &pre, None));
+                let mut body = node_body(&auth.node, &pre, None);
+                self.note_k3s_users(&principal, &auth.node, &[&pre.dataset], &mut body)
+                    .await?;
+                return Ok(body);
             }
             let auth = self
                 .dataset_target(&principal, OP, &p.dataset, p.node.as_deref())
@@ -3663,10 +4122,10 @@ impl HomelabServer {
             let pre = self.dataset_preflight_of(&auth).await?;
             // The report carries no node; this tool adds the inventory
             // name, as `homelab_dataset_destroy` does.
-            let mut body = serde_json::to_value(&pre).unwrap_or_else(|_| json!({}));
-            if let Value::Object(m) = &mut body {
-                m.insert("node".to_string(), json!(auth.node));
-            }
+            let mut body = node_body(&auth.node, &pre, None);
+            let paths: Vec<&str> = pre.mounts.iter().map(|m| m.mount_point.as_str()).collect();
+            self.note_k3s_users(&principal, &auth.node, &paths, &mut body)
+                .await?;
             Ok(body)
         }
         .await;
@@ -3910,7 +4369,9 @@ impl HomelabServer {
                        needs it is `loki_unavailable`. A Loki failure (`loki`, or \
                        `unreachable`) is returned as it is, never replaced by docker.logs: \
                        pass `source=docker` to read a container's current logs while Loki \
-                       is down."
+                       is down. An operator reads a k3s container the same way, by its \
+                       workload, pod or `<namespace>/<pod>/<container>`: from the node only, \
+                       with `tail` and `since` and no Loki value (`source` is `kubernetes`)."
     )]
     async fn homelab_logs(&self, Parameters(p): Parameters<LogsParams>) -> Json<ToolOutput> {
         let result = async {
@@ -3926,6 +4387,7 @@ impl HomelabServer {
                 level: p.level,
                 stream: p.stream,
                 source: p.source,
+                previous: p.previous,
             };
             // One snapshot of the Loki client for the whole call: the plan
             // and the read see the same one, whatever a reload does meanwhile.
@@ -3958,11 +4420,30 @@ impl HomelabServer {
                             ));
                         }
                     };
+                    let target = self
+                        .pod_target(
+                            &principal,
+                            authz::LOGS_OP,
+                            plan.service(),
+                            plan.node(),
+                            p.engine,
+                        )
+                        .await?;
+                    if let Some((inv, pod)) = target.pod {
+                        let mut r = self
+                            .read_pod_logs(&inv, pod, &plan, loki.as_deref())
+                            .await?;
+                        r.notes.extend(target.notes);
+                        return Ok(r);
+                    }
                     let (inv, container) = self
                         .container_target(&principal, authz::LOGS_OP, plan.service(), plan.node())
                         .await?;
-                    self.read_logs(&inv, container, &plan, loki.as_deref())
-                        .await
+                    let mut r = self
+                        .read_logs(&inv, container, &plan, loki.as_deref())
+                        .await?;
+                    r.notes.extend(target.notes);
+                    Ok(r)
                 }
             }
         }
@@ -3978,16 +4459,27 @@ impl HomelabServer {
                        shape looks secret are shown as `<redacted>` (the masking is a \
                        heuristic). `service` is resolved as in homelab_logs: a project with \
                        several containers picks the one whose service name equals it, otherwise \
-                       the call is `ambiguous`."
+                       the call is `ambiguous`. For an operator it may name a k3s container: \
+                       the answer is then its pod (`engine` kubernetes), with every container's \
+                       spec, last exit, references to secrets (never values), volumes, \
+                       conditions and newest events."
     )]
     async fn homelab_inspect(&self, Parameters(p): Parameters<InspectParams>) -> Json<ToolOutput> {
         const OP: &str = "container.inspect";
         let result = async {
             let principal = Self::caller()?;
+            let target = self
+                .pod_target(&principal, OP, &p.service, p.node.as_deref(), p.engine)
+                .await?;
+            if let Some((inv, pod)) = target.pod {
+                let r = self.inspect_pod(&inv, pod).await?;
+                return Ok(hlctrl_core::kube::with_notes(&r, target.notes));
+            }
             let (inv, container) = self
                 .container_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
-            self.inspect_container(&inv, container).await
+            let r = self.inspect_container(&inv, container).await?;
+            Ok(hlctrl_core::kube::with_notes(&r, target.notes))
         }
         .await;
         reply(result)
@@ -4433,7 +4925,8 @@ impl HomelabServer {
                        the key names it assigns (`keys`) and each value's length \
                        (`key_lengths`), never a value; `keys_error` says why they could not be \
                        listed. No hash or fingerprint is returned, and secret content is never \
-                       readable through any tool."
+                       readable through any tool. `app` in place of `service` lists the \
+                       `secrets/` of a k3s application."
     )]
     async fn homelab_secret_list(
         &self,
@@ -4442,13 +4935,22 @@ impl HomelabServer {
         const OP: &str = "secret.list";
         let result = async {
             let principal = Self::caller()?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    return self
+                        .app_secret_list(&principal, app, p.node.as_deref())
+                        .await;
+                }
+            };
             // The project is authorized before its directory is resolved:
             // nothing of a project outside the grant is looked at.
             let (inv, project) = self
-                .project_target(&principal, OP, &p.service, p.node.as_deref())
+                .project_target(&principal, OP, service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), None)?;
-            self.list_secrets_of(&inv, project).await
+            let listed = self.list_secrets_of(&inv, project).await?;
+            Ok(serde_json::to_value(listed).expect("a listing is plain data"))
         }
         .await;
         reply(result)
@@ -4465,7 +4967,9 @@ impl HomelabServer {
                        that is empty or holds ' \\ NUL CR LF, a file with a repeated key or an \
                        unclosed quote, or a key whose current value spans lines. \
                        Returns secret_backend_unavailable if no service-account token is \
-                       configured."
+                       configured. `app` in place of `service` writes to the `secrets/` of a \
+                       k3s application, an env key as KEY=value (what kustomize reads), and \
+                       reaches the cluster with the next homelab_k3s_apply."
     )]
     async fn homelab_secret_set(
         &self,
@@ -4507,10 +5011,38 @@ impl HomelabServer {
             }));
         };
 
+        let service = match p.place() {
+            Ok(Place::Service(s)) => s,
+            Ok(Place::App(app)) => {
+                if p.owner.is_some() || p.group.is_some() {
+                    return Json(ToolOutput::err(&HlError::InvalidInput {
+                        message: "owner and group are for a compose project's secret: only the \
+                                  node's helper reads a k3s application's"
+                            .to_string(),
+                    }));
+                }
+                let req = hlctrl_core::kube::secrets::AppSecretSet {
+                    target: SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    },
+                    op_ref: &op_ref,
+                    resolver: resolver.as_ref(),
+                    transform: secret_transform(p.transform),
+                };
+                let call = k3s::Call {
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                    changelog: p.changelog,
+                };
+                return reply(self.app_secret_set(&principal, app, req, call).await);
+            }
+            Err(e) => return Json(ToolOutput::err(&e)),
+        };
         // `secret.set` is not grantable, so a grant never gets here through
         // `call_tool`; the check stands regardless.
         let (inv, project) = match self
-            .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+            .secret_project_target(&principal, OP, service, p.node.as_deref())
             .await
             .and_then(|(inv, project)| {
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
@@ -4610,7 +5142,8 @@ impl HomelabServer {
                        never leaves the node. A new whole secret is 0400, a new env file 0600. \
                        An existing secret or key is refused (`conflict`, reason `exists`) \
                        unless `replace` is true. Takes the project lock and a `pre-` snapshot \
-                       first."
+                       first. `app` in place of `service` writes to the `secrets/` of a k3s \
+                       application, for the next homelab_k3s_apply."
     )]
     async fn homelab_secret_generate(
         &self,
@@ -4626,8 +5159,22 @@ impl HomelabServer {
             };
             target.check()?;
             let bytes = secret_bytes(p.bytes)?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let how = (bytes, secret_alphabet(p.alphabet), p.replace);
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_generate(&principal, app, target, how, call)
+                        .await;
+                }
+            };
             let (inv, project) = self
-                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                .secret_project_target(&principal, OP, service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
             let mode = self.entry_mode(
@@ -4674,7 +5221,8 @@ impl HomelabServer {
                        $. An existing destination secret or key is refused (`conflict`, reason \
                        `exists`) unless `replace` is true. Takes both projects' locks and a \
                        `pre-` snapshot of the destination first. A grant must cover both \
-                       services."
+                       services. `to_app` copies to a k3s application, from another \
+                       (`from_app`) or, for the admin, from a service."
     )]
     async fn homelab_secret_copy(
         &self,
@@ -4696,6 +5244,36 @@ impl HomelabServer {
             from.check()?;
             to.check()?;
             check_copy_shape(&from, &to)?;
+            let source = Place::of(
+                ("from_service", "from_app"),
+                p.from_service.as_deref(),
+                p.from_app.as_deref(),
+            )?;
+            let dest = Place::of(
+                ("to_service", "to_app"),
+                p.to_service.as_deref(),
+                p.to_app.as_deref(),
+            )?;
+            let (from_service, to_service) = match (source, dest) {
+                (Place::Service(f), Place::Service(t)) => (f, t),
+                (_, Place::App(app)) => {
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_copy(&principal, (source, from), (app, to), p.replace, call)
+                        .await;
+                }
+                (Place::App(_), Place::Service(_)) => {
+                    return Err(HlError::InvalidInput {
+                        message: "a k3s application's secret is copied only to another \
+                                  application (to_app)"
+                            .to_string(),
+                    });
+                }
+            };
             // Each side is resolved and authorized on its own: a grant must
             // cover both projects, and either one outside it is the uniform
             // refusal.
@@ -4703,10 +5281,10 @@ impl HomelabServer {
             let ((inv, source), (_, dest)) = self
                 .gathered(&principal, async {
                     let source = self
-                        .secret_project_target(&principal, OP, &p.from_service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, from_service, p.node.as_deref())
                         .await?;
                     let dest = self
-                        .secret_project_target(&principal, OP, &p.to_service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, to_service, p.node.as_deref())
                         .await?;
                     Ok((source, dest))
                 })
@@ -4857,7 +5435,8 @@ impl HomelabServer {
                        value — beside `would`: `remove`, `nothing` when the secret or the key is \
                        not there, or `refuse` with the delete's own error in `would_refuse` \
                        (a symlink, a directory, a hardlinked file). The preflight is its own op, \
-                       `secret.delete_preflight`."
+                       `secret.delete_preflight`. `app` in place of `service` deletes from the \
+                       `secrets/` of a k3s application."
     )]
     async fn homelab_secret_delete(
         &self,
@@ -4871,12 +5450,29 @@ impl HomelabServer {
             let principal = Self::caller()?;
             let key = env_key_param(p.key.as_deref())?;
             check_delete_target(&p.name, key.as_ref())?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let target = SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    };
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        reason: p.reason.as_deref(),
+                        changelog: p.changelog,
+                    };
+                    return self
+                        .app_secret_delete(&principal, app, target, false, call)
+                        .await;
+                }
+            };
             // The project's `self_target` and the delete's `secret_delete`
             // are asked once, together, before anything changes.
             let (inv, project) = self
                 .gathered(&principal, async {
                     let (inv, project) = self
-                        .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                        .secret_project_target(&principal, OP, service, p.node.as_deref())
                         .await?;
                     self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
                     self.approve_secret_delete(&principal, &project.0, &p.name, p.key.as_deref())
@@ -4924,11 +5520,27 @@ impl HomelabServer {
             let key = env_key_param(p.key.as_deref())?;
             // The same refusals the delete makes before it asks anything.
             check_delete_target(&p.name, key.as_ref())?;
+            let service = match p.place()? {
+                Place::Service(s) => s,
+                Place::App(app) => {
+                    let target = SecretTarget {
+                        name: &p.name,
+                        key: key.as_ref(),
+                    };
+                    let call = k3s::Call {
+                        node: p.node.as_deref(),
+                        ..k3s::Call::default()
+                    };
+                    return self
+                        .app_secret_delete(&principal, app, target, true, call)
+                        .await;
+                }
+            };
             // The same resolution, gathering its `self_target` ask instead of
             // asking it: a preflight is never where an approval comes from.
             let (inv, project) = approval::deferring(async {
                 let (inv, project) = self
-                    .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                    .secret_project_target(&principal, OP, service, p.node.as_deref())
                     .await?;
                 self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
                 Ok::<_, HlError>((inv, project))
@@ -5076,7 +5688,12 @@ impl HomelabServer {
             let pre = self
                 .preflight_removal_of(&principal, &resolved, op, core_kind, recursive)
                 .await?;
-            Ok(serde_json::to_value(pre).expect("a preflight is plain data"))
+            let mut body = serde_json::to_value(&pre).expect("a preflight is plain data");
+            if let Some(node) = pre.node.as_deref().filter(|_| pre.exists) {
+                self.note_k3s_users(&principal, node, &[&pre.path], &mut body)
+                    .await?;
+            }
+            Ok(body)
         }
         .await;
         match result {
@@ -5792,7 +6409,8 @@ impl HomelabServer {
                        they must all be unheld and uncloned (for a grant, `pre-*` too). A \
                        dataset mounted where the helper's own files are is `denied` (rule \
                        `helper_integrity`). Containers using the \
-                       dataset are not stopped or restarted — that is the caller's decision. \
+                       dataset are not stopped or restarted — that is the caller's decision; \
+                       on a k3s node `kubernetes` lists the workloads that mount it. \
                        A successful rollback with a `reason` is recorded in the changelog."
     )]
     async fn homelab_dataset_rollback(
@@ -5812,6 +6430,10 @@ impl HomelabServer {
             info!(snapshot = %auth.snapshot, node = %auth.node, reason = ?p.reason,
                 destroy_later = p.destroy_later, "homelab_dataset_rollback: rolling back");
             let out = self.dataset_rollback_of(&auth, p.destroy_later).await?;
+            let mut k3s = json!({});
+            let dataset = auth.snapshot.dataset().clone().into();
+            self.note_k3s_dataset_users(&principal, &auth.node, &dataset, &mut k3s)
+                .await?;
             let changelog = self
                 .log_change(
                     PolicyKey::global(OP),
@@ -5823,7 +6445,11 @@ impl HomelabServer {
                     p.changelog,
                 )
                 .await;
-            Ok(node_body(&auth.node, &out, Some(changelog)))
+            let mut body = node_body(&auth.node, &out, Some(changelog));
+            if let (Value::Object(b), Value::Object(k)) = (&mut body, k3s) {
+                b.extend(k);
+            }
+            Ok(body)
         }
         .await;
         reply(result)
@@ -6135,7 +6761,8 @@ impl HomelabServer {
                        of VRAM on a discrete card, where models live on an APU. memory.zfs_arc \
                        counts as used but is reclaimable. `processes` lists the top holders of \
                        RAM and of GPU memory with their container; a grant gets none \
-                       (`processes_withheld`). null means not readable, never 0; `unavailable` \
+                       (`processes_withheld`). On a node that runs k3s an operator also gets \
+                       `kubernetes`: each container's CPU and memory. null means not readable, never 0; `unavailable` \
                        says why. Read-only."
     )]
     async fn homelab_node_stats(
@@ -6144,9 +6771,12 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "node.stats";
         let result = async {
-            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            let principal = Self::caller()?;
+            let auth = self.node_target(&principal, OP, &p.node)?;
             self.enforce_policy(OP, None, None)?;
-            let stats = self.node_stats_on(&auth, p.window_seconds, p.top).await?;
+            let stats = self
+                .node_stats_on(&principal, &auth, p.window_seconds, p.top)
+                .await?;
             Ok(node_body(&p.node, &stats, None))
         }
         .await;
@@ -6513,6 +7143,7 @@ impl HomelabServer {
                 &self.cfg,
                 &self.state_git(),
                 &self.state_guard,
+                "docker",
                 p.reason.as_deref(),
                 self.entry_mode(
                     PolicyKey {
@@ -6789,6 +7420,315 @@ impl HomelabServer {
             )
             .await?;
             Ok(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_diff",
+        description = "What applying a k3s application would change (op kube.diff). An application is a directory of the node's manifests directory that holds a kustomization; it is rendered from a private copy and compared with what runs through the API's own dry run. Returns `changes` (each object with `action` and, for an update, the changed `fields`; a Secret is named and never shown), `items` (what a workload would newly reach outside its namespace: an admin is asked about them, a tenant is refused them), `unmanaged` (kinds the tools do not apply: namespaces, roles, custom resources), `orphans` (made by an earlier apply, no longer in the manifests; `prune` deletes them) and `workloads`. Edit the manifests with the homelab_file_* tools. Changes nothing."
+    )]
+    async fn homelab_k3s_diff(&self, Parameters(p): Parameters<K3sDiffParams>) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                ..Default::default()
+            };
+            self.k3s_diff(&principal, &p.app, p.prune, call).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_apply",
+        description = "Apply a k3s application (op kube.apply): what homelab_k3s_diff shows, rendered and compared again, then a server-side apply of exactly that. It waits for the changed workloads' pods and returns the plan with `settled` and `workloads` (each pod's state). Asks the admin when a workload newly reaches out of its namespace, or `prune` deletes something; refuses a tenant either a new such item or a deleted NetworkPolicy. A host path of the floor (k3s's and docker's own state, /proc, /root, the helper's files) is refused to everybody. Nothing is rolled back when pods do not start: apply the previous manifests again. A failure may leave part applied: run homelab_k3s_diff."
+    )]
+    async fn homelab_k3s_apply(
+        &self,
+        Parameters(p): Parameters<K3sApplyParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_apply(&principal, &p.app, p.prune, p.wait_seconds, call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_scale",
+        description = "Restart, stop, start or scale one k3s workload (op kube.scale). `stop` scales it to no pods and remembers how many it had; `start` brings them back; `restart` replaces the pods as the workload's update strategy does; `scale` takes `replicas`. A DaemonSet can only be restarted. `workload` is `<namespace>/<name>`, exactly: a change never guesses. Waits for the pods and returns `settled` and `workloads`. An apply of the manifests sets the replicas they name again."
+    )]
+    async fn homelab_k3s_scale(
+        &self,
+        Parameters(p): Parameters<K3sScaleParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::kube::write::ScaleAction;
+        let result = async {
+            let principal = Self::caller()?;
+            let action = match (p.action, p.replicas) {
+                (K3sScaleAction::Restart, None) => ScaleAction::Restart,
+                (K3sScaleAction::Stop, None) => ScaleAction::Stop,
+                (K3sScaleAction::Start, None) => ScaleAction::Start,
+                (K3sScaleAction::Scale, Some(n)) => ScaleAction::To(n),
+                _ => {
+                    return Err(HlError::InvalidInput {
+                        message: "`replicas` goes with action `scale`, and only with it".into(),
+                    });
+                }
+            };
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let kind = p.kind.map(Into::into);
+            self.k3s_scale(&principal, &p.workload, kind, action, p.wait_seconds, call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_remove",
+        description = "Delete a k3s application's objects from the cluster (op kube.remove): those its manifests render to and those earlier applies made, whether or not the manifests are still there. PersistentVolumeClaims are `kept`, since their data goes with them, and `unmanaged` objects are left alone; the manifests stay. `preflight: true` (op kube.remove_preflight) lists them and deletes nothing. A tenant is refused when a NetworkPolicy is among them. Needs approval."
+    )]
+    async fn homelab_k3s_remove(
+        &self,
+        Parameters(p): Parameters<K3sRemoveParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_remove(&principal, &p.app, p.preflight, call).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_exec",
+        description = "Run a command in a running k3s pod (op kube.exec), as the container's own user, without a shell, a TTY or stdin. `pod` is `<namespace>/<pod or workload>[/<container>]`, exactly. Output is scrubbed of the secrets the node's files hold. Asks the admin first when the pod reaches the host or has an identity of its own in the cluster; a tenant needs `exec_privileged` for that. `timed_out` and `truncated` say the reading stopped: the command may still run in the container. Returns exit_code, stdout and stderr."
+    )]
+    async fn homelab_k3s_exec(&self, Parameters(p): Parameters<K3sExecParams>) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_exec(
+                &principal,
+                &p.pod,
+                &p.argv,
+                p.timeout_secs,
+                p.max_output_bytes,
+                call,
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_create",
+        description = "Make a new k3s application (op kube.create), as homelab_service_create does for a compose service: a directory of the node's manifests directory with `app.yaml` (a Deployment; with `port` a Service and a readiness probe, with `host` an Ingress, with `storage` PersistentVolumeClaims) and the kustomization that puts it in `namespace`, in the form the manifest standards ask for. The directory must be new. Nothing is applied: `files` shows what was written, `next` is homelab_k3s_diff and homelab_k3s_apply. Edit the files for anything else (homelab_file_edit); secrets go through homelab_secret_set with `app`. An Ingress is new reach: an admin is asked at the apply, a tenant refused."
+    )]
+    async fn homelab_k3s_create(
+        &self,
+        Parameters(p): Parameters<K3sCreateParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let storage = p.storage.into_iter();
+            let spec = hlctrl_core::kube::scaffold::AppSpec {
+                app: p.app,
+                namespace: p.namespace,
+                image: p.image,
+                pin_reason: p.pin_reason,
+                port: p.port,
+                probe_path: p.probe_path,
+                host: p.host,
+                env: p.env,
+                storage: storage
+                    .map(|s| hlctrl_core::kube::scaffold::Storage {
+                        path: s.path,
+                        size: s.size,
+                    })
+                    .collect(),
+                argv: p.argv,
+            };
+            self.k3s_create(&principal, &spec, call).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_pull",
+        description = "Pull the images of a k3s workload on its node (op kube.pull), whatever its imagePullPolicy, as homelab_compose `pull` does for a project. Its pods keep running what they run: when an image changed, `next` holds the homelab_k3s_scale `restart` that runs it. The node's own registry login (k3s's registries.yaml) is used, not the pods' imagePullSecrets. Returns for each image the id before and after, and `changed`. homelab_check with the same name says whether a pull is worth it."
+    )]
+    async fn homelab_k3s_pull(&self, Parameters(p): Parameters<K3sPullParams>) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_pull(&principal, &p.workload, p.kind.map(Into::into), call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_build",
+        description = "Build the images of a k3s workload and give them to k3s (op kube.build). `service` is a compose project on the same node whose services have a `build` and an `image` the workload names: the node's docker builds it as homelab_compose `rebuild` would, starts nothing, and the images the workload uses are copied into k3s. They come from no registry, so the workload needs `imagePullPolicy: IfNotPresent` or `Never`. Then restart it (`next`). A node without docker cannot build. A tenant needs kube.build on the namespace and compose.rebuild on the project, and a tag nothing outside its namespaces uses. A failed build is `ok: false`, `build_failed`, with the end of its output."
+    )]
+    async fn homelab_k3s_build(
+        &self,
+        Parameters(p): Parameters<K3sBuildParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let opts = hlctrl_compose::model::BuildOpts {
+                no_cache: p.no_cache,
+                pull: p.pull,
+            };
+            let kind = p.kind.map(Into::into);
+            self.k3s_build(&principal, &p.workload, kind, &p.service, opts, call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_copy_in",
+        description = "Write one file into a running k3s pod (op kube.copy_in), as homelab_docker_copy_in does for a container: `content` (text) or `content_base64` (bytes), at most 16777216 bytes, to the absolute `path` in a directory that exists. The container's own `tar` writes it, as the container's user: an image without tar is a conflict (`no_tar`). A file already there needs `overwrite`; a directory or a link is never replaced. The file is read back and hashed; one that cannot be confirmed is an error (`verify_failed`). Lasts until the pod is replaced, unless `path` is on a volume: a lasting file belongs in the manifests. Asks the admin as homelab_k3s_exec does. The content is in no answer, log or changelog entry. NOT undoable."
+    )]
+    async fn homelab_k3s_copy_in(
+        &self,
+        Parameters(p): Parameters<K3sCopyInParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            let bytes =
+                node_ops::copy_in_content(p.content.as_deref(), p.content_base64.as_deref())?;
+            let req = node_ops::copy_in_request(
+                &p.path,
+                p.mode.as_deref(),
+                p.owner.as_deref(),
+                p.overwrite,
+                &bytes,
+                p.sha256.as_deref(),
+            )?;
+            self.k3s_copy_in(&principal, &p.pod, req, &bytes, call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_job_start",
+        description = "Run a command in a new k3s pod made like a workload's (op kube.job), and leave it: the same image, environment, volumes, limits and init containers, the one container, no probes and no ports, and no Service sends it traffic. For a command that outlives the call, or for a workload that is stopped. A namespace holds at most 16. Read its output with homelab_logs on the returned `name`, its state with homelab_k3s_job_status; it stays until homelab_k3s_job_remove. Asks the admin as homelab_k3s_exec does."
+    )]
+    async fn homelab_k3s_job_start(
+        &self,
+        Parameters(p): Parameters<K3sJobStartParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_job_start(
+                &principal,
+                &p.workload,
+                p.kind.map(Into::into),
+                p.container.as_deref(),
+                &p.argv,
+                call,
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_job_status",
+        description = "The jobs homelab_k3s_job_start made (op kube.job_read): `state` (running, succeeded, failed), the workload each was made from, and when it ran. Read-only."
+    )]
+    async fn homelab_k3s_job_status(
+        &self,
+        Parameters(p): Parameters<K3sJobStatusParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                ..Default::default()
+            };
+            self.k3s_job_status(&principal, p.job.as_deref(), call)
+                .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_k3s_job_remove",
+        description = "Delete one job homelab_k3s_job_start made (op kube.job_remove), with its pod and its log; one that still runs is stopped. NOT undoable: read the log first. Needs approval."
+    )]
+    async fn homelab_k3s_job_remove(
+        &self,
+        Parameters(p): Parameters<K3sJobRemoveParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let call = k3s::Call {
+                node: p.node.as_deref(),
+                reason: p.reason.as_deref(),
+                changelog: p.changelog,
+            };
+            self.k3s_job_remove(&principal, &p.job, call).await
         }
         .await;
         reply(result)
@@ -8410,10 +9350,25 @@ impl HomelabServer {
                 .compose_target(&principal, op, &p.service, p.node.as_deref(), &p.services)
                 .await?;
             self.enforce_policy(op, Some(&auth.project.project), p.reason.as_deref())?;
-            Ok::<_, HlError>((inv, auth))
+            let starts = matches!(
+                p.operation,
+                // A restart starts what was stopped too.
+                ComposeOperation::Up
+                    | ComposeOperation::Start
+                    | ComposeOperation::Restart
+                    | ComposeOperation::Rebuild
+            );
+            let beside_k3s = if starts {
+                let (node, project) = (&auth.project.node, &auth.project.project);
+                self.compose_beside_k3s(&principal, TOOL_COMPOSE, op, &inv, node, project)
+                    .await?
+            } else {
+                None
+            };
+            Ok::<_, HlError>((inv, auth, beside_k3s))
         })
         .await;
-        let (inv, auth) = match resolved {
+        let (inv, auth, beside_k3s) = match resolved {
             Ok(r) => r,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
@@ -8652,6 +9607,9 @@ impl HomelabServer {
             if let Some(r) = &standards {
                 body["standards"] = r.to_value();
             }
+            if let Some(w) = &beside_k3s {
+                body["k3s_warning"] = json!(w);
+            }
             return Json(ToolOutput::ok(body));
         }
 
@@ -8719,6 +9677,9 @@ impl HomelabServer {
         }
         if let Some(r) = &standards {
             body["standards"] = r.to_value();
+        }
+        if let Some(w) = &beside_k3s {
+            body["k3s_warning"] = json!(w);
         }
         Json(ToolOutput::ok(body))
     }
@@ -8817,7 +9778,9 @@ impl HomelabServer {
                        running: a step out of scope, invalid or not proposable refuses the \
                        whole proposal. Steps may use homelab_compose, homelab_compose_remove, \
                        homelab_compose_run, homelab_job_start, homelab_job_remove, \
-                       homelab_docker_exec and homelab_docker_copy_in. A dedupe_key (with \
+                       homelab_docker_exec, homelab_docker_copy_in, homelab_k3s_apply, \
+                       homelab_k3s_scale, homelab_k3s_remove, homelab_k3s_exec, homelab_k3s_copy_in, homelab_k3s_create, homelab_k3s_pull, homelab_k3s_build, \
+                       homelab_k3s_job_start and homelab_k3s_job_remove. A dedupe_key (with \
                        source, the grant's label by default) that matches a pending proposal \
                        updates its rationale, evidence and priority instead (deduped; its \
                        steps are kept, steps_changed says whether the repeat asked for another \
@@ -18970,7 +19933,8 @@ mod tests {
                 let Json(out) = server
                     .homelab_secret_set(Parameters(SecretSetParams {
                         changelog: None,
-                        service: "myapp".to_string(),
+                        service: Some("myapp".to_string()),
+                        app: None,
                         node: None,
                         name: "tok".to_string(),
                         key: None,
@@ -19350,7 +20314,8 @@ mod tests {
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
@@ -19386,7 +20351,8 @@ mod tests {
         let Json(out) = server
             .homelab_secret_set(Parameters(SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: "db-password".to_string(),
                 key: None,
@@ -19790,7 +20756,8 @@ nodes:
                 n.server
                     .homelab_secret_set(Parameters(SecretSetParams {
                         changelog: None,
-                        service: "myapp".into(),
+                        service: Some("myapp".to_string()),
+                        app: None,
                         node: Some("box4".into()),
                         name: "tok2".into(),
                         key: None,
@@ -23687,10 +24654,12 @@ nodes:
 
         fn copy_params(from: (&str, Option<&str>), to: (&str, Option<&str>)) -> SecretCopyParams {
             SecretCopyParams {
-                from_service: "myapp".into(),
+                from_service: Some("myapp".to_string()),
+                from_app: None,
                 from_name: from.0.into(),
                 from_key: from.1.map(str::to_string),
-                to_service: "seerr".into(),
+                to_service: Some("seerr".to_string()),
+                to_app: None,
                 to_name: to.0.into(),
                 to_key: to.1.map(str::to_string),
                 node: None,
@@ -23702,7 +24671,8 @@ nodes:
 
         fn generate_params(name: &str, key: Option<&str>) -> SecretGenerateParams {
             SecretGenerateParams {
-                service: "myapp".into(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: None,
                 name: name.into(),
                 key: key.map(str::to_string),
@@ -23889,7 +24859,7 @@ nodes:
                 };
                 let generate = || {
                     let mut generate = generate_params("token", None);
-                    generate.service = own.into();
+                    generate.service = Some(own.to_string());
                     n.server.homelab_secret_generate(Parameters(generate))
                 };
                 let mut rules = copy_rule(&["myapp", "seerr"]);
@@ -23973,7 +24943,8 @@ nodes:
 
         fn delete_params(name: &str, key: Option<&str>) -> SecretDeleteParams {
             SecretDeleteParams {
-                service: "myapp".into(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: None,
                 name: name.into(),
                 key: key.map(str::to_string),
@@ -24351,7 +25322,8 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_secret_list(Parameters(SecretListParams {
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    app: None,
                     node: None,
                 }))
                 .await;
@@ -24590,7 +25562,8 @@ nodes:
         fn params(name: &str, key: Option<&str>) -> SecretSetParams {
             SecretSetParams {
                 changelog: None,
-                service: "myapp".to_string(),
+                service: Some("myapp".to_string()),
+                app: None,
                 node: Some("box4".to_string()),
                 name: name.to_string(),
                 key: key.map(str::to_string),
@@ -24761,7 +25734,8 @@ nodes:
             let Json(out) = n
                 .server
                 .homelab_secret_list(Parameters(SecretListParams {
-                    service: "myapp".to_string(),
+                    service: Some("myapp".to_string()),
+                    app: None,
                     node: Some("box4".to_string()),
                 }))
                 .await;
@@ -28365,6 +29339,7 @@ nodes:
                 server.homelab_inspect(Parameters(InspectParams {
                     service: "authelia-session-redis".into(),
                     node: None,
+                    engine: None,
                 })),
             )
             .await;
@@ -29184,6 +30159,7 @@ nodes:
             Parameters(InspectParams {
                 service: service.into(),
                 node: None,
+                engine: None,
             })
         }
 
@@ -29274,6 +30250,7 @@ nodes:
                 .homelab_inspect(Parameters(InspectParams {
                     service: "authelia".into(),
                     node: Some("nowhere".into()),
+                    engine: None,
                 }))
                 .await;
             assert_eq!(out.0["error"], "unknown_node", "{}", out.0);
@@ -32500,6 +33477,8 @@ nodes:
             /// `homelab_infra_issue_file`) or act on the grant itself
             /// (`homelab_report_status`).
             const WITHOUT_REASON: &[&str] = &[
+                "homelab_k3s_diff",
+                "homelab_k3s_job_status",
                 "homelab_drift",
                 "homelab_which",
                 "homelab_describe",
@@ -34210,6 +35189,27 @@ nodes:
                 "homelab_job_remove" => {
                     json!({"service": "jellyfin", "job_id": "0".repeat(16), "reason": "r"})
                 }
+                "homelab_k3s_diff" => json!({"app": "web"}),
+                "homelab_k3s_apply" | "homelab_k3s_remove" => json!({"app": "web", "reason": "r"}),
+                "homelab_k3s_scale" => {
+                    json!({"workload": "media/web", "action": "stop", "reason": "r"})
+                }
+                "homelab_k3s_exec" => json!({"pod": "media/web", "argv": ["id"], "reason": "r"}),
+                "homelab_k3s_create" => {
+                    json!({"app": "blog", "namespace": "media", "image": "blog", "reason": "r"})
+                }
+                "homelab_k3s_pull" => json!({"workload": "media/web", "reason": "r"}),
+                "homelab_k3s_build" => {
+                    json!({"workload": "media/web", "service": "web", "reason": "r"})
+                }
+                "homelab_k3s_copy_in" => {
+                    json!({"pod": "media/web", "path": "/etc/app.conf", "content": "x", "reason": "r"})
+                }
+                "homelab_k3s_job_start" => {
+                    json!({"workload": "media/web", "argv": ["id"], "reason": "r"})
+                }
+                "homelab_k3s_job_status" => json!({}),
+                "homelab_k3s_job_remove" => json!({"job": "media/web-job-1", "reason": "r"}),
                 "homelab_changelog_list" => json!({}),
                 "homelab_changelog_search" => json!({"query": "q"}),
                 "homelab_changelog_add" => json!({"summary": "s"}),
@@ -34292,6 +35292,18 @@ nodes:
                 "homelab_job_start" => server.homelab_job_start(p(args)).await,
                 "homelab_job_status" => server.homelab_job_status(p(args)).await,
                 "homelab_job_remove" => server.homelab_job_remove(p(args)).await,
+                "homelab_k3s_diff" => server.homelab_k3s_diff(p(args)).await,
+                "homelab_k3s_apply" => server.homelab_k3s_apply(p(args)).await,
+                "homelab_k3s_scale" => server.homelab_k3s_scale(p(args)).await,
+                "homelab_k3s_remove" => server.homelab_k3s_remove(p(args)).await,
+                "homelab_k3s_exec" => server.homelab_k3s_exec(p(args)).await,
+                "homelab_k3s_create" => server.homelab_k3s_create(p(args)).await,
+                "homelab_k3s_pull" => server.homelab_k3s_pull(p(args)).await,
+                "homelab_k3s_build" => server.homelab_k3s_build(p(args)).await,
+                "homelab_k3s_copy_in" => server.homelab_k3s_copy_in(p(args)).await,
+                "homelab_k3s_job_start" => server.homelab_k3s_job_start(p(args)).await,
+                "homelab_k3s_job_status" => server.homelab_k3s_job_status(p(args)).await,
+                "homelab_k3s_job_remove" => server.homelab_k3s_job_remove(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
                 "homelab_changelog_list" => server.homelab_changelog_list(p(args)).await,
                 "homelab_changelog_search" => server.homelab_changelog_search(p(args)).await,
@@ -34323,6 +35335,9 @@ nodes:
                 K::Path | K::Mountpoint => json!({"type": "path", "node": "nodeZ", "path": "/srv"}),
                 K::Dataset => json!({"type": "dataset", "node": "nodeZ", "prefix": "pool3/test"}),
                 K::Node => json!({"type": "node", "node": "nodeZ"}),
+                K::Namespace => {
+                    json!({"type": "namespace", "node": "nodeZ", "namespace": "media"})
+                }
                 K::Global => return None,
             })
         }
@@ -40188,6 +41203,8 @@ nodes:
     mod baseline_edge;
     mod explore_edge;
     mod file_write_edge;
+    mod kube_edge;
+    mod kube_write_edge;
     mod lifecycle_edge;
     mod proposals_edge;
     mod service_edge;

@@ -43,6 +43,8 @@ pub mod exec;
 #[cfg(feature = "server")]
 pub mod fsops;
 #[cfg(feature = "server")]
+pub mod kube;
+#[cfg(feature = "server")]
 pub mod ops;
 #[cfg(feature = "server")]
 pub mod sanoid;
